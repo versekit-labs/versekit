@@ -627,6 +627,12 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       if (Number.isFinite(err.suggestedAt)) detail.suggestedAt = err.suggestedAt;
       if (typeof err.publishId === "string") detail.publishId = err.publishId;
       if (Array.isArray(err.problems)) detail.problems = err.problems;
+      // 带问题的平台稿不能确认：哪个平台、什么原因、下一步（ACC-confirm-fb-03）。
+      if (Array.isArray(err.blocked)) detail.blocked = err.blocked;
+      if (Array.isArray(err.blockers)) {
+        detail.blockers = err.blockers;
+        for (const key of ["platform", "reason", "nextStep"]) if (typeof err[key] === "string") detail[key] = err[key];
+      }
       return send(res, 400, { ok: false, error: { code: err.code ?? "command_failed", message, ...detail, ...(err.hint && origin !== "web" ? { hint: String(err.hint) } : {}) } });
     }
   };

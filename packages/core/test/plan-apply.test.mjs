@@ -85,14 +85,26 @@ test("ACC-v2-plan-01：--accounts 只建指定的；写错的账号整条拒绝�
   assert.throws(() => h["plan.apply"]({ cutId: "cut_nope" }), /没有这支成片/);
 });
 
-test("失效账号不静默丢：列在 rejected 里带原因", () => {
+test("ACC-confirm-fb-01：账号没登录或登录过期也生成平台稿，问题现算写在 blockers 里；登录后再读为空", () => {
   const { red } = setup();
+  core.open().prepare("UPDATE account SET last_ok_at = ? WHERE id = ?").run(Date.now() - 864e5, red.id); // 登录过，之后掉线
   store.setAccountState(red.id, "expired");
-  const { short } = ingest();
+  const { work, short } = ingest();
   const r = h["plan.apply"]({ cutId: short.id });
-  assert.equal(r.created.length, 1);
-  assert.equal(r.rejected.length, 1);
-  assert.equal(r.rejected[0].accountId, red.id);
+  assert.equal(r.created.length, 2);
+  assert.equal(r.rejected.length, 0);
+  const row = r.created.find((c) => c.accountId === red.id);
+  assert.equal(row.state, "pending_confirm");
+  assert.deepEqual(row.blockers.map((b) => b.code), ["account_expired"]);
+  assert.equal(row.blockers[0].accountId, red.id);
+  const read = () => store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "xiaohongshu");
+  assert.equal(read().blockers[0].nextStep, "重新登录");
+  // 从没登录过（退出登录）叫「还没登录」
+  store.markAccountLoggedOut(red.id);
+  assert.deepEqual(read().blockers.map((b) => b.code), ["account_logged_out"]);
+  assert.equal(read().blockers[0].message, "小红书账号还没登录");
+  store.setAccountState(red.id, "ok");
+  assert.deepEqual(read().blockers, [], "账号登录后再读，blockers 为空");
 });
 
 test("ACC-v2-plan-02：同账号已有 10 分钟后的平台稿，新稿建议时间不早于它之后 10 分钟", () => {
@@ -159,13 +171,27 @@ test("ACC-v2-copy-02：plan.apply 把平台文案写进平台稿；没有就用�
   assert.equal(store.showWork(bare.work.id).cuts[1].publishes[0].body, "");
 });
 
-test("默认文案放进某平台超限：这条不建、说明原因，不截断", () => {
+test("ACC-confirm-fb-01/02：默认文案放进某平台超限：照常生成，blockers 写明数字，改短后为空，不截断", () => {
   setup();
-  const { short } = ingest({ copy: { title: "x".repeat(30) } });
+  const { work, short } = ingest({ copy: { title: "x".repeat(25) } });
   const r = h["plan.apply"]({ cutId: short.id });
-  assert.deepEqual(r.created.map((c) => c.platform), ["bilibili"]);
+  assert.deepEqual(r.created.map((c) => c.platform).sort(), ["bilibili", "xiaohongshu"]);
+  assert.equal(r.rejected.length, 0);
+  const view = () => store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "xiaohongshu");
+  assert.equal(view().title, "x".repeat(25), "不自动截断");
+  assert.deepEqual(view().blockers, [{ code: "copy_too_long", field: "title", message: "标题 25 字，小红书最多 20 字", nextStep: "改短" }]);
+  assert.deepEqual(store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "bilibili").blockers, []);
+  store.editPublish({ publishId: view().id, title: "x".repeat(20) });
+  assert.deepEqual(view().blockers, [], "标题改到 20 字以内后再读，blockers 为空");
+});
+
+test("ACC-confirm-fb-01：没有适配器、平台发不了这种成片、账号排满仍不生成，并给出原因", () => {
+  const { group } = setup();
+  store.addAccount({ platform: "douyin", handle: `@d${seq}`, groupId: group.id });
+  const { short } = ingest();
+  const r = h["plan.apply"]({ cutId: short.id });
   assert.equal(r.rejected.length, 1);
-  assert.match(r.rejected[0].reason, /小红书 标题最多 20 字/);
+  assert.match(r.rejected[0].reason, /没有 douyin 适配器/);
 });
 
 test("ACC-v2-plan-03 / copy-03：适配器拿到的是成片标题和这条平台稿的文案，各平台不同", async () => {
