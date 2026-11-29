@@ -8,7 +8,7 @@ import { isAbsolute, join, normalize, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from "./index.mjs";
 import { queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
-import { planRules, takenTimes, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
+import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { checkWorkPlan, COPY_LIMITS, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
 
@@ -853,6 +853,8 @@ function workView(work) {
         accountId: p.account_id,
         // 现算、不入库：文案超限、账号没登录或登录过期。空数组 = 可以确认（ACC-confirm-fb-02）。
         blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy }) : [],
+        // 点过「现在发」却被平台规则挡住、至今仍挡着的：原因和最近能发的时间留在行上，刷新后还在（ACC-confirm-fb-08）。
+        ...nowBlockField(p.id, p.state),
         };
       });
     // 改内容的界面要知道各平台的文案限制：数字只从 COPY_LIMITS 取，页面不另写一份（ACC-v3-edit-04）。
@@ -1374,20 +1376,70 @@ function approvalSlot(row, now, immediate) {
 
   const at = Math.max(schedule.at, now);
   const rules = planRules(row.platform);
-  const taken = takenTimes(row.account_id, row.id, { confirmedOnly: true });
+  const slots = takenSlots(row.account_id, row.id, { confirmedOnly: true });
+  const taken = slots.map((s) => s.t);
   const v = violationAt(at, taken, rules);
   if (!v) return { schedule };
   const nextAt = nearestAvailable(at, taken, rules, now);
-  const why =
+  const by = blockingSlot(v, at, slots);
+  const byInfo = by && { publishId: by.publishId, workId: by.workId, workTitle: by.workTitle, cutId: by.cutId, cutTitle: by.cutTitle, state: by.state, at: by.t, label: `《${clip(by.workTitle)}》的${by.cutTitle ?? "成片"}` };
+  const name = platformName(row.platform);
+  const tail = nextAt != null ? `最早${whenLabel(nextAt, now)}` : "近期没有可用时间";
+  const reason =
     v.reason === "daily_cap"
-      ? `${platformName(row.platform)} ${immediate ? "今天" : "那天"}已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
-      : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
-  const block = {
-    code: v.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap",
-    reason: `${why}，${immediate ? "现在不能发" : "不能按这个时间发"}${nextAt != null ? `；最近能发：${whenLabel(nextAt, now)}` : ""}`,
-    nextAt,
-  };
-  return { block };
+      ? `这个${name}账号${immediate ? "今天" : "那天"}已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条${byInfo ? `，最近的是${slotText(byInfo, now)}` : ""}。${tail}`
+      : `这个${name}账号${byInfo ? slotText(byInfo, now) : `${whenLabel(v.conflictAt, now)}有一条`}，要隔 ${rules.minGapMinutes} 分钟。${tail}`;
+  return { block: { code: v.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap", reason, nextAt, ...(byInfo ? { by: byInfo } : {}) } };
+}
+
+const clip = (t, n = 20) => { const a = [...String(t ?? "")]; return a.length > n ? `${a.slice(0, n).join("")}…` : a.join(""); };
+
+/** 「今天 03:46 刚发了《作品名》的中文横屏」：把挡住的那条写成人话，作品名超过 20 个字截断。 */
+function slotText(by, now) {
+  const when = whenLabel(by.at, now);
+  const what = by.label;
+  if (by.state === "published" || by.state === "published_limited") return `${when} ${now - by.at < 2 * 3600e3 ? "刚发了" : "发了"}${what}`;
+  if (by.at <= now) return `${when} 正在发${what}`;
+  return `已确认 ${when} 发${what}`;
+}
+
+/**
+ * 点了现在发 / 按时间发却被挡住：记一笔（状态不变），让原因留在行上。
+ * 读的时候按当时的规则重算，所以挡住它的那条变了、时段空出来了，这一行就恢复。
+ */
+function recordSlotBlock(row, err) {
+  emit({
+    type: "publish.slot_blocked",
+    publishId: row.id,
+    payload: { immediate: err.immediate !== false, scheduledAt: row.scheduled_at ?? null, reason: err.reason, nextAt: err.suggestedAt ?? err.nextAt ?? null },
+  });
+}
+
+/**
+ * 这些等确认的平台稿里，用户点过「现在发 / 按时间发」、至今仍被挡住的：{ [id]: { reason, nextAt, immediate, code, by } }。
+ * 改了时间（scheduled_at 变了）、已确认、或规则现在放行了，就不再出现。
+ */
+const nowBlockField = (id, state) => {
+  const b = CONFIRMABLE_STATES.includes(state) ? slotBlocks([id])[id] : null;
+  return b ? { nowBlock: b } : {};
+};
+
+export function slotBlocks(ids, now = Date.now()) {
+  const out = {};
+  if (!ids.length) return out;
+  const conn = open();
+  for (const id of ids) {
+    const ev = conn.prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.slot_blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id);
+    if (!ev) continue;
+    const row = confirmRows("p.id = ?", id)[0];
+    if (!row || !CONFIRMABLE_STATES.includes(row.state)) continue;
+    const marker = asObj(ev.payload_json);
+    if ((marker.scheduledAt ?? null) !== (row.scheduled_at ?? null)) continue;
+    const immediate = marker.immediate !== false;
+    const { block } = approvalSlot(row, now, immediate);
+    if (block) out[id] = { ...block, immediate };
+  }
+  return out;
 }
 
 const confirmRows = (where, ...params) =>
@@ -1540,6 +1592,16 @@ function inTransaction(fn) {
 }
 
 function admitOne(publishId, now, immediate) {
+  try {
+    return admitOneIn(publishId, now, immediate);
+  } catch (err) {
+    // 被时段挡住：事务已回滚，另记一笔让原因留在行上（ACC-confirm-fb-08）。
+    if (err.slotBlock) recordSlotBlock(err.slotBlock, { reason: err.reason, suggestedAt: err.suggestedAt, immediate });
+    throw err;
+  }
+}
+
+function admitOneIn(publishId, now, immediate) {
   return inTransaction(() => {
     const row = requireConfirmable(publishId);
     const blockers = publishBlockers([row.id])[row.id] ?? [];
@@ -1549,7 +1611,10 @@ function admitOne(publishId, now, immediate) {
     const { schedule, block } = approvalSlot(row, now, immediate);
     if (block) {
       const action = immediate ? "这条现在发不了" : "这条不能按时间发";
-      throw coded(block.code, `${label(row)} ${action}：${block.reason}`, { suggestedAt: block.nextAt });
+      throw coded(block.code, `${label(row)} ${action}：${block.reason}`, {
+        suggestedAt: block.nextAt, reason: block.reason, publishId: row.id, platform: row.platform, ...(block.by ? { by: block.by } : {}),
+        slotBlock: { id: row.id, scheduled_at: row.scheduled_at },
+      });
     }
     return admit(row, { now, immediate, schedule });
   });
@@ -1597,15 +1662,19 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   }
   // 每一条确认前都校验时段；过不了的留在待确认，回执里写原因和最近能发的时间。
   const held = [];
+  const pendingMarks = [];
   const approved = inTransaction(() => {
     const items = [];
     for (const row of batch) {
       const { schedule, block } = approvalSlot(row, now, immediate);
-      if (block) held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
-      else items.push(admit(row, { now, immediate, schedule }));
+      if (block) {
+        held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
+        pendingMarks.push([row, block]);
+      } else items.push(admit(row, { now, immediate, schedule }));
     }
     return items;
   });
+  for (const [row, block] of pendingMarks) recordSlotBlock(row, { ...block, immediate });
   return {
     cutId,
     title: cut.title,

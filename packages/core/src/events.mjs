@@ -29,6 +29,10 @@ export const EVENTS = {
   "publish.cover_not_set": { severity: "warn", required: false, internal: true },
   "publish.state_changed": { severity: "info", required: false, internal: true },
 
+  // 点了「现在发 / 按时间发」却被平台规则挡住（最小间隔、每日上限、账号状态）：状态不变，只记一笔，
+  // 好让原因留在这一行上、刷新后还在，直到这一条被确认或改了时间（ACC-confirm-fb-08）。
+  "publish.slot_blocked": { severity: "info", required: false, internal: true },
+
   // 改期不是状态迁移（状态不变，只动时间），但必须留痕：谁把哪个作品从几点挪到了几点。
   "schedule.moved": { severity: "info", required: false, internal: true },
 

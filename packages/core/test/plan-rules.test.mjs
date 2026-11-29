@@ -61,7 +61,7 @@ test("ACC-confirm-fb-11：现在发和预约发都忽略待确认稿，确认后
     const nextAt = approved.scheduledAt + 10 * MIN;
     assert.throws(() => h["publish.approve"]({ publishId: second, when }), {
       code: "plan_min_gap",
-      message: /最小间隔 10 分钟.*最近能发/,
+      message: /要隔 10 分钟。最早/,
       suggestedAt: nextAt,
     });
     const pending = store.getPublish(second);
@@ -90,7 +90,7 @@ test("ACC-confirm-fb-11：现在发和预约发的每日上限只统计已确认
       if (when === "now") t.mock.timers.setTime(now + H);
       assert.throws(() => h["publish.approve"]({ publishId: second, when }), {
         code: "plan_daily_cap",
-        message: /每日上限 1 条.*最近能发/,
+        message: /每日上限 1 条.*最早/,
         suggestedAt: new Date(2026, 10, 30).getTime(),
       });
       assert.equal(store.getPublish(second).state, "pending_confirm");

@@ -77,7 +77,8 @@ test("fid-11/13/14 页面里的文案与细节", () => {
   assert.doesNotMatch(sys, /这台发布机现在/);
   assert.doesNotMatch(PUB("today.html"), /小红书每条单独确认。<\/div>/);
   assert.doesNotMatch(PUB("works.html"), /日历只看不改/);
-  assert.match(PUB("panel.js"), /mode === "now" && batch\.includes\(p\)/, "底栏选现在发 → 时间列整列「现在发」");
+  // ACC-confirm-fb-07 取代了底栏开关：没有开关，也就没有「选了现在发 → 时间列整列写现在发」。
+  assert.doesNotMatch(PUB("panel.js"), /mode === "now" && batch\.includes\(p\)/, "底栏没有预约发 | 现在发开关");
   assert.equal(handlers["machine.status"]({}).name, "发布机", "没起名叫「发布机」，不是主机名");
   const panel = PUB("panel.js");
   assert.match(panel, /noCover/, "封面为空不请求 ?cover=1");

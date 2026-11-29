@@ -107,6 +107,33 @@ export function takenTimes(accountId, excludePublishId, { confirmedOnly = false 
     .map((r) => r.t);
 }
 
+/**
+ * 同 takenTimes，但带上占着这个时段的那条平台稿是什么（作品名、成片名、状态），
+ * 好让「被挡住」的原因说清是哪一条（ACC-confirm-fb-12）。
+ */
+export function takenSlots(accountId, excludePublishId, { confirmedOnly = false } = {}) {
+  const states = confirmedOnly ? CONFIRMED_SLOT_STATES : SLOT_FREE_STATES;
+  const operator = confirmedOnly ? "IN" : "NOT IN";
+  const placeholders = states.map(() => "?").join(",");
+  return open()
+    .prepare(
+      `SELECT p.id AS publishId, p.state, COALESCE(p.published_at, p.scheduled_at) AS t, p.work_id AS workId, w.title AS workTitle, p.cut_id AS cutId, c.title AS cutTitle
+         FROM publish p LEFT JOIN work w ON w.id = p.work_id LEFT JOIN cut c ON c.id = p.cut_id
+        WHERE p.account_id = ? AND p.id != ? AND p.state ${operator} (${placeholders})
+          AND COALESCE(p.published_at, p.scheduled_at) IS NOT NULL`,
+    )
+    .all(accountId, excludePublishId, ...states);
+}
+
+/** 挡住 `at` 的那一条：最小间隔挡的是冲突时间那条；每日上限挡的是当天离它最近的一条。 */
+export function blockingSlot(violation, at, slots) {
+  if (!violation) return null;
+  if (violation.reason === "min_gap") return slots.find((s) => s.t === violation.conflictAt) ?? null;
+  const from = dayStart(at);
+  const to = nextDayStart(at);
+  return slots.filter((s) => s.t >= from && s.t < to).sort((a, b) => Math.abs(a.t - at) - Math.abs(b.t - at))[0] ?? null;
+}
+
 const fmt = (t) => {
   const d = new Date(t);
   const p = (n) => String(n).padStart(2, "0");

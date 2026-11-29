@@ -302,7 +302,7 @@ test("ACC-v3-time-09：现在发照样过每日上限；小红书当天已发 1 
     // 逐条现在发：抛出带原因的错误，状态不变。
     assert.throws(
       () => h["publish.now"]({ publishId: f.pub.xiaohongshu }),
-      (e) => e.code === "plan_daily_cap" && /小红书 今天已经排了 1 条，每日上限 1 条/.test(e.message) && /最近能发：/.test(e.message),
+      (e) => e.code === "plan_daily_cap" && /这个小红书账号今天已经排了 1 条，每日上限 1 条/.test(e.message) && /最早/.test(e.message),
     );
     assert.equal(store.getPublish(f.pub.xiaohongshu).state, "pending_confirm");
     assert.throws(() => h["publish.approve"]({ publishId: f.pub.xiaohongshu, when: "now" }), (e) => e.code === "plan_daily_cap");
@@ -331,7 +331,7 @@ test("ACC-v3-time-09：整批现在发时，过不了的平台留在待确认并
     assert.equal(r.held.length, 1);
     assert.equal(r.held[0].platform, "bilibili");
     assert.equal(r.held[0].code, "plan_daily_cap");
-    assert.match(r.held[0].reason, /每日上限 1 条.*最近能发：/);
+    assert.match(r.held[0].reason, /每日上限 1 条.*最早/);
     assert.ok(r.held[0].nextAt > midnightNow);
     assert.equal(store.getPublish(f.pub.bilibili).state, "pending_confirm");
     assert.equal(core.open().prepare("SELECT COUNT(*) n FROM run WHERE target_id = ?").get(f.pub.bilibili).n, 0, "没排队，没发");

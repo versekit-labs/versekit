@@ -184,13 +184,15 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   assert.match(works, /cover\(w\.coverVersionId/);
   assert.match(panel, /data-cover=/);
   assert.match(panel, /cover\(\(c\.versions\?\.find\(\(v\) => v\.cover\) \?\? c\.versions\?\.\[0\]\)\?\.id, 44, 44\)/, "成片列表优先用有入库封面的那个语言版本");
-  // 一屏至多一个墨色主按钮：今天和作品详情里只有「确认这 N 条」是 pri
+  // 一屏至多一个墨色主按钮：今天和作品详情里只有「现在发这 N 条」是 pri
   const inkOn = (src) => [...src.matchAll(/class="btn pri[^"]*"[^>]*>([^<]*)/g)].map((m) => m[1]);
   assert.deepEqual(inkOn(today), [], "今天页自己不画墨色按钮");
   assert.deepEqual(inkOn(work), [], "作品详情页自己不画墨色按钮");
-  // 面板有两个状态、各一个墨色：看的时候是「确认这 N 条」，改内容的时候是「保存改动」（两者不同屏出现）
+  // 面板有两个状态、各一个墨色：看的时候是「现在发这 N 条」，改内容的时候是「保存改动」（两者不同屏出现）
   assert.equal(inkOn(panel).length, 2, "成片面板每个状态只有一个墨色");
-  assert.ok(inkOn(panel).some((t) => /^确认这 /.test(t)));
+  assert.ok(inkOn(panel).some((t) => /nowText|^现在发/.test(t)));
+  assert.doesNotMatch(panel, /预约发<\/button>|data-ed="mode"/, "底栏不再有预约发 | 现在发开关（ACC-confirm-fb-07）");
+  assert.match(panel, /按时间发<\/button>/);
   assert.match(panel, /data-ed="save"/);
   // 系统页：墨色只出现在「这一步要你做的事」上（短信的发验证码和登录、窗口登录的我登录好了、填凭证、接中转），
   // 而且这些都在各自的行内展开里，同一行同时只有一步；Connect TikTok、再试一次、现在更新都是描边
