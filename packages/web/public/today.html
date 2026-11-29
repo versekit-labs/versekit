@@ -220,6 +220,8 @@
       await refresh({ advance });
     } catch (err) {
       window.VKShell?.toast(err.message || "没成功");
+      // 被平台规则挡住的原因已经记在这一行上：重新读一次，让它马上显示出来（ACC-confirm-fb-08）。
+      await refresh().catch(() => {});
     } finally {
       busy = false;
     }

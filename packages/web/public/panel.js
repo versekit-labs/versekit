@@ -155,6 +155,23 @@ window.VKPanel = function createPanel(state) {
     return `${text} <span class="sub">${esc(b.nextStep)}</span>`;
   }).join(" · ");
 
+  /**
+   * 点了现在发却被平台规则挡住：时间格写「现在发不了：」加原因，后面跟「按这个时间发」。
+   * 原因里挡住它的那一条（作品名、成片名）可以点，跳到那支成片（ACC-confirm-fb-08/12）。
+   */
+  const nowBlocked = (p) => p?.state === "pending_confirm" && !blocked(p) && Boolean(p.nowBlock?.reason);
+  const nowBlockHtml = (p) => {
+    const b = p.nowBlock;
+    let text = esc(b.reason);
+    const by = b.by;
+    if (by?.label && by.workId) {
+      const href = `/work?id=${encodeURIComponent(by.workId)}${by.cutId ? `&cut=${encodeURIComponent(by.cutId)}` : ""}`;
+      text = text.replace(esc(by.label), `<a class="link" href="${esc(href)}">${esc(by.label)}</a>`);
+    }
+    const act = b.nextAt != null ? ` <button class="link" type="button" data-slot-at="${esc(b.nextAt)}" data-pub="${esc(p.id)}">按这个时间发</button>` : "";
+    return `<span class="why">${b.immediate === false ? "不能按这个时间发" : "现在发不了"}：${text}</span>${act}`;
+  };
+
   const pending = (cut) => (cut?.publishes ?? []).filter((p) => p.state === "pending_confirm");
   // 带问题（文案超限、账号没登录）的平台稿不能确认：问题由后端现算（blockers），页面只展示（ACC-confirm-fb-02/05/06）。
   const blocked = (p) => (p?.blockers ?? []).length > 0;
@@ -557,22 +574,19 @@ window.VKPanel = function createPanel(state) {
       document.querySelector(`[data-edf="p"][data-id="${CSS.escape(d.arg)}"][data-f="${CSS.escape(f)}"]`)?.focus();
       return;
     }
-    if (d.ed === "mode") {
-      const cur = ctx?.current();
-      if (cur?.cut) { state.mode.set(cur.cut.id, d.arg === "now" ? "now" : "at"); redraw(); }
-      return;
-    }
     if (d.ed === "confirm") {
       const cur = ctx?.current();
       if (!cur?.cut) return;
-      const mode = state.mode.get(cur.cut.id) === "now" ? "now" : "scheduled";
+      // 两个按钮各自就是一次确认：「现在发」立刻开始，「按时间发」按各行的时间（ACC-confirm-fb-07）。
+      const mode = d.arg === "now" ? "now" : "scheduled";
       ctx.act(async () => {
         const res = await VK.approveCut(cur.cut.id, mode);
         const held = res.held ?? [];
         // 暂停期间确认：不说「现在开始发」，说其中几条等位置处理完再发（ACC-v3-egress-05）。
         const waitN = pausedOf(batchOf(cur.cut)).length;
         const skippedBlocked = res.blocked ?? [];
-        if (held.length) window.VKShell?.toast(held.map((h) => `${pfName(h.platform)} 现在发不了：${h.reason}`).join("；"));
+        // 提示条只是提醒；原因同时留在被挡住的那一行上，刷新后还在（ACC-confirm-fb-08）。
+        if (held.length) window.VKShell?.toast(held.map((h) => `${pfName(h.platform)} ${mode === "now" ? "现在发不了" : "不能按这个时间发"}：${h.reason}`).join("；"));
         else if (skippedBlocked.length) window.VKShell?.toast(`已确认，${skippedBlocked.map((b) => `${pfName(b.platform)}${b.reason}，没带上`).join("；")}`);
         else if (waitN) window.VKShell?.toast(`已确认，其中 ${waitN} 条等位置处理完再发`);
         else if (mode === "now") window.VKShell?.toast("已确认，现在开始发");
@@ -620,6 +634,18 @@ window.VKPanel = function createPanel(state) {
     document.addEventListener("click", (e) => {
       const el = e.target.closest?.("[data-ed]");
       if (el) editClick(el);
+      // 「按这个时间发」：把这一条的时间改成最近能发的，再按时间确认（ACC-confirm-fb-08）。
+      const slot = e.target.closest?.("[data-slot-at]");
+      if (slot && ctx) {
+        const at = Number(slot.dataset.slotAt);
+        const id = slot.dataset.pub;
+        slot.disabled = true;
+        ctx.act(async () => {
+          await VK.editPublish(id, { at });
+          await VK.approvePublish(id);
+        }, "已按这个时间确认", { advance: true });
+        return;
+      }
       // 「补上」：调已有的 plan apply，只建缺的；成功后重新读，这一行变成平台稿行（ACC-confirm-fb-04）。
       const miss = e.target.closest?.("[data-miss]");
       if (miss && ctx) {
@@ -659,7 +685,6 @@ window.VKPanel = function createPanel(state) {
     // 页面重画后把底栏和各处提示补上（重画只出骨架）。
     new MutationObserver(() => { if (state.ed && root() && !root().dataset.synced) { root().dataset.synced = "1"; sync(); } }).observe(document.documentElement, { childList: true, subtree: true });
   }
-  state.mode = state.mode ?? new Map();
   state.ed = state.ed ?? null;
   bindEdit();
 
@@ -676,8 +701,6 @@ window.VKPanel = function createPanel(state) {
     const confirmed = cut.publishes.filter((p) => p.state === "queued").length;
     const confirmedAt = cut.publishes.filter((p) => p.state === "queued" && !sendingNow(p)).length;
     const anyOpen = pending(cut).length > 0;
-    // 现在发还是预约发：只在这里整批选（ACC-v3-time-08），所以不存在一批里有的现在发、有的按时间发。
-    const mode = state.mode.get(cut.id) === "now" ? "now" : "at";
     const editable = editableOf(cut);
 
     const rows = rest.map((p) => {
@@ -686,16 +709,17 @@ window.VKPanel = function createPanel(state) {
       const name = pfName(p.platform);
       const bad = ["failed", "blocked", "expired"].includes(p.state);
       const late = p.shifted && p.state === "pending_confirm" ? `<span class="sub"> · 原定${esc(when(p.originalAt).text)}，已顺延</span>` : "";
-      // 底栏选了「现在发」：还没确认的整批时间列都写「现在发」，切回「预约发」恢复时间（ACC-v3-fid-11）。
-      const nowCol = sendingNow(p) || (mode === "now" && batch.includes(p));
+      const nowCol = sendingNow(p);
       const stopped = pausedPf.has(p.platform) && ["pending_confirm", "queued"].includes(p.state);
       const tm = stopped ? "暂停中" : nowCol ? "现在发" : w.text;
       const probs = p.state === "pending_confirm" && blocked(p);
       // 带问题的行：时间格换成问题和动作，不再显示时间（ACC-confirm-fb-05）。
       const timeCell = probs
         ? `<span class="tm pbk" role="alert">${blockerHtml(p)}</span>`
-        : `<span class="tm${!nowCol && p.scheduledAt == null && !isPub ? " unset" : ""}">${esc(tm)}</span>`;
-      return `<div class="prow ${p.state === "skipped" ? "off" : ""} ${bad || probs ? "bad" : ""}">${pfBadge(p.platform, bad || probs ? "err" : ["published", "published_limited"].includes(p.state) ? "" : "off")}` +
+        : nowBlocked(p)
+          ? `<span class="tm pbk" role="alert">${nowBlockHtml(p)}</span>`
+          : `<span class="tm${!nowCol && p.scheduledAt == null && !isPub ? " unset" : ""}">${esc(tm)}</span>`;
+      return `<div class="prow ${p.state === "skipped" ? "off" : ""} ${bad || probs || nowBlocked(p) ? "bad" : ""}">${pfBadge(p.platform, bad || probs || nowBlocked(p) ? "err" : ["published", "published_limited"].includes(p.state) ? "" : "off")}` +
         `<span class="nm">${esc(name)}</span>` +
         `<button class="ti tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}" title="${esc(p.title)}">${esc(p.title)}${late}</button>` +
         `${timeCell}${rowState(p)}${isOpen(p.id) ? detHtml(p) : ""}</div>`;
@@ -722,7 +746,7 @@ window.VKPanel = function createPanel(state) {
       const editBtn = isEditable(p)
         ? `<button class="link" type="button" style="margin-left:auto" data-ed="start" data-arg="${esc(p.id)}" aria-label="改小红书的内容或时间">改</button>` : "";
       const late = p.shifted && p.state === "pending_confirm" ? ` · 原定${esc(when(p.originalAt).text)}，已顺延` : "";
-      const probNote = p.state === "pending_confirm" && blocked(p) ? `<div class="pbk" role="alert">${blockerHtml(p)}</div>` : "";
+      const probNote = p.state === "pending_confirm" && blocked(p) ? `<div class="pbk" role="alert">${blockerHtml(p)}</div>` : nowBlocked(p) ? `<div class="pbk" role="alert">${nowBlockHtml(p)}</div>` : "";
       const head = `<div class="ti">${esc(p.title)}</div>${probNote}<div class="sub${p.scheduledAt == null && !held ? " unset" : ""}">${held ? "暂停中 · 出口位置变了，等位置处理完再发" : p.scheduledAt == null ? "还没定时间" : esc(w.text) + " 发"}${late}</div>` +
         `<button class="tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}">${isOpen(p.id) ? "收起正文和话题" : "看正文和话题"}</button>${isOpen(p.id) ? detHtml(p) : ""}`;
       return `<div class="solo"><div class="sh">${pfBadge("xiaohongshu")}小红书 · 每条都要你单独确认${editBtn}</div>${head}${acts}</div>`;
@@ -737,12 +761,13 @@ window.VKPanel = function createPanel(state) {
       const b = p.blockers[0];
       return b.code === "copy_too_long" ? `${pfName(p.platform)}还要${b.field === "title" ? "改短标题" : b.field === "tags" ? "改话题" : "改短正文"}，改好后单独确认` : `${b.message}，${b.nextStep}后再确认`;
     }).join("；") : "";
+    // 底栏：这支先不发（链接）、按时间发（次按钮）、现在发这 N 条（主按钮）。一条时不带条数（ACC-confirm-fb-07）。
+    const nowText = batch.length === 1 ? "现在发" : `现在发这 ${batch.length} 条`;
     const foot = (batch.length || blockedBatchOf(cut).length)
-      ? `<div class="cfoot">${heldNote ? `<span class="hint pbk-note" role="status">${esc(heldNote)}</span>` : ""}<span class="hint">${stopNote ? esc(stopNote) : mode === "now" ? "确认后马上开始发。" : "确认之后才会排进发布；没确认的到时间也不会发。"}</span>` +
+      ? `<div class="cfoot">${heldNote ? `<span class="hint pbk-note" role="status">${esc(heldNote)}</span>` : ""}<span class="hint">${stopNote ? esc(stopNote) : "「现在发」确认后马上开始发；「按时间发」确认之后才排进发布，没确认的到时间也不会发。"}</span>` +
         `<button class="link" type="button" data-skip="${esc(cut.id)}">${one ? "先不发" : "这支先不发"}</button>` +
-        `<span class="seg" role="group" aria-label="什么时候发"><button type="button" data-ed="mode" data-arg="at" aria-pressed="${mode === "at"}">预约发</button>` +
-        `<button type="button" data-ed="mode" data-arg="now" aria-pressed="${mode === "now"}">现在发</button></span>` +
-        `<button class="btn pri lg" type="button" data-ed="confirm"${batch.length ? "" : " disabled"}>确认这 ${batch.length} 条，${mode === "now" ? "现在发" : "按时间发"}</button></div>`
+        `<button class="btn" type="button" data-ed="confirm" data-arg="scheduled"${batch.length ? "" : " disabled"}>按时间发</button>` +
+        `<button class="btn pri lg" type="button" data-ed="confirm" data-arg="now"${batch.length ? "" : " disabled"}>${nowText}</button></div>`
       : allSkipped
         ? `<div class="cfoot"><div class="done-note">这支先不发。以后可以在作品里再确认。</div></div>`
         : confirmed

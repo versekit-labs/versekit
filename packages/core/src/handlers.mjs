@@ -981,13 +981,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const today = overview.buildToday({ groupId });
       // 等确认的平台稿带 blockers、成片带 missing（ACC-confirm-fb-02/04）：现算，页面只展示。
       const found = store.publishBlockers(today.awaiting.flatMap((w) => w.cuts.flatMap((c) => c.publishes.map((p) => p.publishId))));
+      const slotHeld = store.slotBlocks(Object.keys(found));
       return {
         ...today,
         awaiting: today.awaiting.map((w) => ({
           ...w,
           cuts: w.cuts.map((c) => ({
             ...c,
-            publishes: c.publishes.map((p) => ({ ...p, blockers: found[p.publishId] ?? [] })),
+            publishes: c.publishes.map((p) => ({ ...p, blockers: found[p.publishId] ?? [], ...(slotHeld[p.publishId] ? { nowBlock: slotHeld[p.publishId] } : {}) })),
             missing: c.cutId ? missingFor(c.cutId, groupId) : [],
           })),
         })),
