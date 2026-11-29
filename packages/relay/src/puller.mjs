@@ -1,37 +1,87 @@
-// 发布机一侧的一轮拉取：列出待投递 → 下载（可续传）→ 核对 sha256 → 交给 ingest 入库 → 回报中转。
+// 发布机一侧的一轮拉取：列出待投递 → 复用或下载文件 → 核对 sha256 → 入库 → 回报中转。
 //
 // 本文件不碰数据库：入库和「这个投递是否已入库」都由调用方注入（core 的 handlers 接 work.add + plan.apply，
 // 状态记在 core 的 meta 表里），所以重复拉取、服务重启都不会重复入库。
 
-import { join } from "node:path";
-import { existsSync, linkSync } from "node:fs";
-import { downloadBlob, listDeliveries, reportState, RelayError } from "./client.mjs";
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { constants } from "node:fs";
+import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { downloadBlob, hashFile, listDeliveries, reportState, RelayError } from "./client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, deliveryFileKey, deliveryFiles, deliveryTitle, isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 
 const safeName = (n) => String(n).replace(/[\\/]/g, "_").replace(/^\.+/, "_") || "file";
 const PROGRESS_REPORT_MS = 5000;
+const deliveryId = /^dl_[0-9a-f]{12,32}$/;
+
+async function entries(dir) {
+  return readdir(dir, { withFileTypes: true }).catch(() => []);
+}
+
+async function* inboxFiles(inboxDir, sha) {
+  for (const entry of await entries(inboxDir)) {
+    if (!entry.isDirectory() || !deliveryId.test(entry.name)) continue;
+    // Legacy deliveries stored files below a 12-character hash prefix.
+    for (const key of [sha, sha.slice(0, 12)]) {
+      const dir = join(inboxDir, entry.name, key);
+      for (const file of await entries(dir)) {
+        if (file.isFile()) yield join(dir, file.name);
+      }
+    }
+  }
+}
+
+async function isMatchingFile(path, size) {
+  const info = await stat(path).catch(() => null);
+  return info?.isFile() && info.size === size;
+}
+
+async function reuseFile(dest, sha, size, candidates) {
+  if (await isMatchingFile(dest, size) && await hashFile(dest).catch(() => null) === sha) return true;
+  const tried = new Set([dest]);
+  for await (const source of candidates) {
+    if (tried.has(source)) continue;
+    tried.add(source);
+    if (!await isMatchingFile(source, size)) continue;
+    const temporary = join(dirname(dest), `.reuse-${randomUUID()}`);
+    try {
+      await mkdir(dirname(dest), { recursive: true });
+      // Verify the copy so the new delivery has its own verified snapshot of the source.
+      await copyFile(source, temporary, constants.COPYFILE_FICLONE);
+      if (!await isMatchingFile(temporary, size) || await hashFile(temporary) !== sha) continue;
+      await rename(temporary, dest);
+      return true;
+    } catch {
+      // A missing, changed or unreadable local file is a cache miss.
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {});
+    }
+  }
+  return false;
+}
 
 /**
  * deps:
  *   inboxDir                下载目录（每个投递一个子目录）
+ *   localFiles(delivery)    当前作品使用的素材路径（由 core 查找）
  *   getRecord(id)           本机记着的这个投递的结果：{ state: "ingested"|"failed", ... } 或 null
  *   ingest(delivery, paths) 入库；paths = { <sha256>: 本地绝对路径 }；不合格就抛带人话的错
  *   record(id, rec)         记下结果
  *   onProgress(p)           { id, name, title, received, total } 或 null（没有在下载的）
  *   onEvent(e)              这一轮的进展（ACC-relay-06）：round{total} / begin{index,total,id,title,size} / ingested / failed / pending
  */
-export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
+export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, localFiles = () => [], onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
   const out = { seen: 0, ingested: [], failed: [], skipped: [], pending: [] };
   const deliveries = await listDeliveries({ url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, groupSnapshot });
   out.seen = deliveries.length;
 
-  const wellFormed = (d) => /^dl_[0-9a-f]{12,32}$/.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
+  const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
   const todo = deliveries.filter((d) => wellFormed(d) && !["ingested", "failed"].includes(getRecord(d.id)?.state));
   onEvent({ type: "round", total: todo.length });
 
   for (const d of deliveries) {
     // 中转是外部输入：id 和 sha 要长得对，才拿来拼本地路径。
-    if (!/^dl_[0-9a-f]{12,32}$/.test(d?.id ?? "") || !Array.isArray(d.blobs) || d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size))) {
+    if (!wellFormed(d)) {
       log("[relay] 跳过一条格式不对的投递");
       continue;
     }
@@ -54,9 +104,9 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
     let current = null;
     let completedBytes = 0;
     let measuredBytes = 0;
-    const started = performance.now();
+    let started;
     const speed = () => Math.round(measuredBytes * 1000 / Math.max(1, performance.now() - started));
-    let lastProgressAt = started;
+    let lastProgressAt;
     let reporting = null;
     const progressReport = (received) => {
       if (reporting) return;
@@ -72,22 +122,31 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       const versioned = isVersionedDelivery(d.manifest);
       if (versioned) validateDeliveryEnvelope(d);
       const files = versioned ? deliveryFiles(d.manifest) : d.blobs;
-      progressReport(0);
+      const workFiles = new Set(localFiles(d));
+      async function* candidates(sha) {
+        yield* workFiles;
+        yield* inboxFiles(inboxDir, sha);
+      }
+      const downloads = new Map();
       for (const b of files) {
         current = b;
         const sha = b.sha256.toLowerCase();
         const dest = join(inboxDir, d.id, versioned ? sha : sha.slice(0, 12), versioned ? b.name : safeName(b.name));
-        if (versioned) {
-          // One verified download per hash. Keep each declared basename for extension inference.
-          const prior = paths[sha];
-          paths[deliveryFileKey(b)] = dest;
-          if (prior) {
-            if (!existsSync(dest)) linkSync(prior, dest);
-            continue;
-          }
+        if (versioned) paths[deliveryFileKey(b)] = dest;
+        const prior = downloads.get(sha);
+        if (prior) {
+          prior.destinations.add(dest);
+          continue;
         }
+        const reused = await reuseFile(dest, sha, b.size, candidates(sha));
+        if (reused) completedBytes += b.size;
+        downloads.set(sha, { b, reused, destinations: new Set([dest]) });
+      }
+      for (const [sha, { b, reused, destinations }] of downloads) {
+        current = b;
+        const [dest, ...aliases] = destinations;
         let previous = null;
-        await downloadBlob({
+        if (!reused) await downloadBlob({
           url,
           token,
           sha256: sha,
@@ -96,14 +155,25 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
           retries,
           backoffMs,
           onProgress: (received, total) => {
+            if (started == null) started = performance.now();
             if (previous != null) measuredBytes += Math.max(0, received - previous);
             previous = received;
             onProgress({ id: d.id, name: b.name, title, received, total });
-            if (performance.now() - lastProgressAt >= PROGRESS_REPORT_MS) progressReport(completedBytes + received);
+            if (lastProgressAt == null || performance.now() - lastProgressAt >= PROGRESS_REPORT_MS) progressReport(completedBytes + received);
           },
         });
+        // Each declared basename is needed for extension inference.
+        for (const alias of aliases) {
+          const temporary = join(dirname(alias), `.reuse-${randomUUID()}`);
+          try {
+            await link(dest, temporary);
+            await rename(temporary, alias);
+          } finally {
+            await rm(temporary, { force: true });
+          }
+        }
         paths[sha] = dest;
-        completedBytes += b.size;
+        if (!reused) completedBytes += b.size;
       }
     } catch (err) {
       onProgress(null);
@@ -116,7 +186,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       else {
         // 网络问题不是投递的错：留着，下一轮接着下。
         await reporting;
-        await report({ state: "downloading", progress: null }).catch((reportError) => {
+        if (started != null || d.progress) await report({ state: "downloading", progress: null }).catch((reportError) => {
           if (reportError.status !== 400) log(`[relay] 回报 ${d.id} 下载中断失败：${reportError.message}`);
         });
         log(`[relay] 投递 ${d.id} 这一轮没下完：${err.message}`);
@@ -129,8 +199,12 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
     await reporting;
 
     if (!failure) {
-      const downloadBytesPerSecond = performance.now() - started >= 100 ? speed() : undefined;
-      await report({ state: "downloaded", downloadBytesPerSecond }).catch((err) => log(`[relay] 回报 ${d.id} 已下载失败：${err.message}`));
+      if (started != null) {
+        const downloadBytesPerSecond = performance.now() - started >= 100 ? speed() : undefined;
+        await report({ state: "downloaded", downloadBytesPerSecond }).catch((err) => log(`[relay] 回报 ${d.id} 已下载失败：${err.message}`));
+      } else if (d.progress) {
+        await report({ state: "downloading", progress: null }).catch((err) => log(`[relay] 清除 ${d.id} 上次下载进度失败：${err.message}`));
+      }
       try {
         const res = await ingest(d, paths);
         record(d.id, { state: "ingested", at: Date.now(), title, ...(res ?? {}) });

@@ -84,7 +84,7 @@ test("ACC-v3-fid-10 push 到中转再由发布机拉下来，封面还在，/api
   await maker["relay.connect"]({ url, token: "push-x", push: true });
   const m = manifest("m.json", doc("中转带封面", { cover: "cover.png" }));
   const pushed = await maker["work.push"]({ manifest: m, group: "主号组" });
-  assert.equal(pushed.files, 2, "成片和封面各一个文件");
+  assert.equal(pushed.files.length, 2, "成片和封面各一个文件");
   assert.equal(store.listWorks().length >= 0, true);
 
   as(PUBLISHER);
