@@ -13,6 +13,9 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-"));
 
 const core = await import("../../core/src/index.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
+const { buildHandlers } = await import("../../core/src/adapters.mjs");
+const { validateAdapter } = await import("../../core/src/contract.mjs");
+const { showWork } = await import("../../core/src/store.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 
 const db = () => core.open();
@@ -28,6 +31,8 @@ function fakeBiliup() {
 const args = process.argv.slice(2);
 const mode = process.env.STYLE || "ok";
 if (mode === "auth") { console.error("请先登录：cookie 已失效"); process.exit(1); }
+if (mode === "cover" && args.includes("--cover")) { console.error("Error: cover_up error"); process.exit(1); }
+if (mode === "submit" && args.includes("upload")) { console.error("Error: 投稿结果未知"); process.exit(1); }
 if (mode === "nobv" && args.includes("list")) { console.log("BV1xx411c7mD  固定标题"); process.exit(0); }
 if (mode === "nobv") { console.log("上传完成"); process.exit(0); }
 if (args.includes("list")) { console.log("BV1zz411c7mE  标题"); process.exit(0); }
@@ -120,6 +125,64 @@ test("dry-run 不触碰平台状态，也不调用 biliup", async () => {
   const res = await adapter.publish({ publishId, dryRun: true });
   assert.equal(res.dryRun, true);
   assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "queued");
+});
+
+test("ACC-cover-01 带版本封面的投稿传绝对路径，平台专属值优先", async () => {
+  const { publishId } = seed();
+  const cover = join(process.env.HIFABU_HOME, "version.png");
+  const platformCover = join(process.env.HIFABU_HOME, "bilibili.png");
+  const overrideCover = join(process.env.HIFABU_HOME, "override.png");
+  for (const file of [cover, platformCover, overrideCover]) writeFileSync(file, "cover");
+  const setMeta = (meta) => db().prepare("UPDATE cut_version SET meta_json = ? WHERE id = (SELECT version_id FROM publish WHERE id = ?)").run(JSON.stringify(meta), publishId);
+  const planned = async () => {
+    const { args } = await adapter.publish({ publishId, dryRun: true });
+    assert.ok(args.includes("--cover"));
+    return args[args.indexOf("--cover") + 1];
+  };
+  setMeta({ cover });
+  assert.equal(await planned(), cover);
+  setMeta({ cover, bilibili: { cover: platformCover } });
+  assert.equal(await planned(), platformCover);
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ cover: overrideCover }), publishId);
+  assert.equal(await planned(), overrideCover);
+});
+
+test("ACC-cover-01 封面文件缺失仍发布成功，发布记录关联封面警告且无发布错误", async () => {
+  const { publishId } = seed();
+  db().prepare("UPDATE cut_version SET meta_json = ? WHERE id = (SELECT version_id FROM publish WHERE id = ?)")
+    .run(JSON.stringify({ cover: join(process.env.HIFABU_HOME, "missing.png") }), publishId);
+  const preview = await adapter.publish({ publishId, dryRun: true });
+  assert.ok(!preview.args.includes("--cover"));
+  assert.match(preview.notes[0], /封面没设上.*文件不存在/);
+
+  await buildHandlers([validateAdapter(adapter, "adapter-bilibili")]).publish({ id: "run_cover", target_id: publishId });
+  const stored = db().prepare("SELECT work_id, state, error_code, error_message FROM publish WHERE id = ?").get(publishId);
+  assert.equal(stored.state, "published");
+  assert.equal(stored.error_code, null);
+  assert.equal(stored.error_message, null);
+  const { payload_json } = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_not_set'").get(publishId);
+  const { message } = JSON.parse(payload_json);
+  assert.match(message, /封面没设上.*文件不存在/);
+  const work = showWork(stored.work_id);
+  assert.equal(work.status.key, "done");
+  const [view] = work.cuts[0].publishes;
+  assert.equal(view.error, null);
+  assert.equal(view.coverWarning.message, message);
+  assert.ok(view.coverWarning.at > 0);
+});
+
+test("ACC-cover-01 投稿组件只有确认卡在传封面时才改用平台默认封面", async () => {
+  const { publishId } = seed();
+  const cover = join(process.env.HIFABU_HOME, "rejected-cover.png");
+  writeFileSync(cover, "cover");
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ cover }), publishId);
+  process.env.STYLE = "cover";
+  const result = await adapter.publish({ publishId });
+  assert.equal(result.state, "published");
+  assert.match(result.notes[0], /封面没设上.*上传封面失败/);
+
+  process.env.STYLE = "submit";
+  await assert.rejects(adapter.publish({ publishId }), /投稿结果未知/);
 });
 
 test("ACC-v2-confirm-07：上传的是平台稿自己那个语言版本的文件，不是作品表里的第一支成片", async () => {

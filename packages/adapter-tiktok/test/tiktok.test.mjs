@@ -2,7 +2,7 @@
 // 不启动 Chrome、不联网；真的页面行为由人工环境里的契约测试兜底（docs/BLUEPRINT §5.2）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,8 @@ const {
 } = await import("../src/index.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { AdapterError, ERROR_CODES } = await import("../../core/src/errors.mjs");
+const core = await import("../../core/src/index.mjs");
+const { attachVersion } = await import("../../core/test/fixtures/attach-version.mjs");
 
 const HERE = fileURLToPath(new URL("../src/index.mjs", import.meta.url));
 
@@ -66,6 +68,73 @@ test("planPost 从 work/meta 取默认值，标题在前、正文在后", () => 
     visibility: "public",
     cover: "/tmp/tiktok-cover.png",
   });
+});
+
+test("ACC-cover-01 TikTok 网页版用版本封面，上传失败或文件缺失时仍发布", async () => {
+  core.migrate();
+  const db = core.open();
+  const now = Date.now();
+  const asset = join(process.env.HIFABU_HOME, "clip.mp4");
+  const cover = join(process.env.HIFABU_HOME, "cover.jpg");
+  writeFileSync(asset, "video");
+  writeFileSync(cover, "cover");
+  db.prepare("INSERT INTO account (id,platform,handle,created_at) VALUES ('a_cover','tiktok','@cover',?)").run(now);
+  db.prepare("INSERT INTO work (id,title,asset_path,created_at) VALUES ('w_cover','封面测试',?,?)").run(asset, now);
+  db.prepare("INSERT INTO publish (id,work_id,account_id,state,created_at,updated_at) VALUES ('p_cover','w_cover','a_cover','queued',?,?)").run(now, now);
+  attachVersion(db, "p_cover");
+  const setCover = (file) => db.prepare("UPDATE cut_version SET meta_json = ? WHERE id = (SELECT version_id FROM publish WHERE id = 'p_cover')").run(json({ cover: file }));
+  setCover(cover);
+  const publishId = "p_cover";
+  assert.equal((await adapter.publish({ publishId, dryRun: true })).cover, cover);
+  for (const scenario of ["ok", "missing", "rejected"]) {
+    setCover(scenario === "missing" ? `${cover}.missing` : cover);
+    const uploads = [];
+    const clicks = [];
+    let modalOpen = false;
+    let caption = "";
+    const tab = {
+      async goto() {},
+      async send() {},
+      async waitFor(fn, args, { what }) {
+        if (what === "TikTok Studio 上传页") return "form";
+        if (what === "主页上的新视频") return ["https://www.tiktok.com/@cover/video/123456789"];
+        if (what.includes("编辑框")) assert.equal(modalOpen, false);
+        return true;
+      },
+      async upload(expr, files) {
+        uploads.push(...files);
+        if (scenario === "rejected" && expr.includes("image")) throw new Error("图片上传被拒");
+      },
+      async point(fn, labels) {
+        if (labels?.[0] === "显示更多") return null;
+        return labels?.[0] ?? "描述";
+      },
+      async click(label) {
+        clicks.push(label);
+        if (label === "编辑封面") modalOpen = true;
+        if (label === "保存" || label === "取消") modalOpen = false;
+        if (label === "发布") assert.equal(modalOpen, false);
+      },
+      async clear() { caption = ""; },
+      async type(value) { caption += value; },
+      async key() {},
+      async eval(fn) {
+        if (fn.name === "editorText") return caption;
+        if (fn.name === "currentVisibility") return "Everyone";
+        if (fn.name === "coverPreview") return "default.jpg";
+        if (fn.name === "coverSaveGone") return !modalOpen;
+        if (fn.name === "uploadFormState") return "form";
+        return true;
+      },
+    };
+    const result = await adapter.publish({ publishId, tab });
+    assert.equal(result.state, "published");
+    assert.deepEqual(uploads, scenario === "missing" ? [asset] : [asset, cover]);
+    assert.equal(clicks.filter((label) => label === "发布").length, 1);
+    if (scenario === "ok") assert.equal(result.notes, undefined);
+    else assert.match(result.notes[0], scenario === "missing" ? /封面没设上.*文件不存在/ : /封面没设上.*图片上传被拒/);
+    if (scenario === "rejected") assert.ok(clicks.includes("取消"));
+  }
 });
 
 test("overrides 压过 work/meta：标题、正文、话题、可见性、封面都按本条发布走", () => {

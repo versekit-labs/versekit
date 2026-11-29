@@ -50,6 +50,7 @@ export function normaliseTopics(raw) {
 export function planDraft(copy) {
   const meta = parseMeta(copy?.metaJson);
   const douyin = meta.douyin && typeof meta.douyin === "object" ? meta.douyin : {};
+  const overrides = parseMeta(copy?.overridesJson);
   const title = asText(copy?.title);
   const body = asText(copy?.body);
   const { topics, dropped } = normaliseTopics(copy?.tags ?? meta.tags ?? []);
@@ -63,7 +64,7 @@ export function planDraft(copy) {
     throw new AdapterError("asset_invalid", `抖音文案（标题、正文、话题合计）最多 ${MAX_COMBINED_CHARS} 字，现在是 ${combined} 字：改短后重试；没有开浏览器`);
   }
 
-  return { title, body, topics, droppedTopics: dropped, cover: asText(douyin.cover ?? meta.cover) || null };
+  return { title, body, topics, droppedTopics: dropped, cover: asText(overrides.cover ?? overrides.douyin?.cover ?? douyin.cover ?? meta.cover) || null };
 }
 
 /** 素材文件校验：存在、是文件、扩展名对。返回绝对路径。 */

@@ -30,7 +30,9 @@ export class El {
   }
   add(k) { k.parent = this; this.children.push(k); return k; }
   get shown() { return !this.hidden && (!this.parent || this.parent.shown); }
+  get parentElement() { return this.parent; }
   get offsetParent() { return this.shown ? (this.parent ?? this) : null; }
+  getAttribute(name) { return this.attrs[name] ?? null; }
   get innerText() {
     if (this.tag === "input") return "";
     if (!this.children.length) return this.text;
@@ -172,7 +174,7 @@ export class ChannelsMock {
       const edit = el("div", { class: "edit-btn" }, [leaf("lbl", "编辑", "span")]);
       edit.onclick = () => this.onEdit(i);
       card.add(edit);
-      if (this.covers[i]) card.add(leaf("cover-done", "已设置封面"));
+      if (this.covers[i]) card.add(el("img", { src: this.covers[i] }));
       card.hidden = i >= shown; // 9:16 的成片只有一张卡片；另一张留在 DOM 里，看不见
       body.add(card);
     }

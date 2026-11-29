@@ -49,7 +49,10 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     log(`goto ${u.pathname}`);
     site.path = mode() === "login" && u.pathname !== PATH.login ? PATH.login : u.pathname;
     if (site.path === PATH.manage) site.draftsOpen = false;
-    if (site.path === PATH.upload) site.form = { title: "", desc: "", coverSrc: "", selected: false, focus: null };
+    if (site.path === PATH.upload) {
+      site.form = { title: "", desc: "", coverSrc: "", selected: false, focus: null };
+      site.modal = null;
+    }
   };
 
   const riskHere = () => {
@@ -139,7 +142,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     },
     confirm: () => {
       log("confirm");
-      if (site.faults.coverNeverCloses) site.modal = null;
+      if (site.faults.coverNeverCloses && !site.faults.coverNeverDismisses) site.modal = null;
     },
     recommend: () => {
       log("recommend cover");

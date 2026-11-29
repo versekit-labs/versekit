@@ -51,10 +51,10 @@ function setup({ faults = {}, mode = "auto", title = "离线模拟页：AI 剪�
   const cut = `cut_dy_${n}`;
   const ver = `ver_dy_${n}`;
   const pub = `pub_dy_${n}`;
-  const meta = { title, description: body, tags, ...(cover ? { cover } : {}) };
+  const meta = { title, description: body, tags };
   db.prepare("INSERT INTO work (id, title, asset_path, meta_json, created_at) VALUES (?,?,?,?,?)").run(work, title, ASSET, JSON.stringify(meta), t);
   db.prepare("INSERT INTO cut (id, work_id, title, position, created_at) VALUES (?,?,?,0,?)").run(cut, work, title, t);
-  db.prepare("INSERT INTO cut_version (id, cut_id, language, asset_path, created_at) VALUES (?,?, 'default', ?, ?)").run(ver, cut, ASSET, t);
+  db.prepare("INSERT INTO cut_version (id, cut_id, language, asset_path, created_at, meta_json) VALUES (?,?, 'default', ?, ?, ?)").run(ver, cut, ASSET, t, cover ? JSON.stringify({ cover }) : null);
   db.prepare(
     "INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, created_at, updated_at) VALUES (?,?,?,?,?,?, 'private', 'queued', ?, ?)",
   ).run(pub, work, cut, ver, acc, mode, t, t);
@@ -237,10 +237,6 @@ test("[03] 标题 + 正文 + 话题合计超 1000 字、没有标题、文件不
   writeFileSync(join(HOME, "a.txt"), "x");
   await rejects(s.adapter.publish({ ...s.input(), asset: join(HOME, "a.txt") }), "asset_invalid");
   assert.equal(s.sim.site.opened, 0);
-
-  const badCover = setup({ cover: join(HOME, "没有这个封面.png") });
-  await rejects(badCover.adapter.publish(badCover.input()), "asset_invalid");
-  assert.equal(badCover.sim.site.opened, 0);
 });
 
 test("[03] 话题来自平台稿、逐个输入并回读；超过 5 个的不填，写进 notes 而不是悄悄丢", async () => {
@@ -304,16 +300,24 @@ test("[03] 封面：入库封面有就用；没有就不碰封面，页面要求
   assert.ok(hasShot(err));
 });
 
-test("[03] 封面弹窗打不开 / 点完成关不掉 / 入口找不到 → flaky_ui + 截图（不带着浮层往下点）", async () => {
-  const noEntry = setup({ cover: COVER, faults: { noCoverEntry: true } });
-  const e1 = await rejects(noEntry.adapter.publish(noEntry.input()), "flaky_ui");
-  assert.match(e1.message, /封面弹窗打不开/);
-  assert.ok(hasShot(e1));
-
-  const never = setup({ cover: COVER, faults: { coverNeverCloses: true } });
-  const e2 = await rejects(never.adapter.publish(never.input()), "flaky_ui");
-  assert.ok(hasShot(e2));
-  assert.equal(never.sim.site.drafts.length, 0);
+test("ACC-cover-01 封面文件丢失或抖音没应用封面，照常存草稿并留原因", async () => {
+  for (const [cover, faults, reason] of [
+    [join(HOME, "missing.png"), {}, /不存在/],
+    [COVER, { noCoverEntry: true, coverRequired: true }, /封面弹窗打不开/],
+    [COVER, { coverNeverCloses: true }, /页面上的封面没有变/],
+    [COVER, { coverNeverCloses: true, coverNeverDismisses: true }, /点了「完成」仍没有关闭/],
+  ]) {
+    const s = setup({ cover, faults });
+    const out = await s.adapter.publish(s.input());
+    assert.equal(out.state, "draft_pending");
+    assert.match(out.notes[0], /^封面没设上/);
+    assert.match(out.notes[0], reason);
+    assert.equal(s.sim.site.drafts.length, 1);
+    if (faults.coverNeverDismisses) assert.equal(s.sim.site.log.filter((l) => l === "click save-draft").length, 1);
+  }
+  const copy = { title: "封面优先级", metaJson: { cover: COVER, douyin: { cover: "platform.png" } }, overridesJson: { cover: "override.png" } };
+  assert.equal(planDraft(copy).cover, "override.png");
+  assert.equal(planDraft({ ...copy, overridesJson: null }).cover, "platform.png");
 });
 
 test("[03] 找不到「存草稿」按钮 / 找不到草稿箱入口 / 上传页没有文件控件 / 标题框一直不出现 → flaky_ui + 截图", async () => {

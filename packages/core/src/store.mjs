@@ -778,10 +778,13 @@ function workView(work) {
     const publishes = conn
       .prepare(
         `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message,
-                p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta
+                p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
+                a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
+                cover_event.created_at AS cover_warning_at, cover_event.payload_json AS cover_warning_payload
            FROM publish p
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
+           LEFT JOIN event cover_event ON cover_event.publish_id = p.id AND cover_event.dedupe_key = 'publish:' || p.id || ':cover_not_set'
           WHERE p.cut_id = ? OR (? = 1 AND p.cut_id IS NULL AND p.work_id = ?)
           ORDER BY p.created_at, p.id`,
       )
@@ -790,6 +793,7 @@ function workView(work) {
       .map((p) => {
         const copy = effectiveCopy({ overrides: p.overrides_json, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
+        const coverWarning = asObject(p.cover_warning_payload).message;
         return {
         id: p.id,
         platform: p.platform,
@@ -811,6 +815,7 @@ function workView(work) {
         ...(schedule.shifted ? { originalAt: schedule.originalAt, shifted: true } : {}),
         url: p.external_url,
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
+        ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
         // 现算、不入库：文案超限、账号没登录或登录过期。空数组 = 可以确认（ACC-confirm-fb-02）。

@@ -12,6 +12,7 @@
 .grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:28px;padding:22px}
 .tl{font-size:13px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px}
 .tl b{font-weight:600;white-space:nowrap}
+.tl span{overflow-wrap:anywhere}
 .tl .bad{color:var(--bad)}
 .below{margin-top:14px;display:grid;gap:14px}
 .note .acts{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
@@ -90,6 +91,7 @@
       if (PUBLISHED.has(p.state) && p.publishedAt != null) ev.push([p.publishedAt, `${name} 已发布`, false]);
       else if (p.state === "queued" && p.scheduledAt != null) ev.push([p.scheduledAt, p.scheduledAt <= Date.now() ? `${name} 已确认，正在发` : `${name} 已确认，到时间发`, false]);
       else if (PROBLEM.has(p.state)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, true]);
+      if (p.coverWarning) ev.push([p.coverWarning.at, `${name} ${p.coverWarning.message}`, false]);
     }
     return ev.sort((a, b) => a[0] - b[0]);
   }

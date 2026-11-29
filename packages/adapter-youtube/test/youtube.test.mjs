@@ -101,8 +101,8 @@ async function connectedAccount(handle = null) {
 }
 
 /** 建作品 + 平台稿；language 是成片版本的语言；youtube 是逐条平台稿参数；at 是预约时间。返回平台稿 id。 */
-function plan({ accountId }, { video = fakeMp4(5), meta = null, language = "default", youtube = null, at = null, approve = true, title = null } = {}) {
-  const work = store.upsertWork({ title: title ?? `作品 ${++n}`, cuts: [{ title: title ?? `作品 ${n}`, versions: [{ language, asset: video }] }], meta });
+function plan({ accountId }, { video = fakeMp4(5), meta = null, versionMeta = null, language = "default", youtube = null, at = null, approve = true, title = null } = {}) {
+  const work = store.upsertWork({ title: title ?? `作品 ${++n}`, cuts: [{ title: title ?? `作品 ${n}`, versions: [{ language, asset: video, meta: versionMeta }] }], meta });
   const pub = store.createPublish({ workId: work.id, accountId });
   if (youtube) db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ youtube }), pub.id);
   if (at != null) db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(at, pub.id);
@@ -509,7 +509,7 @@ test("视频已在 YouTube 上后，缩略图、字幕、播放列表失败只�
   assert.equal(inserts(), 1, "不重传视频");
   const ev = events(id, "publish.needs_followup").find((e) => e.payload.kind === "notes");
   assert.ok(ev, "没做成的步骤不静默：留事件");
-  assert.match(ev.payload.hint, /缩略图失败/);
+  assert.match(events(id, "publish.cover_not_set")[0]?.payload.message, /封面没设上.*缩略图失败/);
   assert.match(ev.payload.hint, /字幕失败/);
   assert.match(ev.payload.hint, /没有加入播放列表.*不存在的列表/);
   assert.equal(calls("/youtube/v3/playlistItems").length, 0, "找不到播放列表不新建、不乱加");
@@ -520,13 +520,31 @@ test("尽力而为的步骤成功时：按名字找已有播放列表加入，�
   const a = await connectedAccount();
   const cover = join(mkdtempSync(join(tmpdir(), "vk-yt-cover-")), "c.jpg");
   writeFileSync(cover, Buffer.from("jpg-bytes"));
-  const id = plan(a, { meta: { cover }, youtube: { playlist: "Existing List" } });
+  const id = plan(a, { versionMeta: { cover }, youtube: { playlist: "Existing List" } });
   await drain();
   assert.equal(row(id).state, "published");
   assert.equal(mock.state.thumbnail.type, "image/jpeg");
   assert.equal(mock.state.playlistItem.snippet.playlistId, "PL_mock_1");
   assert.equal(mock.state.playlistItem.snippet.resourceId.videoId, row(id).external_id);
   assert.equal(events(id, "publish.needs_followup").length, 0);
+});
+
+test("ACC-cover-01 YouTube 平台稿封面优先；缺失时仍然发布并留事件", async () => {
+  reset();
+  const a = await connectedAccount();
+  const cover = join(mkdtempSync(join(tmpdir(), "vk-yt-cover-")), "c.jpg");
+  writeFileSync(cover, "cover");
+  const missing = `${cover}.png`;
+  const video = fakeMp4(5);
+  const id = plan(a, { video, versionMeta: { cover }, youtube: { cover: missing } });
+  const preview = await adapterModule.default.publish({ publishId: id, asset: video, dryRun: true });
+  assert.equal(preview.request.steps.thumbnail, missing);
+  await drain();
+  assert.equal(row(id).state, "published");
+  assert.equal(row(id).error_code, null);
+  assert.equal(inserts(), 1);
+  assert.match(events(id, "publish.cover_not_set")[0]?.payload.message, /封面没设上.*文件不存在/);
+  assert.equal(calls("/upload/youtube/v3/thumbnails/set").length, 0);
 });
 
 test("回读读不到 / 被 YouTube 拒绝：视频已在，绝不重传——转待人确认并留带码的事件", async () => {

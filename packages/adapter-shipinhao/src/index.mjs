@@ -14,6 +14,7 @@
 //   3. 登录只能撑一阵，掉到二维码页就是「请重新扫码」，不能报成找不到元素。
 
 import { existsSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
@@ -26,13 +27,11 @@ export { planDraft, checkShortTitle, checkDescription, shipinhaoParams } from ".
 
 const text = (v) => (v == null ? "" : String(v).trim());
 
-/** 封面：入库清单给了就用（9:16 要一张、16:9 要两张，缺了就整体用平台默认）。 */
+/** 每张封面卡片优先用对应比例的图，否则用通用封面。 */
 function coversOf(plan) {
-  const ok = (p) => (p && existsSync(p) ? p : null);
-  const profile = ok(plan.cover34);
-  const share = ok(plan.cover43);
-  if (!profile && !share) return null;
-  return { profile, share };
+  const profile = plan.cover34 ?? plan.cover;
+  const share = plan.cover43 ?? plan.cover;
+  return profile || share ? { profile: profile ? resolve(profile) : null, share: share ? resolve(share) : null } : null;
 }
 
 /** 在人确认之前就能判定的事：短标题、描述、封面文件。不开浏览器，不碰平台。 */
@@ -77,7 +76,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   // dryRun: true = 契约里的「发布前彩排」：只做本地校验，不开浏览器、不联网（check:contract 钉着这条）。
   // dryRun: "form" = 真的打开视频号助手把表单填完、读回、截图，停在「保存草稿」前一步，不保存任何东西。
-  const target = { shortTitle: plan.shortTitle, description: plan.description, location: plan.location, aiMark: plan.aiMark, file };
+  const covers = coversOf(plan);
+  const target = { shortTitle: plan.shortTitle, description: plan.description, location: plan.location, aiMark: plan.aiMark, file, ...(covers ? { cover: plan.cover, covers } : {}) };
   if (dryRun === true) return { dryRun: true, target };
 
   const accountId = fillOptions.accountId ?? accountOf(publishId);
@@ -93,10 +93,10 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       tab = await openAccount({ accountId });
       await tab.goto(CREATE);
     }
-    const result = await fillDraft(tab, { ...plan, file, covers: coversOf(plan) }, { step, dryRun: dryRun === "form", ...fillOptions });
+    const result = await fillDraft(tab, { ...plan, file, covers }, { step, dryRun: dryRun === "form", signal, ...fillOptions });
     if (result.dryRun) {
       const shot = await capture(tab, accountId, "dry-run");
-      return { dryRun: true, target, form: result.form, screenshot: shot };
+      return { dryRun: true, target, form: result.form, screenshot: shot, ...(result.notes.length ? { notes: result.notes } : {}) };
     }
     const shot = await capture(tab, accountId, "draft-saved");
     return {
@@ -107,6 +107,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       state: "draft_pending",
       note: "已送到视频号草稿箱，在手机上点发表",
       followups: [],
+      ...(result.notes.length ? { notes: result.notes } : {}),
       ...(shot ? { evidence: { screenshot: shot } } : {}),
     };
   } catch (err) {

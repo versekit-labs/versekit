@@ -9,7 +9,8 @@
 //     这里改成三条 followup：可追踪、可核实、可关闭
 
 import { execFile } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary } from "../../core/src/components.mjs";
@@ -29,6 +30,8 @@ function biliup(args, { timeout = 3600e3 } = {}) {
     execFile(binary, args, { timeout, maxBuffer: 64 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
       if (err?.code === "ENOENT") return reject(new AdapterError("component_missing", null, { cause: err }));
       if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
         err.message = `${err.message}\n${String(stdout ?? "").slice(-800)}${String(stderr ?? "").slice(-800)}`;
         return reject(err);
       }
@@ -73,14 +76,20 @@ function cookiesOf(credentialRef) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal }) {
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const { row, meta, overrides } = load(publishId, copy);
   const title = String(copy.title).slice(0, 80);
   const desc = String(overrides.desc ?? copy.body ?? "").slice(0, 2000);
   const tags = (copy.tags ?? []).map((t) => String(t).replace(/[,，]/g, " ").trim().slice(0, 20)).filter(Boolean).slice(0, 10);
   const tid = overrides.tid ?? meta.bilibili?.tid ?? 208; // 知识 · 职业职场
-  const cover = overrides.cover ?? meta.bilibili?.cover ?? null;
+  const requestedCover = overrides.cover ?? overrides.bilibili?.cover ?? meta.bilibili?.cover ?? meta.cover;
+  let cover = typeof requestedCover === "string" && requestedCover.trim() ? resolve(requestedCover.trim()) : null;
+  const notes = [];
+  if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
+    notes.push("封面没设上：封面文件不存在或不是文件");
+    cover = null;
+  }
   // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）；直接调用（dry-run、测试）时
   // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
   const asset = given ?? resolvePublishAsset(publishId).asset;
@@ -89,14 +98,25 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   const at = row.scheduled_at ? Number(row.scheduled_at) : null;
   const dtime = at && at > Date.now() + MIN_SCHEDULE_MS ? ["--dtime", String(Math.floor(at / 1000))] : [];
-  const args = ["upload", asset, "--title", title, "--desc", desc, "--tag", tags.join(","), "--tid", String(tid), "--copyright", "1", ...(cover && existsSync(cover) ? ["--cover", cover] : []), ...dtime];
+  const args = ["upload", asset, "--title", title, "--desc", desc, "--tag", tags.join(","), "--tid", String(tid), "--copyright", "1", ...dtime];
+  const coverArgs = cover ? ["--cover", cover] : [];
 
-  if (dryRun) return { dryRun: true, args, title, tags, tid };
+  if (dryRun) return { dryRun: true, args: [...args, ...coverArgs], title, tags, tid, ...(notes.length ? { notes } : {}) };
 
   try {
     cookiesOf(row.credential_ref); // 先判登录态，避免传给 biliup 一个坏文件
     await biliup(["-u", row.credential_ref, "renew"]).catch(() => {});
-    const out = await biliup(["-u", row.credential_ref, ...args]);
+    const upload = (options) => biliup(["-u", row.credential_ref, ...args, ...options]);
+    let out;
+    try {
+      out = await upload(coverArgs);
+    } catch (err) {
+      // biliup 在上传视频前先上传封面。只在错误可确定出自该步骤时再用默认封面投稿。
+      if (!cover || !/\bcover_up error\b|\/x\/vu\/web\/cover\/up\b|^\s*(?:Error:\s*)?cover: |^Error:.*(?:封面上传失败|上传封面失败|failed to upload cover)/im.test(err.stderr ?? "")) throw err;
+      signal?.throwIfAborted();
+      notes.push("封面没设上：B 站投稿组件上传封面失败");
+      out = await upload([]);
+    }
     let bvid = out.match(/BV[0-9A-Za-z]{10}/)?.[0];
     if (!bvid) {
       // 投稿成功但输出里没 BV 号：去稿件列表按标题找一次（工厂同款兜底）
@@ -113,11 +133,12 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       ...(overrides.collection ? [{ kind: "add_to_collection", hint: `创作中心：加入合集「${overrides.collection}」`, verify: "collection" }] : []),
     ];
 
-    return { id: bvid, url, visibility: "public", state: "published", followups };
+    return { id: bvid, url, visibility: "public", state: "published", followups, ...(notes.length ? { notes } : {}) };
   } catch (err) {
     if (err instanceof AdapterError) throw err;
     const message = String(err?.message ?? err);
-    throw new AdapterError(isAuthError(err) ? "auth" : "unknown", message);
+    const detail = err.stderr === undefined ? err : { message: `${err.stderr}\n${err.stdout}` };
+    throw new AdapterError(isAuthError(detail) ? "auth" : "unknown", message);
   }
 }
 

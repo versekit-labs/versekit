@@ -19,7 +19,7 @@ const { planImageNote, rejectionSentenceOf, submitAndWait, submitVerdict, NET_HO
 const db = () => core.open();
 let seq = 0;
 
-function fixture(asset) {
+function fixture(asset, versionMeta = null) {
   const k = ++seq;
   const now = Date.now();
   db().prepare("INSERT INTO work (id,title,asset_path,meta_json,created_at) VALUES (?,?,?,?,?)").run(
@@ -34,6 +34,7 @@ function fixture(asset) {
     .prepare("INSERT INTO publish (id,work_id,account_id,mode,visibility,state,created_at,updated_at) VALUES (?,?,?, 'auto','public','auto_running',?,?)")
     .run(`p${k}`, `w${k}`, `a${k}`, now, now);
   attachVersion(db(), `p${k}`);
+  if (versionMeta) db().prepare("UPDATE cut_version SET meta_json = ? WHERE id = (SELECT version_id FROM publish WHERE id = ?)").run(JSON.stringify(versionMeta), `p${k}`);
   return `p${k}`;
 }
 
@@ -126,6 +127,74 @@ test("视频 dry-run 照常返回，不改状态、不打开浏览器", async ()
   assert.equal(result.target.asset, mp4);
   assert.equal(result.target.kind, "video");
   assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "auto_running");
+});
+
+test("ACC-cover-01 小红书计划使用版本封面，平台专属值优先", async () => {
+  const dir = imageDir("video-cover-plan", ["clip.mp4", "version.jpg", "platform.jpg"]);
+  const cover = join(dir, "version.jpg");
+  const platformCover = join(dir, "platform.jpg");
+  const publishId = fixture(join(dir, "clip.mp4"), { cover });
+  const preview = () => adapter.publish({ publishId, dryRun: true });
+  assert.equal((await preview()).target.cover, cover);
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ xiaohongshu: { cover: platformCover } }), publishId);
+  assert.equal((await preview()).target.cover, platformCover);
+});
+
+test("ACC-cover-01 小红书上传并核对视频封面，缺失或没设上时仍只发布一次", async () => {
+  const dir = imageDir("video-cover-form", ["clip.mp4", "version.jpg"]);
+  const video = join(dir, "clip.mp4");
+  const cover = join(dir, "version.jpg");
+  for (const scenario of ["ok", "missing", "rejected"]) {
+    const wanted = scenario === "missing" ? join(dir, "missing.jpg") : cover;
+    const publishId = fixture(video, { cover: wanted });
+    const uploads = [];
+    const clicks = [];
+    const waits = [];
+    let title = "";
+    let field = "";
+    const tab = {
+      async goto() {},
+      async eval(expr) {
+        if (expr.includes("scrollIntoView")) {
+          if (expr.includes('"设置封面"')) field = "设置封面";
+          else if (expr.includes('"上传封面"')) field = "上传封面";
+          else if (expr.includes('"确定"')) field = "确认封面";
+          else if (expr.includes("placeholder")) field = "标题";
+          else field = "正文";
+          return [1, 1];
+        }
+        if (expr.includes("const image = area")) return "default.png";
+        if (expr.includes("?.value")) return title;
+        if (expr.includes("publish/success") || expr.includes("upload-input") || expr.includes("activeElement")) return true;
+        if (expr.includes("includes('/login')")) return false;
+        return true;
+      },
+      async waitFor(expr, args, { what }) {
+        waits.push(what);
+        if (what === "发布页显示新封面" && scenario === "rejected") throw new Error("等不到发布页显示新封面");
+        return what === "封面上传入口" ? "upload" : true;
+      },
+      async upload(expr, files) { uploads.push(...files); },
+      async click() { clicks.push(field); },
+      async type(value) { if (field === "标题") title = value; },
+      async clickInShadow(host, label) { clicks.push(label); },
+      async collectJson(match, run) {
+        await run();
+        return [{ body: { success: true, data: { id: "xhs_cover" } } }];
+      },
+    };
+    const result = await adapter.publish({ publishId, tab });
+    assert.equal(result.state, "published");
+    assert.deepEqual(uploads, scenario === "missing" ? [video] : [video, cover]);
+    assert.equal(clicks.filter((label) => label === "发布").length, 1);
+    if (scenario === "ok") {
+      assert.deepEqual(clicks.slice(0, 3), ["设置封面", "上传封面", "确认封面"]);
+      assert.ok(waits.includes("发布页显示新封面"));
+      assert.equal(result.notes, null);
+    } else {
+      assert.match(result.notes[0], scenario === "missing" ? /封面没设上.*文件不存在/ : /封面没设上.*显示新封面/);
+    }
+  }
 });
 // ---- ACC-publish-08 / 09：以发布接口响应为准；点击后判不出不可重试
 import { noteIdFromPublishResponse, findPostedNote } from "../src/index.mjs";

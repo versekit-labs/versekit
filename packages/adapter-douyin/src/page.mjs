@@ -48,6 +48,7 @@ export const T = {
   coverEdit: ["编辑封面", "选择封面", "设置封面", "Edit cover", "Select cover", "Set cover"],
   coverPortrait: ["设置竖封面", "Portrait cover"],
   coverDone: ["完成", "Done"],
+  coverCancel: ["取消", "关闭", "Cancel", "Close"],
   coverNeeded: ["请设置封面后再发布", "Please set a cover"],
   coverConfirm: ["是否确认应用此封面？", "Apply this cover?"],
   confirm: ["确定", "确认", "OK", "Confirm"],

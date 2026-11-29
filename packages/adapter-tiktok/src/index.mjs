@@ -12,7 +12,7 @@
 //   2. 话题建议列表会吃掉紧随其后的空格，所以每个 #tag 后要等 700ms 再打空格；
 //   3. 封面的「保存」在窄窗口会掉出视口，所以先把设备指标固定成 1600x1000。
 
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
@@ -32,6 +32,7 @@ export const MAX_TAG_CHARS = 50;
 const T = {
   more: ["显示更多", "Show more"],
   cover: ["编辑封面", "Edit cover"],
+  cancelCover: ["取消", "关闭", "Cancel", "Close"],
   save: ["保存", "Save"],
   everyone: ["所有人", "Everyone"],
   onlyMe: ["仅自己", "Only me", "Only you"],
@@ -148,7 +149,7 @@ function planInputs(row) {
     throw new AdapterError("unknown", `不支持的可见性：${requested}`);
   }
 
-  const rawCover = overrides.cover ?? tiktok.cover ?? null;
+  const rawCover = overrides.cover ?? overrides.tiktok?.cover ?? tiktok.cover ?? meta.cover;
   const cover = asText(rawCover) || null;
 
   const rawTags =
@@ -345,6 +346,16 @@ const editorText = () => document.querySelector(".public-DraftEditor-content")?.
 
 const coverSaveGone = (texts) => ![...document.querySelectorAll("button")].some((e) => e.offsetParent && texts.includes(e.innerText.trim()));
 
+const coverPreview = ([labels, before]) => {
+  let node = [...document.querySelectorAll("button, [role=button], span")].find((el) => el.offsetParent && labels.includes(el.innerText?.trim()));
+  for (let i = 0; node && i < 4; i++, node = node.parentElement) {
+    const image = node.querySelector("img");
+    const source = image?.currentSrc || image?.src || node.querySelector("video[poster]")?.poster || node.querySelector("[style*=background-image]")?.style.backgroundImage;
+    if (source) return typeof before === "undefined" ? source : source !== before;
+  }
+  return typeof before === "undefined" ? "" : false;
+};
+
 const onContentPage = () => /tiktokstudio\/content/.test(location.pathname);
 
 const profileVideos = () => {
@@ -452,7 +463,7 @@ async function withEvidence(tab, accountId, tag, err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal, tab: injectedTab = null } = {}) {
   requirePublishId(publishId);
   let tab = null;
   let accountId = null;
@@ -465,7 +476,12 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）；直接调用（dry-run、测试）时
     // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
     const asset = requireFile(given ?? resolvePublishAsset(publishId).asset, "成片");
-    const cover = plan.cover ? requireFile(plan.cover, "封面") : null;
+    const notes = [];
+    let cover = plan.cover ? resolve(plan.cover) : null;
+    if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
+      notes.push("封面没设上：封面文件不存在或不是文件");
+      cover = null;
+    }
     const handle = normaliseHandle(row.handle);
     const steps = [];
 
@@ -481,42 +497,77 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         },
         asset,
         cover,
+        ...(notes.length ? { notes } : {}),
         steps: ["打开 TikTok Studio 上传页", "设置 1600x1000 视口", "上传视频", "填写描述与话题", "设置封面", "设置可见性", "打开 AI 生成内容声明"],
       };
     }
 
-    tab = await openAccount({ accountId });
-    await uiStep("打开 TikTok Studio 上传页", () => tab.goto(UPLOAD_URL));
-    steps.push("打开 TikTok Studio 上传页");
+    tab = injectedTab ?? await openAccount({ accountId });
+    const startUpload = async () => {
+      await uiStep("打开 TikTok Studio 上传页", () => tab.goto(UPLOAD_URL));
+      steps.push("打开 TikTok Studio 上传页");
 
-    // 封面的「保存」在窄窗口会掉出视口，必须在所有点击之前固定视口尺寸。
-    await uiStep(
-      "设置 1600x1000 视口",
-      () => tab.send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false }),
-    );
-    steps.push("设置 1600x1000 视口");
+      // 封面的「保存」在窄窗口会掉出视口，必须在所有点击之前固定视口尺寸。
+      await uiStep(
+        "设置 1600x1000 视口",
+        () => tab.send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false }),
+      );
+      steps.push("设置 1600x1000 视口");
 
-    let where;
-    try {
-      where = await tab.waitFor(uploadFormState, [], { timeout: 60e3, what: "TikTok Studio 上传页" });
-    } catch (err) {
-      // 等不到上传控件通常就是登录态没了；这里按 auth 处理，让人去浏览器里重新登录。
-      throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
-    }
-    if (where === "login") throw new AdapterError("auth", LOGIN_DETAIL);
-
-    await uiStep("上传视频", () => tab.upload("document.querySelector('input[type=file][accept*=video]')", [asset]));
-    try {
-      await tab.waitFor(uploadFinished, [], { timeout: 20 * 60e3, every: 2000, what: "视频上传完成" });
-    } catch (err) {
-      const body = await tab.eval(pageText).catch(() => "");
-      if (/不支持|无法上传|unsupported|failed to upload/i.test(body)) {
-        throw new AdapterError("asset_invalid", `TikTok 拒收这个视频：${asset}`, { cause: err });
+      let where;
+      try {
+        where = await tab.waitFor(uploadFormState, [], { timeout: 60e3, what: "TikTok Studio 上传页" });
+      } catch (err) {
+        // 等不到上传控件通常就是登录态没了；这里按 auth 处理，让人去浏览器里重新登录。
+        throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
       }
-      throw new AdapterError("flaky_ui", "20 分钟内没有等到 TikTok 视频上传完成", { cause: err });
+      if (where === "login") throw new AdapterError("auth", LOGIN_DETAIL);
+
+      await uiStep("上传视频", () => tab.upload("document.querySelector('input[type=file][accept*=video]')", [asset]));
+      try {
+        await tab.waitFor(uploadFinished, [], { timeout: 20 * 60e3, every: 2000, what: "视频上传完成" });
+      } catch (err) {
+        const body = await tab.eval(pageText).catch(() => "");
+        if (/不支持|无法上传|unsupported|failed to upload/i.test(body)) {
+          throw new AdapterError("asset_invalid", `TikTok 拒收这个视频：${asset}`, { cause: err });
+        }
+        throw new AdapterError("flaky_ui", "20 分钟内没有等到 TikTok 视频上传完成", { cause: err });
+      }
+      await sleep(2000);
+      steps.push("上传视频");
+    };
+    await startUpload();
+
+    if (cover) {
+      try {
+        const before = await tab.eval(coverPreview, [T.cover]);
+        await clickOn(tab, findLeaf, T.cover, "编辑封面");
+        await uiStep("等待封面上传控件", () =>
+          tab.waitFor(() => Boolean(document.querySelector("input[type=file][accept*=image]")), [], { timeout: 20e3, what: "封面上传控件" }),
+        );
+        await uiStep("上传封面", () => tab.upload("document.querySelector('input[type=file][accept*=image]')", [cover]));
+        // 封面处理是平台异步转码，4 秒是过渡等待（driver-api §4 允许的动画级 sleep）。
+        await sleep(4000);
+        await clickOn(tab, findButton, T.save, "封面保存");
+        await tab.waitFor(coverSaveGone, [T.save], { timeout: 30e3, what: "封面编辑框关闭" });
+        await tab.waitFor(coverPreview, [[T.cover, before ?? ""]], { timeout: 10e3, what: "发布页显示新封面" });
+        steps.push("设置封面");
+      } catch (err) {
+        signal?.throwIfAborted();
+        if (await tab.eval(uploadFormState) === "login") throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
+        notes.push(`封面没设上：${err.message}`);
+        if (!(await tab.eval(coverSaveGone, T.save))) {
+          const cancel = await pointOrNull(tab, findDialogButton, T.cancelCover);
+          if (cancel) await tab.click(cancel);
+          else await tab.key("Escape", "Escape", 27);
+          const dismissed = await tab.waitFor(coverSaveGone, [T.save], { timeout: 10e3, what: "取消封面编辑" }).catch(() => false);
+          if (!dismissed) {
+            signal?.throwIfAborted();
+            await startUpload();
+          }
+        }
+      }
     }
-    await sleep(2000);
-    steps.push("上传视频");
 
     await clickOn(tab, () => document.querySelector(".public-DraftEditor-content"), undefined, "视频描述");
     await uiStep("清空描述框", () =>
@@ -549,21 +600,6 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       throw new AdapterError("flaky_ui", `视频描述没有填对，现在是：${String(typed).slice(0, 300)}`);
     }
     steps.push("填写标题/描述/话题");
-
-    if (cover) {
-      await clickOn(tab, findLeaf, T.cover, "编辑封面");
-      await uiStep("等待封面上传控件", () =>
-        tab.waitFor(() => Boolean(document.querySelector("input[type=file][accept*=image]")), [], { timeout: 20e3, what: "封面上传控件" }),
-      );
-      await uiStep("上传封面", () => tab.upload("document.querySelector('input[type=file][accept*=image]')", [cover]));
-      // 封面处理是平台异步转码，4 秒是过渡等待（driver-api §4 允许的动画级 sleep）。
-      await sleep(4000);
-      await clickOn(tab, findButton, T.save, "封面保存");
-      await uiStep("等待封面编辑框关闭", () =>
-        tab.waitFor(coverSaveGone, [T.save], { timeout: 30e3, what: "封面编辑框关闭" }),
-      );
-      steps.push("设置封面");
-    }
 
     const want = VISIBILITY_TEXT[plan.visibility];
     let shown = await tab.eval(currentVisibility, [ALL_VISIBILITY]);
@@ -646,11 +682,12 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       visibility: plan.visibility,
       state: policy === "private_then_public" ? "published_limited" : "published",
       ...(followups.length ? { followups } : {}),
+      ...(notes.length ? { notes } : {}),
     };
   } catch (err) {
     throw await withEvidence(tab, accountId, "tiktok-publish", err);
   } finally {
-    await tab?.close().catch(() => {});
+    if (!injectedTab) await tab?.close().catch(() => {});
   }
 }
 

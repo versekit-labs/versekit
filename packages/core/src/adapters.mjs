@@ -236,13 +236,26 @@ function recordNotice(publishId, notice) {
     .run(notice.code, notice.code, String(notice.message).slice(0, 500), Date.now(), publishId);
 }
 
-/** 视频已经发出去之后，缩略图、字幕、播放列表这类尽力而为的步骤没做成：不是失败，也不能静默——留事件。 */
+/** 发布成功时，封面、字幕、播放列表等尽力而为的步骤要单独留痕。 */
 function recordNotes(publishId, platform, notes) {
+  const isCoverNote = (note) => typeof note === "string" && note.startsWith("封面没设上：");
+  const coverNotes = notes.filter(isCoverNote);
+  const otherNotes = notes.filter((note) => !isCoverNote(note));
+  if (coverNotes.length) {
+    emit({
+      type: "publish.cover_not_set",
+      severity: "warn",
+      publishId,
+      payload: { code: "cover_not_set", platform, message: coverNotes.join("；").slice(0, 500) },
+      dedupeKey: `publish:${publishId}:cover_not_set`,
+    });
+  }
+  if (!otherNotes.length) return;
   emit({
     type: "publish.needs_followup",
     severity: "warn",
     publishId,
-    payload: { kind: "notes", platform, hint: notes.join("；").slice(0, 500) },
+    payload: { kind: "notes", platform, hint: otherNotes.join("；").slice(0, 500) },
     dedupeKey: `publish:${publishId}:notes`,
   });
 }

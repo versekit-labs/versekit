@@ -18,7 +18,7 @@
 //   made_for_kids    缺省 false
 //   playlist         按名字找已有播放列表（找不到只记 notes，不新建）；playlist_id 直接指定 id
 //   captions         { path, language, name } 字幕文件（可选）
-// 缩略图用成片版本 meta.cover。默认不加播放列表、不传字幕。
+// 缩略图优先用平台稿指定的封面，其次用成片版本 meta.cover。默认不加播放列表、不传字幕。
 
 import { readEnv } from "../../core/src/env.mjs";
 import { closeSync, existsSync, openSync, readSync, readFileSync, statSync } from "node:fs";
@@ -81,6 +81,7 @@ export function planChunks(size) {
  */
 export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "public", scheduledAt = null, now = Date.now(), shorts = null }) {
   const params = { ...asObject(meta.youtube), ...asObject(overrides.youtube) };
+  const cover = overrides.cover ?? params.cover ?? meta.cover;
   const title = String(copy.title ?? "").trim();
   if (!title) throw new AdapterError("asset_invalid", "这条平台稿没有标题：YouTube 必须有标题，先补上再发（没有上传）");
   if (chars(title) > MAX_TITLE_CHARS) throw new AdapterError("asset_invalid", `标题 ${chars(title)} 字，YouTube 最多 ${MAX_TITLE_CHARS} 字：改短后再发（没有上传）`);
@@ -118,7 +119,7 @@ export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "pu
     publishAt: status.publishAt ?? null,
     shorts,
     steps: {
-      thumbnail: typeof meta.cover === "string" && meta.cover ? meta.cover : null,
+      thumbnail: typeof cover === "string" ? cover.trim() || null : null,
       captions: params.captions && typeof params.captions === "object" && params.captions.path ? { path: String(params.captions.path), language: params.captions.language ?? language ?? "en", name: params.captions.name ?? "" } : null,
       playlist: params.playlist_id ? { id: String(params.playlist_id) } : params.playlist ? { name: String(params.playlist) } : null,
     },
@@ -386,15 +387,15 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   const verdictReadback = judgeReadback(item, { id, wantedPrivacy: request.wantedPrivacy, scheduled: request.scheduled, publishAt: request.publishAt });
 
   const notes = [];
-  const tryStep = async (name, fn) => {
+  const tryStep = async (name, fn, prefix = "") => {
     try {
       await fn();
     } catch (err) {
       const e = guard(err);
-      notes.push(`${name}失败：${String(e.message).slice(0, 200)}`);
+      notes.push(`${prefix}${name}失败：${String(e.message).slice(0, 200)}`);
     }
   };
-  if (request.steps.thumbnail) await tryStep("缩略图", () => setThumbnail({ token, id, file: request.steps.thumbnail, signal, clientId }));
+  if (request.steps.thumbnail) await tryStep("缩略图", () => setThumbnail({ token, id, file: request.steps.thumbnail, signal, clientId }), "封面没设上：");
   if (request.steps.captions) await tryStep("字幕", () => addCaptions({ token, id, captions: request.steps.captions, signal, clientId }));
   if (request.steps.playlist) await tryStep("播放列表", () => addToPlaylist({ token, id, playlist: request.steps.playlist, signal, clientId, notes }));
   if (verdict.reason && !verdict.short && info.height && info.width && info.height >= info.width) notes.push(verdict.reason);
@@ -435,9 +436,9 @@ async function readBack({ token, id, signal, clientId, guard }) {
 }
 
 async function setThumbnail({ token, id, file, signal, clientId }) {
-  if (!existsSync(file)) throw new Error(`找不到封面文件：${file}`);
+  if (!statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error("封面文件不存在或不是文件");
   const type = IMAGE_TYPES[extname(file).toLowerCase()];
-  if (!type) throw new Error(`封面只收 png / jpg：${file}`);
+  if (!type) throw new Error("封面只收 png / jpg");
   const { res, body } = await requestJson(`${apiBase()}/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(id)}`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": type }, body: readFileSync(file) }, { signal });
   if (!res.ok) throw classifyError(res.status, body);
   quota.spend(clientId, "thumbnail");
