@@ -340,9 +340,11 @@ test("ACC-v3-time-09：整批现在发时，过不了的平台留在待确认并
   }
   const g = fixture();
   core.open().prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(g.bili.id);
-  const r = h["publish.approve"]({ cutId: g.cut().id, when: "now" });
-  assert.equal(r.held[0].code, "account_unusable");
-  assert.match(r.held[0].reason, /已失效/);
+  // 账号登录失效：现在归「带问题不能确认」（ACC-confirm-fb-03），不发、不排期，留在待确认。
+  assert.throws(
+    () => h["publish.approve"]({ cutId: g.cut().id, when: "now" }),
+    (e) => e.code === "publish_blocked" && e.blocked[0].platform === "bilibili" && /登录/.test(e.blocked[0].reason),
+  );
   assert.equal(store.getPublish(g.pub.bilibili).state, "pending_confirm");
 });
 

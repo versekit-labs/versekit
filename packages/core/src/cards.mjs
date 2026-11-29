@@ -241,12 +241,14 @@ const v2Card = ({ template = "yellow", title, subtitle = null, elements }) => ({
 const noteLine = (note) => (note ? [md(note.error ? `<font color='red'>${note.text}</font>` : grey(note.text))] : []);
 
 /** 「新作品，等你确认」：只有一个入口——开始确认。数量是投递那一刻的真实状态。 */
-export function buildNewWorkCard({ workId, workTitle, cutCount, publishCount, groupName = null, eventId, now = Date.now(), note = null, fromRelay = false }) {
+export function buildNewWorkCard({ workId, workTitle, cutCount, publishCount, groupName = null, eventId, now = Date.now(), note = null, fromRelay = false, blockedLines = [], readyCount = publishCount }) {
+  // 带问题的稿不算「等你确认」的条数；问题按平台合并成一两句写在条数下面（ACC-confirm-fb-09/13）。
   return v2Card({
-    title: withGroup(fromRelay ? relayArrivalMessage(workTitle, publishCount) : "新作品，等你确认", groupName),
+    title: withGroup(fromRelay ? relayArrivalMessage(workTitle, readyCount) : "新作品，等你确认", groupName),
     subtitle: fromRelay ? null : workTitle,
     elements: [
-      md(`**${cutCount} 支成片 · ${publishCount} 条平台稿**等你确认\n${grey("确认之后才会排进发布；没确认的到时间也不会发。")}`),
+      md(`**${cutCount} 支成片 · ${readyCount} 条平台稿**等你确认\n${grey("确认之后才会排进发布；没确认的到时间也不会发。")}`),
+      ...(blockedLines.length ? [md(`<font color='red'>${blockedLines.join("；")}</font>`)] : []),
       ...noteLine(note),
       {
         tag: "button",
@@ -285,14 +287,23 @@ const copyLines = (r) => {
  * 一支成片的确认卡片。rows 是这支成片实际的平台稿（不含小红书）：
  * [{ publishId, platform, title, at }]，所以有几条平台稿就有几行，不是固定 6 行。
  */
-export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled" }) {
+export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [] }) {
   // 现在发还是按时间发：在改单卡片里选，带到这里的确认按钮（ACC-v3-time-05/06）。现在发的行不写时间。
   const immediate = when === "now";
   const lines = [];
+  // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
+  const ready = rows.filter((r) => !r.blockers?.length);
   rows.forEach((r, i) => {
     if (i) lines.push({ tag: "hr" });
-    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${grey(immediate ? "现在发" : formatWhen(r.at, now))}\n${copyLines(r)}`));
+    const timeLine = r.blockers?.length
+      ? `<font color='red'>${r.blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}</font>`
+      : grey(immediate ? "现在发" : formatWhen(r.at, now));
+    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}\n${copyLines(r)}`));
   });
+  if (missing.length) {
+    lines.push({ tag: "hr" });
+    lines.push(md(grey(missing.map((m) => `${m.reason}${m.canApply ? "（到电脑上点「补上」）" : ""}`).join("\n"))));
+  }
   return v2Card({
     title: withGroup(`${cut.title} · 第 ${index} 支，共 ${total} 支`, groupName),
     subtitle: workTitle,
@@ -300,13 +311,15 @@ export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName
       ...noteLine(note),
       ...lines,
       md(grey("AI 生成的内容，每个平台都会按要求标注。确认之后才会排进发布；没确认的到时间也不会发。")),
-      {
-        tag: "button",
-        type: "primary",
-        width: "fill",
-        text: { tag: "plain_text", content: `确认这 ${rows.length} 条，${immediate ? "现在发" : "按时间发"}` },
-        behaviors: commandButton("publish.approve", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.approve`, now }),
-      },
+      ...(ready.length
+        ? [{
+            tag: "button",
+            type: "primary",
+            width: "fill",
+            text: { tag: "plain_text", content: `确认这 ${ready.length} 条，${immediate ? "现在发" : "按时间发"}` },
+            behaviors: commandButton("publish.approve", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.approve`, now }),
+          }]
+        : [md(`<font color='red'>这支成片的平台稿都有问题，先处理再确认。</font>`)]),
       {
         tag: "column_set",
         columns: [
@@ -417,7 +430,7 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
 }
 
 /** 小红书单独确认：三个按钮，各对应一条真命令（按建议时间发 / 现在发 / 我自己发）。 */
-export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}` }) {
+export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}`, blockers = [] }) {
   const when = formatWhen(at, now);
   const facts = [assetNote, Number.isFinite(at) ? `建议 ${when} 发` : "还没定时间", Number.isInteger(quotaLeft) ? `今天还能发 ${quotaLeft} 条` : null].filter(Boolean);
   const half = (label, cmd) => ({
@@ -431,14 +444,18 @@ export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "",
     subtitle: `${workTitle} · ${cutTitle}`,
     elements: [
       md(`**${title}**\n${grey(facts.join(" · "))}\n${copyLines({ body, tags })}`),
-      {
-        tag: "button",
-        type: "primary",
-        width: "fill",
-        text: { tag: "plain_text", content: Number.isFinite(at) ? `${when} 发` : "按建议时间发" },
-        behaviors: commandButton("publish.approve", { publishId }, { key: `${cardKey}:publish.approve`, now }),
-      },
-      { tag: "column_set", columns: [half("现在发", "publish.now"), half("我自己发", "publish.manual")] },
+      ...(blockers.length
+        ? [md(`<font color='red'>${blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}。处理好之前不能确认。</font>`)]
+        : [
+            {
+              tag: "button",
+              type: "primary",
+              width: "fill",
+              text: { tag: "plain_text", content: Number.isFinite(at) ? `${when} 发` : "按建议时间发" },
+              behaviors: commandButton("publish.approve", { publishId }, { key: `${cardKey}:publish.approve`, now }),
+            },
+            { tag: "column_set", columns: [half("现在发", "publish.now"), half("我自己发", "publish.manual")] },
+          ]),
     ],
   });
 }

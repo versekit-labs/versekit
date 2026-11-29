@@ -37,6 +37,8 @@ const logs = [];
 const adapters = [
   { platform: "bilibili", adapter: { ready: () => null } },
   { platform: "xiaohongshu", adapter: { ready: () => null } },
+  { platform: "tiktok", adapter: { ready: () => null } },
+  { platform: "youtube", adapter: { ready: () => null } },
 ];
 const mk = () => createCoreHandlers({ adapters, log: (l) => logs.push(String(l)) });
 let maker, publisher, relay, url;
@@ -759,7 +761,8 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   as(PUBLISHER);
   const group = store.addGroup({ name: "四版组" });
   for (const platform of ["bilibili", "xiaohongshu", "youtube", "douyin"]) {
-    store.addAccount({ platform, handle: "@fixture", groupId: group.id });
+    const { id } = store.addAccount({ platform, handle: "@fixture", groupId: group.id });
+    if (platform === "xiaohongshu") core.open().prepare("UPDATE account SET state = 'expired', last_ok_at = NULL WHERE id = ?").run(id);
   }
   store.setGroupPlan(group.id, [{ kind: "*", language: "en", platforms: ["xiaohongshu"], delayDays: 2 }]);
   const receiver = createCoreHandlers({ adapters: [...adapters, ...["youtube", "douyin"].map((platform) => ({
@@ -805,6 +808,8 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   const report = await maker["delivery.show"]({ id: first.id });
   assert.deepEqual(report.summary.cuts.map(({ title, language, platforms }) => ({ title, language, platforms: platforms.sort() })),
     manifest.cuts.map(({ title, language, platforms }) => ({ title, language: language ?? "zh", platforms: [...platforms].sort() })));
+  assert.deepEqual(report.summary.problems.map(({ platform, code, cuts }) => ({ platform, code, cuts })),
+    [{ platform: "xiaohongshu", code: "account_logged_out", cuts: 1 }]);
   as(PUBLISHER);
   const cut = work.cuts[0];
   const [scheduled, published, skipped] = ["bilibili", "youtube", "xiaohongshu"].map((key) => cut.publishes.find(({ platform }) => platform === key));
@@ -835,6 +840,8 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   as(MAKER);
   const changes = await maker["delivery.show"]({ id: second.id });
   assert.match(changes.reason, /已发布.*YouTube.*已确认.*B站/);
+  assert.deepEqual(changes.summary.created.map(({ publishId }) => publishId), [pending.id]);
+  assert.deepEqual(changes.summary.kept.map(({ publishId }) => publishId).sort(), [scheduled.id, published.id].sort());
   assert.deepEqual(changes.summary.cuts[0].platforms, ["douyin"]);
   assert.deepEqual(changes.summary.cuts[0].kept.map(({ platform }) => platform).sort(), ["bilibili", "youtube"]);
   assert.deepEqual(changes.summary.cuts[0].removed.map(({ platform }) => platform), ["xiaohongshu"]);
@@ -946,9 +953,14 @@ test("ACC-deliver-04 制作机上传中可查看进度，默认组用于正式�
   as(MAKER);
   const received = await maker["delivery.show"]({ id: sent.id });
   assert.equal(received.state, "awaiting_confirmation");
-  assert.deepEqual(received.summary.drafts.map((d) => d.platform), ["bilibili"]);
-  assert.deepEqual(received.summary.rejected.map((r) => r.platform), ["xiaohongshu"]);
-  assert.match(received.summary.rejected[0].reason, /标题最多 20 字，现在是 24 字/);
+  // ACC-confirm-fb-01/13：文案超限不再拒绝，小红书稿照常生成，带 blockers，回报里按「账号 + 原因」合并成一项。
+  assert.deepEqual(received.summary.drafts.map((d) => d.platform).sort(), ["bilibili", "xiaohongshu"]);
+  assert.deepEqual(received.summary.rejected, []);
+  assert.equal(received.summary.problems.length, 1);
+  assert.equal(received.summary.problems[0].platform, "xiaohongshu");
+  assert.equal(received.summary.problems[0].reason, "标题 24 字，小红书最多 20 字");
+  assert.equal(received.summary.problems[0].cuts, 1);
+  assert.match(received.message, /1 条等你确认；小红书的文案要先改短，共 1 条/);
 });
 
 test("ACC-deliver-04 上传未到中转也有失败原因和下一步，重启后可查", async () => {
@@ -968,4 +980,89 @@ test("ACC-deliver-04 上传未到中转也有失败原因和下一步，重启�
   } finally {
     freeBytes = 50 * 1024 ** 3;
   }
+});
+
+/** 多支成片的 v1 投递：titles 里每个标题一支成片（文件内容互不相同）。 */
+function multiCutDelivery(key, group, titles, tag = "") {
+  const file = (name, data) => ({ name, sha256: sha(data), size: Buffer.byteLength(data) });
+  const cuts = titles.map((title, i) => {
+    const data = `video ${key} ${title} ${tag}${i}`;
+    const name = `${key.replace(/\W/g, "")}-${i}${tag}.mp4`;
+    video(name, data);
+    return { title, video: file(name, data), copy: { default: { title: `${title}的标题`, body: "正文", tags: ["中转"] } } };
+  });
+  return { schema: "hifabu.delivery/1", work: { key, title: `多片 ${key}`, language: "zh" }, cuts, target: { group }, from: { client: "hifabu-plugin/0.2.0" } };
+}
+async function deliver(manifest) {
+  const files = deliveryFiles(manifest).map((f) => ({ ...f, path: join(ROOT, "src", f.name) }));
+  const pushed = await pushDelivery({ url, token: PUSH, group: manifest.target.group, manifest, files });
+  as(PUBLISHER);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, [pushed.id]);
+  as(MAKER);
+  return maker["delivery.show"]({ id: pushed.id });
+}
+
+test("ACC-confirm-fb-13 投递回报：3 个登录过期的账号、4 支成片，问题按「账号 + 原因」合并成 3 项，登录后不用重交就能确认", async () => {
+  as(PUBLISHER);
+  const g = store.addGroup({ name: "三号组" });
+  const ids = ["xiaohongshu", "tiktok", "youtube"].map((platform) => store.addAccount({ platform, handle: `@${platform}-3`, groupId: g.id }).id);
+  for (const id of ids) {
+    core.open().prepare("UPDATE account SET last_ok_at = ? WHERE id = ?").run(Date.now() - 864e5, id);
+    store.setAccountState(id, "expired");
+  }
+  as(MAKER);
+  const row = await deliver(multiCutDelivery("p_fb13/1", "三号组", ["一", "二", "三", "四"]));
+  const { summary } = row;
+  assert.equal(summary.problems.length, 3, "同一个账号的同一个原因只出现一次");
+  assert.deepEqual(summary.problems.map((x) => x.cuts), [4, 4, 4], "带上涉及的成片数");
+  assert.equal(summary.drafts.length, 12, "带问题的稿也在 drafts 里");
+  assert.ok(summary.drafts.every((d) => d.blockers.length === 1));
+  assert.deepEqual(summary.rejected, []);
+  assert.match(row.message, /^到了。.*0 条等你确认；小红书、TikTok、YouTube 要先在发布机重新登录，共 12 条。$/);
+
+  // 用户在发布机重新登录：不用重新交付，原来的平台稿就能确认。
+  as(PUBLISHER);
+  for (const id of ids) store.setAccountState(id, "ok");
+  const work = store.showWork(store.getRelayDelivery(row.id).workId);
+  assert.ok(work.cuts.every((c) => c.publishes.every((p) => p.blockers.length === 0)));
+  const approved = publisher["publish.approve"]({ cutId: work.cuts[0].id });
+  assert.ok(approved.approved.length + approved.perItem.length === 3);
+  as(MAKER);
+});
+
+test("ACC-plugin-fb-17/18 入库只处理清单里的成片：再交其中 1 支，另外 3 支原样不动，回报只含这 1 支", async () => {
+  as(PUBLISHER);
+  const g = store.addGroup({ name: "四片组" });
+  store.addAccount({ platform: "bilibili", handle: "@b-4", groupId: g.id });
+  as(MAKER);
+  const key = "p_fb17/1";
+  const titles = ["甲", "乙", "丙", "丁"];
+  const first = await deliver(multiCutDelivery(key, "四片组", titles));
+  assert.equal(first.summary.created.length, 4);
+  assert.equal(first.summary.updated.length + first.summary.kept.length, 0);
+
+  as(PUBLISHER);
+  const workId = store.getRelayDelivery(first.id).workId;
+  const snapshot = () => store.showWork(workId).cuts.map((c) => ({ title: c.title, publishes: c.publishes.map((p) => ({ id: p.id, platform: p.platform, state: p.state, title: p.title, body: p.body })) }));
+  const before = snapshot();
+  store.addAccount({ platform: "xiaohongshu", handle: "@x-4", groupId: g.id }); // 新可用的账号
+  as(MAKER);
+  const again = await deliver(multiCutDelivery(key, "四片组", ["甲"], "re"));
+
+  as(PUBLISHER);
+  const after = snapshot();
+  assert.deepEqual(after.filter((c) => c.title !== "甲"), before.filter((c) => c.title !== "甲"), "另外 3 支成片的平台稿数量、内容和状态都不变");
+  const jia = after.find((c) => c.title === "甲");
+  assert.equal(jia.publishes.filter((p) => p.platform === "bilibili").length, 1, "已有的平台稿不重复");
+  assert.equal(jia.publishes.filter((p) => p.platform === "xiaohongshu").length, 1, "新可用的账号补出一条");
+
+  const { summary } = again;
+  assert.deepEqual(summary.created.map((x) => [x.cut, x.platform]), [["甲", "xiaohongshu"]], "created 正好是新补出的那一条");
+  assert.deepEqual(summary.kept.map((x) => [x.cut, x.platform]), [["甲", "bilibili"]], "已有的那条保留不动");
+  const touched = new Set([...summary.created, ...summary.updated, ...summary.kept].map((x) => x.cut));
+  assert.deepEqual([...touched], ["甲"], "没在这次清单里的成片不出现在回报里");
+  assert.ok(summary.drafts.every((d) => d.cut === "甲"));
+  assert.match(again.message, /新增 1 条/);
+  assert.match(again.message, /2 条等你确认/, "这次交的成片一共有几条等确认");
+  as(MAKER);
 });

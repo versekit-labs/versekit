@@ -27,7 +27,7 @@ import {
 import { getPublishRow } from "./publish-flow.mjs";
 import { approvalLink } from "./approval.mjs";
 import { getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
-import { CONFIRMABLE_STATES, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle } from "./store.mjs";
+import { CONFIRMABLE_STATES, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, blockedSentences } from "./store.mjs";
 import { planRules, takenTimes } from "./schedule-rules.mjs";
 import { basename } from "node:path";
 
@@ -308,15 +308,20 @@ function newWorkSummary(workId) {
   if (!work) return { workId, workTitle: "", cutCount: 0, publishCount: 0, groupName: null };
   const rows = conn
     .prepare(
-      `SELECT p.cut_id, a.group_id FROM publish p JOIN account a ON a.id = p.account_id
+      `SELECT p.id, p.cut_id, a.group_id, a.platform FROM publish p JOIN account a ON a.id = p.account_id
         WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL`,
     )
     .all(workId);
+  // 带问题的稿不算「等你确认」，问题按平台合并成一两句（和投递回报同一份句子，ACC-confirm-fb-13）。
+  const found = publishBlockers(rows.map((r) => r.id));
+  const blocked = rows.filter((r) => found[r.id]?.length).map((r) => ({ platform: r.platform, blockers: found[r.id] }));
   return {
     workId,
     workTitle: work.title,
     cutCount: new Set(rows.map((r) => r.cut_id)).size,
     publishCount: rows.length,
+    readyCount: rows.length - blocked.length,
+    blockedLines: blockedSentences(blocked),
     groupName: groupNameOf(rows[0]?.group_id),
   };
 }
@@ -334,7 +339,7 @@ function loadCut(cutId) {
   const rows = open()
     .prepare(
       `SELECT p.id AS publish_id, p.state, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id,
-              a.platform, a.handle, a.removed_at, a.group_id,
+              a.platform, a.handle, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
          JOIN account a ON a.id = p.account_id
@@ -354,7 +359,17 @@ function loadCut(cutId) {
   };
 }
 
-const toRow = (r) => ({ publishId: r.publish_id, platform: r.platform, title: effectiveTitle(r), body: rowCopy(r).body, tags: rowCopy(r).tags, at: r.scheduled_at });
+const toRow = (r, found = {}) => ({ publishId: r.publish_id, platform: r.platform, title: effectiveTitle(r), body: rowCopy(r).body, tags: rowCopy(r).tags, at: r.scheduled_at, blockers: found[r.publish_id] ?? [] });
+
+/** 缺稿（面板上「补上」的那几行）：core 现算，卡片只展示；handlers 由 handleCardEvent 登记。 */
+let cardHandlers = {};
+const missingOf = (cutId, workId) => {
+  try {
+    return cardHandlers["work.show"]?.({ workId }).work.cuts.find((c) => c.id === cutId)?.missing ?? [];
+  } catch {
+    return [];
+  }
+};
 
 /** 这支成片在作品里排第几、一共几支（不算整支已取消的）。 */
 function cutPosition(workId, cutId) {
@@ -375,12 +390,14 @@ function renderConfirm(cutId, { now, note = null, when = "scheduled" } = {}) {
   const { batch, first } = loadCut(cutId);
   if (!batch.length) return null;
   const { index, total } = cutPosition(first.work_id, cutId);
+  const found = publishBlockers(batch.map((r) => r.publish_id));
   return buildConfirmCard({
     cut: { id: cutId, title: first.cut_title },
     index,
     total,
     workTitle: first.work_title,
-    rows: batch.map(toRow),
+    rows: batch.map((r) => toRow(r, found)),
+    missing: missingOf(cutId, first.work_id),
     groupName: groupNameOf(batch[0].group_id),
     now,
     note,
@@ -393,7 +410,7 @@ function renderEdit(cutId, { now, note = null, when = "scheduled" } = {}) {
   if (!batch.length) return null;
   return buildEditCard({
     cut: { id: cutId, title: first.cut_title },
-    rows: batch.map(toRow),
+    rows: batch.map((r) => toRow(r)),
     groupName: groupNameOf(batch[0].group_id),
     now,
     note,
@@ -428,6 +445,7 @@ function renderXhs(publishId, { now } = {}) {
     assetNote: version ? `${version.language} 版本 · ${basename(version.asset_path)}` : null,
     quotaLeft: Math.max(0, rules.dailyCap - today),
     groupName: groupNameOf(r.group_id),
+    blockers: publishBlockers([publishId])[publishId] ?? [],
     now,
   });
 }
@@ -476,6 +494,7 @@ function resultFor(cmd, res, args, cutTitle, now) {
     const lines = [`已确认 ${r.approved?.length ?? 0} 条，${immediate ? "现在发：" : "按时间发："}`];
     for (const a of r.approved ?? []) lines.push(`${platformLabel(a.platform)}　${immediate ? "现在发" : formatWhen(a.scheduledAt, now)}`);
     for (const x of r.removed ?? []) lines.push(`没带上：${x.reason}`);
+    for (const x of r.blocked ?? []) lines.push(`没带上：${platformLabel(x.platform)} ${x.reason}（${x.nextStep}）`);
     if (r.perItem?.length) lines.push("小红书要你单独确认，下一张卡片就是。");
     return { title: `${cutTitle} · 已确认`, lines };
   }
@@ -491,6 +510,7 @@ function resultFor(cmd, res, args, cutTitle, now) {
  * 新作品确认流程里的按钮在这里处理；其余按钮（重试、重新授权…）照旧走 executeAction 再原地更新成一句结论。
  */
 export async function handleCardEvent({ evt, channel, binding, handlers = {}, log = () => {}, now = Date.now() } = {}) {
+  cardHandlers = handlers;
   const gate = preflight({ action: evt.action_value, operator: evt.operator_id, binding, now });
   const cmd = gate.parsed?.cmd ?? peekCmd(evt.action_value);
   const inFlow = isNav(cmd) || isFormSubmit(cmd, gate.parsed?.args) || STATE_COMMANDS.has(cmd);
@@ -620,7 +640,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   if (!batch.length) return gone(cutId);
   const form = evt.form_value ?? {};
   const when = whenOf(args);
-  const names = editFieldNames(batch.map(toRow));
+  const names = editFieldNames(batch.map((r) => toRow(r)));
   const edits = [];
   const problems = [];
   batch.forEach((r, i) => {
