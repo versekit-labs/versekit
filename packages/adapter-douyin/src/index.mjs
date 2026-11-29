@@ -270,7 +270,6 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       // 点「完成」后偶尔还有二次确认：点确认，再不行才 Esc；仍然关不掉就报错，不带着浮层往下点。
       const confirm = await pointOrNull(tab, page.findModalButton, page.T.confirm);
       if (confirm) await tab.click(confirm);
-      else await tab.key("Escape", "Escape", 27);
       closed = await tab.waitFor(page.coverModalGone, [], { timeout: TIMEOUTS.coverModal, what: "封面弹窗关闭" }).then(() => true, () => false);
     }
     if (!closed) throw new AdapterError("flaky_ui", "抖音封面弹窗点了「完成」仍没有关闭：封面可能没设上");
@@ -312,7 +311,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         continue;
       }
       if (outcome === "cover") throw new AdapterError("flaky_ui", "抖音一直提示要先设封面，草稿存不进去");
-      return;
+      return round > 0;
     }
   }
 
@@ -322,7 +321,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
    * 填到「存草稿」前一步为止。stopBeforeSave 为真时在这里截图返回（dry-run 彩排），
    * 否则继续点存草稿并回读。同一段代码跑两种模式，dry-run 才能证明真发的路径走得通。
    */
-  async function run({ tab, accountId, plan, asset, cover, signal, onStep, stopBeforeSave }) {
+  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, stopBeforeSave }) {
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
@@ -348,7 +347,26 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     await waitUploadDone(ctx, signal);
     if (cover) {
       step("设置封面");
-      await setCover(ctx, cover);
+      try {
+        await setCover(ctx, cover);
+      } catch (err) {
+        checkAbort(signal);
+        await guard(ctx, "设置封面");
+        notes.push(`封面没设上：${err.message}`);
+        if (await tab.eval(page.coverModalOpen)) {
+          const cancel = await pointOrNull(tab, page.findModalButton, page.T.coverCancel);
+          if (cancel) await tab.click(cancel);
+          else await tab.key("Escape", "Escape", 27);
+          const dismissed = await tab.waitFor(page.coverModalGone, [], { timeout: TIMEOUTS.coverModal, what: "取消封面编辑" }).catch(() => false);
+          if (!dismissed) {
+            checkAbort(signal);
+            await guard(ctx, "取消封面编辑");
+            // 还没点过存草稿。重开表单，用默认封面走完一次。
+            const retry = await run({ tab, accountId, plan, asset, cover: null, notes, signal, onStep, stopBeforeSave });
+            return { ...retry, steps: [...steps, ...retry.steps] };
+          }
+        }
+      }
     }
     await guard(ctx, "存草稿前");
 
@@ -358,7 +376,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     }
 
     step("点「存草稿」");
-    await saveDraft(ctx, signal);
+    const usedRecommended = await saveDraft(ctx, signal);
+    if (cover && usedRecommended && !notes.some((note) => note.startsWith("封面没设上"))) {
+      notes.push("封面没设上：抖音存草稿时要求重新选择封面，已用平台推荐封面");
+    }
 
     step("回草稿箱核实");
     await draftCount(ctx, key, "保存后");
@@ -383,7 +404,16 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       accountId = row?.account_id ?? null;
       const plan = planDraft(copy ?? {});
       const media = requireMedia(given, "成片", VIDEO_EXTENSIONS);
-      const cover = plan.cover ? requireMedia(plan.cover, "封面", COVER_EXTENSIONS) : null;
+      const notes = [];
+      let cover = null;
+      if (plan.cover) {
+        try {
+          cover = requireMedia(plan.cover, "封面", COVER_EXTENSIONS);
+        } catch (err) {
+          const reason = err instanceof AdapterError ? err.message.split("：")[0] : "封面文件无法读取";
+          notes.push(`封面没设上：${reason}`);
+        }
+      }
       const base = page.baseUrl(env);
 
       const request = {
@@ -398,13 +428,13 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       };
 
       if (dryRun) {
-        const plain = { dryRun: true, request, target: { title: plan.title, topics: plan.topics }, asset: media, cover, steps: request.steps };
+        const plain = { dryRun: true, request, target: { title: plan.title, topics: plan.topics }, asset: media, cover, steps: request.steps, ...(notes.length ? { notes } : {}) };
         // 真实站点上 dry-run 只出计划：打开发布页上传视频就已经是对平台的动作了。
         // 本机模拟页（回环地址 / file://）上才真的走一遍，停在「存草稿」前并截图。
         if (!page.isLocalBase(base) || !accountId) return plain;
         tab = await driver.openAccount({ accountId });
-        const out = await run({ tab, accountId, plan, asset: media, cover, signal, onStep, stopBeforeSave: true });
-        return { ...plain, rehearsed: true, steps: out.steps, ...(out.evidence ? { evidence: out.evidence } : {}) };
+        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, stopBeforeSave: true });
+        return { ...plain, rehearsed: true, steps: out.steps, ...(notes.length ? { notes } : {}), ...(out.evidence ? { evidence: out.evidence } : {}) };
       }
 
       if (!publishId || !accountId) throw new AdapterError("unknown", "publish 需要 publishId");
@@ -416,7 +446,8 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       }
 
       tab = await driver.openAccount({ accountId });
-      const out = await run({ tab, accountId, plan, asset: media, cover, signal, onStep, stopBeforeSave: false });
+      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, stopBeforeSave: false });
+      if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
 
       return {
         // 草稿没有公开作品 id：用平台稿 id 派生一个稳定的，人在手机上发出去之后的真实 id 属于后续采集单。
@@ -425,7 +456,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         visibility: "private",
         state: "draft_pending",
         note: NOTE,
-        ...(plan.droppedTopics.length ? { notes: [`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`] } : {}),
+        ...(notes.length ? { notes } : {}),
       };
     } catch (err) {
       throw await withEvidence(tab, accountId, "douyin-publish", err);

@@ -26,6 +26,7 @@ export const EVENTS = {
   "publish.degraded": { severity: "warn", required: false, card: "publish" },
   "publish.needs_human": { severity: "warn", required: true, card: "publish" },
   "publish.needs_followup": { severity: "warn", required: true, card: "publish" },
+  "publish.cover_not_set": { severity: "warn", required: false, internal: true },
   "publish.state_changed": { severity: "info", required: false, internal: true },
 
   // 改期不是状态迁移（状态不变，只动时间），但必须留痕：谁把哪个作品从几点挪到了几点。

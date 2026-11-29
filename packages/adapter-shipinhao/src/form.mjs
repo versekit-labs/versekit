@@ -11,6 +11,7 @@
 //   · 封面编辑框第一次常常点不开，最多点三次；另一张卡片已有图时会先弹「直接编辑」；
 //   · 封面上传中「确认」会变成转圈并吞掉点击，等它回来再点。
 
+import { statSync } from "node:fs";
 import { AdapterError } from "../../core/src/errors.mjs";
 
 export const CREATE = "https://channels.weixin.qq.com/platform/post/create";
@@ -60,31 +61,38 @@ export async function readForm(tab) {
 
 const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 
-async function uploadCovers(tab, shots) {
-  const dialogInput = `[...${R}.querySelectorAll('.weui-desktop-dialog__bd')].find((d) => d.offsetParent)?.querySelector('input[type=file][accept*=image]')`;
-  const popover = `[...${R}.querySelectorAll('button')].find((e) => e.offsetParent && e.innerText.trim() === '直接编辑')`;
+const dialogInput = `[...${R}.querySelectorAll('.weui-desktop-dialog__bd')].find((d) => d.offsetParent)?.querySelector('input[type=file][accept*=image]')`;
+const popover = `[...${R}.querySelectorAll('button')].find((e) => e.offsetParent && e.innerText.trim() === '直接编辑')`;
+const editorClosed = `!(${dialogInput} || ${popover})`;
+
+async function uploadCover(tab, nth, img) {
   const visibleEdit = (nth) => `(R) => [...R.querySelectorAll('*')].filter((e) => e.children.length === 0 && e.innerText?.trim() === '编辑' && e.offsetParent)[${nth}]`;
+  const preview = `(() => {
+    const card = [...${R}.querySelectorAll('.edit-btn')].filter((e) => e.offsetParent)[${nth}]?.parentElement;
+    const img = card?.querySelector('img');
+    return img?.currentSrc || img?.getAttribute('src') || card?.querySelector('[style*=background-image]')?.style.backgroundImage || '';
+  })()`;
+  const before = await tab.eval(preview);
   const confirmBtn = visibleBtn("确认", true);
-  for (const [nth, img] of shots.entries()) {
-    let opened = "";
-    for (let i = 0; i < 3 && !opened; i++) {
-      await clickOn(tab, visibleEdit(nth), "封面编辑");
-      opened = await tab.waitFor(`${dialogInput} ? 'dialog' : ${popover} ? 'popover' : ''`, [], { timeout: 12e3, what: "封面编辑框" }).catch(() => "");
-    }
-    if (!opened) throw new AdapterError("flaky_ui", "点了三次「编辑」，封面编辑框都没有打开");
-    if (opened === "popover") {
-      await clickOn(tab, visibleBtn("直接编辑", true), "直接编辑");
-      await tab.waitFor(`!!${dialogInput}`, [], { timeout: 15e3, what: "封面上传控件" });
-    }
-    await tab.upload(dialogInput, [img]);
-    await tab.waitFor(`(() => { const R = ${R}; return [...R.querySelectorAll('button')].some((e) => e.offsetParent && e.innerText.trim() === '确认'); })()`, [], { timeout: 30e3, what: "封面上传完成" });
-    await clickOn(tab, confirmBtn, "确认");
-    const closed = await tab.waitFor(`!(${dialogInput})`, [], { timeout: 20e3, what: "封面编辑框关闭" }).catch(() => null);
-    if (!closed) {
-      await clickOn(tab, confirmBtn, "确认");
-      await tab.waitFor(`!(${dialogInput})`, [], { timeout: 20e3, what: "封面编辑框关闭" });
-    }
+  let opened = "";
+  for (let i = 0; i < 3 && !opened; i++) {
+    await clickOn(tab, visibleEdit(nth), "封面编辑");
+    opened = await tab.waitFor(`${dialogInput} ? 'dialog' : ${popover} ? 'popover' : ''`, [], { timeout: 12e3, what: "封面编辑框" }).catch(() => "");
   }
+  if (!opened) throw new AdapterError("flaky_ui", "点了三次「编辑」，封面编辑框都没有打开");
+  if (opened === "popover") {
+    await clickOn(tab, visibleBtn("直接编辑", true), "直接编辑");
+    await tab.waitFor(`!!${dialogInput}`, [], { timeout: 15e3, what: "封面上传控件" });
+  }
+  await tab.upload(dialogInput, [img]);
+  await tab.waitFor(`!!(${confirmBtn})(${R})`, [], { timeout: 30e3, what: "封面上传完成" });
+  await clickOn(tab, confirmBtn, "确认");
+  const closed = await tab.waitFor(editorClosed, [], { timeout: 20e3, what: "封面编辑框关闭" }).catch(() => null);
+  if (!closed) {
+    await clickOn(tab, confirmBtn, "确认");
+    await tab.waitFor(editorClosed, [], { timeout: 20e3, what: "封面编辑框关闭" });
+  }
+  await tab.waitFor(`(() => { const src = ${preview}; return src && src !== ${q(before ?? "")}; })()`, [], { timeout: 10e3, what: "封面卡片显示新图片" });
 }
 
 /**
@@ -103,7 +111,8 @@ export async function fillDraft(tab, plan, options = {}) {
   }
 }
 
-async function fillDraftSteps(tab, plan, { step = () => {}, dryRun = false, uploadTimeoutMs = UPLOAD_TIMEOUT_MS, listTimeoutMs = 60e3 } = {}) {
+async function fillDraftSteps(tab, plan, options) {
+  const { step = () => {}, dryRun = false, signal, uploadTimeoutMs = UPLOAD_TIMEOUT_MS, listTimeoutMs = 60e3 } = options;
   step("打开视频号助手发表页");
   const where = await tab.waitFor(WHERE, [], { timeout: 90e3, every: 1000, what: "视频号助手发表页" });
   if (where === "login") throw new AdapterError("auth", EXPIRED);
@@ -121,13 +130,43 @@ async function fillDraftSteps(tab, plan, { step = () => {}, dryRun = false, uplo
   await sleep(1500);
 
   const covers = plan.covers;
+  const notes = [];
   if (covers) {
     step("设置封面");
     // 一张卡片传一张图：9:16 的成片一张（3:4 个人主页），16:9 的两张（再加 4:3 分享）。
     const cards = await tab.eval(`(() => { const R = ${R}; return [...R.querySelectorAll('.edit-btn')].filter((e) => e.offsetParent).length; })()`);
     const want = Math.max(1, Math.min(cards, 2));
     const shots = [covers.profile, covers.share].slice(0, want);
-    if (shots.every(Boolean)) await uploadCovers(tab, shots);
+    for (const [nth, img] of shots.entries()) {
+      if (!img) continue;
+      const label = nth === 0 ? "个人主页" : "分享";
+      try {
+        if (!statSync(img, { throwIfNoEntry: false })?.isFile()) {
+          notes.push(`封面没设上：${label}封面文件不存在或不是文件`);
+          continue;
+        }
+        await uploadCover(tab, nth, img);
+      } catch (err) {
+        signal?.throwIfAborted();
+        if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
+        const reason = err.code && !(err instanceof AdapterError) ? "封面文件无法读取" : err.message;
+        notes.push(`封面没设上：${label}封面，${reason}`);
+        if (!(await tab.eval(editorClosed))) {
+          const cancel = await at(tab, visibleBtn("取消", true));
+          if (cancel) await tab.click(cancel);
+          else await tab.key("Escape", "Escape", 27);
+          const dismissed = await tab.waitFor(editorClosed, [], { timeout: 10e3, what: "取消封面编辑" }).catch(() => false);
+          if (!dismissed) {
+            signal?.throwIfAborted();
+            if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
+            // 编辑框挡住表单时重开发表页。此时还没有点过「保存草稿」。
+            await tab.goto(CREATE);
+            const fallback = await fillDraftSteps(tab, { ...plan, covers: null }, options);
+            return { ...fallback, notes: [...notes, "封面没设上：无法关闭编辑框，已用平台默认封面"] };
+          }
+        }
+      }
+    }
   }
 
   step("填描述");
@@ -159,7 +198,7 @@ async function fillDraftSteps(tab, plan, { step = () => {}, dryRun = false, uplo
   if (wrong.length) throw new AdapterError("flaky_ui", `视频号表单回读对不上：${wrong.join("；")}`);
 
   // 测试表单：填完、读回、截图，停在「保存草稿」前一步，不动平台上的任何东西。
-  if (dryRun) return { dryRun: true, form };
+  if (dryRun) return { dryRun: true, form, notes };
 
   step("保存草稿");
   await clickOn(tab, visibleBtn("保存草稿", true), "保存草稿");
@@ -171,5 +210,5 @@ async function fillDraftSteps(tab, plan, { step = () => {}, dryRun = false, uplo
     .waitFor(`(() => { const R = ${R}; return !!R && R.querySelector('body').innerText.includes(${q(key)}); })()`, [], { timeout: listTimeoutMs, what: "草稿列表里的这一条" })
     .catch(() => null);
   if (!found) throw new AdapterError("flaky_ui", `点了「保存草稿」，但草稿列表里没有读回「${plan.shortTitle}」：没有记成已送草稿箱`);
-  return { saved: true, form };
+  return { saved: true, form, notes };
 }

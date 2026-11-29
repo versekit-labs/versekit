@@ -10,8 +10,8 @@
 //   2. 话题必须从编辑器的「话题面板」选，纯文本 #tag 不会变成可点话题；
 //   3. 发布按钮是 <xhs-publish-btn> 的 closed shadow root，页面 JS 看不见，要走 CDP 穿透点击。
 
-import { existsSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, statSync, writeFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
@@ -102,7 +102,8 @@ function overridesOf(row) {
 export function planNote(row) {
   const meta = metaOf(row);
   // 确认前改过的标题（publish.edit，ACC-v2-confirm-04）存在这条平台稿的 overrides 里，优先于作品标题。
-  const title = text(overridesOf(row).title ?? meta.title ?? row.work_title);
+  const overrides = overridesOf(row);
+  const title = text(overrides.title ?? meta.title ?? row.work_title);
   const body = text(meta.body) || title;
   const tags = Array.isArray(meta.tags) ? meta.tags.map(text).filter(Boolean) : [];
 
@@ -112,7 +113,8 @@ export function planNote(row) {
   }
   if (body.length > MAX_BODY) throw new AdapterError("asset_invalid", `小红书正文超过 ${MAX_BODY} 字（现在是 ${body.length} 字）`);
   if (tags.length > MAX_TAGS) throw new AdapterError("asset_invalid", `小红书话题最多 ${MAX_TAGS} 个`);
-  return { title, body, tags };
+  const cover = text(overrides.cover ?? overrides.xiaohongshu?.cover ?? meta.xiaohongshu?.cover ?? meta.cover) || null;
+  return { title, body, tags, ...(cover ? { cover } : {}) };
 }
 
 const at = (tab, find) =>
@@ -129,6 +131,47 @@ async function clickOn(tab, find, what) {
   if (!p) throw new AdapterError("flaky_ui", `小红书发表页上找不到「${what}」，页面可能改版了`);
   await tab.click(p);
   await sleep(600);
+}
+
+const COVER_EDIT = ["设置封面", "编辑封面", "Set cover", "Edit cover"];
+const COVER_UPLOAD = ["上传封面", "上传图片", "本地上传", "Upload cover", "Upload image"];
+const COVER_SAVE = ["确定", "确认", "完成", "保存", "应用", "Confirm", "Done", "Save", "Apply"];
+const COVER_CANCEL = ["取消", "关闭", "Cancel", "Close"];
+const coverDialog = `(R) => {
+  const isEditor = (e) => e.getClientRects().length && /封面|cover/i.test(e.innerText ?? '') && e.querySelector('button, input[type=file]');
+  return [...R.querySelectorAll('[role=dialog]')].find(isEditor) ?? [...R.querySelectorAll('[class*=modal], [class*=dialog]')].find(isEditor);
+}`;
+const coverControl = (labels, root = "(R) => R") => `(R) => [...((${root})(R)?.querySelectorAll('button, label, [role=button], div, span') ?? [])].reverse()
+  .find((e) => e.getClientRects().length && !e.disabled && e.getAttribute('aria-disabled') !== 'true' &&
+    ${JSON.stringify(labels)}.includes((e.innerText || e.getAttribute('aria-label') || '').trim()))`;
+const COVER_INPUT = `(() => {
+  const dialog = (${coverDialog})(document);
+  return [...(dialog?.querySelectorAll('input[type=file]') ?? [])].find((e) => /image|\\.(png|jpe?g|webp)/i.test(e.accept));
+})()`;
+const COVER_PREVIEW = `(() => {
+  const edit = (${coverControl(COVER_EDIT)})(document);
+  for (let area = edit; area && area !== document.body; area = area.parentElement) {
+    if (!/cover/i.test(String(area.className))) continue;
+    const image = area.querySelector('img');
+    const source = image?.currentSrc || image?.src || area.querySelector('video[poster]')?.poster || area.querySelector('[style*=background-image]')?.style.backgroundImage;
+    if (source) return source;
+  }
+  return '';
+})()`;
+const COVER_CLOSED = `!(${coverDialog})(document)`;
+
+async function setVideoCover(tab, cover) {
+  const before = await tab.eval(COVER_PREVIEW);
+  await clickOn(tab, coverControl(COVER_EDIT), "设置封面");
+  const upload = coverControl(COVER_UPLOAD, coverDialog);
+  const mode = await tab.waitFor(`(${upload})(document) ? 'upload' : (${COVER_INPUT}) ? 'input' : ''`, [], { timeout: 15e3, what: "封面上传入口" });
+  if (mode === "upload") await clickOn(tab, upload, "上传封面");
+  await tab.upload(COVER_INPUT, [cover]);
+  const save = coverControl(COVER_SAVE, coverDialog);
+  await tab.waitFor(`!!(${save})(document)`, [], { timeout: 15e3, what: "封面确认按钮可用" });
+  await clickOn(tab, save, "确认封面");
+  await tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "封面编辑框关闭" });
+  await tab.waitFor(`(() => { const src = ${COVER_PREVIEW}; return src && src !== ${JSON.stringify(before)}; })()`, [], { timeout: 10e3, what: "发布页显示新封面" });
 }
 
 /** 通过编辑器的话题面板加一个真话题；面板里没有就跳过并记录。 */
@@ -232,7 +275,36 @@ async function fillBody(tab, body) {
   }
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal, onStep } = {}) {
+async function openPublishForm(tab) {
+  await tab.goto(CREATE);
+  const where = await tab.waitFor(
+    `location.pathname.includes('/login') ? 'login' : (document.querySelector('input.upload-input, input[type=file][accept*=mp4], input[type=file]') ? 'form' : '')`,
+    [],
+    { timeout: 90e3, every: 1000, what: "小红书创作服务平台发表页" },
+  );
+  if (where === "login") throw new AdapterError("auth", LOGIN_DETAIL);
+}
+
+async function uploadVideo(tab, file, step) {
+  // 页面可能停在「上传图文」；这条是视频，必须先点回「上传视频」再传文件。
+  step("切换到上传视频");
+  if (!(await tab.eval(`!!document.querySelector('input.upload-input[accept*=mp4], input[type=file][accept*=mp4]')`))) {
+    await clickOn(tab, `(R) => [...R.querySelectorAll('*')].filter((e) => e.offsetParent && e.children.length === 0 && e.innerText?.trim() === '上传视频').pop()`, "上传视频");
+    await tab.waitFor(`!!document.querySelector('input.upload-input, input[type=file][accept*=mp4]')`, [], { timeout: 30e3, what: "视频上传控件" });
+  }
+
+  step("上传视频文件");
+  await tab.upload(`document.querySelector('input.upload-input, input[type=file][accept*=mp4]')`, [file]);
+  step("等待视频上传完成");
+  await tab.waitFor(
+    `(() => !!document.querySelector('input[placeholder*="标题"]') && !/上传中|处理中|正在上传|\\d+%/.test(document.body.innerText))()`,
+    [],
+    { timeout: 20 * 60e3, every: 2000, what: "视频上传完成" },
+  );
+  await sleep(1000);
+}
+
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal, onStep, tab: injectedTab = null } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -242,7 +314,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   // 浏览器关掉——否则「超时」只是数据库里的一行，Chrome 还停在半截的上传页。
   const onAbort = () => {
     aborted = true;
-    if (accountId) closeAccount(accountId).catch(() => {});
+    if (accountId && !injectedTab) closeAccount(accountId).catch(() => {});
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const step = (label) => {
@@ -284,6 +356,12 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
     // 图文的平台口径（1–18 张、jpg/png/webp、可见性）在打开浏览器之前就判定。
     const imagePlan = kind === "image" ? planImageNote({ asset, files: set.files, visibility: row.visibility ?? "public" }) : null;
+    const notes = [];
+    let cover = kind === "video" && note.cover ? resolve(note.cover) : null;
+    if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
+      notes.push("封面没设上：封面文件不存在或不是文件");
+      cover = null;
+    }
 
     if (dryRun) {
       return {
@@ -294,20 +372,16 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
           tags: note.tags,
           asset,
           kind,
+          ...(cover ? { cover } : {}),
           ...(imagePlan ? { images: imagePlan.files, imageCount: imagePlan.count, visibility: imagePlan.visibility } : {}),
         },
+        ...(notes.length ? { notes } : {}),
       };
     }
 
     step("打开创作服务平台");
-    tab = await openAccount({ accountId });
-    await tab.goto(CREATE);
-    const where = await tab.waitFor(
-      `location.pathname.includes('/login') ? 'login' : (document.querySelector('input.upload-input, input[type=file][accept*=mp4], input[type=file]') ? 'form' : '')`,
-      [],
-      { timeout: 90e3, every: 1000, what: "小红书创作服务平台发表页" },
-    );
-    if (where === "login") throw new AdapterError("auth", LOGIN_DETAIL);
+    tab = injectedTab ?? await openAccount({ accountId });
+    await openPublishForm(tab);
 
     if (imagePlan) {
       // 图文路径：切页签、按顺序传图、标题/正文/话题、谁可以看、发布。细节见 image-note.mjs。
@@ -339,22 +413,29 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       };
     }
 
-    // 页面可能停在「上传图文」；这条是视频，必须先点回「上传视频」再传文件。
-    step("切换到上传视频");
-    if (!(await tab.eval(`!!document.querySelector('input.upload-input[accept*=mp4], input[type=file][accept*=mp4]')`))) {
-      await clickOn(tab, `(R) => [...R.querySelectorAll('*')].filter((e) => e.offsetParent && e.children.length === 0 && e.innerText?.trim() === '上传视频').pop()`, "上传视频");
-      await tab.waitFor(`!!document.querySelector('input.upload-input, input[type=file][accept*=mp4]')`, [], { timeout: 30e3, what: "视频上传控件" });
-    }
+    await uploadVideo(tab, set.files[0], step);
 
-    step("上传视频文件");
-    await tab.upload(`document.querySelector('input.upload-input, input[type=file][accept*=mp4]')`, [set.files[0]]);
-    step("等待视频上传完成");
-    await tab.waitFor(
-      `(() => !!document.querySelector('input[placeholder*="标题"]') && !/上传中|处理中|正在上传|\\d+%/.test(document.body.innerText))()`,
-      [],
-      { timeout: 20 * 60e3, every: 2000, what: "视频上传完成" },
-    );
-    await sleep(1000);
+    if (cover) {
+      step("设置封面");
+      try {
+        await setVideoCover(tab, cover);
+      } catch (err) {
+        signal?.throwIfAborted();
+        if (await tab.eval("location.pathname.includes('/login')")) throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
+        notes.push(`封面没设上：${err.message}`);
+        if (!(await tab.eval(COVER_CLOSED))) {
+          const cancel = await at(tab, coverControl(COVER_CANCEL, coverDialog));
+          if (cancel) await tab.click(cancel);
+          else await tab.key("Escape", "Escape", 27);
+          const dismissed = await tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "取消封面编辑" }).catch(() => false);
+          if (!dismissed) {
+            signal?.throwIfAborted();
+            await openPublishForm(tab);
+            await uploadVideo(tab, set.files[0], step);
+          }
+        }
+      }
+    }
 
     step("填写标题");
     await fillTitle(tab, note.title);
@@ -422,13 +503,14 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
     // 视频路径行为不变（流程与超时都和以前一样）；只把返回的 visibility/state 修正成契约值：
     // 旧值是 "公开" 且没有 state，applyPublishResult 会直接打回，等于平台发完了、库里却记失败。
+    if (missed.length) notes.push(`没有话题结果、已跳过：${missed.map((t) => `#${t}`).join(" ")}`);
     return {
       id: noteId,
       url: `https://www.xiaohongshu.com/explore/${noteId}`,
       visibility: "public",
       state: "published",
       followups: [],
-      notes: missed.length ? `没有话题结果、已跳过：${missed.map((t) => `#${t}`).join(" ")}` : null,
+      notes: notes.length ? notes : null,
     };
   } catch (err) {
     const out = clicked && !(err instanceof AdapterError) ? new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对：${err.message}`, { cause: err }) : err;
@@ -437,8 +519,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     signal?.removeEventListener("abort", onAbort);
     // 超时中止时关掉整个浏览器（不只是 tab）：发布页不会有后台任务在跑；
     // 正常结束时只关自己开的 tab，账号的浏览器留给下一次复用。
-    if (aborted) await closeAccount(accountId).catch(() => {});
-    else await tab?.close().catch(() => {});
+    if (!injectedTab && aborted) await closeAccount(accountId).catch(() => {});
+    else if (!injectedTab) await tab?.close().catch(() => {});
   }
 }
 

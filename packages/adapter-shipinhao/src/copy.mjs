@@ -71,6 +71,7 @@ export function shipinhaoParams(copy) {
     aiMark,
     cover34: text(p.cover34) || null,
     cover43: text(p.cover43) || null,
+    cover: text(ov.cover ?? p.cover ?? meta.cover) || null,
   };
 }
 
@@ -80,5 +81,5 @@ export function planDraft(copy) {
   const title = text(copy?.title);
   const shortTitle = checkShortTitle(params.shortTitle ?? title);
   const description = checkDescription({ body: copy?.body, title, tags: copy?.tags });
-  return { shortTitle, description, location: params.location, aiMark: params.aiMark, cover34: params.cover34, cover43: params.cover43 };
+  return { shortTitle, description, location: params.location, aiMark: params.aiMark, cover34: params.cover34, cover43: params.cover43, cover: params.cover };
 }

@@ -113,14 +113,32 @@ test("ACC-shipinhao-02 封面：入库清单没给就用平台默认，一张都
   assert.equal(page.drafts.length, 1);
 });
 
-test("ACC-shipinhao-02 封面编辑框第一次常常点不开：最多点三次；三次都不开就明确失败", async () => {
+test("ACC-cover-01 视频号封面编辑框打不开时仍存草稿，最多尝试三次并留原因", async () => {
   const slow = new ChannelsMock({ ratio: "9:16", ignoreEditClicks: 2 });
   await run(slow, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.equal(slow.log.filter((l) => l.startsWith("click:编辑")).length, 3, "点了三次才开");
   const dead = new ChannelsMock({ ratio: "9:16", ignoreEditClicks: 9 });
-  await assert.rejects(run(dead, plan({ covers: { profile: COVER34, share: COVER43 } }), { }), (e) => e.code === "flaky_ui" && /点了三次/.test(e.message));
+  const result = await run(dead, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.equal(dead.log.filter((l) => l.startsWith("click:编辑")).length, 3, "只点三次，不无限重试");
-  assert.equal(dead.drafts.length, 0);
+  assert.equal(dead.drafts.length, 1);
+  assert.match(result.notes[0], /封面没设上.*点了三次/);
+});
+
+test("ACC-cover-01 视频号使用版本封面，分比例指定时优先，文件缺失仍存草稿", async () => {
+  const copy = { title: "视频号封面", body: "正文", metaJson: { cover: COVER34 } };
+  const preview = await adapter.publish({ publishId: "p_cover", asset: VIDEO, copy, dryRun: true });
+  assert.deepEqual(preview.target.covers, { profile: COVER34, share: COVER34 });
+  const custom = { ...copy, overridesJson: { shipinhao: { cover43: COVER43 } } };
+  const page = new ChannelsMock({ ratio: "16:9" });
+  const input = { publishId: "p_cover", asset: VIDEO, fillOptions: { accountId: "a_cover", listTimeoutMs: 100 } };
+  await adapter.publish({ ...input, copy: custom, tab: fakeTab(page) });
+  assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png", "cover:1:cover43.png"]);
+
+  const missing = new ChannelsMock();
+  const result = await adapter.publish({ ...input, copy: { ...copy, metaJson: { cover: join(tmp, "missing.png") } }, tab: fakeTab(missing) });
+  assert.equal(result.state, "draft_pending");
+  assert.match(result.notes[0], /封面没设上.*文件不存在/);
+  assert.equal(missing.drafts.length, 1);
 });
 
 test("ACC-shipinhao-02 上传完成按工厂的判定等：处理中（上传中/生成中/百分比）不算完；超时给 20 分钟", async () => {
