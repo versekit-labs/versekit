@@ -415,6 +415,20 @@ function fakeOrca() {
     case "orchestration check": result = { messages: [] }; break;
     case "orchestration task-list": result = { tasks: state.tasks }; break;
     case "orchestration worker-list": result = { workers: state.workers }; break;
+    case "orchestration worker-read": {
+      const w = state.workers.find((row) => row.dispatchId === arg("--dispatch"));
+      result = { terminal: { tail: w.screen ?? [] } };
+      break;
+    }
+    case "orchestration worker-stop": {
+      const w = state.workers.find((row) => row.dispatchId === arg("--dispatch"));
+      state.stops.push(w.dispatchId);
+      w.dispatchStatus = "stopped";
+      state.tasks.find((task) => task.id === w.taskId).status = "blocked";
+      save();
+      result = {};
+      break;
+    }
     case "orchestration worker-show": {
       const w = state.workers.find((row) => row.dispatchId === arg("--dispatch"));
       result = {
@@ -429,7 +443,7 @@ function fakeOrca() {
       result = {};
       break;
     case "orchestration task-create": {
-      const task = { id: `new-task-${state.tasks.length}`, task_title: arg("--task-title"), spec: arg("--spec") };
+      const task = { id: `new-task-${state.tasks.length}`, task_title: arg("--task-title"), spec: arg("--spec"), deps: args.includes("--deps") ? JSON.parse(arg("--deps")) : [] };
       state.tasks.unshift(task);
       save();
       result = { task };
@@ -444,6 +458,9 @@ function fakeOrca() {
       const dispatchId = `start-${state.starts.length + 1}`;
       const worktree = arg("--worktree");
       const worktreeId = worktree === "new-top-level" ? `repo::/wt/issue-${issue}` : worktree.slice(3);
+      if (state.workers.some((w) => w.screen && w.resource.worktreeId === worktreeId && w.dispatchStatus === "dispatched")) {
+        throw new Error("上一个 worker 还在同一 worktree 里跑");
+      }
       const fail = state.fail[issue]?.includes(agent);
       state.starts.push({ issue, taskId, agent, model, retryOf, dispatchId, worktree });
       state.workers.unshift({
@@ -466,14 +483,16 @@ function fakeOrca() {
   process.stdout.write(JSON.stringify({ ok: true, result }));
 }
 
-async function offlineTick(t, { issues, pulls = [], tasks = [], workers = [], fail = {}, lanes = 2 }) {
+async function offlineTick(t, { issues, pulls = [], tasks = [], workers = [], fail = {}, lanes = 2, acceptMax = 0 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
   const flowLog = join(dir, "orca-flow.log");
-  writeFileSync(fixture, JSON.stringify({ tasks, workers, fail, reason: REASON, starts: [] }));
+  writeFileSync(fixture, JSON.stringify({ tasks, workers, fail, reason: REASON, starts: [], stops: [] }));
   writeFileSync(join(dir, "run"), "offline-run");
+  mkdirSync(join(dir, "home"));
   writeFileSync(join(dir, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
   writeFileSync(join(dir, "codex"), "#!/bin/sh\necho 'Logged in'\n", { mode: 0o755 });
+  writeFileSync(join(dir, "agy"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
   // CI 的 HEAD 可能是 detached。测试让协调器钩子看到分支，并拦住任何真实 fetch / checkout。
   writeFileSync(join(dir, "git"), `#!/bin/sh
 case "$1" in
@@ -519,15 +538,17 @@ esac
   t.after(() => server.close());
 
   const env = {
-    ...process.env, PATH: `${dir}:${process.env.PATH}`, FAKE_ORCA_STATE: fixture,
+    ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: join(dir, "home"), FAKE_ORCA_STATE: fixture,
     FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]),
-    FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_LANES: String(lanes), FLOW_ACCEPT_MAX: "0",
+    FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_LANES: String(lanes), FLOW_ACCEPT_MAX: String(acceptMax),
     FLOW_STATE_DIR: dir, FLOW_LOG: flowLog, STATE_DIR: dir, RUN_FILE: join(dir, "run"),
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.url", GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
     GIT_ALLOW_PROTOCOL: "file", GH_TOKEN: "fixture", AGENTCTL_API_BASE: `http://127.0.0.1:${server.address().port}`,
-    CLAUDE_PROBE: "0", CODEX_BIN: "codex", IMPL_CHANNEL: "", IMPL_MODEL: "",
+    CLAUDE_PROBE: "0", CODEX_BIN: "codex", AGY_BIN: "agy", IMPL_CHANNEL: "", IMPL_MODEL: "",
+    ARKCLI_CODING_PLAN_API_KEY: "", QWEN_TOKEN_PLAN_CN_API_KEY: "",
   };
   return {
+    dir,
     labelChanges,
     async tick() {
       let code = 0;
@@ -542,6 +563,72 @@ esac
     },
   };
 }
+
+function neonWorker(dispatchId, taskId, issue, screen) {
+  const running = worker(dispatchId, taskId);
+  return {
+    ...running, screen,
+    resource: { worktreeId: `repo::/wt/issue-${issue}` },
+    projection: { ...running.projection, provider: { id: "antigravity" } },
+  };
+}
+
+test("route-07：实现、返工、验收的 Neon 额度用完，停掉后同一轮在原 worktree 改派 Sonnet", async (t) => {
+  const original = [
+    { ...task("impl", "vk#501 实现"), spec: "原实现任务书" },
+    { ...task("rework", "vk#502 返工 r1"), spec: "原返工任务书" },
+    { ...task("accept", `vk#503 验收 ${testHead.slice(0, 7)}`), spec: `原验收任务书\nhead_sha: ${testHead}`, deps: ["prev-impl"] },
+  ];
+  const limit = ["Individual quota reached for this model.", "Resets in 91h36m40s"];
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(501, "doing"), boardIssue(502, "doing"), boardIssue(503, "review"), boardIssue(504, "review")],
+    tasks: [...original, task("prev-impl", "vk#503 实现", "completed"), task("healthy", "vk#504 验收 bbbbbbb")],
+    workers: [
+      neonWorker("d1", "impl", 501, limit), neonWorker("d2", "rework", 502, limit),
+      neonWorker("d3", "accept", 503, limit), neonWorker("healthy", "healthy", 504, ["Quota settings: Resets in 1h"]),
+    ],
+    acceptMax: 2,
+  });
+  const start = Math.floor(Date.now() / 1000);
+  const result = await runner.tick();
+  const duration = 91 * 3600 + 36 * 60 + 40;
+  const [until, text] = readFileSync(join(runner.dir, "neon-exhausted"), "utf8").trim().split("\t");
+  assert.ok(Number(until) >= start + duration && Number(until) <= Math.floor(Date.now() / 1000) + duration, until);
+  assert.match(text, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(existsSync(join(runner.dir, "codex-exhausted")), false);
+  assert.deepEqual(result.stops, ["d1", "d2", "d3"]);
+  assert.deepEqual(result.starts.map(({ issue, agent, model, worktree }) => [issue, agent, model, worktree]), [
+    [501, "claude", "sonnet", "id:repo::/wt/issue-501"],
+    [502, "claude", "sonnet", "id:repo::/wt/issue-502"],
+    [503, "claude", "sonnet", "id:repo::/wt/issue-503"],
+  ]);
+  assert.deepEqual(result.report.dispatched.map(({ issue, kind, rerouted }) => [issue, kind, rerouted]), [
+    [501, "impl", true], [502, "rework", true], [503, "accept", true],
+  ]);
+  for (const [{ issue, taskId }, source] of result.starts.map((row, i) => [row, original[i]])) {
+    const replacement = result.tasks.find((row) => row.id === taskId);
+    assert.equal(replacement.task_title, source.task_title);
+    assert.ok(replacement.spec.startsWith(source.spec));
+    assert.ok(result.log.includes(`Neon 额度用完，到 ${text} 为止 → #${issue} 改派 Sonnet`));
+  }
+  const acceptance = result.tasks.find((row) => row.id === result.starts[2].taskId);
+  assert.equal(acceptance.spec, original[2].spec);
+  assert.deepEqual(acceptance.deps, original[2].deps);
+  assert.equal(hasAcceptTask(result, 503, testHead.slice(0, 7)), true);
+  assert.deepEqual((await runner.tick()).starts, result.starts);
+});
+
+test("route-07：Neon 重置时间解析不出时按 5 小时冷却", async (t) => {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(505, "doing")],
+    tasks: [{ ...task("impl", "vk#505 实现"), spec: "原任务书" }],
+    workers: [neonWorker("d1", "impl", 505, ["Individual quota reached. Resets in unknown"])],
+  });
+  const start = Math.floor(Date.now() / 1000);
+  await runner.tick();
+  const [until] = readFileSync(join(runner.dir, "neon-exhausted"), "utf8").split("\t");
+  assert.ok(Number(until) >= start + 5 * 3600 && Number(until) <= Math.floor(Date.now() / 1000) + 5 * 3600, until);
+});
 
 test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 Sonnet", async (t) => {
   const runner = await offlineTick(t, {
