@@ -90,6 +90,35 @@ test("ACC-plugin-v2-01: runtime surface and on-demand skill references", () => {
   }
 });
 
+test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references", () => {
+  const directory = join(plugin, "skills");
+  for (const file of readdirSync(directory, { recursive: true, withFileTypes: true })) {
+    if (file.isFile()) {
+      assert.doesNotMatch(readFileSync(join(file.parentPath, file.name), "utf8"), /hifabu-plugin\/\d/, file.name);
+    }
+  }
+});
+
+test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 404 snapshot", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const dir = temp(t);
+  const transport = await localFixture(dir, { maker });
+  t.after(() => transport.close());
+  for (const [supported, status] of [[false, 200], [true, 404]]) {
+    transport.groupSnapshotsSupported = supported;
+    transport.groupSnapshotStatus = status;
+    const data = await transport.run("group", "list");
+    assert.equal(data.reason, "service_outdated");
+    assert.equal(data.reportedAt, null);
+    assert.deepEqual(data.groups, []);
+    assert.match(data.nextStep, /服务端还没更新完.*过一会儿再试/);
+    assert.doesNotMatch(data.nextStep, /更新发布机|发布机.*更新/);
+    const human = await exec(maker, ["--offline", "--data", transport.dataDir, "group", "list"], { timeout: 10_000 });
+    assert.equal(human.stdout.trim(), data.nextStep);
+  }
+});
+
 test("ACC-plugin-v2-03: committed project identity is carried by Git worktrees and renames", (t) => {
   const work = temp(t);
   const original = join(work, "original");
@@ -184,8 +213,8 @@ test("ACC-plugin-v2-10: only newer versions are reported, failed checks leave de
   }
 });
 
-test("ACC-plugin-v2-04/06/07/08: installed plugin, permissions, delivery resumption and logout on loopback", {
-  skip: !canUseClaude, timeout: 90_000,
+test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
+  skip: !canUseClaude, timeout: 180_000,
 }, async (t) => {
   const dir = temp(t);
   const project = join(dir, "project");
@@ -252,7 +281,7 @@ test("ACC-plugin-v2-04/06/07/08: installed plugin, permissions, delivery resumpt
     schema: "hifabu.delivery/1", work: { key: "p_example/05", title: "纸飞机" }, cuts: [{
       video: { name: variant, sha256: hash, size: statSync(source).size },
       copy: { default: { title: "纸飞机", body: "折一架纸飞机。", tags: ["手工"] } },
-    }], target: { group: "常用组" }, from: { client: "hifabu-plugin/0.2.0" },
+    }], target: { group: "常用组" },
   };
 
   const bash = (...parts) => tool("Bash", { command: ["hifabu", "--data", quote(data), "--offline", ...parts, "--json"].join(" ") });
@@ -318,7 +347,7 @@ test("ACC-plugin-v2-04/06/07/08: installed plugin, permissions, delivery resumpt
   assert.deepEqual(transport.blobs.get(hash).offsets, [0, dropAt]);
   assert.equal(transport.blobs.get(hash).sha, hash);
   assert.equal(transport.deliveries.size, 1);
-  assert.deepEqual(delivery.manifest, manifest);
+  assert.deepEqual(delivery.manifest, { ...manifest, from: { client: "hifabu-plugin/" + version } });
   assert.equal(flow.turns.length, 5);
   assert.equal(flow.prompts.filter(({ tool_name }) => tool_name === "Edit").length, 1);
   assert.equal(JSON.parse(readFileSync(settings)).extraKnownMarketplaces.hifabu.autoUpdate, true);
@@ -356,7 +385,10 @@ test("ACC-plugin-v2-04/06/07/08: installed plugin, permissions, delivery resumpt
   assert.equal(value(await fromPlugin("group", "list")).reportedAt, oldTimestamp);
   assert.equal(value(await preview()).dryRun, true);
   transport.groupSnapshot = null;
-  assert.deepEqual(value(await fromPlugin("group", "list")), { groups: [], reportedAt: null, ok: true });
+  const empty = value(await fromPlugin("group", "list"));
+  assert.equal(empty.reason, "publisher_outdated");
+  assert.equal(empty.reportedAt, null);
+  assert.deepEqual(empty.groups, []);
   assert.equal(value(await preview()).dryRun, true);
   transport.groupSnapshot = { ...snapshot, reportedAt: Date.now(), groups: snapshot.groups.slice(1) };
   const missing = await preview();
@@ -364,6 +396,65 @@ test("ACC-plugin-v2-04/06/07/08: installed plugin, permissions, delivery resumpt
   assert.equal(value(missing).error.code, "group_not_found");
   assert.match(value(missing).error.message, /短片组/);
   assert.equal(transport.deliveries.size, 2);
+
+  const episode = "17_离线演示.mp4";
+  const episodeSource = join(project, episode);
+  const episodeMedia = join(staging, episode);
+  const episodeManifest = join(staging, "episode-17.json");
+  const episodeBytes = Buffer.from("offline episode 17");
+  writeFileSync(episodeSource, episodeBytes);
+  const newProject = { ...expectedProject, id: "p_unreported" };
+  const newPreference = join(data, "projects", newProject.id + ".json");
+  writeFileSync(convention, pretty(newProject));
+  const episodeDraft = {
+    schema: "hifabu.delivery/1", work: { key: newProject.id + "/17", title: "离线演示" },
+    cuts: [{ video: { name: episode, sha256: sha(episodeBytes), size: episodeBytes.length } }],
+    target: { group: "常用组" },
+  };
+  transport.groupSnapshot = null;
+  transport.accepts = undefined;
+  const request = "把 17 期交给发布机";
+  const start = [skill, read(marker), read(convention), readRef("project-setup"), read(newPreference), bash("group", "list")];
+  const noPublisher = value(await fromPlugin("group", "list"));
+  assert.equal(noPublisher.reason, "no_publisher");
+  const stopped = await conversation(main, request, [
+    ...start, (input) => {
+      const messages = JSON.stringify(input.messages);
+      assert.ok(messages.includes(noPublisher.nextStep));
+      assert.match(messages, /停在暂存之前.*不创建清单.*不上传.*不索要组名/);
+      return noPublisher.nextStep + "发布机连上以后再说一次，就接着交这一期。";
+    },
+  ]);
+  assert.deepEqual(stopped.turns, [noPublisher.nextStep + "发布机连上以后再说一次，就接着交这一期。"]);
+  assert.equal(stopped.tools.some(({ name }) => name === "Write" || name === "AskUserQuestion"), false);
+  assert.equal(observed(stopped, /\b(?:cp|work push)\b/), false);
+  assert.equal(existsSync(episodeManifest) || existsSync(episodeMedia) || existsSync(newPreference), false);
+  assert.equal(transport.deliveries.size, 2);
+  assert.equal(transport.blobs.has(sha(episodeBytes)), false);
+
+  transport.groupSnapshot = { ...snapshot, reportedAt: Date.now(), groups: snapshot.groups.slice(0, 1) };
+  transport.accepts = ["hifabu.delivery/1"];
+  const resumed = await conversation(main, request, [
+    ...start, write(newPreference, { group: "常用组" }), read(newPreference),
+    tool("Bash", { command: "cp " + quote(episodeSource) + " " + quote(episodeMedia) }),
+    write(episodeManifest, episodeDraft), bash("work", "push", quote(episodeManifest), "--dry-run"), bash("work", "push", quote(episodeManifest)),
+    "第 17 期已登记，常用组，后台正在传。",
+  ]);
+  assert.equal(resumed.turns.length, 1);
+  const delivered = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === newProject.id + "/17"));
+  assert.deepEqual(delivered.manifest, { ...episodeDraft, from: { client: "hifabu-plugin/" + version } });
+  await until(() => !existsSync(transport.lock));
+
+  transport.groupSnapshot = null;
+  const remembered = await conversation(main, request, [
+    ...start,
+    bash("work", "push", quote(episodeManifest), "--dry-run"), bash("work", "push", quote(episodeManifest)),
+    "第 17 期已重新登记。发布机还没同步账号组，没法确认这个组在不在。",
+  ]);
+  assert.equal(remembered.turns.length, 1);
+  assert.match(remembered.turns[0], /没法确认这个组在不在/);
+  await until(() => transport.deliveries.size === 4);
+  t.diagnostic("ACC-plugin-fb-04: loopback scripted Claude stopped without staging or uploading, resumed when the snapshot arrived, and delivered with a remembered group while the snapshot was unavailable.");
 
   const negative = install("deny-home");
   const deniedMarker = join(negative.data, "auto-update.json");

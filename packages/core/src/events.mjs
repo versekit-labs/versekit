@@ -48,6 +48,7 @@ export const EVENTS = {
   // 卡片里的成片数、平台稿数在投递那一刻按当前状态算，不读 payload：为了等一批平台稿建完，通道会晚一点再发。
   "work.awaiting_confirm": { severity: "info", required: false, card: "work" },
   "delivery.failed": { severity: "warn", required: false, internal: true },
+  "relay.group_snapshot_failed": { severity: "warn", required: false, internal: true },
 
   "approval.requested": { severity: "warn", required: true, card: "approval" },
 

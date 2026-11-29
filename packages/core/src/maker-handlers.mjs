@@ -2,13 +2,45 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getGroupSnapshot } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { deliveryCopy, deliveryFiles, isVersionedDelivery, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { checkWorkPlan, COPY_LIMITS, copyFor, copyViolations } from "./plan-rules.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
   throw Object.assign(new Error(message), hint ? { hint } : {});
 };
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function validateManifestForPush(manifest, clientName) {
+  if (manifest.schema === DELIVERY_V1) {
+    if (!Object.hasOwn(manifest, "from")) manifest.from = {};
+    if (isObject(manifest.from) && !Object.hasOwn(manifest.from, "client")) manifest.from.client = clientName();
+
+    const unknown = [];
+    function checkFields(value, rule, path) {
+      if (rule.$ref) rule = deliverySchema.$defs[rule.$ref.slice("#/$defs/".length)];
+      if (rule.items && Array.isArray(value)) {
+        value.forEach((entry, i) => checkFields(entry, rule.items, `${path}[${i}]`));
+      }
+      if (rule.properties && isObject(value)) {
+        for (const [key, entry] of Object.entries(value)) {
+          const field = /^[A-Za-z_$][\w$]*$/.test(key)
+            ? (path ? `${path}.${key}` : key)
+            : path + "[" + JSON.stringify(key) + "]";
+          if (Object.hasOwn(rule.properties, key)) checkFields(entry, rule.properties[key], field);
+          else unknown.push(field);
+        }
+      }
+    }
+    checkFields(manifest, deliverySchema, "");
+    if (unknown.length) {
+      throw Object.assign(new Error("这个版本的 Hifabu 不认识这些清单字段：" + unknown.map((field) => `「${field}」`).join("、") + "。"),
+        { code: "unknown_field", hint: "删去这些字段，或更新插件后重新预览。" });
+    }
+  }
+  validateDeliveryV1(manifest);
+}
 
 /** v1 uses file identities on the wire. The work pipeline still takes cuts with local asset paths. */
 export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") {
@@ -34,7 +66,7 @@ export async function deliveryTargetPlatforms(cfg, group) {
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
-export function createDeliveryHandlers({ makerConnection, state, uploadQueue, defaultGroupOf = () => null, onFailure = () => {}, log = () => {} }) {
+export function createDeliveryHandlers({ makerConnection, state, uploadQueue, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, log = () => {} }) {
   const uploading = new Map();
   const sameMaker = (row, cfg) => row.url === cfg.url && (row.connectionKey ? row.connectionKey === relayConnectionKey(cfg) : !cfg.accountId);
   const makerFailures = (cfg) => state.failures().filter((row) => sameMaker(row, cfg) && Date.now() - row.updatedAt < RETENTION_MS);
@@ -72,7 +104,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         fail(`清单不是合法的 JSON：${manifest}（${err.message}）`);
       }
       const deliveryV1 = isVersionedDelivery(raw);
-      if (deliveryV1) validateDeliveryV1(raw);
+      if (deliveryV1) validateManifestForPush(raw, clientName);
       const groupName = String(deliveryV1 ? raw.target.group : group ?? cfg.defaultGroup ?? defaultGroupOf(manifest) ?? "").trim();
       if (!groupName) fail("要先选账号组：投递到发布机上的哪个账号组", "--group <组名>，或用 vk relay connect 记住默认组");
       if (deliveryV1 && group != null && group.trim() !== groupName) fail("指定的账号组和清单里的目标组不一致。", "让 --group 和清单的 target.group 一致。");

@@ -95,7 +95,9 @@ test("ACC-iface-06 两个 Hifabu 账号的快照和版本声明隔离，快照�
   await listDeliveries({ ...conn(publisherA), accepts: ["hifabu.delivery/1"], groupSnapshot: snapshot });
   await listDeliveries({ ...conn(publisherB), accepts: ["hifabu.delivery/2"], groupSnapshot: null });
   assert.equal(await getGroupSnapshot(conn(makerB)), null);
-  assert.deepEqual((await ping(conn(makerA))).accepts, ["hifabu.delivery/1"]);
+  const makerPing = await ping(conn(makerA));
+  assert.deepEqual(makerPing.relay.features, ["group-snapshot"]);
+  assert.deepEqual(makerPing.accepts, ["hifabu.delivery/1"]);
   assert.deepEqual((await ping(conn(makerB))).accepts, ["hifabu.delivery/2"]);
 
   await start(false);
@@ -104,6 +106,9 @@ test("ACC-iface-06 两个 Hifabu 账号的快照和版本声明隔离，快照�
     reportedAt: snapshot.reportedAt,
     groups: [{ name: "A 组", default: true, accounts: [{ platform: "bilibili", name: "显示名" }] }],
   });
+  await listDeliveries({ ...conn(publisherA), accepts: ["hifabu.delivery/1"],
+    groupSnapshot: { ...snapshot, reportedAt: snapshot.reportedAt - 1, groups: [] } });
+  assert.equal((await getGroupSnapshot(conn(makerA))).reportedAt, snapshot.reportedAt, "晚到的旧快照不能覆盖同一台发布机的报告");
   const invalid = { ...snapshot, device: { ...snapshot.device, name: "C:\\Users\\test" } };
   await assert.rejects(listDeliveries({ ...conn(publisherA), accepts: ["hifabu.delivery/2"], groupSnapshot: invalid }), { code: "invalid_group_snapshot" });
   assert.deepEqual((await ping(conn(makerA))).accepts, ["hifabu.delivery/1"]);

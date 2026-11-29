@@ -246,7 +246,7 @@ function validChallenge(challenge, origin, now) {
 
 export function createCloudHandlers({
   offline, openBrowser, log, credentialsDir, credentialName = "hifabu-machine.json",
-  persistMachineToken = true, defaultRole = "executor",
+  persistMachineToken = true, defaultRole = "executor", onPublisherLinked = () => {},
 }) {
   const credentialFile = join(credentialsDir, credentialName);
   const makerStore = persistMachineToken ? null : makerCredentialStore(credentialFile);
@@ -450,6 +450,11 @@ export function createCloudHandlers({
       }
       save(data, attempt);
       finish(attempt, "linked");
+      if (data.role === "executor") {
+        void Promise.resolve().then(onPublisherLinked).catch((err) => {
+          log(`[cloud] 账号组同步失败：${err.message}`);
+        });
+      }
     } catch (err) {
       if (pending !== attempt) return;
       if (err.code === "cloud_unavailable" || err.status >= 500) return schedulePoll(attempt);

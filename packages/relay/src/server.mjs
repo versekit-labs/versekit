@@ -56,7 +56,12 @@ function storageAt(root) {
   const activityPath = join(root, "activity.json");
   const readActivity = () => existsSync(activityPath) ? JSON.parse(readFileSync(activityPath, "utf8")) : {};
   const saveActivity = (patch) => {
-    const next = { ...readActivity(), ...patch };
+    const previous = readActivity();
+    const next = { ...previous, ...patch };
+    const snapshot = patch.groupSnapshot;
+    // A pull started before a group change can reach the relay after the immediate report.
+    if (snapshot && previous.groupSnapshot?.device?.id === snapshot.device.id &&
+        previous.groupSnapshot.reportedAt > snapshot.reportedAt) next.groupSnapshot = previous.groupSnapshot;
     const tmp = `${activityPath}.tmp`;
     writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
     renameSync(tmp, activityPath);
@@ -511,8 +516,11 @@ export function createRelayServer({
     }
     storage.ensure();
     const pullDeliveries = (patch) => {
-      saveActivity({ ...patch, lastPullAt: now() });
-      const want = (url.searchParams.get("state") ?? "pending,downloaded").split(",").filter((s) => STATES.includes(s));
+      const state = url.searchParams.get("state");
+      const snapshotOnly = state === "" && patch?.groupSnapshot;
+      saveActivity(snapshotOnly ? patch : { ...patch, lastPullAt: now() });
+      const want = (state ?? "pending,downloaded").split(",").filter((s) => STATES.includes(s));
+      if (!want.length) return send(res, 200, { deliveries: [] });
       const rows = allDeliveries().filter((d) => want.includes(d.state) && (patch || !isVersionedDelivery(d.manifest)))
         .sort((a, b) => a.created_at - b.created_at);
       return send(res, 200, { deliveries: rows.map(view) });
@@ -521,7 +529,7 @@ export function createRelayServer({
     if (kind === "ping" && m === "GET") {
       const details = url.searchParams.get("details") === "1";
       const { accepts, groupSnapshot: _private, ...activity } = readActivity();
-      return send(res, 200, { ok: true, role, ...(accepts ? { accepts } : {}),
+      return send(res, 200, { ok: true, role, relay: { features: ["group-snapshot"] }, ...(accepts ? { accepts } : {}),
         ...(details ? { ...activity, freeBytes: free(), minFreeBytes } : {}) });
     }
     if (kind === "blobs" && SHA.test(key ?? "")) {

@@ -236,9 +236,17 @@ test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传
     db.close();
   }
   await stopDaemon();
+  const restartedAt = Date.now();
   const enabled = await startDaemon();
   assert.equal(enabled.relayEnabled, true, "重启后重新核对，旧状态不等到令牌过期才更新");
   assert.equal((await request("/api/relay")).url, relayUrl, "后台直接使用账号服务带下来的地址");
+  const snapshotFailure = await until(async () => (await request("/api/events?since=" + restartedAt)).rows
+    .find(({ type }) => type === "relay.group_snapshot_failed"));
+  assert.equal(snapshotFailure.severity, "warn");
+  assert.deepEqual(snapshotFailure.payload, {
+    error_code: "unreachable",
+    message: "账号组同步失败，发布机会在下一轮拉取时重试。",
+  });
   const refreshed = JSON.parse(readFileSync(credentialFile, "utf8"));
   assert.notEqual(refreshed.machineToken, initial.machineToken);
 
