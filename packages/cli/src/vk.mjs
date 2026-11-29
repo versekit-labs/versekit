@@ -943,6 +943,7 @@ async function cmdServe() {
   const log = (m) => (human ? console.log(m) : console.error(m));
   const { relayConnection: machineRelay, ...cloud } = createCloudHandlers({
     offline, openBrowser, log, credentialsDir: paths().credentials,
+    onPublisherLinked: () => handlers.reportPublisherGroups(),
   });
   const uploadQueue = createRelayUploadQueue({
     log,
@@ -967,6 +968,7 @@ async function cmdServe() {
   // 后台自动更新只在「用安装命令装出来的」程序上有意义；源码目录里（开发）不启动。
   const autoUpdate = service.installLayout().installed ? { apply: async () => service.startDetachedUpdate(), busy: activeLogins } : null;
   const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate });
+  void handlers.reportPublisherGroups();
   uploadQueue.start();
   if (offline) log("离线模式：不会访问任何平台");
 

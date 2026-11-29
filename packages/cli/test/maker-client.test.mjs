@@ -16,7 +16,7 @@ import { createCloudServer, sessionCookieName } from "../../cloud/src/server.mjs
 import { callCloud, cloudRoute } from "../../cloud/src/transport.mjs";
 import { close, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
 import { CLOUD_COMMANDS, COMMANDS, MAKER_COMMANDS } from "../../core/src/commands.mjs";
-import { listDeliveries } from "../../relay/src/client.mjs";
+import { getGroupSnapshot, listDeliveries } from "../../relay/src/client.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -263,8 +263,8 @@ async function freePort() {
   return port;
 }
 
-async function eventually(probe) {
-  const deadline = Date.now() + 15_000;
+async function eventually(probe, timeout = 15_000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await probe();
     if (value) return value;
@@ -274,7 +274,7 @@ async function eventually(probe) {
 }
 
 test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out of ps, output and logs", {
-  skip: process.platform === "win32", timeout: 45_000,
+  skip: process.platform === "win32", timeout: 90_000,
 }, async (t) => {
   const deviceId = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
   const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -305,6 +305,8 @@ test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out 
       payload = { state: "linked", refreshToken, ...machine() };
     } else if (req.url === route("device.refresh") && auth === `Bearer ${refreshToken}`) {
       payload = machine();
+    } else if (req.url === "/v1/ping?details=1" && auth === `Bearer ${machineToken}`) {
+      payload = { relay: { features: ["group-snapshot"] } };
     } else if (req.url === "/v1/group-snapshot" && auth === `Bearer ${machineToken}`) {
       payload = { snapshot: null };
     } else if (req.url === route("device.revoke.self") && auth === `Bearer ${refreshToken}`) {
@@ -433,8 +435,11 @@ if (operation === "-i" || operation === "store") {
       assert.match(envStatus.message, /来自环境变量 HIFABU_DEVICE_TOKEN/);
       assert.match(capture(await environmentRun(refreshToken, "cloud", "status", "--human")), /来自环境变量 HIFABU_DEVICE_TOKEN/);
       assert.equal(JSON.parse(capture(await environmentRun(refreshToken, "cloud", "login"))).loggedIn, true);
-      assert.deepEqual(JSON.parse(capture(await environmentRun(refreshToken, "group", "list"))),
-        { groups: [], reportedAt: null, ok: true });
+      const groups = JSON.parse(capture(await environmentRun(refreshToken, "group", "list", "--json")));
+      assert.equal(groups.reason, "no_publisher");
+      assert.equal(groups.reportedAt, null);
+      assert.deepEqual(groups.groups, []);
+      assert.match(groups.nextStep, /登录同一个账号/);
       await assert.rejects(environmentRun(refreshToken, "cloud", "logout"), (failure) => {
         assert.equal(failure.code, 1);
         const { error } = JSON.parse(capture(failure));
@@ -545,11 +550,77 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   assert.equal(cached.loggedIn, true);
   assert.equal(cached.credentialStorage, "file");
   assert.match((await runMaker("cloud", "status", "--human")).stdout, /device\.json.*600/);
-  assert.deepEqual(JSON.parse((await runMaker("group", "list")).stdout), { groups: [], reportedAt: null, ok: true });
+  const listGroups = async () => JSON.parse((await runMaker("group", "list", "--json")).stdout);
+  const noPublisher = await listGroups();
+  assert.equal(noPublisher.reason, "no_publisher");
+  assert.equal(noPublisher.reportedAt, null);
+  assert.deepEqual(noPublisher.groups, []);
+  assert.equal((await runMaker("group", "list")).stdout.trim(), noPublisher.nextStep);
 
   const execLink = await callCloud(origin, "device.link.start", { name: "离线发布机", role: "executor" });
   await decide(execLink.url);
   const executor = await callCloud(origin, "device.link.poll", {}, bearer(execLink.pollToken));
+  await listDeliveries({ url, token: executor.machineToken });
+  const outdated = await listGroups();
+  assert.equal(outdated.reason, "publisher_outdated");
+  assert.equal(outdated.reportedAt, null);
+  assert.match(outdated.nextStep, /版本太旧.*更新/);
+
+  await t.test("ACC-plugin-fb-02: startup, login, and group or account changes report before the next pull", async () => {
+    const executorHome = join(directory, "exec");
+    const publisherEnv = { ...env, HIFABU_HOME: executorHome, HIFABU_RELAY_START_DELAY_MS: "300000" };
+    const runPublisher = (...args) => exec(process.execPath, [full, ...args], { env: publisherEnv, timeout: 20_000 });
+    await runPublisher("init");
+    const credentials = join(executorHome, ".config", "versekit", "credentials");
+    mkdirSync(credentials, { recursive: true, mode: 0o700 });
+    writeFileSync(join(credentials, "hifabu-machine.json"), JSON.stringify({ ...executor, checkedAt: Date.now(), origin }), { mode: 0o600 });
+    const makerMachine = await callCloud(origin, "device.refresh", {}, bearer(saved.refreshToken));
+    const publisherPort = await freePort();
+    const publisherDaemon = spawn(process.execPath, [full, "serve", "--offline", "--port", String(publisherPort)],
+      { env: publisherEnv, stdio: "ignore" });
+    const exit = once(publisherDaemon, "exit");
+    const snapshot = () => getGroupSnapshot({ url, token: makerMachine.machineToken });
+    const checkSnapshot = (matches) => eventually(async () => {
+      const current = await snapshot();
+      return current && matches(current) ? current : null;
+    }, 10_000);
+    try {
+      await checkSnapshot(({ groups }) => groups.length === 0);
+      const noGroups = await listGroups();
+      assert.equal(noGroups.reason, "no_groups");
+      assert.match(noGroups.nextStep, /建一个并接入账号/);
+      assert.ok(noGroups.reportedAt > 0);
+      await runPublisher("group", "add", "新组");
+      await checkSnapshot(({ groups }) => groups[0]?.name === "新组");
+      await runPublisher("group", "rename", "新组", "改名组");
+      await checkSnapshot(({ groups }) => groups[0]?.name === "改名组");
+      const { id } = JSON.parse((await runPublisher("account", "add", "bilibili", "--group", "改名组", "--name", "测试号")).stdout);
+      await checkSnapshot(({ groups }) => groups[0]?.accounts[0]?.name === "测试号");
+      await runPublisher("account", "rename", id, "--name", "改名号");
+      const renamed = await checkSnapshot(({ groups }) => groups[0]?.accounts[0]?.name === "改名号");
+      assert.deepEqual(renamed.groups, [{ name: "改名组", accounts: [{ platform: "bilibili", name: "改名号" }] }]);
+      await runPublisher("account", "remove", id);
+      const removed = await checkSnapshot(({ groups }) => groups[0]?.accounts.length === 0);
+      await runPublisher("cloud", "logout");
+      rmSync(browserLog, { force: true });
+      const login = runPublisher("cloud", "login", "--name", "重新接入的离线发布机");
+      // Attach the rejection handler before waiting for the stub browser.
+      const result = login.then(({ stdout }) => JSON.parse(stdout), (error) => ({ error }));
+      const link = await eventually(() => {
+        if (existsSync(browserLog)) return readFileSync(browserLog, "utf8");
+      });
+      await decide(link);
+      const linked = await result;
+      if (linked.error) throw linked.error;
+      assert.equal(linked.state, "linked");
+      const afterLogin = await checkSnapshot(({ device, reportedAt }) => device.id !== removed.device.id && reportedAt > removed.reportedAt);
+      assert.deepEqual(afterLogin.groups, removed.groups);
+    } finally {
+      publisherDaemon.kill("SIGTERM");
+      await exit;
+    }
+  });
+
   const fullLink = await callCloud(origin, "device.link.start", { name: "离线完整版", role: "maker" });
   await decide(fullLink.url);
   const fullDevice = await callCloud(origin, "device.link.poll", {}, bearer(fullLink.pollToken));
@@ -610,6 +681,35 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   assert.throws(() => statSync(join(dataDir, "queue")), { code: "ENOENT" }, "预览没有登记上传");
   evidence("FULL DRY RUN\n" + previewFull.stdout + "MAKER DRY RUN\n" + previewMaker.stdout + "MATCH: byte-for-byte (no fields excluded)");
 
+  const invalidPath = join(directory, "unknown-fields.json");
+  const invalid = JSON.parse(readFileSync(manifest, "utf8"));
+  invalid.extra = true;
+  invalid.work.topic = "未知字段";
+  invalid.cuts.push({ ...invalid.cuts[0], platform: "bilibili" });
+  invalid.cuts[0].copy.default.subtitle = "未知字段";
+  invalid.cuts[0].video.duration = 1;
+  invalid.target.account = "unknown";
+  invalid.from.tool = "unknown";
+  writeFileSync(invalidPath, JSON.stringify(invalid));
+  for (const mode of [[], ["--dry-run"]]) {
+    const args = ["work", "push", invalidPath, "--json", ...mode];
+    const reject = (run) => run(...args).then(() => assert.fail("未知字段必须拒绝"), ({ code, stdout }) => {
+      assert.equal(code, 1);
+      return JSON.parse(stdout);
+    });
+    const [fromFull, fromMaker] = await Promise.all([reject(runFull), reject(runMaker)]);
+    assert.deepEqual(fromMaker, fromFull);
+    assert.equal(fromMaker.error.code, "unknown_field");
+    for (const field of ["extra", "work.topic", "cuts[1].platform", "cuts[0].copy.default.subtitle", "cuts[0].video.duration", "target.account", "from.tool"]) {
+      assert.ok(fromMaker.error.message.includes("「" + field + "」"), field);
+    }
+  }
+  assert.deepEqual(await pull(), []);
+  assert.throws(() => statSync(join(dataDir, "queue")), { code: "ENOENT" }, "未知字段没有登记上传");
+  const makerMachine = await callCloud(origin, "device.refresh", {}, bearer(saved.refreshToken));
+  const blob = await fetch(url + "/v1/blobs/" + hash(clip) + "/status", { headers: bearer(makerMachine.machineToken) });
+  assert.deepEqual(await blob.json(), { complete: false, received: 0 });
+
   mkdirSync(join(directory, ".hifabu"));
   writeFileSync(join(directory, ".hifabu", "project.json"), '{"id":"offline_project"}');
   mkdirSync(join(dataDir, "projects"));
@@ -635,6 +735,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   await startRelay();
   assert.deepEqual(await eventually(async () => {
     const rows = await pull();
+    if (rows.length) assert.equal(rows[0].manifest.from.client, "maker-test");
     return rows.length ? rows.map(({ id }) => id) : null;
   }), [queued.id]);
   assert.equal(JSON.parse((await runMaker("delivery", "list")).stdout).deliveries[0].id, queued.id);
@@ -644,6 +745,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   const envManifest = join(directory, "env-manifest.json");
   const envDelivery = JSON.parse(readFileSync(manifest, "utf8"));
   envDelivery.work.key = "offline/18";
+  delete envDelivery.from;
   writeFileSync(envManifest, JSON.stringify(envDelivery));
   const envPush = await exec(maker, ["--data", envData, "--offline", "work", "push", envManifest], {
     env: { ...makerEnv, HIFABU_DEVICE_TOKEN: saved.refreshToken }, timeout: 20_000,
@@ -651,7 +753,9 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   const envJob = JSON.parse(envPush.stdout);
   assert.equal(envJob.state, "pending");
   assert.equal((envPush.stdout + envPush.stderr).includes(saved.refreshToken), false);
-  await eventually(async () => (await pull()).some(({ id }) => id === envJob.id));
+  const envRow = await eventually(async () => (await pull()).find(({ id }) => id === envJob.id));
+  assert.equal(envRow.manifest.from.client, "hifabu-plugin/" + JSON.parse(readFileSync(join(artifact, ".claude-plugin/plugin.json"), "utf8")).version);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(envManifest, "utf8")), "from"), false);
   await eventually(() => !existsSync(join(envData, "uploader.lock")));
   assert.equal(existsSync(join(envData, "device.json")), false);
 

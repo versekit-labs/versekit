@@ -116,9 +116,12 @@ export function assertPublisherAccepts(info, schema) {
   if (!Array.isArray(info.accepts) || !info.accepts.includes(schema)) throw unsupportedDelivery();
 }
 
-export async function getGroupSnapshot({ url, token }) {
+export async function getGroupSnapshot({ url, token }, { requireRoute = false } = {}) {
   const res = await request({ url, token, path: "/v1/group-snapshot", signal: AbortSignal.timeout(10_000) });
-  if (res.status === 404) return null; // Relay predating snapshots.
+  if (res.status === 404 && !requireRoute) {
+    await res.body?.cancel();
+    return null; // Older relays are still allowed on the delivery path.
+  }
   if (!res.ok) throw await failOf(res, "读取账号组快照失败");
   return (await res.json()).snapshot;
 }

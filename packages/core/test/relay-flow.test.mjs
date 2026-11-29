@@ -26,7 +26,8 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { updateConfig, readConfig } = await import("../src/config.mjs");
-const { createRelayServer, getGroupSnapshot, ping } = await import("../../relay/src/index.mjs");
+const { createRelayServer, getGroupSnapshot, ping, pushDelivery } = await import("../../relay/src/index.mjs");
+const { deliveryFiles } = await import("../../relay/src/delivery-v1.mjs");
 const { applyPublishResult, publishInputFor, resolvePublishAsset, resolvePublishCopy } = await import("../src/publish-flow.mjs");
 const { deliverPending, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
 
@@ -497,8 +498,9 @@ function deliveryV1(revision) {
 
 test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作品，未发稿更新、已发稿原样保留", async () => {
   const send = async (manifest) => {
-    as(MAKER);
-    const pushed = await maker["work.push"]({ manifest: manifestFile("episode-459.json", manifest) });
+    // Simulate a newer writer whose extensions are unknown to this publisher.
+    const files = deliveryFiles(manifest).map((file) => ({ ...file, path: join(ROOT, "src", file.name) }));
+    const pushed = await pushDelivery({ url, token: PUSH, group: manifest.target.group, manifest, files });
     const stored = JSON.parse(readFileSync(join(CLOUD, "deliveries", pushed.id + ".json"), "utf8"));
     assert.deepEqual(stored.manifest, manifest, "中转原样保存未知字段");
     as(PUBLISHER);

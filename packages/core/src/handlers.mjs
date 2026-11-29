@@ -9,8 +9,10 @@ import { chmodSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
 import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from "./index.mjs";
+import { isLoopback } from "../../cloud/src/transport.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
-import { deliveryFileKey, isVersionedDelivery, looksLikeLocalPath } from "../../relay/src/delivery-v1.mjs";
+import { listDeliveries } from "../../relay/src/client.mjs";
+import { ACCEPTED_DELIVERY_SCHEMAS, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath } from "../../relay/src/delivery-v1.mjs";
 import { queuePublish, queueCollect, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
@@ -396,6 +398,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   //
   // 制作机 work.push 只管上传；发布机后台拉取入库。云端只是文件和投递清单，这里不连任何平台。
   const RELAY_WEEK_MS = 7 * 864e5;
+  const SNAPSHOT_ERROR_CODES = new Set([
+    "unreachable", "unauthorized", "relay_disabled", "invalid_group_snapshot",
+    "cloud_credential_unreadable", "cloud_connection_changed", "cloud_token_expired",
+  ]);
   const relayConfig = () => {
     const r = readConfig().relay ?? {};
     const mins = Number(r.interval_minutes);
@@ -487,12 +493,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }));
   const defaultGroupId = (ref) => ref ? store.findGroup(ref)?.id : null;
 
+  let lastGroupSnapshotAt = 0;
   function publisherGroupSnapshot(defaultGroup) {
     const name = deviceName();
     const defaultId = defaultGroupId(defaultGroup);
+    lastGroupSnapshotAt = Math.max(Date.now(), lastGroupSnapshotAt + 1);
     return {
       device: { id: store.relayDeviceId(), name: safeLabel(name) ? name : "发布机" },
-      reportedAt: Date.now(),
+      reportedAt: lastGroupSnapshotAt,
       groups: store.listGroups().filter((group) => safeLabel(group.name)).map((group) => ({
         name: group.name,
         ...(group.id === defaultId ? { default: true } : {}),
@@ -500,6 +508,28 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       })),
     };
   }
+
+  async function reportPublisherGroups() {
+    try {
+      const { url, pullToken: token, defaultGroup } = relayConfig();
+      if (!url || !token || (offline && !isLoopback(new URL(url)))) return;
+      // Reuse the snapshot report from a pull, with no deliveries requested.
+      await listDeliveries({
+        url, token, states: [], accepts: ACCEPTED_DELIVERY_SCHEMAS,
+        groupSnapshot: publisherGroupSnapshot(defaultGroup),
+      });
+    } catch (err) {
+      const error_code = SNAPSHOT_ERROR_CODES.has(err.code) ? err.code : "group_snapshot_report_failed";
+      const message = "账号组同步失败，发布机会在下一轮拉取时重试。";
+      log(`[relay] ${message}（${error_code}）`);
+      try {
+        emit({ type: "relay.group_snapshot_failed", severity: "warn", payload: { error_code, message } });
+      } catch {
+        log("[relay] 无法保存账号组同步失败事件。");
+      }
+    }
+  }
+
   const pullState = (accountId) => {
     const st = store.getRelayState();
     return accountId ? st.pull_accounts?.[accountId] ?? {} : st;
@@ -615,6 +645,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     // 程序版本与后台自动更新（#217）。
     ...createDeliveryHandlers({ makerConnection, state: store.uploadState, uploadQueue, onFailure: emitDeliveryFailure, log }),
 
+    reportPublisherGroups,
     "relay.status": () => relayStatusView(),
 
     "relay.connect": async ({ url, token, push = false, group }) => {
@@ -640,6 +671,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         /* 非 POSIX */
       }
       log(`[relay] 已连接 ${clean}（${push ? "推送" : "拉取"}）`);
+      if (!push) void reportPublisherGroups();
       return { url: clean, role: want, connected: !warning, ...(defaultGroup ? { defaultGroup } : {}), ...(warning ? { warning } : {}), message: warning ?? (push ? "已连接中转，可以送作品了" : "已连接中转，后台会自动拉取（也可以在系统页立刻拉一轮）；成片大的话下载要几分钟，进度在系统页能看到") };
     },
 
@@ -776,6 +808,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // “无当前组”，还得再发一次 group.use 才能看到空组——那正是验收要排除的多余一步。
       store.useGroup(result.id);
       const current = { id: result.id, name: result.name };
+      if (!result.existed) void reportPublisherGroups();
       return { ...result, current, next: `下一步：vk account add <platform> --name <名字> --group ${result.name}` };
     },
 
@@ -783,6 +816,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const target = requireGroup(group);
       const result = store.renameGroup({ id: target.id, name });
       emit({ type: "group.renamed", payload: { groupId: target.id, from: result.previous ?? target.name, to: result.name } });
+      if (result.changed) void reportPublisherGroups();
       return result;
     },
     "group.use": ({ group }) => {
@@ -871,6 +905,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         credentialRef: credentialRef ?? null,
         groupId: g.id,
       });
+      if (!result.existed) void reportPublisherGroups();
       return {
         ...result,
         group: { id: g.id, name: g.name },
@@ -878,11 +913,18 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       };
     },
 
-    "account.remove": ({ accountId }) => store.removeAccount(accountId),
+    "account.remove": ({ accountId }) => {
+      const result = store.removeAccount(accountId);
+      void reportPublisherGroups();
+      return result;
+    },
 
     "account.rename": ({ accountId, name }) => {
       const result = store.renameAccount(accountId, name);
-      if (result.changed) emit({ type: "account.renamed", payload: { accountId, from: result.previous, to: result.name } });
+      if (result.changed) {
+        emit({ type: "account.renamed", payload: { accountId, from: result.previous, to: result.name } });
+        void reportPublisherGroups();
+      }
       return result;
     },
 
@@ -928,6 +970,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         const r = session.result;
         store.applyAccountConnection({ accountId, credentialRef: r.credentialRef, displayName: r.displayName, expiresAt: r.expiresAt });
         await notifyLogin(accountId);
+        if (r.displayName != null && r.displayName !== account.display_name) void reportPublisherGroups();
         log(`[connect] ${account.platform} ${accountId} 授权完成`);
         return { accountId, state: "connected", displayName: r.displayName, avatarUrl: r.avatarUrl };
       }

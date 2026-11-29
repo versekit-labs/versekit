@@ -8,7 +8,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { createDeliveryHandlers, deliveryTargetPlatforms } from "../../core/src/maker-handlers.mjs";
-import { getGroupSnapshot, pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
+import { getGroupSnapshot, ping, pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
 import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { formatBytes, formatDuration, RETENTION_MS } from "../../relay/src/status.mjs";
@@ -144,6 +144,38 @@ function readJson(filename) {
     if (error.code === "ENOENT") return null;
     throw error;
   }
+}
+
+function pluginClientName() {
+  const plugin = readJson(new URL("../.claude-plugin/plugin.json", import.meta.url)) ??
+    readJson(new URL("../../../plugins/hifabu/.claude-plugin/plugin.json", import.meta.url));
+  if (typeof plugin?.version !== "string" || !plugin.version) {
+    throw Object.assign(new Error("读不到当前 Hifabu 插件版本，请重新安装插件。"), { code: "plugin_version_unavailable" });
+  }
+  return "hifabu-plugin/" + plugin.version;
+}
+
+const groupNextSteps = {
+  no_publisher: "还没有发布机登录这个 Hifabu 账号。到发布机那台电脑上打开 Hifabu，在系统页登录同一个账号。",
+  publisher_outdated: "发布机上的 Hifabu 版本太旧，先在那台电脑上更新。",
+  no_groups: "发布机上还没有账号组，到发布机的系统页建一个并接入账号。",
+  service_outdated: "Hifabu 服务端还没更新完，这不是你这边的问题，过一会儿再试。",
+};
+
+async function makerGroupList(connection) {
+  const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
+  const info = await ping({ ...connection, details: true });
+  if (!Array.isArray(info.relay?.features) || !info.relay.features.includes("group-snapshot")) return empty("service_outdated");
+  let snapshot;
+  try {
+    snapshot = await getGroupSnapshot(connection, { requireRoute: true });
+  } catch (err) {
+    if (err.status === 404) return empty("service_outdated");
+    throw err;
+  }
+  if (!snapshot) return empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
+  const view = projectGroupSnapshot(snapshot);
+  return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
 }
 
 function fileUploadState(directory) {
@@ -362,8 +394,7 @@ function printHuman(name, data) {
     for (const { path } of data.files) console.log(path);
     if (data.truncated) console.log("仅列出各类最近修改的 100 个文件。");
   } else if (name === "group.list") {
-    if (data.reportedAt == null) console.log("发布机还没同步账号组。");
-    else if (!data.groups.length) console.log("发布机上还没有账号组。");
+    if (data.nextStep) console.log(data.nextStep);
     for (const group of data.groups) {
       console.log(`${group.default ? "* " : ""}${group.name} · ${group.accounts.map(({ platform, name }) => `${platform} ${name}`).join("、")}`);
     }
@@ -387,7 +418,7 @@ function printHuman(name, data) {
 }
 
 const { flags, pos } = parseArgv(process.argv.slice(2));
-const human = flags["--human"] && !flags["--json"];
+const human = !flags["--json"] && (flags["--human"] || pos[0] === "group");
 const out = (data) => console.log(JSON.stringify(data, null, 2));
 
 try {
@@ -456,12 +487,11 @@ try {
       }
       const handlers = {
         ...cloud,
-        ...createDeliveryHandlers({ makerConnection, state, uploadQueue, defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), log }),
+        ...createDeliveryHandlers({
+          makerConnection, state, uploadQueue, defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
+        }),
         scan: scanProject,
-        async "group.list"() {
-          const snapshot = await getGroupSnapshot(makerConnection());
-          return snapshot ? projectGroupSnapshot(snapshot) : { groups: [], reportedAt: null };
-        },
+        "group.list": () => makerGroupList(makerConnection()),
       };
       let data = await handlers[command.name](args);
       if (command.name === "cloud.login" && data.state === "waiting") {
