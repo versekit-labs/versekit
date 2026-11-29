@@ -84,27 +84,30 @@ test("ACC-iface-06 两个 Hifabu 账号的快照和版本声明隔离，快照�
   const publisherB = issue(B, "executor");
   const snapshot = {
     device: { id: "local-device", name: "A 的发布机", token: "不应保留" },
-    groups: [{ name: "A 组", default: true, id: "group-id", accounts: [{ platform: "bilibili", name: "显示名", id: "account-id", cookie: "fake-cookie",
-      credential: "/home/test/credentials" }] }],
+    groups: [{ name: "A 组", default: true, id: "group-id", accounts: [{ platform: "bilibili", name: "显示名", state: "needs_login",
+      id: "account-id", cookie: "fake-cookie", credential: "/home/test/credentials" }] }],
     reportedAt: Date.now(),
     cookie: "fake-device-cookie",
   };
   assert.equal(await getGroupSnapshot(conn(makerA)), null);
   assert.equal((await send(makerA, "POST", "/deliveries/pull", JSON.stringify({ accepts: [], groupSnapshot: snapshot }))).status, 401);
   assert.equal((await send(publisherA, "GET", "/group-snapshot")).status, 401);
-  await listDeliveries({ ...conn(publisherA), accepts: ["hifabu.delivery/1"], groupSnapshot: snapshot });
+  await listDeliveries({ ...conn(publisherA), accepts: ["hifabu.delivery/1"], features: ["cut-targets", "secret"], groupSnapshot: snapshot });
   await listDeliveries({ ...conn(publisherB), accepts: ["hifabu.delivery/2"], groupSnapshot: null });
   assert.equal(await getGroupSnapshot(conn(makerB)), null);
   const makerPing = await ping(conn(makerA));
-  assert.deepEqual(makerPing.relay.features, ["group-snapshot"]);
+  assert.deepEqual(makerPing.relay.features, ["group-snapshot", "cut-targets"]);
+  assert.deepEqual(makerPing.features, ["cut-targets"]);
   assert.deepEqual(makerPing.accepts, ["hifabu.delivery/1"]);
   assert.deepEqual((await ping(conn(makerB))).accepts, ["hifabu.delivery/2"]);
+  assert.deepEqual((await ping(conn(makerB))).features, []);
 
   await start(false);
   assert.deepEqual(await getGroupSnapshot(conn(makerA)), {
     device: { id: A.slice(1) + "Y", name: "A 的发布机" },
     reportedAt: snapshot.reportedAt,
-    groups: [{ name: "A 组", default: true, accounts: [{ platform: "bilibili", name: "显示名" }] }],
+    features: ["cut-targets"],
+    groups: [{ name: "A 组", default: true, accounts: [{ platform: "bilibili", name: "显示名", state: "needs_login" }] }],
   });
   await listDeliveries({ ...conn(publisherA), accepts: ["hifabu.delivery/1"],
     groupSnapshot: { ...snapshot, reportedAt: snapshot.reportedAt - 1, groups: [] } });

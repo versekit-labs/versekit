@@ -40,6 +40,22 @@
 
 `episodes` 可用项目相对 glob 和占位符描述规律。可用 `notes` 记录用户确认过的素材特例，仅解释文件关系。这里不存账号组、账号、令牌或个人路径。只接受匹配 `^[A-Za-z0-9_-]{1,100}$` 的 id。`episodes` 为 `{}` 时，路径或文件名里认得出期号，稳定期标识就是期号（如 `07`），`work.key` 为 `<id>/07`；认不出期号才取 `works` 里的值，`work.key` 为 `<id>/<works 的值>`。首交和复交的 `work.key` 必须相同。项目后来加入更多期、改成有规律的 `episodes` 时，已交过的期仍用原来的稳定期标识（期号），不得因项目变大改 key；新加入的期用自己的期号。`episodes` 有规律时按期号取稳定期标识。没有期号则为确认过的名字新增作品标识并记入映射。最高版本按版本号数值比较。额外变体单列，同一变体重新交仍沿用该期标识。
 
+## 固定出多版的项目
+
+- 同一期有固定画幅或语言的多版成片时，用可选的 `variants` 记录每版。先从扫描结果和用户明确的交付要求推断各版素材、语言和去向，再和项目约定放在同一次确认里。把每版及其去向列在同一个问题中，等用户确认后才写入项目文件。
+- 每项含唯一的 `name`、项目相对 glob `match`（可用 `{episode}`），以及可选的 `language` 和 `platforms`。各项独立按路径匹配这一期，多个修订按最高版本取材，并用 `name` 作为清单中成片的稳定 `title`。所有版本仍共用一期的 `work.key`。
+- 平台只用 `bilibili`、`douyin`、`shipinhao`、`tiktok`、`xiaohongshu`、`youtube`。写了平台就至少填一个，去掉重复项。项目文件不存账号组、账号或令牌。
+- 已有约定且能找到每版素材时直接交付。预览前告诉用户各版的去向，最终回复也带上对应关系。预览报告组里缺平台时，停下并转述原因，保留项目约定。没有 `variants` 的项目沿用原来的素材选择流程。
+
+```json
+{
+  "variants": [
+    { "name": "中文竖屏", "match": "成片/{episode}_zh_9x16*.mp4", "language": "zh", "platforms": ["xiaohongshu", "douyin", "shipinhao"] },
+    { "name": "英文横屏", "match": "成片/{episode}_en_16x9*.mp4", "language": "en", "platforms": ["youtube"] }
+  ]
+}
+```
+
 ## 账号组
 
 - 先用 Read 检查 `${CLAUDE_PLUGIN_DATA}/projects/<id>.json`，再用 `group list` 核对快照。用已确认的 `.hifabu/project.json` 中的 id 构造路径，使用快照里的准确组名。
@@ -55,7 +71,7 @@
 内容结构：
 
 - `schema` 为 `hifabu.delivery/1`，`work` 含 `key`（`<id>/<稳定期标识>`）、`title` 和可选 `language`。
-- `cuts` 为数组，每支成片有 `video`，可附 `cover` 和 `copy`。文件对象为 `{name, sha256, size}`，`name` 只有文件名。文案示例见 [copy.md](copy.md)。
+- `cuts` 为数组，每支成片有 `video`，可附 `cover` 和 `copy`。多支成片各有唯一的 `title`，复交沿用。将各版确认过的 `language` 和 `platforms` 原样写入相应的成片，省略语言时继承作品语言，省略平台时由发布方案决定。文件对象为 `{name, sha256, size}`，`name` 只有文件名。文案示例见 [copy.md](copy.md)。
 - `target` 为 `{group: "<选定组名>"}`。小程序自动填写 `from.client`，清单里省略 `from` 和旧的 `source` 字段。
 - 预览与登记使用同一清单。暂存文件是后台上传的来源，应保留到发布机可以下载或本次已终结。不要提前删除，也不要为了查状态重新建清单或上传。
 

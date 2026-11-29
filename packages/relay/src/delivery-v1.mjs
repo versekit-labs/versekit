@@ -8,6 +8,8 @@ const file = { $ref: "#/$defs/file" };
 const copy = { $ref: "#/$defs/copy" };
 
 export const DELIVERY_V1 = "hifabu.delivery/1";
+export const CUT_TARGETS = "cut-targets";
+const platformKeys = ["bilibili", "douyin", "shipinhao", "tiktok", "xiaohongshu", "youtube"];
 export const deliverySchema = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
   $id: "https://hifabu.com/schema/delivery-v1.json",
@@ -21,8 +23,13 @@ export const deliverySchema = {
     }),
     cuts: {
       type: "array", minItems: 1,
+      if: { minItems: 2 },
+      then: { items: { required: ["title"] } },
+      $comment: "Cut titles must be unique after trimming. The delivery validator checks this across items.",
       items: object(["video"], {
-        title: label(200), video: file, cover: file,
+        title: label(200), language: label(32),
+        platforms: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string", enum: platformKeys } },
+        video: file, cover: file,
         copy: object([], { default: copy, bilibili: copy, douyin: copy, shipinhao: copy, tiktok: copy, xiaohongshu: copy, youtube: copy }),
       }),
     },
@@ -44,6 +51,8 @@ export const ACCEPTED_DELIVERY_SCHEMAS = Object.freeze([DELIVERY_V1]);
 export const DELIVERY_UPGRADE = "请先更新发布机上的 Hifabu，再从制作机重新交付。";
 
 export const isVersionedDelivery = (manifest) => manifest != null && Object.hasOwn(manifest, "schema");
+export const usesCutTargets = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
+  manifest.cuts.some((cut) => cut && (Object.hasOwn(cut, "platforms") || Object.hasOwn(cut, "language")));
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const problem = (code, message, hint) => Object.assign(new Error(message), { code, hint });
 
@@ -88,6 +97,7 @@ function validate(value, rule, field) {
     case "array":
       if (!Array.isArray(value) || value.length < (rule.minItems ?? 0)) invalid();
       value.forEach((item, i) => validate(item, rule.items, field + "[" + i + "]"));
+      if (rule.uniqueItems && new Set(value).size !== value.length) invalid();
       break;
     case "string":
       if (typeof value !== "string" || (rule.maxLength != null && [...value].length > rule.maxLength) ||
@@ -98,12 +108,31 @@ function validate(value, rule, field) {
       break;
   }
   if (Object.hasOwn(rule, "const") && value !== rule.const) invalid();
+  if (rule.enum && !rule.enum.includes(value)) invalid();
 }
 
-export function validateDeliveryV1(manifest) {
+export function validateDeliveryV1(manifest, { legacyTitles = false } = {}) {
   if (manifest?.schema !== DELIVERY_V1) throw unsupportedDelivery();
   assertNoLocalPaths(manifest);
   validate(manifest, deliverySchema, "manifest");
+  if (manifest.cuts.length < deliverySchema.properties.cuts.if.minItems ||
+      (legacyTitles && !usesCutTargets(manifest))) return;
+  const titles = new Set();
+  for (const [i, cut] of manifest.cuts.entries()) {
+    const title = cut.title?.trim();
+    if (!title) throw problem("invalid_manifest", `交付清单缺少 manifest.cuts[${i}].title。多支成片各自需要标题。`);
+    if (titles.has(title)) throw problem("invalid_manifest", `交付清单的 manifest.cuts[${i}].title 重复：「${title}」。`);
+    titles.add(title);
+  }
+}
+
+export function assertCutPlatforms(title, platforms, group, available) {
+  const missing = platforms?.filter((platform) => !available.includes(platform));
+  if (missing?.length) {
+    throw problem("platform_not_in_group",
+      `成片「${title}」指定的 ${missing.join("、")} 在「${group}」组里没有账号。组里现在有：${available.join("、") || "无平台"}。`,
+      "核对去向，或在发布机补齐账号后重新交付。");
+  }
 }
 
 export const deliveryFiles = (manifest) => manifest.cuts.flatMap(({ video, cover }) => cover ? [video, cover] : [video]);
@@ -112,7 +141,7 @@ export const deliveryTitle = (manifest) => (isVersionedDelivery(manifest) ? mani
 
 /** Match the declarations to the existing transport envelope by content, independent of filenames. */
 export function validateDeliveryEnvelope({ manifest, group, blobs }) {
-  validateDeliveryV1(manifest);
+  validateDeliveryV1(manifest, { legacyTitles: true });
   assertNoLocalPaths(group, blobs);
   const sizes = new Map(blobs.map(({ sha256, size }) => [sha256, size]));
   const files = deliveryFiles(manifest);
@@ -124,11 +153,12 @@ export function validateDeliveryEnvelope({ manifest, group, blobs }) {
 }
 
 /** Return only v1 copy fields understood by this reader, including at each platform level. */
-export function deliveryCopy(copy) {
+export function deliveryCopy(copy, targets) {
   if (!copy) return undefined;
   const platforms = Object.keys(deliverySchema.properties.cuts.items.properties.copy.properties);
   const fields = Object.keys(deliverySchema.$defs.copy.properties);
-  return Object.fromEntries(platforms.filter((platform) => Object.hasOwn(copy, platform))
+  return Object.fromEntries(platforms.filter((platform) => Object.hasOwn(copy, platform) &&
+    (!targets || platform === "default" || targets.includes(platform)))
     .map((platform) => [platform, Object.fromEntries(fields.filter((key) => Object.hasOwn(copy[platform], key))
       .map((key) => [key, copy[platform][key]]))]));
 }

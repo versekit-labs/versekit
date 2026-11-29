@@ -21,3 +21,22 @@ test("ACC-iface-01 JSON Schema 接受文档里的全部清单示例，拒绝缺�
     assert.throws(() => validateDeliveryV1({ ...example, schema: "hifabu.delivery/2" }), { code: "schema_unsupported" });
   }
 });
+
+test("ACC-plugin-fb-06: validates per-cut targets, language and distinct titles", () => {
+  const changeCut = (changes) => ({
+    ...examples[0], cuts: [{ ...examples[0].cuts[0], ...changes }, examples[0].cuts[1]],
+  });
+  for (const [changes, field] of [
+    [{ platforms: [] }, /platforms/],
+    [{ platforms: ["youtube", "youtube"] }, /platforms/],
+    [{ platforms: ["unknown"] }, /platforms\[0\]/],
+    [{ language: " " }, /language/],
+    [{ title: " 英文横屏 " }, /title.*重复/],
+  ]) assert.throws(() => validateDeliveryV1(changeCut(changes)), { code: "invalid_manifest", message: field });
+  const missingTitle = changeCut({});
+  delete missingTitle.cuts[0].title;
+  assert.throws(() => validateDeliveryV1(missingTitle), { code: "invalid_manifest", message: /cuts\[0\]\.title/ });
+  assert.throws(() => validateDeliveryV1(missingTitle, { legacyTitles: true }), { code: "invalid_manifest" });
+  const old = { ...examples[1], cuts: [examples[1].cuts[0], examples[1].cuts[0]] };
+  assert.doesNotThrow(() => validateDeliveryV1(old, { legacyTitles: true }));
+});
