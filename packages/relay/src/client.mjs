@@ -94,6 +94,12 @@ async function pushReply(res) {
   }
 }
 
+export async function getBlobStatus({ url, token, sha256, signal }) {
+  const res = await request({ url, token, path: `/v1/blobs/${sha256}/status`, signal: pushSignal(signal) });
+  if (!res.ok) throw await failOf(res, "查询上传进度失败");
+  return pushReply(res);
+}
+
 function checkUploadSource(file, size) {
   let stat;
   try {
@@ -106,8 +112,8 @@ function checkUploadSource(file, size) {
   }
 }
 
-export async function ping({ url, token, details = false }) {
-  const res = await request({ url, token, path: details ? "/v1/ping?details=1" : "/v1/ping", signal: AbortSignal.timeout(10_000) });
+export async function ping({ url, token, details = false, signal }) {
+  const res = await request({ url, token, path: details ? "/v1/ping?details=1" : "/v1/ping", signal: pushSignal(signal) });
   if (!res.ok) throw await failOf(res, "连接中转失败");
   return res.json();
 }
@@ -157,9 +163,7 @@ export async function pushBlob({ url, token, file, sha256, size, onProgress = ()
   return withRetry(
     async () => {
       signal?.throwIfAborted();
-      const st = await request({ url, token, path: `/v1/blobs/${sha256}/status`, signal: pushSignal(signal) });
-      if (!st.ok) throw await failOf(st, "查询上传进度失败");
-      const { complete, received } = await pushReply(st);
+      const { complete, received } = await getBlobStatus({ url, token, sha256, signal });
       if (complete) {
         onProgress(size, size);
         return { skipped: true };

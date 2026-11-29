@@ -143,7 +143,7 @@ test("ACC-relay-02 push 成功：输出投递 id 和「等发布机拉取」，�
   deliveryId = r.id;
   assert.match(r.id, /^dl_[0-9a-f]+$/);
   assert.match(r.message, /等发布机拉取/);
-  assert.equal(r.files, 1);
+  assert.deepEqual(r.files, [{ name: "a.mp4", size: 4, upload: true }]);
   assert.equal(store.listWorks().length, 0, "制作机本地不建作品");
   assert.ok(cloudBlobs().includes(sha(Buffer.from("aaaa"))));
   const d = JSON.parse(readFileSync(join(CLOUD, "deliveries", `${deliveryId}.json`)));
@@ -557,6 +557,120 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   assert.equal(resolvePublishCopy(draft.id).body, originalDraft.copy.body);
 });
 
+test("ACC-plugin-fb-14/16 重交复用收件目录和当前素材，哈希不符才下载", async () => {
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  await publisher["relay.pull"]();
+
+  // One playable 16×16 MPEG-4 frame. Comparing bytes also checks the ingested asset path.
+  const clip = Buffer.from(`
+AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAAGm1kYXQAAAGzABAHAAABthBgUYI9t+8AAAM/bW9vdgAA
+AGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAACgAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAA
+AABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAmp0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAA
+ACgAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAA
+ABxlbHN0AAAAAAAAAAEAAAAoAAAAAAABAAAAAAHibWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAyAAAAAgBVxAAAAAAALWhk
+bHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABjW1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRk
+aW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAU1zdGJsAAAA6XN0c2QAAAAAAAAAAQAAANltcDR2AAAAAAAAAAEA
+AAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABEkxhdmM2My4xLjEwMiBtcGVnNAAAAAAAAAAAAAAAAAAAGP//AAAA
+X2VzZHMAAAAAA4CAgE4AAQAEgICAQCARAAAAAAMNQAAADhAFgICALgAAAbABAAABtYkTAAABAAAAASAAxI2IAM0AhAIUYwAA
+AbJMYXZjNjMuMS4xMDIGgICAAQIAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAMNQAAADhAAAAAYc3R0cwAAAAAAAAAB
+AAAAAQAAAgAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAEgAAAAEAAAAUc3RjbwAAAAAAAAAB
+AAAALAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRv
+bwAAABxkYXRhAAAAAQAAAABMYXZmNjMuMS4xMDI=`, "base64");
+  const cover = Buffer.from("重交封面");
+  const file = (name, bytes) => ({ name, sha256: sha(bytes), size: bytes.length });
+  const clipFile = file("reused.mp4", clip);
+  const coverFile = file("reused.png", cover);
+  const files = [{ ...clipFile, path: video(clipFile.name, clip) }, { ...coverFile, path: video(coverFile.name, cover) }];
+  const manifest = {
+    schema: "hifabu.delivery/1", work: { key: "relay/reused-media", title: "重交测试" },
+    cuts: [{ video: clipFile, cover: coverFile, copy: { xiaohongshu: { title: "初次投递" } } }],
+    target: { group: "主号组" }, from: { client: "relay-test" },
+  };
+  const send = (title) => {
+    manifest.cuts[0].copy.xiaohongshu.title = title;
+    return pushDelivery({ url, token: PUSH, group: manifest.target.group, manifest, files });
+  };
+  const ingest = async (id) => {
+    as(PUBLISHER);
+    assert.deepEqual((await publisher["relay.pull"]()).ingested, [id]);
+    return store.showWork(store.getRelayDelivery(id).workId);
+  };
+  const downloads = [];
+  const capture = (req) => {
+    if (req.method === "GET" && /^\/v1\/blobs\/[0-9a-f]{64}$/.test(req.url)) downloads.push(req.url);
+  };
+  relay.server.prependListener("request", capture);
+  try {
+    const first = await ingest((await send("初次投递")).id);
+    const firstAsset = first.cuts[0].versions[0].asset;
+    assert.deepEqual(downloads, files.map(({ sha256 }) => `/v1/blobs/${sha256}`));
+    downloads.length = 0;
+
+    const repeat = await send("只改小红书标题");
+    // Move the current version away from the inbox path to exercise the inbox fallback.
+    const versionId = first.cuts[0].versions[0].id;
+    core.open().prepare("UPDATE cut_version SET asset_path = ? WHERE id = ?").run(firstAsset + ".missing", versionId);
+    const realFetch = globalThis.fetch;
+    const { promise: reporting, resolve: atReport } = Promise.withResolvers();
+    const { promise: unblocked, resolve: unblock } = Promise.withResolvers();
+    const reports = [];
+    globalThis.fetch = async (input, init) => {
+      if (String(input) === `${url}/v1/deliveries/${repeat.id}/state`) {
+        const { state } = JSON.parse(init.body);
+        reports.push(state);
+        if (state === "ingested") {
+          atReport();
+          await unblocked;
+        }
+      }
+      return realFetch(input, init);
+    };
+    const ingesting = ingest(repeat.id);
+    let second;
+    try {
+      await Promise.race([reporting, ingesting]);
+      as(MAKER);
+      const receipt = await maker["delivery.show"]({ id: repeat.id });
+      assert.equal(receipt.state, "waiting");
+      assert.equal(receipt.progress, undefined);
+      assert.doesNotMatch(receipt.message, /还要约|下载进度/);
+    } finally {
+      unblock();
+      globalThis.fetch = realFetch;
+      as(PUBLISHER);
+      second = await ingesting;
+    }
+    assert.deepEqual(reports, ["ingested"]);
+    assert.deepEqual(downloads, []);
+    assert.equal(second.id, first.id);
+    assert.equal(second.cuts[0].publishes.find((p) => p.platform === "xiaohongshu").title, "只改小红书标题");
+    const secondAsset = second.cuts[0].versions[0].asset;
+    assert.deepEqual(readFileSync(secondAsset), clip);
+
+    // Neither earlier copy of the video is usable, even though its size is unchanged.
+    writeFileSync(firstAsset, Buffer.alloc(clip.length));
+    writeFileSync(secondAsset, Buffer.alloc(clip.length));
+    const repaired = await ingest((await send("修复损坏素材")).id);
+    assert.deepEqual(downloads, [`/v1/blobs/${files[0].sha256}`]);
+    const repairedAsset = repaired.cuts[0].versions[0].asset;
+    assert.deepEqual(readFileSync(repairedAsset), clip);
+
+    // With no valid inbox copy left, the current work version is still reusable.
+    downloads.length = 0;
+    const currentAsset = video("publisher-current.mp4", clip);
+    core.open().prepare("UPDATE cut_version SET asset_path = ? WHERE id = ?").run(currentAsset, versionId);
+    rmSync(repairedAsset);
+    const fromWork = await ingest((await send("复用当前素材")).id);
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(readFileSync(fromWork.cuts[0].versions[0].asset), clip);
+  } finally {
+    relay.server.off("request", capture);
+  }
+});
+
 test("ACC-iface-03 / ACC-iface-04 中转和发布机拒绝本机路径，制作机 delivery.show 收到 schema_unsupported 和下一步", async () => {
   const violations = [
     { edit: (m) => { m.work.key = "/Users/maker/episode"; }, code: "local_path_in_manifest" },
@@ -668,7 +782,8 @@ test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时�
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), preview);
     assert.equal(preview.group, "主号组");
-    assert.deepEqual(preview.files, [{ name: "preview.mp4", size: 1_300_000 }, { name: "preview.png", size: 13 }]);
+    assert.deepEqual(preview.files, [{ name: "preview.mp4", size: 1_300_000, upload: true }, { name: "preview.png", size: 13, upload: true }]);
+    assert.equal(preview.totalBytes, preview.bytes);
     assert.equal(preview.etaSeconds, preview.transfer.uploadSeconds + preview.transfer.downloadSeconds);
     assert.equal(preview.transfer.downloadSeconds, Math.ceil(preview.bytes / preview.transfer.downloadBytesPerSecond));
     assert.equal(preview.freeBytes, freeBytes);
@@ -679,7 +794,10 @@ test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时�
     assert.equal(named.group, "临时组");
     assert.match(named.rejected[0].reason, /标题最多 20 字，现在是 25 字/);
     assert.deepEqual({ blobs: cloudBlobs(), deliveries: cloudDeliveries(), config: readConfig() }, before);
-    assert.deepEqual(wireCalls, Array(3).fill(["GET", "/v1/ping?details=1"]));
+    assert.ok(wireCalls.every(([method]) => method === "GET"));
+    assert.deepEqual(wireCalls.map(([, path]) => path).sort(), [
+      "/v1/ping?details=1", `/v1/blobs/${sha(Buffer.alloc(1_300_000, 7))}/status`, `/v1/blobs/${sha("preview-cover")}/status`,
+    ].flatMap((path) => Array(3).fill(path)).sort());
     assert.equal(store.listWorks().length, 0);
     const listing = JSON.parse(await cli("delivery", "list"));
     const status = JSON.parse(await cli("delivery", "show", deliveryId));
@@ -704,8 +822,9 @@ test("ACC-deliver-04 制作机上传中可查看进度，默认组用于正式�
   const realFetch = globalThis.fetch;
   const { promise: blocked, resolve: started } = Promise.withResolvers();
   const { promise: proceed, resolve: resume } = Promise.withResolvers();
+  let statusRequests = 0;
   globalThis.fetch = async (input, init) => {
-    if (String(input) === `${url}/v1/blobs/${sha(contents)}/status`) {
+    if (String(input) === `${url}/v1/blobs/${sha(contents)}/status` && ++statusRequests === 2) {
       started();
       await proceed;
     }

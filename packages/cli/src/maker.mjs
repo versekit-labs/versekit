@@ -7,11 +7,11 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, deliveryTargetPlatforms } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, deliveryTargetPlatforms, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { getGroupSnapshot, ping, pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
 import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
-import { formatBytes, formatDuration, RETENTION_MS } from "../../relay/src/status.mjs";
+import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { scanProject } from "./maker-scan.mjs";
@@ -398,14 +398,8 @@ function printHuman(name, data) {
     for (const group of data.groups) {
       console.log(`${group.default ? "* " : ""}${group.name} · ${group.accounts.map(({ platform, name }) => `${platform} ${name}`).join("、")}`);
     }
-  } else if (name === "work.push" && data.dryRun) {
-    console.log(`预览「${data.title}」→ 账号组「${data.group}」，传输约 ${formatDuration(data.etaSeconds)}`);
-    for (const file of data.files) console.log(`  ${file.name} · ${formatBytes(file.size)}`);
-    for (const row of data.rejected) console.log(`  ${row.cut}：${row.reason}`);
-    for (const warning of data.warnings) console.log(warning.message);
   } else if (name === "work.push") {
-    console.log(data.message);
-    console.log(`${data.files} 个文件，${formatBytes(data.bytes)} → 账号组「${data.group}」`);
+    console.log(formatWorkPush(data).join("\n"));
   } else {
     if (data.warning) console.log(data.warning);
     const rows = data.deliveries ?? [data];
