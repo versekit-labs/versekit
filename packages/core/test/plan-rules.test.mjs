@@ -46,6 +46,60 @@ test("默认值是所有者定的：每日 10 条、间隔 10 分钟，所有平
   }
 });
 
+test("ACC-confirm-fb-11：现在发和预约发都忽略待确认稿，确认后才占最小间隔", (t) => {
+  const now = new Date(2026, 10, 29, 12).getTime();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  for (const [when, at] of [["now", now], ["scheduled", now + H]]) {
+    const { accountId } = account("bilibili");
+    const first = pub(accountId, at + MIN);
+    const second = pub(accountId, at + 5 * MIN);
+
+    const approved = h["publish.approve"]({ publishId: first, when }).approved[0];
+    assert.equal(approved.state, "queued");
+    assert.ok(approved.runId);
+    assert.equal(approved.scheduledAt, when === "now" ? now : at + MIN);
+    const nextAt = approved.scheduledAt + 10 * MIN;
+    assert.throws(() => h["publish.approve"]({ publishId: second, when }), {
+      code: "plan_min_gap",
+      message: /最小间隔 10 分钟.*最近能发/,
+      suggestedAt: nextAt,
+    });
+    const pending = store.getPublish(second);
+    assert.equal(pending.state, "pending_confirm");
+    assert.equal(pending.scheduled_at, at + 5 * MIN);
+
+    const batch = h["publish.approve"]({ cutId: pending.cut_id, when });
+    assert.equal(batch.approved.length, 0);
+    assert.equal(batch.held[0].publishId, second);
+    assert.equal(batch.held[0].code, "plan_min_gap");
+    assert.equal(batch.held[0].nextAt, nextAt);
+  }
+});
+
+test("ACC-confirm-fb-11：现在发和预约发的每日上限只统计已确认的时段", (t) => {
+  const now = new Date(2026, 10, 29, 12).getTime();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  updateConfig({ plan: { rules: { platforms: { bilibili: { daily_cap: 1 } } } } });
+  try {
+    for (const [when, at] of [["now", now], ["scheduled", now + H]]) {
+      const { accountId } = account("bilibili");
+      const first = pub(accountId, at);
+      const second = pub(accountId, at + H);
+      assert.equal(h["publish.approve"]({ publishId: first, when }).approved[0].state, "queued");
+
+      if (when === "now") t.mock.timers.setTime(now + H);
+      assert.throws(() => h["publish.approve"]({ publishId: second, when }), {
+        code: "plan_daily_cap",
+        message: /每日上限 1 条.*最近能发/,
+        suggestedAt: new Date(2026, 10, 30).getTime(),
+      });
+      assert.equal(store.getPublish(second).state, "pending_confirm");
+    }
+  } finally {
+    updateConfig({ plan: { rules: { platforms: { bilibili: null } } } });
+  }
+});
+
 test("间隔不足被拒，建议时间满足两条规则", () => {
   const { accountId } = account();
   const base = tomorrow() + 12 * H;
