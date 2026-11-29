@@ -196,6 +196,13 @@ function writeReworkRecord(c, dispatchId) {
   }
 }
 
+function replaceReworkDispatch(issue, previous, replacement) {
+  const file = join(REWORK_DIR, `${issue}.json`);
+  if (!existsSync(file)) return;
+  const rec = JSON.parse(readFileSync(file, "utf8"));
+  if (rec.dispatch === previous) writeFileSync(file, JSON.stringify({ ...rec, dispatch: replacement }) + "\n");
+}
+
 /** 记录对应的 dispatch 已不在跑（Run 里找不到也算结束）的返工：交给 agentctl rework-check，再删记录。 */
 export function settledReworks(records, workers) {
   return records.filter((r) => {
@@ -712,16 +719,20 @@ function startWorker(ctx, { taskId, placement, channel, label, dryRun, retryOf }
 
 // ------------------------------------------------------------------ Codex 额度（ACC-harness-route-02）
 
-/** Codex 额度用完后的冷却文件：「到期 epoch 秒<TAB>到期时间文本」，bin/worker-channel.sh 读同一个文件。 */
-export function codexCooldown(stateDir = STATE_DIR, now = Date.now()) {
+/** 冷却文件：「到期 epoch 秒<TAB>到期时间文本」，bin/worker-channel.sh 读同一个文件。 */
+function quotaCooldown(stateDir, file, now) {
   try {
-    const [ts, ...rest] = readFileSync(join(stateDir, "codex-exhausted"), "utf8").trim().split("\t");
+    const [ts, ...rest] = readFileSync(join(stateDir, file), "utf8").trim().split("\t");
     const until = Number(ts);
     if (!Number.isFinite(until) || until * 1000 <= now) return null;
     return { until, text: rest.join("\t") };
   } catch {
     return null;
   }
+}
+
+export function codexCooldown(stateDir = STATE_DIR, now = Date.now()) {
+  return quotaCooldown(stateDir, "codex-exhausted", now);
 }
 
 const pad2 = (n) => String(n).padStart(2, "0");
@@ -830,7 +841,68 @@ export function rerouteExhaustedCodex(state, ctx, { dryRun = false, now = Date.n
   return out;
 }
 
-/** 选通道：沿用 bin/worker-channel.sh 的规则（默认 Codex、额度用完 Sonnet；model:sonnet/neon/opus/deepseek label；验收固定 DeepSeek）。 */
+// ------------------------------------------------------------------ Neon 额度（ACC-harness-route-07）
+
+const NEON_EXHAUSTED = "neon-exhausted";
+
+function neonExhaustion(text, now) {
+  const tail = text.split("\n").filter((line) => line.trim()).slice(-40).join(" ");
+  const notices = tail.split(/\bIndividual\s+quota\s+reached\b/i);
+  if (notices.length < 2) return null;
+  const duration = /\bResets\s+in\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?(?!\w)/i.exec(notices.at(-1));
+  let ms = now + 5 * 3600 * 1000;
+  if (duration?.slice(1).some(Boolean)) {
+    const [, days = 0, hours = 0, minutes = 0, seconds = 0] = duration;
+    const reset = now + (days * 86400 + hours * 3600 + minutes * 60 + Number(seconds)) * 1000;
+    if (Number.isFinite(new Date(reset).getTime())) ms = reset;
+  }
+  return { until: Math.floor(ms / 1000), text: fmtLocal(new Date(ms)) };
+}
+
+function rerouteExhaustedNeon(state, ctx, report, { dryRun, now = Date.now() }) {
+  const stateDir = process.env.STATE_DIR ?? STATE_DIR;
+  const byTask = new Map(state.tasks.map((t) => [t.id, t]));
+  let stopped = false;
+  for (const w of state.workers) {
+    if (!isActive(w) || w.projection?.provider?.id !== "antigravity") continue;
+    const task = byTask.get(w.taskId);
+    const meta = parseTaskTitle(task?.task_title);
+    if (!meta) continue;
+    const ex = neonExhaustion(readWorkerTail(w.dispatchId), now);
+    if (!ex) continue;
+    const { issue: n, kind } = meta;
+    const keep = quotaCooldown(stateDir, NEON_EXHAUSTED, now);
+    const cooldown = keep && keep.until >= ex.until ? keep : ex;
+    const detail = `Neon 额度用完，到 ${cooldown.text} 为止 → #${n} 改派 Sonnet`;
+    if (dryRun) {
+      log(`  [dry-run] ${detail}`);
+      continue;
+    }
+    try {
+      if (cooldown === ex) {
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, NEON_EXHAUSTED), `${ex.until}\t${ex.text}\n`);
+      }
+      const worktreeId = w.resource?.worktreeId;
+      if (!worktreeId || !task.spec) throw new Error("找不到原 worktree 或任务书");
+      orca(["orchestration", "worker-stop", "--dispatch", w.dispatchId]);
+      stopped = true;
+      log(`  ⚠ ${detail}，原 worktree 接着做`);
+      // Orca 停掉的旧 Task 会变成 blocked。复制标题和验收任务书，保留 head 与验收去重键。
+      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（Neon）因额度用完被停掉。先用 git status / git log 查看已有改动与提交，再接着做。`;
+      const taskId = createTask(ctx, { title: task.task_title, display: `#${n} ${KINDS[kind]}（改派 Sonnet）`, spec, deps: task.deps, dryRun });
+      const started = startWorker(ctx, { taskId, placement: { worktreeId }, channel: SONNET, label: `改派 #${n}`, dryRun });
+      report.dispatched.push({ issue: n, kind, dispatchId: started.dispatchId, rerouted: true });
+      if (kind === "rework") replaceReworkDispatch(n, w.dispatchId, started.dispatchId);
+    } catch (err) {
+      report.errors.push(err.message);
+      coordinatorNotice(report, n, `#${n} Neon 额度用完后的改派失败（${err.message.slice(0, 300)}）`);
+    }
+  }
+  return stopped;
+}
+
+/** 选通道：沿用 bin/worker-channel.sh 的规则，验收优先 DeepSeek。 */
 export function chooseChannel(role, labels = [], round = "", { dryRun = false } = {}) {
   const args = ["--role", role];
   if (labels.length) args.push("--labels", labels.join(","));
@@ -1014,13 +1086,7 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
         report.dispatched.push({ issue: meta.issue, kind: meta.kind, dispatchId: started.dispatchId, rerouted: true });
         startedAny = true;
         linkWorktree(started.worktreeId, { issue: meta.issue, status: "in-progress", comment: "启动失败，改派 Sonnet" }, dryRun);
-        if (!dryRun && meta.kind === "rework") {
-          const file = join(REWORK_DIR, `${meta.issue}.json`);
-          if (existsSync(file)) {
-            const rec = JSON.parse(readFileSync(file, "utf8"));
-            if (rec.dispatch === w.dispatchId) writeFileSync(file, JSON.stringify({ ...rec, dispatch: started.dispatchId }) + "\n");
-          }
-        }
+        if (!dryRun && meta.kind === "rework") replaceReworkDispatch(meta.issue, w.dispatchId, started.dispatchId);
       } catch (err) {
         report.errors.push(err.message);
         coordinatorNotice(report, meta.issue, `#${meta.issue} 核查或处理启动失败时出错（${err.message.slice(0, 300)}）`);
@@ -1144,6 +1210,7 @@ export async function tick({ dryRun = false } = {}) {
     report.dispatched.push(...rerouted.map((r) => ({ issue: r.issue, kind: r.kind, dispatchId: r.dispatchId, rerouted: true })));
     if (rerouted.length) state = snapshot(ctx);
   }
+  if (rerouteExhaustedNeon(state, ctx, report, { dryRun })) state = snapshot(ctx);
   reportOrphanedIssues(state, report, startup);
   if (flowConfig().cleanup) cleanupWorktrees(state, dryRun);
 
@@ -1213,6 +1280,10 @@ export async function tick({ dryRun = false } = {}) {
       // 原终端是 Codex、而 Codex 正在冷却：复用只会立刻再撞上限，直接起新 agent（走 Sonnet）。
       if (reuse?.projection?.provider?.id === "codex" && codexCooldown()) {
         log(`  · #${c.number} 原终端是 Codex，额度冷却中，不复用`);
+        reuse = null;
+      }
+      if (reuse?.projection?.provider?.id === "antigravity" && quotaCooldown(process.env.STATE_DIR ?? STATE_DIR, NEON_EXHAUSTED, Date.now())) {
+        log(`  · #${c.number} 原终端是 Neon，额度冷却中，不复用`);
         reuse = null;
       }
       const wt = worktreeFor(c.number, c.branch);
