@@ -422,6 +422,12 @@
     return request(`/api/cuts/${encodeURIComponent(cutId)}/edit`, { method: "POST", body });
   }
 
+  /** 补上缺的平台稿 = 命令 plan.apply（只建缺的，已有的跳过）。 */
+  async function applyPlan(cutId, accountIds) {
+    if (!cutId) throw new Error("先指定一支成片");
+    return request(`/api/cuts/${encodeURIComponent(cutId)}/plan`, { method: "POST", body: { cutId, accounts: accountIds } });
+  }
+
   async function approvePublish(publishId) {
     if (!publishId) throw new Error("先指定一条平台稿");
     return request("/api/publishes/approve", { method: "POST", body: { publishId } });
@@ -536,6 +542,7 @@
   VK.stats = stats;
   VK.work = work;
   VK.approveCut = approveCut;
+  VK.applyPlan = applyPlan;
   VK.editCut = editCut;
   VK.approvePublish = approvePublish;
   VK.publishNow = publishNow;

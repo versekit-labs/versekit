@@ -33,7 +33,7 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
     const drafts = row.summary?.drafts?.length;
     return { ...meta, state: "awaiting_confirmation", label: "等你确认",
       summary: row.summary ?? null, reason: row.reason ?? null,
-      message: drafts == null ? "到了。请在发布机的「今天」页或飞书确认。" : `到了。${drafts} 条等你确认。` };
+      message: row.summary?.message ?? (drafts == null ? "到了。请在发布机的「今天」页或飞书确认。" : `到了。${drafts} 条等你确认。`) };
   }
   if (row.state === "failed") {
     const reason = row.reason ?? "发布机没说原因";

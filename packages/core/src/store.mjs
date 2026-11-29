@@ -9,6 +9,7 @@ import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from ".
 import { queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
+import { copyBlockers } from "./blockers.mjs";
 import { checkWorkPlan, COPY_LIMITS, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
@@ -439,13 +440,17 @@ function keepEditedCopy(meta, have, replace = false) {
   return { ...meta, copy: { ...meta?.copy, default: def } };
 }
 
-/** 只替换制作机提供的平台文案，保留平台稿上人工编辑的字段及排期。 */
+/**
+ * 只替换制作机提供的平台文案，保留平台稿上人工编辑的字段及排期。
+ * 已发出的不改。返回这次内容真的变了的平台稿 id（回报里的 updated，其余是 kept，ACC-plugin-fb-18）。
+ */
 function refreshRelayDrafts(conn, cutId, versionId, copy, now) {
   const rows = conn.prepare(
     `SELECT p.id, p.overrides_json, a.platform
        FROM publish p JOIN account a ON a.id = p.account_id
       WHERE p.cut_id = ? AND p.version_id = ? AND p.state NOT IN ('published', 'published_limited', 'canceled')`,
   ).all(cutId, versionId);
+  const changed = [];
   for (const row of rows) {
     const overrides = asObject(row.overrides_json);
     const own = copy?.[copyPlatformOf(row.platform)];
@@ -454,8 +459,10 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now) {
     const json = Object.keys(overrides).length ? JSON.stringify(overrides) : null;
     if (json !== row.overrides_json) {
       conn.prepare("UPDATE publish SET overrides_json = ?, updated_at = ? WHERE id = ?").run(json, now, row.id);
+      changed.push(row.id);
     }
   }
+  return changed;
 }
 
 /**
@@ -476,6 +483,8 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
   const conn = open();
   const now = Date.now();
   const stats = { cuts: { created: 0, updated: 0 }, versions: { created: 0, updated: 0 } };
+  const cutIds = [];
+  const refreshed = [];
   conn.exec(relay ? "BEGIN IMMEDIATE" : "BEGIN");
   try {
     let work = deliveryV1
@@ -513,6 +522,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
         conn.prepare("INSERT INTO cut (id, work_id, title, position, created_at) VALUES (?,?,?,?,?)").run(cut.id, work.id, c.title, position++, now);
         stats.cuts.created++;
       }
+      cutIds.push(cut.id);
       for (const v of c.versions) {
         const fields = "SELECT id, meta_json, edited_fields FROM cut_version WHERE cut_id = ?";
         const have = deliveryV1
@@ -524,7 +534,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
         if (have) {
           conn.prepare("UPDATE cut_version SET language = ?, asset_path = ?, meta_json = ? WHERE id = ?")
             .run(v.language, v.asset, metaJson ?? (relay ? null : have.meta_json), have.id);
-          if (relay) refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now);
+          if (relay) refreshed.push(...refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now));
           stats.versions.updated++;
         } else {
           conn
@@ -543,7 +553,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
       .get(work.id);
     if (first) conn.prepare("UPDATE work SET asset_path = ? WHERE id = ?").run(first.asset_path, work.id);
     conn.exec("COMMIT");
-    return { id: work.id, existed, updated: existed, ...stats };
+    return { id: work.id, existed, updated: existed, ...stats, cutIds, refreshed };
   } catch (err) {
     conn.exec("ROLLBACK");
     throw err;
@@ -768,7 +778,7 @@ function workView(work) {
     const publishes = conn
       .prepare(
         `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message,
-                p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, v.language, v.meta_json AS version_meta
+                p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta
            FROM publish p
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
@@ -803,6 +813,8 @@ function workView(work) {
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
+        // 现算、不入库：文案超限、账号没登录或登录过期。空数组 = 可以确认（ACC-confirm-fb-02）。
+        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy }) : [],
         };
       });
     // 改内容的界面要知道各平台的文案限制：数字只从 COPY_LIMITS 取，页面不另写一份（ACC-v3-edit-04）。
@@ -1388,6 +1400,70 @@ export function missingPlatformSettings(row) {
   return `TikTok 发布前要先选隐私级别，没选不会发：在这条的详情里选一个隐私级别（可选项以 TikTok 返回为准），想送草稿箱就选草稿箱`;
 }
 
+/**
+ * 一条待确认平台稿现在不能确认的原因（ACC-confirm-fb-02）：每次读取时现算，不存库。
+ * 每项 { code, message, nextStep }；code 有 copy_too_long（另带 field）、account_logged_out、account_expired、account_banned。
+ * 账号登录了、文案改短了，下一次读就是空数组。
+ */
+export function blockersFor({ platform, accountId = null, accountState, lastOkAt = null, copy }) {
+  const name = platformName(platform);
+  const out = [...copyBlockers(platform, copy)];
+  if (accountState === "banned") out.push({ code: "account_banned", message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
+  else if (accountState === "expired") {
+    // 退出登录和从没登录过都会清掉 last_ok_at：这种叫「还没登录」，登录过又掉线的叫「登录过期」。
+    if (lastOkAt == null) out.push({ code: "account_logged_out", message: `${name}账号还没登录`, nextStep: "去登录", accountId });
+    else out.push({ code: "account_expired", message: `${name}登录过期了`, nextStep: "重新登录", accountId });
+  }
+  return out;
+}
+
+/** 按平台稿 id 现算 blockers：{ [id]: blockers[] }。今天页、飞书卡片和确认命令共用这一份。 */
+export function publishBlockers(ids) {
+  const out = {};
+  if (!ids.length) return out;
+  const rows = open()
+    .prepare(
+      `SELECT p.id, p.state, p.overrides_json, p.account_id, a.platform, a.state AS account_state, a.last_ok_at, v.meta_json AS version_meta, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta
+         FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
+         LEFT JOIN cut c ON c.id = p.cut_id LEFT JOIN cut_version v ON v.id = p.version_id
+        WHERE p.id IN (${ids.map(() => "?").join(",")})`,
+    )
+    .all(...ids);
+  for (const r of rows) {
+    const copy = effectiveCopy({ overrides: r.overrides_json, versionMeta: r.version_meta, workMeta: r.work_meta, cutTitle: r.cut_title, workTitle: r.work_title });
+    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy }) : [];
+  }
+  return out;
+}
+
+/**
+ * 把一批带问题的平台稿合并成「谁要先处理什么，共几条」的短句（投递回报、发布机通知、飞书卡片共用）。
+ * rows: [{ platform, blockers: [{ code }] }]。同一个原因下平台只列一次，条数是带这个原因的平台稿数。
+ */
+const PLATFORM_ORDER = ["xiaohongshu", "douyin", "shipinhao", "bilibili", "tiktok", "tiktok-api", "youtube"];
+export function blockedSentences(rows) {
+  const kinds = [
+    [(b) => b.code === "account_logged_out" || b.code === "account_expired", " 要先在发布机重新登录"],
+    [(b) => b.code === "copy_too_long", "的文案要先改短"],
+    [(b) => b.code === "account_banned", "的账号被封禁，要先换号或申诉"],
+  ];
+  const out = [];
+  for (const [pick, tail] of kinds) {
+    const hit = rows.filter((r) => (r.blockers ?? []).some(pick));
+    // 平台按面板上的固定顺序列，不随入库顺序变。
+    const rank = (platform) => { const i = PLATFORM_ORDER.indexOf(platform); return i === -1 ? PLATFORM_ORDER.length : i; };
+    const names = [...new Set([...hit].sort((a, b) => rank(a.platform) - rank(b.platform)).map((r) => platformName(r.platform)))];
+    if (hit.length) out.push(`${names.join("、")}${tail}，共 ${hit.length} 条`);
+  }
+  return out;
+}
+
+const blockedText = (blockers) => `${blockers.map((b) => b.message).join("；")}（${blockers.map((b) => b.nextStep).join("；")}）`;
+const blockedItem = (r, blockers) => ({
+  publishId: r.id, platform: r.platform, handle: r.handle, blockers,
+  reason: blockers.map((b) => b.message).join("；"), nextStep: blockers.map((b) => b.nextStep).join("；"),
+});
+
 /** 人确认了：进队列，按建议时间（或现在）发。mode=manual 的只记跟踪，不排 run。 */
 function admit(row, { now, immediate, schedule }) {
   const missing = missingPlatformSettings(row);
@@ -1428,6 +1504,10 @@ function inTransaction(fn) {
 function admitOne(publishId, now, immediate) {
   return inTransaction(() => {
     const row = requireConfirmable(publishId);
+    const blockers = publishBlockers([row.id])[row.id] ?? [];
+    if (blockers.length) {
+      throw coded("publish_blocked", `${label(row)} 还不能确认：${blockedText(blockers)}`, { ...blockedItem(row, blockers) });
+    }
     const { schedule, block } = approvalSlot(row, now, immediate);
     if (block) {
       const action = immediate ? "这条现在发不了" : "这条不能按时间发";
@@ -1459,11 +1539,18 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   const incomplete = rows
     .filter((r) => !r.removed_at && missingPlatformSettings(r))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: missingPlatformSettings(r) }));
-  const batch = rows.filter((r) => !r.removed_at && !PER_ITEM_PLATFORMS.includes(r.platform) && !missingPlatformSettings(r));
+  // 带问题的（文案超限、账号没登录）不发、不排期，留在待确认；回执里写明平台、原因和下一步，同一支里没问题的照常确认。
+  const found = publishBlockers(rows.map((r) => r.id));
+  const blocked = rows.filter((r) => !r.removed_at && found[r.id]?.length).map((r) => blockedItem(r, found[r.id]));
+  const isBlocked = (r) => Boolean(found[r.id]?.length);
+  const batch = rows.filter((r) => !r.removed_at && !isBlocked(r) && !PER_ITEM_PLATFORMS.includes(r.platform) && !missingPlatformSettings(r));
   const perItem = rows
-    .filter((r) => !r.removed_at && PER_ITEM_PLATFORMS.includes(r.platform))
+    .filter((r) => !r.removed_at && !isBlocked(r) && PER_ITEM_PLATFORMS.includes(r.platform))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, state: r.state, scheduledAt: r.scheduled_at }));
   if (!batch.length) {
+    if (blocked.length) {
+      throw coded("publish_blocked", `成片「${cut.title}」还不能确认：${blocked.map((b) => `${b.reason}（${b.nextStep}）`).join("；")}`, { blocked, cutId });
+    }
     if (incomplete.length) fail(`成片「${cut.title}」还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
     if (perItem.length) {
       fail(`成片「${cut.title}」只剩 ${perItem.map(label).join("、")} 要逐条决定：到今天页逐条确认`, `vk publish approve --publish ${perItem[0].publishId}`);
@@ -1488,6 +1575,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     approved,
     perItem,
     ...(held.length ? { held } : {}),
+    ...(blocked.length ? { blocked } : {}),
     ...(removed.length ? { removed } : {}),
     ...(incomplete.length ? { incomplete } : {}),
   };
