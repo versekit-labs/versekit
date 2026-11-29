@@ -709,6 +709,18 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           getRecord: (id) => store.getRelayDelivery(deliveryKey(accountId, id)),
           record: (id, rec) => recordRelay(id, rec, accountId),
           ingest: (d, filePaths) => ingestDelivery(d, filePaths, inboxDir, accountId),
+          localFiles: ({ manifest }) => {
+            if (!isVersionedDelivery(manifest)) return [];
+            const versions = open({ readonly: true }).prepare(`
+              SELECT v.asset_path, json_extract(v.meta_json, '$.cover') AS cover
+              FROM relay_work_key k
+              JOIN cut c ON c.work_id = k.work_id
+              JOIN cut_version v ON v.cut_id = c.id
+              WHERE k.scope = ? AND k.work_key = ?
+            `).all(accountId ?? "", manifest.work.key);
+            return versions.flatMap(({ asset_path, cover }) => [asset_path, cover])
+              .filter((path) => typeof path === "string" && path);
+          },
           onEvent: (e) => {
             const rd = relayRound;
             if (!rd) return;

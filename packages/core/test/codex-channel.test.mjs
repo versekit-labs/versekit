@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, chmodSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, mkdirSync, existsSync, readFileSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 
@@ -14,6 +14,9 @@ function sandbox({ codex = 'ok' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'codexch-'));
   for (const d of ['state', 'locks', 'home', 'bin']) mkdirSync(join(dir, d));
   const exe = (name, body) => { writeFileSync(join(dir, 'bin', name), `#!/usr/bin/env bash\n${body}\n`); chmodSync(join(dir, 'bin', name), 0o755); };
+  // worker-channel 通过相邻路径调用 dsh-model.sh，在同一沙箱提供替身以隔离探测和缓存。
+  copyFileSync(join(ROOT, 'bin/worker-channel.sh'), join(dir, 'bin', 'worker-channel.sh'));
+  exe('dsh-model.sh', '[ -n "$FIXTURE_DSH_CHANNEL" ] || exit 1\nprintf "%s\\n" "$FIXTURE_DSH_CHANNEL"');
   // 假 claude：被调用就留痕；codex 通道全程不该调用它。
   exe('claude', `echo "$*" >> "${dir}/claude.calls"; echo '{"is_error":false,"result":"ok"}'`);
   if (codex !== 'missing') {
@@ -30,9 +33,9 @@ const envFor = (dir, extra = {}) => ({
   // 只留系统基本目录 + 沙箱 bin：保证「PATH 里没有 codex」是真的。
   PATH: `${join(dir, 'bin')}:/usr/bin:/bin:/usr/sbin:/sbin:${dirname(process.execPath)}`,
   STATE_DIR: join(dir, 'state'), LOCK_DIR: join(dir, 'locks'),
-  CLAUDE_PROBE: '0', ...extra,
+  CLAUDE_PROBE: '0', FIXTURE_DSH_CHANNEL: '', ARKCLI_CODING_PLAN_API_KEY: '', QWEN_TOKEN_PLAN_CN_API_KEY: '', ...extra,
 });
-const channel = (dir, args, extra) => spawnSync('bash', [join(ROOT, 'bin/worker-channel.sh'), ...args],
+const channel = (dir, args, extra) => spawnSync('bash', [join(dir, 'bin', 'worker-channel.sh'), ...args],
   { encoding: 'utf8', env: envFor(dir, extra) });
 const calls = (dir, f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
 
@@ -52,7 +55,7 @@ test('codex-01：CODEX_MODEL 可改；验收不走 codex', () => {
   r = channel(dir, ['--role', 'engineer', '--labels', 's:ready']);
   assert.match(r.stdout, /^codex\|gpt-6\.2-sol\|默认先用 Codex/); // 2026-11-24 起默认 Codex
   assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/);
-  r = channel(dir, ['--role', 'acceptance', '--labels', 'model:codex'], { ARKCLI_CODING_PLAN_API_KEY: '' });
+  r = channel(dir, ['--role', 'acceptance', '--labels', 'model:codex']);
   assert.doesNotMatch(r.stdout, /^codex\|/);
 });
 
@@ -209,10 +212,11 @@ test('route-01：model:sonnet 强制 Sonnet；model:opus 优先；model:deepseek
   assert.match(channel(dir, ['--role', 'rework', '--round', '1', '--labels', 'model:sonnet']).stdout, /^claude\|sonnet\|/);
   assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:sonnet,model:opus']).stdout, /^claude\|opus\|/);
   assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:opus,model:codex']).stdout, /^claude\|opus\|/);
-  const ds = channel(dir, ['--role', 'engineer', '--labels', 'model:deepseek']);
-  assert.doesNotMatch(ds.stdout, /^(codex|claude)\|/);
+  const dsh = { FIXTURE_DSH_CHANNEL: 'volc' };
+  const ds = channel(dir, ['--role', 'engineer', '--labels', 'model:deepseek'], dsh);
+  assert.match(ds.stdout, /^volc\|deepseek-v4\.1-flash\|/);
   assert.equal(calls(dir, 'claude.calls'), '');
-  assert.doesNotMatch(channel(dir, ['--role', 'acceptance']).stdout, /^(codex|claude|antigravity)\|/);
+  assert.match(channel(dir, ['--role', 'acceptance'], dsh).stdout, /^volc\|deepseek-v4\.1-flash\|/);
 });
 
 test('route-03：model:neon → antigravity|gemini-4-neon-high；NEON_MODEL 可改；round 2 升 Sonnet；不碰 codex、不发请求', () => {
@@ -237,18 +241,46 @@ test('route-03：agy 不在 PATH 里 → 改派 Sonnet，原因写明', () => {
   assert.match(r.stdout, /^claude\|sonnet\|.*Neon 不可用（找不到 agy 命令）→ 改派 Sonnet/);
 });
 
-test('route-05：DeepSeek 都不可用时验收改用 Neon；实现方是 Neon 时改用 Sonnet；agy 也没有就不派', () => {
-  const noDsh = { ARKCLI_CODING_PLAN_API_KEY: '', QWEN_TOKEN_PLAN_CN_API_KEY: '', ARKCLI_BIN: '/nonexistent/arkcli' };
+test('route-05 / 07：DeepSeek 不可用时验收改用 Neon；实现方是 Neon 或 agy 没有时改用 Sonnet', () => {
   const dir = sandbox();
   withAgy(dir);
-  let r = channel(dir, ['--role', 'acceptance'], noDsh);
+  let r = channel(dir, ['--role', 'acceptance']);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout.trim(), /^antigravity\|gemini-4-neon-high\|DeepSeek 不可用 → 验收改用 Neon/);
-  r = channel(dir, ['--role', 'acceptance', '--labels', 'model:neon'], noDsh);
+  r = channel(dir, ['--role', 'acceptance', '--labels', 'model:neon']);
   assert.match(r.stdout.trim(), /^claude\|sonnet\|DeepSeek 不可用，实现方是 Neon → 验收改用 Sonnet/);
   assert.equal(calls(dir, 'agy.calls'), ''); // 只看 command -v，不执行 agy
   const bare = sandbox();
-  r = channel(bare, ['--role', 'acceptance'], noDsh);
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /备用 Neon/);
+  r = channel(bare, ['--role', 'acceptance']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout.trim(), /^claude\|sonnet\|.*找不到 agy 命令.*验收改用 Sonnet/);
+});
+
+test('route-07：冷却期内实现、首轮返工及备用验收都改用 Sonnet，到期恢复 Neon', () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const cooldown = join(dir, 'state', 'neon-exhausted');
+  writeFileSync(cooldown, `${Math.floor(Date.now() / 1000) + 3600}\t2099-01-01 00:00:00\n`);
+  const roles = [
+    ['--role', 'acceptance'],
+    ['--role', 'engineer', '--labels', 'model:neon'],
+    ['--role', 'rework', '--round', '1', '--labels', 'model:neon'],
+  ];
+  for (const args of roles) {
+    const r = channel(dir, args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^claude\|sonnet\|.*Neon 额度用完，到 2099-01-01 00:00:00 为止/);
+  }
+  const deepseek = channel(dir, ['--role', 'acceptance', '--labels', 'model:neon'], {
+    FIXTURE_DSH_CHANNEL: 'volc',
+  });
+  assert.match(deepseek.stdout, /^volc\|deepseek-v4\.1-flash\|/);
+  writeFileSync(cooldown, `${Math.floor(Date.now() / 1000) - 5}\t过去\n`);
+  for (const args of roles) {
+    const r = channel(dir, args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^antigravity\|gemini-4-neon-high\|/);
+  }
+  assert.equal(calls(dir, 'agy.calls'), '');
+  assert.equal(calls(dir, 'claude.calls'), '');
 });

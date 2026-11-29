@@ -224,7 +224,8 @@ if (process.argv[2] === "--interactive-fixture") {
     assert.match(failed.nextStep, /重新交付/);
     const record = JSON.parse(readFileSync(join(directory, "maker", "queue", id + ".json"), "utf8"));
     assert.deepEqual(record.event, { type: "delivery.upload_failed", at: record.failure.updatedAt, error_code: failed.errorCode });
-    assert.equal(fixture.blobs.size, 0);
+    // A read-only status probe can add an empty entry to the test relay's map.
+    assert.deepEqual(fixture.blobs.get(sha256)?.offsets ?? [], []);
     await eventually(() => !existsSync(fixture.lock));
   });
 }

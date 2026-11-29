@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
-import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getGroupSnapshot } from "../../relay/src/client.mjs";
+import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
 import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { checkWorkPlan, COPY_LIMITS, copyFor, copyViolations } from "./plan-rules.mjs";
@@ -63,6 +63,46 @@ export async function deliveryTargetPlatforms(cfg, group) {
       (snapshot.groups.map(({ name }) => name).join("、") || "没有账号组") + "。"), { code: "group_not_found" });
   }
   return [...new Set(target.accounts.map(({ platform }) => platform))];
+}
+
+export function formatWorkPush(data) {
+  // A full CLI can still be talking to an older running daemon.
+  const count = Array.isArray(data.files) ? data.files.filter(({ upload }) => upload !== false).length : data.files;
+  const eta = data.dryRun && count ? `，传输约 ${formatDuration(data.etaSeconds)}` : "";
+  const lines = data.dryRun ? [`预览「${data.title}」→ 账号组「${data.group}」${eta}`] : [data.message];
+  if (!count) lines.push("这次只更新文案，不用重传视频");
+  else if (!data.dryRun) lines.push(`${count} 个文件需上传，${formatBytes(data.bytes)} → 账号组「${data.group}」`);
+  if (data.dryRun) {
+    for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在中转" : "需上传"}`);
+    for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
+    for (const warning of data.warnings) lines.push(warning.message);
+  } else if (data.warning) lines.push(data.warning.message);
+  return lines;
+}
+
+async function estimateTransfer(cfg, files, details) {
+  const estimates = await Promise.all(files.map(async ({ name, size, sha256 }) => {
+    const status = details ? await getBlobStatus({ ...cfg, sha256 }).catch((error) => ({ error })) : null;
+    const { complete, received = 0, error } = status ?? {};
+    const upload = complete !== true;
+    const partial = Number.isSafeInteger(received) && received >= 0 && received <= size ? received : 0;
+    return { file: { name, size, upload }, bytes: upload ? size - partial : 0, error };
+  }));
+  const error = estimates.find((estimate) => estimate.error)?.error;
+  const warning = error && { code: error.code, message: `未能核对中转已有文件，未确认的文件按需要上传估算：${error.message}` };
+  const totalBytes = files.reduce((n, { size }) => n + size, 0);
+  const bytes = estimates.reduce((n, estimate) => n + estimate.bytes, 0);
+  const speeds = { ...BASELINE_TRANSFER };
+  for (const key of Object.keys(speeds)) {
+    if (Number.isFinite(details?.[key]) && details[key] > 0) speeds[key] = details[key];
+  }
+  const uploadSeconds = transferSeconds(bytes, speeds.uploadBytesPerSecond);
+  const downloadSeconds = transferSeconds(bytes, speeds.downloadBytesPerSecond);
+  const result = {
+    files: estimates.map(({ file }) => file),
+    bytes, totalBytes, etaSeconds: uploadSeconds + downloadSeconds,
+  };
+  return { result, transfer: { ...speeds, uploadSeconds, downloadSeconds }, warning };
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
@@ -150,13 +190,23 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         }
       }
       const unique = uniqueBlobs(files);
-      const bytes = unique.reduce((n, f) => n + f.size, 0);
       // The maker worker checks the live group snapshot before sending any bytes.
       const targetPlatforms = deliveryV1 && (dryRun || !uploadQueue?.background)
         ? await deliveryTargetPlatforms(cfg, groupName).catch((err) => {
           if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
           throw err;
         }) : undefined;
+      const warnings = [];
+      // Background registration should stay responsive when the relay is slow.
+      const probe = { ...cfg, signal: !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
+      const details = await ping({ ...probe, details: true }).catch((err) => {
+        if (dryRun && !err.retryable) throw err;
+        warnings.push({ code: err.code, message: `${err.message}。按所有文件都需要上传估算。` });
+        return null;
+      });
+      if (deliveryV1 && details && (dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
+      const { result, transfer, warning: transferWarning } = await estimateTransfer(probe, unique, details);
+      if (transferWarning) warnings.push(transferWarning);
       if (dryRun) {
         // 有快照时只报告目标组的平台；旧清单继续按全部平台预检。
         const platforms = targetPlatforms ?? Object.keys(COPY_LIMITS);
@@ -168,28 +218,14 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
             if (bad.length) onCopyViolation({ platform, cut: cut.title, language: version.language, reason: bad.join("；") });
           }
         }
-        const warnings = [];
-        const details = await ping({ ...cfg, details: true }).catch((err) => {
-          if (!err.retryable) throw err;
-          warnings.push({ code: err.code, message: err.message });
-          return {};
-        });
-        if (deliveryV1 && !warnings.length) assertPublisherAccepts(details, raw.schema);
-        const { freeBytes = null, minFreeBytes = MIN_FREE_BYTES } = details;
-        const speeds = { ...BASELINE_TRANSFER };
-        for (const key of Object.keys(speeds)) {
-          if (Number.isFinite(details[key]) && details[key] > 0) speeds[key] = details[key];
-        }
-        if (freeBytes == null && !warnings.length) warnings.push({ code: "disk_unknown", message: "中转未回报剩余空间，请更新中转后再检查。" });
-        if (freeBytes != null && freeBytes - bytes < minFreeBytes) {
+        const { freeBytes = null, minFreeBytes = MIN_FREE_BYTES } = details ?? {};
+        if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: "中转未回报剩余空间，请更新中转后再检查。" });
+        if (freeBytes != null && freeBytes - result.bytes < minFreeBytes) {
           const gb = (n) => `${(n / 1024 ** 3).toFixed(1)}GB`;
           warnings.push({ code: "disk_low", message: `中转空间不够：剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。先清理中转，或等已入库的旧期满 7 天自动清理。` });
         }
-        const uploadSeconds = transferSeconds(bytes, speeds.uploadBytesPerSecond);
-        const downloadSeconds = transferSeconds(bytes, speeds.downloadBytesPerSecond);
         return {
-          dryRun: true, group: groupName, title: checked.t, files: unique.map(({ name, size }) => ({ name, size })), bytes,
-          etaSeconds: uploadSeconds + downloadSeconds, transfer: { ...speeds, uploadSeconds, downloadSeconds },
+          dryRun: true, group: groupName, title: checked.t, ...result, transfer,
           freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected, warnings,
         };
       }
@@ -201,33 +237,33 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       };
       const id = newDeliveryId();
       const createdAt = Date.now();
-      const upload = { id, url: cfg.url, connectionKey: relayConnectionKey(cfg), title: checked.t, group: groupName, totalBytes: bytes, createdAt, updatedAt: createdAt, sent: 0,
+      const upload = { id, url: cfg.url, connectionKey: relayConnectionKey(cfg), title: checked.t, group: groupName, totalBytes: result.totalBytes, createdAt, updatedAt: createdAt, sent: 0,
         uploadBytesPerSecond: BASELINE_TRANSFER.uploadBytesPerSecond };
+      const needsUpload = result.files.some(({ upload }) => upload);
+      const submitted = (delivery) => ({
+        id: delivery.id, state: delivery.state, group: groupName, ...result,
+        message: `${needsUpload ? "已上传到中转" : "已提交清单到中转"}，投递 ${delivery.id}，等发布机拉取（发布机上之后一律待确认，不会自动发）`,
+        ...(warnings.length ? { warning: warnings[0] } : {}),
+      });
       if (uploadQueue) {
-        if (deliveryV1 && !uploadQueue.background) {
-          const info = await ping(cfg).catch((err) => { if (!err.retryable) throw err; return null; });
-          if (info) assertPublisherAccepts(info, raw.schema);
-        }
         const job = uploadQueue.register({ ...upload, manifest: wire, files: unique });
         const sent = await uploadQueue.flush?.(cfg, job.id);
-        if (sent?.delivery) {
-          return { id: job.id, state: sent.delivery.state, group: groupName, files: unique.length, bytes, message: `已上传到中转，投递 ${job.id}，等发布机拉取（发布机上之后一律待确认，不会自动发）` };
-        }
+        if (sent?.delivery) return submitted(sent.delivery);
         if (sent?.failure && !sent.failure.retryable) throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
         const message = uploadQueue.flush
-          ? `已排队，投递 ${job.id}。下次交付会继续上传。`
-          : `已登记，投递 ${job.id}，后台会上传。`;
-        const warning = sent?.failure && { code: sent.failure.code, message: sent.failure.message };
-        return { id: job.id, state: "pending", group: groupName, files: unique.length, bytes, message, ...(warning ? { warning } : {}) };
+          ? `已排队，投递 ${job.id}。下次交付会继续${needsUpload ? "上传" : "提交清单"}。`
+          : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。`;
+        const warning = warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
+        return { id: job.id, state: "pending", group: groupName, ...result, message, ...(warning ? { warning } : {}) };
       }
-      log(`[relay] 上传 ${files.length} 个文件到中转…`);
+      log(needsUpload ? `[relay] 上传文件并提交清单到中转…` : `[relay] 提交清单到中转…`);
       uploading.set(id, upload);
       try {
         const delivery = await pushDelivery({
           ...cfg, id, group: groupName, manifest: wire, files: unique,
           onProgress: ({ deliverySent }) => { upload.sent = deliverySent; upload.updatedAt = Date.now(); },
         });
-        return { id: delivery.id, state: delivery.state, group: groupName, files: unique.length, bytes, message: `已上传到中转，投递 ${delivery.id}，等发布机拉取（发布机上之后一律待确认，不会自动发）` };
+        return submitted(delivery);
       } catch (err) {
         const errorCode = err.code ?? "upload_failed";
         const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "清出中转空间后，再从制作机重新交付。"

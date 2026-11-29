@@ -16,6 +16,7 @@ import { paths, migrate, open, getMeta, isInitialised, emit } from "../../core/s
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers } from "../../core/src/handlers.mjs";
+import { formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
@@ -27,7 +28,7 @@ import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccount
 import { call, send, ensureDaemon } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
-import { formatBytes, formatDuration } from "../../relay/src/status.mjs";
+import { formatBytes } from "../../relay/src/status.mjs";
 import { parseArgv, loginCommandOf } from "./argv.mjs";
 import { finishWindowLogin, fallbackLoginStatus } from "./login-web.mjs";
 import { createRelayUploadQueue } from "./relay-upload.mjs";
@@ -1392,17 +1393,8 @@ async function cmdWork() {
     if (!target || (Object.hasOwn(flags, "--group") && !val("--group"))) throw new Error(usage);
     // 登记前要读本地文件算哈希，给慢磁盘留足时间。上传自己在后台跑。
     const data = await send("work.push", { manifest: resolve(target), group: val("--group"), dryRun: has("--dry-run") }, { log, timeout: 3 * 3600e3 });
-    if (human) {
-      if (data.dryRun) {
-        console.log(`预览「${data.title}」→ 账号组「${data.group}」，传输约 ${formatDuration(data.etaSeconds)}`);
-        for (const file of data.files) console.log(`  ${file.name} · ${formatBytes(file.size)}`);
-        for (const row of data.rejected) console.log(`  ${row.cut}：${row.reason}`);
-        for (const warning of data.warnings) console.log(warning.message);
-      } else {
-        console.log(data.message);
-        console.log(`${data.files} 个文件，${formatBytes(data.bytes)} → 账号组「${data.group}」`);
-      }
-    } else out(data);
+    if (human) console.log(formatWorkPush(data).join("\n"));
+    else out(data);
     return data;
   }
   if (sub === "list" || !sub) {

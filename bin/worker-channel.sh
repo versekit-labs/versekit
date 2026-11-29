@@ -8,7 +8,7 @@
 #   - model:sonnet label：强制 Sonnet（claude 通道），不碰 Codex。
 #   - model:neon label（设计稿、页面视觉、出图）：实现与返工 round 1 走 antigravity 通道
 #     （Orca 原生 --agent antigravity --model ${NEON_MODEL}，默认 gemini-4-neon-high）；返工 round >= 2 升 Sonnet。
-#     agy 不可用 → 改派 Sonnet。探测只看 `command -v agy`，不发请求。
+#     agy 不可用或 neon-exhausted 未到期 → 改派 Sonnet。探测只读冷却文件与 `command -v agy`，不发请求。
 #   - Opus **只认显式 model:opus label**（额度原因，2026-11-14）；返工轮次不再自动升 Opus。
 #   - issue 带 model:deepseek label（简单活）：实现与返工 round 1 直接走 DeepSeek 通道
 #     （bin/dsh-model.sh：volc 优先、qwen 兜底），**不探测、不调用 claude**；
@@ -22,8 +22,8 @@
 #     Codex 不可用（没有 codex 命令 / codex login status 显示未登录 / 冷却期内额度用完）→ 本单改派 Sonnet。
 #     探测只看 `command -v codex` 与 `codex login status`，**不跑 codex exec**（一次最小请求就约 1.2 万 token）。
 #     额度用完由 orca-flow 写 $STATE_DIR/codex-exhausted（到期 epoch 秒<TAB>到期时间文本），到点自动恢复。
-#   - 验收 worker **始终**走 DeepSeek 通道（bin/dsh-model.sh：volc 优先、qwen 兜底），
-#     绝不选 claude。实现与验收用不同模型，彼此独立，验收不看实现方的思考过程。
+#   - 验收 worker 优先走 DeepSeek（bin/dsh-model.sh：volc 优先、qwen 兜底），再试 Neon。
+#     Neon 不可用或实现方使用 Neon（model:neon）时改用 Sonnet。
 #   - claude 不可用（命令不存在 / 额度用尽 / 限流 / 网络不通）时，实现 worker 自动降级到
 #     DeepSeek 通道照常派工；探测只做一次低成本请求，只输出判断结论，不打印任何凭据。
 #   - IMPL_CHANNEL / IMPL_MODEL 显式覆盖照旧生效（优先于 label），便于演练与紧急回退。
@@ -120,12 +120,25 @@ labels_has_neon() {
   return 1
 }
 
-# Neon（agy）探测：只看 command -v，不发请求。0 = 可用；1 = 不可用（原因在 NEON_REASON）。
+# Neon（agy）探测：只读冷却文件与 command -v。0 = 可用；1 = 不可用（原因在 NEON_REASON）。
 AGY_BIN="${AGY_BIN:-agy}"
 NEON_MODEL="${NEON_MODEL:-gemini-4-neon-high}"
 NEON_REASON=""
 probe_neon() {
   NEON_REASON=""
+  local ex="$STATE_DIR/neon-exhausted" until_ts until_text
+  if [ -s "$ex" ]; then
+    IFS=$'\t' read -r until_ts until_text < "$ex" || true
+    case "$until_ts" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$until_ts" -gt "$(date +%s)" ]; then
+          NEON_REASON="Neon 额度用完，到 ${until_text:-?} 为止"
+          return 1
+        fi
+        ;;
+    esac
+  fi
   if ! command -v "$AGY_BIN" >/dev/null 2>&1; then
     NEON_REASON="找不到 ${AGY_BIN} 命令"
     return 1
@@ -336,24 +349,23 @@ cache_write() {
   printf '%s\n' "$value" > "$CACHE" 2>/dev/null || true
 }
 
-# ---------------------------------------------------------------- 验收：固定 DeepSeek
+# ---------------------------------------------------------------- 验收：优先 DeepSeek
 if [ "$ROLE" = "acceptance" ]; then
   if dsh_choice; then
     printf '%s|%s|%s\n' "$DSH_CHANNEL" "$DSH_MODEL" "验收固定 DeepSeek（与实现模型独立）"
     exit 0
   fi
-  # 火山与千问都不可用（所有者 2026-11-24 定，ACC-harness-route-05）：改用 Neon；
-  # 实现方就是 Neon（model:neon）时改用 Sonnet，验收与实现不用同一个模型。
+  if ! probe_neon; then
+    printf 'claude|sonnet|DeepSeek 不可用，Neon 不可用（%s）→ 验收改用 Sonnet\n' "$NEON_REASON"
+    exit 0
+  fi
+  # 实现方是 Neon 时，验收使用 Sonnet（ACC-harness-route-05）。
   if labels_has_neon; then
     printf 'claude|sonnet|DeepSeek 不可用，实现方是 Neon → 验收改用 Sonnet\n'
     exit 0
   fi
-  if probe_neon; then
-    printf 'antigravity|%s|%s\n' "$NEON_MODEL" "DeepSeek 不可用 → 验收改用 Neon（agy）"
-    exit 0
-  fi
-  printf 'worker-channel: 验收的 DeepSeek（火山、千问）与备用 Neon（%s）都不可用\n' "$NEON_REASON" >&2
-  exit 1
+  printf 'antigravity|%s|%s\n' "$NEON_MODEL" "DeepSeek 不可用 → 验收改用 Neon（agy）"
+  exit 0
 fi
 
 case "$ROLE" in

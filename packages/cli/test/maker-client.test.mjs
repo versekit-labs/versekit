@@ -741,6 +741,67 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   assert.equal(JSON.parse((await runMaker("delivery", "list")).stdout).deliveries[0].id, queued.id);
   assert.throws(() => statSync(jobFile), { code: "ENOENT" });
 
+  await t.test("ACC-plugin-fb-15/16: both CLIs report reused files and remaining upload bytes", async () => {
+    const repeat = JSON.parse(readFileSync(manifest, "utf8"));
+    repeat.cuts[0].copy.default.title = "只改标题";
+    const repeatPath = join(directory, "repeat.json");
+    writeFileSync(repeatPath, JSON.stringify(repeat));
+    const command = ["work", "push", repeatPath];
+    const json = async (run, ...args) => JSON.parse((await run(...command, ...args, "--json")).stdout);
+    const expected = {
+      files: [{ name: "preview.mp4", size: clip.length, upload: false }], bytes: 0, totalBytes: clip.length, etaSeconds: 0,
+    };
+    const transfer = ({ files, bytes, totalBytes, etaSeconds }) => ({ files, bytes, totalBytes, etaSeconds });
+    const uploads = [];
+    const capture = (req) => {
+      if (req.method === "PUT" && req.url.startsWith("/v1/blobs/")) uploads.push(req.url);
+    };
+    relay.server.prependListener("request", capture);
+    try {
+      for (const run of [runFull, runMaker]) {
+        assert.deepEqual(transfer(await json(run, "--dry-run")), expected);
+        const submitted = await json(run);
+        assert.deepEqual(transfer(submitted), expected);
+        await eventually(async () => (await pull()).some(({ id }) => id === submitted.id));
+      }
+      const human = async (run, ...args) => (await run(...command, ...args, "--human")).stdout;
+      const humanPreview = await human(runFull, "--dry-run");
+      assert.equal(await human(runMaker, "--dry-run"), humanPreview);
+      assert.match(humanPreview, /^这次只更新文案，不用重传视频$/m);
+      for (const run of [runFull, runMaker]) {
+        const submitted = await human(run);
+        assert.match(submitted, /^这次只更新文案，不用重传视频$/m);
+        const id = submitted.match(/dl_[0-9a-f]+/)[0];
+        await eventually(async () => (await pull()).some((row) => row.id === id));
+      }
+      assert.deepEqual(uploads, []);
+
+      const cover = Buffer.from("partial cover fixture");
+      const coverSha = hash(cover);
+      repeat.cuts[0].cover = { name: "partial.png", sha256: coverSha, size: cover.length };
+      writeFileSync(join(directory, "partial.png"), cover);
+      writeFileSync(repeatPath, JSON.stringify(repeat));
+      const partial = await fetch(`${url}/v1/blobs/${coverSha}?offset=0&total=${cover.length}`, {
+        method: "PUT", headers: bearer(makerMachine.machineToken), body: cover.subarray(0, 7),
+      });
+      assert.equal(partial.status, 202);
+      assert.deepEqual(await partial.json(), { complete: false, received: 7 });
+      uploads.length = 0;
+      const mixed = await json(runFull, "--dry-run");
+      assert.deepEqual(transfer(await json(runMaker, "--dry-run")), transfer(mixed));
+      assert.deepEqual(mixed.files, [...expected.files, { name: "partial.png", size: cover.length, upload: true }]);
+      assert.equal(mixed.bytes, cover.length - 7);
+      assert.equal(mixed.totalBytes, clip.length + cover.length);
+      assert.equal(mixed.etaSeconds, mixed.transfer.uploadSeconds + mixed.transfer.downloadSeconds);
+      const submitted = await json(runMaker);
+      assert.deepEqual(transfer(submitted), transfer(mixed));
+      await eventually(async () => (await pull()).some(({ id }) => id === submitted.id));
+      assert.deepEqual(uploads, [`/v1/blobs/${coverSha}?offset=7&total=${cover.length}`]);
+    } finally {
+      relay.server.off("request", capture);
+    }
+  });
+
   const envData = join(directory, "env-maker");
   const envManifest = join(directory, "env-manifest.json");
   const envDelivery = JSON.parse(readFileSync(manifest, "utf8"));
