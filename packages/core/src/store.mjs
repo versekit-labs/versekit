@@ -9,7 +9,8 @@ import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from ".
 import { queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
-import { checkWorkPlan, COPY_LIMITS, copyBlockers, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
+import { copyBlockers } from "./blockers.mjs";
+import { checkWorkPlan, COPY_LIMITS, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 

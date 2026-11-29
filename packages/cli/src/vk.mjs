@@ -1528,18 +1528,11 @@ async function cmdCloud() {
 function printDelivery(row) {
   console.log(`${row.id}${row.title ? ` · ${row.title}` : ""} · ${row.label}：${row.message}`);
   for (const draft of row.summary?.drafts ?? []) {
-    const bad = (draft.blockers ?? []).map((b) => `${b.message}（${b.nextStep}）`).join("；");
-    console.log(`  ${platformLabelOf(draft.platform)} ${draft.account ?? draft.handle} · ${clock(draft.suggestedAt)}${draft.cut ? ` · ${draft.cut}` : ""}${bad ? ` · 要先处理：${bad}` : ""}`);
-  }
-  // 问题和没生成的按「账号 + 原因」合并，带涉及的成片数（ACC-confirm-fb-13）。
-  for (const problem of row.summary?.problems ?? []) {
-    console.log(`  ${platformLabelOf(problem.platform)} ${problem.account ?? problem.handle}：${problem.reason}（${problem.nextStep}）· ${problem.cuts} 支成片`);
+    console.log(`  ${platformLabelOf(draft.platform)} ${draft.account ?? draft.handle} · ${clock(draft.suggestedAt)}`);
   }
   for (const rejection of row.summary?.rejected ?? []) {
-    console.log(`  ${platformLabelOf(rejection.platform)} ${rejection.handle}：${rejection.reason}${rejection.cuts ? ` · ${rejection.cuts} 支成片` : ""}`);
+    console.log(`  ${platformLabelOf(rejection.platform)} ${rejection.handle}：${rejection.reason}`);
   }
-  const { created = [], updated = [], kept = [] } = row.summary ?? {};
-  if (created.length || updated.length || kept.length) console.log(`  这次：新增 ${created.length}、更新 ${updated.length}、保留 ${kept.length} 条平台稿`);
   if (row.reason && row.state !== "failed") console.log(row.reason);
   if (row.nextStep) console.log(`下一步：${row.nextStep}`);
 }
@@ -1760,7 +1753,6 @@ async function cmdPlan() {
     }
     for (const p of data.skipped) console.log(`跳过 ${p.platform} ${p.handle}：${p.reason}（${p.publishId}）`);
     for (const p of data.rejected) console.log(`没建 ${p.platform} ${p.handle}：${p.reason}`);
-    for (const p of data.created.filter((c) => c.blockers?.length)) console.log(`  ${p.platform} 还不能确认：${p.blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}`);
     if (data.next) console.log(data.next);
   } else out(data);
   return data;
