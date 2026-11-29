@@ -18,11 +18,21 @@
     "cuts": {
       "type": "array",
       "minItems": 1,
+      "if": { "minItems": 2 },
+      "then": { "items": { "required": ["title"] } },
+      "$comment": "Cut titles must be unique after trimming. The delivery validator checks this across items.",
       "items": {
         "type": "object",
         "required": ["video"],
         "properties": {
           "title": { "type": "string", "pattern": "\\S", "maxLength": 200 },
+          "language": { "type": "string", "pattern": "\\S", "maxLength": 32 },
+          "platforms": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "enum": ["bilibili", "douyin", "shipinhao", "tiktok", "xiaohongshu", "youtube"] }
+          },
           "video": { "$ref": "#/$defs/file" },
           "cover": { "$ref": "#/$defs/file" },
           "copy": {

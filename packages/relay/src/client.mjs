@@ -6,7 +6,7 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, renameSync,
 import { dirname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { isVersionedDelivery, validateDeliveryEnvelope, unsupportedDelivery } from "./delivery-v1.mjs";
+import { CUT_TARGETS, assertCutPlatforms, isVersionedDelivery, validateDeliveryEnvelope, unsupportedDelivery, usesCutTargets } from "./delivery-v1.mjs";
 
 export class RelayError extends Error {
   constructor(message, { status = null, code = "relay_error", retryable = false, data = null } = {}) {
@@ -122,14 +122,42 @@ export function assertPublisherAccepts(info, schema) {
   if (!Array.isArray(info.accepts) || !info.accepts.includes(schema)) throw unsupportedDelivery();
 }
 
-export async function getGroupSnapshot({ url, token }, { requireRoute = false } = {}) {
-  const res = await request({ url, token, path: "/v1/group-snapshot", signal: AbortSignal.timeout(10_000) });
+export async function getGroupSnapshot({ url, token, signal }, { requireRoute = false } = {}) {
+  const res = await request({ url, token, path: "/v1/group-snapshot", signal: pushSignal(signal) });
   if (res.status === 404 && !requireRoute) {
     await res.body?.cancel();
     return null; // Older relays are still allowed on the delivery path.
   }
   if (!res.ok) throw await failOf(res, "读取账号组快照失败");
   return (await res.json()).snapshot;
+}
+
+export function deliveryTargetGroup(snapshot, group) {
+  if (!snapshot) return;
+  const target = snapshot.groups.find(({ name }) => name === group);
+  if (!target) throw new RelayError("发布机上没有「" + group + "」组，现在有：" +
+    (snapshot.groups.map(({ name }) => name).join("、") || "没有账号组") + "。", { code: "group_not_found" });
+  return target;
+}
+
+export async function checkCutTargets(cfg, manifest, info) {
+  const outdatedService = () => new RelayError("Hifabu 服务端还没更新完，过一会儿再试。", { code: "service_outdated" });
+  const outdatedPublisher = () => new RelayError(
+    "发布机上的 Hifabu 还不支持给每支成片指定语言和平台。请先在发布机更新 Hifabu，下载地址 hifabu.com。",
+    { code: "publisher_outdated" });
+  const supported = (features) => Array.isArray(features) && features.includes(CUT_TARGETS);
+  if (!supported(info?.relay?.features)) throw outdatedService();
+  if (!supported(info.features)) throw outdatedPublisher();
+  const snapshot = await getGroupSnapshot(cfg, { requireRoute: true }).catch((err) => {
+    if (err.status === 404) throw outdatedService();
+    throw err;
+  });
+  const explicit = manifest.cuts.some((cut) => cut.platforms);
+  if (explicit && !supported(snapshot?.features)) throw outdatedPublisher();
+  const group = deliveryTargetGroup(snapshot, manifest.target.group.trim());
+  const available = [...new Set(group?.accounts.map(({ platform }) => platform))];
+  for (const cut of manifest.cuts) assertCutPlatforms(cut.title?.trim() ?? manifest.work.title, cut.platforms, group?.name, available);
+  return group;
 }
 
 /** 读流时盯着进度：停住太久就掐断让重试接上，不然一条死连接会把后台拉取永远挂住。 */
@@ -214,7 +242,9 @@ export async function pushDelivery({ url, token, group, manifest, files, onProgr
   const blobs = unique.map(({ sha256, size, name }) => ({ sha256, size, name }));
   if (isVersionedDelivery(manifest)) {
     validateDeliveryEnvelope({ manifest, group, blobs });
-    const details = await withRetry(() => ping({ url, token }), { retries, backoffMs });
+    const cfg = { url, token, signal };
+    const details = await withRetry(() => ping(cfg), { retries, backoffMs });
+    if (usesCutTargets(manifest)) await checkCutTargets(cfg, manifest, details);
     assertPublisherAccepts(details, manifest.schema);
   }
   const deliveryTotal = unique.reduce((sum, file) => sum + file.size, 0);
@@ -241,11 +271,11 @@ export async function pushDelivery({ url, token, group, manifest, files, onProgr
   return delivery;
 }
 
-export async function listDeliveries({ url, token, states = null, accepts, groupSnapshot }) {
+export async function listDeliveries({ url, token, states = null, accepts, features, groupSnapshot }) {
   const query = states ? "?state=" + states.join(",") : "";
   if (accepts != null) {
     const reported = await request({ url, token, path: "/v1/deliveries/pull" + query, method: "POST",
-      body: JSON.stringify({ accepts, groupSnapshot }), signal: AbortSignal.timeout(10_000) });
+      body: JSON.stringify({ accepts, features, groupSnapshot }), signal: AbortSignal.timeout(10_000) });
     if (reported.ok) return (await reported.json()).deliveries;
     if (![404, 405].includes(reported.status)) throw await failOf(reported, "报告发布机能力或读取待拉取的投递失败");
     await reported.body?.cancel();

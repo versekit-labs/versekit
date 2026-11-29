@@ -7,7 +7,11 @@
 | `runtime_required`、`cloud_login_required`、`relay_disabled` | 读 [setup.md](setup.md)。未开通时告诉用户开通后接着交，保留本次选择。 |
 | `schema_unsupported` | 暂停交付。请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `group_not_found` | 停在预览或现有失败投递。按原样说组名并列可用组。 |
-| `no_publisher`、`publisher_outdated`、`service_outdated`、`no_groups` | 账号组列表会给出 `nextStep`，按 [project-setup.md](project-setup.md) 处理。服务端还没更新完时，告诉用户稍后再试。 |
+| `no_publisher`、`no_groups` | 账号组列表会给出 `nextStep`，按 [project-setup.md](project-setup.md) 处理。 |
+| `publisher_outdated` | 暂停使用成片级语言或平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
+| `service_outdated` | 暂停交付，说明 Hifabu 服务端还没更新完，请用户稍后再试。 |
+| `platform_not_in_group` | 停在预览，说明哪支成片缺哪个平台、组里现有哪些平台。由用户确认新的去向，或在发布机补上账号后重试。 |
+| `account_needs_login` | 转述平台和账号显示名。可以照常提交，发布前需要在发布机重新登录对应账号。 |
 | `disk_low`、`quota_exceeded` | 说明可用空间和需要保留的空间（有则给出），请清理后预览。 |
 | `unreachable`、断网 | 已登记的任务由后台自动续传。给出当前进度和投递号。预览只有网络警告、素材校验仍通过时，可以登记，然后说明在排队。 |
 | 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，官网 hifabu.com。 |

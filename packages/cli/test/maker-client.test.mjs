@@ -598,7 +598,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
       await checkSnapshot(({ groups }) => groups[0]?.accounts[0]?.name === "测试号");
       await runPublisher("account", "rename", id, "--name", "改名号");
       const renamed = await checkSnapshot(({ groups }) => groups[0]?.accounts[0]?.name === "改名号");
-      assert.deepEqual(renamed.groups, [{ name: "改名组", accounts: [{ platform: "bilibili", name: "改名号" }] }]);
+      assert.deepEqual(renamed.groups, [{ name: "改名组", accounts: [{ platform: "bilibili", name: "改名号", state: "ok" }] }]);
       await runPublisher("account", "remove", id);
       const removed = await checkSnapshot(({ groups }) => groups[0]?.accounts.length === 0);
       await runPublisher("cloud", "logout");
@@ -709,6 +709,63 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   const makerMachine = await callCloud(origin, "device.refresh", {}, bearer(saved.refreshToken));
   const blob = await fetch(url + "/v1/blobs/" + hash(clip) + "/status", { headers: bearer(makerMachine.machineToken) });
   assert.deepEqual(await blob.json(), { complete: false, received: 0 });
+
+  await t.test("ACC-plugin-fb-07/08/11 and ACC-confirm-fb-14: target and login checks agree in both CLIs", async () => {
+    const report = (features, accounts) => listDeliveries({
+      url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features,
+      groupSnapshot: {
+        ...snapshot, reportedAt: Date.now(),
+        groups: [{ name: group, accounts }],
+      },
+    });
+    const accounts = [
+      { platform: "xiaohongshu", name: "短片账号", state: "needs_login" },
+      { platform: "youtube", name: "英文账号", state: "ok" },
+    ];
+    const path = join(directory, "cut-targets.json");
+    const doc = JSON.parse(readFileSync(manifest, "utf8"));
+    Object.assign(doc.cuts[0], {
+      title: "英文横屏", language: "en", platforms: ["youtube"],
+      copy: { default: { title: "A".repeat(72) }, xiaohongshu: { title: "长".repeat(30) } },
+    });
+    const write = () => writeFileSync(path, JSON.stringify(doc));
+    const args = ["work", "push", path, "--json"];
+    const previews = async () => {
+      const [full, plugin] = await Promise.all([runFull(...args, "--dry-run"), runMaker(...args, "--dry-run")]);
+      assert.equal(plugin.stdout, full.stdout);
+      return JSON.parse(plugin.stdout);
+    };
+    const rejects = async (code, message) => {
+      for (const mode of [[], ["--dry-run"]]) {
+        const reject = (run) => run(...args, ...mode).then(() => assert.fail("预检必须失败"), (err) => JSON.parse(err.stdout).error);
+        const [full, plugin] = await Promise.all([reject(runFull), reject(runMaker)]);
+        assert.deepEqual(plugin, full);
+        assert.equal(plugin.code, code);
+        assert.match(plugin.message, message);
+      }
+    };
+    write();
+    await report(undefined, accounts);
+    await rejects("publisher_outdated", /发布机更新 Hifabu/);
+    await report(["cut-targets"], accounts);
+    const targeted = await previews();
+    assert.deepEqual(targeted.cuts, [{ title: "英文横屏", language: "en", platforms: ["youtube"] }]);
+    assert.deepEqual(targeted.rejected, []);
+    assert.deepEqual(targeted.warnings, []);
+    delete doc.cuts[0].platforms;
+    write();
+    const groupWide = await previews();
+    assert.equal(groupWide.rejected[0].platform, "xiaohongshu");
+    assert.deepEqual(groupWide.warnings.map(({ code, platform, account }) => ({ code, platform, account })),
+      [{ code: "account_needs_login", platform: "xiaohongshu", account: "短片账号" }]);
+    assert.match(groupWide.warnings[0].message, /稿子会照常生成.*重新登录/);
+    doc.cuts[0].platforms = ["bilibili"];
+    write();
+    await rejects("platform_not_in_group", /英文横屏.*bilibili.*xiaohongshu.*youtube/);
+    assert.throws(() => statSync(join(dataDir, "queue")), { code: "ENOENT" });
+    const untouched = await fetch(url + "/v1/blobs/" + hash(clip) + "/status", { headers: bearer(makerMachine.machineToken) });
+    assert.deepEqual(await untouched.json(), { complete: false, received: 0 });
+  });
 
   mkdirSync(join(directory, ".hifabu"));
   writeFileSync(join(directory, ".hifabu", "project.json"), '{"id":"offline_project"}');

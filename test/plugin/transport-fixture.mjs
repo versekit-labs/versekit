@@ -41,8 +41,8 @@ export async function localFixture(directory, { maker, interactive = false, data
         return send(res, 200, { email, role: "maker", relayEnabled: true, relayUrl: origin, machineToken, expiresAt: Date.now() + 3600_000 });
       }
       if (url.pathname === "/v1/ping") {
-        return send(res, 200, { accepts: fixture.accepts, freeBytes: 20 * 1024 ** 3,
-          ...(fixture.groupSnapshotsSupported && { relay: { features: ["group-snapshot"] } }) });
+        return send(res, 200, { accepts: fixture.accepts, features: fixture.publisherFeatures, freeBytes: 20 * 1024 ** 3,
+          ...(fixture.groupSnapshotsSupported && { relay: { features: ["group-snapshot", ...fixture.relayFeatures] } }) });
       }
       if (url.pathname === "/v1/group-snapshot") {
         if (fixture.groupSnapshotStatus === 404) return send(res, 404, { error: "not_found" });
@@ -103,6 +103,7 @@ export async function localFixture(directory, { maker, interactive = false, data
   const fixture = {
     lock, origin, blobs, deliveries, args, dataDir, credentialPath,
     accepts: ["hifabu.delivery/1"],
+    publisherFeatures: [], relayFeatures: [],
     groupSnapshotsSupported: true, groupSnapshotStatus: 200,
     useFakeKeychain() {
       const bin = join(directory, "fake-system-bin");

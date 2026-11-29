@@ -26,7 +26,7 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { updateConfig, readConfig } = await import("../src/config.mjs");
-const { createRelayServer, getGroupSnapshot, ping, pushDelivery } = await import("../../relay/src/index.mjs");
+const { createRelayServer, getGroupSnapshot, listDeliveries, ping, pushDelivery } = await import("../../relay/src/index.mjs");
 const { deliveryFiles } = await import("../../relay/src/delivery-v1.mjs");
 const { applyPublishResult, publishInputFor, resolvePublishAsset, resolvePublishCopy } = await import("../src/publish-flow.mjs");
 const { deliverPending, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
@@ -734,21 +734,118 @@ test("ACC-iface-06 发布机账号组快照字段白名单，账号 ID、Cookie 
   assert.deepEqual(first, {
     device: { id: first.device.id, name: "测试发布机" },
     reportedAt: first.reportedAt,
+    features: ["cut-targets"],
     groups: [
-      { name: "主号组", default: true, accounts: [{ platform: "bilibili", name: "测试显示名" }, { platform: "xiaohongshu", name: "小红书" }] },
+      { name: "主号组", default: true, accounts: [{ platform: "bilibili", name: "测试显示名", state: "ok" }, { platform: "xiaohongshu", name: "小红书", state: "ok" }] },
       { name: "空组", accounts: [] },
     ],
   });
   for (const secret of [account.id, "fake_cookie_from_local_db", "/Users/test/credentials.json", account.handle]) {
     assert.ok(!JSON.stringify(first).includes(secret));
   }
-  conn.prepare("UPDATE account SET display_name = ? WHERE id = ?").run("新的显示名", account.id);
+  conn.prepare("UPDATE account SET display_name = ?, state = 'expired' WHERE id = ?").run("新的显示名", account.id);
   await publisher["relay.pull"]();
   const latest = await getGroupSnapshot({ url, token: PUSH });
   assert.deepEqual(latest.device, first.device);
   assert.ok(latest.reportedAt >= first.reportedAt);
   assert.equal(latest.groups[0].accounts[0].name, "新的显示名");
+  assert.equal(latest.groups[0].accounts[0].state, "needs_login");
   assert.ok(!Object.hasOwn(await ping({ url, token: PUSH, details: true }), "groupSnapshot"));
+  conn.prepare("UPDATE account SET state = 'ok' WHERE id = ?").run(account.id);
+  await publisher["relay.pull"]();
+});
+
+test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未确认稿", async () => {
+  as(PUBLISHER);
+  const group = store.addGroup({ name: "四版组" });
+  for (const platform of ["bilibili", "xiaohongshu", "youtube", "douyin"]) {
+    store.addAccount({ platform, handle: "@fixture", groupId: group.id });
+  }
+  store.setGroupPlan(group.id, [{ kind: "*", language: "en", platforms: ["xiaohongshu"], delayDays: 2 }]);
+  const receiver = createCoreHandlers({ adapters: [...adapters, ...["youtube", "douyin"].map((platform) => ({
+    platform, adapter: { ready: () => null },
+  }))], log: (message) => logs.push(message) });
+  await receiver["relay.pull"]();
+  const newCut = (title, language, platforms) => {
+    const name = title + ".mp4";
+    const bytes = Buffer.from(title);
+    video(name, bytes);
+    return { title, ...(language ? { language } : {}), platforms, video: { name, sha256: sha(bytes), size: bytes.length } };
+  };
+  const manifest = {
+    schema: "hifabu.delivery/1", work: { key: "test/四版", title: "四版测试", language: "zh" },
+    cuts: [
+      newCut("中文竖屏", undefined, ["bilibili", "xiaohongshu", "youtube"]),
+      newCut("英文横屏", "en", ["youtube"]),
+      newCut("英文竖屏", "en", ["douyin"]),
+      newCut("中文横屏", "zh", ["bilibili"]),
+    ],
+    target: { group: group.name }, from: { client: "offline-fixture" },
+  };
+  async function submit(manifest) {
+    as(MAKER);
+    const result = await maker["work.push"]({ manifest: manifestFile("targets.json", manifest) });
+    const downgraded = await listDeliveries({ url, token: PULL, accepts: ["hifabu.delivery/1"] });
+    assert.equal(downgraded.some(({ id }) => id === result.id), false);
+    as(PUBLISHER);
+    const pulled = await receiver["relay.pull"]();
+    assert.deepEqual(pulled.ingested, [result.id], JSON.stringify(pulled.failed));
+    return { id: result.id, workId: store.getRelayDelivery(result.id).workId };
+  }
+  const first = await submit(manifest);
+  const work = store.showWork(first.workId);
+  for (const [index, cut] of work.cuts.entries()) {
+    const expected = manifest.cuts[index];
+    assert.equal(cut.title, expected.title);
+    assert.equal(cut.versions[0].language, expected.language ?? manifest.work.language);
+    assert.deepEqual(cut.publishes.map(({ platform }) => platform).sort(), [...expected.platforms].sort());
+    assert.ok(cut.publishes.every(({ state }) => state === "pending_confirm"));
+  }
+  as(MAKER);
+  const report = await maker["delivery.show"]({ id: first.id });
+  assert.deepEqual(report.summary.cuts.map(({ title, language, platforms }) => ({ title, language, platforms: platforms.sort() })),
+    manifest.cuts.map(({ title, language, platforms }) => ({ title, language: language ?? "zh", platforms: [...platforms].sort() })));
+  as(PUBLISHER);
+  const cut = work.cuts[0];
+  const [scheduled, published, skipped] = ["bilibili", "youtube", "xiaohongshu"].map((key) => cut.publishes.find(({ platform }) => platform === key));
+  store.approvePublishes({ publishId: scheduled.id });
+  core.transitionPublish(published.id, "notify_pending");
+  core.transitionPublish(published.id, "published");
+  core.transitionPublish(skipped.id, "skipped");
+  const capture = (id) => {
+    const { title, body, tags, workTitle, cutTitle, language, metaJson } = resolvePublishCopy(id);
+    const { state, scheduled_at } = store.getPublish(id);
+    return { title, body, tags, workTitle, cutTitle, language, metaJson, state, scheduled_at, ...resolvePublishAsset(id) };
+  };
+  const kept = [capture(scheduled.id), capture(published.id)];
+  const otherCuts = store.showWork(first.workId).cuts.slice(1);
+  const v2 = newCut("复交素材", "en", ["douyin"]);
+  const second = await submit({
+    ...manifest, work: { ...manifest.work, title: "复交四版" },
+    cuts: [{ ...v2, title: cut.title, copy: { default: { title: "只更新等待确认的新稿" } } }],
+  });
+  assert.equal(second.workId, first.workId);
+  assert.deepEqual([capture(scheduled.id), capture(published.id)], kept);
+  const updated = store.showWork(second.workId).cuts;
+  assert.deepEqual(updated.slice(1), otherCuts);
+  const pending = updated[0].publishes.find(({ platform }) => platform === "douyin");
+  assert.equal(pending.state, "pending_confirm");
+  assert.equal(pending.title, "只更新等待确认的新稿");
+  assert.equal(updated[0].publishes.some(({ id }) => id === skipped.id), false);
+  as(MAKER);
+  const changes = await maker["delivery.show"]({ id: second.id });
+  assert.match(changes.reason, /已发布.*YouTube.*已确认.*B站/);
+  assert.deepEqual(changes.summary.cuts[0].platforms, ["douyin"]);
+  assert.deepEqual(changes.summary.cuts[0].kept.map(({ platform }) => platform).sort(), ["bilibili", "youtube"]);
+  assert.deepEqual(changes.summary.cuts[0].removed.map(({ platform }) => platform), ["xiaohongshu"]);
+
+  // Removing explicit targets restores the group's plan and uses the cut language.
+  const fallback = { ...v2, title: cut.title };
+  delete fallback.platforms;
+  await submit({ ...manifest, cuts: [fallback] });
+  assert.deepEqual(store.showWork(first.workId).cuts[0].publishes
+    .filter(({ state }) => state === "pending_confirm").map(({ platform }) => platform), ["xiaohongshu"]);
+  assert.deepEqual([capture(scheduled.id), capture(published.id)], kept);
 });
 
 test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时间、提示空间和文案超限", async () => {

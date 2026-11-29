@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
-import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot } from "../../relay/src/client.mjs";
+import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { checkWorkPlan, COPY_LIMITS, copyFor, copyViolations } from "./plan-rules.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
@@ -45,24 +45,19 @@ function validateManifestForPush(manifest, clientName) {
 /** v1 uses file identities on the wire. The work pipeline still takes cuts with local asset paths. */
 export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") {
   const { title, language = defaultLanguage } = manifest.work;
-  const cuts = manifest.cuts.map(({ title: cutTitle, video, cover, copy }, i) => ({
+  const cuts = manifest.cuts.map(({ title: cutTitle, language: cutLanguage, platforms, video, cover, copy }, i) => ({
     title: cutTitle ?? (manifest.cuts.length === 1 ? title : "成片 " + (i + 1)),
     ...(cover ? { cover: pathOf(cover) } : {}),
-    copy: deliveryCopy(copy),
-    versions: [{ language, asset: pathOf(video) }],
+    copy: deliveryCopy(copy, platforms),
+    versions: [{ language: cutLanguage ?? language, asset: pathOf(video),
+      ...(platforms ? { meta: { deliveryPlatforms: platforms } } : {}) }],
   }));
   return { title, cuts };
 }
 
-export async function deliveryTargetPlatforms(cfg, group) {
+export async function getDeliveryTargetGroup(cfg, group) {
   const snapshot = await getGroupSnapshot(cfg).catch((err) => { if (!err.retryable) throw err; return null; });
-  if (!snapshot) return;
-  const target = snapshot.groups.find(({ name }) => name === group);
-  if (!target) {
-    throw Object.assign(new Error("发布机上没有「" + group + "」组，现在有：" +
-      (snapshot.groups.map(({ name }) => name).join("、") || "没有账号组") + "。"), { code: "group_not_found" });
-  }
-  return [...new Set(target.accounts.map(({ platform }) => platform))];
+  return deliveryTargetGroup(snapshot, group);
 }
 
 export function formatWorkPush(data) {
@@ -73,6 +68,9 @@ export function formatWorkPush(data) {
   if (!count) lines.push("这次只更新文案，不用重传视频");
   else if (!data.dryRun) lines.push(`${count} 个文件需上传，${formatBytes(data.bytes)} → 账号组「${data.group}」`);
   if (data.dryRun) {
+    for (const cut of data.cuts ?? []) {
+      if (cut.platforms) lines.push(`  ${cut.title}（${cut.language}） → ${cut.platforms.join("、") || "无平台"}`);
+    }
     for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在中转" : "需上传"}`);
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
     for (const warning of data.warnings) lines.push(warning.message);
@@ -190,33 +188,42 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         }
       }
       const unique = uniqueBlobs(files);
-      // The maker worker checks the live group snapshot before sending any bytes.
-      const targetPlatforms = deliveryV1 && (dryRun || !uploadQueue?.background)
-        ? await deliveryTargetPlatforms(cfg, groupName).catch((err) => {
+      const warnings = [];
+      const explicit = usesCutTargets(raw);
+      // Preserve the old snapshot lookup for ordinary v1 deliveries.
+      let target = deliveryV1 && !explicit && (dryRun || !uploadQueue?.background)
+        ? await getDeliveryTargetGroup(cfg, groupName).catch((err) => {
           if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
           throw err;
         }) : undefined;
-      const warnings = [];
       // Background registration should stay responsive when the relay is slow.
-      const probe = { ...cfg, signal: !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
+      const probe = { ...cfg, signal: !explicit && !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
       const details = await ping({ ...probe, details: true }).catch((err) => {
-        if (dryRun && !err.retryable) throw err;
+        if (explicit || (dryRun && !err.retryable)) throw err;
         warnings.push({ code: err.code, message: `${err.message}。按所有文件都需要上传估算。` });
         return null;
       });
-      if (deliveryV1 && details && (dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
+      if (explicit) target = await checkCutTargets(cfg, raw, details);
+      if (deliveryV1 && details && (explicit || dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
       const { result, transfer, warning: transferWarning } = await estimateTransfer(probe, unique, details);
       if (transferWarning) warnings.push(transferWarning);
       if (dryRun) {
         // 有快照时只报告目标组的平台；旧清单继续按全部平台预检。
-        const platforms = targetPlatforms ?? Object.keys(COPY_LIMITS);
-        for (const cut of checked.plan) {
+        const targetPlatforms = target ? [...new Set(target.accounts.map(({ platform }) => platform))] : undefined;
+        const previewCuts = checked.plan.map((cut) => {
           const version = cut.versions.find((v) => v.language === "zh") ?? cut.versions[0];
-          for (const platform of platforms) {
+          const platforms = version.meta?.deliveryPlatforms ?? targetPlatforms;
+          for (const platform of platforms ?? Object.keys(COPY_LIMITS)) {
             const copy = copyFor(version.meta?.copy, platform);
             const bad = copyViolations(platform, { ...copy, title: copy.title ?? cut.title });
             if (bad.length) onCopyViolation({ platform, cut: cut.title, language: version.language, reason: bad.join("；") });
           }
+          return { title: cut.title, language: version.language, platforms: platforms ?? null };
+        });
+        for (const { platform, name, state } of target?.accounts ?? []) {
+          if (state !== "needs_login" || !previewCuts.some((cut) => cut.platforms?.includes(platform))) continue;
+          const message = `${COPY_LIMITS[platform]?.label ?? platform}「${name}」需要重新登录。稿子会照常生成，发布前请先在发布机重新登录。`;
+          warnings.push({ code: "account_needs_login", platform, account: name, message });
         }
         const { freeBytes = null, minFreeBytes = MIN_FREE_BYTES } = details ?? {};
         if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: "中转未回报剩余空间，请更新中转后再检查。" });
@@ -227,6 +234,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         return {
           dryRun: true, group: groupName, title: checked.t, ...result, transfer,
           freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected, warnings,
+          ...(deliveryV1 ? { cuts: previewCuts } : {}),
         };
       }
       const blobOf = (o) => (o?.cover ? { cover: "blob:" + bySha.get(o.cover).sha256 } : {});

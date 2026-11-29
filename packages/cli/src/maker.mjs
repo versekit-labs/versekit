@@ -7,9 +7,9 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, deliveryTargetPlatforms, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, getDeliveryTargetGroup, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { getGroupSnapshot, ping, pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
-import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
+import { isVersionedDelivery, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
@@ -245,7 +245,7 @@ function makerUploadQueue(state, lockPath) {
 
 async function uploadJob(job, cfg, { state, signal, checkOwnership, progress }) {
   try {
-    if (isVersionedDelivery(job.manifest)) await deliveryTargetPlatforms(cfg, job.group);
+    if (isVersionedDelivery(job.manifest) && !usesCutTargets(job.manifest)) await getDeliveryTargetGroup(cfg, job.group);
     await pushDelivery({
       ...cfg, id: job.id, group: job.group, manifest: job.manifest, files: job.files, retries: 0, signal,
       onProgress: ({ deliverySent }) => { progress.sent = deliverySent; },
@@ -263,11 +263,11 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress }) 
       return;
     }
     const { id, url, connectionKey, title, group, totalBytes, createdAt, uploadBytesPerSecond } = job;
-    const nextStep = errorCode === "disk_low" || errorCode === "quota_exceeded" ? "清出中转空间后，再从制作机重新交付。"
+    const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "清出中转空间后，再从制作机重新交付。"
       : errorCode === "relay_disabled" ? "到我的 Hifabu 申请开通传片，再从制作机重新交付。"
       : errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
       : errorCode === "group_not_found" ? "选一个存在的账号组，再从制作机重新交付。"
-      : "检查中转连接后，从制作机重新交付。";
+      : "检查中转连接后，从制作机重新交付。");
     state.finishJob(id, { id, url, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
       sent: progress.sent, errorCode, reason: err.message, nextStep }, updatedAt - RETENTION_MS);
   }

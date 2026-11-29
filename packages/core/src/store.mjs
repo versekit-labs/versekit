@@ -440,13 +440,29 @@ function keepEditedCopy(meta, have, replace = false) {
 }
 
 /** 只替换制作机提供的平台文案，保留平台稿上人工编辑的字段及排期。 */
-function refreshRelayDrafts(conn, cutId, versionId, copy, now) {
+function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds = null) {
   const rows = conn.prepare(
-    `SELECT p.id, p.overrides_json, a.platform
+    `SELECT p.id, p.overrides_json, p.state, p.work_id, p.version_id, p.account_id, a.platform, a.display_name
        FROM publish p JOIN account a ON a.id = p.account_id
-      WHERE p.cut_id = ? AND p.version_id = ? AND p.state NOT IN ('published', 'published_limited', 'canceled')`,
+      WHERE p.cut_id = ? AND p.version_id = ? AND p.state <> 'canceled'`,
   ).all(cutId, versionId);
+  const removed = [];
   for (const row of rows) {
+    if (targetIds && !CONFIRMABLE_STATES.includes(row.state)) {
+      // Shared defaults and media will change. Keep what this draft was confirmed with.
+      if (!asObject(row.overrides_json).relayPublishedV1) {
+        const frozen = frozenDeliveryOverrides(conn, row, row.overrides_json);
+        conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(frozen, row.id);
+      }
+      continue;
+    }
+    if (PUBLISHED_STATES.has(row.state)) continue;
+    if (targetIds && !targetIds.has(row.account_id)) {
+      transitionPublish(row.id, "canceled", { reason: "delivery_targets_changed" });
+      conn.prepare("DELETE FROM publish WHERE id = ?").run(row.id);
+      removed.push({ publishId: row.id, platform: row.platform, account: row.display_name ?? row.platform });
+      continue;
+    }
     const overrides = asObject(row.overrides_json);
     const own = copy?.[copyPlatformOf(row.platform)];
     if (own && Object.keys(own).length) overrides.copy = own;
@@ -456,6 +472,7 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now) {
       conn.prepare("UPDATE publish SET overrides_json = ?, updated_at = ? WHERE id = ?").run(json, now, row.id);
     }
   }
+  return removed;
 }
 
 /**
@@ -469,7 +486,9 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now) {
  * copy 是 Claude 入库时写好的各平台文案（见 normaliseCopy）；成片级打底、版本级覆盖，
  * 整理后存进每个语言版本的 meta_json.copy。
  */
-export function upsertWork({ title, source = null, cuts, meta = null }, { relay = false, deliveryKey, relayScope = "" } = {}) {
+export function upsertWork({ title, source = null, cuts, meta = null }, {
+  relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts,
+} = {}) {
   const deliveryV1 = deliveryKey != null;
   const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts }, { deliveryV1 });
 
@@ -488,9 +507,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
     }
     const existed = Boolean(work);
     const primary = plan[0].versions[0];
-    if (work) {
-      conn.prepare("UPDATE work SET title = ?, meta_json = COALESCE(?, meta_json) WHERE id = ?").run(t, meta ? JSON.stringify(meta) : null, work.id);
-    } else {
+    if (!work) {
       const id = newId("work");
       conn
         .prepare("INSERT INTO work (id, title, asset_path, meta_json, created_at, source) VALUES (?,?,?,?,?,?)")
@@ -503,12 +520,16 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
       ? conn.prepare("SELECT id FROM cut WHERE work_id = ? LIMIT 2").all(work.id)
       : [];
     let position = (conn.prepare("SELECT COALESCE(MAX(position), -1) m FROM cut WHERE work_id = ?").get(work.id).m ?? -1) + 1;
+    const submitted = [];
     for (const c of plan) {
-      let cut = priorCuts.length === 1 ? priorCuts[0] : conn.prepare("SELECT id FROM cut WHERE work_id = ? AND title = ?").get(work.id, c.title);
-      if (cut) {
-        stats.cuts.updated++;
-        conn.prepare("UPDATE cut SET title = ?, rev = rev + 1 WHERE id = ?").run(c.title, cut.id);
-      } else {
+      const matchingCut = conn.prepare("SELECT id FROM cut WHERE work_id = ? AND title = ?").get(work.id, c.title);
+      const explicit = c.versions[0].meta?.deliveryPlatforms;
+      let cut = matchingCut ?? (!explicit && priorCuts.length === 1 ? priorCuts[0] : undefined);
+      const isExistingCut = Boolean(cut);
+      const removed = [];
+      let targeted = Boolean(explicit);
+      if (cut) stats.cuts.updated++;
+      else {
         cut = { id: newId("cut") };
         conn.prepare("INSERT INTO cut (id, work_id, title, position, created_at) VALUES (?,?,?,?,?)").run(cut.id, work.id, c.title, position++, now);
         stats.cuts.created++;
@@ -522,9 +543,12 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
         const versionMeta = have ? keepEditedCopy(v.meta, have, relay) : v.meta;
         const metaJson = versionMeta ? JSON.stringify(versionMeta) : null;
         if (have) {
+          const wasTargeted = deliveryV1 && Array.isArray(asObject(have.meta_json).deliveryPlatforms);
+          targeted ||= wasTargeted;
+          const targetIds = targeted ? relayTargetIds?.(v, explicit) : null;
+          if (relay) removed.push(...refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now, targetIds));
           conn.prepare("UPDATE cut_version SET language = ?, asset_path = ?, meta_json = ? WHERE id = ?")
             .run(v.language, v.asset, metaJson ?? (relay ? null : have.meta_json), have.id);
-          if (relay) refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now);
           stats.versions.updated++;
         } else {
           conn
@@ -533,6 +557,11 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
           stats.versions.created++;
         }
       }
+      if (isExistingCut) conn.prepare("UPDATE cut SET title = ?, rev = rev + 1 WHERE id = ?").run(c.title, cut.id);
+      submitted.push({ id: cut.id, platforms: explicit, targeted, removed });
+    }
+    if (existed) {
+      conn.prepare("UPDATE work SET title = ?, meta_json = COALESCE(?, meta_json) WHERE id = ?").run(t, meta ? JSON.stringify(meta) : null, work.id);
     }
     // work.asset_path 跟着第一支成片的第一个版本走：适配器至今仍直接读这一列。
     const first = conn
@@ -542,6 +571,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, { relay 
       )
       .get(work.id);
     if (first) conn.prepare("UPDATE work SET asset_path = ? WHERE id = ?").run(first.asset_path, work.id);
+    applyRelayDrafts?.(work.id, submitted);
     conn.exec("COMMIT");
     return { id: work.id, existed, updated: existed, ...stats };
   } catch (err) {
@@ -697,7 +727,7 @@ export function resolvePublishCopy(publishId) {
     .get(publishId);
   if (!row) fail(`没有这条发布：${publishId}`);
   const copy = effectiveCopy({ overrides: row.overrides_json, versionMeta: row.version_meta, workMeta: row.work_meta, cutTitle: row.cut_title, workTitle: row.work_title });
-  const { copy: _planCopy, ...versionRest } = asObject(row.version_meta);
+  const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, ...versionRest } = asObject(row.version_meta);
   const meta = { ...asObject(row.work_meta), ...versionRest, title: copy.title, body: copy.body, description: copy.body, tags: copy.tags };
   const published = asObject(row.overrides_json).relayPublishedV1;
   if (published) {

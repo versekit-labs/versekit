@@ -28,7 +28,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createMachineTokenVerifier, machineTokenTtlMs } from "../../cloud/src/machine-token.mjs";
 import { createRelayControlVerifier, relayAccountId as ACCOUNT_ID } from "../../cloud/src/relay-control.mjs";
-import { isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
+import { CUT_TARGETS, isVersionedDelivery, usesCutTargets, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 import { projectGroupSnapshot } from "./group-snapshot.mjs";
 import { MIN_FREE_BYTES, RETENTION_MS } from "./status.mjs";
 
@@ -61,7 +61,10 @@ function storageAt(root) {
     const snapshot = patch.groupSnapshot;
     // A pull started before a group change can reach the relay after the immediate report.
     if (snapshot && previous.groupSnapshot?.device?.id === snapshot.device.id &&
-        previous.groupSnapshot.reportedAt > snapshot.reportedAt) next.groupSnapshot = previous.groupSnapshot;
+        previous.groupSnapshot.reportedAt > snapshot.reportedAt) {
+      next.groupSnapshot = previous.groupSnapshot;
+      next.features = previous.features;
+    }
     const tmp = `${activityPath}.tmp`;
     writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
     renameSync(tmp, activityPath);
@@ -518,18 +521,19 @@ export function createRelayServer({
     const pullDeliveries = (patch) => {
       const state = url.searchParams.get("state");
       const snapshotOnly = state === "" && patch?.groupSnapshot;
-      saveActivity(snapshotOnly ? patch : { ...patch, lastPullAt: now() });
+      saveActivity(snapshotOnly ? patch : { features: [], ...patch, lastPullAt: now() });
       const want = (state ?? "pending,downloaded").split(",").filter((s) => STATES.includes(s));
       if (!want.length) return send(res, 200, { deliveries: [] });
-      const rows = allDeliveries().filter((d) => want.includes(d.state) && (patch || !isVersionedDelivery(d.manifest)))
+      const rows = allDeliveries().filter((d) => want.includes(d.state) && (patch || !isVersionedDelivery(d.manifest)) &&
+        (!usesCutTargets(d.manifest) || patch?.features.includes(CUT_TARGETS)))
         .sort((a, b) => a.created_at - b.created_at);
       return send(res, 200, { deliveries: rows.map(view) });
     };
 
     if (kind === "ping" && m === "GET") {
       const details = url.searchParams.get("details") === "1";
-      const { accepts, groupSnapshot: _private, ...activity } = readActivity();
-      return send(res, 200, { ok: true, role, relay: { features: ["group-snapshot"] }, ...(accepts ? { accepts } : {}),
+      const { accepts, features = [], groupSnapshot: _private, ...activity } = readActivity();
+      return send(res, 200, { ok: true, role, relay: { features: ["group-snapshot", CUT_TARGETS] }, features, ...(accepts ? { accepts } : {}),
         ...(details ? { ...activity, freeBytes: free(), minFreeBytes } : {}) });
     }
     if (kind === "blobs" && SHA.test(key ?? "")) {
@@ -552,12 +556,15 @@ export function createRelayServer({
     if (kind === "deliveries") {
       if (key === "pull" && !tail && m === "POST") {
         if (!need("pull")) return;
-        const { accepts, groupSnapshot } = await readJson(req) ?? {};
+        const { accepts, features, groupSnapshot } = await readJson(req) ?? {};
         if (!Array.isArray(accepts) || accepts.length > 16 || accepts.some((s) => typeof s !== "string" || !/^hifabu\.delivery\/[1-9][0-9]{0,7}$/.test(s))) {
           return send(res, 400, { error: "invalid_accepts", message: "发布机声明的交付清单版本格式不正确。" });
         }
-        const snapshot = groupSnapshot == null ? null : projectGroupSnapshot(groupSnapshot, auth.deviceId);
-        return pullDeliveries({ accepts, ...(snapshot ? { groupSnapshot: snapshot } : {}) });
+        const supported = Array.isArray(features) && features.includes(CUT_TARGETS) ? [CUT_TARGETS] : [];
+        const snapshot = groupSnapshot == null ? null : projectGroupSnapshot({
+          ...groupSnapshot, features: features == null ? undefined : supported,
+        }, auth.deviceId);
+        return pullDeliveries({ accepts, features: supported, ...(snapshot ? { groupSnapshot: snapshot } : {}) });
       }
       if (!key && m === "POST") return need("push") && postDelivery(req, res, storage);
       if (!key && m === "GET") {

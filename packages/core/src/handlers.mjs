@@ -12,7 +12,7 @@ import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from 
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
-import { ACCEPTED_DELIVERY_SCHEMAS, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath } from "../../relay/src/delivery-v1.mjs";
+import { ACCEPTED_DELIVERY_SCHEMAS, CUT_TARGETS, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
 import { queuePublish, queueCollect, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
@@ -428,42 +428,99 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }
     return { ...cfg, token: cfg.pushToken };
   };
+
+  function groupPlanRow(group, kind, language) {
+    const saved = group ? store.getGroupPlan(group.id) : null;
+    if (!saved) return null;
+    return planModel.matchRow(planModel.normalizeRows(saved), { kind, language }) ??
+      fail(`发布方案里没有「${planModel.KIND_LABEL[kind] ?? "成片"} · ${planModel.languageLabel(language)}」这一行，不知道发到哪些平台：到系统页的发布方案里加上这一行，或恢复默认方案`);
+  }
+
   /** 把一个已下载好的投递入库：先验后写，不合格就一行都不写；平台稿一律待确认（plan.apply）。 */
   function ingestDelivery(delivery, filePaths, inboxDir, accountId) {
     const m = delivery.manifest ?? {};
     const deliveryV1 = isVersionedDelivery(m);
     const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
     const g = group ?? fail("这台发布机上没有账号组「" + delivery.group + "」：先到系统页建同名的账号组并接入账号，再让制作机重新送一次", "vk group add " + delivery.group);
-    if (!store.listAccounts({ groupId: g.id }).length) fail(`账号组「${g.name}」里还没有账号，平台稿没地方放：先接入账号，再让制作机重新 push`);
-    let work;
+    const accounts = store.listAccounts({ groupId: g.id });
+    if (!accounts.length) fail(`账号组「${g.name}」里还没有账号，平台稿没地方放：先接入账号，再让制作机重新 push`);
     if (deliveryV1) {
       const plan = deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE);
-      work = store.showWork(store.upsertWork(plan, { relay: true, deliveryKey: m.work.key, relayScope: accountId }).id);
-    } else {
-      const blobPath = (ref) => {
-        const sha = /^blob:([0-9a-f]{64})$/.exec(String(ref ?? ""))?.[1];
-        const local = sha ? filePaths[sha] : null;
-        if (!local) fail("清单引用了没有上传的文件：" + (ref ?? "（空）"));
-        return resolvePath(local);
-      };
-      const coverOf = (o) => o?.cover ? { cover: blobPath(o.cover) } : {};
-      const cuts = (Array.isArray(m.cuts) ? m.cuts : []).map((c) => ({
-        ...c,
-        ...coverOf(c),
-        versions: (Array.isArray(c?.versions) ? c.versions : []).map((v) => ({ ...v, ...coverOf(v), asset: blobPath(v?.asset) })),
-      }));
-      const plan = { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts };
-      // 0.1.0 按制作机路径匹配；更早没有来源的清单沿用投递号。
-      work = m.source == null ? handlers["work.add"](plan).work : store.showWork(store.upsertWork(plan, { relay: true }).id);
+      const available = [...new Set(accounts.map(({ platform }) => store.copyPlatformOf(platform)))];
+      for (const cut of plan.cuts) assertCutPlatforms(cut.title, cut.versions[0].meta?.deliveryPlatforms, g.name, available);
+      let result;
+      let submitted;
+      const { id } = store.upsertWork(plan, {
+        relay: true, deliveryKey: m.work.key, relayScope: accountId,
+        relayTargetIds: (version, platforms) => {
+          const row = platforms ? null : groupPlanRow(g, assetSetOf(version.asset).kind, version.language);
+          return new Set(accounts.filter((account) => platforms
+            ? platforms.includes(store.copyPlatformOf(account.platform))
+            : !row || planModel.rowCovers(row, account)).map(({ id }) => id));
+        },
+        applyRelayDrafts: (workId, routes) => {
+          submitted = routes;
+          if (usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
+            result = applyDeliveryDrafts(delivery.id, store.showWork(workId), g, routes);
+          }
+        },
+      });
+      if (result) return result;
+      // Plain v1 deliveries retain the original plan behavior. Previously targeted
+      // cuts outside this manifest must not pick up drafts from the default plan.
+      const routed = open().prepare(`
+        SELECT 1 FROM cut c JOIN cut_version v ON v.cut_id = c.id
+        WHERE c.work_id = ? AND json_type(v.meta_json, '$.deliveryPlatforms') = 'array' LIMIT 1
+      `).get(id);
+      return applyDeliveryDrafts(delivery.id, store.showWork(id), g, routed ? submitted : undefined);
     }
+    const blobPath = (ref) => {
+      const sha = /^blob:([0-9a-f]{64})$/.exec(String(ref ?? ""))?.[1];
+      const local = sha ? filePaths[sha] : null;
+      if (!local) fail("清单引用了没有上传的文件：" + (ref ?? "（空）"));
+      return resolvePath(local);
+    };
+    const coverOf = (o) => o?.cover ? { cover: blobPath(o.cover) } : {};
+    const cuts = (Array.isArray(m.cuts) ? m.cuts : []).map((c) => ({
+      ...c,
+      ...coverOf(c),
+      versions: (Array.isArray(c?.versions) ? c.versions : []).map((v) => ({ ...v, ...coverOf(v), asset: blobPath(v?.asset) })),
+    }));
+    const plan = { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts };
+    // 0.1.0 按制作机路径匹配；更早没有来源的清单沿用投递号。
+    const work = m.source == null ? handlers["work.add"](plan).work : store.showWork(store.upsertWork(plan, { relay: true }).id);
+    return applyDeliveryDrafts(delivery.id, work, g);
+  }
+
+  function applyDeliveryDrafts(id, work, group, submitted) {
     const created = [];
     const draftIds = [];
     const rejected = [];
-    for (const cut of work.cuts) {
-      const r = handlers["plan.apply"]({ cutId: cut.id, group: g.id, fromRelay: true });
+    const cutReports = [];
+    const routes = new Map(submitted?.map((route) => [route.id, route]));
+    const cuts = submitted ? work.cuts.filter((cut) => routes.has(cut.id)) : work.cuts;
+    const published = [];
+    const confirmed = [];
+    for (const cut of cuts) {
+      const route = routes.get(cut.id);
+      const r = handlers["plan.apply"]({ cutId: cut.id, group: group.id, fromRelay: true, targetPlatforms: route?.platforms });
       created.push(...(r.created ?? []));
-      draftIds.push(...[...r.created, ...r.skipped].filter((p) => p.state === "pending_confirm").map((p) => p.publishId));
+      const pending = [...r.created, ...r.skipped].filter((p) => p.state === "pending_confirm");
+      draftIds.push(...pending.map((p) => p.publishId));
       rejected.push(...r.rejected);
+      const kept = [];
+      for (const p of cut.publishes) {
+        const label = `${platformLabel(p.platform)} ${store.handleLabel(p.handle)}「${cut.title}」`;
+        if (["published", "published_limited"].includes(p.state)) published.push(label);
+        else if (route?.targeted && p.state !== "canceled" && !store.CONFIRMABLE_STATES.includes(p.state)) confirmed.push(label);
+        else continue;
+        kept.push({ platform: store.copyPlatformOf(p.platform), account: p.accountName, state: p.state });
+      }
+      if (route) {
+        cutReports.push({ title: cut.title, language: r.language,
+          platforms: [...new Set(pending.map((p) => store.copyPlatformOf(p.platform)))],
+          ...(route.targeted ? { kept, removed: route.removed } : {}) });
+      }
     }
     if (!created.length && !work.cuts.some((c) => c.publishes?.length)) {
       const notes = rejected.map((x) => `${x.platform}：${x.reason}`);
@@ -473,12 +530,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const row = store.getPublish(id);
       return { platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle, suggestedAt: row.scheduled_at };
     });
-    const published = work.cuts.flatMap((cut) => cut.publishes
-      .filter((p) => p.state === "published" || p.state === "published_limited")
-      .map((p) => `${platformLabel(p.platform)} ${store.handleLabel(p.handle)}「${cut.title}」`));
-    const reason = published.length ? `以下平台稿已发布，保留原发布：${published.join("、")}` : null;
-    log(`[relay] 投递 ${delivery.id} 已入库为作品 ${work.id}，${created.length} 条新平台稿待确认`);
-    return { workId: work.id, drafts: created.length, summary: { workId: work.id, drafts, rejected }, ...(reason ? { reason } : {}) };
+    const reason = [
+      ...(published.length ? [`以下平台稿已发布，保留原发布：${published.join("、")}`] : []),
+      ...(confirmed.length ? [`以下平台稿已确认，保留原内容和状态：${confirmed.join("、")}`] : []),
+    ].join("；");
+    log(`[relay] 投递 ${id} 已入库为作品 ${work.id}，${created.length} 条新平台稿待确认`);
+    return { workId: work.id, drafts: created.length,
+      summary: { workId: work.id, drafts, rejected, ...(submitted ? { cuts: cutReports } : {}) }, ...(reason ? { reason } : {}) };
   }
 
   function emitDeliveryFailure(id, { errorCode, reason, nextStep }, key = id) {
@@ -487,9 +545,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   const deliveryKey = (accountId, id) => accountId ? `${accountId}.${id}` : id;
   const safeLabel = (value) => typeof value === "string" && value.trim() && value.length <= 255 && !looksLikeLocalPath(value);
-  const groupAccounts = (groupId) => store.listAccounts({ groupId }).filter((account) => safeLabel(account.platform)).map((account) => ({
+  const groupAccounts = (groupId, withState = false) => store.listAccounts({ groupId }).filter((account) => safeLabel(account.platform)).map((account) => ({
     platform: store.copyPlatformOf(account.platform),
     name: safeLabel(account.display_name) ? account.display_name : platformLabel(account.platform),
+    ...(withState ? { state: account.state === "expired" ? "needs_login" : "ok" } : {}),
   }));
   const defaultGroupId = (ref) => ref ? store.findGroup(ref)?.id : null;
 
@@ -504,7 +563,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       groups: store.listGroups().filter((group) => safeLabel(group.name)).map((group) => ({
         name: group.name,
         ...(group.id === defaultId ? { default: true } : {}),
-        accounts: groupAccounts(group.id),
+        accounts: groupAccounts(group.id, true),
       })),
     };
   }
@@ -515,7 +574,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!url || !token || (offline && !isLoopback(new URL(url)))) return;
       // Reuse the snapshot report from a pull, with no deliveries requested.
       await listDeliveries({
-        url, token, states: [], accepts: ACCEPTED_DELIVERY_SCHEMAS,
+        url, token, states: [], accepts: ACCEPTED_DELIVERY_SCHEMAS, features: [CUT_TARGETS],
         groupSnapshot: publisherGroupSnapshot(defaultGroup),
       });
     } catch (err) {
@@ -1043,7 +1102,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
      * 不给 --accounts：当前账号组（或 --group）里所有已接入平台的账号各一条，状态一律待确认。
      * 每条要么建出来，要么跳过（已有）、要么拒绝（说明原因）——没有静默丢掉的账号。
      */
-    "plan.apply": ({ cutId, accounts = null, group = null, fromRelay = false }) => {
+    "plan.apply": ({ cutId, accounts = null, group = null, fromRelay = false, targetPlatforms = null }) => {
       const conn = open();
       const cut = conn.prepare("SELECT * FROM cut WHERE id = ?").get(cutId);
       if (!cut) fail(`没有这支成片：${cutId}（到作品页看有哪些成片）`);
@@ -1052,11 +1111,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const version = versions.find((v) => v.language === "zh") ?? versions[0];
       const scope = group ? requireGroup(group) : store.currentGroup();
       const planKind = assetSetOf(version.asset_path).kind;
-      const savedPlan = scope ? store.getGroupPlan(scope.id) : null;
-      const planRow = savedPlan
-        ? planModel.matchRow(planModel.normalizeRows(savedPlan), { kind: planKind, language: version.language }) ??
-          fail(`发布方案里没有「${planModel.KIND_LABEL[planKind] ?? "成片"} · ${planModel.languageLabel(version.language)}」这一行，不知道发到哪些平台：到系统页的发布方案里加上这一行，或恢复默认方案`)
-        : null;
+      const planRow = targetPlatforms ? null : groupPlanRow(scope, planKind, version.language);
 
       let targets;
       if (accounts != null) {
@@ -1074,7 +1129,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         targets = store.listAccounts({ groupId: scope?.id ?? null });
         if (!targets.length) fail(`${scope ? `账号组「${scope.name}」里` : ""}还没有账号：先到系统页接入账号`);
         // 发布方案（ACC-v2-sys-08）：存过方案的组按方案挑平台；没存过就是默认方案（所有账号）。
-        if (planRow) {
+        if (targetPlatforms) {
+          targets = targets.filter((account) => targetPlatforms.includes(store.copyPlatformOf(account.platform)));
+        } else if (planRow) {
           targets = targets.filter((a) => planModel.rowCovers(planRow, a));
           if (!targets.length) fail(`发布方案「${planModel.rowLabel(planRow)}」发到 ${planRow.platforms.join("、")}，但${scope ? `账号组「${scope.name}」里` : "这里"}还没有这些平台的账号：到系统页改发布方案，或先接入账号`);
         }
