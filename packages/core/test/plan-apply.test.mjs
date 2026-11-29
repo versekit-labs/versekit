@@ -107,6 +107,18 @@ test("ACC-v2-plan-02：同账号已有 10 分钟后的平台稿，新稿建议�
   assert.equal(row.scheduled_at, r.created[0].suggestedAt);
 });
 
+test("ACC-confirm-fb-11：同账号同时入库的待确认平台稿仍错开建议时间", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 10, 29, 12).getTime() });
+  const { bili } = setup();
+  const { long, short } = ingest();
+  const apply = (cut) => h["plan.apply"]({ cutId: cut.id, accounts: [bili.id] }).created[0];
+  const first = apply(long);
+  const second = apply(short);
+  assert.equal(first.state, "pending_confirm");
+  assert.equal(second.state, "pending_confirm");
+  assert.ok(Math.abs(second.suggestedAt - first.suggestedAt) >= 10 * MIN);
+});
+
 test("ACC-v2-copy-01：清单文案按平台限制校验，超限拒绝并指出平台、字段、限多少", () => {
   const base = { title: "作品", cuts: [{ title: "片", versions: [{ language: "zh", asset: file("c1.mp4") }] }] };
   const withCopy = (copy) => store.upsertWork({ ...base, cuts: [{ ...base.cuts[0], copy }] });

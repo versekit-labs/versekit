@@ -6,8 +6,8 @@
 //                          "platforms": { "xiaohongshu": { "daily_cap": 3, "min_gap_minutes": 60 } } } } }
 // 配错的值（非正整数）退回默认，不会变成「不限制」。
 //
-// 「一天」按本机时区的自然日算。同一个账号下，除自己之外已排的平台稿（待确认、已确认等时间、
-// 在发、已发）都占名额；先不发、已取消、失败、阻塞、过期的不占。
+// 「一天」按本机时区的自然日算。建议时间包含同账号的待确认稿，好让建议错开。
+// 确认时只计入已排期、正在发和已发出的平台稿（ACC-confirm-fb-11）。
 
 import { open } from "./index.mjs";
 import { readConfig } from "./config.mjs";
@@ -16,6 +16,8 @@ export const DEFAULT_PLAN_RULES = Object.freeze({ daily_cap: 10, min_gap_minutes
 
 /** 不占名额的状态：人没打算发，或已经没发出去。 */
 export const SLOT_FREE_STATES = ["skipped", "canceled", "failed", "blocked", "expired"];
+
+const CONFIRMED_SLOT_STATES = ["queued", "auto_running", "draft_running", "published", "published_limited"];
 
 // Both range queries must match the expression in idx_publish_effective_at.
 export const PUBLISH_EFFECTIVE_AT = "COALESCE(p.published_at, p.scheduled_at)";
@@ -90,16 +92,18 @@ export function nearestAvailable(at, taken, rules, now = Date.now()) {
   return best;
 }
 
-/** 这个账号上除 `excludePublishId` 外已占名额的时间点。 */
-export function takenTimes(accountId, excludePublishId) {
-  const placeholders = SLOT_FREE_STATES.map(() => "?").join(",");
+/** 这个账号上除 `excludePublishId` 外已占名额的时间点。确认时传 `confirmedOnly`。 */
+export function takenTimes(accountId, excludePublishId, { confirmedOnly = false } = {}) {
+  const states = confirmedOnly ? CONFIRMED_SLOT_STATES : SLOT_FREE_STATES;
+  const operator = confirmedOnly ? "IN" : "NOT IN";
+  const placeholders = states.map(() => "?").join(",");
   return open()
     .prepare(
       `SELECT COALESCE(published_at, scheduled_at) AS t FROM publish
-        WHERE account_id = ? AND id != ? AND state NOT IN (${placeholders})
+        WHERE account_id = ? AND id != ? AND state ${operator} (${placeholders})
           AND COALESCE(published_at, scheduled_at) IS NOT NULL`,
     )
-    .all(accountId, excludePublishId, ...SLOT_FREE_STATES)
+    .all(accountId, excludePublishId, ...states)
     .map((r) => r.t);
 }
 

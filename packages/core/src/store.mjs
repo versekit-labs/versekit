@@ -1305,37 +1305,39 @@ const platformName = (platform) => COPY_LIMITS[copyPlatformOf(platform)]?.label 
  * 顺延到最近的可用时间，并带上原定时间；没过期的原样。不写库——确认时（admit）才把顺延后的时间存下来，
  * 所以确认按钮不会因为时间过期而失败。row 要有 id、state、scheduled_at、account_id、platform。
  */
-export function effectiveSchedule(row, now = Date.now()) {
+export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false } = {}) {
   const at = row.scheduled_at ?? null;
   if (at == null || at > now || !CONFIRMABLE_STATES.includes(row.state)) return { at, originalAt: null, shifted: false };
-  const next = nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id), planRules(row.platform), now);
+  const next = nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id, { confirmedOnly }), planRules(row.platform), now);
   return next == null ? { at, originalAt: null, shifted: false } : { at: next, originalAt: at, shifted: true };
 }
 
 const coded = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
 
-/**
- * 「现在发」不绕过任何检查（ACC-v3-time-09）：账号登录状态、平台每日上限、最小间隔。
- * 过不了返回 { code, reason, nextAt }——原因里已带最近能发的时间，调用方不发这一条、留在待确认。
- */
-function nowBlocker(row, now) {
-  if (UNUSABLE_ACCOUNT_STATES.includes(row.account_state)) {
-    return { code: "account_unusable", reason: accountUnusableReason({ id: row.account_id, platform: row.platform, handle: row.handle, state: row.account_state }), nextAt: null };
+/** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
+function approvalSlot(row, now, immediate) {
+  if (immediate && UNUSABLE_ACCOUNT_STATES.includes(row.account_state)) {
+    return { block: { code: "account_unusable", reason: accountUnusableReason({ id: row.account_id, platform: row.platform, handle: row.handle, state: row.account_state }), nextAt: null } };
   }
+  const schedule = immediate ? { at: now } : effectiveSchedule(row, now, { confirmedOnly: true });
+  if (schedule.at == null || schedule.shifted) return { schedule };
+
+  const at = Math.max(schedule.at, now);
   const rules = planRules(row.platform);
-  const taken = takenTimes(row.account_id, row.id);
-  const v = violationAt(now, taken, rules);
-  if (!v) return null;
-  const nextAt = nearestAvailable(now, taken, rules, now);
+  const taken = takenTimes(row.account_id, row.id, { confirmedOnly: true });
+  const v = violationAt(at, taken, rules);
+  if (!v) return { schedule };
+  const nextAt = nearestAvailable(at, taken, rules, now);
   const why =
     v.reason === "daily_cap"
-      ? `${platformName(row.platform)} 今天已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
+      ? `${platformName(row.platform)} ${immediate ? "今天" : "那天"}已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
       : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
-  return {
+  const block = {
     code: v.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap",
-    reason: `${why}，现在不能发${nextAt != null ? `；最近能发：${whenLabel(nextAt, now)}` : ""}`,
+    reason: `${why}，${immediate ? "现在不能发" : "不能按这个时间发"}${nextAt != null ? `；最近能发：${whenLabel(nextAt, now)}` : ""}`,
     nextAt,
   };
+  return { block };
 }
 
 const confirmRows = (where, ...params) =>
@@ -1387,25 +1389,24 @@ export function missingPlatformSettings(row) {
 }
 
 /** 人确认了：进队列，按建议时间（或现在）发。mode=manual 的只记跟踪，不排 run。 */
-function admit(row, { reason, now, at = null }) {
+function admit(row, { now, immediate, schedule }) {
   const missing = missingPlatformSettings(row);
   if (missing) fail(missing);
   // 账号已从组里移除：确认了也发不出去，而且会从一个已让出的槽位发帖。说清楚，不进队列。
   if (row.removed_at) fail(`${label(row)} 已从账号组移除，这条平台稿不能再确认（${row.id}）`);
-  // 按时间发：建议时间已过的，顺延后存下来再排队，不因为时间过期而失败（ACC-v3-time-03）。
-  const eff = at == null ? effectiveSchedule(row, now) : null;
-  const patch = at != null ? { scheduled_at: at } : eff?.shifted ? { scheduled_at: eff.at } : {};
+  const { at, shifted, originalAt } = schedule;
+  const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
+  const patch = immediate || shifted ? { scheduled_at: at } : {};
   transitionPublish(row.id, "queued", { reason, patch });
-  const when = at ?? eff?.at ?? row.scheduled_at;
-  const runAfter = when && when > now ? when : null;
+  const runAfter = at > now ? at : null;
   const runId = row.mode === "manual" ? null : queuePublish({ id: row.id, account_id: row.account_id }, { runAfter });
   return {
     publishId: row.id,
     platform: row.platform,
     handle: row.handle,
     state: "queued",
-    scheduledAt: when ?? null,
-    ...(eff?.shifted ? { originalAt: eff.originalAt, shifted: true } : {}),
+    scheduledAt: at,
+    ...(shifted ? { originalAt, shifted: true } : {}),
     runAfter,
     runId,
   };
@@ -1424,6 +1425,18 @@ function inTransaction(fn) {
   }
 }
 
+function admitOne(publishId, now, immediate) {
+  return inTransaction(() => {
+    const row = requireConfirmable(publishId);
+    const { schedule, block } = approvalSlot(row, now, immediate);
+    if (block) {
+      const action = immediate ? "这条现在发不了" : "这条不能按时间发";
+      throw coded(block.code, `${label(row)} ${action}：${block.reason}`, { suggestedAt: block.nextAt });
+    }
+    return admit(row, { now, immediate, schedule });
+  });
+}
+
 /**
  * publish.approve。
  *  · 给 cutId：确认这支成片下**所有非小红书**的待确认（含先不发）平台稿，按建议时间发；
@@ -1435,9 +1448,8 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   if (!["scheduled", "now"].includes(when)) fail(`发布方式只能是 scheduled（预约发）或 now（现在发），收到：${when}`);
   const immediate = when === "now";
   if (publishId) {
-    const row = requireConfirmable(publishId);
-    if (immediate) return { approved: [publishNow({ publishId, now })], perItem: [], when };
-    return inTransaction(() => ({ approved: [admit(row, { reason: "approved_by_operator", now })], perItem: [] }));
+    const approved = admitOne(publishId, now, immediate);
+    return { approved: [approved], perItem: [], ...(immediate ? { when } : {}) };
   }
   const cut = requireCut(cutId);
   const rows = confirmRows(`p.cut_id = ? AND p.state IN (${CONFIRMABLE_STATES.map(() => "?").join(",")})`, cutId, ...CONFIRMABLE_STATES);
@@ -1458,16 +1470,17 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     }
     fail(`成片「${cut.title}」没有等确认的平台稿`);
   }
-  // 现在发：每一条先过账号状态、每日上限、最小间隔；过不了的不发，留在待确认，回执里写原因和最近能发的时间。
+  // 每一条确认前都校验时段；过不了的留在待确认，回执里写原因和最近能发的时间。
   const held = [];
-  const go = immediate
-    ? batch.filter((r) => {
-        const block = nowBlocker(r, now);
-        if (block) held.push({ publishId: r.id, platform: r.platform, handle: r.handle, ...block });
-        return !block;
-      })
-    : batch;
-  const approved = inTransaction(() => go.map((r) => (immediate ? admit(r, { reason: "approved_now_by_operator", now, at: now }) : admit(r, { reason: "approved_by_operator", now }))));
+  const approved = inTransaction(() => {
+    const items = [];
+    for (const row of batch) {
+      const { schedule, block } = approvalSlot(row, now, immediate);
+      if (block) held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
+      else items.push(admit(row, { now, immediate, schedule }));
+    }
+    return items;
+  });
   return {
     cutId,
     title: cut.title,
@@ -1482,10 +1495,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
 
 /** publish.now：这一条现在就发（建议时间改成现在）。 */
 export function publishNow({ publishId, now = Date.now() }) {
-  const row = requireConfirmable(publishId);
-  const block = nowBlocker(row, now);
-  if (block) throw coded(block.code, `${label(row)} 这条现在发不了：${block.reason}`, { suggestedAt: block.nextAt });
-  return inTransaction(() => admit(row, { reason: "approved_now_by_operator", now, at: now }));
+  return admitOne(publishId, now, true);
 }
 
 /**
