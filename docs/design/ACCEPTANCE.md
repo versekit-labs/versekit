@@ -745,6 +745,29 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
   - 实测：在全新账号、全新 HOME 的 Claude Code 里说一句「安装 hifabu.com/plugin 上的 Hifabu 插件」，Claude 要能找到命令、先给用户看、得到同意后装好，并提醒用户运行 `/reload-plugins`。默认模型和一个小模型各测 3 次，6 次都要成功，记录写进 PR。
   - 页面上不出现 VerseKit，也不出现 `curl | bash`。
 
+### 插件：实测反馈修订（2026-11-29）
+
+设计依据：`docs/design/plugin/FEEDBACK-2026-11-29.md`（修订 `docs/design/plugin/DESIGN.md` 的 §A.4.1、§A.4.4、§A.4.5、§A.6，冲突时以它为准）。所有者 11-29 要求：插件实测反馈需要改的重新设计，交协调器安排。涉及命令、文件、设备的改动照旧带 ACC-arch-09。
+
+**单 A：不认识的字段、发布机没上报、版本号**
+
+- [ACC-plugin-fb-01] 写的一方拒绝不认识的字段：`hifabu work push <清单>`（带不带 `--dry-run` 都算）遇到 schema 里没有的字段时失败，`error.code` 为 `unknown_field`，消息逐个列出字段位置（例如 `cuts[1].platform`），不上传任何文件。测试覆盖顶层、`work`、`cuts[]`、`copy.<平台>`、`target` 各多一个字段。中转和发布机不变：ACC-iface-04 的「多出未知字段照常入库」测试仍然通过。完整版和小程序输出一致。技能的 `errors.md` 写明 `unknown_field` 怎么处理。
+- [ACC-plugin-fb-02] 发布机立即上报：发布机启动时、登录 Hifabu 账号后、账号组或组内账号增删改名后，10 秒内向中转上报一次账号组快照，不等下一轮定时拉取。测试用本地假中转：新建一个账号组后 10 秒内，`GET /v1/group-snapshot` 能读到它。上报的字段白名单不变（ACC-iface-06）。
+- [ACC-plugin-fb-03] 没上报时说清原因：`hifabu group list --json` 在拿不到快照时，除 `groups: []`、`reportedAt: null` 外，带上 `reason`（`no_publisher`、`publisher_outdated`、`service_outdated` 三种之一）和人话的 `nextStep`；上报过但没有组时 `reason` 为 `no_groups`。中转是旧版（读快照的接口返回 404，或 `ping` 里没有声明 `group-snapshot`）时 `reason` 必须是 `service_outdated`，`nextStep` 说服务端还没更新完、稍后再试，不出现「更新发布机」。不带 `--json` 时打印同样的人话。测试用本地假中转分别造出这四种情况。
+- [ACC-plugin-fb-04] 技能不向用户要组名：`SKILL.md` 和 `references/` 里没有任何让 Claude 向用户索要组名的指示。离线评测：项目没有记住的组、发布机没上报时，说「把 17 期交给发布机」，Claude 不提问组名、不建清单、不上传，回复里有 `nextStep` 的内容，并说明发布机连上后再说一次即可；随后让假中转有了快照，再说一次，交付完成。项目已有记住的组时，照常交付并说明没法确认组在不在。
+- [ACC-plugin-fb-05] 版本号不手写：清单没有 `from` 时，`hifabu work push` 自己填上 `from.client`，值是 `hifabu-plugin/` 加当前插件版本；测试断言它等于 `plugin.json` 的 `version`。`plugins/hifabu/skills/` 下任何文件里都不出现 `hifabu-plugin/` 后面跟数字的写法（测试扫描）。示例清单去掉 `from`。
+
+**单 B：每支成片的语言和去向**
+
+- [ACC-plugin-fb-06] 接口加字段：`schemas/delivery-v1.json` 和 `docs/delivery-interface.md` 加上可选的 `cuts[].language`、`cuts[].platforms`（平台键枚举，至少一项，不重复）。一期有多支成片时每支必须有互不相同的 `title`。测试用 schema 校验本文 §1.2 的示例通过；`platforms` 为空数组、有重复、有不认识的平台名、多支成片缺 `title` 或重名，各自被拒。`schema` 仍是 `hifabu.delivery/1`，不用这两个字段的旧清单行为不变。
+- [ACC-plugin-fb-07] 预览只查要发的平台：写了 `platforms` 的成片，`hifabu work push --dry-run` 只按这几个平台检查文案限制。测试：英文成片标题 72 字、`platforms: ["youtube"]`，组里有小红书账号，预览不报小红书标题超长；去掉 `platforms` 后照旧报。预览的 `--json` 结果里每支成片带 `language` 和 `platforms`。完整版和小程序输出一致。
+- [ACC-plugin-fb-08] 组里没有的平台在上传前拦住：`platforms` 里有目标组没有账号的平台时，预览和正式交付都失败，`error.code` 为 `platform_not_in_group`，消息写明是哪支成片、哪个平台、组里现在有哪些平台，不上传任何文件。
+- [ACC-plugin-fb-09] 发布机按去向生成平台稿：入库时，写了 `platforms` 的成片只给组里这些平台的账号生成平台稿，这个组的发布方案对这支成片不生效；没写的成片照旧按发布方案。写了 `cuts[].language` 的成片按这个语言入库。平台稿一律待确认。测试：一期四支成片各写不同的 `platforms`，入库后每支的平台稿正好是它写的那几个平台，没有多出来的。回报里按成片列出生成了哪些平台的稿，制作机 `hifabu delivery show` 看得到。
+- [ACC-plugin-fb-10] 再交时去向变了：同一个 `work.key` 再交，某支成片的 `platforms` 变了，还没确认的平台稿按新去向增删；已确认排期的和已发布的平台稿内容和状态都不变，回报里写明哪些没动。
+- [ACC-plugin-fb-11] 旧发布机挡在上传前：发布机每次来取时声明 `features: ["cut-targets"]`，中转记录，`GET /v1/ping` 和账号组快照里读得到。清单用了 `cuts[].platforms` 或 `cuts[].language`，而发布机没有声明（含从没上报过）时，预览和正式交付都失败，`error.code` 为 `publisher_outdated`，消息让用户到发布机上更新 Hifabu，不上传任何文件。中转在 `ping` 里声明自己的能力；中转没有声明 `cut-targets` 时，错误码改为 `service_outdated`，消息说服务端还没更新完、稍后再试，不让用户去更新发布机。清单没用这两个字段时不受影响。技能的 `errors.md` 写明 `publisher_outdated` 和 `service_outdated` 各怎么处理。
+- [ACC-plugin-fb-12] 项目约定记住每一版的去向：`.hifabu/project.json` 支持可选的 `variants[{name, match, language?, platforms?}]`，里面只有平台名，没有账号组、账号和令牌。离线评测用一个每期四版的假项目：第一次交付时，版本和去向与项目约定在同一次确认里给出，总提问不超过 2 个；确认后写入；清单里四支成片各带对应的 `title`、`language`、`platforms`；回复里有「哪一版 → 哪些平台」的对照。第二次交付 0 个提问。没有 `variants` 的三个旧假项目（ACC-plugin-v2-03）评测结果不变。
+- [ACC-plugin-fb-13] 版本与说明：插件升版本，CHANGELOG 写明这两张单的改动；`hifabu.com/plugin` 的版本号和 sha256 跟着更新。发布机的更新记录写明支持按成片指定平台。
+
 ### 发布机下载与正式发版（2026-11-26）
 
 设计依据：`docs/design/download/DESIGN.md`。所有者 11-26 定（原话「按照你的建议来」）：
