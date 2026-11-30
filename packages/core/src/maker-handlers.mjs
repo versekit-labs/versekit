@@ -3,7 +3,7 @@ import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
 import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
-import { checkWorkPlan, COPY_LIMITS, copyFor, copyViolations } from "./plan-rules.mjs";
+import { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations } from "./plan-rules.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
@@ -75,6 +75,26 @@ export function formatWorkPush(data) {
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
     for (const warning of data.warnings) lines.push(warning.message);
   } else if (data.warning) lines.push(data.warning.message);
+  return lines;
+}
+
+export function formatDelivery({ id, title, label, message, summary }, { showCuts = false } = {}) {
+  // Older publishers used platforms for pending drafts and did not send pending.
+  const cuts = showCuts ? (summary?.cuts ?? []).filter(({ pending }) => Array.isArray(pending)) : [];
+  const lines = [`${id}${title ? ` · ${title}` : ""} · ${cuts.length ? "已入库" : label}：${message}`];
+  const labels = (platforms) => platforms.map((platform) => COPY_LIMITS[platform]?.label ?? platform).join("、");
+  for (const cut of cuts) {
+    const { platforms, pending } = cut;
+    if (!platforms?.length) continue;
+    lines.push(`  ${cut.title} · 去向：${labels(platforms)}`);
+    if (pending.length) {
+      lines.push(`    等你确认：${labels(pending)}`);
+    } else if (platforms.every((platform) => summary.kept?.some((draft) =>
+      draft.cut === cut.title && copyPlatformOf(draft.platform) === platform &&
+      !["pending_confirm", "skipped", "canceled"].includes(draft.state)))) {
+      lines.push("    这支要发的平台都已经确认或发出了");
+    }
+  }
   return lines;
 }
 

@@ -536,6 +536,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const available = [...new Set(accounts.map(({ platform }) => store.copyPlatformOf(platform)))];
       for (const cut of plan.cuts) assertCutPlatforms(cut.title, cut.versions[0].meta?.deliveryPlatforms, g.name, available);
       let result;
+      let submitted;
       const up = store.upsertWork(plan, {
         relay: true, deliveryKey: m.work.key, relayScope: accountId,
         relayTargetIds: (version, platforms) => {
@@ -545,12 +546,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
             : !row || planModel.rowCovers(row, account)).map(({ id }) => id));
         },
         applyRelayDrafts: (workId, routes, changes) => {
+          submitted = routes;
           if (usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
             result = applyDeliveryDrafts(delivery.id, store.showWork(workId), g, changes, routes);
           }
         },
       });
-      return result ?? applyDeliveryDrafts(delivery.id, store.showWork(up.id), g, up);
+      return result ?? applyDeliveryDrafts(delivery.id, store.showWork(up.id), g, up, submitted);
     }
     const blobPath = (ref) => {
       const sha = /^blob:([0-9a-f]{64})$/.exec(String(ref ?? ""))?.[1];
@@ -608,8 +610,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         if (route?.targeted && !skippedIds.has(p.id)) kept.push({ cutId: cut.id, publishId: p.id });
       }
       if (route) {
+        // The three outcomes cover every account selected by the plan, including rejected drafts.
+        const platforms = route.platforms ?? [...new Set([...r.created, ...r.skipped, ...r.rejected]
+          .map((p) => p.platform).sort().map(store.copyPlatformOf))];
         cutReports.push({ title: cut.title, language: r.language,
-          platforms: [...new Set(pending.map((p) => store.copyPlatformOf(p.platform)))],
+          ...(platforms.length ? { platforms } : {}),
+          pending: [...new Set(pending.map((p) => store.copyPlatformOf(p.platform)))],
           ...(route.targeted ? { kept: keptForCut, removed: route.removed } : {}) });
       }
     }

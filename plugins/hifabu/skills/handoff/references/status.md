@@ -8,10 +8,12 @@
 | `uploading` | 正在传。带上已传与总字节数、预计时间。 |
 | `waiting` | 等发布机来取。带上最近领取时间，超过 6 小时就请用户到另一台电脑打开 Hifabu。 |
 | `downloading` | 发布机在下载，沿用返回的进度信息和预计时间。 |
-| `awaiting_confirmation` | 等你确认。列出返回的平台稿、账号、建议时间和未接收的平台及原因。确认在发布机「今天」页或飞书。 |
+| `awaiting_confirmation` | 发布机已入库。按下面的逐支回报说明去向和确认状态，列出返回的待确认稿、账号、建议时间和未接收的平台及原因。待确认稿可在发布机「今天」页或飞书处理。 |
 | `failed` | 没交成。给出该次的原因和下一步，参见 [errors.md](errors.md)。 |
 
-以结果的 `message`、进度和回报为准。展示投递号。制作机查询到的终点是「等你确认」。
+以结果的 `message`、进度和回报为准。展示投递号。
+
+`summary.cuts[]` 有 `pending` 时，按 `platforms` 说明这支要发的平台，按 `pending` 说明哪些还等确认。`platforms` 有去向、`pending` 为空，且这些平台的稿在 `kept`（逐支回报或 `summary.kept`）里确实已确认或发出时，说「这支要发的平台都已经确认或发出了」。有跳过、取消或未生成的稿时，按回报说明实际情况。旧回报没有 `pending` 时，沿用 `summary.drafts` 和原有状态说明。
 
 `work push` 预览和正式交付都返回 `files` 数组。每条包含文件名 `name`、大小 `size` 和是否需要上传 `upload`。有文件要上传时，用 `bytes` 和 `etaSeconds` 报告预计传输量和时间。`totalBytes` 是交付文件的总大小。
 

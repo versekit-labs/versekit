@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, getDeliveryTargetGroup, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { getGroupSnapshot, ping, pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
 import { isVersionedDelivery, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
@@ -404,9 +404,9 @@ function printHuman(name, data) {
     if (data.warning) console.log(data.warning);
     const rows = data.deliveries ?? [data];
     if (!rows.length) console.log("还没有投递");
-    for (const { id, title, label, message, nextStep } of rows) {
-      console.log(`${id}${title ? " · " + title : ""} · ${label}：${message}`);
-      if (nextStep) console.log(`下一步：${nextStep}`);
+    for (const row of rows) {
+      for (const line of formatDelivery(row, { showCuts: name === "delivery.show" })) console.log(line);
+      if (row.nextStep) console.log(`下一步：${row.nextStep}`);
     }
   }
 }
