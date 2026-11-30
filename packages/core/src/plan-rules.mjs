@@ -73,7 +73,69 @@ export const COPY_LIMITS = Object.freeze({
 });
 
 const COPY_ALIASES = { "tiktok-api": "tiktok", xhs: "xiaohongshu", bili: "bilibili" };
-export const copyPlatformOf = (platform) => COPY_ALIASES[String(platform)] ?? String(platform);
+export const copyPlatformOf = (platform) => Object.hasOwn(COPY_ALIASES, platform) ? COPY_ALIASES[platform] : String(platform);
+
+export const COPY_LINK_POLICY = Object.freeze({
+  bilibili: false,
+  xiaohongshu: false,
+  douyin: false,
+  shipinhao: false,
+  tiktok: false,
+  "tiktok-api": false,
+  gongzhonghao: false,
+  youtube: true,
+  web: true,
+});
+
+const COPY_FIELDS = { title: "标题", body: "正文", tags: "话题" };
+const LINK_FIELDS = { ...COPY_FIELDS, caption: "发布文案" };
+const COPY_LABELS = { shipinhao: "视频号", gongzhonghao: "公众号", web: "官网" };
+const copyLabel = (platform) => {
+  const key = copyPlatformOf(platform);
+  return COPY_LIMITS[key]?.label ?? (Object.hasOwn(COPY_LABELS, key) ? COPY_LABELS[key] : key);
+};
+
+const LINK_PREFIX = /^(?:https?:\/\/|www\.)/i;
+const LINK_TEXT = /(?:https?:\/\/|www\.)[^\s<>"'`()[\]{}，。！？；：、（）【】《》“”‘’]*|(?<![a-z\d-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+(?:com|net|org|ai|io|cn|co|app|dev|me|tv|ly|gg|xyz|info)(?![a-z\d-]|\.[a-z\d-])/gi;
+
+const trimLink = (link) => {
+  const prefix = LINK_PREFIX.exec(link)?.[0] ?? "";
+  return prefix + link.slice(prefix.length).replace(/[.?!;:,]+$/, "");
+};
+
+/** 文案里命中的链接，按字段汇报。发布机和制作机使用同一规则。 */
+export function copyLinkBlockers(platform, copy) {
+  if (COPY_LINK_POLICY[copyPlatformOf(platform)] === true) return [];
+  const { title, body, tags, caption } = copy ?? {};
+  const label = copyLabel(platform);
+  const out = [];
+  for (const [field, values] of Object.entries({ title: [title], body: [body], tags: tags ?? [], caption: [caption] })) {
+    const matches = [...new Set(values.flatMap((value) => String(value ?? "").match(LINK_TEXT) ?? []).map(trimLink))];
+    if (!matches.length) continue;
+    out.push({
+      code: "copy_has_link", field, matches,
+      message: `${label}的${LINK_FIELDS[field]}里有链接（${matches.join("、")}），只有 YouTube 和官网可以放链接`,
+      nextStep: "删掉链接",
+    });
+  }
+  return out;
+}
+
+/** 只有写了平台专属文案、且有字段确实取了通用文案时才提示。 */
+export function copyFallbackWarning(copy, platform) {
+  const own = copy?.[copyPlatformOf(platform)];
+  if (!own) return null;
+  const fallback = copy.default ?? {};
+  const hasText = (entry, field) => field === "tags" ? Array.isArray(entry.tags) && entry.tags.length : typeof entry[field] === "string" && entry[field].trim();
+  const fields = Object.keys(COPY_FIELDS).filter((field) => !hasText(own, field) && hasText(fallback, field));
+  if (!fields.length) return null;
+  const bodyPreview = fields.includes("body") ? [...fallback.body].slice(0, 30).join("") : null;
+  const preview = bodyPreview ? `（通用正文前 30 字：${bodyPreview}）` : "";
+  return {
+    code: "copy_fallback", platform, fields, ...(bodyPreview ? { bodyPreview } : {}),
+    message: `${copyLabel(platform)}的${fields.map((field) => COPY_FIELDS[field]).join("、")}用了通用文案${preview}`,
+  };
+}
 
 /** 表里标了「未核实」的平台（不校验）。 */
 export const unverifiedCopyPlatforms = () => Object.entries(COPY_LIMITS).filter(([, l]) => l.verified === false).map(([k]) => k);

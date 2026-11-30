@@ -13,10 +13,11 @@ const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { publishInputFor } = await import("../src/publish-flow.mjs");
 const { COMMANDS, findCommand, parseArgs } = await import("../src/commands.mjs");
+const { COPY_LINK_POLICY, copyLinkBlockers } = await import("../src/plan-rules.mjs");
 const bilibili = (await import("../../adapter-bilibili/src/index.mjs")).default;
 const xhs = (await import("../../adapter-xiaohongshu/src/index.mjs")).default;
 
-const adapters = ["bilibili", "xiaohongshu", "tiktok"].map((platform) => ({ platform }));
+const adapters = ["bilibili", "xiaohongshu", "tiktok", "youtube"].map((platform) => ({ platform }));
 const h = createCoreHandlers({ adapters, log: () => {} });
 const MIN = 60e3;
 let seq = 0;
@@ -183,6 +184,64 @@ test("ACC-confirm-fb-01/02：默认文案放进某平台超限：照常生成，
   assert.deepEqual(store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "bilibili").blockers, []);
   store.editPublish({ publishId: view().id, title: "x".repeat(20) });
   assert.deepEqual(view().blockers, [], "标题改到 20 字以内后再读，blockers 为空");
+});
+
+test("ACC-edit-01：待确认的稿读取有效文案，拦小红书链接，允许 YouTube，删掉链接后可以确认", () => {
+  const { group, red } = setup();
+  const youtube = store.addAccount({ platform: "youtube", handle: `@y${seq}`, groupId: group.id });
+  const { work, short } = ingest({ copy: { default: { body: "更多内容见assurelane.ai。" }, xiaohongshu: { title: "小红书标题" } } });
+  const applied = h["plan.apply"]({ cutId: short.id, accounts: [red.id, youtube.id] });
+  assert.equal(applied.created.length, 2);
+  assert.deepEqual(applied.rejected, []);
+  const read = (platform) => store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === platform);
+  const redDraft = read("xiaohongshu");
+  const [issue] = redDraft.blockers;
+  assert.equal(redDraft.state, "pending_confirm");
+  assert.equal(redDraft.body, read("youtube").body);
+  assert.equal(issue.code, "copy_has_link");
+  assert.equal(issue.field, "body");
+  assert.deepEqual(issue.matches, ["assurelane.ai"]);
+  assert.match(issue.message, /小红书的正文里有链接（assurelane\.ai）/);
+  assert.equal(issue.nextStep, "删掉链接");
+  assert.deepEqual(read("youtube").blockers, []);
+  assert.throws(() => h["publish.approve"]({ publishId: redDraft.id }), { code: "publish_blocked", blockers: [issue] });
+  assert.equal(store.getPublish(redDraft.id).state, "pending_confirm");
+
+  h["publish.edit"]({ publishId: redDraft.id, body: "更多内容在下期见。" });
+  assert.deepEqual(read("xiaohongshu").blockers, []);
+  assert.equal(h["publish.approve"]({ publishId: redDraft.id }).approved[0].state, "queued");
+});
+
+test("ACC-edit-01：识别标题、正文和每个话题中的链接，未知平台默认禁止", () => {
+  const domains = "com net org ai io cn co app dev me tv ly gg xyz info".split(" ").map((suffix) => `Host.${suffix}`);
+  const copy = {
+    title: "说明（HTTPS://example.invalid/path?q=1），www.Example.invalid。",
+    body: "域名见" + domains.join("、") + "。不命中 Host.company 或 Host.computer。",
+    tags: ["sample.net", "#作品", "www."],
+  };
+  assert.deepEqual(Object.keys(COPY_LINK_POLICY).filter((platform) => COPY_LINK_POLICY[platform]), ["youtube", "web"]);
+  for (const platform of ["youtube", "web"]) assert.deepEqual(copyLinkBlockers(platform, copy), []);
+  for (const platform of ["bilibili", "xiaohongshu", "douyin", "shipinhao", "tiktok", "tiktok-api", "gongzhonghao", "unknown"]) {
+    const issues = copyLinkBlockers(platform, copy).map(({ field, matches }) => ({ field, matches }));
+    assert.deepEqual(issues, [
+      { field: "title", matches: ["HTTPS://example.invalid/path?q=1", "www.Example.invalid"] },
+      { field: "body", matches: domains },
+      { field: "tags", matches: ["sample.net", "www."] },
+    ], platform);
+  }
+});
+
+test("ACC-edit-01：TikTok 官方接口单独填写的发布文案也不能带链接", () => {
+  const { group } = setup();
+  const account = store.addAccount({ platform: "tiktok-api", handle: `@tk${seq}`, groupId: group.id });
+  const { work, short } = ingest();
+  const { id } = store.createPublish({ workId: work.id, accountId: account.id, cutId: short.id, versionId: short.versions[1].id });
+  h["publish.edit"]({ publishId: id, caption: "消息来源 www.example.invalid", privacy: "SELF_ONLY" });
+  const read = () => store.publishBlockers([id])[id];
+  assert.deepEqual(read().map(({ field, matches }) => ({ field, matches })), [{ field: "caption", matches: ["www.example.invalid"] }]);
+  assert.throws(() => h["publish.now"]({ publishId: id }), { code: "publish_blocked" });
+  h["publish.edit"]({ publishId: id, caption: "消息来源见原文" });
+  assert.deepEqual(read(), []);
 });
 
 test("ACC-confirm-fb-01：没有适配器、平台发不了这种成片、账号排满仍不生成，并给出原因", () => {
