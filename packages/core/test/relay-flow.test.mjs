@@ -457,7 +457,13 @@ test("ACC-deliver-01 / ACC-iface-05 0.1.0 旧清单仍按 source 更新成片、
   assert.equal(refreshed.state, "pending_confirm");
   assert.equal(refreshed.title, "B站第2版");
   assert.equal(refreshed.body, "第二版通用正文");
-  assert.deepEqual(publishedRow(), before);
+  const { overrides_json: oldOverrides, ...oldRow } = before;
+  const { overrides_json: newOverrides, ...newRow } = publishedRow();
+  const { pendingEdit, relayPublishedV1, ...unchangedOverrides } = JSON.parse(newOverrides);
+  assert.deepEqual(newRow, oldRow);
+  assert.deepEqual(unchangedOverrides, JSON.parse(oldOverrides));
+  assert.equal(relayPublishedV1.title, "小红书第1版");
+  assert.equal(pendingEdit.title, "小红书第2版");
   assert.equal(updated.cuts[0].publishes.find((p) => p.id === sent.id).title, "小红书第1版");
   const readReceipt = async () => {
     const response = await fetch(`${url}/v1/deliveries/${second.id}`, { headers: { authorization: `Bearer ${PUSH}` } });
@@ -521,11 +527,19 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   const sent = cut.publishes.find((p) => p.platform === "xiaohongshu");
   core.transitionPublish(sent.id, "notify_pending");
   core.transitionPublish(sent.id, "published", { patch: { external_id: "local-v1", published_at: Date.now() } });
-  const published = () => ({
-    row: core.open().prepare("SELECT * FROM publish WHERE id = ?").get(sent.id),
-    media: resolvePublishAsset(sent.id),
-    copy: resolvePublishCopy(sent.id),
-  });
+  const published = () => {
+    const { overrides_json, ...row } = core.open().prepare("SELECT * FROM publish WHERE id = ?").get(sent.id);
+    const { overridesJson, ...copy } = resolvePublishCopy(sent.id);
+    return {
+      row: { ...row, overrides: originalOverrides(overrides_json) },
+      media: resolvePublishAsset(sent.id),
+      copy: { ...copy, overrides: originalOverrides(overridesJson) },
+    };
+  };
+  function originalOverrides(json) {
+    const { pendingEdit, ...saved } = JSON.parse(json);
+    return saved;
+  }
   const before = published();
   assert.equal(draft.state, "pending_confirm");
   core.transitionPublish(draft.id, "queued");
@@ -558,6 +572,137 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   applyPublishResult(draft.id, { state: "published", id: "local-deferred", url: "https://example.invalid/local", visibility: "public" }, originalDraft);
   assert.equal(resolvePublishAsset(draft.id).asset, originalDraft.asset);
   assert.equal(resolvePublishCopy(draft.id).body, originalDraft.copy.body);
+});
+
+test("ACC-edit-05/07/08 已发稿再交按字段和封面内容比较，CLI 与 HTTP 确认或放弃修改", async () => {
+  const group = "主号组";
+  const file = (name, data) => ({ name, path: video(name, data), sha256: sha(data), size: Buffer.byteLength(data) });
+  const asset = file("edit-600.mp4", "edit-600 video");
+  const originalCover = file("edit-600-original.png", "edit-600 cover");
+  const renamedCover = file("edit-600-renamed.png", "edit-600 cover");
+  const newCover = file("edit-600-changed.png", "edit-600 changed cover");
+  const describe = ({ path, ...wire }) => wire;
+  const makeCut = (title, cover, body = "原正文") => ({
+    title, video: describe(asset), ...(cover ? { cover: describe(cover) } : {}),
+    platforms: ["xiaohongshu"], copy: { default: { title: "原标题", body, tags: ["原话题"] } },
+  });
+  const submit = async (cuts, covers) => {
+    const manifest = { schema: "hifabu.delivery/1", work: { key: "edit/600", title: "已发稿复交" }, cuts, target: { group }, from: { client: "offline-fixture" } };
+    const { id } = await pushDelivery({ url, token: PUSH, group, manifest, files: [asset, ...covers] });
+    as(PUBLISHER);
+    const result = await publisher["relay.pull"]();
+    assert.deepEqual(result.ingested, [id], JSON.stringify(result.failed));
+    return { id, workId: store.getRelayDelivery(id).workId };
+  };
+  const titles = ["只改正文", "只换封面", "封面改名但内容一样"];
+  const initial = await submit(titles.map((title) => makeCut(title, originalCover)), [originalCover]);
+  const rows = () => store.showWork(initial.workId).cuts.map((cut) => cut.publishes[0]);
+  const ids = rows().map((p) => p.id);
+  const originalUrls = ids.map((id) => `https://example.invalid/${id}`);
+  const publishedAt = Date.now();
+  for (const [i, id] of ids.entries()) {
+    core.transitionPublish(id, "queued");
+    core.transitionPublish(id, "auto_running");
+    core.transitionPublish(id, i === 1 ? "published_limited" : "published", { patch: { external_url: originalUrls[i], published_at: publishedAt } });
+  }
+  const before = rows();
+  const latestCuts = [makeCut(titles[0], renamedCover, "更新后的正文"), makeCut(titles[1], newCover), makeCut(titles[2], renamedCover)];
+  const second = await submit(latestCuts, [renamedCover, newCover]);
+  const [body, cover, unchanged] = rows();
+  assert.deepEqual(body.pendingEdit, { body: "更新后的正文", at: body.pendingEdit.at, deliveryId: second.id });
+  assert.ok(body.pendingEdit.at >= publishedAt);
+  assert.deepEqual(cover.pendingEdit, { cover: cover.pendingEdit.cover, at: cover.pendingEdit.at, deliveryId: second.id });
+  assert.equal(readFileSync(cover.pendingEdit.cover, "utf8"), "edit-600 changed cover");
+  assert.equal(readFileSync(cover.publishedCover, "utf8"), "edit-600 cover");
+  assert.equal(unchanged.pendingEdit, undefined);
+  const publishedFacts = (p) => [p.state, p.title, p.body, p.tags, p.url, p.publishedAt];
+  assert.deepEqual(rows().map(publishedFacts), before.map(publishedFacts));
+
+  const problems = () => publisher["today"]({ group }).problems.filter((p) => ids.includes(p.publishId));
+  assert.deepEqual(problems().map(({ publishId }) => publishId).sort(), ids.slice(0, 2).sort());
+  assert.deepEqual(problems().find((p) => p.publishId === body.id).actions.map(({ label }) => label), ["打开这条", "我已在平台上改好", "不改了"]);
+  as(MAKER);
+  const expected = [body, cover].map((p, i) => ({ publishId: p.id, cut: titles[i], platform: "xiaohongshu", account: p.accountName, url: p.url, fields: [i ? "cover" : "body"], how: "manual" }));
+  const receipt = await maker["delivery.show"]({ id: second.id });
+  assert.deepEqual(receipt.summary.publishedChanged.map(({ cutId, ...item }) => item), expected);
+  assert.match(receipt.message, /\n小红书「只改正文」已经发出，这次改的正文不会自动改到平台上，请在小红书里编辑。/);
+  const makerDaemon = await startDaemon({ handlers: maker, port: 0, runQueue: false, offline: true });
+  try {
+    assert.deepEqual(JSON.parse(await cli("delivery", "show", second.id)).summary.publishedChanged, receipt.summary.publishedChanged);
+    assert.match(await cli("delivery", "show", second.id, "--human"), /只改正文 · 小红书 .* · 正文 · 手动编辑 · https:\/\/example\.invalid\//);
+  } finally {
+    await makerDaemon.close();
+  }
+
+  as(PUBLISHER);
+  const daemon = await startDaemon({ handlers: publisher, port: 0, runQueue: false, offline: true });
+  const post = async (id, action) => {
+    const response = await fetch(`http://127.0.0.1:${daemon.port}/api/publishes/${id}/${action}`, { method: "POST" });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  try {
+    const result = JSON.parse(await cli("publish", "mark-edited", body.id));
+    assert.deepEqual(result.fields, ["body"]);
+    assert.deepEqual((await post(cover.id, "mark-edited")).fields, ["cover"]);
+    assert.equal(resolvePublishCopy(body.id).body, "更新后的正文");
+    assert.equal(JSON.parse(resolvePublishCopy(cover.id).metaJson).cover, cover.pendingEdit.cover);
+    assert.deepEqual(rows().map((p) => [p.state, p.url, p.publishedAt]), before.map((p) => [p.state, p.url, p.publishedAt]));
+    assert.deepEqual(problems(), []);
+    assert.equal((await post(cover.id, "mark-edited")).already, true);
+
+    await submit([makeCut(titles[0], null)], []);
+    assert.deepEqual(problems().map((p) => [p.publishId, p.pendingEdit.cover]), [[body.id, null]]);
+    assert.match(await cli("publish", "discard-edit", body.id, "--human"), /不改了/);
+    assert.deepEqual(problems(), []);
+    assert.equal(resolvePublishCopy(body.id).body, "更新后的正文");
+    const events = store.listEvents().filter(({ publish_id }) => [body.id, cover.id].includes(publish_id));
+    assert.equal(events.filter(({ type }) => type === "publish.edited").length, 2);
+    assert.equal(events.filter(({ type }) => type === "publish.edit_discarded").length, 1);
+
+    await submit([makeCut(titles[0], originalCover, "旧链接 assurelane.ai")], [originalCover]);
+    assert.deepEqual((await post(body.id, "mark-edited")).fields, ["body"]);
+    await submit([makeCut(titles[0], newCover, "旧链接 assurelane.ai")], [newCover]);
+    assert.equal(problems().length, 1, "链接与待改封面合并成一条待办");
+    assert.ok(problems()[0].pendingEdit && problems()[0].publishedLinks.length);
+    assert.deepEqual((await post(body.id, "mark-edited")).fields, ["cover"]);
+    assert.equal(problems()[0].pendingEdit, undefined);
+    assert.equal(problems()[0].publishedLinks[0].field, "body");
+    assert.equal((await post(body.id, "mark-edited")).linksCleared, true);
+    assert.deepEqual(problems(), []);
+    assert.equal(core.open().prepare("SELECT COUNT(*) AS n FROM run WHERE target_id IN (?, ?, ?)").get(...ids).n, 0);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("ACC-edit-06 已发的小红书外链进今天，确认已删除后消失，YouTube 不报", (t) => {
+  as(join(ROOT, "old-links"));
+  t.after(() => { core.close(); as(PUBLISHER); });
+  core.migrate();
+  const group = store.addGroup({ name: "已发外链" });
+  const work = store.createWork({ title: "旧稿", assetPath: video("edit-links.mp4", "old video"), meta: { body: "去 assurelane.ai 看全文" } });
+  const [xhs, youtube] = ["xiaohongshu", "youtube"].map((platform) => {
+    const account = store.addAccount({ platform, handle: "旧稿账号", groupId: group.id });
+    const { id } = store.createPublish({ workId: work.id, accountId: account.id });
+    core.transitionPublish(id, "notify_pending");
+    core.transitionPublish(id, "published", { patch: { external_url: "https://example.invalid/old", published_at: Date.now() } });
+    return id;
+  });
+  const problems = () => publisher["today"]({ group: group.name }).problems;
+  const [problem] = problems();
+  assert.deepEqual(problems().map(({ publishId }) => publishId), [xhs]);
+  assert.deepEqual(problem.publishedLinks.map(({ field, matches }) => ({ field, matches })), [{ field: "body", matches: ["assurelane.ai"] }]);
+  assert.match(problem.error.message, /小红书已经发出，但正文里有链接（assurelane.ai）。去小红书里删掉。/);
+  assert.deepEqual(problem.actions, [
+    { label: "打开这条", url: "https://example.invalid/old" },
+    { label: "我已改好", command: "publish.markEdited", args: { publishId: xhs } },
+  ]);
+  assert.equal(publisher["publish.markEdited"]({ publishId: youtube }).already, true);
+  assert.equal(publisher["publish.markEdited"]({ publishId: xhs }).linksCleared, true);
+  assert.deepEqual(problems(), []);
+  assert.equal(resolvePublishCopy(xhs).body, "去 assurelane.ai 看全文");
+  assert.equal(store.listEvents().find(({ type, publish_id }) => type === "publish.edited" && publish_id === xhs).payload.linksCleared, true);
 });
 
 test("ACC-plugin-fb-14/16 重交复用收件目录和当前素材，哈希不符才下载", async () => {
@@ -843,6 +988,8 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   assert.equal(updated[0].publishes.some(({ id }) => id === skipped.id), false);
   as(MAKER);
   const changes = await maker["delivery.show"]({ id: second.id });
+  assert.equal(updated[0].publishes.find(({ id }) => id === published.id).pendingEdit, undefined);
+  assert.equal(changes.summary.publishedChanged, undefined, "本次去向删掉的平台不计算待改文案");
   assert.match(changes.reason, /已发布.*YouTube.*已确认.*B站/);
   assert.deepEqual(changes.summary.created.map(({ publishId }) => publishId), [pending.id]);
   assert.deepEqual(changes.summary.kept.map(({ publishId }) => publishId).sort(), [scheduled.id, published.id].sort());

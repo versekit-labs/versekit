@@ -3,7 +3,7 @@ import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
 import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
-import { checkWorkPlan, COPY_LIMITS, copyFallbackWarning, copyFor, copyLinkBlockers, copyPlatformOf, copyViolations } from "./plan-rules.mjs";
+import { checkWorkPlan, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyLinkBlockers, copyPlatformOf, copyViolations } from "./plan-rules.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
@@ -97,6 +97,11 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
     }
   }
   for (const warning of summary?.warnings ?? []) lines.push(`  ${warning.cut}：${warning.message}`);
+  if (showCuts) {
+    for (const { cut, platform, account, url, fields, how } of summary?.publishedChanged ?? []) {
+      lines.push(`  ${cut} · ${copyLabel(platform)} ${account} · ${fields.map(copyFieldLabel).join("、")} · ${how === "manual" ? "手动编辑" : how}${url ? ` · ${url}` : ""}`);
+    }
+  }
   return lines;
 }
 

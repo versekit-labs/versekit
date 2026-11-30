@@ -3,14 +3,15 @@
 // Nothing above the core touches SQL directly: this module is where "create a publish" means the
 // same five things everywhere (work row, publish row, queue entry, validation, readable error).
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from "./index.mjs";
 import { queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
-import { copyBlockers } from "./blockers.mjs";
-import { checkWorkPlan, COPY_LIMITS, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
+import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
+import { checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
@@ -446,7 +447,7 @@ function keepEditedCopy(meta, have, replace = false) {
  * 清单明确排除的失败稿和被挡稿取消并保留记录。冻结已确认和已发布稿。
  * 返回更新和撤下的稿，供投递回报使用。
  */
-function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds, explicitPlatforms) {
+function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTargets, explicitPlatforms, delivery, publishedTargets }) {
   const rows = conn.prepare(
     `SELECT p.id, p.overrides_json, p.state, p.work_id, p.version_id, p.account_id, a.platform, a.display_name
        FROM publish p JOIN account a ON a.id = p.account_id
@@ -454,11 +455,19 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds, explic
   ).all(cutId, versionId);
   const removed = [];
   const changed = [];
+  const publishedChanged = [];
   for (const row of rows) {
-    const removeProblem = targetIds && explicitPlatforms
+    if (PUBLISHED_STATES.has(row.state)) {
+      if (delivery) {
+        const fields = refreshPublishedEdit(conn, row, latest, delivery.id, now, publishedTargets.has(row.account_id));
+        if (fields.length) publishedChanged.push({ cutId, publishId: row.id, fields });
+      }
+      continue;
+    }
+    const removeProblem = draftTargets && explicitPlatforms
       && (row.state === "failed" || row.state === "blocked")
       && !explicitPlatforms.includes(copyPlatformOf(row.platform));
-    if (targetIds && !CONFIRMABLE_STATES.includes(row.state)) {
+    if (draftTargets && !CONFIRMABLE_STATES.includes(row.state)) {
       // Shared defaults and media will change. Keep what this draft was confirmed with.
       if (!asObject(row.overrides_json).relayPublishedV1) {
         const frozen = frozenDeliveryOverrides(conn, row, row.overrides_json);
@@ -466,8 +475,7 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds, explic
       }
       if (!removeProblem) continue;
     }
-    if (PUBLISHED_STATES.has(row.state)) continue;
-    if (removeProblem || (targetIds && !targetIds.has(row.account_id))) {
+    if (removeProblem || (draftTargets && !draftTargets.has(row.account_id))) {
       transitionPublish(row.id, "canceled", { reason: "delivery_targets_changed" });
       if (removeProblem) cancelQueuedPublishRuns(conn, row.id);
       else conn.prepare("DELETE FROM publish WHERE id = ?").run(row.id);
@@ -484,7 +492,7 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds, explic
       changed.push(row.id);
     }
   }
-  return { removed, changed };
+  return { removed, changed, publishedChanged };
 }
 
 /**
@@ -499,7 +507,7 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds, explic
  * 整理后存进每个语言版本的 meta_json.copy。
  */
 export function upsertWork({ title, source = null, cuts, meta = null }, {
-  relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts,
+  relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts, relayDelivery,
 } = {}) {
   const deliveryV1 = deliveryKey != null;
   const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts }, { deliveryV1 });
@@ -509,6 +517,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
   const stats = { cuts: { created: 0, updated: 0 }, versions: { created: 0, updated: 0 } };
   const cutIds = [];
   const refreshed = [];
+  const publishedChanged = [];
   conn.exec(relay ? "BEGIN IMMEDIATE" : "BEGIN");
   try {
     let work = deliveryV1
@@ -549,6 +558,8 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
         stats.cuts.created++;
       }
       cutIds.push(cut.id);
+      const targetVersion = c.versions.find(({ language }) => language === "zh") ?? c.versions[0];
+      let publishedTargets;
       for (const v of c.versions) {
         const fields = "SELECT id, meta_json, edited_fields FROM cut_version WHERE cut_id = ?";
         const have = deliveryV1
@@ -560,11 +571,17 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
         if (have) {
           const wasTargeted = deliveryV1 && Array.isArray(asObject(have.meta_json).deliveryPlatforms);
           targeted ||= wasTargeted;
-          const targetIds = targeted ? relayTargetIds?.(v, explicit) : null;
           if (relay) {
-            const draftChanges = refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now, targetIds, explicit);
+            if (relayDelivery) publishedTargets ??= relayTargetIds(targetVersion, explicit);
+            const draftChanges = refreshRelayDrafts(conn, cut.id, have.id, {
+              copy: versionMeta?.copy, now, explicitPlatforms: explicit,
+              draftTargets: targeted ? publishedTargets ?? relayTargetIds?.(v, explicit) : null,
+              delivery: relayDelivery, publishedTargets,
+              latest: { versionMeta: v.meta, cutTitle: c.title, workTitle: t },
+            });
             removed.push(...draftChanges.removed);
             refreshed.push(...draftChanges.changed);
+            publishedChanged.push(...draftChanges.publishedChanged);
           }
           conn.prepare("UPDATE cut_version SET language = ?, asset_path = ?, meta_json = ? WHERE id = ?")
             .run(v.language, v.asset, metaJson ?? (relay ? null : have.meta_json), have.id);
@@ -590,9 +607,10 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
       )
       .get(work.id);
     if (first) conn.prepare("UPDATE work SET asset_path = ? WHERE id = ?").run(first.asset_path, work.id);
-    applyRelayDrafts?.(work.id, submitted, { cutIds, refreshed });
+    const changes = { cutIds, refreshed, ...(publishedChanged.length ? { publishedChanged } : {}) };
+    applyRelayDrafts?.(work.id, submitted, changes);
     conn.exec("COMMIT");
-    return { id: work.id, existed, updated: existed, ...stats, cutIds, refreshed };
+    return { id: work.id, existed, updated: existed, ...stats, ...changes };
   } catch (err) {
     conn.exec("ROLLBACK");
     throw err;
@@ -784,13 +802,17 @@ export function ownCopyFields(overrides) {
  * 入参是带 overrides_json / version_meta / work_meta_json（或 work_meta）/ cut_title / work_title 的查询行。
  */
 export function effectiveTitle(row) {
+  return effectiveCopyOfRow(row).title;
+}
+
+function effectiveCopyOfRow(row) {
   return effectiveCopy({
     overrides: row?.overrides_json ?? row?.overrides,
     versionMeta: row?.version_meta,
     workMeta: row?.work_meta_json ?? row?.work_meta,
-    cutTitle: row?.cut_title,
-    workTitle: row?.work_title,
-  }).title;
+    cutTitle: row?.cut_title ?? row?.cutTitle,
+    workTitle: row?.work_title ?? row?.workTitle,
+  });
 }
 
 /**
@@ -813,7 +835,7 @@ export function resolvePublishCopy(publishId) {
     )
     .get(publishId);
   if (!row) fail(`没有这条发布：${publishId}`);
-  const copy = effectiveCopy({ overrides: row.overrides_json, versionMeta: row.version_meta, workMeta: row.work_meta, cutTitle: row.cut_title, workTitle: row.work_title });
+  const copy = effectiveCopyOfRow(row);
   const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, ...versionRest } = asObject(row.version_meta);
   const meta = { ...asObject(row.work_meta), ...versionRest, title: copy.title, body: copy.body, description: copy.body, tags: copy.tags };
   const published = asObject(row.overrides_json).relayPublishedV1;
@@ -832,21 +854,71 @@ export function resolvePublishCopy(publishId) {
   };
 }
 
+function publishedSnapshot(conn, row, input) {
+  const { title, body, tags, language, workTitle, cutTitle, metaJson } = input?.copy ?? resolvePublishCopy(row.id);
+  const asset = input?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
+  return { title, body, tags, language, workTitle, cutTitle, asset, cover: asObject(metaJson).cover };
+}
+
 /** Record the resolved v1 draft when it leaves the queue. Subsequent cut updates can safely change shared media and defaults. */
 export function frozenDeliveryOverrides(conn, row, overridesJson, input) {
   if (!conn.prepare("SELECT 1 FROM relay_work_key WHERE work_id = ?").get(row.work_id)) return overridesJson;
-  const { title, body, tags, language, workTitle, cutTitle, metaJson } = input?.copy ?? resolvePublishCopy(row.id);
-  const asset = input?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
-  return JSON.stringify({
-    ...asObject(overridesJson),
-    relayPublishedV1: { title, body, tags, language, workTitle, cutTitle, asset, cover: asObject(metaJson).cover },
-  });
+  return JSON.stringify({ ...asObject(overridesJson), relayPublishedV1: publishedSnapshot(conn, row, input) });
+}
+
+function coverIdentity(path) {
+  if (typeof path !== "string" || !path) return null;
+  // Verified relay files are stored under their content hash, even if the filename changes.
+  const hash = basename(dirname(path));
+  if (path.startsWith(join(paths().state, "relay-inbox") + sep) && /^[a-f0-9]{64}$/.test(hash)) return hash;
+  return availableCoverFile(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : path;
+}
+
+function refreshPublishedEdit(conn, row, latest, deliveryId, now, inDelivery) {
+  const overrides = asObject(row.overrides_json);
+  const stored = overrides.relayPublishedV1;
+  const before = stored ?? publishedSnapshot(conn, row);
+  // Preserve the old effective copy before updating shared metadata, including for legacy deliveries.
+  overrides.relayPublishedV1 = before;
+  const fields = [];
+  if (inDelivery) {
+    const versionMeta = latest.versionMeta;
+    const platformCopy = versionMeta?.copy?.[copyPlatformOf(row.platform)];
+    const copy = effectiveCopy({ ...latest, versionMeta: JSON.stringify(versionMeta), overrides: JSON.stringify({ copy: platformCopy }) });
+    const after = { ...copy, cover: versionMeta?.cover ?? null };
+    const changes = {};
+    for (const field of Object.keys(PUBLISHED_EDIT_FIELDS)) {
+      const previous = field === "cover" ? coverIdentity(before.cover) : JSON.stringify(before[field]);
+      const next = field === "cover" ? coverIdentity(after.cover) : JSON.stringify(after[field]);
+      if (previous !== next) {
+        fields.push(field);
+        changes[field] = after[field];
+      }
+    }
+    const priorEdit = overrides.pendingEdit;
+    delete overrides.pendingEdit;
+    if (fields.length) {
+      overrides.pendingEdit = { ...changes, at: priorEdit?.deliveryId === deliveryId ? priorEdit.at : now, deliveryId };
+    }
+  }
+  const json = JSON.stringify(overrides);
+  if (json !== row.overrides_json) conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(json, row.id);
+  return fields;
 }
 
 /** 适配器 load() 用：把解析后的文案摊成它原来读的那几列（work_title / meta_json / overrides_json）。 */
 export const copyRowFields = (copy) => ({ work_title: copy.title, meta_json: copy.metaJson, overrides_json: copy.overridesJson });
 
 const PUBLISHED_STATES = new Set(["published", "published_limited"]);
+
+export function publishedEditStatus(row, copy = null) {
+  if (!PUBLISHED_STATES.has(row.state)) return { pendingEdit: null, publishedLinks: [] };
+  const overrides = asObject(row.overrides_json);
+  const issues = publishCopyLinkBlockers(row.platform, copy ?? effectiveCopyOfRow(row), row.overrides_json);
+  const cleared = overrides.publishedLinksCleared ?? {};
+  const publishedLinks = issues.filter(({ field, matches }) => JSON.stringify(cleared[field]) !== JSON.stringify(matches));
+  return { pendingEdit: overrides.pendingEdit ?? null, publishedLinks };
+}
 
 /**
  * 发过的平台稿补「和平时比」：24 小时播放、平时的中位数、倍数、结论（口径只在 baseline.mjs 一处）。
@@ -975,6 +1047,8 @@ function workView(work, coverAdapters) {
       .all(c.id, ci === 0 ? 1 : 0, work.id)
       .map((p) => {
         const copy = effectiveCopy({ overrides: p.overrides_json, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
+        const overrides = asObject(p.overrides_json);
+        const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
         const coverWarning = asObject(p.cover_warning_payload).message;
         return {
@@ -989,11 +1063,13 @@ function workView(work, coverAdapters) {
         tags: copy.tags,
         // 哪些是空的：标题总有回退（成片标题），正文、话题没写就是空，页面据此提示。
         empty: [...(copy.title ? [] : ["title"]), ...(copy.body ? [] : ["body"]), ...(copy.tags.length ? [] : ["tags"])],
-        titleEdited: Boolean(nonEmpty(asObject(p.overrides_json).title)),
+        titleEdited: Boolean(nonEmpty(overrides.title)),
         ownFields: ownCopyFields(p.overrides_json),
         ...(coverAdapters ? { cover: publishCoverView(p, work.meta_json, coverAdapters.get(p.platform)?.cover) } : {}),
         versionId: p.version_id,
-        language: asObject(p.overrides_json).relayPublishedV1?.language ?? p.language ?? null,
+        language: overrides.relayPublishedV1?.language ?? p.language ?? null,
+        ...(pendingEdit ? { pendingEdit } : {}),
+        ...(pendingEdit && Object.hasOwn(pendingEdit, "cover") ? { publishedCover: overrides.relayPublishedV1?.cover ?? null } : {}),
         // 建议时间过了还没确认的，读出来按平台规则顺延（ACC-v3-time-03）；原定时间一并给出，页面写「原定…，已顺延」。
         scheduledAt: schedule.at,
         ...(schedule.shifted ? { originalAt: schedule.originalAt, shifted: true } : {}),
@@ -1776,6 +1852,59 @@ export function ackPublish({ publishId }) {
       emit({ type: "publish.acked", publishId, payload: { ackedAt, message: "你已知道这条发布被锁成私享" } });
     }
     return { publishId, state: row.state, ackedAt };
+  });
+}
+
+function requirePublishedForEdit(publishId) {
+  const row = getPublish(publishId);
+  if (!row) throw coded("publish_not_found", `没有这条发布：${publishId}`);
+  if (!PUBLISHED_STATES.has(row.state)) throw coded("publish_not_edited", "只有已经发出的稿可以处理平台修改");
+  return row;
+}
+
+export function markPublishEdited({ publishId }) {
+  return inTransaction(() => {
+    const row = requirePublishedForEdit(publishId);
+    const overrides = asObject(row.overrides_json);
+    const { pendingEdit, publishedLinks } = publishedEditStatus(row, resolvePublishCopy(publishId));
+    const result = { publishId, state: row.state };
+    if (!pendingEdit && !publishedLinks.length) return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
+
+    const conn = open();
+    const fields = pendingEdit ? Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => Object.hasOwn(pendingEdit, field)) : [];
+    let message;
+    if (pendingEdit) {
+      const before = overrides.relayPublishedV1 ?? publishedSnapshot(conn, row);
+      overrides.relayPublishedV1 = { ...before, ...Object.fromEntries(fields.map((field) => [field, pendingEdit[field]])) };
+      delete overrides.pendingEdit;
+      if (overrides.publishedLinksCleared) {
+        for (const field of fields) delete overrides.publishedLinksCleared[field];
+      }
+      message = `你在平台上改好了：${fields.map(copyFieldLabel).join("、")}`;
+    } else {
+      const cleared = Object.fromEntries(publishedLinks.map(({ field, matches }) => [field, matches]));
+      overrides.publishedLinksCleared = { ...overrides.publishedLinksCleared, ...cleared };
+      message = "你已确认在平台上删掉链接";
+    }
+    conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
+    const payload = pendingEdit ? { fields, deliveryId: pendingEdit.deliveryId } : { linksCleared: true };
+    emit({ type: "publish.edited", publishId, payload: { via: "publish.markEdited", ...payload, message } });
+    return { ...result, ...payload, message };
+  });
+}
+
+export function discardPublishEdit({ publishId }) {
+  return inTransaction(() => {
+    const row = requirePublishedForEdit(publishId);
+    const overrides = asObject(row.overrides_json);
+    const pendingEdit = overrides.pendingEdit;
+    const result = { publishId, state: row.state };
+    if (!pendingEdit) return { ...result, already: true, message: "这条稿没有待放弃的平台修改" };
+    delete overrides.pendingEdit;
+    open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
+    const message = "你选了不改了";
+    emit({ type: "publish.edit_discarded", publishId, payload: { deliveryId: pendingEdit.deliveryId, message } });
+    return { ...result, message };
   });
 }
 

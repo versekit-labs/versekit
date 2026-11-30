@@ -18,7 +18,7 @@ import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
 import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
 import { createDeliveryHandlers, deliveryWorkPlan } from "./maker-handlers.mjs";
-import { checkWorkPlan, copyFallbackWarning, copyFor, copyViolations } from "./plan-rules.mjs";
+import { checkWorkPlan, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
 import * as planModel from "./plan.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { setupStatus } from "./setup.mjs";
@@ -543,6 +543,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const g = group ?? fail("这台发布机上没有账号组「" + delivery.group + "」：先到系统页建同名的账号组并接入账号，再让制作机重新送一次", "vk group add " + delivery.group);
     const accounts = store.listAccounts({ groupId: g.id });
     if (!accounts.length) fail(`账号组「${g.name}」里还没有账号，平台稿没地方放：先接入账号，再让制作机重新 push`);
+    const relayDelivery = { id: delivery.id };
+    const relayTargetIds = (version, platforms) => {
+      const row = platforms ? null : groupPlanRow(g, assetSetOf(version.asset).kind, version.language);
+      return new Set(accounts.filter((account) => platforms
+        ? platforms.includes(store.copyPlatformOf(account.platform))
+        : !row || planModel.rowCovers(row, account)).map(({ id }) => id));
+    };
     if (deliveryV1) {
       const plan = deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE);
       const available = [...new Set(accounts.map(({ platform }) => store.copyPlatformOf(platform)))];
@@ -550,13 +557,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       let result;
       let submitted;
       const up = store.upsertWork(plan, {
-        relay: true, deliveryKey: m.work.key, relayScope: accountId,
-        relayTargetIds: (version, platforms) => {
-          const row = platforms ? null : groupPlanRow(g, assetSetOf(version.asset).kind, version.language);
-          return new Set(accounts.filter((account) => platforms
-            ? platforms.includes(store.copyPlatformOf(account.platform))
-            : !row || planModel.rowCovers(row, account)).map(({ id }) => id));
-        },
+        relay: true, deliveryKey: m.work.key, relayScope: accountId, relayDelivery, relayTargetIds,
         applyRelayDrafts: (workId, routes, changes) => {
           submitted = routes;
           if (usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
@@ -584,7 +585,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const { work } = handlers["work.add"](plan);
       return applyDeliveryDrafts(delivery.id, work, g);
     }
-    const up = store.upsertWork(plan, { relay: true });
+    const up = store.upsertWork(plan, { relay: true, relayDelivery, relayTargetIds: (version) => relayTargetIds(version) });
     return applyDeliveryDrafts(delivery.id, store.showWork(up.id), g, up);
   }
 
@@ -663,6 +664,16 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const summary = deliverySummary({ workId: work.id, drafts, created: created.map(entry), updated: updated.map(entry), kept: kept.map(entry), rejected });
     if (submitted) summary.cuts = cutReports;
     if (warnings.length) summary.warnings = warnings;
+    if (changes?.publishedChanged?.length) {
+      summary.publishedChanged = changes.publishedChanged.map(({ cutId, publishId, fields }) => {
+        const row = store.getPublish(publishId);
+        return { cutId, publishId, cut: cutTitle.get(cutId), platform: row.platform, account: row.account_name, url: row.external_url, fields, how: "manual" };
+      });
+      for (const { cut, platform, fields } of summary.publishedChanged) {
+        const label = copyLabel(platform);
+        summary.message += `\n${label}「${cut}」已经发出，这次改的${fields.map(copyFieldLabel).join("、")}不会自动改到平台上，请在${label}里编辑。`;
+      }
+    }
     log(`[relay] 投递 ${id} 已入库为作品 ${work.id}，新增 ${created.length}、更新 ${updated.length}、保留 ${kept.length} 条平台稿`);
     return { workId: work.id, drafts: created.length, summary, ...(reason ? { reason } : {}) };
   }
@@ -1485,6 +1496,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.drop": store.dropPublish,
 
     "publish.ack": store.ackPublish,
+
+    "publish.markEdited": store.markPublishEdited,
+
+    "publish.discardEdit": store.discardPublishEdit,
 
     /**
      * private_then_public 的放行动作。v0.1 只改本地状态并留痕；适配器侧改可见性在
