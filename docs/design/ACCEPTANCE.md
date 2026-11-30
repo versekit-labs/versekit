@@ -626,6 +626,15 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-cover-05] 成片读取结果里，每条平台稿带 `cover: { source: "platform" | "version" | "platform_default", url?, reason? }`，读取时现算、不入库。适配器声明 `capabilities.cover`，`tiktok-api` 是 `false`，ACC-cover-01 列出的平台是 `true`。平台单独指定的封面优先于成片封面。有测试覆盖这三种来源。
 - [ACC-cover-06] 平台稿详情里有「封面」一项，显示这个平台实际会用的那张（按原比例），并标出来源：「跟成片」「单独的一张」或「平台默认」。
 - [ACC-cover-07] 封面宽高从 PNG、JPEG、WebP 的文件头读，不新增运行时依赖；读不到时不报错，只是不做比例提示。有测试（三种格式各一张小图，外加一个坏文件）。
+- 补充（2026-11-30，`docs/design/plugin/COVERS-2026-11-30.md`）：一支成片带多张封面
+- [ACC-covers-01] schema 和 `docs/delivery-interface.md` 加上可选的 `cuts[].covers`：对象，键限 `3:4`、`4:3`、`9:16`、`16:9`、`1:1`，值是文件，至少一项；`cover` 保留，两个可以同时写。测试：本文 §1 的示例通过；键不在枚举里、空对象、值不是文件格式，都被拒。`schema` 仍是 `hifabu.delivery/1`。
+- [ACC-covers-02] 制作机读每张封面的宽高，实际比例和键相差超过 2% 时拒绝交付，`cover_ratio_mismatch`，人话写出成片、键和实际尺寸；不上传任何文件。完整版和小程序一致。有测试。
+- [ACC-covers-03] 发布机声明 `features: ["cut-covers"]`。清单用了 `covers`，但发布机没声明时报 `publisher_outdated`，不上传。再交时没变的封面不重传。有测试。
+- [ACC-covers-04] `plan-rules.mjs` 有 `COVER_SPECS`，内容按本文 §2，全部 `verified: false`，`vk doctor` 列出未核实的平台。适配器用 `capabilities.cover.slots` 声明实际能设的比例：B 站 `["4:3"]`，小红书 `["3:4"]`，抖音和 TikTok 网页 `["9:16"]`，YouTube `["16:9"]`，`tiktok-api` 为 `[]`；视频号按它现在实际传的那张来声明。有测试。
+- [ACC-covers-05] 每条平台稿的每个 slot 按「平台稿单独指定 → `covers` 里比例对上的 → `cover` → 平台默认」挑封面，发布时适配器拿到的是挑好的那张。测试：交了 3:4 和 16:9 两张，小红书用 3:4、YouTube 用 16:9、B 站（只能设 4:3）用 `cover`（如果有），否则用平台默认；B 站 dry-run 的参数里 `--cover` 是挑出来的那张。
+- [ACC-covers-06] 制作机 dry-run 和交付回报，按要发的平台逐个 slot 给出 `cover_missing_ratio`、`cover_unsupported`、`cover_too_large`、`cover_too_small`，都带 `blocksConfirm: false`，人话写出会改用哪张。测试：发 `tiktok-api` 的成片交了 9:16 封面，报 `cover_unsupported`；发 B 站只交了 16:9，报 B 站缺 4:3 并说明会用哪张；YouTube 封面 3MB，报太大。
+- [ACC-covers-07] 平台稿读取结果改成 `covers: [{ slot, source, url?, reason? }]`。确认面板「封面」一行按封面去重后并排显示，每张标比例和用它的平台；平台要、但设不上或没有的 slot 写在说明里。平台稿详情列出每个 slot 用的那张。取代 ACC-cover-03、ACC-cover-05 里「一张封面」的说法。有测试。
+- [ACC-covers-08] 每开一个平台的第二个 slot（比如 B 站 16:9、抖音 3:4），都要单独开单，附上平台上传页的证据；验收只用录制页面或 stub，真机一次列为「待人工」。开之前，这个 slot 在界面和回报里都写「暂时传不上去」。
 
 ### 实现对设计的还原（2026-11-21 审计出来的）
 
