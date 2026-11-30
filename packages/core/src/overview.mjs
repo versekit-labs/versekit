@@ -10,7 +10,8 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open } from "./index.mjs";
-import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
+import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, publishedEditStatus, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
+import { copyFieldLabel, copyLabel } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
 import { pausedAccountIds, view as egressView } from "./egress.mjs";
@@ -487,7 +488,7 @@ export function statsWithBaseline(rows) {
 
 export const TODAY_DEFINITIONS = {
   awaiting: "等确认的作品：有平台稿停在待确认的作品，按成片分；已送到草稿箱的（draft_pending）也在这里，提醒去手机上发；「这支先不发」的不催",
-  problems: "出了问题且尚未补上的平台稿，以及还未标为知道了的锁成私享的稿",
+  problems: "出了问题且尚未补上的平台稿、还未标为知道了的锁成私享的稿，以及已发出待手动修改的稿",
   scheduled: "已确认等时间的队列：按计划时间从早到晚，没有时间的排最后",
   results: "最近发布满 24 小时的结果：发布已满 24 小时，最近的在前；倍数见 baseline",
   relogin: "要重新扫码的账号：只在需要时查登录的平台（视频号）登录过期了，扫完码自己消失",
@@ -499,16 +500,21 @@ const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
 
 function problemRows(rows) {
   const covered = publishCoverage(rows);
-  return rows.filter((r) => !covered.has(r.id) && (DROPPABLE_PUBLISH_STATES.has(r.state) || statusState(r) === "forced_private"));
+  return rows.flatMap((row) => {
+    if (covered.has(row.id)) return [];
+    const edits = publishedEditStatus(row);
+    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private";
+    return existing || edits.pendingEdit || edits.publishedLinks.length ? [{ row, ...edits }] : [];
+  });
 }
 
 function todayRows(conn, groupId) {
   return conn
     .prepare(
       `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt,
-              p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId,
+              p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId, p.overrides_json,
               p.account_id AS accountId, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
-              w.title AS workTitle, c.title AS cutTitle, v.language
+              w.title AS workTitle, c.title AS cutTitle, w.meta_json AS work_meta, v.meta_json AS version_meta, v.language
          FROM publish p
          JOIN account a ON a.id = p.account_id
          JOIN work w ON w.id = p.work_id
@@ -582,8 +588,27 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     if (count) arrivals.push({ workId: work.workId, count, message: relayArrivalMessage(work.title, count) });
   }
 
-  const problems = problemRows(rows)
-    .map((r) => ({ ...item(r), error: r.error_code ? { code: r.error_code, message: r.error_message } : null }));
+  const problems = problemRows(rows).map(({ row, pendingEdit, publishedLinks }) => {
+    const error = row.error_code ? { code: row.error_code, message: row.error_message } : null;
+    if (!pendingEdit && !publishedLinks.length) return { ...item(row), error };
+
+    const platform = copyLabel(row.platform);
+    const linkedFields = publishedLinks.map(({ field, matches }) => `${copyFieldLabel(field)}里有链接（${matches.join("、")}）`);
+    const editError = linkedFields.length
+      ? { code: "copy_has_link", message: `${platform}已经发出，但${linkedFields.join("、")}。去${platform}里删掉。` }
+      : { code: "published_copy_changed", message: `已发出的和最新文案不一样，请在${platform}里编辑。` };
+    const args = { publishId: row.id };
+    return {
+      ...item(row), error: error ?? editError, url: row.url,
+      ...(pendingEdit ? { pendingEdit } : {}),
+      ...(publishedLinks.length ? { publishedLinks } : {}),
+      actions: [
+        ...(row.url ? [{ label: "打开这条", url: row.url }] : []),
+        { label: pendingEdit ? "我已在平台上改好" : "我已改好", command: "publish.markEdited", args },
+        ...(pendingEdit ? [{ label: "不改了", command: "publish.discardEdit", args }] : []),
+      ],
+    };
+  });
 
   const byTime = (a, b) => (a.scheduledAt ?? Infinity) - (b.scheduledAt ?? Infinity) || a.publishId.localeCompare(b.publishId);
   const scheduled = rows.filter((r) => SCHEDULED.has(r.state)).map(item).sort(byTime);

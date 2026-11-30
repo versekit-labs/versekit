@@ -89,8 +89,10 @@ export const COPY_LINK_POLICY = Object.freeze({
 
 const COPY_FIELDS = { title: "标题", body: "正文", tags: "话题" };
 const LINK_FIELDS = { ...COPY_FIELDS, caption: "发布文案" };
+export const PUBLISHED_EDIT_FIELDS = { ...COPY_FIELDS, cover: "封面" };
+export const copyFieldLabel = (field) => PUBLISHED_EDIT_FIELDS[field] ?? LINK_FIELDS[field] ?? field;
 const COPY_LABELS = { shipinhao: "视频号", gongzhonghao: "公众号", web: "官网" };
-const copyLabel = (platform) => {
+export const copyLabel = (platform) => {
   const key = copyPlatformOf(platform);
   return COPY_LIMITS[key]?.label ?? (Object.hasOwn(COPY_LABELS, key) ? COPY_LABELS[key] : key);
 };

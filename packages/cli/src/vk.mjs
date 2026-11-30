@@ -1908,6 +1908,16 @@ async function cmdPublish() {
     return data;
   }
 
+  const editResultCommand = sub === "mark-edited" ? "publish.markEdited" : sub === "discard-edit" ? "publish.discardEdit" : null;
+  if (editResultCommand) {
+    const publishId = pos[2];
+    if (!publishId) throw new Error(`用法：${findCommand(editResultCommand).cli.usage}`);
+    const data = await send(editResultCommand, { publishId }, { log });
+    if (human) console.log(`${publishId}：${data.message}`);
+    else out(data);
+    return data;
+  }
+
   if (["retry", "release", "confirm", "drop", "ack", "unskip"].includes(sub)) {
     const command = findCommand(`publish.${sub}`);
     const publishId = pos[2];
@@ -2306,6 +2316,7 @@ function usage() {
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
       ...["retry", "approve", "skip", "unskip", "drop", "ack"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
+      ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
       "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>]  确认前改标题或时间",
       "  hifabu cut edit <cutId> --rev <版本号> [--title ..] [--platforms <JSON>]  改成片内容（通用文案 + 各平台），一次提交",
