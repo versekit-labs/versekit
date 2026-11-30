@@ -16,7 +16,7 @@ import { createCloudServer, sessionCookieName } from "../../cloud/src/server.mjs
 import { callCloud, cloudRoute } from "../../cloud/src/transport.mjs";
 import { close, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
 import { CLOUD_COMMANDS, COMMANDS, MAKER_COMMANDS } from "../../core/src/commands.mjs";
-import { getGroupSnapshot, listDeliveries } from "../../relay/src/client.mjs";
+import { getGroupSnapshot, listDeliveries, reportState } from "../../relay/src/client.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -876,6 +876,20 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   assert.equal(Object.hasOwn(JSON.parse(readFileSync(envManifest, "utf8")), "from"), false);
   await eventually(() => !existsSync(join(envData, "uploader.lock")));
   assert.equal(existsSync(join(envData, "device.json")), false);
+
+  await t.test("ACC-plugin-fb-19: bundled maker CLI displays confirmed destinations", async () => {
+    const summary = {
+      message: "到了。0 条等你确认。",
+      cuts: [{ title: "离线预览", platforms: ["xiaohongshu"], pending: [] }],
+      kept: [{ cut: "离线预览", platform: "xiaohongshu", state: "queued" }],
+    };
+    await reportState({ url, token: executor.machineToken, id: envRow.id, state: "ingested", summary });
+    const receipt = JSON.parse((await runMaker("delivery", "show", envRow.id, "--json")).stdout);
+    assert.deepEqual(receipt.summary, summary);
+    const { stdout } = await runMaker("delivery", "show", envRow.id, "--human");
+    assert.match(stdout, /离线预览 · 去向：小红书/);
+    assert.match(stdout, /这支要发的平台都已经确认或发出了/);
+  });
 
   const loggedOut = JSON.parse((await runMaker("cloud", "logout")).stdout);
   assert.equal(loggedOut.loggedIn, false);

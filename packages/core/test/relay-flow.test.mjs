@@ -806,8 +806,8 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   }
   as(MAKER);
   const report = await maker["delivery.show"]({ id: first.id });
-  assert.deepEqual(report.summary.cuts.map(({ title, language, platforms }) => ({ title, language, platforms: platforms.sort() })),
-    manifest.cuts.map(({ title, language, platforms }) => ({ title, language: language ?? "zh", platforms: [...platforms].sort() })));
+  assert.deepEqual(report.summary.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })),
+    manifest.cuts.map(({ title, language, platforms }) => ({ title, language: language ?? "zh", platforms })));
   assert.deepEqual(report.summary.problems.map(({ platform, code, cuts }) => ({ platform, code, cuts })),
     [{ platform: "xiaohongshu", code: "account_logged_out", cuts: 1 }]);
   as(PUBLISHER);
@@ -846,16 +846,82 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   assert.deepEqual(changes.summary.created.map(({ publishId }) => publishId), [pending.id]);
   assert.deepEqual(changes.summary.kept.map(({ publishId }) => publishId).sort(), [scheduled.id, published.id].sort());
   assert.deepEqual(changes.summary.cuts[0].platforms, ["douyin"]);
+  assert.deepEqual(changes.summary.cuts[0].pending, ["douyin"]);
   assert.deepEqual(changes.summary.cuts[0].kept.map(({ platform }) => platform).sort(), ["bilibili", "youtube"]);
   assert.deepEqual(changes.summary.cuts[0].removed.map(({ platform }) => platform), ["xiaohongshu"]);
 
   // Removing explicit targets restores the group's plan and uses the cut language.
   const fallback = { ...v2, title: cut.title };
   delete fallback.platforms;
-  await submit({ ...manifest, cuts: [fallback] });
+  const third = await submit({ ...manifest, cuts: [fallback] });
   assert.deepEqual(store.showWork(first.workId).cuts[0].publishes
     .filter(({ state }) => state === "pending_confirm").map(({ platform }) => platform), ["xiaohongshu"]);
   assert.deepEqual([capture(scheduled.id), capture(published.id)], kept);
+  as(MAKER);
+  const fallbackReport = await maker["delivery.show"]({ id: third.id });
+  assert.deepEqual(fallbackReport.summary.cuts[0].platforms, ["xiaohongshu"]);
+  assert.deepEqual(fallbackReport.summary.cuts[0].pending, ["xiaohongshu"]);
+});
+
+test("ACC-plugin-fb-19 已确认及已发的成片保留清单去向，CLI 说明无须再确认", async () => {
+  as(PUBLISHER);
+  const group = store.addGroup({ name: "回报组" });
+  for (const platform of ["xiaohongshu", "douyin"]) store.addAccount({ platform, handle: "@回报", groupId: group.id });
+  const receiver = createCoreHandlers({ offline: true, adapters: [...adapters, { platform: "douyin", adapter: { ready: () => null } }] });
+  await receiver["relay.pull"]();
+
+  const title = "中文竖屏";
+  const bytes = Buffer.from("delivery receipt fixture");
+  const name = "receipt.mp4";
+  video(name, bytes);
+  const manifest = manifestFile("receipt.json", {
+    schema: "hifabu.delivery/1", work: { key: "test/receipt", title },
+    cuts: [{ title, platforms: ["xiaohongshu", "douyin"], video: { name, sha256: sha(bytes), size: bytes.length } }],
+    target: { group: group.name }, from: { client: "offline-fixture" },
+  });
+  const submit = async () => {
+    as(MAKER);
+    const { id } = await maker["work.push"]({ manifest });
+    as(PUBLISHER);
+    const { ingested, failed } = await receiver["relay.pull"]();
+    assert.deepEqual(ingested, [id], JSON.stringify(failed));
+    return id;
+  };
+  as(MAKER);
+  const preview = await maker["work.push"]({ manifest, dryRun: true });
+  const first = await submit();
+  const { workId } = store.getRelayDelivery(first);
+  const drafts = store.showWork(workId).cuts[0].publishes;
+  const xhs = drafts.find(({ platform }) => platform === "xiaohongshu");
+  const douyin = drafts.find(({ platform }) => platform === "douyin");
+  store.publishManual({ publishId: xhs.id });
+  core.transitionPublish(xhs.id, "published");
+  store.approvePublishes({ publishId: douyin.id });
+
+  const id = await submit();
+  as(MAKER);
+  const receipt = await maker["delivery.show"]({ id });
+  const [cut] = receipt.summary.cuts;
+  assert.deepEqual(cut.platforms, ["xiaohongshu", "douyin"]);
+  assert.deepEqual(cut.platforms, preview.cuts[0].platforms);
+  assert.deepEqual(cut.pending, []);
+  assert.deepEqual(cut.kept.map(({ platform, state }) => [platform, state]).sort(),
+    [["douyin", "queued"], ["xiaohongshu", "published"]]);
+  assert.deepEqual(receipt.summary.kept.map(({ publishId }) => publishId).sort(), [xhs.id, douyin.id].sort());
+
+  const daemon = await startDaemon({ handlers: maker, port: 0, runQueue: false, offline: true });
+  try {
+    const waiting = await cli("delivery", "show", first, "--human");
+    assert.match(waiting, /中文竖屏 · 去向：小红书、抖音/);
+    assert.match(waiting, /等你确认：抖音、小红书/);
+    assert.doesNotMatch(waiting, /都已经确认或发出了/);
+    const output = await cli("delivery", "show", id, "--human");
+    assert.match(output, /· 已入库：/);
+    assert.match(output, /中文竖屏 · 去向：小红书、抖音/);
+    assert.match(output, /这支要发的平台都已经确认或发出了/);
+  } finally {
+    await daemon.close();
+  }
 });
 
 test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时间、提示空间和文案超限", async () => {

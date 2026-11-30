@@ -16,7 +16,7 @@ import { paths, migrate, open, getMeta, isInitialised, emit } from "../../core/s
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers } from "../../core/src/handlers.mjs";
-import { formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
@@ -1512,8 +1512,8 @@ async function cmdCloud() {
   else console.log(data.message ?? "这台机器未登录 Hifabu。");
 }
 
-function printDelivery(row) {
-  console.log(`${row.id}${row.title ? ` · ${row.title}` : ""} · ${row.label}：${row.message}`);
+function printDelivery(row, { showCuts = false } = {}) {
+  for (const line of formatDelivery(row, { showCuts })) console.log(line);
   for (const draft of row.summary?.drafts ?? []) {
     console.log(`  ${platformLabelOf(draft.platform)} ${draft.account ?? draft.handle} · ${clock(draft.suggestedAt)}`);
   }
@@ -1536,7 +1536,7 @@ async function cmdDelivery() {
   }
   if (sub !== "show" || !pos[2]) throw new Error("用法：hifabu delivery list | show <投递号>");
   const data = await send("delivery.show", { id: pos[2] });
-  if (human) printDelivery(data);
+  if (human) printDelivery(data, { showCuts: true });
   else out(data);
 }
 
