@@ -126,6 +126,8 @@ const COLUMNS = {
     cut_id: "TEXT REFERENCES cut(id)",
     version_id: "TEXT REFERENCES cut_version(id)",
     approved_now: "INTEGER NOT NULL DEFAULT 0 CHECK (approved_now IN (0, 1))",
+    acked_at: "INTEGER",
+    skipped_individually: "INTEGER NOT NULL DEFAULT 0 CHECK (skipped_individually IN (0, 1))",
   },
   work: { source: "TEXT" },
   cut: { rev: "INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0)" },
@@ -242,6 +244,7 @@ function dropLegacyPublishUnique(conn) {
       conn.exec("DROP TABLE publish");
       conn.exec("ALTER TABLE publish_new RENAME TO publish");
       conn.exec("CREATE INDEX IF NOT EXISTS idx_publish_state ON publish(state, scheduled_at)");
+      conn.exec("CREATE INDEX IF NOT EXISTS idx_publish_work_account ON publish(work_id, account_id)");
       conn.exec("CREATE INDEX IF NOT EXISTS idx_publish_effective_at ON publish(COALESCE(published_at, scheduled_at), id)");
       conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_cut_account ON publish(cut_id, account_id) WHERE cut_id IS NOT NULL");
       const bad = conn.prepare("PRAGMA foreign_key_check").all();

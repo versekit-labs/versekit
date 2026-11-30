@@ -269,12 +269,12 @@ test("ACC-v2-today-01 四块：等确认按成片、出了问题、等时间按�
   try { today = handlers["today"]({ group: g.name }); } finally { mock.timers.reset(); }
   assert.deepEqual(Object.keys(today).filter((k) => ["awaiting", "problems", "scheduled", "results"].includes(k)).sort(), ["awaiting", "problems", "results", "scheduled"]);
 
-  // 等确认：只有长片；先不发的短片不催；小红书标逐条
+  // 等确认：只有长片；先不发的短片不催。
   assert.equal(today.awaiting.length, 1);
   assert.deepEqual(today.awaiting[0].cuts.map((c) => c.title), ["长片"]);
   const pubs = today.awaiting[0].cuts[0].publishes;
-  assert.equal(pubs.find((p) => p.platform === "xiaohongshu").perItem, true);
-  assert.equal(pubs.find((p) => p.platform === "tiktok").perItem, false);
+  assert.deepEqual(pubs.map((p) => p.platform).sort(), ["tiktok", "xiaohongshu"]);
+  assert.ok(pubs.every((p) => !Object.hasOwn(p, "perItem")));
 
   assert.equal(today.problems.length, 1);
   assert.equal(today.problems[0].error.message, "需要重新登录");

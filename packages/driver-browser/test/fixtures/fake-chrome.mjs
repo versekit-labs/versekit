@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 // 假 Chrome：只实现驱动用到的 CDP HTTP 端点 + 最小 WebSocket 握手；收到 Browser.close 就退出。
 // FAKE_CHROME_PAGES（JSON 数组，URL 列表）决定 /json/list 里有哪些页面。
+// FAKE_CHROME_PAGE_ERROR 指定当前这页的 Chromium 网络错误码。
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 
 const arg = (n) => process.argv.find((a) => a.startsWith(`--${n}=`))?.split("=")[1];
 const port = Number(arg("remote-debugging-port"));
 const pages = JSON.parse(process.env.FAKE_CHROME_PAGES ?? '["about:blank"]');
+const pageError = process.env.FAKE_CHROME_PAGE_ERROR;
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url.startsWith("/json/version")) return res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/x` }));
   if (req.url.startsWith("/json/new")) return res.end(JSON.stringify({ id: "t1", type: "page", url: "about:blank", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/t1` }));
-  if (req.url.startsWith("/json/list")) return res.end(JSON.stringify(pages.map((url, i) => ({ id: String(i), type: "page", url }))));
+  if (req.url.startsWith("/json/list")) return res.end(JSON.stringify(pages.map((url, i) => ({ id: String(i), type: "page", url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${i}` }))));
   res.end("{}");
 });
 server.on("upgrade", (req, socket) => {
@@ -19,17 +21,26 @@ server.on("upgrade", (req, socket) => {
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const browser = req.url.includes("/browser/");
   socket.on("data", (buf) => {
-    // 客户端帧一律带掩码；这里只处理 < 126 字节的单帧文本，够 CDP 小命令用。
+    // 客户端帧一律带掩码。假 Chrome 的 CDP 消息都是单帧文本。
     if ((buf[0] & 0x0f) !== 1) return; // 关闭帧等非文本帧忽略
-    const len = buf[1] & 0x7f;
-    const mask = buf.subarray(2, 6);
-    const text = Buffer.from(buf.subarray(6, 6 + len).map((b, i) => b ^ mask[i % 4])).toString();
+    const extended = (buf[1] & 0x7f) === 126;
+    const len = extended ? buf.readUInt16BE(2) : buf[1] & 0x7f;
+    const start = extended ? 4 : 2;
+    const mask = buf.subarray(start, start + 4);
+    const text = Buffer.from(buf.subarray(start + 4, start + 4 + len).map((b, i) => b ^ mask[i % 4])).toString();
     const msg = JSON.parse(text);
     if (browser && msg.method === "Browser.close") process.exit(0);
     // 导航到 .invalid 域名：像断网/DNS 失败一样返回 errorText；其余页面永不触发 load/DOM 事件。
     const failNav = msg.method === "Page.navigate" && String(msg.params?.url).includes(".invalid");
-    const out = Buffer.from(JSON.stringify({ id: msg.id, result: failNav ? { errorText: "net::ERR_NAME_NOT_RESOLVED" } : msg.method === "Runtime.evaluate" ? { result: { value: "loading" } } : {} }));
-    socket.write(Buffer.concat([Buffer.from([0x81, out.length]), out]));
+    let result = {};
+    if (failNav) result = { errorText: "net::ERR_NAME_NOT_RESOLVED" };
+    if (msg.method === "Page.getFrameTree") {
+      result = { frameTree: { frame: pageError ? { url: "chrome-error://chromewebdata/", unreachableUrl: pages[0] } : { url: pages[0] } } };
+    }
+    if (msg.method === "Runtime.evaluate") result = { result: { value: pageError ?? "loading" } };
+    const out = Buffer.from(JSON.stringify({ id: msg.id, result }));
+    const header = out.length < 126 ? Buffer.from([0x81, out.length]) : Buffer.from([0x81, 126, out.length >> 8, out.length & 0xff]);
+    socket.write(Buffer.concat([header, out]));
   });
   socket.on("error", () => {});
 });

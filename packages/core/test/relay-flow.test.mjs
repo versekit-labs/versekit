@@ -832,10 +832,13 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   assert.equal(second.workId, first.workId);
   assert.deepEqual([capture(scheduled.id), capture(published.id)], kept);
   const updated = store.showWork(second.workId).cuts;
-  assert.deepEqual(updated.slice(1), otherCuts);
+  // 其他成片保持原稿，只有读取时计算的同账号待确认提醒可以随复交变化。
+  const withoutNotes = (cuts) => cuts.map((c) => ({ ...c, publishes: c.publishes.map(({ notes, ...publish }) => publish) }));
+  assert.deepEqual(withoutNotes(updated.slice(1)), withoutNotes(otherCuts));
   const pending = updated[0].publishes.find(({ platform }) => platform === "douyin");
   assert.equal(pending.state, "pending_confirm");
   assert.equal(pending.title, "只更新等待确认的新稿");
+  assert.equal(pending.notes[0].cutTitle, "英文竖屏");
   assert.equal(updated[0].publishes.some(({ id }) => id === skipped.id), false);
   as(MAKER);
   const changes = await maker["delivery.show"]({ id: second.id });

@@ -27,17 +27,19 @@ export function buildRoutes(commands = COMMANDS) {
   const seen = new Map();
   for (const cmd of commands) {
     if (cmd.http == null) continue;
-    const { method, path } = cmd.http;
+    const { method, path: primary, aliases = [] } = cmd.http;
     if (!HTTP_METHODS.includes(method)) {
       throw new Error(`命令 ${cmd.name} 的 HTTP 方法不合法：${method}`);
     }
-    if (typeof path !== "string" || !path.startsWith("/")) {
-      throw new Error(`命令 ${cmd.name} 的 HTTP 路径不合法：${path}`);
+    for (const path of [primary, ...aliases]) {
+      if (typeof path !== "string" || !path.startsWith("/")) {
+        throw new Error(`命令 ${cmd.name} 的 HTTP 路径不合法：${path}`);
+      }
+      const key = `${method} ${path}`;
+      if (seen.has(key)) throw new Error(`路由重复：${key}（${seen.get(key)} 与 ${cmd.name}）`);
+      seen.set(key, cmd.name);
+      routes.push({ command: cmd.name, method, path, ...compile(path) });
     }
-    const key = `${method} ${path}`;
-    if (seen.has(key)) throw new Error(`路由重复：${key}（${seen.get(key)} 与 ${cmd.name}）`);
-    seen.set(key, cmd.name);
-    routes.push({ command: cmd.name, method, path, ...compile(path) });
   }
   return routes;
 }

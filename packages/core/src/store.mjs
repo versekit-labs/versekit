@@ -623,10 +623,77 @@ export const PUBLISH_STATE_GROUP = {
   published_limited: "done",
   // 不是真实状态：statusState() 把「已发出但被平台锁成私享」映射到这里，作品不能算「都发完了」。
   forced_private: "problem",
+  covered: "covered",
 };
-/** 算作品状态时用的「有效状态」：published_limited + visibility_forced_private 算出了问题（视频在，但可见性不是人要的）。 */
-export const statusState = (p) => (p.state === "published_limited" && (p.error?.code ?? p.error_code) === "visibility_forced_private" ? "forced_private" : p.state);
-export const WORK_STATUS_ORDER = ["problem", "awaiting_confirm", "scheduled", "skipped", "done"];
+export const DROPPABLE_PUBLISH_STATES = new Set(["failed", "blocked", "expired"]);
+const COVERING_STATES = ["published", "published_limited", "queued", "auto_running", "draft_running", "draft_pending", "notify_pending"];
+export const isForcedPrivate = (p) => p.state === "published_limited" && (p.error?.code ?? p.error_code) === "visibility_forced_private";
+
+export function statusState(p) {
+  if (p.coveredBy) return "covered";
+  if (isForcedPrivate(p) && (p.ackedAt ?? p.acked_at) == null) return "forced_private";
+  return p.state;
+}
+
+/** 同一作品同一账号优先用已发出的稿说明覆盖关系。 */
+export function publishCoverage(rows) {
+  const best = new Map();
+  const keyOf = (r) => `${r.workId}:${r.accountId}`;
+  for (const r of rows) {
+    const rank = COVERING_STATES.indexOf(r.state);
+    if (rank < 0) continue;
+    const key = keyOf(r);
+    if (!best.has(key) || rank < COVERING_STATES.indexOf(best.get(key).state)) best.set(key, r);
+  }
+  const covered = new Map();
+  for (const r of rows) {
+    if (!DROPPABLE_PUBLISH_STATES.has(r.state)) continue;
+    const covering = best.get(keyOf(r));
+    if (covering) covered.set(r.id, { publishId: covering.id, cutTitle: covering.cutTitle, state: covering.state });
+  }
+  return covered;
+}
+
+/** 待确认的稿在其他成片也有一条时，只提醒。 */
+export function duplicatePublishNotes(rows) {
+  const pending = new Map();
+  for (const row of rows) {
+    if (row.state !== "pending_confirm" || !row.cutId) continue;
+    const key = `${row.workId}:${row.accountId}`;
+    if (!pending.has(key)) pending.set(key, []);
+    pending.get(key).push(row);
+  }
+  const notes = new Map();
+  for (const siblings of pending.values()) {
+    for (const row of siblings) {
+      const others = siblings.filter((other) => other.cutId !== row.cutId);
+      if (!others.length) continue;
+      notes.set(row.id, others.map((other) => ({
+        code: "duplicate_pending",
+        publishId: other.id,
+        cutId: other.cutId,
+        cutTitle: other.cutTitle,
+        message: `这个作品的${platformName(row.platform)}在「${other.cutTitle}」里也有一条`,
+      })));
+    }
+  }
+  return notes;
+}
+
+function workPublishRows(workId) {
+  return open().prepare(
+    `SELECT p.id, p.state, p.account_id AS accountId, p.work_id AS workId, p.cut_id AS cutId, a.platform,
+            COALESCE(c.title, w.title) AS cutTitle
+       FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
+       LEFT JOIN cut c ON c.id = p.cut_id
+      WHERE p.work_id = ? ORDER BY c.position, p.created_at, p.id`,
+  ).all(workId);
+}
+
+export function coveredByFor(row) {
+  if (DROPPABLE_PUBLISH_STATES.has(row.state)) return publishCoverage(workPublishRows(row.work_id)).get(row.id);
+}
+export const WORK_STATUS_ORDER = ["problem", "awaiting_confirm", "scheduled", "skipped", "done", "covered"];
 export const WORK_STATUS_LABEL = {
   problem: "出了问题",
   awaiting_confirm: "等确认",
@@ -635,6 +702,7 @@ export const WORK_STATUS_LABEL = {
   none: "还没有平台稿",
   skipped: "先不发",
   canceled: "已取消",
+  covered: "已用其他成片补上",
 };
 
 export function deriveStatus(publishStates) {
@@ -800,6 +868,9 @@ function genericCopyOf(metaJson) {
 
 function workView(work) {
   const conn = open();
+  const rows = workPublishRows(work.id);
+  const covered = publishCoverage(rows);
+  const notes = duplicatePublishNotes(rows);
   const cuts = conn.prepare("SELECT * FROM cut WHERE work_id = ? ORDER BY position, created_at").all(work.id).map((c, ci) => {
     const versions = conn
       .prepare("SELECT id, language, asset_path, created_at, meta_json FROM cut_version WHERE cut_id = ? ORDER BY rowid")
@@ -810,7 +881,7 @@ function workView(work) {
       });
     const publishes = conn
       .prepare(
-        `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message,
+        `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
                 cover_event.created_at AS cover_warning_at, cover_event.payload_json AS cover_warning_payload
@@ -848,6 +919,10 @@ function workView(work) {
         ...(schedule.shifted ? { originalAt: schedule.originalAt, shifted: true } : {}),
         url: p.external_url,
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
+        ...(covered.has(p.id) ? { coveredBy: covered.get(p.id) } : {}),
+        ...(p.acked_at != null ? { ackedAt: p.acked_at } : {}),
+        ...(p.state === "skipped" && p.skipped_individually ? { skippedIndividually: true } : {}),
+        ...(notes.has(p.id) ? { notes: notes.get(p.id) } : {}),
         ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
@@ -1338,7 +1413,9 @@ export const CONFIRMABLE_STATES = ["pending_confirm", "skipped"];
  * 逐条决定的平台：按成片确认时**不会**被带上（ACC-v2-confirm-02），每条由人单独选
  * 按建议时间发 / 现在发 / 我自己发（ACC-v2-confirm-03）。
  */
-export const PER_ITEM_PLATFORMS = ["xiaohongshu"];
+export const PER_ITEM_PLATFORMS = [TIKTOK_API];
+
+export const isCutConfirmable = (row) => CONFIRMABLE_STATES.includes(row.state) && !(row.state === "skipped" && row.skipped_individually);
 
 /** 「今天 20:00」「明天 09:30」「11-20 20:00」：对人说的时间。 */
 export function whenLabel(t, now = Date.now()) {
@@ -1350,7 +1427,7 @@ export function whenLabel(t, now = Date.now()) {
   return `${head} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-const platformName = (platform) => COPY_LIMITS[copyPlatformOf(platform)]?.label ?? platform;
+const platformName = (platform) => COPY_LIMITS[copyPlatformOf(platform)]?.label ?? (platform === "shipinhao" ? "视频号" : platform);
 
 /**
  * 等确认的平台稿「读出来」的建议时间（ACC-v3-time-03）：已经过去的，按平台规则（每日上限、最小间隔）
@@ -1445,7 +1522,7 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, a.platform, a.handle, a.removed_at, a.state AS account_state
+      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.skipped_individually, a.platform, a.handle, a.removed_at, a.state AS account_state
          FROM publish p JOIN account a ON a.id = p.account_id
         WHERE ${where}
         ORDER BY p.created_at, p.id`,
@@ -1563,6 +1640,7 @@ function admit(row, { now, immediate, schedule }) {
   const { at, shifted, originalAt } = schedule;
   const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
   const patch = immediate || shifted ? { scheduled_at: at } : {};
+  if (row.skipped_individually) patch.skipped_individually = 0;
   transitionPublish(row.id, "queued", { reason, patch });
   const runAfter = at > now ? at : null;
   const runId = row.mode === "manual" ? null : queuePublish({ id: row.id, account_id: row.account_id }, { runAfter });
@@ -1589,6 +1667,31 @@ function inTransaction(fn) {
     conn.exec("ROLLBACK");
     throw err;
   }
+}
+
+export function dropPublish({ publishId }) {
+  return inTransaction(() => {
+    const row = getPublish(publishId);
+    if (!row) fail(`没有这条发布：${publishId}`);
+    if (!DROPPABLE_PUBLISH_STATES.has(row.state)) throw coded("not_droppable", `当前状态 ${row.state} 不能选「不发了」`);
+    transitionPublish(publishId, "canceled", { reason: "你选了不发了" });
+    open().prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
+    return { publishId, state: "canceled" };
+  });
+}
+
+export function ackPublish({ publishId }) {
+  return inTransaction(() => {
+    const row = getPublish(publishId);
+    if (!row) fail(`没有这条发布：${publishId}`);
+    if (!isForcedPrivate(row)) throw coded("not_acknowledgeable", "只有已发出但被平台锁成私享的稿可以标为「知道了」");
+    const ackedAt = row.acked_at ?? Date.now();
+    if (row.acked_at == null) {
+      open().prepare("UPDATE publish SET acked_at = ? WHERE id = ?").run(ackedAt, publishId);
+      emit({ type: "publish.acked", publishId, payload: { ackedAt, message: "你已知道这条发布被锁成私享" } });
+    }
+    return { publishId, state: row.state, ackedAt };
+  });
 }
 
 function admitOne(publishId, now, immediate) {
@@ -1622,9 +1725,8 @@ function admitOneIn(publishId, now, immediate) {
 
 /**
  * publish.approve。
- *  · 给 cutId：确认这支成片下**所有非小红书**的待确认（含先不发）平台稿，按建议时间发；
- *    小红书的不带上，原样留在待确认，回执里列出来让人逐条决定。
- *  · 给 publishId：只确认这一条（小红书「按建议时间发」走这里）。
+ *  · 给 cutId：确认这支成片下的待确认平台稿（含整支先不发的稿）。TikTok 官方接口由人单独决定。
+ *  · 给 publishId：只确认这一条。
  */
 export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", now = Date.now() } = {}) {
   if (Boolean(cutId) === Boolean(publishId)) fail("确认要指定一支成片或一条平台稿，二选一");
@@ -1635,7 +1737,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     return { approved: [approved], perItem: [], ...(immediate ? { when } : {}) };
   }
   const cut = requireCut(cutId);
-  const rows = confirmRows(`p.cut_id = ? AND p.state IN (${CONFIRMABLE_STATES.map(() => "?").join(",")})`, cutId, ...CONFIRMABLE_STATES);
+  const rows = confirmRows(`p.cut_id = ? AND p.state IN (${CONFIRMABLE_STATES.map(() => "?").join(",")})`, cutId, ...CONFIRMABLE_STATES).filter(isCutConfirmable);
   // 账号已移除的不带上，回执里单独列出（不静默跳过）。
   const removed = rows.filter((r) => r.removed_at).map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: `${label(r)} 已从账号组移除` }));
   // 缺必填设置的（TikTok 没选隐私级别）不带上，也不静默：回执里写明原因，其余平台照常确认。
@@ -1655,9 +1757,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
       throw coded("publish_blocked", `成片「${cut.title}」还不能确认：${blocked.map((b) => `${b.reason}（${b.nextStep}）`).join("；")}`, { blocked, cutId });
     }
     if (incomplete.length) fail(`成片「${cut.title}」还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
-    if (perItem.length) {
-      fail(`成片「${cut.title}」只剩 ${perItem.map(label).join("、")} 要逐条决定：到今天页逐条确认`, `vk publish approve --publish ${perItem[0].publishId}`);
-    }
+    if (perItem.length) fail(`成片「${cut.title}」只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
     fail(`成片「${cut.title}」没有等确认的平台稿`);
   }
   // 每一条确认前都校验时段；过不了的留在待确认，回执里写原因和最近能发的时间。
@@ -1699,7 +1799,7 @@ export function publishNow({ publishId, now = Date.now() }) {
  */
 export function publishManual({ publishId }) {
   const row = requireConfirmable(publishId);
-  transitionPublish(row.id, "notify_pending", { reason: "self_publish_by_operator", patch: { fallback_reason: "self_publish" } });
+  transitionPublish(row.id, "notify_pending", { reason: "self_publish_by_operator", patch: { fallback_reason: "self_publish", skipped_individually: 0 } });
   return { publishId: row.id, platform: row.platform, handle: row.handle, state: "notify_pending", next: `在 App 里发完后：vk publish confirm ${row.id}` };
 }
 
@@ -1719,6 +1819,28 @@ export function skipCut({ cutId }) {
     }),
   );
   return { cutId, title: cut.title, skipped, next: `以后想发：vk publish approve --cut ${cutId}` };
+}
+
+export function skipPublish({ cutId = null, publishId = null }) {
+  if (Boolean(cutId) === Boolean(publishId)) throw coded("invalid_skip_target", "先不发要指定一支成片或一条平台稿，二选一");
+  if (cutId) return skipCut({ cutId });
+  return inTransaction(() => {
+    const row = confirmRows("p.id = ?", publishId)[0];
+    if (!row) fail(`没有这条平台稿：${publishId}`);
+    if (row.state !== "pending_confirm") throw coded("not_skippable", `当前状态 ${row.state} 不能选「先不发」`);
+    transitionPublish(publishId, "skipped", { reason: "skipped_by_operator", patch: { skipped_individually: 1 } });
+    return { publishId, state: "skipped" };
+  });
+}
+
+export function unskipPublish({ publishId }) {
+  return inTransaction(() => {
+    const row = confirmRows("p.id = ?", publishId)[0];
+    if (!row) fail(`没有这条平台稿：${publishId}`);
+    if (row.state !== "skipped") throw coded("not_unskippable", `当前状态 ${row.state} 不能恢复为待确认`);
+    transitionPublish(publishId, "pending_confirm", { reason: "unskipped_by_operator", patch: { skipped_individually: 0 } });
+    return { publishId, state: "pending_confirm" };
+  });
 }
 
 /**

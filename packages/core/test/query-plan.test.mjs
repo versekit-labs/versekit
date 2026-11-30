@@ -92,8 +92,8 @@ test("ACC-arch-14: calendar, quota and publish event lookups use indexes", (t) =
 test("ACC-arch-05: opening and migrating a previous database preserves command results", (t) => {
   // Reconstruct the preceding schema and the calendar predicate used by its command handler.
   const oldSchema = schema
-    .replace(/,( *-- 用的是哪个语言版本)\n  approved_now[^\n]*/, "$1")
-    .replace(/^CREATE INDEX IF NOT EXISTS idx_(?:publish_effective_at|event_publish_id) .+\n/gm, "");
+    .replace(/,( *-- 用的是哪个语言版本)\n  approved_now[^\n]*\n  acked_at[^\n]*\n  skipped_individually[^\n]*/, "$1")
+    .replace(/^CREATE INDEX IF NOT EXISTS idx_(?:publish_effective_at|publish_work_account|event_publish_id) .+\n/gm, "");
   const conn = openTestDb(t, oldSchema);
   seed(conn);
   assert.ok(!conn.prepare("PRAGMA table_info(publish)").all().some(({ name }) => name === "approved_now"));
@@ -124,6 +124,9 @@ test("ACC-arch-05: opening and migrating a previous database preserves command r
     migrate();
     assert.deepEqual(readCommands(), before);
   }
+  const draft = open().prepare("SELECT acked_at, skipped_individually FROM publish WHERE id = 'skipped'").get();
+  assert.equal(draft.acked_at, null);
+  assert.equal(draft.skipped_individually, 0);
   assert.throws(() => open().exec("UPDATE publish SET approved_now = 2 WHERE id = 'now'"), /CHECK constraint failed/);
 });
 

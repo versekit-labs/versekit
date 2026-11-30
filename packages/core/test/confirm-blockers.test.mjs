@@ -50,7 +50,7 @@ test("ACC-confirm-fb-03 按成片确认：带问题的不发不排期，回执�
   const f = fixture();
   expire(f.acc.bilibili);
   const res = h["publish.approve"]({ cutId: f.cutId, when: "now" });
-  assert.deepEqual(res.approved.map((a) => a.platform), ["tiktok"]);
+  assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["tiktok", "xiaohongshu"]);
   assert.equal(res.blocked.length, 1);
   assert.equal(res.blocked[0].platform, "bilibili");
   assert.match(res.blocked[0].reason, /B站登录过期了/);

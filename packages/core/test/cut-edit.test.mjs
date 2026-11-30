@@ -199,13 +199,12 @@ test("ACC-v3-time-01：现在发 / 预约发二选一；现在发没有时间字
   assert.throws(() => h["publish.approve"]({ cutId: f.cut().id, when: "later" }), /scheduled（预约发）或 now（现在发）/);
   const r = h["publish.approve"]({ cutId: f.cut().id, when: "now" });
   assert.equal(r.when, "now");
-  assert.equal(r.approved.length, 1, "小红书逐条决定，不被整支带上");
-  assert.equal(r.approved[0].platform, "bilibili");
+  assert.deepEqual(r.approved.map((a) => a.platform).sort(), ["bilibili", "xiaohongshu"]);
   const row = store.getPublish(f.pub.bilibili);
   assert.equal(row.state, "queued");
   assert.ok(row.scheduled_at <= Date.now() + 1000, "现在发 = 马上排，不看旧的建议时间");
-  assert.equal(r.approved[0].runAfter, null);
-  assert.equal(store.getPublish(f.pub.xiaohongshu).state, "pending_confirm");
+  assert.ok(r.approved.every((a) => a.runAfter == null));
+  assert.equal(store.getPublish(f.pub.xiaohongshu).state, "queued");
 });
 
 test("ACC-v3-time-02：只改文案的保存不提交时间——建议时间已过的待确认平台稿，只改标题能保存成功", () => {
@@ -313,6 +312,11 @@ test("ACC-v3-time-09：现在发照样过每日上限；小红书当天已发 1 
     const batch = h["publish.approve"]({ cutId: f.cut().id, when: "now" });
     assert.equal(batch.approved.length, 1);
     assert.equal(batch.approved[0].platform, "bilibili");
+    assert.equal(batch.held[0].publishId, f.pub.xiaohongshu);
+    assert.equal(batch.held[0].code, "plan_daily_cap");
+    assert.ok(batch.held[0].nextAt > midnightNow);
+    assert.match(batch.held[0].reason, /小红书.*每日上限 1 条.*最早/);
+    assert.equal(store.getPublish(f.pub.xiaohongshu).state, "pending_confirm");
   } finally {
     updateConfig({ plan: { rules: { platforms: { xiaohongshu: null } } } });
   }
@@ -327,7 +331,7 @@ test("ACC-v3-time-09：整批现在发时，过不了的平台留在待确认并
     const done = store.createPublish({ workId: earlier.id, accountId: f.bili.id });
     core.open().prepare("UPDATE publish SET state = 'published', published_at = ? WHERE id = ?").run(publishedAt, done.id);
     const r = h["publish.approve"]({ cutId: f.cut().id, when: "now" });
-    assert.equal(r.approved.length, 0);
+    assert.deepEqual(r.approved.map((a) => a.platform), ["xiaohongshu"]);
     assert.equal(r.held.length, 1);
     assert.equal(r.held[0].platform, "bilibili");
     assert.equal(r.held[0].code, "plan_daily_cap");
@@ -341,10 +345,10 @@ test("ACC-v3-time-09：整批现在发时，过不了的平台留在待确认并
   const g = fixture();
   core.open().prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(g.bili.id);
   // 账号登录失效：现在归「带问题不能确认」（ACC-confirm-fb-03），不发、不排期，留在待确认。
-  assert.throws(
-    () => h["publish.approve"]({ cutId: g.cut().id, when: "now" }),
-    (e) => e.code === "publish_blocked" && e.blocked[0].platform === "bilibili" && /登录/.test(e.blocked[0].reason),
-  );
+  const result = h["publish.approve"]({ cutId: g.cut().id, when: "now" });
+  assert.deepEqual(result.approved.map((a) => a.platform), ["xiaohongshu"]);
+  assert.equal(result.blocked[0].platform, "bilibili");
+  assert.match(result.blocked[0].reason, /登录/);
   assert.equal(store.getPublish(g.pub.bilibili).state, "pending_confirm");
 });
 

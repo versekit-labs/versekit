@@ -10,7 +10,7 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open } from "./index.mjs";
-import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, PER_ITEM_PLATFORMS } from "./store.mjs";
+import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
 import { pausedAccountIds, view as egressView } from "./egress.mjs";
@@ -414,20 +414,22 @@ export function listWorksInScope(works, groupId) {
   if (!groupId) return works;
   const rows = open()
     .prepare(
-      `SELECT p.id AS publishId, p.work_id AS workId, p.state, p.error_code, p.cut_id AS cutId, a.platform, a.group_id AS groupId
-         FROM publish p JOIN account a ON a.id = p.account_id`,
+      `SELECT p.id, p.work_id AS workId, p.account_id AS accountId, p.state, p.error_code, p.acked_at, p.cut_id AS cutId,
+              c.title AS cutTitle, a.platform, a.group_id AS groupId
+         FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut c ON c.id = p.cut_id`,
     )
     .all();
   const mine = new Map();
   const mineRows = new Map();
   const everWithPublishes = new Set();
+  const covered = publishCoverage(rows);
   for (const r of rows) {
     everWithPublishes.add(r.workId);
     if (r.groupId !== groupId) continue;
     if (!mine.has(r.workId)) mine.set(r.workId, []);
-    mine.get(r.workId).push(statusState(r));
+    mine.get(r.workId).push(statusState({ ...r, coveredBy: covered.get(r.id) }));
     if (!mineRows.has(r.workId)) mineRows.set(r.workId, []);
-    mineRows.get(r.workId).push({ publishId: r.publishId, platform: r.platform, state: r.state, cutId: r.cutId });
+    mineRows.get(r.workId).push({ publishId: r.id, platform: r.platform, state: r.state, cutId: r.cutId });
   }
   return works
     .filter((w) => mine.has(w.id) || !everWithPublishes.has(w.id))
@@ -485,7 +487,7 @@ export function statsWithBaseline(rows) {
 
 export const TODAY_DEFINITIONS = {
   awaiting: "等确认的作品：有平台稿停在待确认的作品，按成片分；已送到草稿箱的（draft_pending）也在这里，提醒去手机上发；「这支先不发」的不催",
-  problems: "出了问题的平台稿：failed / blocked / expired；以及已发出但被 YouTube 锁成私享的（published_limited + visibility_forced_private）",
+  problems: "出了问题且尚未补上的平台稿，以及还未标为知道了的锁成私享的稿",
   scheduled: "已确认等时间的队列：按计划时间从早到晚，没有时间的排最后",
   results: "最近发布满 24 小时的结果：发布已满 24 小时，最近的在前；倍数见 baseline",
   relogin: "要重新扫码的账号：只在需要时查登录的平台（视频号）登录过期了，扫完码自己消失",
@@ -493,16 +495,18 @@ export const TODAY_DEFINITIONS = {
 };
 const RESULTS_LIMIT = 20;
 const AWAITING = new Set(["pending_confirm", "notify_pending", "draft_pending"]);
-const PROBLEM = new Set(["failed", "blocked", "expired"]);
-// 已发出但被平台锁成私享：视频在，可见性不是人要的。不能算「都发完了」，要留在今天页让人去改。
-const isProblem = (r) => PROBLEM.has(r.state) || (r.state === "published_limited" && r.error_code === "visibility_forced_private");
 const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
+
+function problemRows(rows) {
+  const covered = publishCoverage(rows);
+  return rows.filter((r) => !covered.has(r.id) && (DROPPABLE_PUBLISH_STATES.has(r.state) || statusState(r) === "forced_private"));
+}
 
 function todayRows(conn, groupId) {
   return conn
     .prepare(
       `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt,
-              p.error_code, p.error_message, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId,
+              p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId,
               p.account_id AS accountId, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
               w.title AS workTitle, c.title AS cutTitle, v.language
          FROM publish p
@@ -559,14 +563,15 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   const pausedSet = new Set(pausedAccountIds());
   const item = (r) => ({ ...baseItem(r), paused: pausedSet.has(r.accountId) });
 
-  // 等确认：作品 → 成片 → 平台稿。小红书标 perItem：按成片确认不会带上它。
+  // 等确认：作品 → 成片 → 平台稿。
+  const notes = duplicatePublishNotes(rows);
   const works = new Map();
   for (const r of rows.filter((x) => AWAITING.has(x.state))) {
     if (!works.has(r.workId)) works.set(r.workId, { workId: r.workId, title: r.workTitle, cuts: new Map() });
     const w = works.get(r.workId);
     const key = r.cutId ?? `none:${r.id}`;
     if (!w.cuts.has(key)) w.cuts.set(key, { cutId: r.cutId, title: r.cutTitle ?? r.workTitle, publishes: [] });
-    w.cuts.get(key).publishes.push({ ...item(r), perItem: PER_ITEM_PLATFORMS.includes(r.platform) });
+    w.cuts.get(key).publishes.push({ ...item(r), ...(notes.has(r.id) ? { notes: notes.get(r.id) } : {}) });
   }
   const awaiting = [...works.values()].map((w) => ({ ...w, cuts: [...w.cuts.values()] }));
   const arrivalEvent = conn.prepare("SELECT json_extract(payload_json, '$.fromRelay') AS arrived FROM event WHERE dedupe_key = ?");
@@ -577,8 +582,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     if (count) arrivals.push({ workId: work.workId, count, message: relayArrivalMessage(work.title, count) });
   }
 
-  const problems = rows
-    .filter(isProblem)
+  const problems = problemRows(rows)
     .map((r) => ({ ...item(r), error: r.error_code ? { code: r.error_code, message: r.error_message } : null }));
 
   const byTime = (a, b) => (a.scheduledAt ?? Infinity) - (b.scheduledAt ?? Infinity) || a.publishId.localeCompare(b.publishId);
@@ -609,7 +613,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
         .map((g) => {
           const theirs = todayRows(conn, g.id);
           const cuts = new Set(theirs.filter((r) => AWAITING.has(r.state)).map((r) => r.cutId ?? `none:${r.id}`));
-          const problemCount = theirs.filter(isProblem).length;
+          const problemCount = problemRows(theirs).length;
           return { group: { id: g.id, name: g.name }, awaiting: cuts.size, problems: problemCount, total: cuts.size + problemCount };
         })
     : [];
