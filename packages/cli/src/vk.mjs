@@ -24,7 +24,7 @@ import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, qrProbe, switchToQr, readQr, refreshQr, qrStateOf, readCreatorId, QR_ACCOUNT_HINT } from "./login-xhs.mjs";
 import { doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
 import channelFeishu from "../../channel-feishu/src/index.mjs";
-import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, adoptOrphanAccounts, closeLoginWindow, cookiePersistenceCheck, hasLiveBrowser, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
+import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, hasLiveBrowser, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
 import { call, send, ensureDaemon } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
@@ -979,11 +979,6 @@ async function cmdServe() {
   if (!offline) log(`适配器 ${adapters.length} 个${adapters.length ? "：" + adapters.map((a) => a.platform).join(", ") : "（尚未安装）"}`);
   for (const e of errors) log(`适配器加载失败 ${e.dir}: ${e.message}`);
 
-  // 上一任守护进程（被 kill -9 / 重启）留下的账号 Chrome：接管并纳入空闲回收。
-  (offline ? Promise.resolve([]) : adoptOrphanAccounts())
-    .then((ids) => ids.length && log(`接管了 ${ids.length} 个遗留的账号浏览器：${ids.join(", ")}（空闲后自动回收）`))
-    .catch((err) => log(`接管遗留账号浏览器失败：${err.message}`));
-
   let stopping = false;
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.on(sig, async () => {
@@ -1371,7 +1366,7 @@ async function cmdToday() {
   console.log(`\n等确认（${data.awaiting.length} 个作品）`);
   for (const w of data.awaiting) {
     for (const c of w.cuts) {
-      console.log(`  ${w.title} / ${c.title}：${c.publishes.map((p) => `${p.platform}${p.perItem ? "（逐条）" : ""}`).join("、")}`);
+      console.log(`  ${w.title} / ${c.title}：${c.publishes.map((p) => p.platform).join("、")}`);
     }
   }
   console.log(`\n出了问题（${data.problems.length}）`);
@@ -1851,24 +1846,25 @@ async function cmdPublish() {
   // 发布前人确认（#146）。
   if (sub === "approve") {
     const cutId = val("--cut");
-    const publishId = val("--publish") ?? pos[2];
+    const publishId = val("--publish") ?? (!cutId ? pos[2] : undefined);
     if (!cutId && !publishId) throw new Error("用法：hifabu publish approve --cut <cutId> | --publish <publishId> [--now]");
-    const data = await send("publish.approve", { ...(cutId ? { cutId } : {}), ...(publishId && !cutId ? { publishId } : {}), ...(has("--now") ? { when: "now" } : {}) }, { log });
+    const data = await send("publish.approve", { cutId, publishId, ...(has("--now") ? { when: "now" } : {}) }, { log });
     if (human) {
       for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
       for (const x of data.held ?? []) console.log(`没发 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       for (const x of data.incomplete ?? []) console.log(`还不能确认 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
-      for (const x of data.perItem ?? []) console.log(`待逐条决定 ${x.platform.padEnd(9)}${x.publishId}：hifabu publish approve --publish ${x.publishId} | now | manual`);
     } else out(data);
     return data;
   }
 
   if (sub === "skip") {
+    const publishId = val("--publish");
     const cutId = val("--cut") ?? pos[2];
-    if (!cutId) throw new Error("用法：hifabu publish skip --cut <cutId>");
-    const data = await send("publish.skip", { cutId }, { log });
+    if (!cutId && !publishId) throw new Error(`用法：${findCommand("publish.skip").cli.usage}`);
+    const data = await send("publish.skip", { cutId, publishId }, { log });
     if (human) {
-      if (data.already) console.log(`「${data.title}」已经是先不发`);
+      if (publishId) console.log(`${publishId} 先不发`);
+      else if (data.already) console.log(`「${data.title}」已经是先不发`);
       else console.log(`先不发「${data.title}」：${data.skipped.map((x) => x.platform).join("、")}。${data.next}`);
     } else out(data);
     return data;
@@ -1912,11 +1908,12 @@ async function cmdPublish() {
     return data;
   }
 
-  if (["retry", "release", "confirm"].includes(sub)) {
+  if (["retry", "release", "confirm", "drop", "ack", "unskip"].includes(sub)) {
+    const command = findCommand(`publish.${sub}`);
     const publishId = pos[2];
-    if (!publishId) throw new Error(`用法：hifabu publish ${sub} <publishId>`);
-    const data = await send(`publish.${sub}`, { publishId }, { log });
-    if (human) console.log(`${publishId} → ${data.state}`);
+    if (!publishId) throw new Error(`用法：${command.cli.usage}`);
+    const data = await send(command.name, { publishId, ...(sub === "retry" && has("--again") ? { again: true } : {}) }, { log });
+    if (human) console.log(`${publishId} → ${sub === "ack" ? "知道了" : data.state}`);
     else out(data);
     return data;
   }
@@ -2307,10 +2304,9 @@ function usage() {
       "  hifabu machine [--group <组>]                               发布机：心跳、排着要发、正在发、等你确认",
       "  hifabu egress [recheck | geodb | accept --yes | wait] [--group <组>]  发布机出口位置：看、再探测、重新下载位置库、继续用新位置、等我关掉代理",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
-      "  hifabu publish retry|release|confirm <publishId>",
-      "  hifabu publish approve --cut <cutId> | --publish <publishId>    确认待确认的平台稿（按成片确认不带小红书）",
-      "  hifabu publish now|manual <publishId>                          小红书逐条：现在发 / 我自己发",
-      "  hifabu publish skip --cut <cutId>                              这支先不发（以后还能再确认）",
+      "  hifabu publish release|confirm <publishId>",
+      ...["retry", "approve", "skip", "unskip", "drop", "ack"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
+      "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
       "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>]  确认前改标题或时间",
       "  hifabu cut edit <cutId> --rev <版本号> [--title ..] [--platforms <JSON>]  改成片内容（通用文案 + 各平台），一次提交",
       "  hifabu approval list | link <publishId> | apply <token> retry|cancel",

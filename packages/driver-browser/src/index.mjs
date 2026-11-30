@@ -1439,6 +1439,51 @@ export async function findOpenTab(accountId, { match } = {}) {
   return null;
 }
 
+/** 只读已有 Chrome 的当前页面。Chrome 的错误文档可能保留原始目标 URL。 */
+export async function currentPageNetworkError(accountId) {
+  const codeOf = (text) => /^(?:net::)?(ERR_[A-Z0-9_]+)$/.exec(text?.trim())?.[1] ?? null;
+  try {
+    const live = instances.get(requireAccountId(accountId));
+    if (!live || closing.has(accountId)) return null;
+    const response = await fetch(`${base(live.port)}/json/list`, { signal: AbortSignal.timeout(1000) });
+    if (!response.ok) return null;
+    const targets = await response.json();
+    const current = targets.find((t) => t.type === "page");
+    if (!current || /^(about:|chrome:|devtools:)/.test(current.url ?? "") || instances.get(accountId) !== live) return null;
+    const netError = codeOf(current.url);
+    if (netError) return netError;
+    const url = new URL(current.webSocketDebuggerUrl);
+    if (url.origin !== `ws://127.0.0.1:${live.port}`) return null;
+    const ws = new WebSocket(url);
+    try {
+      return await new Promise((resolve) => {
+        const done = (result) => { clearTimeout(timer); resolve(result); };
+        const timer = setTimeout(() => done(null), 1000);
+        ws.onclose = ws.onerror = () => done(null);
+        ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: "Page.getFrameTree" }));
+        ws.onmessage = ({ data }) => {
+          try {
+            const message = JSON.parse(data);
+            if (message.id === 1) {
+              const frame = message.result?.frameTree?.frame;
+              if (!frame?.unreachableUrl && !/^chrome-error:\/\//.test(frame?.url ?? "")) return done(null);
+              ws.send(JSON.stringify({ id: 2, method: "Runtime.evaluate", params: { expression: "document.querySelector('.error-code')?.textContent", returnByValue: true } }));
+            } else if (message.id === 2) {
+              done(codeOf(message.result?.result?.value));
+            }
+          } catch {
+            done(null);
+          }
+        };
+      });
+    } finally {
+      ws.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 这个账号是不是已经有一个活着的浏览器（通常是用户正开着的登录窗口）。
  *

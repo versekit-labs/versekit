@@ -13,7 +13,6 @@ import {
   buildNewWorkCard,
   buildConfirmCard,
   buildEditCard,
-  buildXhsCard,
   buildCardResult,
   editFieldNames,
   parsePickerTime,
@@ -27,9 +26,7 @@ import {
 import { getPublishRow } from "./publish-flow.mjs";
 import { approvalLink } from "./approval.mjs";
 import { getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
-import { CONFIRMABLE_STATES, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, blockedSentences } from "./store.mjs";
-import { planRules, takenTimes } from "./schedule-rules.mjs";
-import { basename } from "node:path";
+import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, blockedSentences } from "./store.mjs";
 
 const RETRY_AFTER_MS = 60e3;
 const MAX_ATTEMPTS = 3;
@@ -187,6 +184,9 @@ export const actionExpiry = (now = Date.now()) => now + CARD_TTL_MS;
 
 const RESULT_TEXT = {
   "publish.retry": () => "已重新排队，马上会再试一次。",
+  "publish.drop": () => "你选了不发了。记录留在作品页。",
+  "publish.ack": () => "已记下：你知道这条发布被锁成了私享。",
+  "publish.unskip": () => "已恢复为待确认。",
   "publish.confirm": () => "已记下：这条由你确认发布。",
   "publish.release": () => "已放行公开。",
   "account.reauth": (r) => r?.next ?? "已发起重新授权。",
@@ -338,7 +338,7 @@ const rowCopy = (r) => effectiveCopy({ overrides: r.overrides_json, versionMeta:
 function loadCut(cutId) {
   const rows = open()
     .prepare(
-      `SELECT p.id AS publish_id, p.state, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id,
+      `SELECT p.id AS publish_id, p.state, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id,
               a.platform, a.handle, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
@@ -350,11 +350,8 @@ function loadCut(cutId) {
         ORDER BY p.rowid`, // 按建稿顺序：同一毫秒建的不能靠随机 id 排，卡片上的行序会飘
     )
     .all(cutId);
-  const live = rows.filter((r) => CONFIRMABLE_STATES.includes(r.state) && !r.removed_at);
   return {
-    all: rows,
-    batch: live.filter((r) => !PER_ITEM_PLATFORMS.includes(r.platform)),
-    perItem: live.filter((r) => PER_ITEM_PLATFORMS.includes(r.platform)),
+    batch: rows.filter((r) => isCutConfirmable(r) && !r.removed_at && !PER_ITEM_PLATFORMS.includes(r.platform)),
     first: rows[0] ?? null,
   };
 }
@@ -418,67 +415,32 @@ function renderEdit(cutId, { now, note = null, when = "scheduled" } = {}) {
   });
 }
 
-const startOfDay = (t) => new Date(new Date(t).getFullYear(), new Date(t).getMonth(), new Date(t).getDate()).getTime();
-
-function renderXhs(publishId, { now } = {}) {
-  const r = open()
+/** 下一张是按成片顺序第一支还有待确认平台稿的成片。 */
+function nextCut(workId, excludeCutId) {
+  return open()
     .prepare(
-      `SELECT p.id AS publish_id, p.state, p.scheduled_at, p.overrides_json, p.account_id, p.version_id,
-              a.platform, a.group_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
-         FROM publish p JOIN account a ON a.id = p.account_id JOIN cut c ON c.id = p.cut_id JOIN work w ON w.id = p.work_id
-         LEFT JOIN cut_version v ON v.id = p.version_id
-        WHERE p.id = ?`,
-    )
-    .get(publishId);
-  if (!r) return null;
-  const version = r.version_id ? open().prepare("SELECT language, asset_path FROM cut_version WHERE id = ?").get(r.version_id) : null;
-  const rules = planRules(r.platform);
-  const today = takenTimes(r.account_id, r.publish_id).filter((t) => t >= startOfDay(now) && t < startOfDay(now) + 24 * 3600e3).length;
-  return buildXhsCard({
-    publishId,
-    workTitle: r.work_title,
-    cutTitle: r.cut_title,
-    title: effectiveTitle(r),
-    body: rowCopy(r).body,
-    tags: rowCopy(r).tags,
-    at: r.scheduled_at,
-    assetNote: version ? `${version.language} 版本 · ${basename(version.asset_path)}` : null,
-    quotaLeft: Math.max(0, rules.dailyCap - today),
-    groupName: groupNameOf(r.group_id),
-    blockers: publishBlockers([publishId])[publishId] ?? [],
-    now,
-  });
-}
-
-/** 作品里下一张该发的卡片：按成片顺序第一支还有待确认平台稿的成片；它没有非小红书的了就轮到小红书。 */
-function nextTarget(workId) {
-  const rows = open()
-    .prepare(
-      `SELECT p.id, p.cut_id, a.platform FROM publish p
+      `SELECT p.cut_id FROM publish p
          JOIN account a ON a.id = p.account_id
          JOIN cut c ON c.id = p.cut_id
         WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL
-        ORDER BY c.position, c.created_at, p.rowid`,
+          AND (? IS NULL OR p.cut_id != ?)
+          AND a.platform NOT IN (${PER_ITEM_PLATFORMS.map(() => "?").join(",")})
+        ORDER BY c.position, c.created_at, p.rowid LIMIT 1`,
     )
-    .all(workId);
-  if (!rows.length) return null;
-  const cutId = rows[0].cut_id;
-  const inCut = rows.filter((r) => r.cut_id === cutId);
-  if (inCut.some((r) => !PER_ITEM_PLATFORMS.includes(r.platform))) return { kind: "cut", cutId };
-  return { kind: "xhs", publishId: inCut[0].id };
+    .get(workId, excludeCutId, excludeCutId, ...PER_ITEM_PLATFORMS)?.cut_id;
 }
 
-async function sendNext({ workId, channel, binding, now, log }) {
-  const target = nextTarget(workId);
-  if (!target) return false;
-  const card = target.kind === "cut" ? renderConfirm(target.cutId, { now }) : renderXhs(target.publishId, { now });
+async function sendNext({ workId, channel, binding, now, log, excludeCutId = null }) {
+  const cutId = nextCut(workId, excludeCutId);
+  if (!cutId) return false;
+  const card = renderConfirm(cutId, { now });
   if (!card) return false;
   await channel.send({
     openId: binding.external_user_id,
     card,
-    idempotencyKey: `card:${target.kind}:${target.cutId ?? target.publishId}:${now}`.slice(0, 50),
+    idempotencyKey: `card:cut:${cutId}:${now}`.slice(0, 50),
   });
-  log(`[card] 发出下一张：${target.kind === "cut" ? `成片 ${target.cutId}` : `小红书 ${target.publishId}`}`);
+  log(`[card] 发出下一张：成片 ${cutId}`);
   return true;
 }
 
@@ -487,7 +449,7 @@ const cutOfPublish = (publishId) => open().prepare("SELECT cut_id, work_id FROM 
 function resultFor(cmd, res, args, cutTitle, now) {
   const r = res.result ?? {};
   if (cmd === "publish.skip") {
-    return { title: `${cutTitle} · 先不发`, lines: ["这支先不发。", "以后想发，到作品页再确认。"] };
+    return { title: `${cutTitle} · 先不发`, lines: [args.publishId ? "这条先不发。" : "这支先不发。", "以后想发，到作品页再确认。"] };
   }
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
@@ -495,7 +457,8 @@ function resultFor(cmd, res, args, cutTitle, now) {
     for (const a of r.approved ?? []) lines.push(`${platformLabel(a.platform)}　${immediate ? "现在发" : formatWhen(a.scheduledAt, now)}`);
     for (const x of r.removed ?? []) lines.push(`没带上：${x.reason}`);
     for (const x of r.blocked ?? []) lines.push(`没带上：${platformLabel(x.platform)} ${x.reason}（${x.nextStep}）`);
-    if (r.perItem?.length) lines.push("小红书要你单独确认，下一张卡片就是。");
+    for (const x of r.held ?? []) lines.push(`等确认：${x.reason}`);
+    if (r.perItem?.length) lines.push("TikTok 官方接口请到作品页填写设置并确认。");
     return { title: `${cutTitle} · 已确认`, lines };
   }
   const who = platformLabel(r.platform ?? "xiaohongshu");
@@ -563,7 +526,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   await updateCard(channel, evt, buildCardResult({ ...shown, groupName }), log);
   if (workId) {
     try {
-      await sendNext({ workId, channel, binding, now, log });
+      await sendNext({ workId, channel, binding, now, log, excludeCutId: args.cutId ?? null });
     } catch (err) {
       log(`[card] 下一张没发出去：${err.message}`);
       await updateCard(channel, evt, buildCardResult({ ...shown, lines: [...shown.lines, `下一张没发出来（${err.message}），到作品页继续确认。`], groupName }), log);
@@ -635,7 +598,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
 
   async function submitForm() {
   const cutId = args.cutId;
-  // 表单提交（publish.edit 带 cutId）：逐条把改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
+  // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
   const { batch } = loadCut(cutId);
   if (!batch.length) return gone(cutId);
   const form = evt.form_value ?? {};

@@ -94,11 +94,12 @@ test("ACC-v2-confirm-01 红线：到点但未确认的平台稿，跑一轮队�
   assert.ok(res.approved.every((a) => a.shifted && a.scheduledAt > Date.now()), "过期的建议时间顺延到将来");
   db().prepare("UPDATE run SET run_after = ? WHERE kind='publish'").run(Date.now() - 1);
   await runner().tick();
+  await runner().tick();
   assert.equal(callsFor(f.pub.tiktok), 1);
   assert.equal(callsFor(f.pub.bilibili), 1);
   assert.equal(stateOf(f.pub.tiktok), "published");
-  assert.equal(callsFor(f.pub.xiaohongshu), 0, "小红书没被整支确认带上，仍然不发");
-  assert.equal(stateOf(f.pub.xiaohongshu), "pending_confirm");
+  assert.equal(callsFor(f.pub.xiaohongshu), 1);
+  assert.equal(stateOf(f.pub.xiaohongshu), "published");
 });
 
 test("红线第二道防线：给待确认 / 先不发 / 已取消的平台稿手工排 run，处理器不调适配器并留事件", async () => {
@@ -144,23 +145,18 @@ test("重排 run 的旧路径不能把待确认推进队列：publish.retry、�
 
 // ---------------------------------------------------------------- ACC-v2-confirm-02
 
-test("ACC-v2-confirm-02：按成片确认，所有非小红书的待确认平台稿进队列；小红书不被带上", () => {
+test("ACC-v2-confirm-02：按成片确认，小红书和其他平台稿一起进队列", () => {
   const f = fixture();
   const res = h["publish.approve"]({ cutId: f.cutId });
-  assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok"]);
-  assert.deepEqual(res.perItem.map((x) => x.platform), ["xiaohongshu"], "回执里列出要逐条决定的小红书");
-  for (const p of ["tiktok", "bilibili"]) {
+  assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok", "xiaohongshu"]);
+  assert.deepEqual(res.perItem, []);
+  for (const p of PLATFORMS) {
     assert.equal(stateOf(f.pub[p]), "queued");
     const [run] = runsOf(f.pub[p]);
     assert.equal(run.state, "queued");
     assert.equal(run.run_after, store.getPublish(f.pub[p]).scheduled_at, "按建议时间发");
   }
-  assert.equal(stateOf(f.pub.xiaohongshu), "pending_confirm", "小红书不会被这次确认带上");
-  assert.equal(runsOf(f.pub.xiaohongshu).length, 0);
-
-  // 再按成片确认一次：只剩小红书，明确告诉人逐条决定，不假装确认成功。
-  assert.throws(() => h["publish.approve"]({ cutId: f.cutId }), /逐条决定/);
-  assert.equal(stateOf(f.pub.xiaohongshu), "pending_confirm");
+  assert.throws(() => h["publish.approve"]({ cutId: f.cutId }), /没有等确认的平台稿/);
 
   assert.throws(() => h["publish.approve"]({}), /二选一/);
   assert.throws(() => h["publish.approve"]({ cutId: f.cutId, publishId: f.pub.tiktok }), /二选一/);
@@ -173,7 +169,7 @@ test("ACC-v2-confirm-02：被移除账号的平台稿不会被确认进队列", 
   store.removeAccount(f.acc.bilibili); // 待确认不算「在队列里」，可以移除
   assert.throws(() => h["publish.approve"]({ publishId: f.pub.bilibili }), /已从账号组移除/);
   const res = h["publish.approve"]({ cutId: f.cutId });
-  assert.deepEqual(res.approved.map((a) => a.platform), ["tiktok"]);
+  assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["tiktok", "xiaohongshu"]);
   assert.deepEqual(res.removed.map((r) => r.platform), ["bilibili"], "不静默跳过");
   assert.equal(stateOf(f.pub.bilibili), "pending_confirm");
   assert.equal(runsOf(f.pub.bilibili).length, 0);
@@ -181,7 +177,7 @@ test("ACC-v2-confirm-02：被移除账号的平台稿不会被确认进队列", 
 
 // ---------------------------------------------------------------- ACC-v2-confirm-03
 
-test("ACC-v2-confirm-03：小红书「按建议时间发」——逐条确认，按建议时间排队", () => {
+test("ACC-v2-confirm-03：小红书单条确认仍可按建议时间排队", () => {
   const f = fixture();
   const at = store.getPublish(f.pub.xiaohongshu).scheduled_at;
   const res = h["publish.approve"]({ publishId: f.pub.xiaohongshu });
@@ -235,13 +231,10 @@ test("ACC-v2-confirm-03：这支先不发——整支跳过（含小红书）；
   await runner().tick();
   assert.equal(PLATFORMS.reduce((n, p) => n + callsFor(f.pub[p]), 0), 0);
 
-  // 以后再确认：整支确认带上非小红书，小红书仍逐条。
+  // 以后再确认：整支确认带上小红书。
   const again = h["publish.approve"]({ cutId: f.cutId });
-  assert.deepEqual(again.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok"]);
-  assert.deepEqual(again.perItem.map((x) => x.platform), ["xiaohongshu"]);
-  assert.equal(stateOf(f.pub.xiaohongshu), "skipped");
-  h["publish.manual"]({ publishId: f.pub.xiaohongshu });
-  assert.equal(stateOf(f.pub.xiaohongshu), "notify_pending");
+  assert.deepEqual(again.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok", "xiaohongshu"]);
+  assert.equal(stateOf(f.pub.xiaohongshu), "queued");
   assert.throws(() => h["publish.skip"]({ cutId: f.cutId }), /没有等确认的平台稿可以跳过/);
 });
 
@@ -341,7 +334,7 @@ test("ACC-v2-confirm-05：每个动作都是命令表里的命令，HTTP 路由�
   assert.deepEqual(matchRoute("POST", "/api/publishes/p1/edit"), { command: "publish.edit", params: { publishId: "p1" } });
   assert.deepEqual(matchRoute("POST", "/api/cuts/c1/skip"), { command: "publish.skip", params: { cutId: "c1" } });
 
-  // 真实 HTTP：改时间 → 按成片确认 → 小红书先不发，全部走命令表派生的路由。
+  // 真实 HTTP：改时间 → 按成片确认，全部走命令表派生的路由。
   const f = fixture();
   const daemon = await startDaemon({ runQueue: false, port: 0, socketPath: join(HOME, "vk-approve.sock"), handlers: { ...runHandlers, ...h } });
   const post = (path, body = {}) =>
@@ -354,10 +347,7 @@ test("ACC-v2-confirm-05：每个动作都是命令表里的命令，HTTP 路由�
     const approved = await post("/api/publishes/approve", { cutId: f.cutId });
     assert.equal(approved.status, 200);
     assert.equal(stateOf(f.pub.tiktok), "queued");
-    assert.equal(stateOf(f.pub.xiaohongshu), "pending_confirm");
-    const manual = await post(`/api/publishes/${f.pub.xiaohongshu}/manual`);
-    assert.equal(manual.status, 200);
-    assert.equal(stateOf(f.pub.xiaohongshu), "notify_pending");
+    assert.equal(stateOf(f.pub.xiaohongshu), "queued");
     const bad = await post(`/api/publishes/${f.pub.tiktok}/now`);
     assert.equal(bad.status, 400, "已确认的再点「现在发」给人话错误，不是 200");
   } finally {

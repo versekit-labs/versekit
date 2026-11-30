@@ -13,6 +13,7 @@
       { "tag": "markdown", "content": "**视频号**　{{sph_title}}\n<font color='grey'>{{sph_time}}</font>" },
       { "tag": "hr" },
       { "tag": "markdown", "content": "**B站**　{{bili_title}}\n<font color='grey'>{{bili_time}}</font>" },
+      { "tag": "markdown", "content": "**小红书**　{{xhs_title}}\n<font color='grey'>{{xhs_time}}</font>" },
       { "tag": "markdown", "content": "<font color='grey'>AI 生成的内容，每个平台都会按要求标注。确认之后才会排进发布；没确认的到时间也不会发。</font>" },
       {
         "tag": "button", "type": "primary", "width": "fill",

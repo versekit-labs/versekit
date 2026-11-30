@@ -141,7 +141,7 @@ test("ACC-v2-card-01 投递时已经没有待确认的：不发、不重试", as
   assert.equal((await deliverPending({ channel: ch, binding, now: f.T0 + 90e3 })).considered, 0, "已记为 skipped，不再每 5 秒重判");
 });
 
-test("ACC-v2-card-01 开始确认：一支一支发，上一支处理完才发下一支；小红书单独一张，排在这支成片之后", async () => {
+test("ACC-xhs-confirm-04 开始确认：小红书随成片确认，处理完才发下一支", async () => {
   const f = fixture();
   const ch = fakeChannel();
   const newWork = await deliverNewWork(f, ch);
@@ -156,24 +156,19 @@ test("ACC-v2-card-01 开始确认：一支一支发，上一支处理完才发�
   assert.equal(ch.sent().length, 2);
   await click(ch, first, "publish.approve", { messageId: "om_first" });
 
-  // 顺序：新作品卡片 → 第 1 支 → 新作品卡片收起 → 第 1 支更新成结果 → 第 1 支的小红书 → …
+  // 顺序：新作品卡片 → 第 1 支 → 新作品卡片收起 → 第 1 支更新成结果 → 第 2 支。
   const order = ch.log.map((e) => `${e.op}:${e.messageId}`);
   assert.deepEqual(order.slice(0, 5), ["send:om_1", "send:om_2", "update:om_new", "update:om_first", "send:om_3"]);
-  const xhs = ch.sent()[2].card;
-  assert.equal(xhs.header.title.content, "小红书，要你单独确认", "小红书排在下一支成片之前");
-  assert.equal(ch.sent().length, 3, "小红书没处理完，第 2 支还没发");
+  assert.match(text(first), /\*\*小红书\*\*/);
   assert.equal(stateOf(f.pubs["0:douyin"]), "queued");
-  assert.equal(stateOf(f.pubs["0:xiaohongshu"]), "pending_confirm", "小红书不会被按成片确认带上");
-
-  await click(ch, xhs, "publish.manual", { messageId: "om_xhs" });
-  assert.equal(stateOf(f.pubs["0:xiaohongshu"]), "notify_pending");
-  const second = ch.sent()[3].card;
+  assert.equal(stateOf(f.pubs["0:xiaohongshu"]), "queued");
+  const second = ch.sent()[2].card;
   assert.equal(second.header.title.content, "短片一 · 第 2 支，共 2 支");
-  assert.equal(ch.sent().length, 4);
+  assert.equal(ch.sent().length, 3);
 
   await click(ch, second, "publish.skip", { messageId: "om_second" });
   assert.ok(PLATFORMS.every((p) => stateOf(f.pubs[`1:${p}`]) === "skipped"), "先不发：整支（含小红书）都跳过");
-  assert.equal(ch.sent().length, 4, "没有更多了，不再发卡片");
+  assert.equal(ch.sent().length, 3, "没有更多了，不再发卡片");
 });
 
 test("ACC-v2-card-01 守护进程重启后点旧卡片：下一张从数据库推，不会重发已处理的", async () => {
@@ -182,8 +177,7 @@ test("ACC-v2-card-01 守护进程重启后点旧卡片：下一张从数据库�
   const newWork = await deliverNewWork(f, ch);
   await click(ch, newWork, "card.review");
   const first = ch.sent()[1].card;
-  store.approvePublishes({ cutId: f.cutIds[0] }); // 在电脑上先确认了
-  store.skipCut({ cutId: f.cutIds[0] }); // 小红书也先不发
+  store.skipCut({ cutId: f.cutIds[0] }); // 在电脑上先处理了
   await click(ch, first, "publish.skip", { messageId: "om_stale" });
   assert.equal(ch.sent().length, 3);
   assert.equal(ch.sent()[2].card.header.title.content, "短片一 · 第 2 支，共 2 支", "这支已经处理完了：不重发它，直接是下一支");
@@ -228,7 +222,7 @@ test("ACC-v2-card-02 确认卡片结构：schema 2.0、原地更新、每个平�
   assert.deepEqual(cols.map((c) => c.elements[0].behaviors[0].value.cmd), ["card.edit", "publish.skip"]);
 });
 
-test("ACC-v2-card-02 实际发出的确认卡片：行数 = 这支成片非小红书的平台稿数，标题用改过的", async () => {
+test("ACC-v2-card-02 实际发出的确认卡片：每条待确认平台稿一行，标题用改过的", async () => {
   const f = fixture();
   store.editPublish({ publishId: f.pubs["0:douyin"], title: "抖音专属标题" });
   db().prepare("UPDATE publish SET state='canceled' WHERE id = ?").run(f.pubs["0:bilibili"]);
@@ -236,9 +230,10 @@ test("ACC-v2-card-02 实际发出的确认卡片：行数 = 这支成片非小�
   await click(ch, await deliverNewWork(f, ch), "card.review");
   const card = ch.sent()[1].card;
   const rows = card.body.elements.filter((e) => e.tag === "markdown" && /^\*\*/.test(e.content));
-  assert.equal(rows.length, 1);
+  assert.equal(rows.length, 2);
   assert.match(rows[0].content, /\*\*抖音\*\*　抖音专属标题/);
-  assert.equal(card.body.elements.find((e) => e.tag === "button").text.content, "确认这 1 条，按时间发");
+  assert.match(rows[1].content, /\*\*小红书\*\*/);
+  assert.equal(card.body.elements.find((e) => e.tag === "button").text.content, "确认这 2 条，按时间发");
 });
 
 test("ACC-v2-card-02 改标题或时间：上一张卡片原地换成表单；取消在表单外面，表单里没有带回调的重置", async () => {
@@ -258,8 +253,8 @@ test("ACC-v2-card-02 改标题或时间：上一张卡片原地换成表单；�
   assert.equal(form.name, `edit_${f.cutIds[0]}`);
   assert.deepEqual(
     form.elements.filter((e) => e.tag === "input" || e.tag === "picker_datetime").map((e) => e.name),
-    ["title_douyin", "at_douyin", "title_bilibili", "at_bilibili"],
-    "表单只含非小红书的平台稿，控件名与设计稿一致",
+    ["title_douyin", "at_douyin", "title_bilibili", "at_bilibili", "title_xiaohongshu", "at_xiaohongshu"],
+    "表单包含小红书，控件名按平台派生",
   );
   const input = form.elements.find((e) => e.name === "title_douyin");
   assert.equal(input.max_length, 55);
@@ -333,35 +328,24 @@ test("ACC-v2-card-02 平台规则（#151）拒绝的改动：留在表单里，�
   assert.ok(ch.updates().at(-1).card.body.elements.some((e) => e.tag === "form"));
 });
 
-test("ACC-v2-card-02 小红书单独卡片：结构与按钮；点完原地更新成结果，按钮消失", async () => {
+test("ACC-xhs-confirm-04 只有小红书待确认时也用成片卡，点完原地更新且没有额外的卡片", async () => {
   const f = fixture();
   const ch = fakeChannel();
+  store.skipCut({ cutId: f.cutIds[0] });
+  for (const p of ["douyin", "bilibili"]) store.skipPublish({ publishId: f.pubs[`1:${p}`] });
   await click(ch, await deliverNewWork(f, ch), "card.review");
-  await click(ch, ch.sent()[1].card, "publish.skip", { messageId: "om_c1" }); // 先不发第 1 支，下一张是第 2 支
-  const second = ch.sent()[2].card;
+  const second = ch.sent()[1].card;
+  assert.equal(second.header.title.content, "短片一 · 第 2 支，共 2 支");
+  assert.match(text(second), /确认这 1 条，按时间发/);
+  assert.match(text(second), /\*\*小红书\*\*/);
   await click(ch, second, "publish.approve", { messageId: "om_c2" });
-  const xhs = ch.sent()[3].card;
-
-  assert.equal(xhs.schema, "2.0");
-  assert.equal(xhs.header.title.content, "小红书，要你单独确认");
-  assert.equal(xhs.header.subtitle.content, `${f.title} · 短片一`);
-  const info = xhs.body.elements[0].content;
-  assert.match(info, /^\*\*短片一\*\*\n<font color='grey'>zh 版本 · cards-v2-\d+-short\.mp4 · 建议 .*\d\d:\d\d 发 · 今天还能发 \d+ 条<\/font>\n<font color='grey'>没有正文<\/font>\n<font color='grey'>没有话题<\/font>$/);
-  const primary = xhs.body.elements.find((e) => e.tag === "button");
-  assert.equal(primary.type, "primary");
-  assert.match(primary.text.content, /\d\d:\d\d 发$/);
-  assert.equal(primary.behaviors[0].value.cmd, "publish.approve");
-  assert.deepEqual(primary.behaviors[0].value.args, { publishId: f.pubs["1:xiaohongshu"] });
-  const cols = xhs.body.elements.find((e) => e.tag === "column_set").columns;
-  assert.deepEqual(cols.map((c) => c.elements[0].text.content), ["现在发", "我自己发"]);
-  assert.deepEqual(cols.map((c) => c.elements[0].behaviors[0].value.cmd), ["publish.now", "publish.manual"]);
-
-  await click(ch, xhs, "publish.now", { messageId: "om_x" });
+  assert.equal(ch.sent().length, 2);
   const done = ch.updates().at(-1);
-  assert.equal(done.messageId, "om_x");
+  assert.equal(done.messageId, "om_c2");
   assert.equal(done.card.header.template, "grey");
   assert.equal(cards.callbackValues(done.card).length, 0, "按钮消失");
-  assert.match(text(done.card), /已排到现在发/);
+  assert.match(text(done.card), /已确认 1 条，按时间发/);
+  assert.doesNotMatch(text(done.card), /小红书要你单独确认/);
   assert.equal(stateOf(f.pubs["1:xiaohongshu"]), "queued");
 });
 
@@ -374,10 +358,10 @@ test("ACC-v2-card-02 点完原地更新成结果：确认 / 先不发都是灰�
   assert.equal(done.header.template, "grey");
   assert.equal(done.header.title.content, "长片 · 已确认");
   assert.equal(cards.callbackValues(done).length, 0);
-  assert.match(text(done), /已确认 2 条，按时间发/);
+  assert.match(text(done), /已确认 3 条，按时间发/);
   assert.match(text(done), /抖音/);
   assert.match(text(done), /B站/);
-  assert.match(text(done), /小红书要你单独确认/);
+  assert.match(text(done), /小红书/);
 });
 
 test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一次，不重复更新、不重复发下一张", async () => {
@@ -426,6 +410,7 @@ test("ACC-v2-card-02 命令执行失败（账号已移除）：确认卡片留�
   const first = ch.sent()[1].card;
   db().prepare("UPDATE publish SET state='failed' WHERE id = ?").run(f.pubs["0:douyin"]); // 在别处被改了状态
   db().prepare("UPDATE publish SET state='failed' WHERE id = ?").run(f.pubs["0:bilibili"]);
+  db().prepare("UPDATE publish SET state='failed' WHERE id = ?").run(f.pubs["0:xiaohongshu"]);
   const res = await click(ch, first, "publish.approve", { messageId: "om_c1" });
   assert.equal(res.ok, false);
   const shown = ch.updates().at(-1).card;
@@ -447,7 +432,7 @@ test("ACC-v2-card-03 账号组多于一个：每种卡片标题都带组名；�
   assert.equal(ch.updates().at(-1).card.header.title.content, "美食号 · 长片 · 改标题或时间");
   await click(ch, ch.updates().at(-1).card, "card.show", { messageId: "om_e" });
   await click(ch, ch.updates().at(-1).card, "publish.approve", { messageId: "om_e" });
-  assert.equal(ch.sent().at(-1).card.header.title.content, "美食号 · 小红书，要你单独确认");
+  assert.equal(ch.sent().at(-1).card.header.title.content, "美食号 · 短片一 · 第 2 支，共 2 支");
   assert.equal(ch.updates().at(-1).card.header.title.content, "美食号 · 长片 · 已确认");
 });
 
@@ -552,7 +537,7 @@ test("ACC-v3-time-06 飞书改单里有「什么时候发」：选现在发时�
   assert.equal(store.getPublish(f.pubs["0:douyin"]).scheduled_at, before);
   assert.equal(JSON.parse(store.getPublish(f.pubs["0:douyin"]).overrides_json).title, "现在发的新标题");
   const back = ch.updates().at(-1).card;
-  assert.match(text(back), /确认这 2 条，现在发/);
+  assert.match(text(back), /确认这 3 条，现在发/);
   assert.equal(cb(back, "publish.approve").args.when, "now");
   assert.doesNotMatch(text(back), /今天 \d\d:\d\d|明天 \d\d:\d\d/);
 
@@ -565,7 +550,7 @@ test("ACC-v3-time-05 确认卡片默认还是「按时间发」，approve 不带
   const ch = fakeChannel();
   await click(ch, await deliverNewWork(f, ch), "card.review");
   const confirm = ch.sent()[1].card;
-  assert.match(text(confirm), /确认这 2 条，按时间发/);
+  assert.match(text(confirm), /确认这 3 条，按时间发/);
   assert.equal(cb(confirm, "publish.approve").args.when, undefined);
 });
 

@@ -2,11 +2,11 @@
 //
 // #112 的根因就在这里：--phone / --code 不在「带值参数」表里，被解析成布尔 true，
 // 后面的手机号/验证码变成了位置参数，val("--phone") 永远是 undefined，命令直接报「要指定 --phone」。
-// 所以带值参数只在这一张表里登记，测试逐条钉住。
+// 带值参数集中在这一张表登记，并由测试覆盖。
 
 export const VALUE_FLAGS = new Set([
   "--to", "--name", "--handle", "--credential", "--title", "--schedule", "--visibility",
-  "--range", "--publish", "--platform", "--concurrency", "--port", "--actor", "--origin",
+  "--range", "--cut", "--publish", "--platform", "--concurrency", "--port", "--actor", "--origin",
   "--group", "--from", "--at",
   // 发布方案（#160）：账号列表带值，漏登记会静默退化成默认全组。
   "--accounts",

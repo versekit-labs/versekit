@@ -75,10 +75,14 @@ test("ACC-v2-cut-02 旧库升级：publish 的 UNIQUE 去掉，成片补齐，�
   );
   assert.ok(conn.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_publish_cut_account'").get());
   assert.ok(conn.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_publish_state'").get(), "原有索引不能丢");
+  assert.ok(conn.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_publish_work_account'").get());
 
   // 数据：行与 id 原样保留，下游引用没断。
   assert.deepEqual(conn.prepare("SELECT id FROM publish ORDER BY id").all().map((r) => r.id), ["p1", "p2", "p3"]);
   assert.equal(conn.prepare("SELECT state FROM publish WHERE id='p2'").get().state, "failed");
+  const { acked_at, skipped_individually } = conn.prepare("SELECT acked_at, skipped_individually FROM publish WHERE id='p2'").get();
+  assert.equal(acked_at, null);
+  assert.equal(skipped_individually, 0);
   assert.equal(count("SELECT COUNT(*) n FROM snapshot WHERE publish_id='p1'"), 1);
   assert.equal(count("SELECT COUNT(*) n FROM followup WHERE publish_id='p1'"), 1);
   assert.equal(conn.prepare("SELECT target_id FROM run WHERE id='r1'").get().target_id, "p3");

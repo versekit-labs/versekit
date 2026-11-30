@@ -18,7 +18,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Fills `/api/publishes/:publishId/retry` from the args, and returns what is left for body/query. */
 function buildPath(command, args) {
-  const route = ROUTES.find((r) => r.command === command);
+  const candidates = ROUTES.filter((r) => r.command === command);
+  const route = candidates.find((r) => r.names.every((name) => args[name] != null)) ?? candidates[0];
   if (!route) return null;
   let path = route.path;
   const rest = { ...args };

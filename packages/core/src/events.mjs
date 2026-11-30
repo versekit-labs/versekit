@@ -27,6 +27,7 @@ export const EVENTS = {
   "publish.needs_human": { severity: "warn", required: true, card: "publish" },
   "publish.needs_followup": { severity: "warn", required: true, card: "publish" },
   "publish.cover_not_set": { severity: "warn", required: false, internal: true },
+  "publish.acked": { severity: "info", required: false, internal: true },
   "publish.state_changed": { severity: "info", required: false, internal: true },
 
   // 点了「现在发 / 按时间发」却被平台规则挡住（最小间隔、每日上限、账号状态）：状态不变，只记一笔，

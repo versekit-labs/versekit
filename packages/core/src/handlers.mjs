@@ -271,28 +271,39 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
    */
   function missingFor(cutId, scopeGroupId = null) {
     const conn = open();
-    const cut = conn.prepare("SELECT id, title FROM cut WHERE id = ?").get(cutId);
+    const cut = conn.prepare("SELECT id, work_id FROM cut WHERE id = ?").get(cutId);
     if (!cut) return [];
-    const have = conn.prepare("SELECT p.account_id, p.state, a.group_id FROM publish p JOIN account a ON a.id = p.account_id WHERE p.cut_id = ?").all(cutId);
+    const workPublishes = conn.prepare("SELECT p.account_id, p.cut_id, p.state, a.group_id FROM publish p JOIN account a ON a.id = p.account_id WHERE p.work_id = ?").all(cut.work_id);
+    const have = workPublishes.filter((r) => r.cut_id === cutId);
     if (have.length && !have.some((r) => store.CONFIRMABLE_STATES.includes(r.state))) return [];
-    const version = conn.prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY rowid").all(cutId);
-    const v = version.find((x) => x.language === "zh") ?? version[0];
+    const haveAccounts = new Set(workPublishes.map((r) => r.account_id));
+    // v1 投递入库时已把清单 cuts[].language 写成版本语言，并把 cuts[].platforms 写进版本元数据。
+    const v = conn.prepare(
+      `SELECT asset_path, language,
+              CASE WHEN json_valid(meta_json) THEN CASE WHEN json_type(meta_json, '$.deliveryPlatforms') = 'array'
+                THEN json_extract(meta_json, '$.deliveryPlatforms') END END AS targets
+         FROM cut_version WHERE cut_id = ? ORDER BY rowid LIMIT 1`,
+    ).get(cutId);
     if (!v) return [];
+    const targetPlatforms = v.targets == null ? null : JSON.parse(v.targets);
+    const language = v.language === DEFAULT_LANGUAGE ? null : v.language;
     const groupIds = scopeGroupId ? [scopeGroupId] : [...new Set(have.map((r) => r.group_id).filter(Boolean))];
     const kind = assetSetOf(v.asset_path).kind;
     const now = Date.now();
     const out = [];
     for (const groupId of groupIds) {
-      const saved = store.getGroupPlan(groupId);
+      const saved = targetPlatforms ? null : store.getGroupPlan(groupId);
       let planRow = null;
       if (saved) {
-        planRow = planModel.matchRow(planModel.normalizeRows(saved), { kind, language: v.language });
+        planRow = planModel.matchRow(planModel.normalizeRows(saved), { kind, language });
         if (!planRow) continue;
       }
+      if (!targetPlatforms && !saved && !language) continue;
       const wanted = now + 60e3 + (planRow ? planRow.delayDays * 86400e3 : 0);
       for (const account of store.listAccounts({ groupId })) {
+        if (targetPlatforms && !targetPlatforms.includes(store.copyPlatformOf(account.platform))) continue;
         if (planRow && !planModel.rowCovers(planRow, account)) continue;
-        if (have.some((r) => r.account_id === account.id)) continue;
+        if (haveAccounts.has(account.id)) continue;
         const placed = placement(account, { kind, now, wanted });
         const name = platformLabel(account.platform);
         out.push({
@@ -322,8 +333,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const rows = publishId
       ? open().prepare("SELECT p.id, a.platform, a.handle FROM publish p JOIN account a ON a.id = p.account_id WHERE p.id = ?").all(publishId)
       : open()
-          .prepare("SELECT p.id, a.platform, a.handle FROM publish p JOIN account a ON a.id = p.account_id WHERE p.cut_id = ? AND p.state IN ('pending_confirm', 'skipped')")
-          .all(cutId);
+          .prepare("SELECT p.id, p.state, p.skipped_individually, a.platform, a.handle FROM publish p JOIN account a ON a.id = p.account_id WHERE p.cut_id = ? AND p.state IN ('pending_confirm', 'skipped')")
+          .all(cutId)
+          .filter((r) => store.isCutConfirmable(r) && !store.PER_ITEM_PLATFORMS.includes(r.platform));
     const problems = [];
     for (const r of rows) {
       const adapter = byPlatform.get(r.platform)?.adapter;
@@ -1324,7 +1336,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         created,
         skipped,
         rejected,
-        next: created.length ? `确认后才会发：vk publish approve --cut ${cut.id}（小红书逐条：vk publish approve --publish <id>）` : null,
+        next: created.length ? `确认后才会发：vk publish approve --cut ${cut.id}（TikTok 官方接口用 vk publish approve --publish <id>）` : null,
       };
     },
 
@@ -1423,16 +1435,26 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "approval.apply": ({ token, decision }) => applyApproval(token, decision, { actor: "cli" }),
 
-    "publish.retry": ({ publishId }) => {
+    "publish.retry": ({ publishId, again = false }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
       if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
       if (row.state === "queued") return { publishId, already: true, state: "queued" };
       if (!RETRYABLE_STATES.has(row.state)) fail(`当前状态 ${row.state} 不能重试`);
+      const coveredBy = again === true ? null : store.coveredByFor(row);
+      if (coveredBy) {
+        const timing = ["published", "published_limited"].includes(coveredBy.state) ? "发了" : "安排发布了";
+        const message = `这个作品在${platformLabel(row.platform)}已经用「${coveredBy.cutTitle}」${timing}；真要再发一条，加 --again`;
+        throw Object.assign(new Error(message), { code: "already_covered" });
+      }
       transitionPublish(publishId, "queued", { reason: "manual_retry" });
       queuePublish({ id: publishId, account_id: row.account_id });
       return { publishId, state: "queued" };
     },
+
+    "publish.drop": store.dropPublish,
+
+    "publish.ack": store.ackPublish,
 
     /**
      * private_then_public 的放行动作。v0.1 只改本地状态并留痕；适配器侧改可见性在
@@ -1482,7 +1504,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "publish.manual": ({ publishId }) => store.publishManual({ publishId }),
 
-    "publish.skip": ({ cutId }) => store.skipCut({ cutId }),
+    "publish.skip": store.skipPublish,
+
+    "publish.unskip": store.unskipPublish,
 
     "publish.edit": ({ publishId, title = null, at = null, privacy = null, comment = null, duet = null, stitch = null, caption = null, draft = null, body = null, tags = null }) => {
       // 时间要先过平台规则（每日上限、最小间隔）。状态不对、过去的时间等错误仍由 store 报，保持原来的措辞。

@@ -11,6 +11,8 @@ import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
 import { resolvePublishCopy, copyRowFields } from "./store.mjs";
+import { platformLabel } from "./cards.mjs";
+import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
 // 适配器取文案的入口：标题、正文、话题由 core 按平台稿解析（ACC-v2-copy-03），适配器不 JOIN work 表。
 export { resolvePublishCopy, copyRowFields };
@@ -263,13 +265,11 @@ export function applyTerminalFailure(publishId, err) {
  * 只处理**没有活 run** 的行：有活 run 时超时由 handler 的定时器负责，fallback 扫到同一行
  * 会跟正在返回的适配器抢状态（一个转 failed、一个转 published，白挨一次非法迁移）。
  */
-export function sweepStuckPublishes({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now() } = {}) {
-  const ms = Number(timeoutMs);
-  if (!Number.isFinite(ms) || ms <= 0) return { failed: [] };
-  const cutoff = now - ms;
-  const rows = open()
+function stuckPublishRows(ms, now) {
+  if (!Number.isFinite(ms) || ms <= 0) return [];
+  return open()
     .prepare(
-      `SELECT p.id, p.state FROM publish p
+      `SELECT p.id, p.state, p.updated_at, p.account_id, a.platform FROM publish p JOIN account a ON a.id = p.account_id
         WHERE p.state IN ('auto_running', 'draft_running')
           AND p.updated_at <= ?
           AND NOT EXISTS (
@@ -277,20 +277,41 @@ export function sweepStuckPublishes({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, no
              WHERE r.kind = 'publish' AND r.target_type = 'publish' AND r.target_id = p.id
                AND r.state = 'running' AND (r.lease_until IS NULL OR r.lease_until > ?))`,
     )
-    .all(cutoff, now);
+    .all(now - ms, now);
+}
 
+function failStuckPublishes(rows, ms, networkErrors = new Map()) {
   const minutes = Math.max(1, Math.round(ms / 60e3));
   const failed = [];
   for (const row of rows) {
     const stage = row.state === "draft_running" ? "草稿" : "自动发布";
+    const networkError = networkErrors.get(row.account_id);
+    const code = networkError ? "network_unreachable" : "timeout";
+    const message = networkError
+      ? `发布机连不上${platformLabel(row.platform)}：网络或代理断了（${networkError}）。网络恢复后再试一次`
+      : `${stage}超过 ${minutes} 分钟没有推进：适配器没有返回结果，已判超时；重试前先确认账号浏览器状态`;
     transitionPublish(row.id, "failed", {
-      reason: "timeout",
-      patch: {
-        error_code: "timeout",
-        error_message: `${stage}超过 ${minutes} 分钟没有推进：适配器没有返回结果，已判超时；重试前先确认账号浏览器状态`,
-      },
+      reason: code,
+      patch: { error_code: code, error_message: message },
     });
     failed.push(row.id);
   }
   return { failed };
+}
+
+export function sweepStuckPublishes({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now() } = {}) {
+  return failStuckPublishes(stuckPublishRows(Number(timeoutMs), now), Number(timeoutMs));
+}
+
+/** 守护进程判超时前先查一次每个账号已打开的 Chrome。 */
+export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now() } = {}) {
+  const ms = Number(timeoutMs);
+  const rows = stuckPublishRows(ms, now);
+  if (!rows.length) return { failed: [] };
+  const accounts = [...new Set(rows.map((r) => r.account_id))];
+  const errors = new Map(await Promise.all(accounts.map(async (id) => [id, await currentPageNetworkError(id)])));
+  // 等 CDP 的时候 run 可能恢复或发布已推进，只处理读到的同一批残留稿。
+  const initial = new Map(rows.map((r) => [r.id, r]));
+  const unchanged = stuckPublishRows(ms, now).filter((r) => initial.get(r.id)?.state === r.state && initial.get(r.id)?.updated_at === r.updated_at);
+  return failStuckPublishes(unchanged, ms, errors);
 }
