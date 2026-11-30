@@ -762,6 +762,14 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-problems-09] 看门狗判超时之前，如果账号浏览器当前页是网络错误页（`net::ERR_*`），就写 `error_code = network_unreachable`，人话「发布机连不上<平台>：网络或代理断了（<原始错误名>）。网络恢复后再试一次」。不是错误页，或者读不到当前页时，照旧写超时文案。用 fake-chrome 写测试，`ERR_PROXY_CONNECTION_FAILED` 和正常页各一条。
 - [ACC-problems-10] 不删记录：执行 `publish.drop` 前后，`publish`、`run`、`event` 三张表的行数不减少。仓库里没有任何删除平台稿的命令或接口。有测试。
 
+补充（同日，设计文档 §8）：确认页上可以只去掉一条，「补上」只列这支该发的平台。
+
+- [ACC-problems-11] `publish.skip` 接受 `publishId`：只把这一条从 `pending_confirm` 转为 `skipped`，同一支的其他稿不变；其他状态拒绝，`error_code = not_skippable`；`cutId` 和 `publishId` 都给或都不给时拒绝。`publish.unskip` 把 `skipped` 转回 `pending_confirm`，其他状态拒绝。CLI、HTTP 行为一致，有测试。
+- [ACC-problems-12] 确认面板上：每条待确认的平台稿行有「不发」，小红书块有「这条不发」。点了不弹框，这一行变灰并显示「不发 · 恢复」，底栏条数立刻减一；点「恢复」回到待确认，条数加回去。只剩一条时点「不发」，底栏显示「这支先不发」的完成状态。
+- [ACC-problems-13] `missingFor`：同一作品的其他成片已有这个账号的稿（任何状态）时，这支下面不列它。有测试：四支成片的作品，英文成片已有 TikTok、YouTube 待确认稿，中文横屏下面不出现 TikTok、YouTube 的「补上」。
+- [ACC-problems-14] `missingFor` 的语言按这个顺序取：清单里的 `cuts[].language` → 成片版本的语言 → 不判断，不再固定取中文版本。英文成片用英文那一行发布方案。有测试：英文成片只列英文方案里的账号。
+- [ACC-problems-15] 同一作品、同一账号在两支成片里都有待确认的稿时，两行都显示提醒「这个作品的<平台>在「<另一支成片>」里也有一条」，旁边带「这条不发」；底栏上方加一句「<平台>会发两条同一个作品」，确认按钮仍然可以点。不自动跳过任何一条。有测试。
+
 ### 插件：实测反馈修订（2026-11-29）
 
 设计依据：`docs/design/plugin/FEEDBACK-2026-11-29.md`（修订 `docs/design/plugin/DESIGN.md` 的 §A.4.1、§A.4.4、§A.4.5、§A.6，冲突时以它为准）。所有者 11-29 要求：插件实测反馈需要改的重新设计，交协调器安排。涉及命令、文件、设备的改动照旧带 ACC-arch-09。
