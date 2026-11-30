@@ -83,7 +83,7 @@ test("ACC-edit-02：旧定时稿领取后因正文带链接进入今天要处理
     const row = getPublishRow(publishId);
     assert.equal(row.state, "blocked");
     assert.equal(row.error_code, "copy_has_link");
-    assert.match(row.error_message, /小红书的正文里有链接（assurelane\.ai）.*删掉链接/);
+    assert.match(row.error_message, /^小红书不能放链接，只有 YouTube 可以（正文：assurelane\.ai）.*删掉链接/);
     const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").get(publishId);
     assert.deepEqual(JSON.parse(event.payload_json), { from: state, to: "blocked", reason: "copy_has_link" });
     assert.deepEqual(buildToday().problems.find((p) => p.publishId === publishId).error,

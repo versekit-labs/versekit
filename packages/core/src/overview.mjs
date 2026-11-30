@@ -595,7 +595,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     const platform = copyLabel(row.platform);
     const linkedFields = publishedLinks.map(({ field, matches }) => `${copyFieldLabel(field)}里有链接（${matches.join("、")}）`);
     const editError = linkedFields.length
-      ? { code: "copy_has_link", message: `${platform}已经发出，但${linkedFields.join("、")}。去${platform}里删掉。` }
+      ? { code: "copy_has_link", message: `${platform}不能放链接，只有 YouTube 可以。已发出的${linkedFields.join("、")}，去${platform}里删掉。` }
       : { code: "published_copy_changed", message: `已发出的和最新文案不一样，请在${platform}里编辑。` };
     const args = { publishId: row.id };
     return {

@@ -693,7 +693,7 @@ test("ACC-edit-06 已发的小红书外链进今天，确认已删除后消失�
   const [problem] = problems();
   assert.deepEqual(problems().map(({ publishId }) => publishId), [xhs]);
   assert.deepEqual(problem.publishedLinks.map(({ field, matches }) => ({ field, matches })), [{ field: "body", matches: ["assurelane.ai"] }]);
-  assert.match(problem.error.message, /小红书已经发出，但正文里有链接（assurelane.ai）。去小红书里删掉。/);
+  assert.match(problem.error.message, /^小红书不能放链接，只有 YouTube 可以。已发出的正文里有链接（assurelane\.ai）/);
   assert.deepEqual(problem.actions, [
     { label: "打开这条", url: "https://example.invalid/old" },
     { label: "我已改好", command: "publish.markEdited", args: { publishId: xhs } },
@@ -1289,30 +1289,40 @@ test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", a
   as(MAKER);
 });
 
-test("ACC-edit-03/04 入库回报保留平台稿，指出链接及回退字段，专属文案写全后无警告", async () => {
+test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提醒，修正后清零", async () => {
   as(PUBLISHER);
   const group = store.addGroup({ name: "文案检查组" });
   for (const platform of ["xiaohongshu", "youtube"]) store.addAccount({ platform, handle: `@${platform}-copy`, groupId: group.id });
   await publisher["relay.pull"]();
   as(MAKER);
-  const doc = multiCutDelivery("p_copy/1", group.name, ["小红书版", "YouTube版"]);
+  const doc = multiCutDelivery("p_copy/1", group.name, ["小红书版", "YouTube版", "超限版"]);
   const body = "正文原文链接 assurelane.ai，接着写完这段用来测试通用正文回退的内容。";
   Object.assign(doc.cuts[0], { platforms: ["xiaohongshu"], copy: { default: { body, tags: ["中转"] }, xiaohongshu: { title: "版一" } } });
   Object.assign(doc.cuts[1], { platforms: ["youtube"], copy: { default: { body } } });
+  Object.assign(doc.cuts[2], { platforms: ["xiaohongshu"], copy: { default: { title: "长".repeat(25) } } });
   const first = await deliver(doc);
-  assert.equal(first.summary.created.length, 2);
+  assert.equal(first.summary.created.length, 3);
   assert.deepEqual(first.summary.rejected, []);
-  assert.deepEqual(first.summary.problems.map(({ code, platform, field, matches }) => ({ code, platform, field, matches })), [{
-    code: "copy_has_link", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"],
-  }]);
+  assert.deepEqual(first.summary.problems.map(({ code, platform, field, matches, blocksConfirm }) => ({ code, platform, field, matches, blocksConfirm })), [
+    { code: "copy_has_link", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"], blocksConfirm: true },
+    { code: "copy_too_long", platform: "xiaohongshu", field: "title", matches: undefined, blocksConfirm: true },
+  ]);
+  assert.equal(first.confirmBlocked, 2);
+  assert.equal(first.summary.confirmBlocked, 2);
+  assert.match(first.message, /^能交，但有 2 条到了发布机也确认不了，先改再交更省事。/);
+  assert.match(first.summary.problems[0].reason, /^小红书不能放链接，只有 YouTube 可以.*assurelane\.ai/);
+  assert.doesNotMatch(JSON.stringify(first.summary), /官网/);
   assert.match(first.message, /小红书的文案要先删掉链接/);
   const warnings = first.summary.warnings;
   assert.deepEqual(warnings.map(({ code, cut, platform, fields, bodyPreview }) => ({ code, cut, platform, fields, bodyPreview })), [{
     code: "copy_fallback", cut: "小红书版", platform: "xiaohongshu", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
   }]);
+  assert.equal(warnings[0].blocksConfirm, false);
 
   Object.assign(doc.cuts[0].copy.xiaohongshu, { body: "小红书专属正文", tags: ["专属"] });
+  doc.cuts[2].copy.default.title = "短标题";
   const second = await deliver(doc);
+  assert.equal(second.confirmBlocked, 0);
   assert.deepEqual(second.summary.problems, []);
   assert.deepEqual(second.summary.warnings ?? [], []);
 });
@@ -1329,11 +1339,13 @@ test("ACC-confirm-fb-13 投递回报：3 个登录过期的账号、4 支成片�
   const row = await deliver(multiCutDelivery("p_fb13/1", "三号组", ["一", "二", "三", "四"]));
   const { summary } = row;
   assert.equal(summary.problems.length, 3, "同一个账号的同一个原因只出现一次");
+  assert.equal(summary.confirmBlocked, 3);
+  assert.ok(summary.problems.every(({ code, blocksConfirm }) => code === "account_expired" && blocksConfirm));
   assert.deepEqual(summary.problems.map((x) => x.cuts), [4, 4, 4], "带上涉及的成片数");
   assert.equal(summary.drafts.length, 12, "带问题的稿也在 drafts 里");
   assert.ok(summary.drafts.every((d) => d.blockers.length === 1));
   assert.deepEqual(summary.rejected, []);
-  assert.match(row.message, /^到了。.*0 条等你确认；小红书、TikTok、YouTube 要先在发布机重新登录，共 12 条。$/);
+  assert.match(row.message, /^能交，但有 3 条到了发布机也确认不了，先改再交更省事。到了。.*0 条等你确认；小红书、TikTok、YouTube 要先在发布机重新登录，共 12 条。$/);
 
   // 用户在发布机重新登录：不用重新交付，原来的平台稿就能确认。
   as(PUBLISHER);

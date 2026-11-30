@@ -180,7 +180,7 @@ test("ACC-confirm-fb-01/02：默认文案放进某平台超限：照常生成，
   assert.equal(r.rejected.length, 0);
   const view = () => store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "xiaohongshu");
   assert.equal(view().title, "x".repeat(25), "不自动截断");
-  assert.deepEqual(view().blockers, [{ code: "copy_too_long", field: "title", message: "标题 25 字，小红书最多 20 字", nextStep: "改短" }]);
+  assert.deepEqual(view().blockers, [{ code: "copy_too_long", field: "title", blocksConfirm: true, message: "标题 25 字，小红书最多 20 字", nextStep: "改短" }]);
   assert.deepEqual(store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "bilibili").blockers, []);
   store.editPublish({ publishId: view().id, title: "x".repeat(20) });
   assert.deepEqual(view().blockers, [], "标题改到 20 字以内后再读，blockers 为空");
@@ -201,7 +201,7 @@ test("ACC-edit-01：待确认的稿读取有效文案，拦小红书链接，允
   assert.equal(issue.code, "copy_has_link");
   assert.equal(issue.field, "body");
   assert.deepEqual(issue.matches, ["assurelane.ai"]);
-  assert.match(issue.message, /小红书的正文里有链接（assurelane\.ai）/);
+  assert.match(issue.message, /^小红书不能放链接，只有 YouTube 可以（正文：assurelane\.ai）$/);
   assert.equal(issue.nextStep, "删掉链接");
   assert.deepEqual(read("youtube").blockers, []);
   assert.throws(() => h["publish.approve"]({ publishId: redDraft.id }), { code: "publish_blocked", blockers: [issue] });

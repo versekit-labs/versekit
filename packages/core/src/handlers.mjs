@@ -18,7 +18,7 @@ import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
 import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
 import { createDeliveryHandlers, deliveryWorkPlan } from "./maker-handlers.mjs";
-import { checkWorkPlan, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
+import { checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
 import * as planModel from "./plan.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { setupStatus } from "./setup.mjs";
@@ -694,15 +694,17 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     };
     const withBlockers = drafts.flatMap((d) => d.blockers.map((b) => ({ ...b, cutId: d.cutId, platform: d.platform, accountId: d.accountId, account: d.account, handle: d.handle })));
     const problems = merge(withBlockers, (b) => JSON.stringify([b.accountId, b.code, b.field, b.matches]), (b) => ({
-      accountId: b.accountId, platform: b.platform, account: b.account, handle: b.handle, code: b.code, ...(b.field ? { field: b.field } : {}), reason: b.message, nextStep: b.nextStep,
+      accountId: b.accountId, platform: b.platform, account: b.account, handle: b.handle, code: b.code, blocksConfirm: b.blocksConfirm,
+      ...(b.field ? { field: b.field } : {}), reason: b.message, nextStep: b.nextStep,
       ...(b.matches ? { matches: b.matches } : {}),
     }));
+    const confirmBlocked = problems.filter(({ blocksConfirm }) => blocksConfirm).length;
     const rejectedMerged = merge(rejected, (r) => `${r.accountId}|${r.reason}`, (r) => ({ accountId: r.accountId, platform: r.platform, handle: r.handle, reason: r.reason }));
     const okCount = drafts.filter((d) => !d.blockers.length).length;
     const parts = store.blockedSentences(drafts.filter((d) => d.blockers.length));
     const delta = created.length || updated.length ? `新增 ${created.length} 条、更新 ${updated.length} 条，` : "";
-    const message = `到了。${delta}${okCount} 条等你确认${parts.length ? `；${parts.join("；")}` : ""}。`;
-    return { workId, drafts, created, updated, kept, problems, rejected: rejectedMerged, message };
+    const message = `${confirmBlockMessage(confirmBlocked)}到了。${delta}${okCount} 条等你确认${parts.length ? `；${parts.join("；")}` : ""}。`;
+    return { workId, drafts, created, updated, kept, problems, confirmBlocked, rejected: rejectedMerged, message };
   }
 
   function emitDeliveryFailure(id, { errorCode, reason, nextStep }, key = id) {

@@ -2,6 +2,8 @@
 
 从 `error.code`、`errorCode`、`rejected`、`problems`、`warnings` 或投递回报读取原因。说明哪一步、哪一期和下一步，保留已有投递号。对外用 Hifabu、发布机和投递号描述内部服务。
 
+`blocksConfirm: true` 表示发布机要先处理这条问题才能确认；`blocksConfirm: false` 表示提醒。同一个重新登录问题同时出现在 `problems` 和 `warnings` 时，只报告一次。
+
 | 信号 | 处理 |
 | --- | --- |
 | `runtime_required`、`cloud_login_required`、`relay_disabled` | 读 [setup.md](setup.md)。未开通时告诉用户开通后接着交，保留本次选择。 |
@@ -14,10 +16,11 @@
 | `account_needs_login` | 转述平台和账号显示名。可以照常提交，发布前需要在发布机重新登录对应账号。 |
 | `disk_low`、`quota_exceeded` | 说明可用空间和需要保留的空间（有则给出），请清理后预览。 |
 | `unreachable`、断网 | 已登记的任务由后台自动续传。给出当前进度和投递号。预览只有网络警告、素材校验仍通过时，可以登记，然后说明在排队。 |
-| 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，官网 hifabu.com。 |
+| 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，下载地址为 hifabu.com。 |
 | `hash_mismatch`、`source_unavailable`、`local_path_in_manifest`、`invalid_manifest` | 核对本次暂存文件、哈希和清单，修复后再预览。 |
 | `unknown_field` | 按消息逐一核对字段位置。删去这些字段，或更新插件后重新预览。 |
 | `copy_has_link` | 可以交付。该平台稿到发布机后要先删掉链接才能确认。按 [copy.md](copy.md) 转述命中的原文并建议在交付前修改。 |
+| `copy_too_long` | 说明哪支成片的平台稿超限和需要改短的字段，建议交付前修改。 |
 | `copy_fallback` | 按 [copy.md](copy.md) 核对回退字段，把回退来的完整正文念给用户确认。 |
 | 文案被拒绝 | 带上具体平台和字段，按 [copy.md](copy.md) 改短并先给用户看。 |
 
