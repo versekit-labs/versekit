@@ -1,18 +1,23 @@
 // 待确认平台稿的文案问题（结构化）：判的规则和 plan-rules.copyViolations 同一份限制表。
-import { COPY_LIMITS, copyPlatformOf } from "./plan-rules.mjs";
+import { COPY_LIMITS, copyLinkBlockers, copyPlatformOf } from "./plan-rules.mjs";
 
 const chars = (text) => [...String(text ?? "")].length;
 const tagText = (tags) => (tags ?? []).map((t) => `#${t}`).join(" ");
 
-/**
- * 超限问题（结构化，给「问题写在行上」用）：每项 { code: "copy_too_long", field, message, nextStep }。
- * message 带具体数字，如「标题 25 字，小红书最多 20 字」。判的规则和 copyViolations 同一份限制表。
- */
-export function copyBlockers(platform, copy) {
+/** TikTok 官方接口还允许人在确认时单独填写发布文案，这个字段也会提交给平台。 */
+export function publishCopyLinkBlockers(platform, copy, overridesJson) {
+  if (platform !== "tiktok-api") return copyLinkBlockers(platform, copy);
+  let caption;
+  try { caption = JSON.parse(overridesJson)?.caption; } catch { /* 旧稿的无效 JSON 不算发布文案 */ }
+  return copyLinkBlockers(platform, { ...copy, caption });
+}
+
+/** 文案问题（结构化，给「问题写在行上」用）。超限与 copyViolations 读同一份限制表。 */
+export function copyBlockers(platform, copy, overrides) {
+  const out = publishCopyLinkBlockers(platform, copy, overrides);
   const limit = COPY_LIMITS[copyPlatformOf(platform)];
-  if (!limit || limit.verified === false) return [];
+  if (!limit || limit.verified === false) return out;
   const { title = "", body = "", tags = [] } = copy ?? {};
-  const out = [];
   const add = (field, message) => out.push({ code: "copy_too_long", field, message, nextStep: "改短" });
   if (limit.title != null && chars(title) > limit.title) add("title", `标题 ${chars(title)} 字，${limit.label}最多 ${limit.title} 字`);
   if (limit.body != null && chars(body) > limit.body) add("body", `正文 ${chars(body)} 字，${limit.label}最多 ${limit.body} 字`);

@@ -18,7 +18,7 @@ import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
 import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
 import { createDeliveryHandlers, deliveryWorkPlan } from "./maker-handlers.mjs";
-import { checkWorkPlan, copyFor, copyViolations } from "./plan-rules.mjs";
+import { checkWorkPlan, copyFallbackWarning, copyFor, copyViolations } from "./plan-rules.mjs";
 import * as planModel from "./plan.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { setupStatus } from "./setup.mjs";
@@ -337,7 +337,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           .all(cutId)
           .filter((r) => store.isCutConfirmable(r) && !store.PER_ITEM_PLATFORMS.includes(r.platform));
     const problems = [];
+    const blockers = store.publishBlockers(rows.map(({ id }) => id));
     for (const r of rows) {
+      if (blockers[r.id]?.some(({ code }) => code === "copy_has_link")) continue;
       const adapter = byPlatform.get(r.platform)?.adapter;
       if (typeof adapter?.preflight !== "function") continue;
       try {
@@ -587,6 +589,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const pendingIds = [];
     const rejected = [];
     const cutReports = [];
+    const warnings = [];
     const routes = new Map(submitted?.map((route) => [route.id, route]));
     const cuts = work.cuts.filter((cut) => delivered.has(cut.id));
     const published = [];
@@ -594,6 +597,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     for (const cut of cuts) {
       const route = routes.get(cut.id);
       const r = handlers["plan.apply"]({ cutId: cut.id, group: group.id, fromRelay: true, targetPlatforms: route?.platforms });
+      const platforms = route?.platforms ?? [...new Set([...r.created, ...r.skipped, ...r.rejected]
+        .map((p) => p.platform).sort().map(store.copyPlatformOf))];
+      const version = open().prepare("SELECT meta_json FROM cut_version WHERE cut_id = ? AND language = ?").get(cut.id, r.language);
+      const copy = JSON.parse(version?.meta_json ?? "null")?.copy;
+      for (const platform of platforms) {
+        const warning = copyFallbackWarning(copy, platform);
+        if (warning) warnings.push({ ...warning, cut: cut.title, language: r.language });
+      }
       const pending = [...r.created, ...r.skipped].filter((p) => p.state === "pending_confirm");
       pendingIds.push(...pending.map((p) => p.publishId));
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
@@ -611,8 +622,6 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       }
       if (route) {
         // The three outcomes cover every account selected by the plan, including rejected drafts.
-        const platforms = route.platforms ?? [...new Set([...r.created, ...r.skipped, ...r.rejected]
-          .map((p) => p.platform).sort().map(store.copyPlatformOf))];
         cutReports.push({ title: cut.title, language: r.language,
           ...(platforms.length ? { platforms } : {}),
           pending: [...new Set(pending.map((p) => store.copyPlatformOf(p.platform)))],
@@ -643,6 +652,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     ].join("；");
     const summary = deliverySummary({ workId: work.id, drafts, created: created.map(entry), updated: updated.map(entry), kept: kept.map(entry), rejected });
     if (submitted) summary.cuts = cutReports;
+    if (warnings.length) summary.warnings = warnings;
     log(`[relay] 投递 ${id} 已入库为作品 ${work.id}，新增 ${created.length}、更新 ${updated.length}、保留 ${kept.length} 条平台稿`);
     return { workId: work.id, drafts: created.length, summary, ...(reason ? { reason } : {}) };
   }
@@ -662,8 +672,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       return [...map.values()].map(({ cutIds, ...rest }) => ({ ...rest, cuts: cutIds.size }));
     };
     const withBlockers = drafts.flatMap((d) => d.blockers.map((b) => ({ ...b, cutId: d.cutId, platform: d.platform, accountId: d.accountId, account: d.account, handle: d.handle })));
-    const problems = merge(withBlockers, (b) => `${b.accountId}|${b.code}|${b.field ?? ""}`, (b) => ({
+    const problems = merge(withBlockers, (b) => JSON.stringify([b.accountId, b.code, b.field, b.matches]), (b) => ({
       accountId: b.accountId, platform: b.platform, account: b.account, handle: b.handle, code: b.code, ...(b.field ? { field: b.field } : {}), reason: b.message, nextStep: b.nextStep,
+      ...(b.matches ? { matches: b.matches } : {}),
     }));
     const rejectedMerged = merge(rejected, (r) => `${r.accountId}|${r.reason}`, (r) => ({ accountId: r.accountId, platform: r.platform, handle: r.handle, reason: r.reason }));
     const okCount = drafts.filter((d) => !d.blockers.length).length;

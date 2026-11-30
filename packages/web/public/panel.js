@@ -147,6 +147,9 @@ window.VKPanel = function createPanel(state) {
   /** 一条平台稿的问题和动作：文案超限「改短」打开这个平台的编辑；账号问题到系统页的账号（ACC-confirm-fb-05）。 */
   const blockerHtml = (p) => (p.blockers ?? []).map((b) => {
     const text = `<span class="why">${esc(b.message)}</span>`;
+    if (b.code === "copy_has_link") {
+      return `${text} <button class="link" type="button" data-ed="fix-link" data-arg="${esc(p.id)}" data-field="${esc(b.field)}">改</button>`;
+    }
     if (b.code === "copy_too_long") {
       return p.platform === "tiktok-api" ? `${text} <span class="sub">在下面的说明里改短</span>`
         : `${text} <button class="link" type="button" data-ed="fix" data-arg="${esc(p.id)}" data-field="${esc(b.field ?? "title")}">${esc(b.nextStep)}</button>`;
@@ -290,8 +293,8 @@ window.VKPanel = function createPanel(state) {
     return out;
   }
 
-  function startEdit(work, cut, focusId) {
-    const rows = editableOf(cut);
+  function startEdit(work, cut, focusId, fixLink = false) {
+    const rows = cut.publishes.filter((p) => isEditable(p) || (fixLink && p.id === focusId && p.state === "pending_confirm"));
     if (!rows.length) return;
     const versions = cut.versions ?? [];
     const focus = focusId ? rows.find((p) => p.id === focusId) : null;
@@ -574,15 +577,24 @@ window.VKPanel = function createPanel(state) {
       document.querySelector(d.arg ? `[data-ed="open"][data-arg="${CSS.escape(d.arg)}"]` : '[data-edf="c"][data-f="title"]')?.focus();
       return;
     }
-    if (d.ed === "fix") {
-      // 「改短」：打开这个平台的编辑，焦点放在超限的字段；改好保存后重新读，这一行就恢复成正常行。
+    if (d.ed === "fix" || d.ed === "fix-link") {
+      // 文案问题打开命中的字段，TikTok 官方接口额外填写的文案在自己的表单里改。
+      const f = d.field || "title";
+      if (f === "caption") {
+        document.querySelector(`[data-tk="${CSS.escape(d.arg)}"] [data-tk-caption]`)?.focus();
+        return;
+      }
       const cur = ctx?.current();
       if (!cur?.cut) return;
       if (state.ed && dirtyCount(state.ed) && state.ed.cutId !== cur.cut.id) return void guard();
-      startEdit(cur.work, cur.cut, d.arg);
+      const fixLink = d.ed === "fix-link";
+      startEdit(cur.work, cur.cut, d.arg, fixLink);
       const e2 = state.ed;
-      const f = d.field || "title";
-      if (e2?.pubs.has(d.arg) && e2.pubs.get(d.arg).own[f] == null) e2.pubs.get(d.arg).own[f] = e2.common[e2.pubs.get(d.arg).p.versionId]?.[f] ?? "";
+      const entry = e2?.pubs.get(d.arg);
+      if (entry && entry.own[f] == null) {
+        const value = fixLink ? (f === "tags" ? tagStr(entry.p.tags) : entry.p[f]) : e2.common[entry.p.versionId]?.[f];
+        entry.own[f] = value ?? "";
+      }
       redraw();
       document.querySelector(`[data-edf="p"][data-id="${CSS.escape(d.arg)}"][data-f="${CSS.escape(f)}"]`)?.focus();
       return;

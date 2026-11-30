@@ -74,9 +74,9 @@ export function resolvePublishAsset(publishId) {
  * 交给适配器 publish() 的入参。只有这里组装，handler 与任何直接调适配器的地方都走它，
  * 入参形状才不会在几处各写一份。
  */
-export function publishInputFor(publishId, extra = {}) {
+export function publishInputFor(publishId, extra = {}, copy) {
   const { asset } = resolvePublishAsset(publishId);
-  return assertPublishInput({ ...extra, publishId, asset, copy: resolvePublishCopy(publishId) }, `publish ${publishId}`);
+  return assertPublishInput({ ...extra, publishId, asset, copy: copy ?? resolvePublishCopy(publishId) }, `publish ${publishId}`);
 }
 
 /** One row per capture; the caller supplies what it knows and `status` says how complete it is. */

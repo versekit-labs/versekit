@@ -940,7 +940,7 @@ function workView(work) {
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
         // 现算、不入库：文案超限、账号没登录或登录过期。空数组 = 可以确认（ACC-confirm-fb-02）。
-        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy }) : [],
+        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy, overrides: p.overrides_json }) : [],
         // 点过「现在发」却被平台规则挡住、至今仍挡着的：原因和最近能发的时间留在行上，刷新后还在（ACC-confirm-fb-08）。
         ...nowBlockField(p.id, p.state),
         };
@@ -1582,12 +1582,11 @@ export function missingPlatformSettings(row) {
 
 /**
  * 一条待确认平台稿现在不能确认的原因（ACC-confirm-fb-02）：每次读取时现算，不存库。
- * 每项 { code, message, nextStep }；code 有 copy_too_long（另带 field）、account_logged_out、account_expired、account_banned。
- * 账号登录了、文案改短了，下一次读就是空数组。
+ * 每项 { code, message, nextStep }，文案问题另带 field。问题解决后，下一次读就是空数组。
  */
-export function blockersFor({ platform, accountId = null, accountState, lastOkAt = null, copy }) {
+export function blockersFor({ platform, accountId = null, accountState, lastOkAt = null, copy, overrides }) {
   const name = platformName(platform);
-  const out = [...copyBlockers(platform, copy)];
+  const out = copyBlockers(platform, copy, overrides);
   if (accountState === "banned") out.push({ code: "account_banned", message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
   else if (accountState === "expired") {
     // 退出登录和从没登录过都会清掉 last_ok_at：这种叫「还没登录」，登录过又掉线的叫「登录过期」。
@@ -1611,7 +1610,7 @@ export function publishBlockers(ids) {
     .all(...ids);
   for (const r of rows) {
     const copy = effectiveCopy({ overrides: r.overrides_json, versionMeta: r.version_meta, workMeta: r.work_meta, cutTitle: r.cut_title, workTitle: r.work_title });
-    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy }) : [];
+    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy, overrides: r.overrides_json }) : [];
   }
   return out;
 }
@@ -1625,6 +1624,7 @@ export function blockedSentences(rows) {
   const kinds = [
     [(b) => b.code === "account_logged_out" || b.code === "account_expired", " 要先在发布机重新登录"],
     [(b) => b.code === "copy_too_long", "的文案要先改短"],
+    [(b) => b.code === "copy_has_link", "的文案要先删掉链接"],
     [(b) => b.code === "account_banned", "的账号被封禁，要先换号或申诉"],
   ];
   const out = [];

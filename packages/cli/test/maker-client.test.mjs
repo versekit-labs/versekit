@@ -859,6 +859,53 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     }
   });
 
+  await t.test("ACC-edit-03/04: both CLIs preview and deliver per-cut link problems and fallback warnings", async () => {
+    const pullTargeted = () => listDeliveries({
+      url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features: ["cut-targets"],
+      groupSnapshot: { ...snapshot, reportedAt: Date.now(), groups: [{ name: group, accounts: [
+        { platform: "xiaohongshu", name: "短片账号" }, { platform: "youtube", name: "英文账号" },
+      ] }] },
+    });
+    await pullTargeted();
+    const doc = JSON.parse(readFileSync(manifest, "utf8"));
+    const body = "消息来源 assurelane.ai。" + "这是用于测试文案回退预览长度的正文。".repeat(3);
+    const copy = { default: { body, tags: ["中转"] }, xiaohongshu: { title: "小红书标题" } };
+    const { video } = doc.cuts[0];
+    doc.cuts = [
+      { title: "英文版", language: "en", platforms: ["youtube"], video, copy },
+      { title: "小红书版", language: "zh", platforms: ["xiaohongshu"], video, copy },
+      { title: "小红书独立版", language: "zh", platforms: ["xiaohongshu"], video, copy: {
+        ...copy, xiaohongshu: { title: "完整文案", body: "独立正文", tags: ["独立话题"] },
+      } },
+    ];
+    const path = join(directory, "copy-checks.json");
+    writeFileSync(path, JSON.stringify(doc));
+    const args = ["work", "push", path];
+    const previewFull = await runFull(...args, "--dry-run", "--json");
+    assert.equal((await runMaker(...args, "--dry-run", "--json")).stdout, previewFull.stdout);
+    const preview = JSON.parse(previewFull.stdout);
+    const { problems, warnings } = preview;
+    assert.deepEqual(preview.rejected, []);
+    assert.deepEqual(problems.map(({ code, cut, platform, field, matches }) => ({ code, cut, platform, field, matches })), [{
+      code: "copy_has_link", cut: "小红书版", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"],
+    }]);
+    assert.match(problems[0].reason, /小红书.*正文.*assurelane\.ai/);
+    assert.deepEqual(warnings.map(({ code, cut, platform, fields, bodyPreview }) => ({ code, cut, platform, fields, bodyPreview })), [{
+      code: "copy_fallback", cut: "小红书版", platform: "xiaohongshu", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
+    }]);
+    const human = (await runMaker(...args, "--dry-run", "--human")).stdout;
+    assert.match(human, /删掉链接后才能确认/);
+    assert.match(human, /通用正文前 30 字/);
+
+    for (const run of [runFull, runMaker]) {
+      const submitted = JSON.parse((await run(...args, "--json")).stdout);
+      assert.deepEqual(submitted.problems, problems);
+      assert.deepEqual(submitted.warnings, warnings);
+      const queued = await eventually(async () => (await pullTargeted()).find(({ id }) => id === submitted.id));
+      assert.equal(queued.manifest.cuts[1].copy.default.body, body, "检测只报告原文");
+    }
+  });
+
   const envData = join(directory, "env-maker");
   const envManifest = join(directory, "env-manifest.json");
   const envDelivery = JSON.parse(readFileSync(manifest, "utf8"));
