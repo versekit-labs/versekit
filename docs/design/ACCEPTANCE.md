@@ -781,6 +781,29 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-xhs-confirm-05] 字面检查：`grep -rn "单独确认\|逐条" packages/web/public packages/core/src/notify.mjs packages/cli/src` 只剩 TikTok 官方接口相关的说法；`PER_ITEM_PLATFORMS` 里没有 `xiaohongshu`，或者这个常量已经删掉。
 - [ACC-xhs-confirm-06] 小红书 `handoff` 模式的账号按成片确认后，照旧进 `notify_pending`，零访问小红书域名（ACC-handoff-01 的测试照旧通过）。
 
+### 已发出的内容：挡链接、改了看得见、逐个平台自动改（2026-11-30）
+
+设计文档：`docs/design/plugin/EDIT-PUBLISHED-2026-11-30.md`。所有者规矩：只有 YouTube（和官网）可以放链接。分三步：E1 挡链接与回退提示，E2 已发出的改动看得见、手动改，E3 逐个平台开自动编辑（每个平台一单，附证据，真机待人工）。
+
+**E1**
+
+- [ACC-edit-01] core 里有平台能否放链接的表：`youtube`、`web` 可以，其余不可以。标题、正文、话题里出现 `http(s)://`、`www.` 或 §2.1 列出后缀的域名就算有链接。等确认的平台稿带 `blockers` 项 `copy_has_link`，人话写出平台、字段和命中的原文，不能确认；入库照常生成。测试：小红书正文含 `assurelane.ai` 时有这个阻断，YouTube 同样的正文没有；删掉链接后再读，阻断消失。
+- [ACC-edit-02] 已确认、还没发出的平台稿，在发布开始之前查链接，有链接就转为 `blocked`，`error_code = copy_has_link`，进「今天」的要处理。整个过程不启动浏览器，也不调平台接口。有测试（stub driver 调用计数为 0）。
+- [ACC-edit-03] 制作机的 `hifabu work push --dry-run` 和正式交付的预检，按每支成片要发的平台检查链接，列出平台、字段和命中的原文；不拦交付。完整版和小程序输出一致。测试：只发 YouTube 的成片正文带链接，不报；发小红书的成片正文带链接，报。
+- [ACC-edit-04] 回退提示：清单里 `copy.<平台>` 缺的字段回退到 `copy.default` 时，dry-run 和交付回报给出 warning `copy_fallback`，写出平台、回退的字段，以及正文前 30 字。测试：`copy.xiaohongshu` 只有 `title`，回报里有这一条；写全了就没有。技能的 `references` 写明看到这条要把正文念给用户确认。
+
+**E2**
+
+- [ACC-edit-05] 再交时，已发出的平台稿如果新的有效文案或封面和发出时的不一样，就记下 `pendingEdit`（只含不一样的字段），状态和已发出记录不变；回报的 `summary.publishedChanged` 列出成片、平台、账号、`url`、字段，以及 `how: "manual"`，`message` 单独写一句「……已经发出，这次改的……不会自动改到平台上，请在……里编辑」。一样时不出现。测试覆盖：只改正文、只换封面、没有改动，三种情况。
+- [ACC-edit-06] 不能放链接的平台上，已发出的文案里有链接时，进「今天」的要处理，带「打开这条」「我已改好」。测试：已发出的小红书稿正文带链接，出现在 `overview.problems` 里；点「我已改好」后消失。
+- [ACC-edit-07] 作品页：带 `pendingEdit` 的已发平台稿，显示按字段的新旧差异，以及「复制新文案」「打开这条」「我已在平台上改好」。`publish.markEdited` 把新文案写进发出时的文案记录、清掉 `pendingEdit`、留事件；`url` 和发布时间不变。这个命令在命令表里有，CLI 是 `hifabu publish mark-edited <publishId>`，HTTP 是 `POST /api/publishes/:publishId/mark-edited`。有测试。
+- [ACC-edit-08] 「今天」的要处理里，带 `pendingEdit` 的已发平台稿各有一条，可以点「我已在平台上改好」或「不改了」；「不改了」清掉 `pendingEdit`、留事件，不碰平台。
+
+**E3**（逐个平台开单，每单只开一个平台）
+
+- [ACC-edit-09] 适配器契约（`docs/adapter-contract.md`）加上可选的 `capabilities.edit.fields` 和 `edit({ publish, changes })`。core 只对声明了的平台、声明了的字段走自动编辑，其余字段和平台走 E2 的手动路径，界面上写明哪个字段要手动改、为什么。有测试（一个只声明 `title`、`body` 的 stub 适配器，换封面时这一项标为手动）。
+- [ACC-edit-10] 自动编辑要人先看差异再确认，确认后排进发布机队列，受出口位置暂停、账号登录状态、最小间隔的约束，不占每日上限。成功后写回文案记录、清掉 `pendingEdit`；失败时留 `error_code` 和人话，留在原处。每个平台开 `edit` 的 PR 要附上该平台可以编辑哪些字段的证据；验收只用 stub 或录制的页面，真机编辑一次列为「待人工」。第一单：YouTube（`videos.update`、`thumbnails.set`）。
+
 ### 插件：实测反馈修订（2026-11-29）
 
 设计依据：`docs/design/plugin/FEEDBACK-2026-11-29.md`（修订 `docs/design/plugin/DESIGN.md` 的 §A.4.1、§A.4.4、§A.4.5、§A.6，冲突时以它为准）。所有者 11-29 要求：插件实测反馈需要改的重新设计，交协调器安排。涉及命令、文件、设备的改动照旧带 ACC-arch-09。
