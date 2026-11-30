@@ -844,8 +844,8 @@
     const s = ui.fsPaused && f.state === "qr" && !f.create?.running ? "none" : f.state;
     const link = `<div class="cmd"><a class="link" href="feishu.html">看飞书卡片长什么样</a></div>`;
     const busy = ui.fsBusy ? " disabled" : "";
-    // 扫码建机器人那一步失败后回到「还没接」：把原因留在页面上（二维码已收起，只剩「接飞书」重新来）。
-    const noteText = ui.fsNote || (s === "none" && f.create?.error ? `没接成：${f.create.error}` : "");
+    // 重连失败后可能回到已配对状态，仍要显示这次扫码的原因。
+    const noteText = ui.fsNote || (s !== "qr" && f.create?.error ? `没接成：${f.create.error}` : "");
     const note = noteText ? `<div class="note bad" role="alert" style="margin-bottom:12px">${esc(noteText)}</div>` : "";
     if (ui.fsComponent) return head + `<div class="subin wait">${installStep("lark-cli", "feishu")}</div>` + link;
     if (s === "missing") {
