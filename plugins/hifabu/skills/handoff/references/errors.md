@@ -1,6 +1,6 @@
 # 失败和警告
 
-从 `error.code`、`errorCode`、预览的 `rejected`、`warnings` 或投递回报读取原因。说明哪一步、哪一期和下一步，保留已有投递号。对外用 Hifabu、发布机和投递号描述内部服务。
+从 `error.code`、`errorCode`、`rejected`、`problems`、`warnings` 或投递回报读取原因。说明哪一步、哪一期和下一步，保留已有投递号。对外用 Hifabu、发布机和投递号描述内部服务。
 
 | 信号 | 处理 |
 | --- | --- |
@@ -17,6 +17,8 @@
 | 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，官网 hifabu.com。 |
 | `hash_mismatch`、`source_unavailable`、`local_path_in_manifest`、`invalid_manifest` | 核对本次暂存文件、哈希和清单，修复后再预览。 |
 | `unknown_field` | 按消息逐一核对字段位置。删去这些字段，或更新插件后重新预览。 |
+| `copy_has_link` | 可以交付。该平台稿到发布机后要先删掉链接才能确认。按 [copy.md](copy.md) 转述命中的原文并建议在交付前修改。 |
+| `copy_fallback` | 按 [copy.md](copy.md) 核对回退字段，把回退来的完整正文念给用户确认。 |
 | 文案被拒绝 | 带上具体平台和字段，按 [copy.md](copy.md) 改短并先给用户看。 |
 
 预览估计时间较长时一并报告文件大小和 ETA。遇到其他错误时用已返回的人话原因和下一步。

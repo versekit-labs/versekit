@@ -970,7 +970,7 @@ test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时�
     assert.deepEqual({ blobs: cloudBlobs(), deliveries: cloudDeliveries(), config: readConfig() }, before);
     assert.ok(wireCalls.every(([method]) => method === "GET"));
     assert.deepEqual(wireCalls.map(([, path]) => path).sort(), [
-      "/v1/ping?details=1", `/v1/blobs/${sha(Buffer.alloc(1_300_000, 7))}/status`, `/v1/blobs/${sha("preview-cover")}/status`,
+      "/v1/ping?details=1", "/v1/group-snapshot", `/v1/blobs/${sha(Buffer.alloc(1_300_000, 7))}/status`, `/v1/blobs/${sha("preview-cover")}/status`,
     ].flatMap((path) => Array(3).fill(path)).sort());
     assert.equal(store.listWorks().length, 0);
     const listing = JSON.parse(await cli("delivery", "list"));
@@ -1071,6 +1071,34 @@ async function deliver(manifest) {
   as(MAKER);
   return maker["delivery.show"]({ id: pushed.id });
 }
+
+test("ACC-edit-03/04 入库回报保留平台稿，指出链接及回退字段，专属文案写全后无警告", async () => {
+  as(PUBLISHER);
+  const group = store.addGroup({ name: "文案检查组" });
+  for (const platform of ["xiaohongshu", "youtube"]) store.addAccount({ platform, handle: `@${platform}-copy`, groupId: group.id });
+  await publisher["relay.pull"]();
+  as(MAKER);
+  const doc = multiCutDelivery("p_copy/1", group.name, ["小红书版", "YouTube版"]);
+  const body = "正文原文链接 assurelane.ai，接着写完这段用来测试通用正文回退的内容。";
+  Object.assign(doc.cuts[0], { platforms: ["xiaohongshu"], copy: { default: { body, tags: ["中转"] }, xiaohongshu: { title: "版一" } } });
+  Object.assign(doc.cuts[1], { platforms: ["youtube"], copy: { default: { body } } });
+  const first = await deliver(doc);
+  assert.equal(first.summary.created.length, 2);
+  assert.deepEqual(first.summary.rejected, []);
+  assert.deepEqual(first.summary.problems.map(({ code, platform, field, matches }) => ({ code, platform, field, matches })), [{
+    code: "copy_has_link", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"],
+  }]);
+  assert.match(first.message, /小红书的文案要先删掉链接/);
+  const warnings = first.summary.warnings;
+  assert.deepEqual(warnings.map(({ code, cut, platform, fields, bodyPreview }) => ({ code, cut, platform, fields, bodyPreview })), [{
+    code: "copy_fallback", cut: "小红书版", platform: "xiaohongshu", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
+  }]);
+
+  Object.assign(doc.cuts[0].copy.xiaohongshu, { body: "小红书专属正文", tags: ["专属"] });
+  const second = await deliver(doc);
+  assert.deepEqual(second.summary.problems, []);
+  assert.deepEqual(second.summary.warnings ?? [], []);
+});
 
 test("ACC-confirm-fb-13 投递回报：3 个登录过期的账号、4 支成片，问题按「账号 + 原因」合并成 3 项，登录后不用重交就能确认", async () => {
   as(PUBLISHER);

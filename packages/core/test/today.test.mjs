@@ -370,3 +370,42 @@ test("ACC-douyin-04 共用面板与今天页把草稿说成「去手机上发」
   assert.match(todaySrc, /progressText\(work\)/);
   assert.ok(panel.draftsOf(work).length === 1);
 });
+
+test("ACC-edit-01 文案有链接的「改」打开编辑并聚焦命中的字段", () => {
+  const source = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
+  for (const [platform, field] of [["xiaohongshu", "title"], ["xiaohongshu", "body"], ["tiktok-api", "tags"]]) {
+    const clicks = [];
+    let html = "";
+    let focused;
+    const win = { VK: { request: async () => ({}), media: () => "/media/v1", parseTags: () => [] }, addEventListener() {} };
+    const doc = {
+      addEventListener(type, fn) { if (type === "click") clicks.push(fn); },
+      querySelectorAll: () => [],
+      querySelector(selector) {
+        if (!selector.startsWith('[data-edf="p"]') || !html.includes(`data-f="${field}"`)) return null;
+        return { focus() { focused = selector; } };
+      },
+      documentElement: {},
+    };
+    vm.runInNewContext(source, { window: win, document: doc, MutationObserver: class { observe() {} }, CSS: { escape: (text) => text } });
+    const panel = win.VKPanel({ opened: new Set(), ver: new Map(), mode: new Map() });
+    const publish = {
+      id: "p_link", platform, title: "参见 assurelane.ai", body: "更多见 assurelane.ai", tags: ["assurelane.ai"],
+      versionId: "v1", state: "pending_confirm",
+      blockers: [{ code: "copy_has_link", field, message: "文案里有链接（assurelane.ai）", nextStep: "删掉链接" }],
+    };
+    const cut = { id: "c1", title: "成片", versions: [{ id: "v1", generic: {} }], publishes: [publish] };
+    const work = { id: "w1", title: "作品", cuts: [cut] };
+    const render = () => { html = panel.confirmPanel(work, cut); };
+    panel.bind({ current: () => ({ work, cut }), render });
+    render();
+    const button = /data-ed="([^"]+)" data-arg="(p_link)" data-field="([^"]+)">改<\/button>/.exec(html);
+    assert.ok(button);
+    const [, ed, arg, clickedField] = button;
+    assert.equal(clickedField, field);
+    for (const click of clicks) click({ target: { closest: (sel) => sel === "[data-ed]" ? { dataset: { ed, arg, field: clickedField } } : null } });
+    assert.match(html, /aria-label="改内容"/);
+    assert.match(html, /assurelane\.ai/);
+    assert.equal(focused, `[data-edf="p"][data-id="p_link"][data-f="${field}"]`);
+  }
+});

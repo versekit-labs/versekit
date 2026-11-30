@@ -3,7 +3,7 @@ import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
 import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
-import { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations } from "./plan-rules.mjs";
+import { checkWorkPlan, COPY_LIMITS, copyFallbackWarning, copyFor, copyLinkBlockers, copyPlatformOf, copyViolations } from "./plan-rules.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
@@ -73,8 +73,9 @@ export function formatWorkPush(data) {
     }
     for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在中转" : "需上传"}`);
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
-    for (const warning of data.warnings) lines.push(warning.message);
   } else if (data.warning) lines.push(data.warning.message);
+  for (const problem of data.problems ?? []) lines.push(`  ${problem.cut}：${problem.reason}。${problem.nextStep}后才能确认。`);
+  for (const warning of data.warnings ?? []) lines.push(warning.cut ? `  ${warning.cut}：${warning.message}` : warning.message);
   return lines;
 }
 
@@ -95,6 +96,7 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
       lines.push("    这支要发的平台都已经确认或发出了");
     }
   }
+  for (const warning of summary?.warnings ?? []) lines.push(`  ${warning.cut}：${warning.message}`);
   return lines;
 }
 
@@ -225,21 +227,41 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       });
       if (explicit) target = await checkCutTargets(cfg, raw, details);
       if (deliveryV1 && details && (explicit || dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
+      // 旧清单和后台交付也尽量用快照判去向，预检本身不阻断已有的交付路径。
+      const copyTarget = target ?? (details && (!deliveryV1 || (!explicit && !dryRun && uploadQueue?.background))
+        ? await getDeliveryTargetGroup(probe, groupName).catch(() => null)
+        : null);
+      const targetPlatforms = target ? [...new Set(target.accounts.map(({ platform }) => platform))] : undefined;
+      const copyPlatforms = copyTarget ? [...new Set(copyTarget.accounts.map(({ platform }) => platform))] : undefined;
+      const problems = [];
+      const copyWarnings = [];
+      const previewCuts = checked.plan.map((cut) => {
+        const version = cut.versions.find((v) => v.language === "zh") ?? cut.versions[0];
+        const { copy: entries, deliveryPlatforms } = version.meta ?? {};
+        const context = { cut: cut.title, language: version.language };
+        for (const platform of deliveryPlatforms ?? copyPlatforms ?? Object.keys(entries ?? {}).filter((key) => key !== "default")) {
+          const copy = copyFor(entries, platform);
+          for (const { message, ...issue } of copyLinkBlockers(platform, { ...copy, title: copy.title ?? cut.title })) {
+            problems.push({ ...context, platform, ...issue, reason: message });
+          }
+          const warning = copyFallbackWarning(entries, platform);
+          if (warning) copyWarnings.push({ ...context, ...warning });
+        }
+        const platforms = deliveryPlatforms ?? targetPlatforms;
+        if (dryRun) {
+          for (const platform of platforms ?? Object.keys(COPY_LIMITS)) {
+            const copy = copyFor(entries, platform);
+            const bad = copyViolations(platform, { ...copy, title: copy.title ?? cut.title });
+            if (bad.length) onCopyViolation({ ...context, platform, reason: bad.join("；") });
+          }
+        }
+        return { title: cut.title, language: version.language, platforms: platforms ?? null };
+      });
+      const copyNotes = problems.length ? { problems } : {};
+      const deliveryNotes = { ...copyNotes, ...(copyWarnings.length ? { warnings: copyWarnings } : {}) };
       const { result, transfer, warning: transferWarning } = await estimateTransfer(probe, unique, details);
       if (transferWarning) warnings.push(transferWarning);
       if (dryRun) {
-        // 有快照时只报告目标组的平台；旧清单继续按全部平台预检。
-        const targetPlatforms = target ? [...new Set(target.accounts.map(({ platform }) => platform))] : undefined;
-        const previewCuts = checked.plan.map((cut) => {
-          const version = cut.versions.find((v) => v.language === "zh") ?? cut.versions[0];
-          const platforms = version.meta?.deliveryPlatforms ?? targetPlatforms;
-          for (const platform of platforms ?? Object.keys(COPY_LIMITS)) {
-            const copy = copyFor(version.meta?.copy, platform);
-            const bad = copyViolations(platform, { ...copy, title: copy.title ?? cut.title });
-            if (bad.length) onCopyViolation({ platform, cut: cut.title, language: version.language, reason: bad.join("；") });
-          }
-          return { title: cut.title, language: version.language, platforms: platforms ?? null };
-        });
         for (const { platform, name, state } of target?.accounts ?? []) {
           if (state !== "needs_login" || !previewCuts.some((cut) => cut.platforms?.includes(platform))) continue;
           const message = `${COPY_LIMITS[platform]?.label ?? platform}「${name}」需要重新登录。稿子会照常生成，发布前请先在发布机重新登录。`;
@@ -253,7 +275,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         }
         return {
           dryRun: true, group: groupName, title: checked.t, ...result, transfer,
-          freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected, warnings,
+          freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected,
+          ...copyNotes, warnings: [...warnings, ...copyWarnings],
           ...(deliveryV1 ? { cuts: previewCuts } : {}),
         };
       }
@@ -269,7 +292,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         uploadBytesPerSecond: BASELINE_TRANSFER.uploadBytesPerSecond };
       const needsUpload = result.files.some(({ upload }) => upload);
       const submitted = (delivery) => ({
-        id: delivery.id, state: delivery.state, group: groupName, ...result,
+        id: delivery.id, state: delivery.state, group: groupName, ...result, ...deliveryNotes,
         message: `${needsUpload ? "已上传到中转" : "已提交清单到中转"}，投递 ${delivery.id}，等发布机拉取（发布机上之后一律待确认，不会自动发）`,
         ...(warnings.length ? { warning: warnings[0] } : {}),
       });
@@ -282,7 +305,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           ? `已排队，投递 ${job.id}。下次交付会继续${needsUpload ? "上传" : "提交清单"}。`
           : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。`;
         const warning = warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
-        return { id: job.id, state: "pending", group: groupName, ...result, message, ...(warning ? { warning } : {}) };
+        return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes, message, ...(warning ? { warning } : {}) };
       }
       log(needsUpload ? `[relay] 上传文件并提交清单到中转…` : `[relay] 提交清单到中转…`);
       uploading.set(id, upload);

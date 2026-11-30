@@ -21,6 +21,7 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { applyTerminalFailure, sweepStuckPublishes, getPublishRow } = await import("../src/publish-flow.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
+const { buildToday } = await import("../src/overview.mjs");
 const { publishTimeoutMs, DEFAULT_PUBLISH_TIMEOUT_MS } = await import("../src/config.mjs");
 
 const db = () => core.open();
@@ -63,6 +64,33 @@ const adapterThatNeverReturns = (hooks = {}) => [
     },
   },
 ];
+
+test("ACC-edit-02：旧定时稿领取后因正文带链接进入今天要处理，不启动 driver 或调用平台", async () => {
+  const driver = { launches: 0, requests: 0 };
+  const adapters = adapterThatNeverReturns();
+  adapters[0].adapter.publish = async () => {
+    driver.launches++;
+    driver.requests++;
+    throw new Error("不可执行");
+  };
+  const runner = createRunner({ handlers: buildHandlers(adapters), log: () => {} });
+  for (const state of ["queued", "auto_running", "draft_running"]) {
+    const { publishId, accountId } = seed({ state });
+    db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ body: "介绍：assurelane.ai" }), publishId);
+    core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
+    await runner.tick();
+
+    const row = getPublishRow(publishId);
+    assert.equal(row.state, "blocked");
+    assert.equal(row.error_code, "copy_has_link");
+    assert.match(row.error_message, /小红书的正文里有链接（assurelane\.ai）.*删掉链接/);
+    const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").get(publishId);
+    assert.deepEqual(JSON.parse(event.payload_json), { from: state, to: "blocked", reason: "copy_has_link" });
+    assert.deepEqual(buildToday().problems.find((p) => p.publishId === publishId).error,
+      { code: "copy_has_link", message: row.error_message });
+  }
+  assert.deepEqual(driver, { launches: 0, requests: 0 });
+});
 
 // ---------------------------------------------------------------- ACC-publish-05
 
