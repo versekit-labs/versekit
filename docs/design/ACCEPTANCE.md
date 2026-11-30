@@ -798,7 +798,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-plugin-fb-06] 接口加字段：`schemas/delivery-v1.json` 和 `docs/delivery-interface.md` 加上可选的 `cuts[].language`、`cuts[].platforms`（平台键枚举，至少一项，不重复）。一期有多支成片时每支必须有互不相同的 `title`。测试用 schema 校验本文 §1.2 的示例通过；`platforms` 为空数组、有重复、有不认识的平台名、多支成片缺 `title` 或重名，各自被拒。`schema` 仍是 `hifabu.delivery/1`，不用这两个字段的旧清单行为不变。
 - [ACC-plugin-fb-07] 预览只查要发的平台：写了 `platforms` 的成片，`hifabu work push --dry-run` 只按这几个平台检查文案限制。测试：英文成片标题 72 字、`platforms: ["youtube"]`，组里有小红书账号，预览不报小红书标题超长；去掉 `platforms` 后照旧报。预览的 `--json` 结果里每支成片带 `language` 和 `platforms`。完整版和小程序输出一致。
 - [ACC-plugin-fb-08] 组里没有的平台在上传前拦住：`platforms` 里有目标组没有账号的平台时，预览和正式交付都失败，`error.code` 为 `platform_not_in_group`，消息写明是哪支成片、哪个平台、组里现在有哪些平台，不上传任何文件。
-- [ACC-plugin-fb-09] 发布机按去向生成平台稿：入库时，写了 `platforms` 的成片只给组里这些平台的账号生成平台稿，这个组的发布方案对这支成片不生效；没写的成片照旧按发布方案。写了 `cuts[].language` 的成片按这个语言入库。平台稿一律待确认。测试：一期四支成片各写不同的 `platforms`，入库后每支的平台稿正好是它写的那几个平台，没有多出来的。回报里按成片列出生成了哪些平台的稿，制作机 `hifabu delivery show` 看得到。
+- [ACC-plugin-fb-09] 发布机按去向生成平台稿：入库时，写了 `platforms` 的成片只给组里这些平台的账号生成平台稿，这个组的发布方案对这支成片不生效；没写的成片照旧按发布方案。写了 `cuts[].language` 的成片按这个语言入库。平台稿一律待确认。测试：一期四支成片各写不同的 `platforms`，入库后每支的平台稿正好是它写的那几个平台，没有多出来的。回报里按成片列出这支要发的平台（`platforms`）和这次交完还在等确认的平台（`pending`，见 ACC-plugin-fb-19），制作机 `hifabu delivery show` 看得到。
 - [ACC-plugin-fb-10] 再交时去向变了：同一个 `work.key` 再交，某支成片的 `platforms` 变了，还没确认的平台稿按新去向增删；已确认排期的和已发布的平台稿内容和状态都不变，回报里写明哪些没动。
 - [ACC-plugin-fb-11] 旧发布机挡在上传前：发布机每次来取时声明 `features: ["cut-targets"]`，中转记录，`GET /v1/ping` 和账号组快照里读得到。清单用了 `cuts[].platforms` 或 `cuts[].language`，而发布机没有声明（含从没上报过）时，预览和正式交付都失败，`error.code` 为 `publisher_outdated`，消息让用户到发布机上更新 Hifabu，不上传任何文件。中转在 `ping` 里声明自己的能力；中转没有声明 `cut-targets` 时，错误码改为 `service_outdated`，消息说服务端还没更新完、稍后再试，不让用户去更新发布机。清单没用这两个字段时不受影响。技能的 `errors.md` 写明 `publisher_outdated` 和 `service_outdated` 各怎么处理。
 - [ACC-plugin-fb-12] 项目约定记住每一版的去向：`.hifabu/project.json` 支持可选的 `variants[{name, match, language?, platforms?}]`，里面只有平台名，没有账号组、账号和令牌。离线评测用一个每期四版的假项目：第一次交付时，版本和去向与项目约定在同一次确认里给出，总提问不超过 2 个；确认后写入；清单里四支成片各带对应的 `title`、`language`、`platforms`；回复里有「哪一版 → 哪些平台」的对照。第二次交付 0 个提问。没有 `variants` 的三个旧假项目（ACC-plugin-v2-03）评测结果不变。
@@ -814,6 +814,8 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 - [ACC-plugin-fb-17] 入库只处理清单里的成片：中转来的 v1 投递入库后，只对这次清单里出现的成片生成或更新平台稿。测试：作品已有 4 支成片，同一个 `work.key` 只再交其中 1 支（`title` 相同），入库前后另外 3 支成片的平台稿数量、内容和状态都不变；被再交的那一支，已有的平台稿不重复，新可用的账号补出一条。
 - [ACC-plugin-fb-18] 回报只说这次的变化：投递回报的 `summary` 里，平台稿分成 `created`（这次新生成）、`updated`（这次更新了内容）、`kept`（已确认或已发出、保留不动）三组，只包含这次清单里的成片；`message` 分别说出新增和更新的条数，以及这次交的成片一共有几条等确认。没在这次清单里的成片不出现在回报里。制作机 `hifabu delivery show` 原样展示。测试沿用 fb-17 的场景：回报里 `created` 正好是新补出的那一条。
+- 补充（2026-11-30，`docs/design/plugin/FEEDBACK-2026-11-30-addendum.md`）：
+- [ACC-plugin-fb-19] 投递回报的 `summary.cuts[]`：`platforms` 等于清单里这支的 `cuts[].platforms`（没写时等于按发布方案算出的平台），和 `--dry-run` 回显的一致；另有 `pending` 列出这次交完后还在等确认的平台。测试：一支成片写了 `["xiaohongshu","douyin"]`，两条平台稿都已确认后再交一次，回报里这支的 `platforms` 是 `["xiaohongshu","douyin"]`，`pending` 是 `[]`，`kept` 里有这两条；`hifabu delivery show` 显示「这支要发的平台都已经确认或发出了」。
 
 ### 确认成片：缺稿可见与现在发（2026-11-29）
 
