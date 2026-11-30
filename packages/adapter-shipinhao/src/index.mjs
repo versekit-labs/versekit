@@ -153,6 +153,7 @@ async function check(ctx = {}) {
 export default {
   platform: "shipinhao",
   capabilities: {
+    cover: true,
     publish: "web",
     collect: "none",
     // 第一版只存草稿：人在手机上点发表。没有自动直接发表。

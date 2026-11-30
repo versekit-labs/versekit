@@ -512,6 +512,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   return {
     platform: PLATFORM,
     capabilities: {
+      cover: true,
       publish: "web",
       collect: "none", // 数据采集另开单（工单：自动直发、数据采集、扫码登录都不在这一版）
       draft: true,

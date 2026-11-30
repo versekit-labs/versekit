@@ -46,6 +46,7 @@ export function normaliseCapabilities(adapter) {
     // treated as empty here; the declared value stays visible for docs and for the account wall.
     visibility,
     draft: caps.draft ?? false,
+    cover: caps.cover ?? null,
     requiresQualification: caps.requiresQualification ?? false,
     minScheduleLeadMs: caps.minScheduleLeadMs ?? null,
     maxFileSizeMb: caps.maxFileSizeMb ?? null,
@@ -97,6 +98,9 @@ export function validateAdapter(adapter, where = "adapter") {
     const bad = assetTypes.filter((v) => !ASSET_KINDS.includes(v));
     if (bad.length) fail(where, `capabilities.assetTypes 含未知值：${bad.join(", ")}（只能是 ${ASSET_KINDS.join(" / ")}）`);
   }
+
+  const cover = adapter.capabilities?.cover;
+  if (cover !== undefined && typeof cover !== "boolean") fail(where, "capabilities.cover 只能是 true 或 false");
 
   if (caps.publish === "none" && caps.collect === "none") {
     fail(where, "publish 与 collect 都是 none，这个适配器没有意义");

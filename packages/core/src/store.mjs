@@ -3,14 +3,15 @@
 // Nothing above the core touches SQL directly: this module is where "create a publish" means the
 // same five things everywhere (work row, publish row, queue entry, validation, readable error).
 
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, normalize, sep } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from "./index.mjs";
 import { queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { checkWorkPlan, COPY_LIMITS, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
+import { readCoverDimensions } from "./cover-dimensions.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
@@ -866,7 +867,65 @@ function genericCopyOf(metaJson) {
   return { title: d.title ?? vm.title ?? "", body: d.body ?? vm.body ?? vm.description ?? "", tags: textList(d.tags) ?? textList(vm.tags) ?? [] };
 }
 
-function workView(work) {
+const versionCoverUrl = (versionId) => `/media/${versionId}?cover=1`;
+const coverPath = (value) => typeof value === "string" && value.trim() ? resolve(value.trim()) : null;
+
+/** The same metadata layers the adapter receives through resolvePublishCopy. */
+function publishCoverChoice(row, workMeta) {
+  const overrides = asObject(row.overrides_json);
+  const version = asObject(row.version_meta);
+  const meta = { ...asObject(workMeta), ...version };
+  const platformMeta = meta[row.platform];
+  const platformOverrides = overrides[row.platform];
+  const frozen = overrides.relayPublishedV1;
+  if (row.platform === "shipinhao") {
+    const fields = { ...platformMeta, ...platformOverrides };
+    const profile = coverPath(fields.cover34);
+    const share = coverPath(fields.cover43);
+    if (profile || share) {
+      return { source: "platform", path: profile ?? share, ...(profile && share && profile !== share ? { reason: "视频号另有 4:3 封面" } : {}) };
+    }
+  }
+  const custom = overrides.cover ?? platformOverrides?.cover ?? platformMeta?.cover;
+  if (custom != null) return { source: "platform", path: coverPath(custom) };
+  return { source: "version", path: coverPath(frozen ? frozen.cover : meta.cover) };
+}
+
+function availableCoverFile(path) {
+  if (!path) return null;
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isFile() ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+function publishCoverView(row, workMeta, coverSupport) {
+  const platform = [platformName(row.platform), BACKEND_LABEL[row.platform]].filter(Boolean).join(" ");
+  if (coverSupport !== true) {
+    const reason = coverSupport === false ? `${platform}不能传封面` : `无法确认${platform}是否支持自定义封面`;
+    return { source: "platform_default", reason };
+  }
+  const { source, path, reason } = publishCoverChoice(row, workMeta);
+  if (!path) return { source: "platform_default", reason: "没有交封面" };
+  if (!availableCoverFile(path)) return { source: "platform_default", reason: "封面文件不在这台电脑上" };
+  const versionCover = asObject(row.version_meta).cover;
+  const versionUrl = source === "version" && row.version_id && typeof versionCover === "string" && versionCover && path === resolve(versionCover);
+  const url = versionUrl ? versionCoverUrl(row.version_id) : `/media/publish/${row.id}/cover`;
+  return { source, url, ...(reason ? { reason } : {}) };
+}
+
+/** Local media requests identify a publish row. Never accept a filename from the request. */
+export function publishCoverFile(publishId) {
+  const row = open().prepare(
+    `SELECT p.overrides_json, a.platform, v.meta_json AS version_meta, w.meta_json AS work_meta
+       FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
+       LEFT JOIN cut_version v ON v.id = p.version_id WHERE p.id = ?`,
+  ).get(publishId);
+  return row ? publishCoverChoice(row, row.work_meta).path : null;
+}
+
+function workView(work, coverAdapters) {
   const conn = open();
   const rows = workPublishRows(work.id);
   const covered = publishCoverage(rows);
@@ -876,8 +935,16 @@ function workView(work) {
       .prepare("SELECT id, language, asset_path, created_at, meta_json FROM cut_version WHERE cut_id = ? ORDER BY rowid")
       .all(c.id)
       .map((v) => {
-        const cover = asObject(v.meta_json)?.cover;
-        return { id: v.id, language: v.language, asset: v.asset_path, generic: genericCopyOf(v.meta_json), ...(typeof cover === "string" && cover ? { cover: `/media/${v.id}?cover=1` } : {}) };
+        const cover = asObject(v.meta_json).cover;
+        const size = coverAdapters && readCoverDimensions(cover);
+        return {
+          id: v.id,
+          language: v.language,
+          asset: v.asset_path,
+          generic: genericCopyOf(v.meta_json),
+          ...(typeof cover === "string" && cover ? { cover: versionCoverUrl(v.id) } : {}),
+          ...(size ? { coverWidth: size.width, coverHeight: size.height } : {}),
+        };
       });
     const publishes = conn
       .prepare(
@@ -919,6 +986,7 @@ function workView(work) {
         empty: [...(copy.title ? [] : ["title"]), ...(copy.body ? [] : ["body"]), ...(copy.tags.length ? [] : ["tags"])],
         titleEdited: Boolean(nonEmpty(asObject(p.overrides_json).title)),
         ownFields: ownCopyFields(p.overrides_json),
+        ...(coverAdapters ? { cover: publishCoverView(p, work.meta_json, coverAdapters.get(p.platform)?.cover) } : {}),
         versionId: p.version_id,
         language: asObject(p.overrides_json).relayPublishedV1?.language ?? p.language ?? null,
         // 建议时间过了还没确认的，读出来按平台规则顺延（ACC-v3-time-03）；原定时间一并给出，页面写「原定…，已顺延」。
@@ -989,10 +1057,10 @@ export function listWorks({ limit = 100 } = {}) {
 }
 
 /** 按 id 找作品；找不到时抛带下一步的错。 */
-export function showWork(workId) {
+export function showWork(workId, { coverAdapters = new Map() } = {}) {
   const work = getWork(workId);
   if (!work) fail(`没有这个作品：${workId}（到作品页看有哪些）`, "vk work list");
-  return workView(work);
+  return workView(work, coverAdapters);
 }
 
 /**

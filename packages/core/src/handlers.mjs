@@ -25,7 +25,7 @@ import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
 import * as overview from "./overview.mjs";
-import { checkAccount, notifyLogin } from "./adapters.mjs";
+import { checkAccount, loadAdapters, notifyLogin } from "./adapters.mjs";
 import * as updates from "./update.mjs";
 import * as egress from "./egress.mjs";
 import { installComponent, listComponents, removeComponent } from "./components.mjs";
@@ -185,6 +185,16 @@ export function loginHint(platform, accountId) {
  */
 export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, loginsOpen = () => 0, uploadQueue = null, machineRelay = () => null, offline = false } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
+  let offlineCoverAdapters;
+  function readWorkWithCovers(read) {
+    if (!offline || byPlatform.size) return read({ coverAdapters: byPlatform });
+    // The offline service leaves operational adapters disabled. Use their declarations for this read only.
+    offlineCoverAdapters ??= loadAdapters().then(({ adapters: installed, errors }) => {
+      for (const err of errors) log(`适配器加载失败 ${err.dir}: ${err.message}`);
+      return new Map(installed.map(({ platform, cover }) => [platform, { cover }]));
+    });
+    return offlineCoverAdapters.then((coverAdapters) => read({ coverAdapters }));
+  }
 
   async function changeComponent(name, action) {
     try {
@@ -991,7 +1001,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const noCover = [...new Set(plan.cuts.flatMap((c) => [c.cover, ...c.versions.map((v) => v.cover)]).filter(Boolean))].filter((a) => !existsSync(a) || !statSync(a).isFile());
       if (noCover.length) fail(`找不到封面图片：${noCover.join("、")}（路径要在本机）`);
       const { cutIds, refreshed, ...result } = store.upsertWork(plan);
-      return { ...result, work: store.showWork(result.id) };
+      return readWorkWithCovers((options) => ({ ...result, work: store.showWork(result.id, options) }));
     },
 
     // work / today / stats 默认只看当前账号组，--group 指定别的组（ACC-v2-group-01）。
@@ -1002,7 +1012,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "work.show": ({ workId, group = null }) => {
       const scope = overview.resolveScope(group);
-      return { group: scope, work: decorateWork(overview.showWorkInScope(workId, scope?.id ?? null), scope?.id ?? null) };
+      return readWorkWithCovers((options) => ({
+        group: scope,
+        work: decorateWork(overview.showWorkInScope(workId, scope?.id ?? null, options), scope?.id ?? null),
+      }));
     },
 
     "today": ({ group = null } = {}) => {
