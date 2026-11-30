@@ -1072,6 +1072,76 @@ async function deliver(manifest) {
   return maker["delivery.show"]({ id: pushed.id });
 }
 
+test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", async () => {
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "横屏再交组" });
+  store.addAccount({ platform: "bilibili", handle: "@b-604", groupId: group.id });
+  store.addAccount({ platform: "xiaohongshu", handle: "@x-604", groupId: group.id, displayName: "小红书" });
+  await publisher["relay.pull"]();
+  const conn = core.open();
+  const problems = () => publisher.today({ group: group.id }).problems.map(({ publishId }) => publishId);
+  const problemCount = () => publisher.today({ group: "主号组" }).others.find(({ group: other }) => other.id === group.id).problems;
+  const cases = [
+    { state: "failed", removed: true },
+    { state: "blocked", removed: true },
+    { state: "published" },
+    { state: "auto_running" },
+    { state: "draft_running" },
+    { state: "failed", included: true },
+    { state: "failed", fallback: true },
+  ];
+  for (const [index, { state, removed, included, fallback }] of cases.entries()) {
+    const make = (tag) => multiCutDelivery(`issue-604/${index}`, group.name, ["中文横屏"], tag);
+    const first = make();
+    if (fallback) first.cuts[0].platforms = ["bilibili", "xiaohongshu"];
+    const original = await deliver(first);
+    as(PUBLISHER);
+    const { workId } = store.getRelayDelivery(original.id);
+    const { id } = store.showWork(workId).cuts[0].publishes.find(({ platform }) => platform === "xiaohongshu");
+    const hasProblem = state === "failed" || state === "blocked";
+    const priorError = hasProblem ? { error_code: state === "blocked" ? "auth" : "asset_invalid", error_message: "原始失败原因" } : {};
+    store.approvePublishes({ publishId: id });
+    core.transitionPublish(id, "auto_running");
+    if (state !== "auto_running") core.transitionPublish(id, state, { patch: priorError });
+    const run = conn.prepare("SELECT id, state FROM run WHERE kind = 'publish' AND target_id = ?").get(id);
+    const asset = resolvePublishAsset(id);
+    const countBefore = problemCount();
+    assert.equal(problems().includes(id), hasProblem, state);
+
+    const next = make("again");
+    if (fallback) {
+      // 已经明确指定过平台的成片会回退到账号组方案，方案本身不能撤掉问题稿。
+      store.setGroupPlan(group.id, [{ kind: "video", language: "zh", platforms: ["bilibili"] }]);
+    } else {
+      next.cuts[0].platforms = included ? ["bilibili", "xiaohongshu"] : ["bilibili"];
+    }
+    const receipt = await deliver(next);
+    as(PUBLISHER);
+    assert.equal(store.getRelayDelivery(receipt.id).workId, workId);
+    const [cut] = store.showWork(workId).cuts;
+    assert.equal(cut.publishes.find((p) => p.id === id)?.state, removed ? "canceled" : state);
+    assert.equal(resolvePublishAsset(id).asset, asset.asset);
+    assert.equal(problems().includes(id), hasProblem && !removed);
+    assert.equal(problemCount(), countBefore - (removed ? 1 : 0));
+    assert.deepEqual(receipt.summary.cuts[0].removed, removed
+      ? [{ publishId: id, platform: "xiaohongshu", account: "小红书" }]
+      : []);
+    assert.equal(conn.prepare("SELECT state FROM run WHERE id = ?").get(run.id).state, removed ? "canceled" : run.state);
+    if (removed) {
+      const row = store.getPublish(id);
+      assert.equal(row.error_code, priorError.error_code);
+      assert.equal(row.error_message, priorError.error_message);
+      const event = conn.prepare(`SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
+        AND json_extract(payload_json, '$.to') = 'canceled'`).get(id);
+      assert.deepEqual(JSON.parse(event.payload_json), { from: state, to: "canceled", reason: "delivery_targets_changed" });
+    }
+  }
+  as(MAKER);
+});
+
 test("ACC-confirm-fb-13 投递回报：3 个登录过期的账号、4 支成片，问题按「账号 + 原因」合并成 3 项，登录后不用重交就能确认", async () => {
   as(PUBLISHER);
   const g = store.addGroup({ name: "三号组" });
