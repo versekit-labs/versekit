@@ -443,9 +443,10 @@ function keepEditedCopy(meta, have, replace = false) {
 
 /**
  * 更新制作机提供的文案并保留人工编辑及排期。变更去向时，撤下不再投递的待确认稿，
- * 冻结已确认和已发布稿。返回更新和撤下的稿，供投递回报使用。
+ * 清单明确排除的失败稿和被挡稿取消并保留记录。冻结已确认和已发布稿。
+ * 返回更新和撤下的稿，供投递回报使用。
  */
-function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds = null) {
+function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds, explicitPlatforms) {
   const rows = conn.prepare(
     `SELECT p.id, p.overrides_json, p.state, p.work_id, p.version_id, p.account_id, a.platform, a.display_name
        FROM publish p JOIN account a ON a.id = p.account_id
@@ -454,18 +455,22 @@ function refreshRelayDrafts(conn, cutId, versionId, copy, now, targetIds = null)
   const removed = [];
   const changed = [];
   for (const row of rows) {
+    const removeProblem = targetIds && explicitPlatforms
+      && (row.state === "failed" || row.state === "blocked")
+      && !explicitPlatforms.includes(copyPlatformOf(row.platform));
     if (targetIds && !CONFIRMABLE_STATES.includes(row.state)) {
       // Shared defaults and media will change. Keep what this draft was confirmed with.
       if (!asObject(row.overrides_json).relayPublishedV1) {
         const frozen = frozenDeliveryOverrides(conn, row, row.overrides_json);
         conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(frozen, row.id);
       }
-      continue;
+      if (!removeProblem) continue;
     }
     if (PUBLISHED_STATES.has(row.state)) continue;
-    if (targetIds && !targetIds.has(row.account_id)) {
+    if (removeProblem || (targetIds && !targetIds.has(row.account_id))) {
       transitionPublish(row.id, "canceled", { reason: "delivery_targets_changed" });
-      conn.prepare("DELETE FROM publish WHERE id = ?").run(row.id);
+      if (removeProblem) cancelQueuedPublishRuns(conn, row.id);
+      else conn.prepare("DELETE FROM publish WHERE id = ?").run(row.id);
       removed.push({ publishId: row.id, platform: row.platform, account: row.display_name ?? row.platform });
       continue;
     }
@@ -557,7 +562,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
           targeted ||= wasTargeted;
           const targetIds = targeted ? relayTargetIds?.(v, explicit) : null;
           if (relay) {
-            const draftChanges = refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now, targetIds);
+            const draftChanges = refreshRelayDrafts(conn, cut.id, have.id, versionMeta?.copy, now, targetIds, explicit);
             removed.push(...draftChanges.removed);
             refreshed.push(...draftChanges.changed);
           }
@@ -1745,13 +1750,17 @@ function inTransaction(fn) {
   }
 }
 
+function cancelQueuedPublishRuns(conn, publishId) {
+  conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
+}
+
 export function dropPublish({ publishId }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
     if (!DROPPABLE_PUBLISH_STATES.has(row.state)) throw coded("not_droppable", `当前状态 ${row.state} 不能选「不发了」`);
     transitionPublish(publishId, "canceled", { reason: "你选了不发了" });
-    open().prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
+    cancelQueuedPublishRuns(open(), publishId);
     return { publishId, state: "canceled" };
   });
 }
