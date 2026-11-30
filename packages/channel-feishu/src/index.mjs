@@ -36,7 +36,19 @@ function runWithInput(args, input, what = "profile add") {
     child.stdout.on("data", (c) => (out += c));
     child.stderr.on("data", (c) => (err += c));
     child.on("error", reject);
-    child.on("close", (code) => (code === 0 ? resolve(out) : (logRaw(what, err || out), reject(new Error(explainLarkFailure(err || out))))));
+    child.on("close", (code) => {
+      if (code === 0) return resolve(out);
+      let raw = `${err}\n${out}`.trim();
+      const secret = input.trim();
+      if (secret) {
+        raw = raw.replaceAll(JSON.stringify(secret).slice(1, -1), "[redacted]").replaceAll(secret, "[redacted]");
+      }
+      logRaw(what, raw);
+      reject(new Error(formatLarkFailure(raw, what !== "config init")));
+    });
+    child.stdin.on("error", (err) => {
+      if (err.code !== "EPIPE") reject(err);
+    });
     child.stdin.end(input);
   });
 }
@@ -74,6 +86,10 @@ function* jsonObjectsIn(text) {
 }
 
 export function explainLarkFailure(raw) {
+  return formatLarkFailure(raw, true);
+}
+
+function formatLarkFailure(raw, translateScanErrors) {
   const text = String(raw ?? "");
   let message = null;
   for (const j of jsonObjectsIn(text)) {
@@ -86,8 +102,10 @@ export function explainLarkFailure(raw) {
     message = rest.slice(-2).join(" ");
   }
   const m = String(message || "").trim();
-  if (/device_code.*(invalid|expired)|(invalid|expired).*device_code|expired_token|\bexpired\b/i.test(m)) return "二维码过期了，点「重新来」。";
-  if (/access_denied|denied|拒绝/i.test(m)) return "你在飞书里点了拒绝。点「重新来」可以再扫一次。";
+  if (translateScanErrors) {
+    if (/device_code.*(invalid|expired)|(invalid|expired).*device_code|expired_token|\bexpired\b/i.test(m)) return "二维码过期了，点「重新来」。";
+    if (/access_denied|denied|拒绝/i.test(m)) return "你在飞书里点了拒绝。点「重新来」可以再扫一次。";
+  }
   const clipped = m.split(/\r?\n/).slice(0, 2).join(" ").slice(0, 160);
   return clipped || "飞书那边没有给出原因。点「重新来」再试一次。";
 }
@@ -223,8 +241,8 @@ export default {
 
   /**
    * 扫码创建应用（也是「重新接」）：自己走飞书应用注册 begin / poll，只扫这一次码。
-   * 拿到 client_id / client_secret / open_id 后：secret 只经 stdin 交给 `lark-cli profile add`，
-   * open_id 交给 onDone({ appId, openId, brand }) 去配对。已有同名应用会被直接覆盖，不要求先删。
+   * 拿到 client_id / client_secret / open_id 后：secret 只经 stdin 交给 lark-cli，
+   * open_id 交给 onDone({ appId, openId, brand }) 去配对。重复扫到同一个应用时直接更新密钥。
    */
   async createAppStart({ onDone = null } = {}) {
     if (createState.running) return { url: createState.url, qr: createState.qr, qrError: createState.qrError, running: true };
@@ -308,36 +326,47 @@ export default {
   async configure({ appId, appSecret, brand = "feishu" }) {
     if (typeof appId !== "string" || !/^cli_[0-9a-z]+$/i.test(appId.trim())) throw new Error("app_id 格式不对：应以 cli_ 开头");
     if (typeof appSecret !== "string" || appSecret.trim().length < 8) throw new Error("app_secret 看起来不合法");
-    const addArgs = (name) => ["profile", "add", "--name", name, "--app-id", appId.trim(), "--app-secret-stdin", ...(brand === "lark" ? ["--brand", "lark"] : [])];
+    const id = appId.trim();
+    const name = profile();
+    const appArgs = ["--app-id", id, "--app-secret-stdin", ...(brand === "lark" ? ["--brand", "lark"] : [])];
+    const addArgs = (target) => ["profile", "add", "--name", target, ...appArgs];
     const secretIn = appSecret.trim() + "\n";
     const info = profileInfo();
     if (info.error) throw new Error(info.error);
     if (!info.exists) {
-      await runWithInput(addArgs(profile()), secretIn);
+      await runWithInput(addArgs(name), secretIn);
+    } else if (info.appId === id) {
+      // 密钥按 appId 存，lark-cli 不允许用临时 profile 再添加一次同一个应用。
+      try {
+        await runWithInput(["config", "init", "--name", name, ...appArgs], secretIn, "config init");
+      } catch (err) {
+        // lark-cli 1.0.97 先保存再校验，拒绝时可能已经换了密钥。
+        throw new Error(`${err.message}。应用密钥可能已更新，请再扫一次。`, { cause: err });
+      }
     } else {
       // lark-cli 不让删唯一的 profile，也不允许同名覆盖，改名也不能覆盖：
       // 先加临时名；旧的先改名成备份（不删）；临时名改成正名；全成功后才删备份。任一步失败都还原，旧配置不丢、不留临时名。
       const stamp = `${process.pid}-${Date.now().toString(36)}`;
-      const tmp = `${profile()}-new-${stamp}`;
-      const bak = `${profile()}-old-${stamp}`;
+      const tmp = `${name}-new-${stamp}`;
+      const bak = `${name}-old-${stamp}`;
       const quiet = (args) => runWithInput(args, "", args.slice(0, 2).join(" ")).catch(() => {});
       await runWithInput(addArgs(tmp), secretIn);
       try {
-        await runWithInput(["profile", "rename", profile(), bak], "", "profile rename");
+        await runWithInput(["profile", "rename", name, bak], "", "profile rename");
       } catch (err) {
         await quiet(["profile", "remove", tmp]);
         throw new Error(`没能替换旧的机器人配置（旧的还在）：${err.message}`);
       }
       try {
-        await runWithInput(["profile", "rename", tmp, profile()], "", "profile rename");
+        await runWithInput(["profile", "rename", tmp, name], "", "profile rename");
       } catch (err) {
-        await quiet(["profile", "rename", bak, profile()]);
+        await quiet(["profile", "rename", bak, name]);
         await quiet(["profile", "remove", tmp]);
         throw new Error(`没能替换旧的机器人配置（旧的还在）：${err.message}`);
       }
       await quiet(["profile", "remove", bak]);
     }
-    return { profile: profile(), appId: appId.trim() };
+    return { profile: name, appId: id };
   },
 
   /** 当前登录的人（open_id）。配对时用它，不需要用户手抄一串 ou_。 */
