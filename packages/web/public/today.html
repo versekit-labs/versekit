@@ -18,6 +18,9 @@
 .oth .bd{min-width:0}
 .oth .bd .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .oth .a{margin-left:auto;display:flex;gap:8px;flex:none}
+.oth.bad{flex-wrap:wrap}
+.oth.bad .bd{flex:1 1 160px}
+.oth.bad .a{flex:0 1 auto;flex-wrap:wrap}
 .oth .why{color:var(--bad);overflow-wrap:anywhere}
 .calm{padding:36px 28px}
 .calm h3{margin-bottom:4px}
@@ -44,7 +47,7 @@
   const main = document.getElementById("main");
   const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps } = panel;
+  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage } = panel;
 
   async function loadWork(id) {
     if (!id) return null;
@@ -58,7 +61,7 @@
     return (work.cuts.find(cutHasPending) ?? work.cuts[0])?.id ?? null;
   }
 
-  async function refresh({ advance = false } = {}) {
+  async function refresh({ advance = false, keepCut = false } = {}) {
     state.data = await VK.today();
     panel.refreshPaused?.();
     // 今天的待办、结果里没有成片，封面从作品列表（coverVersionId）按作品对上；读不到就退回占位。
@@ -69,10 +72,10 @@
     }
     state.cache.clear();
     const awaiting = state.data.awaiting ?? [];
-    if (!awaiting.some((w) => w.workId === state.focusId)) state.focusId = awaiting[0]?.workId ?? null;
+    if (!keepCut && !awaiting.some((w) => w.workId === state.focusId)) state.focusId = awaiting[0]?.workId ?? null;
     const work = await loadWork(state.focusId);
-    // 确认完一支就自动跳到这一支里下一支还没处理的；这支都处理完了就停在它上面（还有小红书要单独点）。
-    state.cutId = pickCut(work, advance ? null : state.cutId);
+    // 单条不发后留在当前成片，便于看完成状态和恢复。
+    if (!keepCut) state.cutId = pickCut(work, advance ? null : state.cutId);
     render();
   }
 
@@ -124,19 +127,11 @@
     const more = others.map((w) => {
       const pend = w.cuts.flatMap((c) => c.publishes.filter((p) => p.state === "pending_confirm"));
       const n = pend.length;
-      const x = pend[0];
       const drafts = draftsOf(w);
       if (!n && drafts.length) {
         return `<div class="oth"><span class="st wait"></span>${cover(state.covers.get(w.workId), 52, 39)}` +
           `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${drafts.length} 条已送到草稿箱，去手机上发</div></div>` +
           `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(w.workId)}">看草稿</a></div></div>`;
-      }
-      if (n === 1 && x.platform === "xiaohongshu") {
-        const t = when(x.scheduledAt);
-        return `<div class="oth"><span class="st wait"></span>${cover(state.covers.get(w.workId), 52, 39)}` +
-          `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">小红书 · 建议${esc(t.text)} · 不确认就不发</div></div>` +
-          `<div class="a"><button class="btn" type="button" data-solo="manual" data-pub="${esc(x.publishId)}">我自己发</button>` +
-          `<button class="btn" type="button" data-solo="approve" data-pub="${esc(x.publishId)}">${esc(t.t || "按建议时间")} 发</button></div></div>`;
       }
       return `<div class="oth"><span class="st wait"></span>${cover(state.covers.get(w.workId), 52, 39)}` +
         `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${n} 条等你确认${drafts.length ? ` · ${drafts.length} 条已送到草稿箱，去手机上发` : ""}</div></div>` +
@@ -144,8 +139,10 @@
     }).join("");
     const badOnes = problems.map((p) => `<div class="oth bad"><span class="st bad"></span>${cover(state.covers.get(p.workId), 52, 39)}` +
       `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${esc(p.state === "published_limited" ? "已发出，但" : "")}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
-      `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : ""}">看经过</a>` +
-      `${p.state === "published_limited" ? "" : `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button>`}</div></div>`).join("");
+      `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : "&publish=" + encodeURIComponent(p.publishId)}#history">看经过</a>` +
+      (forcedPrivate(p) ? `<button class="btn" type="button" data-ack="${esc(p.publishId)}">知道了</button>`
+        : canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : "") +
+      `</div></div>`).join("");
     // 要重新扫码的账号（视频号）：登录过期了，提前放进「要处理」，不等到发布失败才知道。
     const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
       `<div class="bd"><div class="t">${esc(r.text)}</div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
@@ -211,13 +208,14 @@
   }
 
   let busy = false;
-  async function act(fn, okMessage, { advance = false } = {}) {
+  async function act(fn, okMessage, opts) {
     if (busy) return;
     busy = true;
     try {
       await fn();
       if (okMessage) window.VKShell?.toast(okMessage);
-      await refresh({ advance });
+      await refresh(opts);
+      await window.VKShell?.refreshTodo?.(state.data, { notify: true });
     } catch (err) {
       window.VKShell?.toast(err.message || "没成功");
       // 被平台规则挡住的原因已经记在这一行上：重新读一次，让它马上显示出来（ACC-confirm-fb-08）。
@@ -228,11 +226,11 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-solo],[data-retry],[data-ver],[data-group]");
+    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-ver],[data-group]");
     if (!el) return;
     const d = el.dataset;
 
-    if (d.cut) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; render(); return; }
+    if (d.cut && !d.miss) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; render(); return; }
 
     if (d.more) { state.opened.has(d.more) ? state.opened.delete(d.more) : state.opened.add(d.more); render(); return; }
 
@@ -245,13 +243,15 @@
 
     if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
     if (d.retry) { act(() => VK.retryPublish(d.retry), "正在重试"); return; }
-    if (d.solo && d.pub) {
-      const map = { approve: VK.approvePublish, now: VK.publishNow, manual: VK.publishManual };
-      const done = { approve: "小红书这条已确认", now: "好，现在就发这一条", manual: "好，这条你自己发" };
-      // 出口位置暂停的平台：不说「现在就发」，说等位置处理完再发（ACC-v3-egress-05）。
-      const pf = d.pf ?? "";
-      const msg = panel.isPaused?.(pf) && d.solo !== "manual" ? "已确认，等位置处理完再发" : done[d.solo];
-      act(() => map[d.solo](d.pub), msg, { advance: true });
+    if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
+    if (d.drop) {
+      const p = state.data.problems.find((p) => p.publishId === d.drop);
+      if (p) act(async () => {
+        const work = p.cutTitle ? null : await loadWork(p.workId).catch(() => null);
+        const cutTitle = p.cutTitle ?? work?.cuts.find((cut) => cut.publishes.some((row) => row.id === p.publishId))?.title ?? p.workTitle;
+        await VK.dropPublish(p.publishId);
+        window.VKShell?.toast(dropMessage(p, cutTitle));
+      });
       return;
     }
     if (d.group) {

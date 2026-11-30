@@ -884,7 +884,14 @@ function workView(work) {
         `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
-                cover_event.created_at AS cover_warning_at, cover_event.payload_json AS cover_warning_payload
+                cover_event.created_at AS cover_warning_at, cover_event.payload_json AS cover_warning_payload,
+                CASE WHEN p.state = 'canceled' THEN (
+                  SELECT e.created_at FROM event e
+                   WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
+                     AND json_extract(e.payload_json, '$.to') = 'canceled'
+                     AND json_extract(e.payload_json, '$.reason') = '你选了不发了'
+                   ORDER BY e.created_at DESC LIMIT 1
+                ) END AS dropped_at
            FROM publish p
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
@@ -921,6 +928,7 @@ function workView(work) {
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
         ...(covered.has(p.id) ? { coveredBy: covered.get(p.id) } : {}),
         ...(p.acked_at != null ? { ackedAt: p.acked_at } : {}),
+        ...(p.dropped_at != null ? { droppedAt: p.dropped_at } : {}),
         ...(p.state === "skipped" && p.skipped_individually ? { skippedIndividually: true } : {}),
         ...(notes.has(p.id) ? { notes: notes.get(p.id) } : {}),
         ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),

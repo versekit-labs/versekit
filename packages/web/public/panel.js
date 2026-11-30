@@ -1,7 +1,7 @@
 /* 成片面板（今天页与作品详情页共用，只有这一份）。
  *
- * 从 today.html 原样搬来（#149）：确认这支成片的平台稿、改标题/时间、小红书单独确认、语言版本切换、
- * 成片步骤条。页面自己持有 state（editing: Set、ver: Map）并处理点击；这里只负责把 HTML 画出来。
+ * 确认这支成片的平台稿、改标题与时间、切换语言版本、查看成片步骤。
+ * 页面持有 state，面板通过 bind 提供的回调刷新数据和处理操作。
  * 依赖 api.js（window.VK）。
  */
 window.VKPanel = function createPanel(state) {
@@ -106,8 +106,8 @@ window.VKPanel = function createPanel(state) {
     return `<span class="pf ${cls} ${state}${lg ? " lg" : ""}"${f ? ` data-logo="${f}"` : ""}${lg ? ` style="--logo:url(${logoUrl(f)})"` : ""} title="${esc(label)}"${a11y}>${esc(ch)}</span>`;
   };
   const pfName = (key) => pfOf(key)[1];
-  // tiktok-api（官方接口）也逐条确认：隐私级别要人亲手选，不能跟着整支成片一起批量确认（#173）。
-  const PER_ITEM = new Set(["xiaohongshu", "tiktok-api"]);
+  // TikTok 官方接口单独确认，隐私级别由人选择（#173）。
+  const PER_ITEM = new Set(["tiktok-api"]);
   // 平台行的顺序与设计稿一致；不在表里的平台排在后面。
   const ORDER = ["xiaohongshu", "douyin", "shipinhao", "bilibili", "tiktok", "tiktok-api", "youtube", "web", "gongzhonghao"];
   const orderOf = (platform) => {
@@ -179,6 +179,10 @@ window.VKPanel = function createPanel(state) {
   const blockedBatchOf = (cut) => pending(cut).filter((p) => !PER_ITEM.has(p.platform) && blocked(p));
   const soloOf = (cut) => (cut?.publishes ?? []).filter((p) => PER_ITEM.has(p.platform) && !["published", "published_limited"].includes(p.state));
   const cutHasPending = (cut) => pending(cut).length > 0;
+  const canDrop = (p) => ["failed", "blocked", "expired"].includes(p.state);
+  const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
+  const needsAttention = (p) => (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
+  const dropMessage = (p, cutTitle) => `已不发：${pfName(p.platform)} · ${cutTitle}。记录留在作品页`;
   // 已经送进草稿箱、要人去手机上点发布的平台稿（抖音第一版）。不是已发布，也不该再催「确认」。
   const draftsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter((p) => p.state === "draft_pending");
   const draftText = (n) => `${n} 条已送到草稿箱，去手机上发`;
@@ -214,14 +218,24 @@ window.VKPanel = function createPanel(state) {
   // 现在发的平台稿确认后，开始时间就是确认那一刻：已经到点的 queued 说「正在发」（ACC-v3-time-07）。
   const sendingNow = (p) => p.state === "queued" && p.scheduledAt != null && p.scheduledAt <= Date.now();
 
+  const skipButton = (p, label = "不发") => `<button class="link" type="button" data-skip-pub="${esc(p.id)}">${label}</button>`;
+  const skippedRow = (p) => `<span class="sub">不发 · <button class="link" type="button" data-unskip-pub="${esc(p.id)}">恢复</button></span>`;
+  const duplicateNotes = (p) => (p.notes ?? []).filter((n) => n.code === "duplicate_pending");
+  const duplicateHint = (p) => duplicateNotes(p).map((n) =>
+    `<div class="sub" style="grid-column:1/-1;overflow-wrap:anywhere">${esc(n.message)} ${skipButton(p, "这条不发")}</div>`).join("");
+
   function rowState(p) {
-    if (isEditable(p)) return `<button class="link" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(pfName(p.platform))}的内容或时间">改</button>`;
+    if (isEditable(p)) {
+      const edit = `<button class="link" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(pfName(p.platform))}的内容或时间">改</button>`;
+      return p.state === "pending_confirm" ? `<span>${edit} ${skipButton(p)}</span>` : edit;
+    }
     if (p.state === "queued") return `<span class="st sched">${sendingNow(p) ? "正在发" : "已确认"}</span>`;
     if (p.state === "auto_running" || p.state === "draft_running") return '<span class="st sched">发布中</span>';
     if (p.state === "notify_pending") return '<span class="st wait">待人工确认</span>';
     if (p.state === "draft_pending") return '<span class="st wait">已送到草稿箱，去手机上发</span>';
-    if (p.state === "skipped") return '<span class="st">不发</span>';
-    if (["failed", "blocked", "expired"].includes(p.state)) return '<span class="st bad">出了问题</span>';
+    if (p.state === "skipped") return skippedRow(p);
+    if (p.state === "canceled") return '<span class="st">不发了</span>';
+    if (canDrop(p)) return p.coveredBy ? '<span class="st">已用另一支发</span>' : '<span class="st bad">出了问题</span>';
     // 已发布的行自己写结果：和这个账号平时比的倍数；满 24 小时但基线不足写「还没法比」。
     const q = p.multiple;
     if (q != null) return `<span class="st pub res"><span class="x ${ratioCls(q)}">${ratioText(q)}</span></span>`;
@@ -381,7 +395,6 @@ window.VKPanel = function createPanel(state) {
       return `<div class="erow"><button class="eh" type="button" data-ed="open" data-arg="${esc(id)}" aria-expanded="${open}">${pfBadge(p.platform)}<span class="nm">${esc(name)}</span>` +
         `<span class="sm" data-sum="${esc(id)}"></span><span class="tm" data-tsum="${esc(id)}"></span></button>${body}</div>`;
     }).join("");
-    const hasSolo = (cut.publishes ?? []).some((p) => PER_ITEM.has(p.platform) && p.state === "pending_confirm");
     return `<section class="cp" aria-label="改内容" data-ed-root>` +
       `<div class="cph"><h3>改内容</h3><span class="sub">${one ? "" : esc(cut.title)}<span data-dur${one ? "" : ' data-sep="1"'}></span></span>` +
       (langs.length > 1 ? `<span class="seg" role="group" aria-label="改哪个语言版本的文案">${langs.map((v) => `<button type="button" data-ed="lang" data-arg="${esc(v.id)}" aria-pressed="${v.id === ed.vid}">${esc(v.language)}</button>`).join("")}</span>` : "") + `</div>` +
@@ -390,7 +403,7 @@ window.VKPanel = function createPanel(state) {
         (f === "body" ? `<textarea id="c-${f}" data-edf="c" data-f="${f}">${esc(cm[f])}</textarea>` : `<input type="text" id="c-${f}" data-edf="c" data-f="${f}" value="${esc(cm[f])}">`) +
         `<div data-cerr="${f}"></div>`).join("") + `</div>` +
       `<h2 class="edh2">各平台 · 想让某个平台不一样，点开单独写</h2><div class="rows">${rows}</div>` +
-      `<p class="sub" style="margin:8px 0 0">现在发还是按时间发，在确认时选${hasSolo ? "（小红书逐条单独选）" : ""}；这里只改时间。</p>` +
+      `<p class="sub" style="margin:8px 0 0">现在发还是按时间发，在确认时选。这里只改时间。</p>` +
       `<div class="cfoot" data-efoot></div></section>`;
   }
 
@@ -632,6 +645,12 @@ window.VKPanel = function createPanel(state) {
 
   function bindEdit() {
     document.addEventListener("click", (e) => {
+      const choice = e.target.closest?.("[data-skip-pub],[data-unskip-pub]");
+      if (choice && ctx) {
+        const { skipPub, unskipPub } = choice.dataset;
+        ctx.act(() => skipPub ? VK.skipPublish(skipPub) : VK.unskipPublish(unskipPub), null, { keepCut: true });
+        return;
+      }
       const el = e.target.closest?.("[data-ed]");
       if (el) editClick(el);
       // 「按这个时间发」：把这一条的时间改成最近能发的，再按时间确认（ACC-confirm-fb-08）。
@@ -697,7 +716,7 @@ window.VKPanel = function createPanel(state) {
     const rest = cut.publishes.filter((p) => !solo.includes(p)).sort((a, b) => orderOf(a.platform) - orderOf(b.platform));
     const batch = batchOf(cut);
     const one = work.cuts.length === 1;
-    const allSkipped = rest.filter((p) => p.state === "skipped").length > 0 && pending(cut).length === 0;
+    const allSkipped = cut.publishes.some((p) => p.state === "skipped") && pending(cut).length === 0;
     const confirmed = cut.publishes.filter((p) => p.state === "queued").length;
     const confirmedAt = cut.publishes.filter((p) => p.state === "queued" && !sendingNow(p)).length;
     const anyOpen = pending(cut).length > 0;
@@ -707,7 +726,7 @@ window.VKPanel = function createPanel(state) {
       const isPub = ["published", "published_limited"].includes(p.state);
       const w = when(isPub && p.publishedAt != null ? p.publishedAt : p.scheduledAt);
       const name = pfName(p.platform);
-      const bad = ["failed", "blocked", "expired"].includes(p.state);
+      const bad = canDrop(p) && !p.coveredBy;
       const late = p.shifted && p.state === "pending_confirm" ? `<span class="sub"> · 原定${esc(when(p.originalAt).text)}，已顺延</span>` : "";
       const nowCol = sendingNow(p);
       const stopped = pausedPf.has(p.platform) && ["pending_confirm", "queued"].includes(p.state);
@@ -722,7 +741,7 @@ window.VKPanel = function createPanel(state) {
       return `<div class="prow ${p.state === "skipped" ? "off" : ""} ${bad || probs || nowBlocked(p) ? "bad" : ""}">${pfBadge(p.platform, bad || probs || nowBlocked(p) ? "err" : ["published", "published_limited"].includes(p.state) ? "" : "off")}` +
         `<span class="nm">${esc(name)}</span>` +
         `<button class="ti tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}" title="${esc(p.title)}">${esc(p.title)}${late}</button>` +
-        `${timeCell}${rowState(p)}${isOpen(p.id) ? detHtml(p) : ""}</div>`;
+        `${timeCell}${rowState(p)}${duplicateHint(p)}${isOpen(p.id) ? detHtml(p) : ""}</div>`;
     }).join("");
     // 没生成平台稿的账号各占一行，灰一档；入库时没生成的带「补上」（ACC-confirm-fb-04）。
     const missRows = (cut.missing ?? []).map((m) =>
@@ -730,41 +749,22 @@ window.VKPanel = function createPanel(state) {
       `<span class="ti">${esc(String(m.reason ?? "").replace(/^[^·]*·\s*/, ""))}</span>` +
       `${m.canApply ? `<button class="btn" type="button" data-miss="${esc(m.accountId)}" data-cut="${esc(cut.id)}">补上</button>` : ""}</div>`).join("");
 
-    const soloBlocks = solo.map((p) => {
-      if (p.platform === "tiktok-api") return tkHtml(p, work.id);
-      const w = when(p.scheduledAt);
-      // 小红书也是出口位置暂停的对象：块里写「暂停中」，确认后写「等位置处理完再发」，不说「正在发」（ACC-v3-egress-05）。
-      const held = pausedPf.has(p.platform) && ["pending_confirm", "queued"].includes(p.state);
-      const off = blocked(p) ? " disabled" : "";
-      const acts = p.state === "pending_confirm"
-        ? `<div class="acts"><button class="btn" type="button" data-solo="approve" data-pub="${esc(p.id)}" data-pf="${esc(p.platform)}"${off}>${p.scheduledAt == null ? "按建议时间发" : esc(w.text) + " 发"}</button>` +
-          `<button class="btn" type="button" data-solo="now" data-pub="${esc(p.id)}" data-pf="${esc(p.platform)}"${off}>现在发</button>` +
-          `<button class="btn" type="button" data-solo="manual" data-pub="${esc(p.id)}" data-pf="${esc(p.platform)}"${off}>我自己发</button></div>`
-        : `<div class="acts"><span class="st ${p.state === "skipped" ? "" : "done"}">${
-            { queued: held ? "已确认，等位置处理完再发" : sendingNow(p) ? "已确认，正在发" : `已确认，${w.text} 发`, notify_pending: "你自己发，发完告诉我", skipped: "先不发" }[p.state] ?? "已处理"
-          }</span></div>`;
-      const editBtn = isEditable(p)
-        ? `<button class="link" type="button" style="margin-left:auto" data-ed="start" data-arg="${esc(p.id)}" aria-label="改小红书的内容或时间">改</button>` : "";
-      const late = p.shifted && p.state === "pending_confirm" ? ` · 原定${esc(when(p.originalAt).text)}，已顺延` : "";
-      const probNote = p.state === "pending_confirm" && blocked(p) ? `<div class="pbk" role="alert">${blockerHtml(p)}</div>` : nowBlocked(p) ? `<div class="pbk" role="alert">${nowBlockHtml(p)}</div>` : "";
-      const head = `<div class="ti">${esc(p.title)}</div>${probNote}<div class="sub${p.scheduledAt == null && !held ? " unset" : ""}">${held ? "暂停中 · 出口位置变了，等位置处理完再发" : p.scheduledAt == null ? "还没定时间" : esc(w.text) + " 发"}${late}</div>` +
-        `<button class="tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}">${isOpen(p.id) ? "收起正文和话题" : "看正文和话题"}</button>${isOpen(p.id) ? detHtml(p) : ""}`;
-      return `<div class="solo"><div class="sh">${pfBadge("xiaohongshu")}小红书 · 每条都要你单独确认${editBtn}</div>${head}${acts}</div>`;
-    }).join("");
+    const soloBlocks = solo.map((p) => tkHtml(p, work.id)).join("");
 
-    // 小红书不在批量里（每条单独确认），但同样暂停：底栏要把它一起写上。
     const stoppedBatch = pausedOf([...batch, ...solo.filter((p) => p.state === "pending_confirm")]);
     const stopNote = stoppedBatch.length ? `${[...new Set(stoppedBatch.map((p) => pfName(p.platform)))].join("、")}的出口位置变了，先暂停发布：确认后会等位置处理完再发。` : "";
     // 底栏条数只算能确认的；有被排除的，按钮上方写是哪个平台、还差什么。没有问题时不加任何说明（ACC-confirm-fb-06）。
     const heldBack = [...blockedBatchOf(cut), ...solo.filter((p) => p.state === "pending_confirm" && blocked(p))];
     const heldNote = heldBack.length ? heldBack.map((p) => {
       const b = p.blockers[0];
-      return b.code === "copy_too_long" ? `${pfName(p.platform)}还要${b.field === "title" ? "改短标题" : b.field === "tags" ? "改话题" : "改短正文"}，改好后单独确认` : `${b.message}，${b.nextStep}后再确认`;
+      return b.code === "copy_too_long" ? `${pfName(p.platform)}还要${b.field === "title" ? "改短标题" : b.field === "tags" ? "改话题" : "改短正文"}，改好后再确认` : `${b.message}，${b.nextStep}后再确认`;
     }).join("；") : "";
+    const repeated = [...new Set(pending(cut).filter((p) => duplicateNotes(p).length).map((p) => pfName(p.platform)))];
+    const repeats = repeated.length ? `<span class="hint" role="status">${repeated.map((name) => `${esc(name)}会发两条同一个作品`).join("。")}</span>` : "";
     // 底栏：这支先不发（链接）、按时间发（次按钮）、现在发这 N 条（主按钮）。一条时不带条数（ACC-confirm-fb-07）。
     const nowText = batch.length === 1 ? "现在发" : `现在发这 ${batch.length} 条`;
     const foot = (batch.length || blockedBatchOf(cut).length)
-      ? `<div class="cfoot">${heldNote ? `<span class="hint pbk-note" role="status">${esc(heldNote)}</span>` : ""}<span class="hint">${stopNote ? esc(stopNote) : "「现在发」确认后马上开始发；「按时间发」确认之后才排进发布，没确认的到时间也不会发。"}</span>` +
+      ? `<div class="cfoot">${heldNote ? `<span class="hint pbk-note" role="status">${esc(heldNote)}</span>` : ""}${repeats}<span class="hint">${stopNote ? esc(stopNote) : "「现在发」确认后马上开始发；「按时间发」确认之后才排进发布，没确认的到时间也不会发。"}</span>` +
         `<button class="link" type="button" data-skip="${esc(cut.id)}">${one ? "先不发" : "这支先不发"}</button>` +
         `<button class="btn" type="button" data-ed="confirm" data-arg="scheduled"${batch.length ? "" : " disabled"}>按时间发</button>` +
         `<button class="btn pri lg" type="button" data-ed="confirm" data-arg="now"${batch.length ? "" : " disabled"}>${nowText}</button></div>`
@@ -772,7 +772,7 @@ window.VKPanel = function createPanel(state) {
         ? `<div class="cfoot"><div class="done-note">这支先不发。以后可以在作品里再确认。</div></div>`
         : confirmed
           ? `<div class="cfoot"><div class="done-note">${one ? "" : esc(cut.title) + "的 "}${confirmed} 条已确认，${pausedOf(cut.publishes.filter((p) => p.state === "queued")).length ? `其中 ${pausedOf(cut.publishes.filter((p) => p.state === "queued")).length} 条等位置处理完再发` : confirmedAt ? "会按时间发" : "正在发"}。</div></div>`
-          : "";
+          : repeats ? `<div class="cfoot">${repeats}</div>` : "";
 
     return `<section class="cp" aria-label="${esc(cut.title)}">` +
       `<div class="cph"><h3>${esc(cut.title)}</h3><span class="sub" data-dur></span>` +
@@ -794,7 +794,7 @@ window.VKPanel = function createPanel(state) {
     MUTUAL_FOLLOW_FRIENDS: "互相关注的朋友", FOLLOWER_OF_CREATOR: "我的粉丝",
   };
   const TK_RUNNING = new Set(["queued", "auto_running", "draft_running"]);
-  const TK_DONE = new Set(["published", "published_limited", "draft_pending", "failed", "blocked", "expired", "notify_pending", "skipped"]);
+  const TK_DONE = new Set(["published", "published_limited", "draft_pending", "failed", "blocked", "expired", "notify_pending", "skipped", "canceled"]);
   const tkOf = (id) => {
     if (!TK.pubs.has(id)) TK.pubs.set(id, { privacy: "", comment: false, duet: false, stitch: false, caption: null, busy: false, live: null, error: null, msg: "", workId: null, polling: false });
     return TK.pubs.get(id);
@@ -816,9 +816,11 @@ window.VKPanel = function createPanel(state) {
     if (state === "queued") return ["run", "已确认，排队中，马上开始上传…", ""];
     if (state === "auto_running") return ["run", "正在上传视频，TikTok 处理完就会发布…", ""];
     if (state === "draft_running") return ["run", "正在把视频送到 TikTok 草稿箱…", ""];
-    if (["failed", "blocked", "expired"].includes(state)) return ["bad", "没发出去。", esc(err?.message ?? "原因还没记下来；在「任务与日志」里能看到经过")];
+    if (p.coveredBy && canDrop({ state })) return ["", "已用另一支发", ""];
+    if (["failed", "blocked", "expired"].includes(state)) return ["bad", "没发出去。", esc(err?.message ?? "原因还没记下来；在作品页能看到经过")];
     if (state === "notify_pending") return ["bad", "需要你处理，没有自动发。", esc(err?.message ?? "")];
-    if (state === "skipped") return ["", "先不发。", ""];
+    if (state === "skipped") return ["", skippedRow(p), ""];
+    if (state === "canceled") return ["", "不发了", ""];
     return null;
   }
 
@@ -830,20 +832,20 @@ window.VKPanel = function createPanel(state) {
     const head = `<div class="sh">${pfBadge("tiktok")}TikTok · @${esc(String(p.handle ?? "").replace(/^@/, ""))}</div>`;
     if (status) {
       const [cls, line, more] = status;
-      return `<div class="solo tkset ${cls}" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}` +
+      return `<div class="solo tkset ${cls}"${p.state === "skipped" ? ' style="background:var(--hover);border-color:var(--line)"' : ""} data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}` +
         `<div class="tk-res ${cls}" role="status" aria-live="polite"><b>${line}</b>${more ? `<div class="tk-more">${more}</div>` : ""}` +
         `${cls === "run" ? '<div class="tk-bar" aria-hidden="true"><i></i></div>' : ""}</div></div>`;
     }
     const c = TK.creators.get(p.id) ?? null;
     const tkProb = blocked(p) ? `<div class="pbk" role="alert">${blockerHtml(p)}</div>` : "";
-    return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}${tkProb}` +
+    return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}${tkProb}${duplicateHint(p)}` +
       `<div class="tk-note">发之前由你来选：隐私级别、谁能互动、文案。没选隐私级别不能 Post。</div>` +
       `<div class="tk-grid" data-tk-form>${tkForm(p, t, c)}</div>` +
       `<div class="tk-ai"><b>AI 生成</b><span>这支视频是 AI 生成的，发布时会带 TikTok 的 AI 生成标记（is_aigc）。</span></div>` +
       `<div class="tk-wm">不加水印。</div>` +
       `<div class="acts"><button class="btn" type="button" data-tk-post="${esc(p.id)}"${blocked(p) ? " disabled" : ""}>Post</button>` +
       `<button class="btn" type="button" data-tk-draft="${esc(p.id)}"${blocked(p) ? " disabled" : ""}>Send to TikTok drafts</button>` +
-      `<span class="tk-why" data-tk-why></span></div>` +
+      `${skipButton(p)}<span class="tk-why" data-tk-why></span></div>` +
       `<div class="tk-res" data-tk-msg role="status" aria-live="polite">${esc(t.msg)}</div></div>`;
   }
 
@@ -1000,10 +1002,11 @@ window.VKPanel = function createPanel(state) {
       const n = pending(c).length;
       const drafts = (c.publishes ?? []).filter((p) => p.state === "draft_pending").length;
       const conf = c.publishes.filter((p) => p.state === "queued").length;
-      const bad = c.publishes.some((p) => ["failed", "blocked", "expired"].includes(p.state));
+      const bad = c.publishes.filter(needsAttention).length;
       const skipped = c.publishes.some((p) => p.state === "skipped") && !n;
+      const canceled = c.publishes.every((p) => p.state === "canceled");
       // 没有平台稿的成片不是「已发布」：和页头的「还没有平台稿」同一句（ACC-v3-fid-12）。
-      const [cls, txt] = !c.publishes.length ? ["", c.status?.label ?? "还没有平台稿"] : bad ? ["bad", "有 1 条出了问题"] : n ? ["wait", drafts ? `${n} 条等你确认 · ${drafts} 条去手机上发` : n + " 条等你确认"] : drafts ? ["wait", `${drafts} 条去手机上发`] : skipped ? ["", "先不发"] : conf ? ["sched", "已确认，等时间"] : ["pub", "已发布"];
+      const [cls, txt] = !c.publishes.length ? ["", c.status?.label ?? "还没有平台稿"] : bad ? ["bad", `有 ${bad} 条出了问题`] : n ? ["wait", drafts ? `${n} 条等你确认 · ${drafts} 条去手机上发` : n + " 条等你确认"] : drafts ? ["wait", `${drafts} 条去手机上发`] : skipped ? ["", "先不发"] : conf ? ["sched", "已确认，等时间"] : canceled ? ["", "不发了"] : c.publishes.every((p) => p.coveredBy) ? ["", "已用另一支发"] : ["pub", "已发布"];
       if (c.versions?.length && !c.versions.some((v) => v.cover)) noCover.add(c.versions[0].id); // 没有入库封面：直接用首帧，不请求 ?cover=1
       return `<button class="step" type="button" data-cut="${esc(c.id)}" aria-current="${c.id === curId}">${cover((c.versions?.find((v) => v.cover) ?? c.versions?.[0])?.id, 44, 44)}<span><b>${esc(c.title)}</b><span class="st ${cls}">${txt}</span></span></button>`;
     }).join("")}</div>`;
@@ -1013,5 +1016,6 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, soloOf, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps,
+    canDrop, forcedPrivate, needsAttention, dropMessage,
   };
 };

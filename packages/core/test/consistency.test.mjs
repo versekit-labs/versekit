@@ -1,13 +1,14 @@
 // ACC-v3-fid-12 · 同一件事各处说法一致：
 //   ① 作品列表「最好的一条」和数据页同一作品的倍数一致（同一个「平时」口径）
 //   ② 成片还没有平台稿时，成片列表不写「已发布」，和页头「还没有平台稿」是同一句
-//   ③ 系统页页头「有 N 件事要处理」的 N 等于页面上列出来的条数
+//   ③ 系统页页头只合计四个分段，今天页单独处理平台稿
 // 数据用 vk demo seed 的演示数据（发布没挂成片，正是之前对不上的那种）。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-consistency-"));
 const { seedDemoAsync } = await import("../../../scripts/demo-seed.mjs");
@@ -57,16 +58,42 @@ test("② 没有平台稿的成片：状态是「还没有平台稿」，成片�
   assert.ok(at > 0 && at < src.indexOf('["pub", "已发布"]', at), "成片步骤条先判没有平台稿");
 });
 
-test("③ 系统页：待处理数和列出的条数同源（今天页的出问题平台稿）", () => {
-  const today = handlers["today"]({});
-  const inDb = core.open().prepare(`SELECT COUNT(*) n FROM publish WHERE state IN (${PROBLEM.map(() => "?").join(",")})`).get(...PROBLEM).n;
-  assert.ok(inDb >= 1);
-  assert.equal(today.problems.length, inDb, "今天页列出的出问题平台稿 = 库里现在出问题的");
+test("③ ACC-problems-01/07 系统页计数只合计分段，平台稿不发后今天待办少一件", () => {
+  const group = store.currentGroup();
+  const today = () => handlers.today({ group: group.id });
+  const before = today();
+  const failed = before.problems.find((p) => PROBLEM.includes(p.state));
+  assert.ok(failed, "演示数据包含可选择不发的平台稿");
   const sys = PUB("system.html");
-  // 列表的数据源和页头计数都读 ui.problems（由 today.problems 直接映射，不再按「近 7 天有失败任务」二次过滤）。
-  assert.match(sys, /ui\.problems = \(ui\.today\?\.problems \?\? \[\]\)\.map/);
-  assert.match(sys, /const needs = [^\n]*ui\.problems\.length/);
-  assert.doesNotMatch(sys, /ui\.today\?\.problems\?\.length/);
+  const draw = sys.match(/  function draw\(\) \{[\s\S]*?\n  \}/)[0];
+  const render = (today) => {
+    const main = { innerHTML: "" };
+    vm.runInNewContext(`${draw}; draw();`, {
+      main, document: {}, VK: { current: () => group, loginState: () => ({ key: "bad" }) },
+      ui: { tab: "devices", accounts: [{}], today }, TABS: [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]],
+      updateAvailable: () => false, publisherOffline: () => false, egressPaused: () => [],
+      updFailure: () => null, relayFailures: () => [{}, {}], fsTodo: () => 1,
+      tabDevices: () => "", tabNotify: () => "", syncGeoPoll() {}, syncFsPoll() {},
+    });
+    return main.innerHTML;
+  };
+  const initial = render(before);
+  assert.match(initial, /有 4 件事要处理/);
+  assert.match(initial, />账号 1<.*>设备 2<.*>通知 1</s);
+  assert.doesNotMatch(sys, /最近出的问题|data-retry|\/api\/runs/);
+  handlers["publish.drop"]({ publishId: failed.publishId });
+  const after = today();
+  assert.equal(after.problems.length, before.problems.length - 1);
+  assert.equal(after.awaiting.length, before.awaiting.length);
+  assert.ok(!after.problems.some((p) => p.publishId === failed.publishId));
+  assert.equal(render(after), initial);
+});
+
+test("ACC-problems-01 浏览器把系统页旧片段转到今天并保留查询参数", () => {
+  const script = PUB("system.html").match(/<script>\s*([\s\S]+?)<\/script>/)[1];
+  let destination;
+  vm.runInNewContext(script, { location: { hash: "#problems", search: "?group=ai", replace: (url) => { destination = url; } } });
+  assert.equal(destination, "/today?group=ai");
 });
 
 test("fid-11/13/14 页面里的文案与细节", () => {

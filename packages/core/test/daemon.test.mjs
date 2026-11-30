@@ -176,8 +176,8 @@ test("ACC-v3-fid-01 app.css 里没有 v1 旧样式，实测值与设计稿一致
 test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布时间：页面脚本里的口径", async () => {
   const get = async (p) => (await fetch(`${base}${p}`)).text();
   const [panel, today, works, work, system, shell, css] = await Promise.all(["/panel.js", "/today", "/works", "/work", "/system", "/shell.js", "/app.css"].map(get));
-  // 封面：作品、今天、成片步骤、系统页的问题行都走 cover()，页面里不再直接写占位图
-  for (const [name, src] of [["today", today], ["works", works], ["system", system]]) {
+  // 封面：作品、今天、成片步骤走 cover()，页面里不再直接写占位图。
+  for (const [name, src] of [["today", today], ["works", works]]) {
     assert.match(src, /cover\(/, `${name} 要用真实封面`);
     assert.doesNotMatch(src, /<img class="cv" src="\$\{BLANK\}"/, `${name} 不能再直接写占位图`);
   }
@@ -195,12 +195,12 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   assert.match(panel, /按时间发<\/button>/);
   assert.match(panel, /data-ed="save"/);
   // 系统页：墨色只出现在「这一步要你做的事」上（短信的发验证码和登录、窗口登录的我登录好了、填凭证、接中转），
-  // 而且这些都在各自的行内展开里，同一行同时只有一步；Connect TikTok、再试一次、现在更新都是描边
+  // 而且这些都在各自的行内展开里，同一行同时只有一步；Connect TikTok、现在更新都是描边。
   const sysInk = [...system.matchAll(/"([^"]{1,12})", "btn pri"/g)].map((m) => m[1]).sort();
   // 通知分段的每个步骤和「登录 Hifabu」各有自己的主按钮。平台登录需要操作时，Hifabu 登录按钮改用描边。
   assert.deepEqual(sysInk, ["保存", "发验证码", "安装并继续", "我登录好了", "登录", "接入", "接飞书", "去飞书里开通", "登录 Hifabu"].sort());
   assert.match(system, /connected\(a\) \? "link" : "btn"/);
-  assert.match(system, /<button class="btn" data-retry=/);
+  assert.doesNotMatch(system, /data-retry=/, "平台稿重试在今天和作品详情");
   // 已发布的行，时间列是发布时间；竖版成片视频框 360px
   assert.match(panel, /isPub && p\.publishedAt != null \? p\.publishedAt : p\.scheduledAt/);
   assert.match(panel, /videoHeight > v\.videoWidth/);
@@ -319,8 +319,8 @@ test("旧地址不 404：/accounts/add、/groups 跳到系统页对应位置（A
   assert.match(html, /\/api\/accounts/, "账号从 /api 来");
   assert.doesNotMatch(html, /src=["'][^"']*store\.js/, "不能引用原型 store.js 的假数据");
 
-  // 发布台、任务页已删除（ACC-v2-sys-10）：旧地址跳到新页对应位置，不 404。
-  const GONE = { "/publish": "/today", "/publish.html": "/today", "/runs": "/system#problems", "/runs.html": "/system#problems", "/tasks": "/system#problems" };
+  // ACC-problems-01：旧发布台和任务页统一跳到今天。
+  const GONE = { "/publish": "/today", "/publish.html": "/today", "/runs": "/today", "/runs.html": "/today", "/tasks": "/today" };
   for (const [path, to] of Object.entries(GONE)) {
     const res = await fetch(`${base}${path}`, { redirect: "manual" });
     assert.equal(res.status, 302, `${path} 应该跳转而不是 404`);

@@ -463,9 +463,9 @@
     return request(`/api/publishes/${encodeURIComponent(publishId)}/edit`, { method: "POST", body });
   }
 
-  async function retryPublish(publishId) {
+  async function publishAction(publishId, action, extra = {}) {
     if (!publishId) throw new Error("先指定一条平台稿");
-    return request(`/api/publishes/${encodeURIComponent(publishId)}/retry`, { method: "POST", body: { publishId } });
+    return request(`/api/publishes/${encodeURIComponent(publishId)}/${action}`, { method: "POST", body: { publishId, ...extra } });
   }
 
   /**
@@ -551,5 +551,9 @@
   /** 话题输入：逗号、顿号、空格、# 都能分；去掉 # 和重复。 */
   VK.parseTags = (text) => [...new Set(String(text ?? "").split(/[,，、\s]+/).map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))];
   VK.editPublish = editPublish;
-  VK.retryPublish = retryPublish;
+  VK.retryPublish = (id, { again = false } = {}) => publishAction(id, "retry", again ? { again } : {});
+  VK.dropPublish = (id) => publishAction(id, "drop");
+  VK.ackPublish = (id) => publishAction(id, "ack");
+  VK.skipPublish = (id) => publishAction(id, "skip");
+  VK.unskipPublish = (id) => publishAction(id, "unskip");
 })();

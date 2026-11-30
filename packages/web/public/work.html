@@ -17,6 +17,7 @@
 .below{margin-top:14px;display:grid;gap:14px}
 .note .acts{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 .note .why{margin-top:2px;overflow-wrap:anywhere}
+.note.quiet{background:var(--hover);color:var(--ink2)}
 @media (max-width:1040px){.grid{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
@@ -38,24 +39,22 @@
   const main = document.getElementById("main");
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
-  const state = { work: null, cutId: params.get("cut"), opened: new Set(), ver: new Map() };
+  const state = { work: null, cutId: params.get("cut"), retryId: null, opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, pending, cutHasPending, fallback, confirmPanel, cutSteps } = panel;
+  const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, cutHasPending, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, needsAttention, dropMessage } = panel;
 
-  const PROBLEM = new Set(["failed", "blocked", "expired"]);
   const PUBLISHED = new Set(["published", "published_limited"]);
-  // 已发出但被平台锁成私享：不是「都发完了」，要让人去平台上改可见性；重试会重传，所以不给「再试一次」。
-  const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
-  const hasProblem = (c) => c.publishes.some((p) => PROBLEM.has(p.state) || forcedPrivate(p));
 
   function pickCut(work, prefer) {
     if (prefer && work.cuts.some((c) => c.id === prefer)) return prefer;
-    return (work.cuts.find(cutHasPending) ?? work.cuts.find(hasProblem) ?? work.cuts[0])?.id ?? null;
+    return (work.cuts.find(cutHasPending) ?? work.cuts.find((cut) => cut.publishes.some(needsAttention)) ?? work.cuts[0])?.id ?? null;
   }
 
   async function load({ advance = false } = {}) {
     state.work = (await VK.work(id)).work;
-    const prefer = advance ? (state.work.cuts.find(cutHasPending)?.id ?? state.cutId) : state.cutId;
+    const publishId = params.get("publish");
+    const fromPublish = publishId && state.work.cuts.find((cut) => cut.publishes.some((p) => p.id === publishId))?.id;
+    const prefer = advance ? (state.work.cuts.find(cutHasPending)?.id ?? state.cutId) : state.cutId ?? fromPublish;
     state.cutId = pickCut(state.work, prefer);
     render();
   }
@@ -65,7 +64,7 @@
     const ps = work.cuts.flatMap((c) => c.publishes);
     const n = (set) => ps.filter((p) => set.has(p.state)).length;
     switch (work.status?.key) {
-      case "problem": return ["bad", `有 ${n(PROBLEM) + ps.filter(forcedPrivate).length} 条出了问题`];
+      case "problem": return ["bad", `有 ${ps.filter(needsAttention).length} 条出了问题`];
       case "awaiting_confirm": {
         // 草稿箱不是「已发布」，也不是普通「等确认」：要说清得去手机上点发布（ACC-douyin-04）。
         const drafts = n(new Set(["draft_pending"]));
@@ -76,9 +75,10 @@
       }
       case "scheduled": return ["sched", `${n(new Set(["queued", "auto_running", "draft_running"]))} 条已确认，等时间`];
       case "done": {
-        const forced = ps.filter(forcedPrivate).length;
+        const forced = ps.filter((p) => forcedPrivate(p) && needsAttention(p)).length;
         return forced ? ["bad", `${forced} 条被锁成了私享`] : ["pub", "都发完了"];
       }
+      case "canceled": return ["", "不发了"];
       default: return ["", work.status?.label ?? ""];
     }
   }
@@ -90,28 +90,55 @@
       const name = pfName(p.platform);
       if (PUBLISHED.has(p.state) && p.publishedAt != null) ev.push([p.publishedAt, `${name} 已发布`, false]);
       else if (p.state === "queued" && p.scheduledAt != null) ev.push([p.scheduledAt, p.scheduledAt <= Date.now() ? `${name} 已确认，正在发` : `${name} 已确认，到时间发`, false]);
-      else if (PROBLEM.has(p.state)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, true]);
+      else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
+      if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
       if (p.coverWarning) ev.push([p.coverWarning.at, `${name} ${p.coverWarning.message}`, false]);
     }
     return ev.sort((a, b) => a[0] - b[0]);
   }
 
   function resultsTable(cut, multi) {
-    const rows = cut.publishes.filter((p) => PUBLISHED.has(p.state) && p.publishedAt != null)
-      .sort((a, b) => b.publishedAt - a.publishedAt);
+    const rows = cut.publishes.filter((p) => p.state === "canceled" || (PUBLISHED.has(p.state) && p.publishedAt != null))
+      .sort((a, b) => (b.publishedAt ?? 0) - (a.publishedAt ?? 0));
     if (!rows.length) return "";
     const body = rows.map((p) => {
+      const platform = `<td><span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>${p.accountName ? `<div class="sub">${esc(p.accountName)}</div>` : ""}</td>`;
+      if (p.state === "canceled") return `<tr>${platform}<td class="sub" colspan="4">不发了</td></tr>`;
       const q = p.multiple;
       const verdict = q == null ? "还没法比" : esc(p.verdictLabel ?? "");
       const verdictTitle = q == null ? ` title="${esc(p.reason ?? "")}"` : "";
       const typ = q == null ? '<span class="sub">—</span>'
         : `<div class="typ ${ratioCls(q)}" role="img" aria-label="${ratioText(q)}，${verdict}" title="竖线是这个账号最近 20 条的中位数"><i style="width:${Math.min(100, q * 40)}%"></i><u></u></div>`;
-      return `<tr><td><span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>${p.accountName ? `<div class="sub">${esc(p.accountName)}</div>` : ""}</td>` +
+      return `<tr>${platform}` +
         `<td class="sub">${esc(when(p.publishedAt).text)}</td><td class="n">${fmt(p.play24h)}</td><td class="n sub">${fmt(p.baselineMedian)}</td><td>${typ}</td>` +
         `<td class="n"><span class="x ${ratioCls(q)}">${ratioText(q)}</span><div class="sub"${verdictTitle}>${verdict}</div></td></tr>`;
     }).join("");
     return `<div><h2 style="margin-bottom:8px">${multi ? esc(cut.title) + "的" : ""}结果 · 发布 24 小时的播放，和每个账号自己的平时比</h2>` +
       `<div class="tblwrap"><table><thead><tr><th>平台</th><th>发布</th><th class="n">24 小时播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${body}</tbody></table></div></div>`;
+  }
+
+  function problemNote(p) {
+    const name = pfName(p.platform);
+    const locked = forcedPrivate(p);
+    const acked = locked && p.ackedAt != null;
+    const covered = p.coveredBy;
+    const asking = state.retryId === p.id;
+    const manual = p.state === "notify_pending";
+    const summary = locked ? `已发出，但被锁成了私享${acked ? "（你已经知道了）" : ""}`
+      : covered ? "这支没发出去。" : manual && !p.error ? "需要你手动处理" : "没有发出去";
+    const detail = covered ? `这个作品的${name}已经用「${covered.cutTitle}」${PUBLISHED.has(covered.state) ? "发了" : "安排发布了"}。`
+      : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
+    const history = '<a class="btn" href="#history">看经过</a>';
+    const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
+    const retry = `<button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
+    const buttons = acked ? "" : locked
+      ? history + `<button class="btn" type="button" data-ack="${esc(p.id)}">知道了</button>`
+      : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
+    const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
+      `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
+    return `<div class="note ${covered || acked ? "quiet" : "bad"}"><b>${esc(name)}：${esc(summary)}</b>` +
+      (detail ? `<div class="why">${esc(detail)}</div>` : "") +
+      (asking ? confirm : buttons ? `<div class="acts">${buttons}</div>` : "") + "</div>";
   }
 
   function render() {
@@ -125,7 +152,7 @@
     }
     const multi = work.cuts.length > 1;
     const [cls, txt] = workState(work);
-    const issues = cut.publishes.filter((p) => PROBLEM.has(p.state) || p.state === "notify_pending" || forcedPrivate(p));
+    const issues = cut.publishes.filter((p) => canDrop(p) || p.state === "notify_pending" || forcedPrivate(p));
     const current = VK.current();
 
     main.innerHTML =
@@ -133,12 +160,10 @@
       `<div class="wh"><h1>${esc(work.title)}</h1><span class="sub">${esc(when(work.createdAt).text)} 入库${multi ? ` · ${work.cuts.length} 支成片` : ""}${current ? " · " + esc(current.name) : ""}</span>` +
       `<span class="st ${cls}">${esc(txt)}</span></div>` +
       `<div class="panel grid"><div>${confirmPanel(work, cut)}</div>` +
-      `<div>${cutSteps(work, cut.id)}<div class="sidebox ${multi ? "" : "first"}"><h2>经过${multi ? " · " + esc(cut.title) : ""}</h2>` +
+      `<div>${cutSteps(work, cut.id)}<div id="history" class="sidebox ${multi ? "" : "first"}" tabindex="-1"><h2>经过${multi ? " · " + esc(cut.title) : ""}</h2>` +
       `<div class="tl" style="margin-top:6px">${events(work, cut).map(([at, t, bad]) => `<b>${esc(when(at).text)}</b><span class="${bad ? "bad" : ""}">${esc(t)}</span>`).join("")}</div></div></div></div>` +
       `<div class="below">` +
-      issues.map((p) => `<div class="note bad"><b>${esc(pfName(p.platform))}：${forcedPrivate(p) ? "已发出，但被锁成了私享" : p.state === "notify_pending" && !p.error ? "需要你手动处理" : "没有发出去"}</b>` +
-        `<div class="why">${esc(p.error?.message ?? (p.state === "notify_pending" ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来"))}</div>` +
-        (forcedPrivate(p) ? "" : `<div class="acts"><button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button></div>`) + `</div>`).join("") +
+      issues.map(problemNote).join("") +
       resultsTable(cut, multi) + `</div>` +
       ``;
 
@@ -157,6 +182,7 @@
       await fn();
       if (okMessage) window.VKShell?.toast(okMessage);
       await load(opts);
+      await window.VKShell?.refreshTodo?.(null, { notify: true });
     } catch (err) {
       window.VKShell?.toast(err.message || "没成功");
       // 被平台规则挡住的原因已经记在这一行上：重新读一次，让它马上显示出来（ACC-confirm-fb-08）。
@@ -167,18 +193,31 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-solo],[data-retry],[data-ver]");
+    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver]");
     if (!el) return;
     const d = el.dataset;
-    if (d.cut) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; render(); return; }
+    if (d.cut && !d.miss) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; state.retryId = null; render(); return; }
     if (d.more) { state.opened.has(d.more) ? state.opened.delete(d.more) : state.opened.add(d.more); render(); return; }
     if (d.ver) { const [cutId, versionId] = d.ver.split(":"); state.ver.set(cutId, versionId); render(); return; }
     if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
-    if (d.retry) { act(() => VK.retryPublish(d.retry), "正在重试"); return; }
-    if (d.solo && d.pub) {
-      const map = { approve: VK.approvePublish, now: VK.publishNow, manual: VK.publishManual };
-      const done = { approve: "小红书这条已确认", now: "好，现在就发这一条", manual: "好，这条你自己发" };
-      act(() => map[d.solo](d.pub), done[d.solo], { advance: true });
+    if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
+    if (d.retryCancel || d.retryAgain) {
+      state.retryId = null;
+      if (d.retryAgain) act(() => VK.retryPublish(d.retryAgain, { again: true }), "正在重试");
+      else {
+        render();
+        main.querySelector(`[data-retry="${CSS.escape(d.retryCancel)}"]`)?.focus();
+      }
+      return;
+    }
+    const cut = state.work.cuts.find((c) => c.id === state.cutId);
+    const p = cut?.publishes.find((p) => p.id === (d.drop ?? d.retry));
+    if (p && d.drop) { act(() => VK.dropPublish(p.id), dropMessage(p, cut.title)); return; }
+    if (p && d.retry) {
+      if (!p.coveredBy) { act(() => VK.retryPublish(p.id), "正在重试"); return; }
+      state.retryId = p.id;
+      render();
+      main.querySelector(`[data-retry-again="${CSS.escape(p.id)}"]`)?.focus();
     }
   });
 
@@ -195,6 +234,7 @@
   try {
     await VK.ready();
     await load();
+    if (location.hash === "#history") document.getElementById("history")?.scrollIntoView({ block: "center" });
   } catch (err) {
     main.innerHTML = `<div class="hd"><h1>作品详情</h1></div><a class="crumb" href="/works">← 作品</a><div class="panel empty">读不到这个作品：${esc(err.message)}</div>` +
       ``;

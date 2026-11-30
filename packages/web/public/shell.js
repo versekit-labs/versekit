@@ -52,6 +52,21 @@
     badge.hidden = !n;
   }
 
+  const countTodo = (today) => (today?.awaiting?.length ?? 0) + (today?.problems?.length ?? 0);
+  const todoUpdates = typeof window.BroadcastChannel === "function" ? new window.BroadcastChannel("vk-today") : null;
+
+  async function refreshTodo(today, { notify = false } = {}) {
+    if (notify) todoUpdates?.postMessage("changed");
+    const nav = document.querySelector("nav.nav");
+    if (!nav || !window.VK) return;
+    try {
+      fillTodo(nav, countTodo(today ?? await window.VK.today()));
+    } catch {
+      // 暂时读不到时保留上次的数字。
+    }
+  }
+  if (todoUpdates) todoUpdates.onmessage = () => { void refreshTodo(); };
+
   const groupBadge = (group, count) =>
     `<span class="grp-tools">${group.id === window.VK.current()?.id ? '<i class="tick">当前</i>' : ""}${
       count ? `<b class="cnt" title="这个组里有 ${count} 件事等你">${count}</b>` : ""
@@ -217,12 +232,11 @@
     } catch {
       today = null;
     }
-    const mine = today ? today.awaiting.length + today.problems.length : 0;
     const pending = {};
     for (const other of today?.others ?? []) pending[other.group.id] = other.total;
 
     renderGroupSwitch(nav, groups, current, pending);
-    fillTodo(nav, mine);
+    fillTodo(nav, countTodo(today));
     await renderHealth(nav, current, today?.notify ?? null);
   }
 
@@ -300,7 +314,7 @@
     };
   }
 
-  window.VKShell = { render, NAV, toast, pageKey, refreshHealth, makeBuildWatcher, hasUnsavedInput };
+  window.VKShell = { render, NAV, toast, pageKey, refreshHealth, refreshTodo, makeBuildWatcher, hasUnsavedInput };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => (render(), watchBuild()));
   else (render(), watchBuild());
 })();
