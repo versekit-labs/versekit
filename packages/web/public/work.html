@@ -14,10 +14,15 @@
 .tl b{font-weight:600;white-space:nowrap}
 .tl span{overflow-wrap:anywhere}
 .tl .bad{color:var(--bad)}
-.below{margin-top:14px;display:grid;gap:14px}
+.below{margin-top:14px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 .note .acts{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 .note .why{margin-top:2px;overflow-wrap:anywhere}
 .note.quiet{background:var(--hover);color:var(--ink2)}
+.edit-diff{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:10px 0 0}
+.edit-diff dt{color:var(--ink2)}
+.edit-diff dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.edit-diff del{color:var(--ink2)}
+.edit-diff ins{background:var(--mark-bg);text-decoration:none}
 @media (max-width:1040px){.grid{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
@@ -41,13 +46,18 @@
   const id = params.get("id");
   const state = { work: null, cutId: params.get("cut"), retryId: null, opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, cutHasPending, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, needsAttention, dropMessage } = panel;
+  const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, cutHasPending, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, needsAttention, dropMessage, openPublished } = panel;
 
   const PUBLISHED = new Set(["published", "published_limited"]);
+  const hasEdit = (p) => PUBLISHED.has(p.state) && Boolean(p.pendingEdit);
+  const copyFields = { title: "标题", body: "正文", tags: "话题" };
+  const tagText = (tags) => (tags ?? []).map((tag) => "#" + tag).join(" ");
+  const segmenter = new Intl.Segmenter();
 
   function pickCut(work, prefer) {
     if (prefer && work.cuts.some((c) => c.id === prefer)) return prefer;
-    return (work.cuts.find(cutHasPending) ?? work.cuts.find((cut) => cut.publishes.some(needsAttention)) ?? work.cuts[0])?.id ?? null;
+    return (work.cuts.find(cutHasPending) ?? work.cuts.find((cut) => cut.publishes.some(needsAttention)) ??
+      work.cuts.find((cut) => cut.publishes.some(hasEdit)) ?? work.cuts[0])?.id ?? null;
   }
 
   async function load({ advance = false } = {}) {
@@ -141,6 +151,76 @@
       (asking ? confirm : buttons ? `<div class="acts">${buttons}</div>` : "") + "</div>";
   }
 
+  function textDiff(before, after) {
+    const tokens = (text) => Array.from(segmenter.segment(text ?? ""), ({ segment }) => segment);
+    const old = tokens(before);
+    const next = tokens(after);
+    let start = 0;
+    while (start < old.length && old[start] === next[start]) start++;
+    let end = 0;
+    while (end < Math.min(old.length, next.length) - start && old[old.length - 1 - end] === next[next.length - 1 - end]) end++;
+    const a = old.slice(start, old.length - end);
+    const b = next.slice(start, next.length - end);
+    const prefix = esc(old.slice(0, start).join(""));
+    const suffix = esc(old.slice(old.length - end).join(""));
+    const wrap = (tag, value) => tag && value ? `<${tag}>${esc(value)}</${tag}>` : esc(value);
+
+    // 两头相同的内容直接保留。限制中间对齐的开销，长段整换时直接显示前后两段。
+    if (!a.length || !b.length || a.length * b.length > 250_000) {
+      return prefix + wrap("del", a.join("")) + wrap("ins", b.join("")) + suffix;
+    }
+    const width = b.length + 1;
+    const common = new Uint16Array((a.length + 1) * width);
+    for (let i = a.length - 1; i >= 0; i--) {
+      for (let j = b.length - 1; j >= 0; j--) {
+        const k = i * width + j;
+        common[k] = a[i] === b[j] ? 1 + common[k + width + 1] : Math.max(common[k + width], common[k + 1]);
+      }
+    }
+    const runs = [];
+    const add = (tag, value) => {
+      if (runs.at(-1)?.tag === tag) runs.at(-1).value += value;
+      else runs.push({ tag, value });
+    };
+    let i = 0, j = 0;
+    while (i < a.length || j < b.length) {
+      const k = i * width + j;
+      if (i < a.length && a[i] === b[j]) { add("", a[i++]); j++; }
+      else if (i < a.length && (j === b.length || common[k + width] >= common[k + 1])) add("del", a[i++]);
+      else add("ins", b[j++]);
+    }
+    return prefix + runs.map(({ tag, value }) => wrap(tag, value)).join("") + suffix;
+  }
+
+  function editNote(p) {
+    const edit = p.pendingEdit;
+    const diff = (field, label) => {
+      if (!Object.hasOwn(edit, field)) return "";
+      const value = field === "tags" ? textDiff(tagText(p.tags), tagText(edit.tags)) : textDiff(p[field], edit[field]);
+      return `<dt>${label}</dt><dd>${value}</dd>`;
+    };
+    const coverName = (path) => path?.split(/[\\/]/).at(-1) || "没有封面文件";
+    const coverDiff = Object.hasOwn(edit, "cover")
+      ? `<dt>封面</dt><dd><del>已发出：${esc(coverName(p.publishedCover))}</del><br><ins>最新：${esc(coverName(edit.cover))}</ins></dd>` : "";
+    const account = p.accountName ? ` · ${esc(p.accountName)}` : "";
+    return `<section class="note" data-published-edit="${esc(p.id)}"><h2>已发出的和最新文案不一样</h2>` +
+      `<div class="sub"><span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>${account}</div>` +
+      `<dl class="edit-diff">${Object.entries(copyFields).map(([field, label]) => diff(field, label)).join("")}${coverDiff}</dl>` +
+      `<div class="acts"><button class="btn" type="button" data-copy-published-edit="${esc(p.id)}">复制新文案</button>` +
+      openPublished(p.url) +
+      `<button class="btn" type="button" data-mark-published-edit="${esc(p.id)}">我已在平台上改好</button></div></section>`;
+  }
+
+  async function copyNewText(p) {
+    const { title, body, tags } = { ...p, ...p.pendingEdit };
+    try {
+      await navigator.clipboard.writeText([title, body, tagText(tags)].filter(Boolean).join("\n\n"));
+      window.VKShell?.toast("已复制新文案");
+    } catch {
+      window.VKShell?.toast("复制失败，请检查浏览器的剪贴板权限");
+    }
+  }
+
   function render() {
     const work = state.work;
     const cut = work.cuts.find((c) => c.id === state.cutId) ?? work.cuts[0];
@@ -164,6 +244,7 @@
       `<div class="tl" style="margin-top:6px">${events(work, cut).map(([at, t, bad]) => `<b>${esc(when(at).text)}</b><span class="${bad ? "bad" : ""}">${esc(t)}</span>`).join("")}</div></div></div></div>` +
       `<div class="below">` +
       issues.map(problemNote).join("") +
+      cut.publishes.filter(hasEdit).map(editNote).join("") +
       resultsTable(cut, multi) + `</div>` +
       ``;
 
@@ -193,7 +274,7 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver]");
+    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit]");
     if (!el) return;
     const d = el.dataset;
     if (d.cut && !d.miss) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; state.retryId = null; render(); return; }
@@ -211,7 +292,17 @@
       return;
     }
     const cut = state.work.cuts.find((c) => c.id === state.cutId);
-    const p = cut?.publishes.find((p) => p.id === (d.drop ?? d.retry));
+    const p = cut?.publishes.find((p) => p.id === (d.copyPublishedEdit ?? d.markPublishedEdit ?? d.drop ?? d.retry));
+    if (p && hasEdit(p)) {
+      if (d.copyPublishedEdit) { copyNewText(p); return; }
+      if (d.markPublishedEdit) {
+        if (!busy && !panel.guard()) act(async () => {
+          const result = await VK.markPublishEdited(p.id);
+          window.VKShell?.toast(result.message);
+        });
+        return;
+      }
+    }
     if (p && d.drop) { act(() => VK.dropPublish(p.id), dropMessage(p, cut.title)); return; }
     if (p && d.retry) {
       if (!p.coveredBy) { act(() => VK.retryPublish(p.id), "正在重试"); return; }

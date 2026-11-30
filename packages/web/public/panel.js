@@ -210,6 +210,8 @@ window.VKPanel = function createPanel(state) {
   const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
   const needsAttention = (p) => (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
   const dropMessage = (p, cutTitle) => `已不发：${pfName(p.platform)} · ${cutTitle}。记录留在作品页`;
+  const openPublished = (url, label = "打开这条") => /^https?:\/\//i.test(url ?? "")
+    ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : "";
   // 已经送进草稿箱、要人去手机上点发布的平台稿（抖音第一版）。不是已发布，也不该再催「确认」。
   const draftsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter((p) => p.state === "draft_pending");
   const draftText = (n) => `${n} 条已送到草稿箱，去手机上发`;
@@ -1108,6 +1110,6 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, soloOf, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps,
-    canDrop, forcedPrivate, needsAttention, dropMessage, coverRatioNote, coverRow, detHtml,
+    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, coverRatioNote, coverRow, detHtml,
   };
 };

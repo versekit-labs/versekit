@@ -18,9 +18,12 @@
 .oth .bd{min-width:0}
 .oth .bd .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .oth .a{margin-left:auto;display:flex;gap:8px;flex:none}
-.oth.bad{flex-wrap:wrap}
-.oth.bad .bd{flex:1 1 160px}
-.oth.bad .a{flex:0 1 auto;flex-wrap:wrap}
+.oth.bad,.oth.edit-todo{flex-wrap:wrap}
+.oth.bad .bd,.oth.edit-todo .bd{flex:1 1 160px}
+.oth.bad .a,.oth.edit-todo .a{flex:0 1 auto;flex-wrap:wrap}
+.oth.edit-todo:not(.bad){border-color:var(--mark-line)}
+.oth.edit-todo .t a{display:inline-block;max-width:100%;line-height:32px;overflow:hidden;text-overflow:ellipsis;vertical-align:top;color:inherit}
+.oth.edit-todo .sub{overflow-wrap:anywhere}
 .oth .why{color:var(--bad);overflow-wrap:anywhere}
 .calm{padding:36px 28px}
 .calm h3{margin-bottom:4px}
@@ -47,7 +50,12 @@
   const main = document.getElementById("main");
   const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage } = panel;
+  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage, openPublished } = panel;
+
+  const editCommands = {
+    "publish.markEdited": VK.markPublishEdited,
+    "publish.discardEdit": VK.discardPublishEdit,
+  };
 
   async function loadWork(id) {
     if (!id) return null;
@@ -92,6 +100,35 @@
       `${scheduled.length > 7 ? `<div class="sub" style="padding-top:4px">还有 ${scheduled.length - 7} 条在后面</div>` : ""}</div>`;
   }
 
+  function problemRow(p) {
+    const thumb = cover(state.covers.get(p.workId), 52, 39);
+    const workUrl = `/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : "&publish=" + encodeURIComponent(p.publishId)}`;
+    const history = `<a class="btn" href="${esc(workUrl)}#history">看经过</a>`;
+    const privateAck = forcedPrivate(p) ? `<button class="btn" type="button" data-ack="${esc(p.publishId)}">知道了</button>` : "";
+    if (p.pendingEdit || p.publishedLinks?.length) {
+      const links = p.publishedLinks ?? [];
+      const account = [p.cutTitle, pfName(p.platform), p.accountName].filter(Boolean).join(" · ");
+      const edit = p.pendingEdit ? (p.error?.code === "published_copy_changed" ? p.error.message
+        : `已发出的和最新文案不一样，请在${pfName(p.platform)}里编辑。`) : "";
+      const linkNotes = p.error?.code === "copy_has_link" ? [p.error.message] : links.map((link) => link.message);
+      const messages = [...linkNotes, edit].filter(Boolean);
+      const actions = (p.actions ?? []).map(({ label, url, command, args }) => {
+        if (url) return openPublished(url, label);
+        if (!Object.hasOwn(editCommands, command) || args?.publishId !== p.publishId) return "";
+        return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
+      }).join("");
+      const tone = links.length || privateAck ? "bad" : "wait";
+      return `<div class="oth edit-todo ${tone}" data-published-todo="${esc(p.publishId)}"><span class="st ${tone}"></span>${thumb}` +
+        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(account)}</div>` +
+        messages.map((message) => `<div class="sub${links.length ? " why" : ""}">${esc(message)}</div>`).join("") +
+        (privateAck ? `<div class="sub why">${esc(p.error.message)} ${history}</div>` : "") +
+        `</div><div class="a">${actions}</div></div>`;
+    }
+    return `<div class="oth bad"><span class="st bad"></span>${thumb}` +
+      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${esc(p.state === "published_limited" ? "已发出，但" : "")}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
+      `<div class="a">${history}${privateAck || (canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : "")}</div></div>`;
+  }
+
   function render() {
     const data = state.data;
     const current = VK.current();
@@ -115,7 +152,7 @@
         `<div>${cutSteps(work, cut.id)}${upcomingBox(scheduled)}</div></div>`;
     } else if (awaiting.length) {
       focus = `<div class="panel calm"><h3>正在读这条作品的成片…</h3></div>`;
-    } else {
+    } else if (!problems.length && !data.relogin?.length && !data.egress?.pausedCount) {
       focus = `<div class="panel calm"><h3>今天没有要你处理的</h3><div class="sub">${
         scheduled.length
           ? `接下来 ${scheduled.length} 条已经确认过，会按时间发。最近一条：${esc(when(scheduled[0].scheduledAt).text)}，${esc(pfName(scheduled[0].platform))}。`
@@ -137,12 +174,7 @@
         `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${n} 条等你确认${drafts.length ? ` · ${drafts.length} 条已送到草稿箱，去手机上发` : ""}</div></div>` +
         `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(w.workId)}">去确认</a></div></div>`;
     }).join("");
-    const badOnes = problems.map((p) => `<div class="oth bad"><span class="st bad"></span>${cover(state.covers.get(p.workId), 52, 39)}` +
-      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${esc(p.state === "published_limited" ? "已发出，但" : "")}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
-      `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : "&publish=" + encodeURIComponent(p.publishId)}#history">看经过</a>` +
-      (forcedPrivate(p) ? `<button class="btn" type="button" data-ack="${esc(p.publishId)}">知道了</button>`
-        : canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : "") +
-      `</div></div>`).join("");
+    const badOnes = problems.map(problemRow).join("");
     // 要重新扫码的账号（视频号）：登录过期了，提前放进「要处理」，不等到发布失败才知道。
     const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
       `<div class="bd"><div class="t">${esc(r.text)}</div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
@@ -192,6 +224,7 @@
       notifyNote +
       arrivals +
       focus +
+      (badOnes || relogin ? '<h2 class="sec">要处理</h2>' : "") +
       `<div class="others" ${more || badOnes || relogin ? "" : "hidden"}>${relogin}${more}${badOnes}</div>` +
       groupRows +
       `<h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>` +
@@ -226,7 +259,7 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-ver],[data-group]");
+    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-ver],[data-group],[data-edit-command]");
     if (!el) return;
     const d = el.dataset;
 
@@ -244,6 +277,14 @@
     if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
     if (d.retry) { act(() => VK.retryPublish(d.retry), "正在重试"); return; }
     if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
+    if (Object.hasOwn(editCommands, d.editCommand)) {
+      if (busy || panel.guard()) return;
+      act(async () => {
+        const result = await editCommands[d.editCommand](d.publishId);
+        window.VKShell?.toast(result.message);
+      });
+      return;
+    }
     if (d.drop) {
       const p = state.data.problems.find((p) => p.publishId === d.drop);
       if (p) act(async () => {
