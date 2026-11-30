@@ -122,3 +122,42 @@ E3 没做到的平台，一律走 E2 的「去平台上手动改」，不会静�
 
 - **[ACC-edit-09]** 适配器契约（`docs/adapter-contract.md`）加上可选的 `capabilities.edit.fields` 和 `edit({ publish, changes })`。core 只对声明了的平台、声明了的字段走自动编辑，其余字段和平台走 E2 的手动路径，界面上写明哪个字段要手动改、为什么。有测试（一个只声明 `title`、`body` 的 stub 适配器，换封面时这一项标为手动）。
 - **[ACC-edit-10]** 自动编辑要人先看差异再确认，确认后排进发布机队列，受出口位置暂停、账号登录状态、最小间隔的约束，不占每日上限。成功后写回文案记录、清掉 `pendingEdit`；失败时留 `error_code` 和人话，留在原处。每个平台开 `edit` 的 PR 要附上该平台可以编辑哪些字段的证据；验收只用 stub 或录制的页面，真机编辑一次列为「待人工」。第一单：YouTube（`videos.update`、`thumbnails.set`）。
+
+## 8. 补充（0.3.3 实测后）
+
+assurelane-videos 用 0.3.3 跑 dry-run 验证：链接检查和 `copy_fallback` 都准确，链接检查也会查回退来的正文。另外发现三处要补。
+
+### 8.1 dry-run 也要预告「已发出的会有改动」
+
+现状：`publishedChanged` 只在正式交付的回报里出现。dry-run 时制作机不知道哪些平台稿已经发出，所以改了已发出的小红书正文，也没有任何提示。
+
+所有者不想为了看这个提示而真推一次，所以要在预演阶段就能看到。
+
+做法：只改制作机，不改快照协议，也不改中转。
+
+- dry-run 时，制作机向中转查**同一 `work.key` 最近一次已经入库的投递**（`GET /v1/deliveries?view=maker`，再读 `/v1/deliveries/:id`），拿到这次投递的清单和回报 `summary`。
+- 从回报里找出已发出的平台稿：`kept` 或 `cuts[].kept` 中 `state` 为 `published`、`published_limited` 的那些，按「成片 + 平台」对应。
+- 对这些成片和平台，用同一套 `effectiveCopy` 规则（含回退），把这次清单算出的有效文案和上次清单的有效文案比较；封面比较文件身份。
+- 有差异就列进 dry-run 输出的 `publishedChangedPreview`，每项包括：成片、平台、字段、`how: "manual"`，以及 `basis`（例如「按上次交付 dl_8012e335fd7fa9c3 的回报」）。
+- 技能的话术：「这几条已经发出去了，这次改的不会自动改到平台上，交过去之后要去 App 里改。」
+- 找不到上次入库的投递时（比如中转已经清掉了），输出一句 `publishedChangedPreview: null` 和原因「找不到上次交付记录，没法预告已发出的改动，以正式回报为准」，不报错。
+- 这是预告，以正式回报的 `publishedChanged` 为准。所有者在发布机上点过「我已在平台上改好」，或者在别的制作机上交过，预告都可能不准；输出里要写明这一点。
+
+### 8.2 问题要标明挡不挡确认
+
+现状：有 `copy_has_link` 时 `ok` 仍然是 `true`，交付方容易以为可以放行。
+
+- `ok` 的含义不变，仍是「能交」。
+- dry-run 和交付回报里，每个 problem 加上 `blocksConfirm: true | false`。`copy_has_link`、`copy_too_long`、账号要重新登录这几类是 `true`，`copy_fallback` 这类提醒是 `false`。
+- 顶层加 `confirmBlocked`：数一下 `blocksConfirm: true` 的 problem 有几条。大于 0 时，人话第一句写「能交，但有 N 条到了发布机也确认不了，先改再交更省事」。
+
+### 8.3 文案不提「官网」
+
+- `copy_has_link` 的人话改成「<平台>不能放链接，只有 YouTube 可以」。
+- `web`（官网）仍然可以放链接，但所有者的清单里不交官网，人话里不再提它。只有被检查的平台本身是官网时，才不报这一条（本来也不会报）。
+
+### 8.4 验收口径（补）
+
+- **[ACC-edit-11]** `hifabu work push --dry-run`：同一 `work.key` 有已经入库的上次投递时，按上次的清单和回报预告已发出平台稿的改动，输出 `publishedChangedPreview`，每项有成片、平台、字段、`how`、`basis`。没有上次记录时，输出 `null` 和原因，不报错。测试：上次回报里小红书「中文竖屏」已发出，这次只改了 `copy.xiaohongshu.body`，预告里正好这一项；没改时为空数组。完整版和小程序输出一致。不改中转和快照协议。
+- **[ACC-edit-12]** dry-run 和交付回报的每个 problem 都带 `blocksConfirm`：`copy_has_link`、`copy_too_long`、账号要重新登录这几类为 `true`，`copy_fallback` 为 `false`。顶层有 `confirmBlocked` 计数，大于 0 时人话第一句写明「能交，但有 N 条到了发布机也确认不了」。有测试。
+- **[ACC-edit-13]** `copy_has_link` 的人话是「<平台>不能放链接，只有 YouTube 可以」，发布机界面、dry-run、回报里都不出现「官网」二字。有测试。

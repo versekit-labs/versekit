@@ -813,6 +813,10 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 - [ACC-edit-09] 适配器契约（`docs/adapter-contract.md`）加上可选的 `capabilities.edit.fields` 和 `edit({ publish, changes })`。core 只对声明了的平台、声明了的字段走自动编辑，其余字段和平台走 E2 的手动路径，界面上写明哪个字段要手动改、为什么。有测试（一个只声明 `title`、`body` 的 stub 适配器，换封面时这一项标为手动）。
 - [ACC-edit-10] 自动编辑要人先看差异再确认，确认后排进发布机队列，受出口位置暂停、账号登录状态、最小间隔的约束，不占每日上限。成功后写回文案记录、清掉 `pendingEdit`；失败时留 `error_code` 和人话，留在原处。每个平台开 `edit` 的 PR 要附上该平台可以编辑哪些字段的证据；验收只用 stub 或录制的页面，真机编辑一次列为「待人工」。第一单：YouTube（`videos.update`、`thumbnails.set`）。
+- 补充（0.3.3 实测后，`EDIT-PUBLISHED-2026-11-30.md` §8）
+- [ACC-edit-11] `hifabu work push --dry-run`：同一 `work.key` 有已经入库的上次投递时，按上次的清单和回报预告已发出平台稿的改动，输出 `publishedChangedPreview`，每项有成片、平台、字段、`how`、`basis`。没有上次记录时，输出 `null` 和原因，不报错。测试：上次回报里小红书「中文竖屏」已发出，这次只改了 `copy.xiaohongshu.body`，预告里正好这一项；没改时为空数组。完整版和小程序输出一致。不改中转和快照协议。
+- [ACC-edit-12] dry-run 和交付回报的每个 problem 都带 `blocksConfirm`：`copy_has_link`、`copy_too_long`、账号要重新登录这几类为 `true`，`copy_fallback` 为 `false`。顶层有 `confirmBlocked` 计数，大于 0 时人话第一句写明「能交，但有 N 条到了发布机也确认不了」。有测试。
+- [ACC-edit-13] `copy_has_link` 的人话是「<平台>不能放链接，只有 YouTube 可以」，发布机界面、dry-run、回报里都不出现「官网」二字。有测试。
 
 ### 插件：实测反馈修订（2026-11-29）
 
