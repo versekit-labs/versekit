@@ -20,7 +20,15 @@ test("capabilities default from the methods the adapter actually implements", ()
   assert.equal(caps.publish, "web");
   assert.equal(caps.collect, "web");
   assert.equal(caps.draft, false);
+  assert.equal(caps.cover, null);
   assert.deepEqual(caps.visibility, []);
+});
+
+test("ACC-cover-05 preserves explicit cover declarations and rejects non-boolean values", () => {
+  for (const cover of [true, false]) {
+    assert.equal(validateAdapter(base({ capabilities: { cover } })).cover, cover);
+  }
+  assert.throws(() => validateAdapter(base({ capabilities: { cover: "true" } })), /capabilities\.cover/);
 });
 
 test("an explicit capability wins over the derived default", () => {

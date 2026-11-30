@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import fs from "node:fs";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 
 process.env.HIFABU_OFFLINE = "1";
 const ROOT = mkdtempSync(join(tmpdir(), "vk-work-cover-"));
@@ -55,6 +58,8 @@ test("ACC-v3-fid-10 work.add：成片上的 cover 入库，列表和详情都给
   const r = maker["work.add"]({ title: "带封面", cuts: [{ title: "长片", cover: src("cover.png"), versions: [{ language: "zh", asset: src("a.mp4") }] }] });
   const v = firstVersion(r.id);
   assert.equal(v.cover, `/media/${v.id}?cover=1`);
+  assert.equal(v.coverWidth, undefined, "坏封面没有比例数据，原有封面 URL 仍保留");
+  assert.equal(v.coverHeight, undefined);
   const row = store.listWorks().find((w) => w.id === r.id);
   assert.equal(row.cover, v.cover);
   assert.equal(row.coverVersionId, v.id);
@@ -155,4 +160,118 @@ test("ACC-v3-fid-03 图片目录图文：/media 与 ?cover=1 都给目录里排�
   } finally {
     await d.close();
   }
+});
+
+test("ACC-cover-05 work.show uses adapter capabilities offline and serves each selected cover", async (t) => {
+  as(MAKER);
+  const versionImage = write("small.png", Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAHCAYAAADNufepAAAAEklEQVR4nGMwDv2/CoYZqMoBABkZLgZo5PyjAAAAAElFTkSuQmCC", "base64"));
+  const overrideImage = write("platform.png", Buffer.from("platform cover bytes"));
+  const shareImage = write("share.png", Buffer.from("share cover bytes"));
+  const { id } = maker["work.add"]({ title: "平台封面", cuts: [{
+    title: "成片",
+    versions: [{ language: "zh", asset: src("a.mp4"), cover: versionImage, meta: { bilibili: { cover: shareImage } } }],
+  }] });
+  const { id: noCoverId } = maker["work.add"]({ title: "没交封面", asset: src("b.mp4") });
+  const group = store.addGroup({ name: "封面测试" });
+  const webGroup = store.addGroup({ name: "TikTok 网页版" });
+  const accounts = Object.fromEntries(
+    ["bilibili", "douyin", "xiaohongshu", "youtube", "shipinhao", "tiktok", "tiktok-api"].map(
+      (p) => [p, store.addAccount({ platform: p, handle: `@cover-${p}`, groupId: p === "tiktok" ? webGroup.id : group.id }).id],
+    ),
+  );
+  for (const [platform, accountId] of Object.entries(accounts)) {
+    const overrides = {
+      bilibili: { cover: overrideImage },
+      shipinhao: { shipinhao: { cover34: overrideImage, cover43: shareImage } },
+      "tiktok-api": { cover: overrideImage },
+    }[platform];
+    store.createPublish({ workId: id, accountId, overrides });
+  }
+  store.createPublish({ workId: noCoverId, accountId: accounts.douyin });
+  store.createPublish({ workId: noCoverId, accountId: accounts.xiaohongshu, overrides: { cover: src("missing.jpg") } });
+  const stored = () => core.open().prepare("SELECT id, overrides_json FROM publish WHERE work_id = ? ORDER BY id").all(id);
+  const beforeRead = stored();
+
+  const offline = createCoreHandlers({ offline: true });
+  const effects = [];
+  const forbidden = (name) => () => {
+    effects.push(name);
+    throw new Error(`offline adapter use: ${name}`);
+  };
+  const readFile = fs.readFileSync;
+  const mocks = [
+    t.mock.method(globalThis, "fetch", forbidden("fetch")),
+    t.mock.method(globalThis, "WebSocket", forbidden("WebSocket")),
+    t.mock.method(childProcess, "spawn", forbidden("spawn")),
+    t.mock.method(childProcess, "spawnSync", forbidden("spawnSync")),
+    t.mock.method(childProcess, "execFile", forbidden("execFile")),
+    t.mock.method(childProcess, "execFileSync", forbidden("execFileSync")),
+    t.mock.method(fs, "readFileSync", (path, ...args) => {
+      if (String(path).startsWith(core.paths().credentials)) return forbidden("credentials")();
+      return readFile(path, ...args);
+    }),
+  ];
+  syncBuiltinESMExports();
+  let cut;
+  try {
+    ({ work: { cuts: [cut] } } = await offline["work.show"]({ workId: id, group: group.id }));
+  } finally {
+    for (const mock of mocks) mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(effects, [], "loading capabilities does not use network, a browser or credentials");
+  assert.deepEqual(stored(), beforeRead, "reading does not persist computed covers");
+  const version = cut.versions[0];
+  assert.equal(version.coverWidth, 3);
+  assert.equal(version.coverHeight, 7);
+  const byPlatform = Object.fromEntries(cut.publishes.map((publish) => [publish.platform, publish]));
+  for (const platform of ["douyin", "xiaohongshu", "youtube"]) {
+    assert.deepEqual(byPlatform[platform].cover, { source: "version", url: version.cover });
+  }
+  const [web] = (await offline["work.show"]({ workId: id, group: webGroup.id })).work.cuts[0].publishes;
+  assert.equal(web.platform, "tiktok");
+  assert.deepEqual(web.cover, { source: "version", url: version.cover });
+  assert.deepEqual(byPlatform.bilibili.cover, { source: "platform", url: `/media/publish/${byPlatform.bilibili.id}/cover` });
+  assert.deepEqual(byPlatform.shipinhao.cover, {
+    source: "platform",
+    url: `/media/publish/${byPlatform.shipinhao.id}/cover`,
+    reason: "视频号另有 4:3 封面",
+  });
+  assert.deepEqual(byPlatform["tiktok-api"].cover, { source: "platform_default", reason: "TikTok 官方接口不能传封面" });
+
+  const noCover = (await offline["work.show"]({ workId: noCoverId, group: group.id })).work.cuts[0].publishes;
+  assert.deepEqual(noCover.find((p) => p.platform === "douyin").cover, { source: "platform_default", reason: "没有交封面" });
+  assert.deepEqual(noCover.find((p) => p.platform === "xiaohongshu").cover, { source: "platform_default", reason: "封面文件不在这台电脑上" });
+
+  const d = await startDaemon({ offline: true, port: 0, socketPath: join(MAKER, "vk.sock"), handlers: offline });
+  try {
+    const base = `http://127.0.0.1:${d.port}`;
+    const detail = await fetch(`${base}/api/works/${id}?group=${group.id}`);
+    assert.equal(detail.status, 200);
+    assert.deepEqual((await detail.json()).work.cuts[0].publishes.map((p) => p.cover), cut.publishes.map((p) => p.cover));
+    for (const p of cut.publishes.filter((p) => p.cover.url)) {
+      const image = await fetch(base + p.cover.url);
+      assert.equal(image.status, 200, p.platform);
+      assert.equal(image.headers.get("content-type"), "image/png");
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), readFileSync(p.cover.source === "platform" ? overrideImage : versionImage), p.platform);
+    }
+    assert.equal((await fetch(`${base}/media/publish/not-a-publish/cover`)).status, 404);
+  } finally {
+    await d.close();
+  }
+
+  core.open().prepare("UPDATE publish SET overrides_json = NULL WHERE id = ?").run(byPlatform.bilibili.id);
+  const changed = (await offline["work.show"]({ workId: id, group: group.id })).work.cuts[0].publishes.find((p) => p.id === byPlatform.bilibili.id);
+  assert.equal(changed.cover.source, "platform");
+  assert.equal(store.publishCoverFile(changed.id), shareImage, "platform metadata is picked up by the next read");
+
+  const updateOverrides = core.open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?");
+  updateOverrides.run(JSON.stringify({ shipinhao: { cover43: shareImage } }), byPlatform.shipinhao.id);
+  updateOverrides.run(JSON.stringify({ relayPublishedV1: { title: "成片", body: "", tags: [], cover: overrideImage } }), byPlatform.youtube.id);
+  const updated = (await offline["work.show"]({ workId: id, group: group.id })).work.cuts[0].publishes;
+  assert.equal(updated.find((p) => p.platform === "shipinhao").cover.source, "platform");
+  assert.equal(store.publishCoverFile(byPlatform.shipinhao.id), shareImage, "video channel falls back to its 4:3 cover");
+  const frozen = updated.find((p) => p.platform === "youtube");
+  assert.deepEqual(frozen.cover, { source: "version", url: `/media/publish/${frozen.id}/cover` });
+  assert.equal(store.publishCoverFile(frozen.id), overrideImage, "frozen cover survives a newer version cover");
 });

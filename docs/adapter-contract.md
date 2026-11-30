@@ -50,6 +50,7 @@ interface Capabilities {
   //   必填数组，不写 null。[] = 发布时不能选（平台自己决定，如 B站先审后公开）
   //   非空 = 这些值可以在发布时指定
   draft: boolean;                          // 能否存平台草稿箱（决定 draft 模式是否可用）
+  cover?: boolean;                         // 发布时能否设置自定义封面（ACC-cover-05）
   requiresQualification: boolean;          // 只有官方 API 路线为 true
   minScheduleLeadMs?: number;              // 平台对定时发布的最小提前量（B站 4h）
   maxFileSizeMb?: number;
@@ -59,6 +60,7 @@ interface Capabilities {
 }
 // 缺省规则（core/src/contract.mjs 的 normaliseCapabilities）：没写 publish/collect 时，
 // 有 publish() 就按 "web"，否则 "none"；draft 默认 false，visibility 默认 []，assetTypes 默认 null。
+// cover 默认 null（旧适配器未声明）。core 只在 cover 为 true 时展示这条稿会用的自定义封面。
 
 interface AccountHealth {
   state: "ok" | "expiring" | "expired" | "banned" | "manual";

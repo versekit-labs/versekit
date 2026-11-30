@@ -538,6 +538,7 @@ async function collect({ publishId } = {}) {
 export default {
   platform: PLATFORM,
   capabilities: {
+    cover: true,
     publish: "api",
     collect: "api",
     draft: false, // 没有「存草稿箱」：要么按平台稿的可见性发，要么私享 + publishAt

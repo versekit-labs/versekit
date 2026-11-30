@@ -796,6 +796,7 @@ export function createLoginStatus({ find = findOpenTab } = {}) {
 export default {
   platform: "tiktok",
   capabilities: {
+    cover: true,
     publish: "web",
     collect: "web",
     draft: false, // TikTok Studio 有草稿，但适配器目前不把草稿箱当发布终点

@@ -25,7 +25,7 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat } from "./store.mjs";
+import { getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { startAutoUpdate, buildInfo, displayVersion } from "./update.mjs";
 import { verifyApproval, applyApproval } from "./approval.mjs";
@@ -140,10 +140,11 @@ function firstImageOf(p) {
   }
 }
 
-/** versionId → 素材绝对路径。只认 cut_version 表里的行；不认识的一律 null。 */
-function resolveMediaPath(versionId, { cover = false } = {}) {
-  if (typeof versionId !== "string" || !versionId.trim()) return null;
+/** Resolve a saved version or platform draft to its local media file. */
+function resolveMediaPath(versionId, { cover = false, publishId = null } = {}) {
   try {
+    if (publishId) return publishCoverFile(publishId);
+    if (typeof versionId !== "string" || !versionId.trim()) return null;
     const row = open().prepare("SELECT asset_path, meta_json FROM cut_version WHERE id = ?").get(versionId);
     // 入库封面（ACC-v3-fid-10）：只认库里这个版本 meta.cover 指向的文件，URL 不带任何路径。
     let c = null;
@@ -184,12 +185,12 @@ function parseRange(header, size) {
   return { start, end: Math.min(end, size - 1) };
 }
 
-function serveMedia(req, res, { versionId, cover = false }) {
-  const asset = resolveMediaPath(versionId, { cover });
+function serveMedia(req, res, { versionId, cover = false, publishId = null }) {
+  const asset = resolveMediaPath(versionId, { cover, publishId });
   if (!asset) {
     return send(res, 404, {
       ok: false,
-      error: { code: "not_found", message: `没有这个版本：${versionId}（到作品页看有哪些作品）` },
+      error: { code: "not_found", message: publishId ? "找不到这条平台稿的封面" : `没有这个版本：${versionId}（到作品页看有哪些作品）` },
     });
   }
   let stat = null;
@@ -206,7 +207,7 @@ function serveMedia(req, res, { versionId, cover = false }) {
     });
   }
   const type = MEDIA_TYPES.get(extname(asset).toLowerCase());
-  if (!type) {
+  if (!type || (publishId && !type.startsWith("image/"))) {
     return send(res, 415, {
       ok: false,
       error: { code: "media_unsupported", message: `这个文件不能在这里播放：${basename(asset)}` },
@@ -556,6 +557,8 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
 
     // 素材文件（今天页看片）。只在这里按 id 查库，URL 里的任何路径片段都不会被当成路径用。
     if ((req.method === "GET" || req.method === "HEAD") && pathname.startsWith("/media/")) {
+      const publishCover = /^\/media\/publish\/([a-zA-Z0-9_-]+)\/cover$/.exec(pathname);
+      if (publishCover) return serveMedia(req, res, { publishId: publishCover[1] });
       let versionId = "";
       try {
         versionId = decodeURIComponent(pathname.slice("/media/".length)).replace(/\/+$/, "");

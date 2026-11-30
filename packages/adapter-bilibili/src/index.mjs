@@ -232,6 +232,7 @@ async function check({ accountId }) {
 export default {
   platform: "bilibili",
   capabilities: {
+    cover: true,
     publish: "cli", // biliup 是模拟官方客户端的 CLI，按契约归 cli 路线
     collect: "web", // 指标读创作中心接口，不是 biliup
     draft: false, // biliup 没有草稿箱：要么发，要么不发

@@ -448,8 +448,8 @@ export function listWorksInScope(works, groupId) {
 }
 
 /** 单个作品只留这个组账号的平台稿；成片与版本照旧（它们不属于账号），状态按留下的重算。 */
-export function showWorkInScope(workId, groupId) {
-  const work = showWork(workId);
+export function showWorkInScope(workId, groupId, options) {
+  const work = showWork(workId, options);
   if (!groupId) return work;
   const ids = new Set(
     open()

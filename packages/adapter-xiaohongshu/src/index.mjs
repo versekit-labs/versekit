@@ -642,6 +642,7 @@ async function check(ctx = {}) {
 export default {
   platform: "xiaohongshu",
   capabilities: {
+    cover: true,
     publish: "web",
     collect: "web",
     draft: false,

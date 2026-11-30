@@ -316,6 +316,7 @@ async function connectAccount(args) {
 export default {
   platform: PLATFORM,
   capabilities: {
+    cover: false,
     publish: "api",
     collect: "none", // 数据采集（Display API）等审核通过后另提修订
     draft: true, // inbox/video/init：送到 TikTok 草稿箱
