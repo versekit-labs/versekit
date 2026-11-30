@@ -40,6 +40,24 @@ window.VKPanel = function createPanel(state) {
     v.className = img.className;
     img.replaceWith(v);
   };
+  if (!window.__vkCoverBig) {
+    window.__vkCoverBig = true;
+    // 封面大图：页面里的浮层，点空白或按 Esc 关，不跳转（ACC-cover-03）。
+    const close = () => document.querySelector?.("[data-cover-overlay]")?.remove();
+    document.addEventListener("click", (e) => {
+      const t = e.target?.closest?.("[data-cover-big]");
+      if (t) {
+        close();
+        const o = document.createElement("div");
+        o.setAttribute("data-cover-overlay", "");
+        o.setAttribute("role", "dialog");
+        o.setAttribute("aria-label", "封面大图");
+        o.innerHTML = `<img src="${esc(t.dataset.coverBig)}" alt="封面大图">`;
+        document.body.appendChild(o);
+      } else if (e.target?.closest?.("[data-cover-overlay]")) close();
+    });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  }
   if (!window.__vkCover) {
     window.__vkCover = true;
     // error 不冒泡，用捕获：视频读不了 → 试图片 → 再不行才占位。
@@ -63,6 +81,8 @@ window.VKPanel = function createPanel(state) {
       const box = v.closest(".cp");
       if (!box) return;
       if (v.videoHeight > v.videoWidth) box.classList.add("vert");
+      const rt = box.querySelector("[data-cover-ratio]");
+      if (rt) rt.textContent = coverRatioNote(rt.dataset.cw, rt.dataset.ch, v.videoWidth, v.videoHeight);
       const dur = box.querySelector("[data-dur]");
       if (dur && Number.isFinite(v.duration)) {
         const sec = Math.round(v.duration);
@@ -138,11 +158,15 @@ window.VKPanel = function createPanel(state) {
 
   // 正文与话题：展开看；为空就明说「没有正文」「没有话题」，不阻止确认（ACC-v2-copy-04）。
   // 状态词与 docs/design/app.js 的 detHtml / editFields 逐句一致。
+  const COVER_SRC = { platform: "单独的一张", version: "跟成片", platform_default: "平台默认" };
+  const detCover = (p) => !p.cover ? "" :
+    `<div class="dl"><span class="k">封面</span><div class="bd cvdet">${p.cover.url ? `<img src="${esc(p.cover.url)}" alt="${esc(pfName(p.platform))}的封面" height="64">` : ""}` +
+    `<span class="cvsrc">${COVER_SRC[p.cover.source] ?? "平台默认"}${p.cover.source === "platform_default" && p.cover.reason ? ` · ${esc(p.cover.reason)}` : ""}</span></div></div>`;
   const detHtml = (p) =>
     `<div class="pdet"><div class="dl"><span class="k">正文</span><div class="bd">${p.body ? esc(p.body) : '<span class="none">没有正文</span>'}</div></div>` +
     `<div class="dl"><span class="k">话题</span>${(p.tags ?? []).length
       ? `<div class="tags">${p.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join("")}</div>`
-      : '<div class="bd"><span class="none">没有话题</span></div>'}</div></div>`;
+      : '<div class="bd"><span class="none">没有话题</span></div>'}</div>${detCover(p)}</div>`;
   const isOpen = (id) => Boolean(state.opened?.has(id));
   /** 一条平台稿的问题和动作：文案超限「改短」打开这个平台的编辑；账号问题到系统页的账号（ACC-confirm-fb-05）。 */
   const blockerHtml = (p) => (p.blockers ?? []).map((b) => {
@@ -211,7 +235,63 @@ window.VKPanel = function createPanel(state) {
     if (!chosen) return fallback(cut.title, "这支成片还没有可播放的语言版本");
     // #t=0.1：先解出一帧当封面用，否则 video 在用户点播放前是一块黑。
     const src = `${VK.media(chosen.id)}#t=0.1`;
-    return `<video controls preload="metadata" src="${src}" data-media="1" data-label="${esc(cut.title)}"></video>`;
+    // 选中版本有封面就带 poster，没点播放前看到的是封面；切语言重画时跟着换（ACC-cover-02）。
+    const poster = chosen.cover ? ` poster="${esc(chosen.cover)}"` : "";
+    return `<video controls preload="metadata" src="${src}"${poster} data-media="1" data-label="${esc(cut.title)}"></video>`;
+  }
+
+  // ── 封面一行（ACC-cover-03/04）：这支用哪张封面发，写在确认之前 ──────────────────
+  const GCD = (a, b) => (b ? GCD(b, a % b) : a);
+  const COMMON = [[16, 9], [9, 16], [4, 3], [3, 4], [1, 1], [3, 2], [2, 3], [21, 9]];
+  const ratioLabel = (w, h) => {
+    const r = w / h;
+    const hit = COMMON.find(([a, b]) => Math.abs(a / b - r) / r < 0.02);
+    if (hit) return `${hit[0]}:${hit[1]}`;
+    const g = GCD(w, h);
+    return w / g <= 30 && h / g <= 30 ? `${w / g}:${h / g}` : `${r.toFixed(2)}:1`;
+  };
+  /** 封面和视频宽高比相差超过 10% 时的一句话；读不到宽高就没有（ACC-cover-07）。 */
+  const coverRatioNote = (cw, ch, vw, vh) => {
+    const [a, b, c, d] = [cw, ch, vw, vh].map(Number);
+    if (![a, b, c, d].every((x) => Number.isFinite(x) && x > 0)) return "";
+    return Math.abs(a / b - c / d) / (c / d) > 0.1 ? `封面是 ${ratioLabel(a, b)}，视频是 ${ratioLabel(c, d)}，平台可能会裁切` : "";
+  };
+  const chosenVersion = (cut) => (cut.versions ?? []).find((v) => v.id === state.ver.get(cut.id)) ?? (cut.versions ?? [])[0] ?? null;
+  // TikTok 官方接口和网页版是两个出口，封面文案里要分开写（ACC-cover-03）。
+  const coverName = (p) => (p.platform === "tiktok-api" ? "TikTok 官方接口" : pfName(p.platform));
+  const names = (list) => [...new Set(list.map(coverName))].join("、");
+
+  function coverRow(cut) {
+    const v = chosenVersion(cut);
+    if (!v) return "";
+    const live = (cut.publishes ?? []).filter((p) => !["skipped", "canceled"].includes(p.state) && p.cover);
+    const by = (src) => live.filter((p) => p.cover.source === src);
+    const own = by("platform");
+    const sentence = [];
+    if (v.cover) {
+      const same = by("version");
+      if (same.length) sentence.push(`${esc(names(same))}用它`);
+    }
+    if (own.length) {
+      const seen = new Set();
+      sentence.push(own.filter((p) => !seen.has(p.platform) && seen.add(p.platform))
+        .map((p) => `<span class="cvown" title="${esc(p.cover.url ?? "")}">${esc(coverName(p))}用单独的一张</span>`).join("、"));
+    }
+    const cant = by("platform_default").filter((p) => v.cover || p.cover.reason !== "没有交封面");
+    if (cant.length) sentence.push(`${esc(names(cant))}${cant.every((p) => /不能传封面/.test(p.cover.reason ?? "")) ? "不能传封面，" : ""}用平台从视频里选的一帧`);
+    // 已发出但封面没设上：平台和原因写成红字（ACC-cover-04）。
+    const failed = (cut.publishes ?? []).filter((p) => p.coverWarning?.message)
+      .map((p) => `<div class="cvbad" role="alert">${esc(coverName(p))} ${esc(p.coverWarning.message)}</div>`).join("");
+    const head = v.cover ? "封面 · 发布时用这张" : "封面 · 没有交封面";
+    const lead = v.cover ? sentence.join("；")
+      : `没有交封面 · 各平台用自己的默认封面（通常是视频里的一帧）${own.length ? "；" + sentence.join("；") : ""}`;
+    const thumb = v.cover
+      ? `<button class="cvthumb" type="button" data-cover-big="${esc(v.cover)}" aria-label="看封面大图"><img src="${esc(v.cover)}" alt="封面" height="96"></button>`
+      : `<span class="cvthumb frame"><video src="${esc(VK.media(v.id))}#t=0.1" muted playsinline preload="metadata" tabindex="-1" aria-hidden="true" height="96"></video><span class="cvtag">首帧</span></span>`;
+    const ratio = v.cover && v.coverWidth && v.coverHeight ? `<div class="sub cvratio" data-cover-ratio data-cw="${esc(v.coverWidth)}" data-ch="${esc(v.coverHeight)}"></div>` : "";
+    return `<div class="cvrow" data-cover-row>${thumb}<div class="cvtx"><b>${head}</b>` +
+      `<div class="cvln">${lead}</div>${ratio}` +
+      `${v.cover ? `<button class="link" type="button" data-cover-big="${esc(v.cover)}">看大图</button>` : ""}${failed}</div></div>`;
   }
 
   function fallback(label, why) {
@@ -790,7 +870,7 @@ window.VKPanel = function createPanel(state) {
       `<div class="cph"><h3>${esc(cut.title)}</h3><span class="sub" data-dur></span>` +
       `<span class="vers">${showVers ? versions.map((v) => `<button class="btn" type="button" data-ver="${esc(cut.id)}:${esc(v.id)}" aria-pressed="${(state.ver.get(cut.id) ?? versions[0].id) === v.id}">${esc(v.language)}</button>`).join("") : ""}` +
       `${editable.length ? '<button class="btn edit" type="button" data-ed="start" data-arg="">改内容</button>' : ""}</span></div>` +
-      mediaBox(cut) +
+      mediaBox(cut) + coverRow(cut) +
       `<div class="ai">${anyOpen ? "AI 生成的内容，每个平台都会按它的要求标注。标题、正文、话题和时间是建议，想改再改。" : "AI 生成的内容，每个平台都按它的要求标注了。"}</div>` +
       `<div class="rows">${rows}${missRows}</div>${soloBlocks}${foot}</section>`;
   }
@@ -1028,6 +1108,6 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, soloOf, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps,
-    canDrop, forcedPrivate, needsAttention, dropMessage,
+    canDrop, forcedPrivate, needsAttention, dropMessage, coverRatioNote, coverRow, detHtml,
   };
 };
