@@ -880,11 +880,14 @@
     }
     // ok / bad
     const bad = s === "bad";
+    // channel.status 沿用内核给出的投递失败原因。
+    const networkFailure = f.failure?.reason === "发布机连不上飞书，可能是网络断了";
     const kinds = f.kinds ?? {};
     const row = (k, name, what) => `<tr><td><b class="nm">${name}</b><div class="sub">${what}</div></td><td class="n"><label class="sw"><input type="checkbox" data-fson="${k}" ${kinds[k] ? "checked" : ""}> ${kinds[k] ? "发" : "不发"}</label></td></tr>`;
     const dropAsk = ui.fsDrop ? subRow(2, `<p>断开后不再往飞书发卡片，要你确认的只出现在网页的「今天」里。飞书里的机器人不会被删，你可以自己在飞书里删掉。</p><span class="acts">${B('data-fs="keep"', "取消", "link")}${B('data-fs="drop-ok"', "断开")}</span>`) : "";
     return head + note +
-      (bad ? `<div class="subin bad" style="margin-bottom:12px"><p><span class="st bad">卡片发不出去</span>　${esc(whenText(f.failure.at))} 那张没送到：${esc(f.failure.reason)}。要你确认的现在只出现在网页的「今天」里。</p><span class="acts">${B('data-fs="connect"', "重新接", "btn", busy)}</span></div>` : "") +
+      (bad ? `<div class="subin bad" style="margin-bottom:12px"><p><span class="st bad">卡片发不出去</span>　${esc(whenText(f.failure.at))} 那张没送到：${esc(f.failure.reason)}。${networkFailure ? "网络恢复后会自动重发，不用重新接。" : ""}要你确认的现在只出现在网页的「今天」里。</p>` +
+        (networkFailure ? "" : `<span class="acts">${B('data-fs="connect"', "重新接", "btn", busy)}</span>`) + `</div>` : "") +
       `<div class="tblwrap"><table><tbody><tr><td><b class="nm">${bad ? '<span class="st bad">发不出去</span>' : '<span class="st done">接好了</span>'}</b><div class="sub">发给你自己的飞书 · 机器人「Hifabu」${bad ? "" : ` · 上一张卡片：${esc(fsWhen(f.lastOkAt))}`}</div></td>` +
       `<td class="n"><span class="acts">${ui.fsDrop ? "" : `${B('data-fs="drop"', "断开", "link")}${bad ? "" : B('data-fs="test"', "发一张测试卡片", "btn", busy)}`}</span></td></tr>${dropAsk}</tbody></table></div>` +
       `<h2 class="sec">往飞书发什么</h2><div class="tblwrap"><table><tbody>` +

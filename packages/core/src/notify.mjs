@@ -118,11 +118,15 @@ export async function deliverPending({ channel, binding, log = () => {}, now = D
 /** 发送失败的原因翻成人话；原文可能带长串标识，截短并去掉像密钥的长串。 */
 export function humanizeCardError(message = "") {
   const text = String(message);
-  if (/ENOENT|没有找到 lark-cli|spawn .*lark/i.test(text)) return "发布机上的飞书组件找不到了";
-  if (/timeout|超时|ETIMEDOUT|ECONN|ENOTFOUND|network|fetch failed|网络/i.test(text)) return "发布机连不上飞书，可能是网络断了";
-  if (/disabled|deactivat|inactive|removed|not (?:exist|found)|已停用|被停用|已删除|99991400|230001|230002/i.test(text)) return "飞书里的机器人被停用或删除了";
-  if (/token|unauthori[sz]ed|授权|expired|99991663|99991668|99991661/i.test(text)) return "飞书授权失效了";
-  if (/permission|scope|权限|99991672|99991679/i.test(text)) return "飞书没有给机器人发消息的权限";
+  // 请求地址里的 /token 等路径只说明调用了哪个接口，分类只看错误说明和错误码。
+  const detail = text.replace(/https?:\/\/[^\s"'<>]+/gi, " ");
+  if (/ENOENT|没有找到 lark-cli|spawn .*lark/i.test(detail)) return "发布机上的飞书组件找不到了";
+  if (/timeout|超时|ETIMEDOUT|ECONN|ENOTFOUND|network|fetch failed|网络|no such host|dial tcp|\blookup\s|connection refused|connection reset|EAI_AGAIN|proxyconnect/i.test(detail)) {
+    return "发布机连不上飞书，可能是网络断了";
+  }
+  if (/disabled|deactivat|inactive|removed|not (?:exist|found)|已停用|被停用|已删除|99991400|230001|230002/i.test(detail)) return "飞书里的机器人被停用或删除了";
+  if (/token|unauthori[sz]ed|授权|expired|99991663|99991668|99991661/i.test(detail)) return "飞书授权失效了";
+  if (/permission|scope|权限|99991672|99991679/i.test(detail)) return "飞书没有给机器人发消息的权限";
   const brief = text.replace(/[A-Za-z0-9_-]{32,}/g, "…").replace(/\s+/g, " ").trim().slice(0, 80);
   return brief ? `飞书拒收了这张卡片：${brief}` : "飞书没有收下这张卡片";
 }
