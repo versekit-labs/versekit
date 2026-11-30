@@ -367,3 +367,17 @@ video.cv{pointer-events:none}
   .eh .nm{display:none}
   .eb{padding-left:12px}
 }
+
+/* 封面一行（ACC-cover-03）：缩略图按原比例、高 96px、不裁切 */
+.cvrow{display:flex;gap:12px;align-items:flex-start;padding:10px 0;font-size:13px}
+.cvthumb{position:relative;flex:none;display:block;padding:0;border:1px solid var(--line);border-radius:6px;background:var(--paper);overflow:hidden;cursor:zoom-in;min-height:32px}
+.cvthumb img,.cvthumb video{display:block;height:96px;width:auto;max-width:200px;object-fit:contain}
+.cvthumb.frame{cursor:default}
+.cvtag{position:absolute;left:4px;top:4px;padding:0 6px;border-radius:4px;background:#e8e8e4;color:var(--ink2);font-size:12px;line-height:18px}
+.cvtx{display:grid;gap:4px;min-width:0;justify-items:start}
+.cvln{overflow-wrap:anywhere;color:var(--ink2)}
+.cvbad{color:var(--bad);overflow-wrap:anywhere}
+.cvdet{display:flex;gap:8px;align-items:center}
+.cvdet img{height:64px;width:auto;max-width:120px;object-fit:contain;border:1px solid var(--line);border-radius:4px}
+[data-cover-overlay]{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
+[data-cover-overlay] img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px}
