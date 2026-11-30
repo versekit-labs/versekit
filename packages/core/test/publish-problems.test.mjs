@@ -117,6 +117,19 @@ test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原�
   assert.equal(count("event"), before.event + 3);
 });
 
+test("ACC-problems-08 作品详情只给主动选不发了的稿返回取消事件时间", () => {
+  const f = fixture();
+  const dropped = f.publish(f.account("douyin"));
+  const other = f.publish(f.account("bilibili"));
+  setState(dropped, "failed");
+  handlers["publish.drop"]({ publishId: dropped });
+  core.transitionPublish(other, "canceled", { reason: "delivery_targets_changed" });
+  const at = db().prepare("SELECT created_at FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").get(dropped).created_at;
+  const rows = f.show().cuts[0].publishes;
+  assert.equal(rows.find((p) => p.id === dropped).droppedAt, at);
+  assert.ok(!Object.hasOwn(rows.find((p) => p.id === other), "droppedAt"));
+});
+
 test("ACC-problems-06 知道了只作用于被锁成私享的稿，记时间、留事件，状态保持已发出", () => {
   const f = fixture();
   const account = f.account("youtube");

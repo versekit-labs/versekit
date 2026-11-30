@@ -74,12 +74,12 @@ const LEGACY_REDIRECTS = new Map([
   ["/add.html", "/system#add"],
   ["/groups", "/system#groups"],
   ["/groups.html", "/system#groups"],
-  // 发布台、任务页（ACC-v2-sys-10）：发布内容在 vk publish / 今天，任务失败在系统页「最近出的问题」。
+  // 旧发布台和任务页统一回到今天（ACC-problems-01）。
   ["/publish", "/today"],
   ["/publish.html", "/today"],
-  ["/runs", "/system#problems"],
-  ["/runs.html", "/system#problems"],
-  ["/tasks", "/system#problems"],
+  ["/runs", "/today"],
+  ["/runs.html", "/today"],
+  ["/tasks", "/today"],
 ]);
 
 /** 静态页只服务 web/public 里的文件；任何越界路径都当 404，不做「聪明」的路径修正。 */

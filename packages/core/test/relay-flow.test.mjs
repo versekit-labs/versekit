@@ -241,7 +241,7 @@ test("ACC-relay-03 同一投递 id 只入库一次：重复拉取、中转状态
   assert.deepEqual(JSON.parse(readFileSync(f)).summary, d.summary, "补报也带原有摘要");
 });
 
-test("ACC-relay-03 组不存在：不入库，系统页「最近出的问题」有人话原因，回报中转「失败」", async () => {
+test("ACC-relay-03 组不存在：不入库，系统页中转下方有人话原因，回报中转「失败」", async () => {
   as(MAKER);
   video("g.mp4", Buffer.from("gggg"));
   const r = await maker["work.push"]({ manifest: manifestFile("g.json", { ...goodDoc("g.mp4"), title: "没有这个组" }), group: "不存在的组" });
@@ -391,13 +391,14 @@ test("ACC-relay-03 守护进程后台自动拉取：不用手动 pull，入库�
   }
 });
 
-test("ACC-relay-04 系统页「发布机」一块显示中转，「最近出的问题」显示没入库的投递", () => {
+test("ACC-relay-04 系统页设备分段在中转行下逐条显示没入库的投递", () => {
   const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
   assert.match(html, /\/api\/relay/);
   assert.match(html, /relayRows\(\)/);
   assert.match(html, /上次拉取/);
   assert.match(html, /正在下载/);
   assert.match(html, /ui\.relay\?\.failures/);
+  assert.match(html, /\$\{relayAction\(\)\}\$\{relayFailureRows\(\)\}/);
   assert.doesNotMatch(html, /vk relay/, "界面上不写命令（ACC-v3-nocli-01）");
 });
 

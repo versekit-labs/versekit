@@ -2,7 +2,7 @@
 version: 1
 slug: "docs-design-system-html"
 primary_target: "docs/design/system.html"
-related_targets: []
+related_targets: ["packages/web/public/system.html"]
 ---
 
 # 系统
@@ -58,3 +58,11 @@ FORM：左 208px 侧栏四项 + 右侧单列内容；标题下一排页内分段
 FINISH：unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and the baseline screenshots in docs/design/screenshots/v3/.
 FIRST VIEWPORT：标题 + "一切正常 / 有 N 件事要处理"；分段；账号表。
 SIGNATURE：登录就在那一行下面展开，二维码直接在网页里。
+
+## 分段内处理系统问题（#587）
+
+- **为谁与解决什么**：创作者到系统页查看账号、发布方案、设备和通知，按分段找到要处理的问题。
+- **页面职责与对象**：只列各分段管理的对象。平台稿的状态和经过在今天与作品详情呈现。
+- **成功与状态词表**：「没更新成功，已回到原版本」在发布机行下，「没入库」每笔在中转行下，「卡片发不出去」在通知分段。页头只合计四个分段的数字。
+- **明确不做**：在系统页提供平台稿重试，或改变账号、发布方案、通知的其他行为。
+- **数据从哪来**：已有的账号、设备、更新、中转和飞书状态接口。

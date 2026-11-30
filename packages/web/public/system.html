@@ -6,7 +6,7 @@
 <title>系统 · Hifabu</title>
 <link rel="stylesheet" href="/app.css">
 <style>
-/* 系统页：账号 / 发布方案 / 设备 三个分段。结构照 docs/design/system.html（v3）。 */
+/* 系统页：账号 / 发布方案 / 设备 / 通知。 */
 .app .tabs{margin:0 0 6px}
 .app .sysrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .app .sysrow select,.app .addrow select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
@@ -76,10 +76,18 @@
 <script src="/shell.js"></script>
 <script>
 (function () {
+  // 请求里没有 URL 片段，旧书签在浏览器里跳转。
+  function redirectLegacyProblems() {
+    if (location.hash !== "#problems") return false;
+    location.replace("/today" + location.search);
+    return true;
+  }
+  if (redirectLegacyProblems()) return;
+  window.addEventListener("hashchange", redirectLegacyProblems);
   const main = document.getElementById("main");
   const VK = window.VK;
   const panel = window.VKPanel({ editing: new Set(), ver: new Map() });
-  const { esc, pfBadge, pfName, cover } = panel;
+  const { esc, pfBadge, pfName } = panel;
   const whenText = (ms) => panel.when(ms).text;
   const toast = (m) => window.VKShell?.toast(m);
 
@@ -97,7 +105,7 @@
   const TRACKED = new Set(["shipinhao"]);
   const QR_HINT = "扫码登录的是手机 App 当前的号；要接另一个号，先在 App 里切换账号，或者改用短信验证码。";
   const qrHint = (p) => (QR_ONLY.has(p) ? "用开通视频号的微信扫，并在手机上点确认；扫码登录的是微信当前的号。" : QR_HINT);
-  const NOTE = { xiaohongshu: "逐条单独确认", "tiktok-api": "走官方接口", youtube: "走官方接口" };
+  const NOTE = { "tiktok-api": "走官方接口", youtube: "走官方接口" };
   const TIKTOK_FAMILY = ["tiktok", "tiktok-api"];
   const TABS = [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]];
   const OFFLINE_SAY = "发布机不在线，登录要它在线";
@@ -105,10 +113,10 @@
   const POLL_MS = Math.max(100, Number(HASH0.get("pollms")) || 2000); // 轮询间隔；验收脚本可以用 #pollms= 调快
 
   const HASH = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
-  const LEGACY_TAB = { plan: "plan", groups: "accounts", add: "accounts", problems: "accounts" };
+  const LEGACY_TAB = { plan: "plan", groups: "accounts", add: "accounts" };
   const ui = {
     tab: TABS.some(([k]) => k === HASH.tab) ? HASH.tab : (LEGACY_TAB[location.hash.slice(1)] ?? "accounts"),
-    accounts: [], platforms: [], platformsErr: null, covers: new Map(), today: null, groupsErr: null,
+    accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
     // accountId → { step: qr | scanned | qrold | sms1 | sms2 | win | auth | fail, qr, text, masked }
     login: {},
     logoutAsk: null,      // 正在二次确认「退出登录」的账号 id
@@ -126,7 +134,7 @@
     checktime: null,      // { time, value, busy, note }：视频号每天检查登录的钟点
     cloud: null, cloudError: null, cloudAction: null, cloudNote: "", cloudRecent: null,
     egress: null, ipStep: null, ipBusy: false, // 出口位置：/api/egress；ipStep = null | stay（继续用新位置，行内再确认）
-    plan: null, machine: null, update: null, relay: null, problems: [], planEdit: null, planNote: "", planBusy: false, retrying: new Set(), sectionErr: null,
+    plan: null, machine: null, update: null, relay: null, planEdit: null, planNote: "", planBusy: false, sectionErr: null,
     notesOpen: false, upd: null, updNote: "", updBusy: false,
     relayForm: null,      // { url, token, busy, note }：接入中转
     relayAsk: false,      // 正在二次确认「断开中转」
@@ -164,23 +172,20 @@
     ui.platforms = platforms.list;
     ui.platformsErr = platforms.error ? (platforms.error.message || "未知错误") : null;
     ui.today = today;
-    // 「最近出的问题」里的作品封面：按作品对上 coverVersionId，读不到就是占位。
-    ui.covers = await VK.works().then((d) => new Map((d.works ?? []).map((w) => [w.id, w.coverVersionId]))).catch(() => new Map());
     await loadSections(group);
     const taken = (p) => accounts.some((a) => a.platform === p || (TIKTOK_FAMILY.includes(p) && TIKTOK_FAMILY.includes(a.platform)));
     if (!ui.addPlatform || !ui.platforms.some((p) => p.platform === ui.addPlatform) || taken(ui.addPlatform)) ui.addPlatform = (ui.platforms.find((p) => !taken(p.platform)) ?? ui.platforms[0])?.platform ?? "";
   }
 
-  /** 发布方案、发布机、更新、中转、最近出的问题：都来自 /api。一块读不到不拖垮别的块。 */
+  /** 发布方案、发布机、更新、中转：都来自 /api。一块读不到不拖垮别的块。 */
   async function loadSections(group) {
     ui.sectionErr = null;
     const components = loadComponents();
-    if (!group) { await Promise.all([loadFeishu(), components]); ui.egress = null; ui.plan = null; ui.machine = null; ui.update = null; ui.relay = null; ui.problems = []; ui.checktime = null; return; }
+    if (!group) { await Promise.all([loadFeishu(), components]); ui.egress = null; ui.plan = null; ui.machine = null; ui.update = null; ui.relay = null; ui.checktime = null; return; }
     const q = `group=${encodeURIComponent(group.id)}`;
-    const [plan, machine, runs, update, relay, ct, egress] = await Promise.all([
+    const [plan, machine, update, relay, ct, egress] = await Promise.all([
       VK.request(`/api/plan?${q}`).catch((e) => { ui.sectionErr = e.message; return null; }),
       VK.request(`/api/machine?${q}`).catch(() => null),
-      VK.request(`/api/runs?state=failed&limit=100&${q}`).catch(() => null),
       VK.request("/api/update").catch(() => null),
       VK.request("/api/relay").catch(() => null),
       VK.request("/api/login-check/time").catch(() => null),
@@ -193,13 +198,7 @@
     ui.machine = machine;
     ui.update = update;
     ui.relay = relay;
-    // 「最近出的问题」= 现在还停在出问题状态的平台稿（与今天页同源）；有失败的发布任务就带上它的原因，没有也要列出来。
-    // 页头「有 N 件事要处理」的 N 和这里列的条数用同一份数据算（ACC-v3-fid-12）。
-    const lastRun = new Map();
-    for (const r of runs?.rows ?? []) {
-      if (r.target_type === "publish" && (!lastRun.has(r.target_id) || r.created_at > lastRun.get(r.target_id).created_at)) lastRun.set(r.target_id, r);
-    }
-    ui.problems = (ui.today?.problems ?? []).map((p) => ({ run: lastRun.get(p.publishId) ?? null, p }));
+
   }
 
   async function loadFeishu() {
@@ -584,7 +583,7 @@
     const rows = rules.length
       ? `<dt>每天最多</dt><dd>${ruleLines(rules, "dailyCap", "capIsDefault", (n) => `每个账号 ${n} 条`)}</dd><dt>间隔</dt><dd>${ruleLines(rules, "minGapMinutes", "gapIsDefault", (n) => `同一个账号两条之间至少隔 ${n} 分钟`)}</dd>`
       : "";
-    return `<h2 class="sec">平台规则 · 对所有人一样，不能关</h2><div class="panel"><dl class="kv"><dt>确认</dt><dd>每一条都要人确认后才会发</dd><dt>小红书</dt><dd>每条单独确认，不能批量</dd>${rows}<dt>AI 标注</dt><dd>每个平台按它的要求标注</dd></dl></div>` +
+    return `<h2 class="sec">平台规则 · 对所有人一样，不能关</h2><div class="panel"><dl class="kv"><dt>确认</dt><dd>每一条都要人确认后才会发</dd><dt>TikTok 官方接口</dt><dd>单独确认，由你选择隐私级别</dd>${rows}<dt>AI 标注</dt><dd>每个平台按它的要求标注</dd></dl></div>` +
       `<div class="cmd">你改的时间碰到规则时，会当场告诉你并给出最近的可用时间。</div>`;
   }
 
@@ -726,7 +725,9 @@
       : "";
     const updMsg = ui.upd ? subRow(6, `<p role="status">正在更新到最新版本，更新时${esc(machineName())}的服务会短暂重启；失败会自动回到现在的版本。</p>`, "wait")
       : ui.updNote ? subRow(6, `<p role="status">${esc(ui.updNote)}</p><span class="acts">${B("data-updnoteok", "知道了", "link")}</span>`, "bad") : "";
-    const sub = ipRow() || updMsg || notes;
+    const failure = updFailure();
+    const failed = failure ? subRow(6, `<p><b>自动更新</b> <span class="sub">${esc(whenText(failure.at))}</span><br><span class="st bad">没更新成功，已回到原版本</span> ${esc(failure.message)}</p>`, "bad") : "";
+    const sub = failed + (ipRow() || updMsg || notes);
     return `<tr${sub ? ' class="has-sub"' : ""}><td><b class="nm">${esc(machineName())}</b><span class="sub">发布机</span></td>` +
       `<td>${status}${relayRows()}</td><td>${egressCell(online)}</td><td>${accountsN ? `${accountsN} 个` : '<span class="sub">没有</span>'}</td><td>${versionCell()}</td><td class="n">${act}</td></tr>${sub}`;
   }
@@ -744,11 +745,16 @@
       `<span class="acts">${B("data-relaycancel", "取消", "link")}${B("data-relaysave", "接入", "btn pri", f.busy ? " disabled" : "")}</span>`);
   }
 
+  const relayFailures = () => ui.relay?.failures ?? [];
+  function relayFailureRows() {
+    return relayFailures().map((f) => subRow(6, `<p><b>中转投递${f.title ? `「${esc(f.title)}」` : ""}</b> <span class="sub">${esc(whenText(f.at))}</span><br><span class="st bad">没入库</span> ${esc(f.message)}</p>`, "bad")).join("");
+  }
+
   function tabDevices() {
     return `<h2 class="sec">发布机 · 你的平台账号在${esc(machineName())}上登录和发布，登录数据只存在它上面</h2>` +
-      `<div class="tblwrap"><table class="dev"><thead><tr><th>电脑</th><th>状态</th><th>出口位置 · 平台看到的你在哪</th><th>账号</th><th>版本</th><th class="n"></th></tr></thead><tbody>${deviceRow()}${relayAction()}</tbody></table></div>` +
+      `<div class="tblwrap"><table class="dev"><thead><tr><th>电脑</th><th>状态</th><th>出口位置 · 平台看到的你在哪</th><th>账号</th><th>版本</th><th class="n"></th></tr></thead><tbody>${deviceRow()}${relayAction()}${relayFailureRows()}</tbody></table></div>` +
       `<div class="cmd">出口位置每 10 分钟查一次。它和账号平时的位置不在同一个国家时，会先暂停那个账号的发布并告诉你。${ui.egress ? esc(ui.egress.source) : ""}${ui.egress?.geoDb?.cityDate ? ` 位置库的日期：${esc(new Date(ui.egress.geoDb.cityDate).toLocaleDateString())}。` : ""}</div>` +
-      `<div class="cmd">自动更新只在空闲时进行，失败会自动退回原版本，并出现在「最近出的问题」里。</div>` + componentsBlock();
+      `<div class="cmd">自动更新只在空闲时进行，失败会自动退回原版本，并在发布机下方显示原因。</div>` + componentsBlock();
   }
 
   function componentsBlock() {
@@ -769,37 +775,11 @@
     return head + `<div class="tblwrap"><table><tbody>${rows}</tbody></table></div>`;
   }
 
-  // ── 最近出的问题（在分段上面）──────────────────────────────────────────────
-  const WHAT = { failed: "没发出去", blocked: "被拦下了", expired: "过了时间没确认" };
-  const fsComponentFailure = () => ui.fs?.bound && ui.fs.installed === false ? ui.fs.failure : null;
-
-  /** 最近出的问题里的更新失败：7 天内的那一条（页头计数和列表共用这一个判断）。 */
+  // 最近 7 天的更新失败显示在发布机行下，并计入设备分段。
   const updFailure = () => {
     const uf = ui.update?.lastFailure;
     return uf && Date.now() - uf.at < 7 * 864e5 ? uf : null;
   };
-
-  function problemsBlock(group) {
-    if (!group) return "";
-    const uf = updFailure();
-    const updRow = uf
-      ? `<tr><td><b class="nm">自动更新</b><span class="sub">${esc(whenText(uf.at))}</span></td><td></td><td><span class="st bad">没更新成功，已回到原版本</span><div class="sub">${esc(uf.message)}</div></td><td class="n"></td></tr>`
-      : "";
-    const relayRowsHtml = (ui.relay?.failures ?? []).map((f) => `<tr><td><b class="nm">中转投递${f.title ? `「${esc(f.title)}」` : ""}</b><span class="sub">${esc(whenText(f.at))}</span></td><td></td><td><span class="st bad">没入库</span><div class="sub">${esc(f.message)}</div></td><td class="n"></td></tr>`).join("");
-    const fsFailure = fsComponentFailure();
-    const fsRow = fsFailure ? `<tr><td><b class="nm">飞书通知</b><span class="sub">${esc(whenText(fsFailure.at))}</span></td><td></td><td><span class="st bad">卡片发不出去</span><div class="sub">${esc(fsFailure.reason)}。到「设备」里的「组件」重新安装，也可以在网页的「今天」里确认。</div></td><td></td></tr>` : "";
-    const rows = updRow + relayRowsHtml + fsRow + ui.problems.map(({ run, p }) => {
-      const day = whenText(run?.created_at ?? p.scheduledAt ?? Date.now());
-      const why = p.error?.message ?? run?.last_error ?? "";
-      return `<tr><td><a class="wcell" href="/work#id=${esc(p.workId)}${p.cutId ? `&cut=${esc(p.cutId)}` : ""}">${cover(ui.covers.get(p.workId), 48, 36)}<span><b>${esc(p.workTitle)}</b><span class="sub">${esc(p.cutTitle ?? "")}${p.cutTitle ? " · " : ""}${esc(day)}</span></span></a></td>` +
-        `<td>${pfn(p.platform, pfName(p.platform))}</td><td><span class="st bad">${esc(WHAT[p.state] ?? p.state)}</span><div class="sub">${esc(why)}</div></td>` +
-        `<td class="n"><button class="btn" data-retry="${esc(p.publishId)}"${ui.retrying.has(p.publishId) ? " disabled" : ""}>再试一次</button></td></tr>`;
-    }).join("");
-    // 没出过问题就不占版面（照设计稿）：这一块只在有事时出现。
-    if (!rows) return "";
-    return `<h2 class="sec" id="problems" style="margin-top:0">最近出的问题</h2>` +
-      `<div class="tblwrap"><table><tbody>${rows}</tbody></table></div>`;
-  }
 
   async function savePlanRow() {
     const ed = ui.planEdit;
@@ -823,11 +803,11 @@
     const group = VK.current();
     const pending = {};
     for (const o of ui.today?.others ?? []) pending[o.group.id] = o.total;
-    const needs = ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length + ui.problems.length + (updFailure() ? 1 : 0) + (ui.relay?.failures ?? []).length + (fsComponentFailure() ? 1 : 0) + fsTodo();
-    const sub = !group ? "还没有账号组" : needs ? `有 ${needs} 件事要处理` : "一切正常";
     const behind = updateAvailable(ui.update);
-    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0);
+    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (updFailure() ? 1 : 0) + relayFailures().length;
     const counts = { accounts: group ? ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length : 0, plan: 0, devices: devN, notify: fsTodo() };
+    const needs = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    const sub = needs ? `有 ${needs} 件事要处理` : group ? "一切正常" : "还没有账号组";
     const tabs = `<div class="seg tabs" role="group" aria-label="系统的哪一部分">${TABS.map(([k, n]) => `<button data-tab="${k}" aria-pressed="${k === ui.tab}">${n}${counts[k] ? ` ${counts[k]}` : ""}</button>`).join("")}</div>`;
     const body = { accounts: () => cloudBlock() + tabAccounts(group, pending), plan: () => tabPlan(group), devices: tabDevices, notify: tabNotify }[ui.tab]();
     // 重画前记住正在打字的输入框，重画后放回去，不丢字。
@@ -835,7 +815,6 @@
     const keep = act && main.contains(act) && act.id ? { id: act.id, s: act.selectionStart, e: act.selectionEnd } : null;
     main.innerHTML = `
   <div class="hd"><h1>系统</h1><span class="sub" id="sub">${sub}</span></div>
-  ${problemsBlock(group)}
   <div style="margin-top:22px">${tabs}</div>
   ${body}`;
     syncFsPoll();
@@ -849,7 +828,8 @@
   // ── 通知：飞书（单机版只接所有者一人）──────────────────────────────────────
   // 状态来自 channel.status 的 state：missing 发布机上没有飞书组件 / none 没接 / qr 等你扫码 / sub 差一步 / ok 接好了 / bad 卡片发不出去 / off 不用飞书。
   const fsState = () => ui.fs?.state ?? null;
-  const fsTodo = () => (["sub", "bad"].includes(fsState()) ? 1 : 0);
+  const fsComponentFailure = () => ui.fs?.state === "missing" && ui.fs.bound ? ui.fs.failure : null;
+  const fsTodo = () => (["sub", "bad"].includes(fsState()) || fsComponentFailure() ? 1 : 0);
   const fsWhen = (ms) => (ms ? whenText(ms) : "还没发过");
 
   function fsQr(img, text) {
@@ -869,7 +849,9 @@
     const note = noteText ? `<div class="note bad" role="alert" style="margin-bottom:12px">${esc(noteText)}</div>` : "";
     if (ui.fsComponent) return head + `<div class="subin wait">${installStep("lark-cli", "feishu")}</div>` + link;
     if (s === "missing") {
-      return head + note + `<div class="tblwrap"><table><tbody><tr><td><span class="st bad">发布机上还没有飞书组件</span>` +
+      const failure = fsComponentFailure();
+      const failed = failure ? `<div class="note bad" role="alert" style="margin-bottom:12px"><span class="st bad">卡片发不出去</span>　${esc(whenText(failure.at))} 那张没送到：${esc(failure.reason)}。到「设备」里的「组件」重新安装，也可以在网页的「今天」里确认。</div>` : "";
+      return head + note + failed + `<div class="tblwrap"><table><tbody><tr><td><span class="st bad">发布机上还没有飞书组件</span>` +
         `<div class="sub">接入时会安装飞书组件。要你确认的也可以在网页的「今天」里做。</div></td>` +
         `<td class="n"><span class="acts">${f.bound ? "" : B('data-fs="off"', "不用飞书", "link", busy)}${B('data-fs="connect"', f.bound ? "恢复飞书" : "接飞书", "btn pri", busy)}</span></td></tr></tbody></table></div>` + link;
     }
@@ -1329,7 +1311,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-sw],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-newg],[data-ngsave],[data-ngcancel],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-rename],[data-renamesave],[data-renamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-retry],[data-autoupd],[data-updnow],[data-updnoteok],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logout],[data-logoutyes],[data-logoutno],[data-switch],[data-switchyes],[data-switchno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel]";
+  const CLICKABLE = "[data-tab],[data-sw],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-newg],[data-ngsave],[data-ngcancel],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-rename],[data-renamesave],[data-renamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-updnoteok],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logout],[data-logoutyes],[data-logoutno],[data-switch],[data-switchyes],[data-switchno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -1451,12 +1433,6 @@
       try { await post("/api/relay/disconnect", {}); toast("已断开中转，已经入库的作品不受影响"); }
       catch (err) { toast(`没断开：${err.message}`); }
       await refresh();
-    } else if (d.retry) {
-      ui.retrying.add(d.retry); draw();
-      try { await post(`/api/publishes/${encodeURIComponent(d.retry)}/retry`, { publishId: d.retry }); toast("正在重试"); }
-      catch (err) { toast(`没重试成功：${err.message}`); }
-      ui.retrying.delete(d.retry);
-      await refresh();
     } else if (d.accrename) {
       const a = acc(d.accrename);
       ui.renamingAcc = d.accrename; ui.renameAccName = a?.display_name || a?.handle || ""; ui.renameAccNote = "";
@@ -1509,7 +1485,6 @@
       if (params.get("platform") && ui.platforms.some((p) => p.platform === params.get("platform"))) { ui.addPlatform = params.get("platform"); draw(); }
       const hash = location.hash.slice(1);
       if (hash === "add") { document.getElementById("addrow")?.scrollIntoView({ block: "center" }); document.getElementById("add-name")?.focus(); }
-      else if (hash === "problems") document.getElementById("problems")?.scrollIntoView();
     })
     .catch((err) => { main.innerHTML = `<div class="hd"><h1>系统</h1></div><div class="note bad">读不到数据：${esc(err.message)}。后台服务可能没在运行。</div>`; });
 })();
