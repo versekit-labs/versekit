@@ -336,12 +336,19 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 所有者 2026-11-21 定：先把自动发布跑通。流程参考 `dreammis/social-auto-upload@3847fff uploader/douyin_uploader/main.py`（MIT），按 `docs/adr-0002-sau-backend.md` §4.1 方式 B 带声明移植，用现有 `driver-browser` 重写，不走 Python sidecar。用哪个抖音号由用户自己在发布机上登录决定，适配器不写死账号。agent 只用录制页面和 stub driver 验证；真机由所有者在和手机同网的电脑上做（第一节真机红线照旧，本开发机不打开 `creator.douyin.com`）。
 
 - [ACC-douyin-01] 许可与移植：仓库根先有 `THIRD_PARTY_NOTICES.md`，收录 social-auto-upload 的 MIT 全文、版本 `3847fff` 和移植了哪个文件；适配器文件头写 `// ported from dreammis/social-auto-upload@3847fff uploader/douyin_uploader/main.py`。SAU 里的账号名、cookie 目录、固定话题、写死的等待秒数等硬编码全部剥离，仓库里 grep 不到。不引入运行时依赖（不装 Python、patchright）。
-- [ACC-douyin-02] 契约：按 `docs/adapter-contract.md` 导出，`capabilities.draft` 为 true，`npm run check:contract` 通过；遵守 14 条硬规则里适用的那些（持久 profile、真实鼠标事件、点前 `scrollIntoView`、中英文案双匹配、每步回读、按真实耗时给超时、失败留截图）。`hifabu publish --platform douyin --dry-run` 能单独跑，停在「存草稿」前一步并截图，不产生任何平台副作用。
-- [ACC-douyin-03] 存草稿：对离线模拟页跑通（`fixtures/` 里手搭的页面，复现 SAU 依赖的发布页结构和文案；本开发机不能打开真实页面去录，真实页面上选择器对不对由 ACC-douyin-07 真机验证）：上传成片 → 填标题（不超过 55 字，超了在发布前就报错）→ 正文 → 话题（来自平台稿，逐个输入并回读）→ 封面（有入库封面用它，没有用平台默认）→ 点「存草稿」→ 到草稿箱回读出这一条，才记 `draft_pending`（状态「已送到抖音草稿箱，在手机上点发布」），不算已发布。每一步填完都回读，回读对不上就抛 `flaky_ui` 并留截图。
-- [ACC-douyin-04] 时间：第一版不用抖音页面自带的定时。「预约发」到计划时间由 VerseKit 把稿子送进草稿箱，并在今天页、飞书卡片提醒「去手机上发」；「现在发」立即送草稿箱。
+- [ACC-douyin-02] 契约：按 `docs/adapter-contract.md` 导出，`capabilities.draft` 为 true，`npm run check:contract` 通过；遵守 14 条硬规则里适用的那些（持久 profile、真实鼠标事件、点前 `scrollIntoView`、中英文案双匹配、每步回读、按真实耗时给超时、失败留截图）。`hifabu publish --platform douyin --dry-run` 能单独跑，停在「存草稿」前一步并截图，不产生任何平台副作用。（2026-12-01 修订：`capabilities.draft` 为 `false`；dry-run 停在「发布」前一步，见 DOUYIN-PUBLISH-2026-12-01.md §4）
+- [ACC-douyin-03] 存草稿：对离线模拟页跑通（`fixtures/` 里手搭的页面，复现 SAU 依赖的发布页结构和文案；本开发机不能打开真实页面去录，真实页面上选择器对不对由 ACC-douyin-07 真机验证）：上传成片 → 填标题（不超过 55 字，超了在发布前就报错）→ 正文 → 话题（来自平台稿，逐个输入并回读）→ 封面（有入库封面用它，没有用平台默认）→ 点「存草稿」→ 到草稿箱回读出这一条，才记 `draft_pending`（状态「已送到抖音草稿箱，在手机上点发布」），不算已发布。每一步填完都回读，回读对不上就抛 `flaky_ui` 并留截图。（2026-12-01 作废：由 ACC-douyin-pub-01、02 取代）
+- [ACC-douyin-04] 时间：第一版不用抖音页面自带的定时。「预约发」到计划时间由 VerseKit 把稿子送进草稿箱，并在今天页、飞书卡片提醒「去手机上发」；「现在发」立即送草稿箱。（2026-12-01 作废：由 ACC-douyin-pub-03 取代）
 - [ACC-douyin-05] 登录与体检：`account.check` 打开创作者中心的一个只读页面判断登录态（正常 / 过期 / 被限），给人话；过期时账号变「需要重新登录」并发事件。登录走系统页已有的「在发布机上打开登录窗口」方式（ACC-v3-login-03），本单不做抖音扫码取二维码。
-- [ACC-douyin-06] 风控与错误：适配器不另设每日条数上限（所有者 2026-11-21 定）。遇到验证码、滑块、「操作太频繁」这类风控页面立即停下、不重试，账号暂停到次日并发事件，人话写清「抖音要你在发布机的窗口里手动过一下验证」。每种失败都有 `AdapterError` 的 code + 截图 + 事件，测试逐个钉住。
-- [ACC-douyin-07] 待人工（所有者在和手机同网的电脑上做，agent 不做）：用所有者自己的抖音号在发布机上登录一次，送一条成片进草稿箱，在手机上确认草稿内容（标题、正文、话题、封面）都对，再手动发布。写进 PR 的「待人工」，不计 pass/fail。
+- [ACC-douyin-06] 风控与错误：适配器不另设每日条数上限（所有者 2026-11-21 定）。遇到验证码、滑块、「操作太频繁」这类风控页面立即停下、不重试，账号暂停到次日并发事件，人话写清「抖音要你在发布机的窗口里手动过一下验证」。每种失败都有 `AdapterError` 的 code + 截图 + 事件，测试逐个钉住。（2026-12-01 补：风控出现在点「发布」之后的，按 `result_unconfirmed` 处理，同时暂停账号）
+- [ACC-douyin-07] 待人工（所有者在和手机同网的电脑上做，agent 不做）：用所有者自己的抖音号在发布机上登录一次，送一条成片进草稿箱，在手机上确认草稿内容（标题、正文、话题、封面）都对，再手动发布。写进 PR 的「待人工」，不计 pass/fail。（2026-12-01 作废：由 ACC-douyin-pub-06 取代）
+- 补充（2026-12-01，`docs/design/DOUYIN-PUBLISH-2026-12-01.md`）：抖音改为直接发布，不再存草稿
+- [ACC-douyin-pub-01] 对离线模拟页（改版后的结构：「内容管理」，只有「作品」标签，没有草稿箱）跑通：上传 → 标题 → 正文 → 话题 → 封面 → 点「发布」→ 在「作品」列表里找到标题对得上、发布时间不早于点击时间的那一条，记 `published`，`external_url` 是作品链接。整个流程不打开、不依赖草稿箱。适配器没有 `draftOnly`，`capabilities.draft` 为 `false`，`npm run check:contract` 通过。
+- [ACC-douyin-pub-02] 点了「发布」之后，没等到成功提示，或者列表里没核对到，抛 `result_unconfirmed`，平台稿落「结果待确认」，人话写明到「内容管理 → 作品」核对；不记 `published`，不自动重试。点「发布」之前的失败照旧可以重试。测试覆盖：模拟页「点了没出现」变体，以及点完后超时。
+- [ACC-douyin-pub-03] 不会重复发：同一个 `publishId` 在本机记账里已有「点过发布」，再跑时不上传、不点击，直接 `result_unconfirmed`。只有人对这条执行 `publish.retry` 时才清掉这条记账，确认框写明先核对。测试：第一次点完发布后进程中断，第二次运行不产生第二次点击。「预约发」到点由 Hifabu 发，「现在发」立即发，都不用抖音定时。
+- [ACC-douyin-pub-04] core 删掉 `draftOnly` 改模式的分支；新的抖音稿不会进 `draft_pending`。已有的 `draft_pending` 老行照旧显示、能取消，文案是「这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消」。没有老行时，今天页、飞书卡片、确认面板上没有「草稿箱」「去手机上发」这些字（字面检查加进测试）。确认面板上抖音这一行写「公开发布」。
+- [ACC-douyin-pub-05] 风控（验证码、滑块、操作太频繁）照 ACC-douyin-06 立即停下、暂停账号；出现在点「发布」之后的，平台稿是 `result_unconfirmed`，不是 `failed`。有测试。
+- [ACC-douyin-pub-06] 待人工：所有者在发布机上真机发一条，核对标题、正文、话题、封面和链接（本文第 2 节）。写进 PR，不计 pass/fail；agent 不打开真实抖音页面。
 
 ### 视频号（`packages/adapter-shipinhao`，登录提醒 + 存草稿，2026-11-21）
 
