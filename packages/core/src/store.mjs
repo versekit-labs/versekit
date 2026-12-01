@@ -45,10 +45,10 @@ const normHandle = (handle) => String(handle ?? "").replace(/^@/, "").trim().toL
 
 export function accountUnusableReason(account) {
   if (account.state === "expired") {
-    return `${account.platform} ${handleLabel(account.handle)} 已失效（登录过期）：先到系统页重新登录`;
+    return `${account.platform} ${account.display_name || handleLabel(account.handle)} 已失效（登录过期）：先到系统页重新登录`;
   }
   if (account.state === "banned") {
-    return `${account.platform} ${handleLabel(account.handle)} 已失效（被平台封禁）：换号或申诉解封后再发`;
+    return `${account.platform} ${account.display_name || handleLabel(account.handle)} 已失效（被平台封禁）：换号或申诉解封后再发`;
   }
   return null;
 }
@@ -179,11 +179,11 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
       .all(...family, p);
     const same = others.find((a) => normHandle(a.handle) === normHandle(h));
     if (same) {
-      fail(`${handleLabel(h)} 已经用「${BACKEND_LABEL[same.platform]}」接入 TikTok（${same.id}）：同一个账号不能同时挂两个后端；要换，先到系统页退出并移除旧账号`, `vk account remove ${same.id}`);
+      fail(`${same.display_name || handleLabel(same.handle)} 已经用「${BACKEND_LABEL[same.platform]}」接入 TikTok（${same.id}）：同一个账号不能同时挂两个后端；要换，先到系统页退出并移除旧账号`, `vk account remove ${same.id}`);
     }
     const slot = others.find((a) => a.group_id === groupId);
     if (slot) {
-      fail(`账号组「${group.name}」的 TikTok 已被 ${handleLabel(slot.handle)} 占用（${slot.id}，${BACKEND_LABEL[slot.platform]}）：一个组每个平台只能有一个；要换号或换后端，先到系统页移除旧账号`, `vk account remove ${slot.id}`);
+      fail(`账号组「${group.name}」的 TikTok 已被 ${slot.display_name || handleLabel(slot.handle)} 占用（${slot.id}，${BACKEND_LABEL[slot.platform]}）：一个组每个平台只能有一个；要换号或换后端，先到系统页移除旧账号`, `vk account remove ${slot.id}`);
     }
   }
 
@@ -191,14 +191,14 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
   if (existing && !existing.removed_at) {
     if (existing.group_id !== groupId) {
       const other = open().prepare("SELECT name FROM account_group WHERE id = ?").get(existing.group_id);
-      fail(`账号 ${h}（${existing.id}）已经在账号组「${other?.name ?? existing.group_id}」里：同一个账号不能同时挂两个组`);
+      fail(`账号 ${existing.display_name || h}（${existing.id}）已经在账号组「${other?.name ?? existing.group_id}」里：同一个账号不能同时挂两个组`);
     }
     return { id: existing.id, existed: true };
   }
 
   const taken = occupantOf(groupId, p);
   if (taken) {
-    const who = taken.display_name && taken.display_name !== taken.handle ? `${taken.handle}（${taken.display_name}）` : taken.handle;
+    const who = taken.display_name || taken.handle;
     fail(`账号组「${group.name}」的 ${p} 已被 ${who} 占用（${taken.id}）：一个组每个平台只能有一个；要换号，先到系统页移除旧账号`, `vk account remove ${taken.id}`);
   }
 
@@ -241,7 +241,7 @@ export function removeAccount(accountId) {
   const conn = open();
   const account = conn.prepare("SELECT * FROM account WHERE id = ?").get(accountId);
   if (!account) fail(`没有这个账号：${accountId}`);
-  if (account.removed_at) fail(`账号 ${account.handle}（${accountId}）已经移除，不用再移一次`);
+  if (account.removed_at) fail(`账号 ${account.display_name || account.handle}（${accountId}）已经移除，不用再移一次`);
 
   const pending = conn
     .prepare("SELECT COUNT(*) n FROM publish WHERE account_id = ? AND state IN ('queued','auto_running','draft_running')")
@@ -272,19 +272,22 @@ export function setAccountMode(accountId, mode) {
 }
 
 /**
- * 授权完成后把结果落到账号行：账号表只存 credential_ref（token 在本机凭证目录里），昵称进 display_name。
+ * 授权完成后记录凭据引用与平台昵称。只有账号没有名字时，才用昵称初始化 display_name。
  * 头像不进表：留在凭证文件的 profile 里，由 accountProfile 读出来给界面显示。
  */
-export function applyAccountConnection({ accountId, credentialRef, displayName = null, expiresAt = null }) {
-  const account = getAccount(accountId);
-  if (!account) fail(`没有这个账号：${accountId}`);
+export function applyAccountConnection({ accountId, credentialRef, displayName: platformName = null, expiresAt = null }) {
   const now = Date.now();
-  open()
+  const nickname = typeof platformName === "string" && platformName.trim() ? platformName : null;
+  const account = open()
     .prepare(
-      "UPDATE account SET credential_ref = ?, display_name = COALESCE(?, display_name), state = 'ok', expires_at = COALESCE(?, expires_at), last_ok_at = ?, last_checked_at = ? WHERE id = ?",
+      `UPDATE account SET credential_ref = ?, platform_name = COALESCE(?, platform_name),
+              display_name = CASE WHEN NULLIF(TRIM(display_name), '') IS NULL THEN COALESCE(?, display_name) ELSE display_name END,
+              state = 'ok', expires_at = COALESCE(?, expires_at), last_ok_at = ?, last_checked_at = ?
+        WHERE id = ? AND removed_at IS NULL RETURNING display_name`,
     )
-    .run(requireString(credentialRef, "credentialRef", { max: 512 }), displayName, expiresAt, now, now, accountId);
-  return { accountId, state: "ok", displayName: displayName ?? account.display_name ?? null };
+    .get(requireString(credentialRef, "credentialRef", { max: 512 }), nickname, nickname, expiresAt, now, now, accountId);
+  if (!account) fail(`没有这个账号：${accountId}`);
+  return { accountId, state: "ok", displayName: account.display_name };
 }
 
 /** 账号的头像与昵称（来自 user.info.basic）。只读凭证文件里的 profile 字段，绝不把 token 带出去。 */
@@ -1598,7 +1601,7 @@ const coded = (code, message, extra = {}) => Object.assign(new Error(message), {
 /** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
 function approvalSlot(row, now, immediate) {
   if (immediate && UNUSABLE_ACCOUNT_STATES.includes(row.account_state)) {
-    return { block: { code: "account_unusable", reason: accountUnusableReason({ id: row.account_id, platform: row.platform, handle: row.handle, state: row.account_state }), nextAt: null } };
+    return { block: { code: "account_unusable", reason: accountUnusableReason({ platform: row.platform, display_name: row.display_name, handle: row.handle, state: row.account_state }), nextAt: null } };
   }
   const schedule = immediate ? { at: now } : effectiveSchedule(row, now, { confirmedOnly: true });
   if (schedule.at == null || schedule.shifted) return { schedule };
@@ -1674,7 +1677,7 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.skipped_individually, a.platform, a.handle, a.removed_at, a.state AS account_state
+      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state
          FROM publish p JOIN account a ON a.id = p.account_id
         WHERE ${where}
         ORDER BY p.created_at, p.id`,
@@ -1696,7 +1699,7 @@ function requireConfirmable(publishId) {
   return row;
 }
 
-const label = (r) => `${r.platform} ${handleLabel(r.handle)}`;
+const label = (r) => `${r.platform} ${r.display_name || handleLabel(r.handle)}`;
 
 const asObj = (json) => {
   try {
@@ -2230,7 +2233,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
   const versions = conn.prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY rowid").all(cut.id);
   const rows = conn
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, v.meta_json AS version_meta
+      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
          FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut_version v ON v.id = p.version_id
         WHERE p.cut_id = ? ORDER BY p.created_at, p.id`,
     )
@@ -2267,7 +2270,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
     if (!isObj(spec) || !Object.keys(spec).length) fail(`平台稿 ${publishId}：要改什么？给 title / body / tags / at`);
     for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（只有 title / body / tags / at；现在发还是按时间发在确认时选）`);
     if (!isEditable(row, now)) {
-      fail(`${platformName(row.platform)} ${handleLabel(row.handle)} 这条${["published", "published_limited"].includes(row.state) ? "已经发出去了" : "已经在发或不在等待中"}（${row.state}），不能改`);
+      fail(`${platformName(row.platform)} ${row.display_name || handleLabel(row.handle)} 这条${["published", "published_limited"].includes(row.state) ? "已经发出去了" : "已经在发或不在等待中"}（${row.state}），不能改`);
     }
     targets.set(publishId, { row, spec });
   }

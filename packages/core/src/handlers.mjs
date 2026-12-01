@@ -411,7 +411,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // 快失效的仍然可选，但提前告诉人：不是阻塞，不应该等到发布当天才在任务页发现。
       const warnings = accounts
         .filter((a) => a.state === "expiring")
-        .map((a) => ({ platform: a.platform, accountId: a.id, handle: a.handle, state: a.state, reason: `${a.platform} ${store.handleLabel(a.handle)} 登录即将失效：发布前确认或重登` }));
+        .map((a) => ({ platform: a.platform, accountId: a.id, handle: a.handle, state: a.state, reason: `${a.platform} ${a.display_name || store.handleLabel(a.handle)} 登录即将失效：发布前确认或重登` }));
 
       const planned = accounts.map((a) => ({ platform: a.platform, accountId: a.id, handle: a.handle, visibility }));
       const workTitle = title ?? titleOf(asset);
@@ -479,7 +479,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         await checkAccount(adapters, account.id);
       } catch (err) {
         if (err?.code !== "auth") {
-          unconfirmed.push({ platform: account.platform, accountId: account.id, handle: account.handle, reason: `${account.platform} ${store.handleLabel(account.handle)} 发布前检查没能完成（${String(err?.message ?? err).slice(0, 120)}），登录状态未确认` });
+          unconfirmed.push({ platform: account.platform, accountId: account.id, handle: account.handle, reason: `${account.platform} ${account.display_name || store.handleLabel(account.handle)} 发布前检查没能完成（${String(err?.message ?? err).slice(0, 120)}），登录状态未确认` });
         }
       }
     }
@@ -604,6 +604,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const cutReports = [];
     const warnings = [];
     const coverProblems = [];
+    const accountNames = new Map(store.listAccounts({ groupId: group.id }).map((a) => [a.id, a.display_name || a.handle]));
     const routes = new Map(submitted?.map((route) => [route.id, route]));
     const cuts = work.cuts.filter((cut) => delivered.has(cut.id));
     const published = [];
@@ -621,12 +622,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         if (warning) warnings.push({ ...warning, cut: cut.title, language: r.language });
       }
       const coverWarningsForCut = new Map();
-      for (const { platform, publishId } of [...r.created, ...r.skipped, ...r.rejected]) {
+      for (const { platform, publishId, accountId, handle } of [...r.created, ...r.skipped, ...r.rejected]) {
         const capability = byPlatform.get(platform)?.cover;
         const overrides = publishId ? store.getPublish(publishId).overrides_json : null;
         for (const { message, ...issue } of selectCovers({ platform, capability, meta, overrides }).problems) {
-          const key = JSON.stringify([platform, issue.slot, issue.code, message]);
-          coverWarningsForCut.set(key, { cut: cut.title, language: r.language, platform, ...issue, reason: message });
+          const key = JSON.stringify([accountId, issue.slot, issue.code, message]);
+          coverWarningsForCut.set(key, { cut: cut.title, language: r.language, platform, accountId, account: accountNames.get(accountId) || handle, handle, ...issue, reason: message });
         }
       }
       coverProblems.push(...coverWarningsForCut.values());
@@ -634,11 +635,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       pendingIds.push(...pending.map((p) => p.publishId));
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
       for (const x of r.skipped) (refreshed.has(x.publishId) ? updated : kept).push({ cutId: cut.id, publishId: x.publishId });
-      for (const x of r.rejected) rejected.push({ ...x, cutId: cut.id });
+      for (const x of r.rejected) rejected.push({ ...x, account: accountNames.get(x.accountId) || x.handle, cutId: cut.id });
       const keptForCut = [];
       const skippedIds = new Set(r.skipped.map(({ publishId }) => publishId));
       for (const p of cut.publishes) {
-        const label = `${platformLabel(p.platform)} ${store.handleLabel(p.handle)}「${cut.title}」`;
+        const label = `${platformLabel(p.platform)} ${p.accountName}「${cut.title}」`;
         if (["published", "published_limited"].includes(p.state)) published.push(label);
         else if (route?.targeted && p.state !== "canceled" && !store.CONFIRMABLE_STATES.includes(p.state)) confirmed.push(label);
         else continue;
@@ -714,7 +715,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...(b.matches ? { matches: b.matches } : {}),
     }));
     const confirmBlocked = problems.filter(({ blocksConfirm }) => blocksConfirm).length;
-    const rejectedMerged = merge(rejected, (r) => `${r.accountId}|${r.reason}`, (r) => ({ accountId: r.accountId, platform: r.platform, handle: r.handle, reason: r.reason }));
+    const rejectedMerged = merge(rejected, (r) => `${r.accountId}|${r.reason}`, (r) => ({ accountId: r.accountId, platform: r.platform, account: r.account, handle: r.handle, reason: r.reason }));
     const okCount = drafts.filter((d) => !d.blockers.length).length;
     const parts = store.blockedSentences(drafts.filter((d) => d.blockers.length));
     const delta = created.length || updated.length ? `新增 ${created.length} 条、更新 ${updated.length} 条，` : "";
@@ -1246,9 +1247,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (session.result) {
         connectSessions.delete(accountId);
         const r = session.result;
-        store.applyAccountConnection({ accountId, credentialRef: r.credentialRef, displayName: r.displayName, expiresAt: r.expiresAt });
+        const saved = store.applyAccountConnection({ accountId, credentialRef: r.credentialRef, displayName: r.displayName, expiresAt: r.expiresAt });
         await notifyLogin(accountId);
-        if (r.displayName != null && r.displayName !== account.display_name) void reportPublisherGroups();
+        if (saved.displayName !== account.display_name || account.state === "expired") void reportPublisherGroups();
         log(`[connect] ${account.platform} ${accountId} 授权完成`);
         return { accountId, state: "connected", displayName: r.displayName, avatarUrl: r.avatarUrl };
       }
@@ -1289,7 +1290,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (account.platform === "tiktok-api" || account.platform === "youtube") {
         return { accountId, started: false, next: loginHint(account.platform, accountId) };
       }
-      return { accountId, started: false, next: `打开本机浏览器登录 ${account.platform} @${account.handle}，完成后运行 vk account mode ${accountId} auto` };
+      return { accountId, started: false, next: `打开本机浏览器登录 ${account.platform} ${account.display_name || store.handleLabel(account.handle)}，完成后运行 vk account mode ${accountId} auto` };
     },
 
     /**

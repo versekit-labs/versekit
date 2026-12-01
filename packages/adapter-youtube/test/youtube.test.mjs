@@ -17,7 +17,7 @@ process.env.HIFABU_YOUTUBE_CHUNK_BYTES = String(256 * 1024);
 
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
-const { loadAdapters, buildHandlers, checkAccount } = await import("../../core/src/adapters.mjs");
+const { loadAdapters, buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
@@ -41,6 +41,7 @@ let coreHandlers;
 let n = 0;
 
 before(async () => {
+  setLoginRecording(false);
   mock = await startMock();
   process.env.YOUTUBE_API_BASE = mock.base;
   process.env.GOOGLE_AUTH_BASE = mock.base;
@@ -245,7 +246,8 @@ test("授权成功：token 只在本机凭证目录（0600），账号表只有 
   reset();
   const { accountId } = await connectedAccount();
   const a = acct(accountId);
-  assert.equal(a.display_name, "Mock Channel");
+  assert.equal(a.display_name, `号${n}`);
+  assert.equal(a.platform_name, "Mock Channel");
   assert.match(a.credential_ref, /^youtube\/.+\.json$/);
   const file = credentialPath(a.credential_ref);
   assert.equal(statSync(file).mode & 0o777, 0o600);

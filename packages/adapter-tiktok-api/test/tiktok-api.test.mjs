@@ -15,7 +15,7 @@ process.env.HIFABU_TIKTOK_POLL_MS = "1";
 
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
-const { loadAdapters, buildHandlers, checkAccount } = await import("../../core/src/adapters.mjs");
+const { loadAdapters, buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
@@ -34,6 +34,7 @@ let coreHandlers;
 let n = 0;
 
 before(async () => {
+  setLoginRecording(false);
   mock = await startMock();
   process.env.TIKTOK_API_BASE = mock.base;
   process.env.TIKTOK_AUTH_BASE = mock.base;
@@ -171,11 +172,12 @@ test("授权：用户在 TikTok 页面上取消，给人话", async () => {
 
 // ------------------------------------------------------------------ ACC-tiktok-api-02：user.info / 凭证 / 续期
 
-test("授权成功：头像昵称存到账号，token 只在本机凭证目录（0600），账号表只有 credential_ref", async () => {
+test("授权成功：账号名保留、平台昵称单独保存，token 只在本机凭证目录（0600）", async () => {
   reset();
   const { accountId } = await connectedAccount();
   const acc = db().prepare("SELECT * FROM account WHERE id = ?").get(accountId);
-  assert.equal(acc.display_name, "Mock Creator");
+  assert.equal(acc.display_name, `号${n}`);
+  assert.equal(acc.platform_name, "Mock Creator");
   assert.match(acc.credential_ref, /^tiktok-api\/.+\.json$/);
   const file = credentialPath(acc.credential_ref);
   assert.ok(existsSync(file));
@@ -190,6 +192,7 @@ test("授权成功：头像昵称存到账号，token 只在本机凭证目录�
   const list = coreHandlers["account.list"]({});
   const view = list.accounts.find((a) => a.id === accountId);
   assert.equal(view.avatar_url, "https://mock.test/a.jpg");
+  assert.equal(view.platform_name, "Mock Creator");
   assert.ok(!JSON.stringify(list).includes(rec.access_token), "account.list 不能带出 token");
   // 授权时调了 user.info.basic，换 token 时带了 verifier 和 redirect_uri
   assert.ok(calls("/v2/user/info/").length >= 1);

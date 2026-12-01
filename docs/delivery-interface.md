@@ -101,6 +101,10 @@
 - 复交时明确指定或修改去向，待确认稿按新的去向增删。已确认排期和已发稿保留原内容与状态。回报按成片列出平台稿的变化。
 - 插件 0.1.0 的清单没有 `schema`，仍按原有 `source` 路径匹配。旧记录无需迁移。
 
+## 交付回报的账号字段
+
+发布机回报的 `summary.drafts`、`summary.problems`、`summary.rejected` 每项都有 `account`（账号名，用于展示）和 `accountId`（发布机上的账号 ID，用于关联）。`handle` 已废弃，保留一个版本供旧插件读取，下个版本移除。
+
 ## 版本兼容
 
 发布机的 `POST /v1/deliveries/pull` 携带 `accepts: ["hifabu.delivery/1"]`。`GET /v1/ping` 可读取同账号发布机最近一次声明的 `accepts`。制作机上传 v1 前先核对版本，发布机尚未声明支持时提示更新发布机。旧发布机仍能用原有拉取接口领取旧清单。

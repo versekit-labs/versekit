@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS account (
   created_at     INTEGER NOT NULL,
   group_id       TEXT REFERENCES account_group(id),  -- null = 未分组，行为与引入账号组之前一致
   removed_at     INTEGER,                            -- 非空 = 已从组的槽位移除；行保留，历史发布仍可追溯
+  platform_name  TEXT,                               -- 平台授权返回的昵称，与人起的账号名独立
   UNIQUE (platform, handle)
 );
 -- 一个组里每个平台只有一个槽位；未分组与已移除的账号不占槽位。

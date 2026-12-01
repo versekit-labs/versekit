@@ -599,6 +599,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
       await runPublisher("account", "rename", id, "--name", "改名号");
       const renamed = await checkSnapshot(({ groups }) => groups[0]?.accounts[0]?.name === "改名号");
       assert.deepEqual(renamed.groups, [{ name: "改名组", accounts: [{ platform: "bilibili", name: "改名号", state: "ok" }] }]);
+      assert.deepEqual((await listGroups()).groups, renamed.groups, "ACC-acctname-05：插件下次读取就拿到新名字");
       await runPublisher("account", "remove", id);
       const removed = await checkSnapshot(({ groups }) => groups[0]?.accounts.length === 0);
       await runPublisher("cloud", "logout");
@@ -1029,11 +1030,15 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   await eventually(() => !existsSync(join(envData, "uploader.lock")));
   assert.equal(existsSync(join(envData, "device.json")), false);
 
-  await t.test("ACC-plugin-fb-19: bundled maker CLI displays confirmed destinations", async () => {
+  await t.test("ACC-plugin-fb-19 / ACC-acctname-02: both CLIs display account names and confirmed destinations", async () => {
+    const account = { account: "AssureLane", accountId: "acc_test", handle: "AI", platform: "xiaohongshu" };
     const summary = {
       message: "到了。0 条等你确认。",
       cuts: [{ title: "离线预览", platforms: ["xiaohongshu"], pending: [] }],
       kept: [{ cut: "离线预览", platform: "xiaohongshu", state: "queued" }],
+      drafts: [{ ...account, suggestedAt: null }],
+      problems: [{ ...account, reason: "请重新登录" }],
+      rejected: [{ ...account, reason: "这支没有生成稿" }],
     };
     await reportState({ url, token: executor.machineToken, id: envRow.id, state: "ingested", summary });
     const receipt = JSON.parse((await runMaker("delivery", "show", envRow.id, "--json")).stdout);
@@ -1041,6 +1046,11 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     const { stdout } = await runMaker("delivery", "show", envRow.id, "--human");
     assert.match(stdout, /离线预览 · 去向：小红书/);
     assert.match(stdout, /这支要发的平台都已经确认或发出了/);
+    assert.match(stdout, /AssureLane · 没定时间/);
+    assert.match(stdout, /AssureLane · 请重新登录/);
+    assert.match(stdout, /AssureLane：这支没有生成稿/);
+    assert.doesNotMatch(stdout, /\bAI\b|acc_test/);
+    assert.equal((await runFull("delivery", "show", envRow.id, "--human")).stdout, stdout);
   });
 
   const loggedOut = JSON.parse((await runMaker("cloud", "logout")).stdout);

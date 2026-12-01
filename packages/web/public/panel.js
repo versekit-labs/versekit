@@ -935,9 +935,11 @@ window.VKPanel = function createPanel(state) {
     return TK.pubs.get(id);
   };
 
+  const findTkAccount = (accounts, handle) => accounts.find((a) => a.platform === "tiktok-api" && a.handle === handle);
+
   async function tkAccountOf(p) {
     if (!TK.accounts) TK.accounts = (await VK.request("/api/accounts")).accounts ?? [];
-    return TK.accounts.find((a) => a.platform === "tiktok-api" && a.handle === p.handle) ?? null;
+    return findTkAccount(TK.accounts, p.handle) ?? null;
   }
 
   function tkStatus(p, t) {
@@ -964,7 +966,9 @@ window.VKPanel = function createPanel(state) {
     t.workId = workId;
     if (t.caption == null) t.caption = p.title ?? "";
     const status = tkStatus(p, t);
-    const head = `<div class="sh">${pfBadge("tiktok")}TikTok · @${esc(String(p.handle ?? "").replace(/^@/, ""))}</div>`;
+    const account = findTkAccount(VK.snapshot?.()?.accounts ?? [], p.handle);
+    const name = account ? account.platform_name || account.display_name : p.accountName;
+    const head = `<div class="sh">${pfBadge("tiktok")}TikTok${name ? ` · ${esc(name)}` : ""}</div>`;
     if (status) {
       const [cls, line, more] = status;
       return `<div class="solo tkset ${cls}"${p.state === "skipped" ? ' style="background:var(--hover);border-color:var(--line)"' : ""} data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}` +

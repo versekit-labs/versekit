@@ -132,7 +132,7 @@ const COLUMNS = {
   work: { source: "TEXT" },
   cut: { rev: "INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0)" },
   cut_version: { edited_fields: "TEXT CHECK (edited_fields IS NULL OR json_valid(edited_fields))" },
-  account: { last_checked_at: "INTEGER", group_id: "TEXT REFERENCES account_group(id)", removed_at: "INTEGER" },
+  account: { last_checked_at: "INTEGER", group_id: "TEXT REFERENCES account_group(id)", removed_at: "INTEGER", platform_name: "TEXT" },
   command_audit: { idempotency_key: "TEXT" },
 };
 

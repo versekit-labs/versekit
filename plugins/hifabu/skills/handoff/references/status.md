@@ -17,6 +17,8 @@
 
 交付登记的 `problems`、`warnings` 和发布机回报的 `summary.problems`、`summary.warnings` 也要报告。`confirmBlocked` 大于 0 时先转述 `message` 的首句，再说明哪些问题带 `blocksConfirm: true`。遇到 `copy_has_link` 或 `copy_fallback`，按 [copy.md](copy.md) 处理。同一份正文预览时已经确认过，查询进度时沿用该确认。
 
+展示 `summary.drafts`、`summary.problems` 和 `summary.rejected` 时，用 `account` 写账号名。旧回报没有 `account` 时只写平台。`accountId` 用于关联，`handle` 已废弃，保留一个版本供旧插件读取。这两个字段都无需转述给用户。
+
 `summary.cuts[]` 有 `pending` 时，按 `platforms` 说明这支要发的平台，按 `pending` 说明哪些还等确认。`platforms` 有去向、`pending` 为空，且这些平台的稿在 `kept`（逐支回报或 `summary.kept`）里确实已确认或发出时，说「这支要发的平台都已经确认或发出了」。有跳过、取消或未生成的稿时，按回报说明实际情况。旧回报没有 `pending` 时，沿用 `summary.drafts` 和原有状态说明。
 
 `work push` 预览和正式交付都返回 `files` 数组。每条包含文件名 `name`、大小 `size` 和是否需要上传 `upload`。有文件要上传时，用 `bytes` 和 `etaSeconds` 报告预计传输量和时间。`totalBytes` 是交付文件的总大小。

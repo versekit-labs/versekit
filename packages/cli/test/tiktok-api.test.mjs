@@ -18,7 +18,7 @@ process.env.HIFABU_TIKTOK_POLL_MS = "1";
 const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
-const { loadAdapters, buildHandlers } = await import("../../core/src/adapters.mjs");
+const { loadAdapters, buildHandlers, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { startDaemon } = await import("../../core/src/daemon.mjs");
 const { startMock } = await import("../../adapter-tiktok-api/test/mock-tiktok.mjs");
@@ -27,6 +27,7 @@ let mock;
 let daemon;
 
 before(async () => {
+  setLoginRecording(false);
   mock = await startMock({ privacyOptions: ["SELF_ONLY"] });
   Object.assign(process.env, {
     TIKTOK_API_BASE: mock.base,
@@ -97,15 +98,38 @@ test("vk account add tiktok-api → connect：授权链接走 stderr，授权完
   assert.ok(group);
 });
 
-test("vk account list --human：显示 TikTok、昵称和头像，不出现内部名 tiktok-api", async () => {
+test("ACC-acctname-03：vk account list 显示自定义账号名和头像，JSON 保留内部键", async () => {
+  assert.equal((await vk(["account", "rename", accountId, "--name", "短视频主号"])).code, 0);
   const r = await vk(["account", "list", "--human"]);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /TikTok/);
-  assert.match(r.stdout, /Mock Creator/);
+  assert.match(r.stdout, /短视频主号/);
+  assert.doesNotMatch(r.stdout, /Mock Creator|@tt/);
   assert.match(r.stdout, /https:\/\/mock\.test\/a\.jpg/);
   assert.ok(!r.stdout.includes("tiktok-api"), r.stdout);
-  const j = json(await vk(["account", "list"]));
-  assert.equal(j.accounts.find((a) => a.id === accountId).avatar_url, "https://mock.test/a.jpg");
+  const j = json(await vk(["account", "list", "--json"]));
+  const account = j.accounts.find((a) => a.id === accountId);
+  assert.equal(account.avatar_url, "https://mock.test/a.jpg");
+  assert.equal(account.handle, "@tt");
+  assert.equal(account.platform_name, "Mock Creator");
+});
+
+test("ACC-acctname-03：改名后的 vk today 人话与 JSON 都拿到新的账号名", async () => {
+  const work = store.createWork({ title: "当前账号排期", assetPath: "/tmp/demo.mp4" });
+  const now = Date.now();
+  core.open().prepare("INSERT INTO publish (id, work_id, account_id, state, scheduled_at, created_at, updated_at) VALUES ('pub_account_today', ?, ?, 'queued', ?, ?, ?)")
+    .run(work.id, accountId, now + 3600e3, now, now);
+  try {
+    const view = await vk(["today", "--human"]);
+    assert.equal(view.code, 0, view.stderr);
+    assert.match(view.stdout, /当前账号排期 → tiktok-api 短视频主号/);
+    assert.doesNotMatch(view.stdout, /@tt/);
+    const row = json(await vk(["today", "--json"])).scheduled.find((p) => p.publishId === "pub_account_today");
+    assert.equal(row.accountName, "短视频主号");
+    assert.equal(row.handle, "@tt");
+  } finally {
+    core.open().prepare("DELETE FROM publish WHERE id = 'pub_account_today'").run();
+  }
 });
 
 test("vk account creator --human：展示 TikTok 返回的隐私选项与开关", async () => {

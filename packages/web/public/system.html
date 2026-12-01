@@ -17,6 +17,7 @@
 .app td .why{display:block;font-size:12px;color:var(--ink2);margin-top:2px;max-width:46ch;white-space:normal;line-height:1.5}
 .app .av{width:20px;height:20px;border-radius:50%;object-fit:cover;vertical-align:-5px;margin-right:6px;background:var(--side)}
 .app .acct{white-space:nowrap}
+.app .acct div.sub{white-space:normal}
 .app .grpname,.app .rn{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .app .grpname input[type=text],.app .rn input{width:180px}
 .app .acts{display:inline-flex;gap:14px;align-items:center;justify-content:flex-end;white-space:nowrap}
@@ -421,13 +422,15 @@
   function accountRow(a) {
     const st = VK.loginState(a);
     const lg = ui.login[a.id];
-    const name = a.display_name || a.handle;
+    const name = a.display_name || "未命名账号";
     const shown = a.avatar_url && connected(a)
       ? `<img class="av" src="${esc(a.avatar_url)}" alt="" width="20" height="20" referrerpolicy="no-referrer">${esc(name)}`
       : esc(name);
     const who = ui.renamingAcc === a.id
       ? `<div class="grpname"><input type="text" id="acc-rename-input" value="${esc(ui.renameAccName)}" aria-label="账号的新名字" autocomplete="off" maxlength="40"><button class="btn" data-accrenamesave="${esc(a.id)}"${ui.renameAccBusy ? " disabled" : ""}>保存</button><button class="link" data-accrenamecancel>取消</button></div>${ui.renameAccNote ? `<span class="say bad" role="status">${esc(ui.renameAccNote)}</span>` : ""}`
       : `${shown} <button class="link" data-accrename="${esc(a.id)}" aria-label="给 ${esc(name)} 改名">改名</button>`;
+    const platformName = a.platform_name && a.platform_name !== name
+      ? `<div class="sub">平台上叫 ${esc(a.platform_name)}</div>` : "";
     const q = a.quota;
     const sendable = !lg && !credsMissing(a) && !credsUnknown(a) && !a.identityConflict && st.key === "ok";
     const quota = !q ? '<span class="sub">不限</span>' : sendable ? `${q.left} 条 <span class="sub">每天最多 ${q.cap} 条</span>` : '<span class="sub">现在发不了</span>';
@@ -452,7 +455,7 @@
     else if (a.identityConflict) {
       sub = subRow(6, `<p>${esc(a.identityConflict)}</p><span class="acts">${B(`data-logoutyes="${esc(a.id)}"`, "退出登录，换一个号")}</span>`, "bad");
     }
-    const row = `<tr${sub ? ' class="has-sub"' : ""} data-acc="${esc(a.id)}"><td>${pfn(a.platform)}</td><td class="acct">${who}${switchedNote}</td><td>${statusCell(a, st, lg)}</td><td>${quota}</td><td class="sub">${esc(note)}</td><td class="n">${accountActions(a, st, lg)}</td></tr>`;
+    const row = `<tr${sub ? ' class="has-sub"' : ""} data-acc="${esc(a.id)}"><td>${pfn(a.platform)}</td><td class="acct">${who}${switchedNote}${platformName}</td><td>${statusCell(a, st, lg)}</td><td>${quota}</td><td class="sub">${esc(note)}</td><td class="n">${accountActions(a, st, lg)}</td></tr>`;
     return row + sub;
   }
 
@@ -954,7 +957,7 @@
     await refresh();
     if (swapped) {
       const a = acc(id);
-      ui.switchedTo[id] = `已换成 ${a?.display_name || a?.handle || "新号"}`;
+      ui.switchedTo[id] = `已换成 ${a?.display_name || "新号"}`;
       toast(ui.switchedTo[id]);
       draw();
     }
@@ -1438,7 +1441,7 @@
       await refresh();
     } else if (d.accrename) {
       const a = acc(d.accrename);
-      ui.renamingAcc = d.accrename; ui.renameAccName = a?.display_name || a?.handle || ""; ui.renameAccNote = "";
+      ui.renamingAcc = d.accrename; ui.renameAccName = a?.display_name || ""; ui.renameAccNote = "";
       draw(); document.getElementById("acc-rename-input")?.select();
     } else if ("accrenamecancel" in d) { ui.renamingAcc = null; ui.renameAccNote = ""; draw(); }
     else if (d.accrenamesave) {

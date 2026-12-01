@@ -184,6 +184,12 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
       lines.push(`  ${cut} · ${copyLabel(platform)} ${account} · ${fields.map(copyFieldLabel).join("、")} · ${how === "manual" ? "手动编辑" : how}${url ? ` · ${url}` : ""}`);
     }
   }
+  const destination = ({ platform, account }) => [copyLabel(platform), account].filter(Boolean).join(" ");
+  for (const draft of summary?.drafts ?? []) {
+    const time = draft.suggestedAt == null ? "没定时间" : new Date(draft.suggestedAt).toLocaleString();
+    lines.push(`  ${destination(draft)} · ${time}`);
+  }
+  for (const rejection of summary?.rejected ?? []) lines.push(`  ${destination(rejection)}：${rejection.reason}`);
   return lines;
 }
 
