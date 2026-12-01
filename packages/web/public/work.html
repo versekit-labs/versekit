@@ -46,7 +46,7 @@
   const id = params.get("id");
   const state = { work: null, cutId: params.get("cut"), retryId: null, opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, cutHasPending, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, needsAttention, dropMessage, openPublished } = panel;
+  const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, cutHasPending, fallback, confirmPanel, cutSteps, canDrop, draftText, draftsOf, legacyDouyinDraft, douyinUnconfirmed, retryCaution, forcedPrivate, needsAttention, dropMessage, openPublished } = panel;
 
   const PUBLISHED = new Set(["published", "published_limited"]);
   const hasEdit = (p) => PUBLISHED.has(p.state) && Boolean(p.pendingEdit);
@@ -57,7 +57,7 @@
   function pickCut(work, prefer) {
     if (prefer && work.cuts.some((c) => c.id === prefer)) return prefer;
     return (work.cuts.find(cutHasPending) ?? work.cuts.find((cut) => cut.publishes.some(needsAttention)) ??
-      work.cuts.find((cut) => cut.publishes.some(hasEdit)) ?? work.cuts[0])?.id ?? null;
+      work.cuts.find((cut) => cut.publishes.some((p) => hasEdit(p) || legacyDouyinDraft(p))) ?? work.cuts[0])?.id ?? null;
   }
 
   async function load({ advance = false } = {}) {
@@ -76,12 +76,9 @@
     switch (work.status?.key) {
       case "problem": return ["bad", `有 ${ps.filter(needsAttention).length} 条出了问题`];
       case "awaiting_confirm": {
-        // 草稿箱不是「已发布」，也不是普通「等确认」：要说清得去手机上点发布（ACC-douyin-04）。
-        const drafts = n(new Set(["draft_pending"]));
-        const confirms = n(new Set(["pending_confirm", "notify_pending"]));
-        if (drafts && !confirms) return ["wait", `${drafts} 条已送到草稿箱，去手机上发`];
-        if (drafts) return ["wait", `${confirms} 条等你确认 · ${drafts} 条去手机上发`];
-        return ["wait", `${confirms} 条等你确认`];
+        const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state) && !douyinUnconfirmed(p)).length;
+        const unconfirmed = ps.filter(douyinUnconfirmed).length;
+        return ["wait", [confirms && `${confirms} 条等你确认`, unconfirmed && `${unconfirmed} 条结果待确认`, draftText(draftsOf(work), !!confirms)].filter(Boolean).join(" · ")];
       }
       case "scheduled": return ["sched", `${n(new Set(["queued", "auto_running", "draft_running"]))} 条已确认，等时间`];
       case "done": {
@@ -134,7 +131,8 @@
     const covered = p.coveredBy;
     const asking = state.retryId === p.id;
     const manual = p.state === "notify_pending";
-    const summary = locked ? `已发出，但被锁成了私享${acked ? "（你已经知道了）" : ""}`
+    const uncertain = douyinUnconfirmed(p);
+    const summary = uncertain ? "结果待确认" : locked ? `已发出，但被锁成了私享${acked ? "（你已经知道了）" : ""}`
       : covered ? "这支没发出去。" : manual && !p.error ? "需要你手动处理" : "没有发出去";
     const detail = covered ? `这个作品的${name}已经用「${covered.cutTitle}」${PUBLISHED.has(covered.state) ? "发了" : "安排发布了"}。`
       : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
@@ -144,8 +142,8 @@
     const buttons = acked ? "" : locked
       ? history + `<button class="btn" type="button" data-ack="${esc(p.id)}">知道了</button>`
       : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
-    const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
-      `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
+    const confirm = `<div role="status" class="why">${uncertain ? retryCaution : esc(name) + "上会多一条同一个作品，确定再发吗？"}</div>` +
+      `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">${uncertain ? "已核对，重试" : "确定再发"}</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
     return `<div class="note ${covered || acked ? "quiet" : "bad"}"><b>${esc(name)}：${esc(summary)}</b>` +
       (detail ? `<div class="why">${esc(detail)}</div>` : "") +
       (asking ? confirm : buttons ? `<div class="acts">${buttons}</div>` : "") + "</div>";
@@ -282,16 +280,18 @@
     if (d.ver) { const [cutId, versionId] = d.ver.split(":"); state.ver.set(cutId, versionId); render(); return; }
     if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
     if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
+    const cut = state.work.cuts.find((c) => c.id === state.cutId);
     if (d.retryCancel || d.retryAgain) {
       state.retryId = null;
-      if (d.retryAgain) act(() => VK.retryPublish(d.retryAgain, { again: true }), "正在重试");
-      else {
+      if (d.retryAgain) {
+        const again = Boolean(cut?.publishes.find((p) => p.id === d.retryAgain)?.coveredBy);
+        act(() => VK.retryPublish(d.retryAgain, { again }), "正在重试");
+      } else {
         render();
         main.querySelector(`[data-retry="${CSS.escape(d.retryCancel)}"]`)?.focus();
       }
       return;
     }
-    const cut = state.work.cuts.find((c) => c.id === state.cutId);
     const p = cut?.publishes.find((p) => p.id === (d.copyPublishedEdit ?? d.markPublishedEdit ?? d.drop ?? d.retry));
     if (p && hasEdit(p)) {
       if (d.copyPublishedEdit) { copyNewText(p); return; }
@@ -305,7 +305,7 @@
     }
     if (p && d.drop) { act(() => VK.dropPublish(p.id), dropMessage(p, cut.title)); return; }
     if (p && d.retry) {
-      if (!p.coveredBy) { act(() => VK.retryPublish(p.id), "正在重试"); return; }
+      if (!p.coveredBy && !douyinUnconfirmed(p)) { act(() => VK.retryPublish(p.id), "正在重试"); return; }
       state.retryId = p.id;
       render();
       main.querySelector(`[data-retry-again="${CSS.escape(p.id)}"]`)?.focus();

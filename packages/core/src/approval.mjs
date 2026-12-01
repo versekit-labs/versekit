@@ -105,6 +105,9 @@ export function applyApproval(token, decision, { actor = "link", now = Date.now(
 
   if (["published", "published_limited"].includes(row.state)) throw new Error("这条已经发布成功，不需要重试");
   if (row.state === "queued") return { ok: true, duplicate: true, publishId: data.p, message: "已经在队列里了" };
+  if (row.platform === "douyin" && row.error_code === "result_unconfirmed") {
+    throw new Error("先到抖音「内容管理 → 作品」核对，确认没发出后回到作品详情点「再试一次」");
+  }
   if (!RETRYABLE.has(row.state)) throw new Error(`当前状态 ${row.state} 不能重试`);
 
   transitionPublish(data.p, "queued", { reason: "approval_retry" });

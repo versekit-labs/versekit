@@ -487,7 +487,7 @@ export function statsWithBaseline(rows) {
 // ------------------------------------------------------------------ vk today（ACC-v2-today-01）
 
 export const TODAY_DEFINITIONS = {
-  awaiting: "等确认的作品：有平台稿停在待确认的作品，按成片分；已送到草稿箱的（draft_pending）也在这里，提醒去手机上发；「这支先不发」的不催",
+  awaiting: "等确认的作品：有平台稿待确认、待手动处理或留在平台草稿中的作品，按成片分；「这支先不发」的不催",
   problems: "出了问题且尚未补上的平台稿、还未标为知道了的锁成私享的稿，以及已发出待手动修改的稿",
   scheduled: "已确认等时间的队列：按计划时间从早到晚，没有时间的排最后",
   results: "最近发布满 24 小时的结果：发布已满 24 小时，最近的在前；倍数见 baseline",
@@ -497,13 +497,15 @@ export const TODAY_DEFINITIONS = {
 const RESULTS_LIMIT = 20;
 const AWAITING = new Set(["pending_confirm", "notify_pending", "draft_pending"]);
 const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
+const douyinUnconfirmed = (row) => row.platform === "douyin" && row.state === "notify_pending" && row.error_code === "result_unconfirmed";
+const isAwaiting = (row) => AWAITING.has(row.state) && !douyinUnconfirmed(row);
 
 function problemRows(rows) {
   const covered = publishCoverage(rows);
   return rows.flatMap((row) => {
     if (covered.has(row.id)) return [];
     const edits = publishedEditStatus(row);
-    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private";
+    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private" || douyinUnconfirmed(row);
     return existing || edits.pendingEdit || edits.publishedLinks.length ? [{ row, ...edits }] : [];
   });
 }
@@ -572,7 +574,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   // 等确认：作品 → 成片 → 平台稿。
   const notes = duplicatePublishNotes(rows);
   const works = new Map();
-  for (const r of rows.filter((x) => AWAITING.has(x.state))) {
+  for (const r of rows.filter(isAwaiting)) {
     if (!works.has(r.workId)) works.set(r.workId, { workId: r.workId, title: r.workTitle, cuts: new Map() });
     const w = works.get(r.workId);
     const key = r.cutId ?? `none:${r.id}`;
@@ -637,7 +639,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
         .filter((g) => g.id !== groupId)
         .map((g) => {
           const theirs = todayRows(conn, g.id);
-          const cuts = new Set(theirs.filter((r) => AWAITING.has(r.state)).map((r) => r.cutId ?? `none:${r.id}`));
+          const cuts = new Set(theirs.filter(isAwaiting).map((r) => r.cutId ?? `none:${r.id}`));
           const problemCount = problemRows(theirs).length;
           return { group: { id: g.id, name: g.name }, awaiting: cuts.size, problems: problemCount, total: cuts.size + problemCount };
         })

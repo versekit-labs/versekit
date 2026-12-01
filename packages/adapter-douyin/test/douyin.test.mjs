@@ -1,8 +1,9 @@
-// 抖音适配器测试（ACC-douyin-01 … 06）：离线模拟站 + stub driver，不开 Chrome、不联网、不碰真实账号。
+// 抖音适配器测试：流程用 stub driver，页面选择器用 Chrome + 回环地址的模拟站。
 //
 // 跑的是生产代码：createAdapter({ driver: stub }) 与默认导出的适配器是同一份流程。
-// 真实页面上选择器对不对是 ACC-douyin-07（所有者真机），不在这里测；这里钉的是流程、回读、错误码、上限和暂停。
+// 真实页面上选择器对不对是 ACC-douyin-pub-06（所有者真机），不在这里测；这里钉的是流程、回读、错误码、上限和暂停。
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,10 +23,15 @@ const page = await import("../src/page.mjs");
 const state = await import("../src/state.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
-const { publishInputFor } = await import("../../core/src/publish-flow.mjs");
+const { publishInputFor, sweepStuckPublishesWithBrowser } = await import("../../core/src/publish-flow.mjs");
 const { buildHandlers, checkAccount } = await import("../../core/src/adapters.mjs");
+const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
+const { createRunner } = await import("../../core/src/runner.mjs");
+const { applyApproval, signApproval } = await import("../../core/src/approval.mjs");
 const { planRules, describeRules } = await import("../../core/src/schedule-rules.mjs");
 const { createSim } = await import("./sim-page.mjs");
+const { startFixtureServer } = await import("../fixtures/serve.mjs");
+const browser = await import("../../driver-browser/src/index.mjs");
 
 core.migrate();
 const db = core.open();
@@ -126,15 +132,15 @@ test("[01] 不引入运行时依赖", () => {
 
 // ------------------------------------------------------------------ ACC-douyin-02 契约
 
-test("[02] 默认导出通过 validateAdapter：capabilities.draft 为 true，素材只收视频，没有 collect", () => {
+test("[02] 默认导出通过 validateAdapter：capabilities.draft 为 false，素材只收视频，没有 collect", () => {
   const view = validateAdapter(realAdapter, "adapter-douyin");
   assert.equal(view.platform, "douyin");
   assert.equal(view.publish, "web");
   assert.equal(view.collect, "none");
-  assert.equal(view.draft, true);
+  assert.equal(view.draft, false);
   assert.equal(view.requiresQualification, false);
   assert.deepEqual(view.assetTypes, ["video"]);
-  assert.equal(realAdapter.draftOnly, true);
+  assert.equal(Object.hasOwn(realAdapter, "draftOnly"), false);
   assert.equal(realAdapter.respectsPause, true);
   assert.equal(realAdapter.dryRunPreview, true);
   for (const m of ["ready", "check", "publish"]) assert.equal(typeof realAdapter[m], "function");
@@ -150,7 +156,8 @@ test("[02] 真实站点上的 dry-run 只出计划：不开浏览器、不联网
     const out = await adapter.publish(input({ dryRun: true }));
     assert.equal(out.dryRun, true);
     assert.equal(out.rehearsed, undefined);
-    assert.equal(out.request.mode, "draft");
+    assert.equal(out.request.mode, "auto");
+    assert.deepEqual(out.request.steps.slice(-2), ["点「发布」", "到「内容管理 → 作品」核对"]);
     assert.equal(out.request.title, "离线模拟页：AI 剪辑工作流");
     assert.deepEqual(out.request.topics, ["AI工具", "效率"]);
     assert.equal(out.request.cover, "平台默认封面");
@@ -161,7 +168,7 @@ test("[02] 真实站点上的 dry-run 只出计划：不开浏览器、不联网
   assert.equal(rowOf(pub).state, "queued");
 });
 
-test("[02] 本机模拟页上的 dry-run 真走一遍，停在「存草稿」前一步并截图，没有任何副作用", async () => {
+test("[02] 本机模拟页上的 dry-run 真走一遍，停在「发布」前一步并截图，没有任何副作用", async () => {
   const { adapter, sim, acc } = setup({ cover: COVER });
   const env = { HIFABU_DOUYIN_BASE: "http://127.0.0.1:8099" };
   const rehearsal = createAdapter({ driver: sim.driver, sleep: sim.sleep, now: sim.now, env });
@@ -175,49 +182,47 @@ test("[02] 本机模拟页上的 dry-run 真走一遍，停在「存草稿」前
   assert.equal(out.dryRun, true);
   assert.equal(out.rehearsed, true);
   assert.ok(out.evidence?.screenshot && existsSync(out.evidence.screenshot), "要有截图");
-  assert.ok(!sim.site.log.includes("click save-draft"), "dry-run 不许点存草稿");
+  assert.ok(!sim.site.log.includes("click PUBLISH"), "dry-run 不许点发布");
   assert.equal(sim.site.published, false);
-  assert.equal(sim.site.drafts.length, 0, "草稿箱里不许多东西");
+  assert.equal(sim.site.works.length, 0, "没有新作品");
   assert.equal(sim.site.form.title, "彩排标题");
-  assert.match(sim.site.form.coverSrc, /封面\.png/, "封面已经设上了，才算彩排到「存草稿」前一步");
+  assert.match(sim.site.form.coverSrc, /封面\.png/, "封面已经设上了，才算彩排到「发布」前一步");
   assert.equal(sim.site.closed, sim.site.opened, "tab 要关");
   void adapter;
 });
 
-// ------------------------------------------------------------------ ACC-douyin-03 存草稿
+// ------------------------------------------------------------------ ACC-douyin-pub-01 直接发布
 
-test("[03] 存草稿全流程：上传 → 标题 → 正文 → 话题 → 封面 → 存草稿 → 回草稿箱读出这一条，记 draft_pending，不是已发布", async () => {
-  const { adapter, sim, input, acc } = setup({ cover: COVER });
+test("ACC-douyin-pub-01 上传、填文案及封面、点击发布、回读作品", async () => {
+  const { adapter, sim, input, pub } = setup({ cover: COVER, faults: { toastOnly: true } });
   const steps = [];
-  const result = await adapter.publish(input({ onStep: (s) => steps.push(s) }));
-
-  assert.equal(result.state, "draft_pending");
-  assert.equal(result.note, "已送到抖音草稿箱，在手机上点发布");
-  assert.equal(result.visibility, "private");
-  assert.match(result.id, /^draft-pub_dy_/);
-  assert.ok(result.url);
-
+  const result = await adapter.publish(input({ onStep: (step) => steps.push(step) }));
   const { site } = sim;
-  assert.equal(site.published, false, "从来不点「发布」");
+  assert.equal(result.state, "published");
+  assert.equal(result.visibility, "public");
+  assert.equal(result.id, site.works[0].id);
+  assert.equal(result.url, `https://sim.local/video/${result.id}`);
   assert.equal(site.form.title, "离线模拟页：AI 剪辑工作流");
   assert.equal(site.form.desc, "第一行正文\n第二行正文\n#AI工具 #效率 ");
   assert.match(site.form.coverSrc, /封面\.png/);
-  assert.equal(site.drafts.length, 1);
   assert.equal(site.uploadedFile, ASSET);
   assert.equal(site.closed, site.opened);
-
-  // 顺序：先数草稿箱 → 上传 → 填标题与正文 → 封面 → 存草稿 → 再回草稿箱
-  const order = ["open drafts", "upload video", "type title", "type desc", "open cover modal", "upload cover", "cover done", "click save-draft", "open drafts"].map((k) => site.log.findIndex((l, i, a) => l === k && (k !== "open drafts" || i === a.indexOf(k) || i > a.indexOf("click save-draft") || true)));
-  assert.ok(order.every((i) => i >= 0), `步骤都要出现：${order}`);
-  assert.ok(site.log.indexOf("click save-draft") > site.log.indexOf("cover done"));
-  assert.ok(site.log.lastIndexOf("open drafts") > site.log.indexOf("click save-draft"), "存完要回草稿箱核实");
-  assert.deepEqual(steps.slice(0, 3), ["数草稿箱里已有的同名草稿", "打开上传页并选择视频", "填写标题"]);
+  assert.deepEqual(site.log.filter((line) => line.startsWith("goto")), [
+    "goto /creator-micro/content/upload",
+    "goto /creator-micro/content/post/video",
+    "goto /creator-micro/content/manage",
+  ]);
+  const order = ["upload video", "type title", "type desc", "upload cover", "cover done", "click PUBLISH", "open works"]
+    .map((name) => site.log.indexOf(name));
+  assert.ok(order.every((index, i) => index >= 0 && (i === 0 || index > order[i - 1])));
+  assert.deepEqual(steps.slice(-2), ["点「发布」", "到「内容管理 → 作品」核对"]);
+  assert.ok(state.hasPublishClick(pub));
 });
 
 test("[03] 标题刚好 55 字可以，56 字在开浏览器之前就报错（asset_invalid，没有截图因为没开页面）", async () => {
   assert.equal(MAX_TITLE_CHARS, 55);
   const ok = setup({ title: "字".repeat(55) });
-  assert.equal((await ok.adapter.publish(ok.input())).state, "draft_pending");
+  assert.equal((await ok.adapter.publish(ok.input())).state, "published");
 
   const bad = setup({ title: "字".repeat(56) });
   const err = await rejects(bad.adapter.publish(bad.input()), "asset_invalid");
@@ -249,13 +254,13 @@ test("[03] 话题来自平台稿、逐个输入并回读；超过 5 个的不填
   assert.match(result.notes[0], /#六 #七/);
 });
 
-test("[03] 话题没输进去 → flaky_ui + 截图，不存草稿", async () => {
+test("[03] 话题没输进去 → flaky_ui + 截图，不点击发布", async () => {
   const { adapter, sim, input } = setup({ faults: { dropTopics: true } });
   const err = await rejects(adapter.publish(input()), "flaky_ui");
   assert.match(err.message, /话题「#AI工具」没有填进作品描述/);
   assert.ok(hasShot(err));
-  assert.equal(sim.site.drafts.length, 0);
-  assert.ok(!sim.site.log.includes("click save-draft"));
+  assert.equal(sim.site.works.length, 0);
+  assert.ok(!sim.site.log.includes("click PUBLISH"));
 });
 
 test("[03] 标题回读对不上（页面截断了）→ flaky_ui + 截图", async () => {
@@ -265,42 +270,58 @@ test("[03] 标题回读对不上（页面截断了）→ flaky_ui + 截图", asy
   assert.ok(hasShot(err));
 });
 
-test("[03] 点了存草稿，草稿箱里没多出这一条 → flaky_ui + 截图，不占额度", async () => {
-  const { adapter, input, acc, sim } = setup({ faults: { dropDraft: true } });
-  const err = await rejects(adapter.publish(input()), "flaky_ui");
-  assert.match(err.message, /草稿箱里没有多出/);
-  assert.ok(hasShot(err));
+test("ACC-douyin-pub-02 点完没出现在作品列表，或未收到成功结果，都停在结果待确认", async () => {
+  for (const [faults, missing] of [
+    [{ dropWork: true, noWorksTab: true }, /没核对到这一条/],
+    [{ publishTimeout: true }, /没有等到抖音跳转或显示发布成功/],
+  ]) {
+    const { adapter, input, pub, sim } = setup({ faults });
+    const run = buildHandlers([validateAdapter(adapter)]);
+    const id = core.enqueue({ kind: "publish", targetType: "publish", targetId: pub });
+    assert.equal(await createRunner({ handlers: run, heldLanes: () => [] }).tick(), 1);
+    const row = rowOf(pub);
+    assert.equal(row.state, "notify_pending");
+    assert.equal(row.error_code, "result_unconfirmed");
+    assert.match(row.error_message, missing);
+    assert.match(row.error_message, /内容管理 → 作品/);
+    assert.equal(row.external_url, null);
+    assert.equal(row.published_at, null);
+    assert.deepEqual({ ...db.prepare("SELECT state, attempts FROM run WHERE id = ?").get(id) }, { state: "done", attempts: 0 });
+    assert.ok(events(pub).some((event) => event.type === "publish.needs_human" && event.payload.reason === "result_unconfirmed"));
+    assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
+    assert.equal(sim.site.shots.length, 1);
+    await rejects(adapter.publish(input()), "result_unconfirmed");
+    assert.equal(sim.site.log.filter((line) => line === "upload video").length, 1);
+  }
 });
 
-test("[03] 草稿箱里已经有同名草稿时，按「多出一条」核实，不会把旧的当成这一条", async () => {
-  const { adapter, sim, input } = setup({});
-  sim.site.drafts.push({ title: "离线模拟页：AI 剪辑工作流", body: "旧的" });
-  assert.equal((await adapter.publish(input())).state, "draft_pending");
-  assert.equal(sim.site.drafts.length, 2);
-
-  const lost = setup({ faults: { dropDraft: true } });
-  lost.sim.site.drafts.push({ title: "离线模拟页：AI 剪辑工作流", body: "旧的" });
-  await rejects(lost.adapter.publish(lost.input()), "flaky_ui");
+test("ACC-douyin-pub-01 无作品标签时仍读取列表，拒绝旧同名作品", async () => {
+  for (const dropWork of [false, true]) {
+    const { adapter, sim, input } = setup({ faults: { dropWork, noWorksTab: true } });
+    sim.site.works.push({ title: input().copy.title, at: sim.now(), id: "1" });
+    if (dropWork) {
+      await rejects(adapter.publish(input()), "result_unconfirmed");
+    } else {
+      const { id, state: result } = await adapter.publish(input());
+      assert.equal(result, "published");
+      assert.notEqual(id, "1");
+    }
+    assert.ok(!sim.site.log.includes("open works"));
+  }
 });
 
-test("[03] 封面：入库封面有就用；没有就不碰封面，页面要求时选平台推荐封面", async () => {
+test("[03] 封面：已有平台默认封面时不打开封面弹窗，也能在发布前应用推荐封面", async () => {
   const none = setup({});
   await none.adapter.publish(none.input());
-  assert.ok(!none.sim.site.log.includes("open cover modal"), "没有入库封面就不打开封面弹窗");
+  assert.ok(!none.sim.site.log.includes("open cover modal"));
 
   const need = setup({ faults: { coverRequired: true } });
-  const result = await need.adapter.publish(need.input());
-  assert.equal(result.state, "draft_pending");
-  assert.ok(need.sim.site.log.includes("recommend cover"), "页面要求先设封面：选平台推荐封面");
-  assert.equal(need.sim.site.log.filter((l) => l === "click save-draft").length, 2);
-
-  const stuck = setup({ faults: { coverAlwaysRequired: true } });
-  const err = await rejects(stuck.adapter.publish(stuck.input()), "flaky_ui");
-  assert.match(err.message, /一直提示要先设封面/);
-  assert.ok(hasShot(err));
+  assert.equal((await need.adapter.publish(need.input())).state, "published");
+  assert.ok(need.sim.site.log.indexOf("recommend cover") < need.sim.site.log.indexOf("click PUBLISH"));
+  assert.equal(need.sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
 });
 
-test("ACC-cover-01 封面文件丢失或抖音没应用封面，照常存草稿并留原因", async () => {
+test("ACC-cover-01 封面文件丢失或抖音没应用封面，照常发布并留原因", async () => {
   for (const [cover, faults, reason] of [
     [join(HOME, "missing.png"), {}, /不存在/],
     [COVER, { noCoverEntry: true, coverRequired: true }, /封面弹窗打不开/],
@@ -309,27 +330,28 @@ test("ACC-cover-01 封面文件丢失或抖音没应用封面，照常存草稿�
   ]) {
     const s = setup({ cover, faults });
     const out = await s.adapter.publish(s.input());
-    assert.equal(out.state, "draft_pending");
+    assert.equal(out.state, "published");
     assert.match(out.notes[0], /^封面没设上/);
     assert.match(out.notes[0], reason);
-    assert.equal(s.sim.site.drafts.length, 1);
-    if (faults.coverNeverDismisses) assert.equal(s.sim.site.log.filter((l) => l === "click save-draft").length, 1);
+    assert.equal(s.sim.site.works.length, 1);
+    if (faults.coverNeverDismisses) assert.equal(s.sim.site.log.filter((l) => l === "click PUBLISH").length, 1);
   }
   const copy = { title: "封面优先级", metaJson: { cover: COVER, douyin: { cover: "platform.png" } }, overridesJson: { cover: "override.png" } };
   assert.equal(planDraft(copy).cover, "override.png");
   assert.equal(planDraft({ ...copy, overridesJson: null }).cover, "platform.png");
 });
 
-test("[03] 找不到「存草稿」按钮 / 找不到草稿箱入口 / 上传页没有文件控件 / 标题框一直不出现 → flaky_ui + 截图", async () => {
+test("[03] 找不到「发布」按钮 / 上传页没有文件控件 / 标题框一直不出现 → flaky_ui + 截图", async () => {
   for (const [fault, re] of [
-    [{ noSaveButton: true }, /找不到「存草稿/],
-    [{ noDraftsTab: true }, /找不到「草稿箱」/],
+    [{ noPublishButton: true }, /找不到可用的「发布」按钮/],
+    [{ noTitleInput: true }, /标题输入框/],
     [{ noUploadInput: true }, /没有出现文件控件/],
   ]) {
     const s = setup({ faults: fault });
     const err = await rejects(s.adapter.publish(s.input()), "flaky_ui");
     assert.match(err.message, re);
     assert.ok(hasShot(err), JSON.stringify(fault));
+    assert.equal(state.hasPublishClick(s.pub), false);
     assert.equal(s.sim.closed ?? s.sim.site.closed, s.sim.site.opened, "出错也要关 tab");
   }
 });
@@ -353,33 +375,116 @@ test("[03] 总时限 abort：中止、报 timeout、关 tab，不继续点", asy
   const p = s.adapter.publish(s.input({ signal: controller.signal, onStep: (step) => step === "等视频上传完成" && controller.abort() }));
   const err = await rejects(p, "timeout");
   assert.match(err.message, /总时限/);
-  assert.ok(!s.sim.site.log.includes("click save-draft"));
+  assert.ok(!s.sim.site.log.includes("click PUBLISH"));
   assert.equal(s.sim.site.closed >= 1, true);
 });
 
-// ------------------------------------------------------------------ ACC-douyin-04 时间 / 只存草稿的模式
+test("ACC-douyin-pub-03 发布点击后的进程中断与重领，只有显式 publish.retry 清掉这条记录", async () => {
+  const { adapter, sim, input, pub } = setup();
+  core.transitionPublish(pub, "auto_running");
+  const source = `
+    import { createAdapter } from "./packages/adapter-douyin/src/index.mjs";
+    import { createSim } from "./packages/adapter-douyin/test/sim-page.mjs";
+    const sim = createSim({ faults: { afterPublishClick: () => {
+      process.stdout.write("clicked\\n", () => process.exit(71));
+    } } });
+    await createAdapter({ driver: sim.driver, sleep: sim.sleep, now: sim.now }).publish(JSON.parse(process.argv[1]));
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", source, JSON.stringify(input())], {
+    cwd: ROOT, encoding: "utf8", timeout: 5000,
+  });
+  assert.equal(child.status, 71, child.stderr);
+  assert.match(child.stdout, /^clicked$/m);
+  assert.ok(state.hasPublishClick(pub));
+  await rejects(adapter.publish(input()), "result_unconfirmed");
+  const info = validateAdapter(adapter);
+  const run = buildHandlers([info]);
+  const runner = createRunner({ handlers: run, heldLanes: () => [] });
+  const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: pub });
+  db.prepare("UPDATE run SET state='running', lease_until=? WHERE id = ?").run(Date.now() - 1, runId);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(rowOf(pub).error_code, "result_unconfirmed");
+  assert.equal(rowOf(pub).state, "notify_pending");
+  assert.equal(sim.site.opened, 0, "重领不应打开浏览器、上传或点击");
+  assert.throws(() => applyApproval(signApproval({ publishId: pub }), "retry"), /核对/);
+  assert.ok(state.hasPublishClick(pub));
 
-test("[04] 只存草稿：core 把「自动发」当「存草稿」跑（draft_running → draft_pending），现在发立即送、预约发到点才送，都不会变已发布", async () => {
+  const other = setup();
+  state.recordPublishClick(other.pub, sim.now());
+  assert.deepEqual(createCoreHandlers({ adapters: [info] })["publish.retry"]({ publishId: pub }), { publishId: pub, state: "queued" });
+  assert.equal(state.hasPublishClick(pub), false);
+  assert.equal(state.hasPublishClick(other.pub), true);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(rowOf(pub).state, "published");
+  assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
+});
+
+test("ACC-douyin-pub-02 core 总时限在鼠标点击后触发时也不会允许自动重试", async () => {
+  const { adapter, sim, pub } = setup({ faults: { afterPublishClick: () => new Promise(() => {}) } });
+  const run = buildHandlers([validateAdapter(adapter)], { publishTimeoutMs: 100 });
+  const out = await run.publish({ id: `run_${pub}`, target_id: pub });
+  assert.deepEqual(out, { state: "notify_pending", error: "result_unconfirmed" });
+  assert.ok(state.hasPublishClick(pub));
+  assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
+});
+
+test("ACC-douyin-pub-02 无活 run 的总时限扫描使用已有的点击记录", async () => {
+  const { adapter, pub } = setup();
+  core.transitionPublish(pub, "auto_running");
+  db.prepare("UPDATE publish SET updated_at = ? WHERE id = ?").run(Date.now() - 120e3, pub);
+  state.recordPublishClick(pub, Date.now() - 120e3);
+  const { recordedPublishError } = buildHandlers([validateAdapter(adapter)]);
+  const result = await sweepStuckPublishesWithBrowser({ timeoutMs: 60e3, recordedPublishError });
+  assert.ok(!result.failed.includes(pub));
+  assert.equal(rowOf(pub).state, "notify_pending");
+  assert.equal(rowOf(pub).error_code, "result_unconfirmed");
+});
+
+test("ACC-douyin-pub-04 失败旧抖音稿人工重试恢复自动发布，视频号仍保留草稿模式", async () => {
+  const douyin = setup({ mode: "draft" });
+  const shipinhao = setup({ mode: "draft" });
+  db.prepare("UPDATE account SET platform = 'shipinhao' WHERE id = ?").run(shipinhao.acc);
+  for (const { pub } of [douyin, shipinhao]) core.transitionPublish(pub, "failed");
+  const info = validateAdapter(douyin.adapter);
+  const commands = createCoreHandlers({ adapters: [info] });
+  for (const { pub } of [douyin, shipinhao]) commands["publish.retry"]({ publishId: pub });
+  assert.equal(rowOf(douyin.pub).mode, "auto");
+  assert.equal(rowOf(shipinhao.pub).mode, "draft");
+  const result = await buildHandlers([info]).publish({ id: `run_${douyin.pub}`, target_id: douyin.pub });
+  assert.equal(result.state, "published");
+  db.prepare("UPDATE run SET state = 'done' WHERE target_id IN (?, ?)").run(douyin.pub, shipinhao.pub);
+});
+
+test("ACC-douyin-pub-03/04 自动稿现在发立即执行，预约发等 Hifabu 的队列到点，均不进 draft_pending", async () => {
   for (const scheduled of [false, true]) {
-    const s = setup({ mode: "auto" });
-    if (scheduled) db.prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(Date.now() + 3600e3, s.pub);
-    const info = validateAdapter(s.adapter, "adapter-douyin");
-    const handlers = buildHandlers([info]);
-    const out = await handlers.publish({ id: `run_${s.pub}`, target_id: s.pub });
-    assert.equal(out.state, "draft_pending");
-    const row = rowOf(s.pub);
-    assert.equal(row.state, "draft_pending");
-    assert.equal(row.published_at, null, "草稿不算已发布");
-    assert.ok(row.external_id.startsWith("draft-"));
-    const trail = events(s.pub);
-    assert.ok(trail.some((e) => e.type === "publish.degraded" && e.payload?.to === "draft_pending"), "状态迁移留事件");
-    const sent = trail.find((e) => e.payload?.kind === "draft_sent");
-    assert.ok(sent, "要发「已送到草稿箱」事件，今天页 / 飞书卡片据此提醒去手机上发");
-    assert.match(sent.payload.message, /在手机上点发布/);
+    const { pub, adapter, sim } = setup({ mode: "auto" });
+    const at = Date.now() + 60e3;
+    db.prepare("UPDATE publish SET state = 'pending_confirm', scheduled_at = ? WHERE id = ?").run(at, pub);
+    const info = validateAdapter(adapter);
+    const commands = createCoreHandlers({ adapters: [info] });
+    commands["publish.approve"]({ publishId: pub, when: scheduled ? "scheduled" : "now" });
+    const runner = createRunner({ handlers: buildHandlers([info]), heldLanes: () => [] });
+    if (scheduled) {
+      assert.equal(await runner.tick(), 0);
+      assert.equal(sim.site.opened, 0);
+      assert.equal(db.prepare("SELECT run_after FROM run WHERE target_id = ? AND kind = 'publish'").get(pub).run_after, at);
+      db.prepare("UPDATE run SET run_after = ? WHERE target_id = ?").run(Date.now() - 1, pub);
+    }
+    assert.equal(await runner.tick(), 1);
+    const row = rowOf(pub);
+    assert.equal(row.mode, "auto");
+    assert.equal(row.state, "published");
+    assert.ok(row.published_at);
+    assert.match(row.external_url, /\/video\/\d+$/);
+    const trail = events(pub);
+    assert.ok(trail.some((event) => event.payload?.to === "auto_running"));
+    assert.ok(trail.some((event) => event.type === "publish.published"));
+    assert.ok(!trail.some((event) => ["draft_running", "draft_pending"].includes(event.payload?.to) || event.payload?.kind === "draft_sent"));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM run WHERE target_id = ? AND kind = 'collect'").get(pub).n, 0);
   }
 });
 
-test("[04] 选了「通知我」的仍然是通知，不会偷偷送草稿箱", async () => {
+test("[04] 选了「通知我」的仍然是通知，不会打开浏览器", async () => {
   const s = setup({ mode: "notify" });
   const handlers = buildHandlers([validateAdapter(s.adapter, "adapter-douyin")]);
   const out = await handlers.publish({ id: `run_${s.pub}`, target_id: s.pub });
@@ -394,7 +499,7 @@ test("[05] check：正常 / 登录过期 / 被限制 / 需要人工验证，给�
   assert.deepEqual(await ok.adapter.check({ accountId: ok.acc }), { state: "ok" });
   assert.equal(ok.sim.site.closed, ok.sim.site.opened);
   assert.ok(ok.sim.site.log.includes("goto /creator-micro/home"), "体检只读首页");
-  assert.ok(!ok.sim.site.log.includes("click save-draft"));
+  assert.ok(!ok.sim.site.log.includes("click PUBLISH"));
 
   const expired = setup({ faults: { mode: "login" } });
   const e = await expired.adapter.check({ accountId: expired.acc });
@@ -444,7 +549,7 @@ test("[05] 发布时被踢回登录页 → auth + 截图；core 把账号转需�
 
 // ------------------------------------------------------------------ ACC-douyin-06 安全预算与错误
 
-test("[06] 适配器不另设每日条数上限：同一账号当天第 4、5 条照样送进草稿箱，抖音沿用全局默认额度", async () => {
+test("[06] 适配器不另设每日条数上限：同一账号当天第 4、5 条照样发布，抖音沿用全局默认额度", async () => {
   assert.equal(planRules("douyin").dailyCap, planRules("xiaohongshu").dailyCap, "抖音没有比别的平台更小的内置上限");
   assert.equal(describeRules("douyin").isDefault, true);
   const acc = `acc_dy_cap_${++seq}`;
@@ -452,20 +557,20 @@ test("[06] 适配器不另设每日条数上限：同一账号当天第 4、5 �
   for (let i = 0; i < 5; i++) {
     const s = setup({ accountId: acc, clockStart: start + i * 60e3 });
     const out = await s.adapter.publish(s.input());
-    assert.equal(out.state, "draft_pending", `第 ${i + 1} 条照送`);
-    assert.equal(s.sim.site.drafts.length, 1);
+    assert.equal(out.state, "published", `第 ${i + 1} 条照发`);
+    assert.equal(s.sim.site.works.length, 1);
   }
-  // 预约到点的发布同样照送（core 走的是同一个 publish）
+  // 预约到点的发布同样照发（core 走的是同一个 publish）
   const sched = setup({ accountId: acc, clockStart: start + 600e3 });
   const handlers = buildHandlers([validateAdapter(sched.adapter, "adapter-douyin")]);
   await handlers.publish({ id: `run_${sched.pub}`, target_id: sched.pub });
   assert.notEqual(rowOf(sched.pub).state, "notify_pending");
-  assert.equal(sched.sim.site.drafts.length, 1, "第 6 条也送进草稿箱");
+  assert.equal(sched.sim.site.works.length, 1, "第 6 条也发布");
 });
 
 test("[06] 风控页面（验证码 / 滑块 / 操作太频繁）：立即停下、不重试、账号暂停到次日零点、有截图和人话", async () => {
   const start = new Date(2026, 10, 21, 22, 30, 0).getTime();
-  for (const riskOn of ["upload", "manage", "save", "publish-page"]) {
+  for (const riskOn of ["upload", "publish-page"]) {
     const s = setup({ faults: { riskOn }, clockStart: start });
     const err = await rejects(s.adapter.publish(s.input()), "platform_reject");
     assert.match(err.message, /抖音要你在发布机的窗口里手动过一下验证/, riskOn);
@@ -508,13 +613,29 @@ test("[06] 风控走 core：账号暂停 + 事件（publish.needs_human）；暂
   assert.equal(other.sim.site.opened, 0);
 });
 
+test("ACC-douyin-pub-05 点发布后遇到风控仍暂停账号，作品结果保持待确认", async () => {
+  for (const riskOn of ["publish", "manage"]) {
+    const { adapter, acc, pub, sim } = setup({ faults: { riskOn } });
+    const runner = buildHandlers([validateAdapter(adapter)]);
+    const out = await runner.publish({ id: `run_${pub}`, target_id: pub });
+    assert.deepEqual(out, { state: "notify_pending", error: "result_unconfirmed" });
+    assert.equal(db.prepare("SELECT is_manual FROM account WHERE id = ?").get(acc).is_manual, 1);
+    assert.match(rowOf(pub).error_message, /手动过一下验证.*内容管理 → 作品/);
+    assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
+    assert.ok(state.pausedUntil(acc, sim.now()));
+    const paused = events(pub).find((event) => event.payload?.accountPaused);
+    assert.equal(paused.payload.platform_error, "douyin_risk_control");
+    assert.equal(paused.payload.error_code, "result_unconfirmed");
+  }
+});
+
 test("[06] 每种失败都有 AdapterError code：asset_invalid / auth / flaky_ui / platform_reject（上面逐条钉过），错误码都是 core 登记过的", async () => {
   const { ERROR_CODE_LIST } = await import("../../core/src/errors.mjs");
   const seen = new Set();
   const cases = [
     [setup({ title: "字".repeat(56) }), "asset_invalid"],
     [setup({ faults: { mode: "login" } }), "auth"],
-    [setup({ faults: { dropDraft: true } }), "flaky_ui"],
+    [setup({ faults: { noPublishButton: true } }), "flaky_ui"],
     [setup({ faults: { riskOn: "upload" } }), "platform_reject"],
   ];
   for (const [s, code] of cases) {
@@ -567,15 +688,68 @@ test("离线模拟页（fixtures/）复现了适配器依赖的结构和文案",
     "semi-upload-hidden-input",
     "semi-button-disabled",
     "recommendCover-",
-    ...page.T.coverNeeded.slice(0, 1),
-    ...page.T.saveDraft.slice(0, 1),
-    ...page.T.draftsTab.slice(0, 1),
+    ...page.T.publish.slice(0, 1),
+    ...page.T.publishSuccess.slice(0, 1),
+    ...page.T.manage.slice(0, 2),
+    ...page.T.worksTab.slice(0, 1),
     ...page.T.coverEdit.slice(0, 1),
     ...page.T.coverPortrait.slice(0, 1),
     ...page.T.coverDone.slice(0, 1),
     ...page.T.login.slice(0, 2),
   ]) {
     assert.ok(html.includes(needle), `fixtures 里没有「${needle}」：适配器依赖它，模拟页必须复现`);
+  }
+  assert.doesNotMatch(html, /草稿箱|暂存离开/);
+});
+
+test("ACC-douyin-pub-01/02 Chrome 跑回环模拟页，回读新作品并拒绝旧同名和更新的异名作品", {
+  skip: browser.browserReady() ?? false,
+  timeout: 60_000,
+}, async () => {
+  const first = setup({ cover: COVER });
+  const second = setup({ accountId: first.acc, title: "模拟页未出现的标题" });
+  const fixture = await startFixtureServer();
+  const driver = { ...browser, openAccount: (options) => browser.openAccount({ ...options, headless: true }) };
+  let verifyMissing = false;
+  let elapsed = 0;
+  const adapter = createAdapter({
+    driver,
+    env: { HIFABU_DOUYIN_BASE: fixture.url },
+    now: () => Date.now() + elapsed,
+    sleep: (ms) => {
+      if (verifyMissing) elapsed += ms * 12;
+      return browser.sleep(verifyMissing ? 50 : ms);
+    },
+  });
+  try {
+    const out = await adapter.publish(first.input());
+    assert.equal(out.state, "published");
+    assert.equal(out.notes, undefined);
+    assert.equal(out.url, `${fixture.url}/video/${out.id}`);
+
+    const tab = await driver.openAccount({ accountId: first.acc, url: page.urls(fixture.url).manage });
+    try {
+      const [stored] = await tab.eval(() => JSON.parse(localStorage.getItem("sim.works")));
+      assert.match(stored.body, /第一行正文\s*第二行正文\s*#AI工具\s+#效率/);
+      assert.match(stored.cover, /^data:image\/png;base64,/);
+      await tab.eval((title, now) => {
+        localStorage.setItem("sim.works", JSON.stringify([
+          { title, at: now - 60_000 },
+          { title: "另一条作品", at: now + 60_000 },
+        ]));
+      }, second.input().copy.title, Date.now());
+    } finally {
+      await tab.close();
+    }
+    fixture.setMode("publish-lost");
+    const err = await rejects(adapter.publish(second.input({
+      onStep: (step) => { if (step.includes("核对")) verifyMissing = true; },
+    })), "result_unconfirmed");
+    assert.match(err.message, /没核对到这一条/);
+    assert.ok(hasShot(err));
+  } finally {
+    await browser.closeAccount(first.acc);
+    await fixture.close();
   }
 });
 

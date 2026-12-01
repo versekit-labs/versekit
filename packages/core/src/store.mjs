@@ -1832,7 +1832,8 @@ export function dropPublish({ publishId }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
-    if (!DROPPABLE_PUBLISH_STATES.has(row.state)) throw coded("not_droppable", `当前状态 ${row.state} 不能选「不发了」`);
+    const oldDouyinDraft = row.platform === "douyin" && row.state === "draft_pending";
+    if (!oldDouyinDraft && !DROPPABLE_PUBLISH_STATES.has(row.state)) throw coded("not_droppable", `当前状态 ${row.state} 不能选「不发了」`);
     transitionPublish(publishId, "canceled", { reason: "你选了不发了" });
     cancelQueuedPublishRuns(open(), publishId);
     return { publishId, state: "canceled" };

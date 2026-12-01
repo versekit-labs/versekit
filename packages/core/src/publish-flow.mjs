@@ -106,7 +106,7 @@ export function recordSnapshot({ publishId, source, status, metrics, capturedAt 
  * Applies a successful adapter answer: state, external id, followups, and the first collection.
  * Called at the adapter boundary so a malformed result fails before any row is touched.
  */
-export function applyPublishResult(publishId, result, input) {
+export function applyPublishResult(publishId, result, input, { collect = true } = {}) {
   assertPublishResult(result, `publish ${publishId}`);
   const row = getPublishRow(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
@@ -140,7 +140,7 @@ export function applyPublishResult(publishId, result, input) {
   }
 
   // First collection is part of publishing, not a separate decision someone can forget.
-  if (["published", "published_limited"].includes(result.state)) {
+  if (collect && ["published", "published_limited"].includes(result.state)) {
     const publishedAt = getPublishRow(publishId)?.published_at ?? Date.now();
     const next = nextCollectAt(publishedAt);
     if (next) {
@@ -286,10 +286,15 @@ function stuckPublishRows(ms, now) {
     .all(now - ms, now);
 }
 
-function failStuckPublishes(rows, ms, networkErrors = new Map()) {
+function failStuckPublishes(rows, ms, networkErrors = new Map(), recordedPublishError) {
   const minutes = Math.max(1, Math.round(ms / 60e3));
   const failed = [];
   for (const row of rows) {
+    const recorded = recordedPublishError?.(row);
+    if (recorded?.code === "result_unconfirmed") {
+      applyPublishError(row.id, recorded);
+      continue;
+    }
     const stage = row.state === "draft_running" ? "草稿" : "自动发布";
     const networkError = networkErrors.get(row.account_id);
     const code = networkError ? "network_unreachable" : "timeout";
@@ -310,7 +315,7 @@ export function sweepStuckPublishes({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, no
 }
 
 /** 守护进程判超时前先查一次每个账号已打开的 Chrome。 */
-export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now() } = {}) {
+export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now(), recordedPublishError } = {}) {
   const ms = Number(timeoutMs);
   const rows = stuckPublishRows(ms, now);
   if (!rows.length) return { failed: [] };
@@ -319,5 +324,5 @@ export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLI
   // 等 CDP 的时候 run 可能恢复或发布已推进，只处理读到的同一批残留稿。
   const initial = new Map(rows.map((r) => [r.id, r]));
   const unchanged = stuckPublishRows(ms, now).filter((r) => initial.get(r.id)?.state === r.state && initial.get(r.id)?.updated_at === r.updated_at);
-  return failStuckPublishes(unchanged, ms, errors);
+  return failStuckPublishes(unchanged, ms, errors, recordedPublishError);
 }

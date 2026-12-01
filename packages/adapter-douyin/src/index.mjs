@@ -1,4 +1,4 @@
-// 抖音适配器：用发布机上用户自己已登录的 Chrome 驱动创作者中心发布页，把成片和文案存进抖音草稿箱。
+// 抖音适配器：用发布机上用户自己已登录的 Chrome 驱动创作者中心发布页，直接发布并回读作品。
 //
 // ported from dreammis/social-auto-upload@3847fff uploader/douyin_uploader/main.py
 // （MIT，全文与移植范围见仓库根的 THIRD_PARTY_NOTICES.md；按 ADR-0002 §4.1 方式 B 带声明移植）。
@@ -6,10 +6,7 @@
 // 不搬扫码、验证码输入、cookie 持久化：登录由用户在发布机的 Chrome 里登录一次解决，
 // 账号 id 来自 account 行，登录态在该账号自己的 Chrome profile 里，适配器不写死任何账号。
 //
-// 第一版只存草稿，人在手机上点发布：
-//   · 终点是 draft_pending（「已送到抖音草稿箱，在手机上点发布」），从来不是 published；
-//   · 不用抖音页面自带的定时：预约发到点由 VerseKit 把稿子送进草稿箱（core 排期），现在发立即送；
-//   · 草稿是否真的存进去，靠回到草稿箱数一遍标题确认，不信「点了按钮」。
+// 预约发由 core 到点执行，发布后须在内容管理的作品列表回读。
 //
 // 这个平台最脆的三处（也是保留超时与逐步回读的原因）：
 //   1. 发布页的表单要等视频开始上传才渲染，标题 input 与正文编辑器出现得晚；
@@ -19,10 +16,10 @@
 import { writeFileSync } from "node:fs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
-import { open } from "../../core/src/index.mjs";
+import { getAccount, getPublish } from "../../core/src/store.mjs";
 import * as realDriver from "../../driver-browser/src/index.mjs";
 import * as page from "./page.mjs";
-import { COVER_EXTENSIONS, MAX_TOPICS, VIDEO_EXTENSIONS, compact, planDraft, requireMedia, squash, titleKey } from "./plan.mjs";
+import { COVER_EXTENSIONS, MAX_TOPICS, VIDEO_EXTENSIONS, compact, planDraft, requireMedia, squash } from "./plan.mjs";
 import * as ledger from "./state.mjs";
 
 export { planDraft, MAX_TITLE_CHARS, MAX_TOPICS, normaliseTopics } from "./plan.mjs";
@@ -36,13 +33,25 @@ const hostMatcher = (base) => {
     return null;
   }
 };
-const NOTE = "已送到抖音草稿箱，在手机上点发布";
 const LOGIN_DETAIL = "抖音登录过期：到系统页点「在发布机上打开登录窗口」，在窗口里登录一次后重试";
 
-/** 超时按真实耗时给（adapter-contract 规则 9）：视频上传 20 分钟、进发布页 3 分钟、保存判定 3 分钟。 */
-export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, save: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3 });
+const CHECK_WORKS = "请到抖音「内容管理 → 作品」核对这条是否已发出";
+
+/** 超时按真实耗时给（adapter-contract 规则 9）：视频上传 20 分钟、进发布页 3 分钟、发布判定 3 分钟。 */
+export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, publish: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3 });
 /** 话题输入后等建议列表稳定再打空格（规则 8）；动画级过渡等待（driver-api §4 允许）。 */
 export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000 });
+
+function unconfirmed(detail, cause) {
+  const err = new AdapterError("result_unconfirmed", `${detail}。${CHECK_WORKS}，核对前别重发。`, { cause });
+  if (cause?.pause) {
+    err.pause = cause.pause;
+    err.platformCode = cause.platformCode;
+  }
+  return err;
+}
+
+const clickRecorded = () => unconfirmed("这条之前已经点过发布，结果没确认到");
 
 /**
  * 工厂函数：driver 与 sleep / now 可注入，离线测试用 stub driver 替换真实 Chrome，
@@ -119,35 +128,22 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     if (signal?.aborted) throw new AdapterError("timeout", "发布被总时限中止：已关闭浏览器，可以重试");
   }
 
-  // ---------------------------------------------------------------- 读库（只读）
+  // ---------------------------------------------------------------- 账号查询
 
   function accountOf(publishId, previewAccountId) {
-    const db = open();
     if (publishId) {
-      const row = db.prepare("SELECT a.id AS account_id, a.platform, a.handle FROM publish p JOIN account a ON a.id = p.account_id WHERE p.id = ?").get(publishId);
+      const row = getPublish(publishId);
       if (!row) throw new AdapterError("unknown", `找不到发布：${publishId}`);
       if (row.platform !== PLATFORM) throw new AdapterError("unknown", `账号 ${row.account_id} 不是抖音`);
       return row;
     }
     if (!previewAccountId) return null;
-    const row = db.prepare("SELECT id AS account_id, platform, handle FROM account WHERE id = ?").get(previewAccountId);
-    if (row && row.platform !== PLATFORM) throw new AdapterError("unknown", `账号 ${row.account_id} 不是抖音`);
-    return row ?? null;
+    const row = getAccount(previewAccountId);
+    if (row && row.platform !== PLATFORM) throw new AdapterError("unknown", `账号 ${row.id} 不是抖音`);
+    return row ? { account_id: row.id } : null;
   }
 
   // ---------------------------------------------------------------- 页面步骤
-
-  /** 打开作品管理页的草稿箱，返回这个标题在里面出现了几次（保存前后各数一次）。 */
-  async function draftCount(ctx, key, where) {
-    const { tab } = ctx;
-    const links = page.urls(page.baseUrl(env));
-    await uiStep(`打开作品管理页（${where}）`, () => tab.goto(links.manage));
-    await guard(ctx, `作品管理页（${where}）`);
-    await clickOn(tab, page.findLeaf, page.T.draftsTab, "草稿箱");
-    await uiStep("等草稿箱列表", () => tab.waitFor(page.pageText, [], { timeout: TIMEOUTS.element, what: "草稿箱列表" }));
-    await guard(ctx, `草稿箱（${where}）`);
-    return tab.eval(page.countOnPage, key);
-  }
 
   async function uploadVideo(ctx, asset, signal) {
     const { tab } = ctx;
@@ -279,64 +275,72 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     if (!after || after === before) throw new AdapterError("flaky_ui", "封面弹窗关了，但页面上的封面没有变：入库封面没有设上");
   }
 
-  /** 平台要求先设封面（没有入库封面时的兜底）：选第一个平台推荐封面。 */
+  /** 没有选定的封面时，使用平台已有的默认封面或推荐封面。 */
   async function applyDefaultCover(ctx) {
     const { tab } = ctx;
+    if (await tab.eval(page.coverImageSrc)) return;
     const point = await pointOrNull(tab, page.findRecommendCover);
-    if (!point) throw new AdapterError("flaky_ui", "抖音提示要先设封面，但找不到推荐封面：页面可能改版了");
+    if (!point) return;
     await tab.click(point);
     await sleep(SETTLE.afterClickMs);
     if (await tab.eval(page.textVisible, page.T.coverConfirm)) {
       await clickOn(tab, page.findModalButton, page.T.confirm, "确认应用封面");
     }
+    if (!(await tab.eval(page.coverImageSrc))) throw new AdapterError("flaky_ui", "抖音推荐封面没有设上");
   }
 
-  async function saveDraft(ctx, signal) {
-    const { tab } = ctx;
-    for (let round = 0; round < 2; round++) {
+  async function waitAfterClick(ctx, signal, where, timeout, read, missing) {
+    const end = now() + timeout;
+    for (;;) {
       checkAbort(signal);
-      await tab.eval(page.removeOverlays).catch(() => 0);
-      await clickOn(tab, page.findButton, page.T.saveDraft, "存草稿（暂存离开）");
-      // 有的版本点完会跳到作品管理页，有的只弹提示不跳转：等一小段，没有结果就交给草稿箱回读判断，不在这里死等。
-      const end = now() + TIMEOUTS.element;
-      let outcome = "";
-      while (!outcome && now() <= end) {
-        checkAbort(signal);
-        outcome = await tab.eval(page.saveOutcome, page.T.coverNeeded).catch(() => "");
-        if (outcome) break;
-        await guard(ctx, "点存草稿之后");
-        await sleep(SETTLE.afterClickMs);
+      await guard(ctx, where);
+      const result = await read(ctx.tab).catch(() => null); // SPA 导航时页面上下文可能暂时消失。
+      if (result) {
+        await guard(ctx, where);
+        return result;
       }
-      if (outcome === "cover" && round === 0) {
-        await applyDefaultCover(ctx);
-        continue;
-      }
-      if (outcome === "cover") throw new AdapterError("flaky_ui", "抖音一直提示要先设封面，草稿存不进去");
-      return round > 0;
+      if (now() >= end) throw new Error(missing);
+      await sleep(SETTLE.afterClickMs);
     }
   }
 
-  // ---------------------------------------------------------------- 流程（dry-run 与真发共用同一段）
+  async function publishAndVerify(ctx, { publishId, title, signal, step }) {
+    const { tab } = ctx;
+    await tab.eval(page.removeOverlays).catch(() => 0);
+    const point = await pointOrNull(tab, page.findButton, page.T.publish);
+    await guard(ctx, "点发布前");
+    if (!point) throw new AdapterError("flaky_ui", "抖音创作者中心上找不到可用的「发布」按钮，页面可能改版了");
+    step("点「发布」");
+    checkAbort(signal);
+    const clickedAt = now();
+    if (!ledger.recordPublishClick(publishId, clickedAt)) throw clickRecorded();
+    try {
+      await tab.click(point);
+      await waitAfterClick(ctx, signal, "点发布之后", TIMEOUTS.publish,
+        (tab) => tab.eval(page.publishOutcome, page.T.publishSuccess), "没有等到抖音跳转或显示发布成功");
 
-  /**
-   * 填到「存草稿」前一步为止。stopBeforeSave 为真时在这里截图返回（dry-run 彩排），
-   * 否则继续点存草稿并回读。同一段代码跑两种模式，dry-run 才能证明真发的路径走得通。
-   */
-  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, stopBeforeSave }) {
+      step("到「内容管理 → 作品」核对");
+      await tab.goto(page.urls(page.baseUrl(env)).manage);
+      await guard(ctx, "内容管理");
+      const works = await pointOrNull(tab, page.findWorksTab, page.T);
+      if (works) await tab.click(works);
+      return await waitAfterClick(ctx, signal, "内容管理 → 作品", TIMEOUTS.element,
+        (tab) => tab.eval(page.publishedWork, title, clickedAt), "抖音那边没核对到这一条");
+    } catch (err) {
+      throw unconfirmed(`已点发布，${err?.code === "timeout" ? "回读已经超时" : err?.message ?? "回读失败"}`, err);
+    }
+  }
+
+  // 彩排和真发共用发布前的填表及回读步骤，彩排在实际点击发布前返回截图。
+  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, publishId, dryRun }) {
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
       steps.push(name);
       onStep?.(name);
     };
-    if (signal) signal.addEventListener("abort", () => void tab.close().catch(() => {}), { once: true });
-
+    checkAbort(signal);
     await uiStep("设置视口", () => tab.send("Emulation.setDeviceMetricsOverride", page.VIEWPORT));
-    const key = titleKey(plan.title);
-
-    // 保存前先数一遍草稿箱里同标题有几条：保存后必须多出一条，才能确认「这一条」进去了。
-    step("数草稿箱里已有的同名草稿");
-    const before = await draftCount(ctx, key, "保存前");
 
     step("打开上传页并选择视频");
     await uploadVideo(ctx, asset, signal);
@@ -362,37 +366,22 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
           if (!dismissed) {
             checkAbort(signal);
             await guard(ctx, "取消封面编辑");
-            // 还没点过存草稿。重开表单，用默认封面走完一次。
-            const retry = await run({ tab, accountId, plan, asset, cover: null, notes, signal, onStep, stopBeforeSave });
-            return { ...retry, steps: [...steps, ...retry.steps] };
+            // 重开表单，用默认封面走完一次。
+            const retry = await run({ tab, accountId, plan, asset, cover: null, notes, signal, onStep, publishId, dryRun });
+            return dryRun ? { ...retry, steps: [...steps, ...retry.steps] } : retry;
           }
         }
       }
     }
-    await guard(ctx, "存草稿前");
+    await applyDefaultCover(ctx);
+    await guard(ctx, "发布前");
 
-    if (stopBeforeSave) {
+    if (dryRun) {
       const shot = await capture(tab, accountId, "douyin-dry-run");
-      return { steps, before, evidence: shot ?? undefined };
+      return { steps, evidence: shot ?? undefined };
     }
 
-    step("点「存草稿」");
-    const usedRecommended = await saveDraft(ctx, signal);
-    if (cover && usedRecommended && !notes.some((note) => note.startsWith("封面没设上"))) {
-      notes.push("封面没设上：抖音存草稿时要求重新选择封面，已用平台推荐封面");
-    }
-
-    step("回草稿箱核实");
-    await draftCount(ctx, key, "保存后");
-    const found = await tab
-      .waitFor(page.countExceeds, [key, before], { timeout: TIMEOUTS.element, every: 1000, what: "草稿箱里多出这一条" })
-      .then(() => true, () => false);
-    if (!found) {
-      await guard(ctx, "草稿箱核实");
-      throw new AdapterError("flaky_ui", `点了存草稿，但草稿箱里没有多出标题以「${key}」开头的草稿：草稿可能没有存进去`);
-    }
-    const href = await tab.eval(page.firstDraftHref, key).catch(() => "");
-    return { steps, before, draftUrl: href || null };
+    return publishAndVerify(ctx, { publishId, title: plan.title, signal, step });
   }
 
   // ---------------------------------------------------------------- 发布
@@ -400,9 +389,11 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null } = {}) {
     let tab = null;
     let accountId = null;
+    const closeOnAbort = () => void tab?.close().catch(() => {});
     try {
       const row = accountOf(publishId, preview?.accountId);
       accountId = row?.account_id ?? null;
+      if (!dryRun && publishId && ledger.hasPublishClick(publishId)) throw clickRecorded();
       const plan = planDraft(copy ?? {});
       const media = requireMedia(given, "成片", VIDEO_EXTENSIONS);
       const notes = [];
@@ -419,23 +410,24 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       const base = page.baseUrl(env);
 
       const request = {
-        mode: "draft",
+        mode: "auto",
         title: plan.title,
         body: plan.body,
         topics: plan.topics,
         cover: cover ?? "平台默认封面",
         asset: media,
-        steps: ["打开抖音上传页并选择视频", "填写标题", "填写正文与话题", "等视频上传完成", ...(cover ? ["设置封面"] : []), "点「存草稿」", "回草稿箱核实"],
+        steps: ["打开抖音上传页并选择视频", "填写标题", "填写正文与话题", "等视频上传完成", ...(cover ? ["设置封面"] : []), "点「发布」", "到「内容管理 → 作品」核对"],
         ...(plan.droppedTopics.length ? { droppedTopics: plan.droppedTopics } : {}),
       };
 
       if (dryRun) {
         const plain = { dryRun: true, request, target: { title: plan.title, topics: plan.topics }, asset: media, cover, steps: request.steps, ...(notes.length ? { notes } : {}) };
         // 真实站点上 dry-run 只出计划：打开发布页上传视频就已经是对平台的动作了。
-        // 本机模拟页（回环地址 / file://）上才真的走一遍，停在「存草稿」前并截图。
+        // 本机模拟页（回环地址 / file://）上才真的走一遍，停在「发布」前并截图。
         if (!page.isLocalBase(base) || !accountId) return plain;
         tab = await driver.openAccount({ accountId });
-        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, stopBeforeSave: true });
+        signal?.addEventListener("abort", closeOnAbort, { once: true });
+        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, dryRun });
         return { ...plain, rehearsed: true, steps: out.steps, ...(notes.length ? { notes } : {}), ...(out.evidence ? { evidence: out.evidence } : {}) };
       }
 
@@ -444,25 +436,24 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       // 适配器不另设每日条数上限（ACC-douyin-06，所有者 2026-11-21 定）：只有风控暂停才停。
       const pausedTo = ledger.pausedUntil(accountId, now());
       if (pausedTo) {
-        throw new AdapterError("platform_reject", `这个抖音账号因验证 / 风控暂停到 ${new Date(pausedTo).toLocaleString("zh-CN")}：这条没有送草稿箱，到点或验证通过后再试`);
+        throw new AdapterError("platform_reject", `这个抖音账号因验证 / 风控暂停到 ${new Date(pausedTo).toLocaleString("zh-CN")}：这条还没发，到点或验证通过后再试`);
       }
 
       tab = await driver.openAccount({ accountId });
-      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, stopBeforeSave: false });
+      signal?.addEventListener("abort", closeOnAbort, { once: true });
+      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, publishId, dryRun });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
 
       return {
-        // 草稿没有公开作品 id：用平台稿 id 派生一个稳定的，人在手机上发出去之后的真实 id 属于后续采集单。
-        id: `draft-${publishId}`,
-        url: out.draftUrl ?? page.urls(base).manage,
-        visibility: "private",
-        state: "draft_pending",
-        note: NOTE,
+        ...out,
+        visibility: "public",
+        state: "published",
         ...(notes.length ? { notes } : {}),
       };
     } catch (err) {
       throw await withEvidence(tab, accountId, "douyin-publish", err);
     } finally {
+      signal?.removeEventListener("abort", closeOnAbort);
       await tab?.close().catch(() => {});
     }
   }
@@ -485,7 +476,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       }
       if (state === "login") return { state: "expired", detail: LOGIN_DETAIL };
       if (state === "limited") {
-        return { state: "banned", detail: "抖音提示这个账号被限制了：到手机抖音里看一下限制原因，处理好之前别往这个账号送草稿" };
+        return { state: "banned", detail: "抖音提示这个账号被限制了：到手机抖音里看一下限制原因，处理好之前别用这个账号发布" };
       }
       if (state === "risk") return { state: "manual", detail: "抖音要你在发布机的窗口里手动过一下验证，过完再检查一次" };
       return { state: "ok" };
@@ -516,14 +507,14 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     capabilities: {
       cover: { slots: BUILTIN_COVER_SLOTS.douyin },
       publish: "web",
-      collect: "none", // 数据采集另开单（工单：自动直发、数据采集、扫码登录都不在这一版）
-      draft: true,
-      visibility: [], // 草稿在手机上发布时才选可见范围，发布时不能选
+      collect: "none",
+      draft: false,
+      visibility: [], // 按发布页默认的公开可见范围发布。
       requiresQualification: false,
       assetTypes: ["video"],
     },
-    /** 这一版所有抖音稿都只存草稿：core 把「自动发」当「存草稿」跑，不会走 auto_running → draft_pending 这条非法迁移。 */
-    draftOnly: true,
+    publishClickError: (publishId) => ledger.hasPublishClick(publishId) ? clickRecorded() : null,
+    clearPublishClick: ledger.clearPublishClick,
     /** 撞上验证 / 风控后账号暂停到次日零点，core 的 publish handler 读这两项。 */
     respectsPause: true,
     pausedWhy: "抖音要你在发布机的窗口里手动过一下验证",
