@@ -765,6 +765,16 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
   - 实测：在全新账号、全新 HOME 的 Claude Code 里说一句「安装 hifabu.com/plugin 上的 Hifabu 插件」，Claude 要能找到命令、先给用户看、得到同意后装好，并提醒用户运行 `/reload-plugins`。默认模型和一个小模型各测 3 次，6 次都要成功，记录写进 PR。
   - 页面上不出现 VerseKit，也不出现 `curl | bash`。
 
+### 账号名：只露人起的名字，重新登录不覆盖（2026-12-01）
+
+设计见 `docs/design/ACCOUNT-NAME-2026-12-01.md`。
+
+- [ACC-acctname-01] `account.connect` 完成后，`display_name` 不变，平台返回的昵称写进新列 `platform_name`；`display_name` 为空时才用平台昵称补上。测试：账号名「主号」的 YouTube 账号授权后返回频道名「AssureLane」，账号名仍是「主号」，`platform_name` 是「AssureLane」；账号组快照里的名字仍是「主号」。migrate 给老库加上这一列，有测试。
+- [ACC-acctname-02] 交付回报 `drafts`、`problems`、`rejected` 每一项都带 `account`（账号名）和 `accountId`；插件显示 `account`，不显示 `handle`。测试：账号接入时叫「AI」、后来改名「AssureLane」，回报和插件输出里只出现「AssureLane」。`handle` 字段仍在，接口文档标为已废弃。完整版插件和小程序一致。
+- [ACC-acctname-03] `vk` 的人话输出（不带 `--json`）里，原来打印 `handle` 的地方都改成打印账号名。字面检查：`grep -n "\.handle" packages/cli/src/vk.mjs` 剩下的只用于 `--json` 或者作为账号名为空时的后备，并在测试里覆盖改名之后的 `vk account list`、`vk today`。
+- [ACC-acctname-04] 确认面板 TikTok 官方接口块的标题写 `platform_name`，没有时写账号名，不写 `handle`。系统页账号卡片在 `platform_name` 存在、而且和账号名不同时，加一行灰字「平台上叫 <platform_name>」。有测试。
+- [ACC-acctname-05] `account.rename` 不改 `handle`、`platform_name`，也不动登录状态，这是现有行为，补一条测试钉住；改名后发布机向中转同步账号组，插件下一次读到的是新名字（已有的同步路径，补测试）。
+
 ### 出了问题的平台稿：位置、补上与不发了（2026-11-30）
 
 设计文档：`docs/design/PROBLEMS-2026-11-30.md`。系统页不再列平台稿问题；同一作品同一账号已有另一条发出或在路上的，算「已被补上」；新增 `publish.drop`、`publish.ack`，不删任何记录；看门狗遇到网络错误页写真实原因。
