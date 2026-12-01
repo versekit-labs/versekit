@@ -320,7 +320,7 @@ export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName
       ? `<font color='red'>${r.blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}</font>`
       : grey(immediate ? "现在发" : formatWhen(r.at, now));
     const visibility = r.platform === "douyin" ? `\n${grey("公开发布")}` : "";
-    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}${visibility}\n${timeLine}\n${copyLines(r)}`));
+    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${visibility}\n${copyLines(r)}`));
   });
   if (missing.length) {
     lines.push({ tag: "hr" });
