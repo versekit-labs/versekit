@@ -268,6 +268,13 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const handlers = {};
   const timeoutMs = Number.isFinite(Number(publishTimeoutMs)) && Number(publishTimeoutMs) > 0 ? Number(publishTimeoutMs) : configuredPublishTimeoutMs();
+  const recordedPublishError = (adapter, publishId) => {
+    try {
+      return adapter.adapter.publishClickError?.(publishId);
+    } catch (err) {
+      return toAdapterError(err);
+    }
+  };
 
   // The platform lives on the publish row, not on the run: the runner stays platform-agnostic.
   const platformOf = (publishId) =>
@@ -287,6 +294,10 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
   };
 
   if (adapters.some((a) => a.publish !== "none")) {
+    handlers.recordedPublishError = ({ id, platform }) => {
+      const adapter = byPlatform.get(platform);
+      return adapter && recordedPublishError(adapter, id);
+    };
     handlers.publish = async (run) => {
       const publishId = run.target_id;
       const row = getPublishRow(publishId);
@@ -308,6 +319,14 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         return { skipped: true, state: row.state, error_code: "not_runnable" };
       }
 
+      const adapter = adapterFor(publishId);
+      // 租约重领时，先保留上次点击的未确认结果，无论账号或文案后来发生了什么变化。
+      const recorded = recordedPublishError(adapter, publishId);
+      if (recorded) {
+        applyPublishError(publishId, recorded);
+        return { state: getPublishRow(publishId)?.state, error: recorded.code };
+      }
+
       const copy = resolvePublishCopy(publishId);
       const links = publishCopyLinkBlockers(row.platform, copy, copy.overridesJson);
       if (links.length) {
@@ -317,7 +336,6 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         return { state: "blocked", error: errorCode };
       }
 
-      const adapter = adapterFor(publishId);
       // 暂停中的账号不再发（#143）：TikTok 判了 spam_risk_* / 活跃用户上限后，账号已被暂停；
       // 队列里同账号的其他平台稿不能绕过暂停继续往外发。不静默：转「待人处理」并留事件。
       if (adapter.adapter.respectsPause) {
@@ -343,7 +361,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         return { state: "notify_pending" };
       }
 
-      // 只能存草稿的平台（视频号、抖音第一版）：auto 模式的平台稿也按草稿跑——到草稿箱为止，发表由人在手机上点。
+      // 只能存草稿的平台：auto 模式的平台稿也按草稿跑——到草稿箱为止，发表由人在手机上点。
       // 把 mode 写回库（而不是只改局部变量）：重试、界面和事件看到的都是 draft，不会出现库里 auto、实际按草稿跑的两种说法。
       // auto_running 之后拿到 draft_pending 会撞非法迁移，所以必须在迁移前改。
       if (adapter.adapter.draftOnly && row.mode === "auto") {
@@ -393,12 +411,13 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
           const seconds = Math.max(1, Math.round(timeoutMs / 1000));
           const span = seconds >= 90 ? `${Math.round(seconds / 60)} 分钟` : `${seconds} 秒`;
           const where = progress.step ? `停在「${progress.step}」` : "还没进入具体步骤";
+          const recorded = recordedPublishError(adapter, publishId);
           try {
             controller.abort();
           } catch {
             /* 适配器没监听 signal：至少发布行会落到 failed，不会无声卡住 */
           }
-          reject(new AdapterError("timeout", `发布超过 ${span}没有结果（${where}）：已中止并关闭浏览器，可以重试`));
+          reject(recorded ?? new AdapterError("timeout", `发布超过 ${span}没有结果（${where}）：已中止并关闭浏览器，可以重试`));
         }, timeoutMs);
         // 不 unref：这个定时器就是「发布总时限」本身，唯一的 goroutine 如果只剩它，进程也该
         // 等到它触发后再退，而不是让发布悄悄消失。finally 里一定会 clearTimeout。
@@ -407,7 +426,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
       try {
         const result = await Promise.race([runAdapter, deadline]);
         if (result?.dryRun) return result;
-        const applied = applyPublishResult(publishId, result, input);
+        const applied = applyPublishResult(publishId, result, input, { collect: adapter.collect !== "none" });
         if (result?.notice?.code) recordNotice(publishId, result.notice);
         const notes = [...(input?.coverNotes ?? []), ...(Array.isArray(result?.notes) ? result.notes : [])];
         if (notes.length) recordNotes(publishId, adapter.platform, notes);

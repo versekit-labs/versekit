@@ -44,6 +44,27 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       break;
 
     case "publish.needs_human":
+      if (publish?.platform === "douyin" && (payload.reason === "result_unconfirmed" || payload.error_code === "result_unconfirmed")) {
+        if (publish.state !== "notify_pending" || publish.error_code !== "result_unconfirmed") return null;
+        title = "结果待确认";
+        template = "orange";
+        const caution = "先到抖音「内容管理 → 作品」核对，确认没发出去再重试，否则可能发两次。";
+        body = line(`${who} ${what}的发布结果待确认。`, payload.message ?? publish.error_message ?? caution);
+        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, event.id, now, "primary"));
+        buttons.push({
+          ...button("重试", "publish.retry", { publishId: publish.id }, event.id, now),
+          confirm: { title: { tag: "plain_text", content: "重试发布" }, text: { tag: "plain_text", content: caution } },
+        });
+        break;
+      }
+      if (publish?.platform === "douyin" && payload.kind === "draft_sent") {
+        if (publish.state !== "draft_pending") return null;
+        title = "抖音旧草稿";
+        body = line(`${who} ${what}`, "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。");
+        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, event.id, now, "primary"));
+        buttons.push(button("取消", "publish.drop", { publishId: publish.id }, event.id, now));
+        break;
+      }
       title = "需要你处理";
       template = "orange";
       body = line(`${who} ${what}自动发布没走通。`, reason && `原因：${reason}`, "发完回来点「我已发布」，或者让系统再试一次。");
@@ -298,7 +319,8 @@ export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName
     const timeLine = r.blockers?.length
       ? `<font color='red'>${r.blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}</font>`
       : grey(immediate ? "现在发" : formatWhen(r.at, now));
-    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}\n${copyLines(r)}`));
+    const visibility = r.platform === "douyin" ? `\n${grey("公开发布")}` : "";
+    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}${visibility}\n${timeLine}\n${copyLines(r)}`));
   });
   if (missing.length) {
     lines.push({ tag: "hr" });

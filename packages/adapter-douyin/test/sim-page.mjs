@@ -22,13 +22,12 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
   const clock = { t: clockStart };
   const site = {
     path: "/",
-    drafts: [],
-    draftsOpen: false,
+    works: [],
+    worksOpen: false,
     form: { title: "", desc: "", coverSrc: "", selected: false, focus: null },
     modal: null,
     uploadedAt: null,
     uploadedFile: null,
-    coverTip: false,
     published: false,
     log: [],
     opened: 0,
@@ -48,7 +47,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     const u = new URL(url);
     log(`goto ${u.pathname}`);
     site.path = mode() === "login" && u.pathname !== PATH.login ? PATH.login : u.pathname;
-    if (site.path === PATH.manage) site.draftsOpen = false;
+    if (site.path === PATH.manage) site.worksOpen = site.faults.noWorksTab === true;
     if (site.path === PATH.upload) {
       site.form = { title: "", desc: "", coverSrc: "", selected: false, focus: null };
       site.modal = null;
@@ -60,7 +59,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     if (site.path === PATH.upload && f.riskOn === "upload") return true;
     if (site.path === PATH.manage && f.riskOn === "manage") return true;
     if (site.path === PATH.home && mode() === "risk") return true;
-    if (site.path === PATH.publish && f.riskOn === "save" && site.faults._saveClicked) return true;
+    if (site.path === PATH.publish && f.riskOn === "publish" && site.published) return true;
     if (site.path === PATH.publish && f.riskOn === "publish-page") return true;
     return false;
   };
@@ -71,7 +70,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
   const evalTable = {
     loginShown: () => site.path === PATH.login,
     riskText: () => (riskHere() ? "滑块" : ""),
-    pageText: () => `作品管理 ${site.path === PATH.manage && site.draftsOpen ? site.drafts.map((d) => d.title).join("\n") : ""}`,
+    pageText: () => `内容管理 ${site.path === PATH.manage && site.worksOpen ? site.works.map((work) => work.title).join("\n") : ""}`,
     uploadInputReady: () => site.path === PATH.upload && site.faults.noUploadInput !== true,
     onPublishPage: () => site.path === PATH.publish,
     uploadState: () => (site.path !== PATH.publish ? "" : site.faults.uploadFail ? "failed" : uploadDone() ? "done" : ""),
@@ -86,40 +85,40 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     coverModalOpen: () => Boolean(site.modal),
     coverModalGone: () => !site.modal,
     coverDoneReady: () => Boolean(site.modal) && site.modal.file != null && clock.t >= site.modal.readyAt,
-    textVisible: () => site.coverTip,
-    countOnPage: (needle) => (site.path === PATH.manage && site.draftsOpen ? site.drafts.filter((d) => d.title.includes(needle)).length : 0),
-    countExceeds: (needle, min) => site.path === PATH.manage && site.draftsOpen && site.drafts.filter((d) => d.title.includes(needle)).length > min,
-    firstDraftHref: (needle) => (site.drafts.find((d) => d.title.includes(needle)) ? `https://sim.local/draft/${site.drafts.length}` : ""),
-    saveOutcome: () => (site.path === PATH.manage ? "manage" : site.coverTip ? "cover" : ""),
+    textVisible: () => false,
+    publishOutcome: () => site.path === PATH.manage || (site.published && site.faults.toastOnly === true),
+    publishedWork: (title, at) => {
+      const works = site.works.filter((work) => work.title.startsWith(title) && work.at >= at);
+      return site.path === PATH.manage && site.worksOpen && works.length === 1 ? { id: works[0].id, url: `https://sim.local/video/${works[0].id}` } : null;
+    },
     homeState: () => (site.path === PATH.login ? "login" : mode() === "limited" ? "limited" : mode() === "risk" ? "risk" : site.faults.homeBlank ? "" : "ready"),
   };
 
   // point() 返回元素的「身份」，click() 按身份执行点击。找不到返回 null。
   const pointTable = {
     findLeaf: (texts) => {
-      if (page.T.draftsTab.includes(texts[0])) return site.path === PATH.manage && site.faults.noDraftsTab !== true ? "draftsTab" : null;
       if (page.T.coverEdit.includes(texts[0])) return site.path === PATH.publish && site.faults.noCoverEntry !== true ? "coverEdit" : null;
       if (page.T.coverPortrait.includes(texts[0])) return site.modal ? "portraitTab" : null;
       return null;
     },
+    findWorksTab: () => site.path === PATH.manage && !site.faults.noWorksTab ? "worksTab" : null,
     findTitleInput: () => (site.path === PATH.publish ? "title" : null),
     findDescEditor: () => (site.path === PATH.publish ? "desc" : null),
     findCoverArea: () => (site.path === PATH.publish && site.faults.noCoverEntry !== true ? "coverArea" : null),
     findCoverDone: () => (site.modal ? "coverDone" : null),
-    findModalButton: () => (site.modal || site.coverTip ? "confirm" : null),
-    findRecommendCover: () => (site.coverTip ? "recommend" : null),
+    findModalButton: () => (site.modal ? "confirm" : null),
+    findRecommendCover: () => (site.faults.coverRequired ? "recommend" : null),
     findButton: (texts) => {
       if (site.path !== PATH.publish) return null;
-      if (texts.includes("暂存离开")) return site.faults.noSaveButton ? null : "save";
-      if (texts.includes("发布")) return "publish";
+      if (texts.includes("发布")) return site.faults.noPublishButton ? null : "publish";
       return null;
     },
   };
 
   const clickTable = {
-    draftsTab: () => {
-      site.draftsOpen = true;
-      log("open drafts");
+    worksTab: () => {
+      site.worksOpen = true;
+      log("open works");
     },
     coverEdit: () => {
       site.modal = { file: null, readyAt: Infinity };
@@ -147,27 +146,15 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     recommend: () => {
       log("recommend cover");
       site.form.coverSrc = "data:recommended";
-      site.coverTip = false;
-    },
-    save: () => {
-      log("click save-draft");
-      site.faults._saveClicked = true;
-      if (site.faults.coverRequired && !site.form.coverSrc) {
-        site.coverTip = true;
-        return;
-      }
-      if (site.faults.coverAlwaysRequired) {
-        site.coverTip = true;
-        return;
-      }
-      if (site.faults.riskOn === "save") return;
-      if (site.faults.dropDraft !== true) site.drafts.push({ title: site.form.title, body: site.form.desc });
-      if (site.faults.stayOnPage !== true) site.path = PATH.manage;
-      site.draftsOpen = false;
     },
     publish: () => {
       site.published = true;
       log("click PUBLISH");
+      if (site.faults.riskOn === "publish" || site.faults.publishTimeout) return;
+      if (!site.faults.dropWork) {
+        site.works.unshift({ title: site.form.title, body: site.form.desc, at: clock.t, id: String(clock.t) });
+      }
+      if (!site.faults.toastOnly) site.path = PATH.manage;
     },
   };
 
@@ -207,6 +194,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
       click: async (p) => {
         if (!p?.id) throw new TypeError("click 需要 point() 的结果");
         clickTable[p.id]();
+        if (p.id === "publish") await site.faults.afterPublishClick?.();
       },
       type: async (text) => {
         const f = site.form.focus;

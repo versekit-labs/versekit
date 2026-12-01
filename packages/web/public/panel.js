@@ -222,26 +222,37 @@ window.VKPanel = function createPanel(state) {
   const cutHasPending = (cut) => pending(cut).length > 0;
   const canDrop = (p) => ["failed", "blocked", "expired"].includes(p.state);
   const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
-  const needsAttention = (p) => (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
+  const douyinUnconfirmed = (p) => p.platform === "douyin" && p.state === "notify_pending" && p.error?.code === "result_unconfirmed";
+  const retryCaution = "先到抖音「内容管理 → 作品」核对，确认没发出去再重试，否则可能发两次。";
+  const needsAttention = (p) => douyinUnconfirmed(p) || (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
   const dropMessage = (p, cutTitle) => `已不发：${pfName(p.platform)} · ${cutTitle}。记录留在作品页`;
   const openPublished = (url, label = "打开这条") => /^https?:\/\//i.test(url ?? "")
     ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : "";
-  // 已经送进草稿箱、要人去手机上点发布的平台稿（抖音第一版）。不是已发布，也不该再催「确认」。
+  const legacyDouyinDraft = (p) => p.platform === "douyin" && p.state === "draft_pending";
+  const legacyDraftNote = "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。";
   const draftsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter((p) => p.state === "draft_pending");
-  const draftText = (n) => `${n} 条已送到草稿箱，去手机上发`;
-  /** 今天页作品卡右上角的进度：等确认与「去手机上发」分开数，别把草稿说成「都处理完了」。 */
+  function draftText(drafts, short = false) {
+    const legacy = drafts.filter(legacyDouyinDraft).length;
+    const others = drafts.length - legacy;
+    return [
+      legacy && `${legacy} 条抖音旧草稿`,
+      others && (short ? `${others} 条去手机上发` : `${others} 条已送到草稿箱，去手机上发`),
+    ].filter(Boolean).join(" · ");
+  }
+
+  /** 今天页作品卡右上角的进度：待确认与已送出的草稿分开数。 */
   function progressText(work) {
     const cuts = work?.cuts ?? [];
     const left = cuts.filter(cutHasPending);
     const total = cuts.reduce((n, c) => n + pending(c).length, 0);
-    const drafts = draftsOf(work).length;
+    const drafts = draftsOf(work);
     const bits = [];
     if (left.length) {
       const multi = cuts.length > 1;
       const done = cuts.length - left.length;
       bits.push(multi ? `${done} / ${cuts.length} 支成片已处理，还有 ${total} 条等你` : `${total} 条等你确认`);
     }
-    if (drafts) bits.push(draftText(drafts));
+    if (drafts.length) bits.push(draftText(drafts));
     return bits.length ? bits.join(" · ") : "都处理完了";
   }
 
@@ -353,13 +364,15 @@ window.VKPanel = function createPanel(state) {
 
   function rowState(p, hasCopyFix) {
     if (isEditable(p)) {
-      if (hasCopyFix) return `<span>${skipButton(p)}</span>`;
+      const visibility = p.platform === "douyin" && p.state === "pending_confirm" ? '<span class="sub">公开发布</span> ' : "";
+      if (hasCopyFix) return `<span>${visibility}${skipButton(p)}</span>`;
       const edit = `<button class="link" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(pfName(p.platform))}的内容或时间">改</button>`;
-      return p.state === "pending_confirm" ? `<span>${edit} ${skipButton(p)}</span>` : edit;
+      return p.state === "pending_confirm" ? `<span>${visibility}${edit} ${skipButton(p)}</span>` : edit;
     }
     if (p.state === "queued") return `<span class="st sched">${sendingNow(p) ? "正在发" : "已确认"}</span>`;
     if (p.state === "auto_running" || p.state === "draft_running") return '<span class="st sched">发布中</span>';
-    if (p.state === "notify_pending") return '<span class="st wait">待人工确认</span>';
+    if (p.state === "notify_pending") return `<span class="st wait">${douyinUnconfirmed(p) ? "结果待确认" : "待人工确认"}</span>`;
+    if (legacyDouyinDraft(p)) return '<span class="st wait">抖音旧草稿</span>';
     if (p.state === "draft_pending") return '<span class="st wait">已送到草稿箱，去手机上发</span>';
     if (p.state === "skipped") return skippedRow(p);
     if (p.state === "canceled") return '<span class="st">不发了</span>';
@@ -879,7 +892,9 @@ window.VKPanel = function createPanel(state) {
       return `<div class="prow ${p.state === "skipped" ? "off" : ""} ${bad || probs || nowBlocked(p) ? "bad" : ""}">${pfBadge(p.platform, bad || probs || nowBlocked(p) ? "err" : ["published", "published_limited"].includes(p.state) ? "" : "off")}` +
         `<span class="nm">${esc(name)}</span>` +
         `<button class="ti tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}" title="${esc(p.title)}">${esc(p.title)}${late}</button>` +
-        `${timeCell}${rowState(p, hasCopyFix)}${duplicateHint(p, hasCopyFix)}${isOpen(p.id) ? detHtml(p) : ""}</div>`;
+        `${timeCell}${rowState(p, hasCopyFix)}${duplicateHint(p, hasCopyFix)}` +
+        (legacyDouyinDraft(p) ? `<div class="sub" style="grid-column:1/-1">${legacyDraftNote} <button class="btn" type="button" data-drop="${esc(p.id)}">取消</button></div>` : "") +
+        `${isOpen(p.id) ? detHtml(p) : ""}</div>`;
     }).join("");
     // 没生成平台稿的账号各占一行，灰一档；入库时没生成的带「补上」（ACC-confirm-fb-04）。
     const missRows = (cut.missing ?? []).map((m) =>
@@ -1139,13 +1154,13 @@ window.VKPanel = function createPanel(state) {
     if (work.cuts.length < 2) return "";
     return `<div class="steps">${work.cuts.map((c) => {
       const n = pending(c).length;
-      const drafts = (c.publishes ?? []).filter((p) => p.state === "draft_pending").length;
+      const drafts = draftText(draftsOf({ cuts: [c] }), true);
       const conf = c.publishes.filter((p) => p.state === "queued").length;
       const bad = c.publishes.filter(needsAttention).length;
       const skipped = c.publishes.some((p) => p.state === "skipped") && !n;
       const canceled = c.publishes.every((p) => p.state === "canceled");
       // 没有平台稿的成片不是「已发布」：和页头的「还没有平台稿」同一句（ACC-v3-fid-12）。
-      const [cls, txt] = !c.publishes.length ? ["", c.status?.label ?? "还没有平台稿"] : bad ? ["bad", `有 ${bad} 条出了问题`] : n ? ["wait", drafts ? `${n} 条等你确认 · ${drafts} 条去手机上发` : n + " 条等你确认"] : drafts ? ["wait", `${drafts} 条去手机上发`] : skipped ? ["", "先不发"] : conf ? ["sched", "已确认，等时间"] : canceled ? ["", "不发了"] : c.publishes.every((p) => p.coveredBy) ? ["", "已用另一支发"] : ["pub", "已发布"];
+      const [cls, txt] = !c.publishes.length ? ["", c.status?.label ?? "还没有平台稿"] : bad ? ["bad", `有 ${bad} 条出了问题`] : n || drafts ? ["wait", [n && `${n} 条等你确认`, drafts].filter(Boolean).join(" · ")] : skipped ? ["", "先不发"] : conf ? ["sched", "已确认，等时间"] : canceled ? ["", "不发了"] : c.publishes.every((p) => p.coveredBy) ? ["", "已用另一支发"] : ["pub", "已发布"];
       if (c.versions?.length && !c.versions.some((v) => v.cover)) noCover.add(c.versions[0].id); // 没有入库封面：直接用首帧，不请求 ?cover=1
       return `<button class="step" type="button" data-cut="${esc(c.id)}" aria-current="${c.id === curId}">${cover((c.versions?.find((v) => v.cover) ?? c.versions?.[0])?.id, 44, 44)}<span><b>${esc(c.title)}</b><span class="st ${cls}">${txt}</span></span></button>`;
     }).join("")}</div>`;
@@ -1154,7 +1169,7 @@ window.VKPanel = function createPanel(state) {
   return {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, soloOf, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps,
+    pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, douyinUnconfirmed, retryCaution, progressText, fallback, confirmPanel, cutSteps,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, coverRatioNote, coverRow, detHtml,
   };
 };

@@ -46,6 +46,24 @@ test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过�
   assert.doesNotMatch(main.innerHTML, /class="note bad"|没发出去|再试一次/);
 });
 
+test("ACC-douyin-pub-03 抖音结果待确认时先提示核对，再执行原有重试命令", async () => {
+  const publish = {
+    id: "p_douyin", platform: "douyin", state: "notify_pending", title: "抖音测试稿",
+    error: { code: "result_unconfirmed", message: "请到抖音「内容管理 → 作品」核对。" },
+  };
+  const calls = [];
+  const { main, click } = await renderWork({
+    id: "w", title: "测试作品", createdAt: Date.now(), status: { key: "awaiting_confirm" },
+    cuts: [{ id: "c", title: "成片", versions: [], publishes: [publish] }],
+  }, { retryPublish: async (id, { again }) => { calls.push([id, again]); } });
+  assert.match(main.innerHTML, /结果待确认/);
+  click({ retry: publish.id });
+  assert.deepEqual(calls, []);
+  assert.match(main.innerHTML, /先到抖音「内容管理 → 作品」核对.*可能发两次/);
+  click({ retryAgain: publish.id });
+  assert.deepEqual(calls, [[publish.id, false]]);
+});
+
 test("ACC-problems-03/08 已补上的稿就地确认后才再次发布，取消保留结果和经过，私享可标已知", async () => {
   const now = Date.now();
   const failed = { id: "failed", platform: "xiaohongshu", state: "failed", title: "测试标题", coveredBy: { cutTitle: "竖屏", state: "published" } };

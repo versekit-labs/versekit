@@ -13,6 +13,7 @@ process.env.HIFABU_HOME = HOME;
 
 const core = await import("../src/index.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { buildConfirmCard, buildEventCard } = await import("../src/cards.mjs");
 const { baselineFor, median, play24hOf, BASELINE_DEFAULTS } = await import("../src/baseline.mjs");
 const { updateConfig } = await import("../src/config.mjs");
 
@@ -311,64 +312,93 @@ test("ACC-v3-fid-02 stats.works 每条带作品 / 成片 / 发布时间，数据
   assert.ok(!("accountId" in row), "accountId 是内部键，不外泄");
 });
 
-// ---------------------------------------------------------------- 抖音只存草稿（ACC-douyin-04）
+// ---------------------------------------------------------------- 抖音直接发布与旧草稿
 
-test("ACC-douyin-04 draft_pending 的抖音稿进今天页的 awaiting，口径写清去手机上发", () => {
+test("ACC-douyin-pub-04 旧草稿照常进入今天页，可逐条取消而不影响其他平台稿", () => {
   const g = group("抖音草稿组");
   const dy = account(g, "douyin", "@douyin-draft");
+  const sph = account(g, "shipinhao", "视频号");
   const w = newWork("抖音草稿作品");
   const cutId = w.work.cuts[0].id;
   const pid = insertPublish({ workId: w.id, accountId: dy, state: "draft_pending", cutId });
+  const pending = insertPublish({ workId: w.id, accountId: sph, state: "pending_confirm", cutId });
 
-  const today = handlers["today"]({ group: g.name });
-  const hit = today.awaiting
-    .flatMap((x) => x.cuts)
-    .flatMap((c) => c.publishes)
-    .find((p) => p.publishId === pid);
-  assert.ok(hit, "已送到草稿箱的抖音稿要留在今天页，不能当作没事了");
-  assert.equal(hit.platform, "douyin");
-  assert.equal(hit.state, "draft_pending");
-  assert.match(today.definitions.awaiting, /草稿箱/);
-  assert.match(today.definitions.awaiting, /去手机上发/);
+  const today = () => handlers["today"]({ group: g.name });
+  const rows = () => today().awaiting.flatMap((x) => x.cuts).flatMap((c) => c.publishes);
+  const old = rows().find((p) => p.publishId === pid);
+  assert.equal(old.platform, "douyin");
+  assert.equal(old.state, "draft_pending");
+  assert.doesNotMatch(today().definitions.awaiting, /抖音草稿箱|去手机上发/);
+  assert.deepEqual(handlers["publish.drop"]({ publishId: pid }), { publishId: pid, state: "canceled" });
+  assert.deepEqual(rows().map(({ publishId, state }) => ({ publishId, state })), [{ publishId: pending, state: "pending_confirm" }]);
 });
 
-test("ACC-douyin-04 共用面板与今天页把草稿说成「去手机上发」，不再写「都处理完了」", () => {
-  // 直接跑生产用的 panel.js / today.html，不靠 grep 文案：改坏了渲染函数这一条会红。
+test("ACC-douyin-pub-02 今天页单独显示结果待确认并给出核对原因", () => {
+  const g = group("抖音回读组");
+  const dy = account(g, "douyin", "抖音回读号");
+  const w = newWork("抖音回读作品");
+  const error = { code: "result_unconfirmed", message: "请到抖音「内容管理 → 作品」核对" };
+  const publishId = insertPublish({ workId: w.id, accountId: dy, state: "notify_pending", cutId: w.work.cuts[0].id, error });
+  const today = handlers["today"]({ group: g.name });
+  assert.equal(today.awaiting.length, 0);
+  assert.deepEqual(today.problems.map((p) => ({ publishId: p.publishId, error: p.error })), [{ publishId, error }]);
+});
+
+test("ACC-douyin-pub-04 今天页、Web 确认面板和飞书卡片只对旧抖音稿提示草稿", async () => {
   const panelSrc = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
-  const todaySrc = readFileSync(new URL("../../web/public/today.html", import.meta.url), "utf8");
+  const todaySrc = readFileSync(new URL("../../web/public/today.html", import.meta.url), "utf8").match(/<script>([\s\S]*?)<\/script>/)[1];
+  const publish = { id: "p_dy", platform: "douyin", state: "pending_confirm", title: "抖音标题", scheduledAt: null };
+  const cut = { id: "c_dy", title: "抖音成片", versions: [], publishes: [publish] };
+  const work = { id: "w_dy", title: "抖音作品", cuts: [cut] };
+  const main = { addEventListener() {}, querySelectorAll: () => [] };
   const win = {
-    VK: { works: async () => ({ works: [] }), media: (id) => `/media/${id}`, parseTags: () => [] },
-    addEventListener: () => {},
+    VK: {
+      ready: async () => {}, current: () => ({ name: "测试组" }), works: async () => ({ works: [] }),
+      today: async () => ({ awaiting: [{ workId: work.id, cuts: [cut] }], problems: [] }),
+      work: async () => ({ work }), media: (id) => `/media/${id}`, request: async () => ({}), parseTags: () => [],
+    },
+    addEventListener() {},
   };
-  const doc = { addEventListener: () => {}, querySelectorAll: () => [], documentElement: {} };
-  const sandbox = { window: win, document: doc, MutationObserver: class { observe() {} }, console };
-  vm.createContext(sandbox);
+  const doc = { getElementById: () => main, addEventListener() {}, querySelectorAll: () => [], documentElement: {} };
+  const sandbox = vm.createContext({ window: win, document: doc, MutationObserver: class { observe() {} }, console });
   vm.runInContext(panelSrc, sandbox);
   const panel = win.VKPanel({ opened: new Set(), ver: new Map(), mode: new Map() });
-
-  const cut = {
-    id: "c_draft", title: "抖音成片", versions: [],
-    publishes: [{ id: "p_draft", platform: "douyin", state: "draft_pending", title: "草稿标题", scheduledAt: null }],
+  const renderedToday = async () => {
+    await vm.runInContext(todaySrc, sandbox);
+    return main.innerHTML;
   };
-  const work = { id: "w_draft", title: "抖音草稿作品", cuts: [cut] };
+  const words = /抖音草稿箱|去手机上发/;
+  assert.doesNotMatch(panel.confirmPanel(work, cut), words);
+  assert.match(panel.confirmPanel(work, cut), /抖音[\s\S]*?公开发布/);
+  assert.doesNotMatch(await renderedToday(), words);
+  assert.match(main.innerHTML, /公开发布/);
+  const confirmCard = JSON.stringify(buildConfirmCard({ cut, index: 1, total: 1, workTitle: work.title, rows: [publish] }));
+  assert.doesNotMatch(confirmCard, words);
+  assert.match(confirmCard, /公开发布/);
 
-  const html = panel.confirmPanel(work, cut);
-  assert.match(html, /已送到草稿箱，去手机上发/, "平台行要说清下一步在手机上");
-  assert.doesNotMatch(html, /都处理完了/);
+  publish.state = "draft_pending";
+  const msg = /这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消/;
+  assert.match(panel.confirmPanel(work, cut), msg);
+  assert.match(panel.confirmPanel(work, cut), /data-drop="p_dy"/);
+  assert.match(await renderedToday(), msg);
+  assert.equal(panel.progressText(work), "1 条抖音旧草稿");
+  const oldDraft = { type: "publish.needs_human", payload: { kind: "draft_sent", message: "去手机上发" } };
+  assert.match(JSON.stringify(buildEventCard(oldDraft, { publish })), msg);
+  assert.equal(buildEventCard(oldDraft, { publish: { ...publish, state: "canceled" } }), null);
 
-  assert.equal(panel.progressText(work), "1 条已送到草稿箱，去手机上发");
-  assert.match(panel.progressText(work), /去手机上发/);
-  assert.doesNotMatch(panel.progressText(work), /都处理完了/);
+  cut.publishes.push({ ...publish, id: "p_sph", platform: "shipinhao" });
+  assert.match(panel.confirmPanel(work, cut), /已送到草稿箱，去手机上发/);
+});
 
-  const second = { ...cut, id: "c2", publishes: [] };
-  const multi = { ...work, cuts: [cut, second] };
-  const steps = panel.cutSteps(multi, cut.id);
-  assert.match(steps, /去手机上发/, "成片步骤条也不能把草稿写成「已发布」");
-  assert.doesNotMatch(steps, /已发布/);
-
-  // 今天页的作品卡与服务端同一份状态词；确认没退回「都处理完了」。
-  assert.match(todaySrc, /progressText\(work\)/);
-  assert.ok(panel.draftsOf(work).length === 1);
+test("ACC-douyin-pub-03 飞书结果待确认卡片在重试前要求先到抖音核对", () => {
+  const publish = { id: "p_dy", platform: "douyin", state: "notify_pending", error_code: "result_unconfirmed", error_message: "已点发布，尚未核对到作品" };
+  const event = { id: "e_dy", type: "publish.needs_human", payload: { reason: "result_unconfirmed" } };
+  const card = buildEventCard(event, { publish, approvalUrl: "http://localhost/approval" });
+  assert.match(card.header.title.content, /结果待确认/);
+  const actions = card.elements.find((element) => element.tag === "action").actions;
+  const retry = actions.find((action) => action.value?.cmd === "publish.retry");
+  assert.match(retry.confirm.text.content, /先到抖音「内容管理 → 作品」核对.*可能发两次/);
+  assert.ok(!actions.some((action) => action.url));
 });
 
 test("ACC-edit-01/14 文案有问题时打开编辑并聚焦命中的字段", () => {

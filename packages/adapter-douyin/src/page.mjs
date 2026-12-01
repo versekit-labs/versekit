@@ -2,13 +2,13 @@ import { readEnv } from "../../core/src/env.mjs";
 // 抖音创作者中心的页面知识：地址、文案、选择器，以及在页面里执行的小函数。
 //
 // ported from dreammis/social-auto-upload@3847fff uploader/douyin_uploader/main.py
-// （MIT，全文见仓库根的 THIRD_PARTY_NOTICES.md）。只搬上传、填表、封面、话题、存草稿的页面知识：
+// （MIT，全文见仓库根的 THIRD_PARTY_NOTICES.md）。只搬上传、填表、封面和话题的页面知识：
 //   · 上传页 / 发布页地址、上传控件、「重新上传」判上传完成、「上传失败」判失败
 //   · 标题 input[placeholder*=填写作品标题]、正文 div.zone-container[contenteditable]
 //   · 封面弹窗 div.dy-creator-content-modal、「完成」按钮禁用态、「请设置封面后再发布」兜底
 //   · 清掉 shepherd 新手引导浮层、话题下拉浮层
 // 不搬：扫码登录、验证码输入、登录态文件持久化、账号名、固定话题、固定等待秒数、
-//   自主声明 / 合集 / 商品链接 / 定时发布（这一版只存草稿）。
+//   自主声明 / 合集 / 商品链接 / 平台定时发布。
 //
 // 这个文件是整个适配器里「唯一知道抖音页面长什么样」的地方：页面改版只改这里，流程在 index.mjs。
 // 所有在页面里执行的函数都必须是顶层具名函数、自包含（会被序列化后送进页面，不能引用外面的变量）：
@@ -49,13 +49,12 @@ export const T = {
   coverPortrait: ["设置竖封面", "Portrait cover"],
   coverDone: ["完成", "Done"],
   coverCancel: ["取消", "关闭", "Cancel", "Close"],
-  coverNeeded: ["请设置封面后再发布", "Please set a cover"],
   coverConfirm: ["是否确认应用此封面？", "Apply this cover?"],
   confirm: ["确定", "确认", "OK", "Confirm"],
-  // 存草稿按钮。SAU 只有「发布」，这一项是抖音发布页底部「发布」旁边的「暂存离开」，
-  // 没法在开发机上对真实页面核对（红线），由 ACC-douyin-07 真机验证；文案集中在这里，改版只改这一行。
-  saveDraft: ["暂存离开", "存草稿", "保存草稿", "Save draft", "Save as draft"],
-  draftsTab: ["草稿箱", "草稿", "Drafts"],
+  publish: ["发布", "Publish", "Post"],
+  publishSuccess: ["发布成功", "投稿成功", "Published successfully", "Successfully published", "Post published"],
+  manage: ["内容管理", "作品管理", "Content management", "Works management"],
+  worksTab: ["作品", "全部作品", "Works", "All works", "Posts", "All posts"],
   login: ["手机号登录", "扫码登录", "Log in", "Scan to log in"],
 };
 
@@ -169,7 +168,7 @@ export function removeOverlays() {
 /** 文案精确匹配的可点元素（按钮 / role=button），取最后一个可见的。 */
 export function findButton(texts) {
   return [...document.querySelectorAll('button, [role="button"], div[class*="button"], span[class*="button"]')]
-    .filter((e) => e.offsetParent && texts.includes((e.innerText || "").trim()))
+    .filter((e) => e.offsetParent && !e.matches(':disabled, [aria-disabled="true"], .semi-button-disabled') && texts.includes((e.innerText || "").trim()))
     .pop();
 }
 
@@ -220,24 +219,7 @@ export function textVisible(texts) {
 }
 
 export function findRecommendCover() {
-  return document.querySelector('[class^="recommendCover-"]');
-}
-
-/** 草稿箱页面里某个标题出现了几次（回读用：保存前后各数一次，必须多出一条）。 */
-export function countOnPage(needle) {
-  const text = (document.body ? document.body.innerText : "").replace(/\s+/g, " ");
-  const want = String(needle).replace(/\s+/g, " ").trim();
-  if (!want) return 0;
-  let n = 0;
-  for (let at = text.indexOf(want); at !== -1; at = text.indexOf(want, at + want.length)) n += 1;
-  return n;
-}
-
-/** 草稿箱里第一条草稿的链接（拿得到就给人点；拿不到返回空串）。 */
-export function firstDraftHref(needle) {
-  const want = String(needle).replace(/\s+/g, " ").trim();
-  const item = [...document.querySelectorAll("a[href]")].find((a) => (a.innerText || "").replace(/\s+/g, " ").includes(want));
-  return item ? item.href : "";
+  return [...document.querySelectorAll('[class^="recommendCover-"]')].find((e) => e.getClientRects().length);
 }
 
 export function titleEmpty(hints) {
@@ -257,24 +239,52 @@ export function coverDoneReady(texts) {
   return Boolean(btn) && !(btn.className || "").includes("semi-button-disabled");
 }
 
-/** 草稿箱里 needle 出现的次数是否已经超过 min。 */
-export function countExceeds(needle, min) {
-  const text = (document.body ? document.body.innerText : "").replace(/\s+/g, " ");
-  const want = String(needle).replace(/\s+/g, " ").trim();
-  if (!want) return false;
-  let n = 0;
-  for (let at = text.indexOf(want); at !== -1; at = text.indexOf(want, at + want.length)) n += 1;
-  return n > min;
+/** 发布页跳走或出现成功提示后，仍须从作品列表回读。 */
+export function publishOutcome(successTexts) {
+  if (!/\/content\/(publish|post\/video)/.test(location.pathname)) return true;
+  return [...document.querySelectorAll('[role="status"], [role="alert"], [class*="toast"], [class*="Toast"]')]
+    .some((e) => e.getClientRects().length && successTexts.some((text) => (e.innerText || "").toLowerCase().includes(text.toLowerCase())));
 }
 
-/**
- * 点「存草稿」之后页面在哪：manage = 已跳到作品管理页；cover = 提示要先设封面；
- * 空串 = 还没有结果（有的版本只弹提示、不跳转，由调用方去草稿箱回读）。
- */
-export function saveOutcome(coverNeeded) {
-  if (/\/content\/manage/.test(location.pathname)) return "manage";
-  const needCover = [...document.querySelectorAll("*")].some((e) => e.offsetParent && e.children.length === 0 && coverNeeded.some((t) => (e.innerText || "").includes(t)));
-  return needCover ? "cover" : "";
+export function findWorksTab({ manage: manageTexts, worksTab: worksTexts }) {
+  const tabs = [...document.querySelectorAll('[role="tab"], [class*="tabs-tab"], nav button, nav span, nav a')];
+  const onManage = /\/content\/manage/.test(location.pathname) ||
+    [...document.querySelectorAll("h1,h2,nav a")].some((e) => manageTexts.includes(e.innerText.trim()));
+  if (!onManage) return null;
+  return tabs.find((e) => e.getClientRects().length && worksTexts.includes(e.innerText.trim()) &&
+    e.getAttribute("aria-selected") !== "true" && e.getAttribute("aria-current") !== "page") ?? null;
+}
+
+/** 标题、时间和作品链接必须来自同一行。时间读不准时留给人核对。 */
+export function publishedWork(title, clickedAt) {
+  const compact = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
+  const want = compact(title);
+  if (!want) return null;
+  const matches = new Map();
+  for (const link of document.querySelectorAll('a[href*="/video/"]')) {
+    if (!link.getClientRects().length || !/^https?:$/.test(link.protocol)) continue;
+    if (link.origin !== location.origin && !/(^|\.)douyin\.com$/i.test(link.hostname)) continue;
+    const id = link.pathname.match(/^\/video\/([0-9]+)\/?$/)?.[1];
+    if (!id) continue;
+    const row = link.closest('li, tr, article, [role="row"], [class*="video-card"], [class*="videoCard"], [class*="video-item"], [class*="videoItem"]');
+    if (!row) continue;
+    const heading = row.querySelector('[data-title], [class*="title"], h2, h3') ?? link;
+    if (!compact(heading.getAttribute("title") || heading.innerText).startsWith(want)) continue;
+
+    const time = row.matches("[data-publish-time]") ? row : row.querySelector("[data-publish-time], time, [class*='publish-time'], [class*='publishTime']");
+    let value = time?.getAttribute("data-publish-time") || time?.getAttribute("datetime") || compact(time?.innerText);
+    if (!value) value = compact(row.innerText).match(/(?:发布于|发布时间|Published(?: at| on)?)[:：]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{2}:\d{2}(?::\d{2})?)/i)?.[1] ?? "";
+    let at;
+    if (/^\d{10}$/.test(value)) at = Number(value) * 1000;
+    else if (/^\d{13}$/.test(value)) at = Number(value);
+    else if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) at = Date.parse(value);
+    else {
+      const date = value.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{2}:\d{2}(?::\d{2})?)$/);
+      if (date) at = Date.parse(date[1] + "-" + date[2].padStart(2, "0") + "-" + date[3].padStart(2, "0") + "T" + date[4] + "+08:00");
+    }
+    if (Number.isFinite(at) && at >= clickedAt) matches.set(id, { id, url: link.href });
+  }
+  return matches.size === 1 ? matches.values().next().value : null;
 }
 
 /** 体检页的状态：login / limited / risk / ready；页面还没渲染出来返回空串（继续等）。 */

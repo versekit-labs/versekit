@@ -915,13 +915,12 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     };
 
     // auto_running 的第二道保险（ACC-publish-05）：handler 的定时器只管进程还活着、run 还在
-    // 手上的那一次。这里每 30 秒扫一遍「没有活 run 却还停在 auto_running」的行，按同一个
-    // 总时限判 failed——进程崩过、租约卡住都不会留下一条无声卡死的发布。
+    // 手上的那一次。每 30 秒扫一遍没有活 run 的发布，先查点击记录，再按同一个总时限判定。
     const browsers = adoptOrphanAccounts()
       .then((ids) => { if (ids.length) log(`接管了 ${ids.length} 个遗留的账号浏览器：${ids.join(", ")}（空闲后自动回收）`); })
       .catch((err) => log(`接管遗留账号浏览器失败：${err.message}`));
     const sweep = () => stuckSweep ??= browsers
-      .then(() => sweepStuckPublishesWithBrowser({ timeoutMs: publishTimeoutMs() }))
+      .then(() => sweepStuckPublishesWithBrowser({ timeoutMs: publishTimeoutMs(), recordedPublishError: handlers.recordedPublishError }))
       .then(({ failed }) => {
         for (const publishId of failed) log(`[publish] 总时限到：${publishId} 已标为失败（${getPublishRow(publishId)?.error_code}）`);
       })

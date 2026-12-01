@@ -186,6 +186,31 @@ export function loginHint(platform, accountId) {
  */
 export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, loginsOpen = () => 0, uploadQueue = null, machineRelay = () => null, offline = false } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
+  function retryPublish({ publishId, again = false }, adapters = byPlatform) {
+    const row = store.getPublish(publishId);
+    if (!row) fail(`没有这条发布：${publishId}`);
+    if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
+    if (row.state === "queued") return { publishId, already: true, state: "queued" };
+    if (!RETRYABLE_STATES.has(row.state)) fail(`当前状态 ${row.state} 不能重试`);
+    const coveredBy = again === true ? null : store.coveredByFor(row);
+    if (coveredBy) {
+      const timing = ["published", "published_limited"].includes(coveredBy.state) ? "发了" : "安排发布了";
+      const message = `这个作品在${platformLabel(row.platform)}已经用「${coveredBy.cutTitle}」${timing}；真要再发一条，加 --again`;
+      throw Object.assign(new Error(message), { code: "already_covered" });
+    }
+    if (adapters === byPlatform && offline && !adapters.has(row.platform) && row.error_code === "result_unconfirmed") {
+      return loadAdapters({ only: [row.platform] }).then(({ adapters: installed }) =>
+        retryPublish({ publishId, again }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
+    }
+    // 旧稿曾把 auto 写成 draft。只有人工重试还可发布的抖音稿才恢复 auto。
+    const patch = row.platform === "douyin" && row.mode === "draft" && row.state !== "draft_pending" ? { mode: "auto" } : {};
+    // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
+    if (row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
+    transitionPublish(publishId, "queued", { reason: "manual_retry", patch });
+    queuePublish({ id: publishId, account_id: row.account_id });
+    return { publishId, state: "queued" };
+  }
+
   let offlineCoverAdapters;
   function readWorkWithCovers(read) {
     if (!offline || byPlatform.size) return read({ coverAdapters: byPlatform });
@@ -1498,22 +1523,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "approval.apply": ({ token, decision }) => applyApproval(token, decision, { actor: "cli" }),
 
-    "publish.retry": ({ publishId, again = false }) => {
-      const row = store.getPublish(publishId);
-      if (!row) fail(`没有这条发布：${publishId}`);
-      if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
-      if (row.state === "queued") return { publishId, already: true, state: "queued" };
-      if (!RETRYABLE_STATES.has(row.state)) fail(`当前状态 ${row.state} 不能重试`);
-      const coveredBy = again === true ? null : store.coveredByFor(row);
-      if (coveredBy) {
-        const timing = ["published", "published_limited"].includes(coveredBy.state) ? "发了" : "安排发布了";
-        const message = `这个作品在${platformLabel(row.platform)}已经用「${coveredBy.cutTitle}」${timing}；真要再发一条，加 --again`;
-        throw Object.assign(new Error(message), { code: "already_covered" });
-      }
-      transitionPublish(publishId, "queued", { reason: "manual_retry" });
-      queuePublish({ id: publishId, account_id: row.account_id });
-      return { publishId, state: "queued" };
-    },
+    "publish.retry": (args) => retryPublish(args),
 
     "publish.drop": store.dropPublish,
 
@@ -1547,7 +1557,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       });
       // 人工确认的发布也要进采集节奏，否则 notify 模式的作品永远没有数据。
       const next = nextCollectAt(publishedAt);
-      if (next) enqueue({ kind: "collect", targetType: "publish", targetId: publishId, lane: row.account_id, priority: 200, runAfter: next });
+      if (next && byPlatform.get(row.platform)?.collect !== "none") {
+        enqueue({ kind: "collect", targetType: "publish", targetId: publishId, lane: row.account_id, priority: 200, runAfter: next });
+      }
       return { publishId, state: "published" };
     },
 

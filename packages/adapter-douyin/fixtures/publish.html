@@ -18,9 +18,9 @@
 <div class="row"><div class="cover-sim" id="coverArea"><img id="coverImg" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="><span id="coverEdit">编辑封面</span></div></div>
 <div class="row" id="recommend" hidden><div class="recommendCover-1" id="rec1">推荐封面 1</div></div>
 <div class="row"><div class="long-card-sim"><div id="status">上传中 12%</div></div></div>
-<div class="row" id="coverTip" hidden>请设置封面后再发布</div>
 <div class="row" id="riskTip" hidden>请完成滑块验证</div>
-<div class="row"><button id="publishBtn">发布</button> <button id="draftBtn">暂存离开</button></div>
+<div class="row"><button id="publishBtn">发布</button></div>
+<div role="status" id="publishStatus" hidden>发布成功</div>
 
 <div class="dy-creator-content-modal" id="modal" hidden>
   <div>
@@ -39,6 +39,10 @@ const cfg = await (await fetch("/__config")).json().catch(() => ({ mode: "ok" })
 const mode = cfg.mode;
 if (mode === "risk") q("#riskTip").hidden = false;
 if (mode === "login") location.href = "/login";
+if (mode === "cover-required") {
+  q("#coverImg").removeAttribute("src");
+  q("#recommend").hidden = false;
+}
 
 // 表单要等视频开始上传才渲染（真实页面实测约 40 秒，这里缩成几百毫秒）；上传进度走完才出现「重新上传」
 setTimeout(() => { q("#status").textContent = "上传中 80%"; }, 400);
@@ -58,18 +62,19 @@ q("#coverDone").addEventListener("click", () => {
   if (q("#coverDone").classList.contains("semi-button-disabled")) return;
   q("#coverImg").setAttribute("src", q("#modal").dataset.cover);
   q("#modal").remove();
-  localStorage.setItem("sim.cover", "1");
 });
-q("#rec1").addEventListener("click", () => { q("#coverImg").setAttribute("src", "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="); localStorage.setItem("sim.cover", "1"); q("#coverTip").hidden = true; });
+q("#rec1").addEventListener("click", () => { q("#coverImg").setAttribute("src", "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="); });
 
-q("#draftBtn").addEventListener("click", () => {
-  if (mode === "cover-required" && !localStorage.getItem("sim.cover")) { q("#coverTip").hidden = false; q("#recommend").hidden = false; return; }
-  if (mode === "risk-on-save") { q("#riskTip").hidden = false; return; }
-  const drafts = JSON.parse(localStorage.getItem("sim.drafts") || "[]");
-  if (mode !== "draft-lost") drafts.push({ title: q("#title").value, body: q("#desc").innerText, at: Date.now() });
-  localStorage.setItem("sim.drafts", JSON.stringify(drafts));
-  location.href = "/creator-micro/content/manage";
+q("#publishBtn").addEventListener("click", () => {
+  if (mode === "risk-on-publish") { q("#riskTip").hidden = false; return; }
+  if (mode === "publish-timeout") return;
+  const works = JSON.parse(localStorage.getItem("sim.works") || "[]");
+  if (mode !== "publish-lost") {
+    works.unshift({ title: q("#title").value, body: q("#desc").innerText, cover: q("#coverImg").getAttribute("src"), at: Date.now() });
+    localStorage.setItem("sim.works", JSON.stringify(works));
+  }
+  if (mode === "toast-only") q("#publishStatus").hidden = false;
+  else location.href = "/creator-micro/content/manage";
 });
-q("#publishBtn").addEventListener("click", () => { document.title = "SHOULD-NOT-PUBLISH"; localStorage.setItem("sim.published", "1"); });
 </script>
 </body></html>

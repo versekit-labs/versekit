@@ -50,7 +50,7 @@
   const main = document.getElementById("main");
   const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage, openPublished } = panel;
+  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, douyinUnconfirmed, retryCaution, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage, openPublished } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
@@ -66,7 +66,7 @@
   function pickCut(work, prefer = null) {
     if (!work) return null;
     if (prefer && work.cuts.some((c) => c.id === prefer && cutHasPending(c))) return prefer;
-    return (work.cuts.find(cutHasPending) ?? work.cuts[0])?.id ?? null;
+    return (work.cuts.find(cutHasPending) ?? work.cuts.find((cut) => cut.publishes.some(legacyDouyinDraft)) ?? work.cuts[0])?.id ?? null;
   }
 
   async function refresh({ advance = false, keepCut = false } = {}) {
@@ -125,8 +125,8 @@
         `</div><div class="a">${actions}</div></div>`;
     }
     return `<div class="oth bad"><span class="st bad"></span>${thumb}` +
-      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${esc(p.state === "published_limited" ? "已发出，但" : "")}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
-      `<div class="a">${history}${privateAck || (canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : "")}</div></div>`;
+      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${esc(douyinUnconfirmed(p) ? "结果待确认。 " : p.state === "published_limited" ? "已发出，但" : "")}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
+      `<div class="a">${history}${privateAck}${(canDrop(p) || douyinUnconfirmed(p)) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button>` : ""}${canDrop(p) ? `<button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : ""}</div></div>`;
   }
 
   function render() {
@@ -165,13 +165,15 @@
       const pend = w.cuts.flatMap((c) => c.publishes.filter((p) => p.state === "pending_confirm"));
       const n = pend.length;
       const drafts = draftsOf(w);
+      const draftSummary = draftText(drafts);
+      const legacy = drafts.some(legacyDouyinDraft) ? `<div class="sub">${legacyDraftNote}</div>` : "";
       if (!n && drafts.length) {
         return `<div class="oth"><span class="st wait"></span>${cover(state.covers.get(w.workId), 52, 39)}` +
-          `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${drafts.length} 条已送到草稿箱，去手机上发</div></div>` +
+          `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${draftSummary}</div>${legacy}</div>` +
           `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(w.workId)}">看草稿</a></div></div>`;
       }
       return `<div class="oth"><span class="st wait"></span>${cover(state.covers.get(w.workId), 52, 39)}` +
-        `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${n} 条等你确认${drafts.length ? ` · ${drafts.length} 条已送到草稿箱，去手机上发` : ""}</div></div>` +
+        `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${n} 条等你确认${draftSummary ? ` · ${draftSummary}` : ""}</div>${legacy}</div>` +
         `<div class="a"><a class="btn" href="/work?id=${encodeURIComponent(w.workId)}">去确认</a></div></div>`;
     }).join("");
     const badOnes = problems.map(problemRow).join("");
@@ -275,7 +277,11 @@
     }
 
     if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
-    if (d.retry) { act(() => VK.retryPublish(d.retry), "正在重试"); return; }
+    if (d.retry) {
+      const p = state.data.problems.find((p) => p.publishId === d.retry);
+      if (p && (!douyinUnconfirmed(p) || window.confirm(retryCaution))) act(() => VK.retryPublish(d.retry), "正在重试");
+      return;
+    }
     if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
     if (Object.hasOwn(editCommands, d.editCommand)) {
       if (busy || panel.guard()) return;
@@ -286,6 +292,11 @@
       return;
     }
     if (d.drop) {
+      const focus = state.cache.get(state.focusId);
+      if (draftsOf(focus).some((p) => p.id === d.drop && legacyDouyinDraft(p))) {
+        act(() => VK.dropPublish(d.drop), "已取消这条旧草稿");
+        return;
+      }
       const p = state.data.problems.find((p) => p.publishId === d.drop);
       if (p) act(async () => {
         const work = p.cutTitle ? null : await loadWork(p.workId).catch(() => null);

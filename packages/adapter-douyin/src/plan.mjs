@@ -55,7 +55,7 @@ export function planDraft(copy) {
   const body = asText(copy?.body);
   const { topics, dropped } = normaliseTopics(copy?.tags ?? meta.tags ?? []);
 
-  if (!title) throw new AdapterError("asset_invalid", "抖音草稿需要标题，这条平台稿的标题是空的；没有开浏览器");
+  if (!title) throw new AdapterError("asset_invalid", "抖音发布需要标题，这条平台稿的标题是空的；没有开浏览器");
   if (chars(title) > MAX_TITLE_CHARS) {
     throw new AdapterError("asset_invalid", `抖音标题最多 ${MAX_TITLE_CHARS} 字，现在是 ${chars(title)} 字：改短后重试；没有开浏览器`);
   }
@@ -83,7 +83,3 @@ export const compact = (text) => String(text ?? "").replace(/[\s ]+/g, " ").tri
 
 /** 去掉全部空白再比较：富文本编辑器怎么折行、怎么渲染空格，不该让回读误报。 */
 export const squash = (text) => String(text ?? "").replace(/[\s\u00a0]+/g, "");
-
-/** 回读标题前缀：取前 N 个字做草稿箱里的匹配键（列表会把长标题截断显示）。 */
-export const TITLE_KEY_CHARS = 20;
-export const titleKey = (title) => [...compact(title)].slice(0, TITLE_KEY_CHARS).join("");
