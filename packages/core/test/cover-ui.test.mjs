@@ -94,3 +94,56 @@ test("ACC-cover-06 平台稿详情有「封面」一项，标出来源", () => {
   assert.match(panel.detHtml({ id: "a", platform: "bilibili", cover: { source: "version", url: "/media/v1?cover=1" } }), /<img src="\/media\/v1\?cover=1"[^>]*height="64"/);
   assert.doesNotMatch(k({ id: "a", platform: "bilibili" }), /封面/);
 });
+
+test("ACC-covers-07 确认面板并排放多张封面，每张标比例和平台；设不上的 slot 写在说明里", () => {
+  const { panel } = load();
+  const v = { id: "v1", language: "中文", cover: "/media/v1?cover=1" };
+  const u = (id, slot) => `/media/publish/${id}/cover?slot=${encodeURIComponent(slot)}`;
+  const cut = cutWith([v], [
+    pub("p1", "bilibili", null, { covers: [
+      { slot: "4:3", source: "version", url: u("p1", "4:3") },
+      { slot: "16:9", source: "platform_default", reason: "B站的 16:9 封面暂时传不上去，B站会自己从 4:3 那张裁" },
+    ] }),
+    pub("p2", "xiaohongshu", null, { covers: [{ slot: "3:4", source: "version", url: u("p2", "3:4") }] }),
+    pub("p3", "douyin", null, { covers: [{ slot: "9:16", source: "version", url: u("p3", "9:16") }] }),
+    pub("p4", "tiktok", null, { covers: [{ slot: "9:16", source: "version", url: u("p4", "9:16") }] }),
+    pub("p5", "tiktok-api", null, { covers: [{ slot: "9:16", source: "platform_default", reason: "TikTok 官方接口不能传封面，交的 9:16 封面用不上，平台会从视频里选一帧" }] }),
+  ]);
+  const html = panel.confirmPanel(work(cut), cut);
+  assert.equal((html.match(/<figure class="cvfig"/g) ?? []).length, 3, "9:16 被抖音和 TikTok 共用，只放一张");
+  assert.match(html, /<figcaption>4:3 · B站<\/figcaption>/);
+  assert.match(html, /<figcaption>3:4 · 小红书<\/figcaption>/);
+  assert.match(html, /<figcaption>9:16 · 抖音、TikTok<\/figcaption>/);
+  assert.match(html, /height="96"/);
+  assert.match(text(html), /B站的 16:9 封面暂时传不上去，B站会自己从 4:3 那张裁/);
+  assert.match(text(html), /TikTok 官方接口不能传封面/);
+  assert.match(text(html), /发布时用这 3 张/);
+  assert.ok(html.indexOf("<video controls") < html.indexOf("data-cover-row") && html.indexOf("data-cover-row") < html.indexOf('class="rows"'));
+});
+
+test("ACC-covers-07 平台自己指定的封面单独一张；全没有封面时写默认封面", () => {
+  const { panel } = load();
+  const v = { id: "v1", language: "中文" };
+  const own = cutWith([v], [
+    pub("p1", "bilibili", null, { covers: [{ slot: "4:3", source: "platform", url: "/media/publish/p1/cover?slot=4%3A3" }] }),
+    pub("p2", "xiaohongshu", null, { covers: [{ slot: "3:4", source: "version", url: "/media/publish/p2/cover?slot=3%3A4" }] }),
+  ]);
+  assert.equal((panel.confirmPanel(work(own), own).match(/<figure class="cvfig"/g) ?? []).length, 2);
+  const none = cutWith([v], [pub("p1", "bilibili", null, { covers: [{ slot: "4:3", source: "platform_default", reason: "没有交封面" }] })]);
+  const html = panel.confirmPanel(work(none), none);
+  assert.doesNotMatch(html, /<figure/);
+  assert.match(html, /class="cvtag">首帧/);
+  assert.match(text(html), /封面 · 没有交封面各平台用自己的默认封面/);
+});
+
+test("ACC-covers-07 平台稿详情列出每个 slot 用的那张", () => {
+  const { panel } = load();
+  const p = { id: "a", platform: "bilibili", covers: [
+    { slot: "4:3", source: "version", url: "/media/publish/a/cover?slot=4%3A3" },
+    { slot: "16:9", source: "platform_default", reason: "B站的 16:9 封面暂时传不上去" },
+  ] };
+  const html = panel.detHtml(p);
+  assert.match(html, /<img src="\/media\/publish\/a\/cover\?slot=4%3A3"[^>]*height="64"/);
+  assert.match(text(html), /4:3 · 跟成片/);
+  assert.match(text(html), /16:9 · 平台默认 · B站的 16:9 封面暂时传不上去/);
+});
