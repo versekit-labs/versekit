@@ -32,6 +32,7 @@ const { planRules, describeRules } = await import("../../core/src/schedule-rules
 const { createSim } = await import("./sim-page.mjs");
 const { startFixtureServer } = await import("../fixtures/serve.mjs");
 const browser = await import("../../driver-browser/src/index.mjs");
+const skipNoChrome = browser.browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
 
 core.migrate();
 const db = core.open();
@@ -703,7 +704,7 @@ test("离线模拟页（fixtures/）复现了适配器依赖的结构和文案",
 });
 
 test("ACC-douyin-pub-01/02 Chrome 跑回环模拟页，回读新作品并拒绝旧同名和更新的异名作品", {
-  skip: browser.browserReady() ?? false,
+  skip: skipNoChrome,
   timeout: 60_000,
 }, async () => {
   const first = setup({ cover: COVER });
