@@ -17,6 +17,7 @@
 //   3. 风控页面（验证码 / 滑块 / 操作太频繁）一旦出现必须立即停手，不能重试。
 
 import { writeFileSync } from "node:fs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { open } from "../../core/src/index.mjs";
 import * as realDriver from "../../driver-browser/src/index.mjs";
@@ -396,7 +397,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   // ---------------------------------------------------------------- 发布
 
-  async function publish({ publishId = null, asset: given = null, copy = null, dryRun = false, preview = null, signal = null, onStep = null } = {}) {
+  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null } = {}) {
     let tab = null;
     let accountId = null;
     try {
@@ -406,9 +407,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       const media = requireMedia(given, "成片", VIDEO_EXTENSIONS);
       const notes = [];
       let cover = null;
-      if (plan.cover) {
+      const requestedCover = selectedCovers === undefined ? plan.cover : selectedCovers["9:16"];
+      if (requestedCover) {
         try {
-          cover = requireMedia(plan.cover, "封面", COVER_EXTENSIONS);
+          cover = requireMedia(requestedCover, "封面", COVER_EXTENSIONS);
         } catch (err) {
           const reason = err instanceof AdapterError ? err.message.split("：")[0] : "封面文件无法读取";
           notes.push(`封面没设上：${reason}`);
@@ -512,7 +514,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   return {
     platform: PLATFORM,
     capabilities: {
-      cover: true,
+      cover: { slots: BUILTIN_COVER_SLOTS.douyin },
       publish: "web",
       collect: "none", // 数据采集另开单（工单：自动直发、数据采集、扫码登录都不在这一版）
       draft: true,

@@ -28,7 +28,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createMachineTokenVerifier, machineTokenTtlMs } from "../../cloud/src/machine-token.mjs";
 import { createRelayControlVerifier, relayAccountId as ACCOUNT_ID } from "../../cloud/src/relay-control.mjs";
-import { CUT_TARGETS, isVersionedDelivery, usesCutTargets, validateDeliveryEnvelope } from "./delivery-v1.mjs";
+import { CUT_COVERS, CUT_TARGETS, DELIVERY_FEATURES, isVersionedDelivery, supportedDeliveryFeatures, usesCutCovers, usesCutTargets, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 import { projectGroupSnapshot } from "./group-snapshot.mjs";
 import { MIN_FREE_BYTES, RETENTION_MS } from "./status.mjs";
 
@@ -525,7 +525,8 @@ export function createRelayServer({
       const want = (state ?? "pending,downloaded").split(",").filter((s) => STATES.includes(s));
       if (!want.length) return send(res, 200, { deliveries: [] });
       const rows = allDeliveries().filter((d) => want.includes(d.state) && (patch || !isVersionedDelivery(d.manifest)) &&
-        (!usesCutTargets(d.manifest) || patch?.features.includes(CUT_TARGETS)))
+        (!usesCutTargets(d.manifest) || patch?.features.includes(CUT_TARGETS)) &&
+        (!usesCutCovers(d.manifest) || patch?.features.includes(CUT_COVERS)))
         .sort((a, b) => a.created_at - b.created_at);
       return send(res, 200, { deliveries: rows.map(view) });
     };
@@ -533,7 +534,7 @@ export function createRelayServer({
     if (kind === "ping" && m === "GET") {
       const details = url.searchParams.get("details") === "1";
       const { accepts, features = [], groupSnapshot: _private, ...activity } = readActivity();
-      return send(res, 200, { ok: true, role, relay: { features: ["group-snapshot", CUT_TARGETS] }, features, ...(accepts ? { accepts } : {}),
+      return send(res, 200, { ok: true, role, relay: { features: ["group-snapshot", ...DELIVERY_FEATURES] }, features, ...(accepts ? { accepts } : {}),
         ...(details ? { ...activity, freeBytes: free(), minFreeBytes } : {}) });
     }
     if (kind === "blobs" && SHA.test(key ?? "")) {
@@ -560,7 +561,7 @@ export function createRelayServer({
         if (!Array.isArray(accepts) || accepts.length > 16 || accepts.some((s) => typeof s !== "string" || !/^hifabu\.delivery\/[1-9][0-9]{0,7}$/.test(s))) {
           return send(res, 400, { error: "invalid_accepts", message: "发布机声明的交付清单版本格式不正确。" });
         }
-        const supported = Array.isArray(features) && features.includes(CUT_TARGETS) ? [CUT_TARGETS] : [];
+        const supported = supportedDeliveryFeatures(features);
         const snapshot = groupSnapshot == null ? null : projectGroupSnapshot({
           ...groupSnapshot, features: features == null ? undefined : supported,
         }, auth.deviceId);

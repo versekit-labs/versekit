@@ -1,4 +1,4 @@
-import { CUT_TARGETS, looksLikeLocalPath } from "./delivery-v1.mjs";
+import { looksLikeLocalPath, supportedDeliveryFeatures } from "./delivery-v1.mjs";
 
 /** Project explicitly at the storage boundary as well as on the publisher. */
 export function projectGroupSnapshot(snapshot, deviceId) {
@@ -15,7 +15,7 @@ export function projectGroupSnapshot(snapshot, deviceId) {
   return {
     device: { id: label(deviceId ?? snapshot.device?.id), name: label(snapshot.device?.name) },
     reportedAt: snapshot.reportedAt,
-    ...(Array.isArray(snapshot.features) ? { features: snapshot.features.includes(CUT_TARGETS) ? [CUT_TARGETS] : [] } : {}),
+    ...(Array.isArray(snapshot.features) ? { features: supportedDeliveryFeatures(snapshot.features) } : {}),
     groups: snapshot.groups.map((group) => {
       if (!Array.isArray(group?.accounts)) bad();
       return {
@@ -23,6 +23,7 @@ export function projectGroupSnapshot(snapshot, deviceId) {
         ...(typeof group.default === "boolean" ? { default: group.default } : {}),
         accounts: group.accounts.map((account) => ({
           platform: label(account?.platform), name: label(account?.name),
+          ...(account.platform === "tiktok" && account.backend === "tiktok-api" ? { backend: account.backend } : {}),
           ...(["ok", "needs_login"].includes(account?.state) ? { state: account.state } : {}),
         })),
       };

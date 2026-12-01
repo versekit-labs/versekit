@@ -1,4 +1,5 @@
 import { extname, resolve } from "node:path";
+import { COVER_RATIOS } from "../../relay/src/delivery-v1.mjs";
 
 // 作品清单和文案规则。完整版和制作机都在读取素材或写入之前运行这些校验。
 const invalidPlan = (message) => { throw new Error(message); };
@@ -34,8 +35,9 @@ export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation,
         const where = `成片「${cutTitle}」${language} 版本`;
         const copy = mergeCopy(cutCopy, normaliseCopy(v?.copy, `${where}的文案`, onCopyViolation && ((violation) => onCopyViolation({ ...violation, cut: cutTitle, language })), { deliveryV1 }));
         const cover = normaliseCover(v, c, where);
+        const covers = deliveryV1 ? normaliseCutCovers(c?.covers, where) : null;
         const meta0 = copy ? { ...(v?.meta ?? {}), copy } : v?.meta ?? null;
-        const meta = cover ? { ...(meta0 ?? {}), cover } : meta0;
+        const meta = cover || covers ? { ...(meta0 ?? {}), ...(cover ? { cover } : {}), ...(covers ? { covers } : {}) } : meta0;
         return { language, asset: requireString(v?.asset ?? "", `${where}的素材路径`, { max: 4096 }), meta };
       }),
     };
@@ -47,6 +49,18 @@ export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation,
 
 const COVER_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif"]);
 
+function normaliseCutCovers(raw, where) {
+  if (raw === undefined) return null;
+  const entries = raw && typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw) : [];
+  if (!entries.length) invalidPlan(`${where}的 covers 至少要有一张封面`);
+  return Object.fromEntries(entries.map(([slot, value]) => {
+    if (!COVER_RATIOS.includes(slot)) invalidPlan(`${where}的封面比例 ${slot} 不支持`);
+    const path = normaliseCover({ cover: value }, null, where);
+    if (!path) invalidPlan(`${where}的 ${slot} 封面缺少图片路径`);
+    return [slot, path];
+  }));
+}
+
 /** 清单里的 cover：图片路径（成片级打底、版本级覆盖）。没写是 null，写了就必须是图片。 */
 function normaliseCover(v, c, where) {
   const raw = v?.cover ?? c?.cover;
@@ -55,6 +69,32 @@ function normaliseCover(v, c, where) {
   if (!COVER_EXTS.has(extname(path).toLowerCase())) invalidPlan(`${where}的封面要是图片（jpg / png / webp / gif）：${path}`);
   return path;
 }
+
+const coverSize = (width, height, limits = {}) => ({ width, height, ...limits });
+const coverSpec = (ratios, details = {}) => ({ slots: ratios, details, verified: false });
+
+export const COVER_SPECS = Object.freeze({
+  bilibili: coverSpec(["4:3", "16:9"], { "4:3": coverSize(1200, 900), "16:9": coverSize(1280, 720) }),
+  douyin: coverSpec(["9:16", "3:4"], { "9:16": coverSize(1080, 1920) }),
+  xiaohongshu: coverSpec(["3:4"], { "3:4": coverSize(1080, 1440) }),
+  shipinhao: coverSpec(["3:4"]),
+  youtube: coverSpec(["16:9"], { "16:9": coverSize(1280, 720, {
+    maxBytes: 2 * 1024 ** 2, minWidth: 640, formats: ["jpeg", "png", "gif"],
+  }) }),
+  tiktok: coverSpec(["9:16"], { "9:16": coverSize(1080, 1920) }),
+  "tiktok-api": coverSpec([]),
+});
+
+// The maker does not load adapters. Built-in adapters and the maker share these declarations.
+export const BUILTIN_COVER_SLOTS = Object.freeze({
+  bilibili: ["4:3"],
+  douyin: ["9:16"],
+  xiaohongshu: ["3:4"],
+  shipinhao: ["3:4", "4:3"],
+  youtube: ["16:9"],
+  tiktok: ["9:16"],
+  "tiktok-api": [],
+});
 
 // ------------------------------------------------------------------ 平台文案（ACC-v2-copy-01）
 //

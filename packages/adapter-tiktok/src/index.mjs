@@ -15,6 +15,7 @@
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
 import { openAccount, browserReady, evidencePath, sleep, findOpenTab } from "../../driver-browser/src/index.mjs";
@@ -463,7 +464,7 @@ async function withEvidence(tab, accountId, tag, err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, tab: injectedTab = null } = {}) {
   requirePublishId(publishId);
   let tab = null;
   let accountId = null;
@@ -477,7 +478,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
     const asset = requireFile(given ?? resolvePublishAsset(publishId).asset, "成片");
     const notes = [];
-    let cover = plan.cover ? resolve(plan.cover) : null;
+    const requestedCover = selectedCovers === undefined ? plan.cover : selectedCovers["9:16"];
+    let cover = requestedCover ? resolve(requestedCover) : null;
     if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
       notes.push("封面没设上：封面文件不存在或不是文件");
       cover = null;
@@ -796,7 +798,7 @@ export function createLoginStatus({ find = findOpenTab } = {}) {
 export default {
   platform: "tiktok",
   capabilities: {
-    cover: true,
+    cover: { slots: BUILTIN_COVER_SLOTS.tiktok },
     publish: "web",
     collect: "web",
     draft: false, // TikTok Studio 有草稿，但适配器目前不把草稿箱当发布终点

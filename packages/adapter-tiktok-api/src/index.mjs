@@ -16,6 +16,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { callApi, fetchWithBackoff, classifyError, PauseError, PAUSE_CODES } from "./api.mjs";
@@ -316,7 +317,7 @@ async function connectAccount(args) {
 export default {
   platform: PLATFORM,
   capabilities: {
-    cover: false,
+    cover: { slots: BUILTIN_COVER_SLOTS["tiktok-api"] },
     publish: "api",
     collect: "none", // 数据采集（Display API）等审核通过后另提修订
     draft: true, // inbox/video/init：送到 TikTok 草稿箱

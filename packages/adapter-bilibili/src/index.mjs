@@ -12,6 +12,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary } from "../../core/src/components.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
@@ -76,14 +77,16 @@ function cookiesOf(credentialRef) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal }) {
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const { row, meta, overrides } = load(publishId, copy);
   const title = String(copy.title).slice(0, 80);
   const desc = String(overrides.desc ?? copy.body ?? "").slice(0, 2000);
   const tags = (copy.tags ?? []).map((t) => String(t).replace(/[,，]/g, " ").trim().slice(0, 20)).filter(Boolean).slice(0, 10);
   const tid = overrides.tid ?? meta.bilibili?.tid ?? 208; // 知识 · 职业职场
-  const requestedCover = overrides.cover ?? overrides.bilibili?.cover ?? meta.bilibili?.cover ?? meta.cover;
+  const requestedCover = selectedCovers === undefined
+    ? overrides.cover ?? overrides.bilibili?.cover ?? meta.bilibili?.cover ?? meta.cover
+    : selectedCovers["4:3"];
   let cover = typeof requestedCover === "string" && requestedCover.trim() ? resolve(requestedCover.trim()) : null;
   const notes = [];
   if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
@@ -232,7 +235,7 @@ async function check({ accountId }) {
 export default {
   platform: "bilibili",
   capabilities: {
-    cover: true,
+    cover: { slots: BUILTIN_COVER_SLOTS.bilibili },
     publish: "cli", // biliup 是模拟官方客户端的 CLI，按契约归 cli 路线
     collect: "web", // 指标读创作中心接口，不是 biliup
     draft: false, // biliup 没有草稿箱：要么发，要么不发

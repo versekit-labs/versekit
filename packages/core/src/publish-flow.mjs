@@ -10,7 +10,7 @@ import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { resolvePublishCopy, copyRowFields } from "./store.mjs";
+import { publishCoverSelection, resolvePublishCopy, copyRowFields } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
@@ -74,9 +74,15 @@ export function resolvePublishAsset(publishId) {
  * 交给适配器 publish() 的入参。只有这里组装，handler 与任何直接调适配器的地方都走它，
  * 入参形状才不会在几处各写一份。
  */
-export function publishInputFor(publishId, extra = {}, copy) {
+export function publishInputFor(publishId, extra = {}, copy, coverCapability) {
   const { asset } = resolvePublishAsset(publishId);
-  return assertPublishInput({ ...extra, publishId, asset, copy: copy ?? resolvePublishCopy(publishId) }, `publish ${publishId}`);
+  const { choices, problems, hasRatioCovers } = publishCoverSelection(publishId, coverCapability);
+  const input = { ...extra, publishId, asset, copy: copy ?? resolvePublishCopy(publishId) };
+  if (hasRatioCovers || problems.some(({ code }) => code === "cover_too_large" || code === "cover_too_small")) {
+    input.covers = Object.fromEntries(choices.filter(({ path }) => path).map(({ slot, path }) => [slot, path]));
+    input.coverNotes = choices.map(({ reason }) => reason).filter((reason) => reason?.startsWith("封面没设上："));
+  }
+  return assertPublishInput(input, `publish ${publishId}`);
 }
 
 /** One row per capture; the caller supplies what it knows and `status` says how complete it is. */

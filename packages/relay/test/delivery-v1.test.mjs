@@ -5,6 +5,21 @@ import { deliverySchema, validateDeliveryV1 } from "../src/delivery-v1.mjs";
 
 const docs = readFileSync(new URL("../../../docs/delivery-interface.md", import.meta.url), "utf8");
 const publicSchema = JSON.parse(readFileSync(new URL("../../../schemas/delivery-v1.json", import.meta.url), "utf8"));
+
+test("ACC-covers-01: v1 accepts an optional map of known cover ratios", () => {
+  const file = { name: "video.mp4", sha256: "a".repeat(64), size: 123 };
+  const covers = {
+    "3:4": { ...file, name: "zh-3x4.jpg", size: 1 },
+    "9:16": { ...file, name: "zh-9x16.jpg", size: 1 },
+  };
+  const cut = { title: "中文竖屏", video: file, cover: covers["3:4"], covers };
+  const envelope = { schema: "hifabu.delivery/1", work: { key: "test/1", title: "作品" }, cuts: [cut],
+    target: { group: "账号组" }, from: { client: "test" } };
+  assert.doesNotThrow(() => validateDeliveryV1(envelope));
+  for (const invalid of [{ "7:5": file }, {}, { "3:4": "cover.png" }, { "9:16": { name: "cover.png" } }]) {
+    assert.throws(() => validateDeliveryV1({ ...envelope, cuts: [{ ...cut, covers: invalid }] }), { code: "invalid_manifest" });
+  }
+});
 const examples = [...docs.matchAll(/```json\n([\s\S]+?)\n```/g)].map((match) => JSON.parse(match[1])).filter((example) => Object.hasOwn(example, "schema"));
 
 test("ACC-iface-01 JSON Schema 接受文档里的全部清单示例，拒绝缺目标组、坏哈希和未知主版本", () => {

@@ -38,6 +38,7 @@ const adapters = [
   { platform: "bilibili", adapter: { ready: () => null } },
   { platform: "xiaohongshu", adapter: { ready: () => null } },
   { platform: "tiktok", adapter: { ready: () => null } },
+  { platform: "tiktok-api", adapter: { ready: () => null } },
   { platform: "youtube", adapter: { ready: () => null } },
 ];
 const mk = () => createCoreHandlers({ adapters, log: (l) => logs.push(String(l)) });
@@ -882,7 +883,7 @@ test("ACC-iface-06 发布机账号组快照字段白名单，账号 ID、Cookie 
   assert.deepEqual(first, {
     device: { id: first.device.id, name: "测试发布机" },
     reportedAt: first.reportedAt,
-    features: ["cut-targets"],
+    features: ["cut-targets", "cut-covers"],
     groups: [
       { name: "主号组", default: true, accounts: [{ platform: "bilibili", name: "测试显示名", state: "ok" }, { platform: "xiaohongshu", name: "小红书", state: "ok" }] },
       { name: "空组", accounts: [] },
@@ -1218,6 +1219,168 @@ async function deliver(manifest) {
   as(MAKER);
   return maker["delivery.show"]({ id: pushed.id });
 }
+
+test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机仍可拉旧清单", async () => {
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "多比例封面组" });
+  for (const platform of ["bilibili", "xiaohongshu", "youtube", "tiktok-api"]) {
+    store.addAccount({ platform, handle: `@covers-${platform}`, groupId: group.id });
+  }
+  await publisher["relay.pull"]();
+  const makerConn = { url, token: PUSH };
+  const publisherConn = { url, token: PULL, accepts: ["hifabu.delivery/1"], features: ["cut-targets"] };
+  const snapshot = await getGroupSnapshot(makerConn);
+  assert.ok((await ping(makerConn)).features.includes("cut-covers"));
+  assert.ok(snapshot.features.includes("cut-covers"));
+  assert.deepEqual(snapshot.groups.find((g) => g.name === group.name).accounts.find((a) => a.platform === "tiktok").backend, "tiktok-api");
+
+  const png = (name, width, height, bytes = 33) => {
+    const data = Buffer.alloc(bytes);
+    Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").copy(data);
+    data.writeUInt32BE(width, 16);
+    data.writeUInt32BE(height, 20);
+    video(name, data);
+    return { name, size: data.length, sha256: sha(data) };
+  };
+  const portrait = png("portrait.png", 1080, 1440);
+  const landscape = png("landscape.png", 1280, 720);
+  const generic = png("generic.png", 1200, 900);
+  const oversized = png("oversized.png", 1920, 1080, 3 * 1024 ** 2);
+  const undersized = png("undersized.png", 320, 180);
+  const vertical = png("vertical.png", 1080, 1920);
+  const doc = multiCutDelivery("test/covers", group.name, ["带通用", "无通用", "封面太大", "封面太小", "官方接口"]);
+  Object.assign(doc.cuts[0], { platforms: ["bilibili", "xiaohongshu", "youtube"], cover: generic, covers: { "3:4": portrait, "16:9": landscape } });
+  Object.assign(doc.cuts[1], { platforms: ["bilibili"], covers: { "16:9": landscape } });
+  Object.assign(doc.cuts[2], { platforms: ["youtube"], cover: landscape, covers: { "16:9": oversized } });
+  Object.assign(doc.cuts[3], { platforms: ["youtube"], covers: { "16:9": undersized } });
+  Object.assign(doc.cuts[4], { platforms: ["tiktok"], covers: { "9:16": vertical } });
+  const manifest = manifestFile("cut-covers.json", doc);
+  await listDeliveries({ ...publisherConn, groupSnapshot: { ...snapshot, reportedAt: Date.now() + 1 } });
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  const before = cloudBlobs().sort();
+  await assert.rejects(maker["work.push"]({ manifest }), { code: "publisher_outdated" });
+  assert.deepEqual(cloudBlobs().sort(), before);
+  const oldRelayRequests = [];
+  const oldRelay = createServer((req, res) => {
+    oldRelayRequests.push(req.url);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ accepts: ["hifabu.delivery/1"], relay: { features: ["cut-targets"] }, features: ["cut-targets", "cut-covers"] }));
+  });
+  await new Promise((resolve) => oldRelay.listen(0, "127.0.0.1", resolve));
+  try {
+    updateConfig({ relay: { url: `http://127.0.0.1:${oldRelay.address().port}`, push_token: PUSH } });
+    await assert.rejects(maker["work.push"]({ manifest }), { code: "service_outdated" });
+    assert.deepEqual(oldRelayRequests, ["/v1/ping?details=1"]);
+  } finally {
+    updateConfig({ relay: { url, push_token: PUSH } });
+    await new Promise((resolve) => oldRelay.close(resolve));
+  }
+  const legacy = multiCutDelivery("test/legacy-with-covers-feature", group.name, ["旧清单"]);
+  const legacyPush = await maker["work.push"]({ manifest: manifestFile("cut-covers-legacy.json", legacy) });
+  assert.ok((await listDeliveries(publisherConn)).some(({ id }) => id === legacyPush.id));
+  as(PUBLISHER);
+  await publisher["relay.pull"]();
+
+  as(MAKER);
+  const preview = await maker["work.push"]({ manifest, dryRun: true });
+  const expected = [
+    ["带通用", "bilibili", "4:3", "cover_missing_ratio", /通用封面/],
+    ["带通用", "bilibili", "16:9", "cover_unsupported", /4:3 那张裁/],
+    ["无通用", "bilibili", "4:3", "cover_missing_ratio", /B站默认封面/],
+    ["封面太大", "youtube", "16:9", "cover_too_large", /3145728.*2097152.*通用封面/],
+    ["封面太小", "youtube", "16:9", "cover_too_small", /320px.*640px.*默认封面/],
+    ["官方接口", "tiktok-api", "9:16", "cover_unsupported", /从视频里选一帧/],
+  ];
+  const checkProblems = (result) => {
+    assert.equal(result.confirmBlocked, 0);
+    for (const [cut, platform, slot, code, reason] of expected) {
+      const problem = result.problems.find((p) => p.cut === cut && p.platform === platform && p.slot === slot && p.code === code);
+      assert.ok(problem, [cut, platform, slot, code].join(" "));
+      assert.equal(problem.blocksConfirm, false);
+      assert.match(problem.reason, reason);
+    }
+  };
+  checkProblems(preview);
+  const delivery = await maker["work.push"]({ manifest });
+  checkProblems(delivery);
+  assert.ok(!(await listDeliveries(publisherConn)).some(({ id }) => id === delivery.id));
+  as(PUBLISHER);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, [delivery.id]);
+  as(MAKER);
+  const receipt = await maker["delivery.show"]({ id: delivery.id });
+  checkProblems(receipt.summary);
+  as(PUBLISHER);
+  const { work } = await createCoreHandlers({ offline: true })["work.show"]({ workId: receipt.summary.workId });
+  const draft = (cut, platform) => work.cuts.find(({ title }) => title === cut).publishes.find((p) => p.platform === platform);
+  const selection = (cut, platform) => publishInputFor(draft(cut, platform).id, { dryRun: true });
+  assert.match(selection("带通用", "xiaohongshu").covers["3:4"], /portrait\.png$/);
+  assert.match(selection("带通用", "youtube").covers["16:9"], /landscape\.png$/);
+  assert.match(selection("封面太大", "youtube").covers["16:9"], /landscape\.png$/);
+  assert.match(draft("带通用", "youtube").covers[0].url, /\/cover\?slot=16%3A9$/);
+  assert.deepEqual(readFileSync(store.publishCoverFile(draft("带通用", "youtube").id, "16:9")), readFileSync(join(ROOT, "src", landscape.name)));
+  assert.deepEqual(selection("封面太小", "youtube").covers, {});
+  assert.match(selection("封面太大", "youtube").coverNotes[0], /^封面没设上/);
+  assert.equal(draft("官方接口", "tiktok-api").covers[0].source, "platform_default");
+  const { default: bili } = await import("../../adapter-bilibili/src/index.mjs");
+  const biliDryRun = () => bili.publish(selection("带通用", "bilibili"));
+  const args = (await biliDryRun()).args;
+  assert.match(args[args.indexOf("--cover") + 1], /generic\.png$/);
+  assert.equal((await bili.publish(selection("无通用", "bilibili"))).args.includes("--cover"), false);
+  core.open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
+    .run(JSON.stringify({ cover: join(ROOT, "src", portrait.name) }), draft("带通用", "bilibili").id);
+  const overridden = (await biliDryRun()).args;
+  assert.match(overridden[overridden.indexOf("--cover") + 1], /portrait\.png$/);
+
+  const youtubeId = draft("带通用", "youtube").id;
+  core.transitionPublish(youtubeId, "queued");
+  core.transitionPublish(youtubeId, "auto_running");
+  core.transitionPublish(youtubeId, "published", { patch: { external_id: "covers-offline" } });
+  as(MAKER);
+  const puts = [];
+  const capture = (req) => { if (req.method === "PUT") puts.push(req.url); };
+  relay.server.on("request", capture);
+  try {
+    assert.equal((await maker["work.push"]({ manifest })).bytes, 0);
+    assert.deepEqual(puts, []);
+  } finally {
+    relay.server.off("request", capture);
+  }
+  as(PUBLISHER);
+  await publisher["relay.pull"]();
+
+  doc.cuts[0].covers["16:9"] = png("updated-landscape.png", 1600, 900);
+  as(MAKER);
+  const revised = manifestFile("cut-covers-revised.json", doc);
+  const revisedPreview = await maker["work.push"]({ manifest: revised, dryRun: true });
+  assert.deepEqual(revisedPreview.publishedChangedPreview.map(({ platform, fields }) => ({ platform, fields })), [{ platform: "youtube", fields: ["cover"] }]);
+  const revisedDelivery = await maker["work.push"]({ manifest: revised });
+  as(PUBLISHER);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, [revisedDelivery.id]);
+  assert.match(publishInputFor(youtubeId).covers["16:9"], /\/landscape\.png$/);
+  assert.deepEqual(store.markPublishEdited({ publishId: youtubeId }).fields, ["cover"]);
+  assert.match(publishInputFor(youtubeId).covers["16:9"], /\/updated-landscape\.png$/);
+});
+
+test("ACC-covers-04: doctor reports all unverified specs and adapters expose their upload slots", async () => {
+  const { COVER_SPECS } = await import("../src/plan-rules.mjs");
+  const { loadAdapters } = await import("../src/adapters.mjs");
+  const { doctorReport } = await import("../src/doctor.mjs");
+  const { adapters: loaded } = await loadAdapters();
+  assert.deepEqual(Object.fromEntries(loaded.map(({ platform, cover }) => [platform, cover.slots])), {
+    bilibili: ["4:3"], douyin: ["9:16"], shipinhao: ["3:4", "4:3"], tiktok: ["9:16"],
+    "tiktok-api": [], xiaohongshu: ["3:4"], youtube: ["16:9"],
+  });
+  assert.deepEqual(COVER_SPECS.bilibili.slots, ["4:3", "16:9"]);
+  assert.deepEqual(COVER_SPECS.youtube.details["16:9"], { width: 1280, height: 720, maxBytes: 2 * 1024 ** 2, minWidth: 640, formats: ["jpeg", "png", "gif"] });
+  assert.ok(Object.values(COVER_SPECS).every(({ verified }) => verified === false));
+  const report = doctorReport().checks.find(({ id }) => id === "cover_specs");
+  assert.equal(report.ok, false);
+  for (const label of ["B站", "抖音", "小红书", "视频号", "YouTube", "TikTok", "TikTok 官方接口"]) {
+    assert.ok(report.detail.includes(label));
+  }
+});
 
 test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", async () => {
   as(MAKER);

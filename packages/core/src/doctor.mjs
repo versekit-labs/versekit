@@ -6,9 +6,11 @@
 import { existsSync } from "node:fs";
 import { paths, getMeta, isInitialised, open } from "./index.mjs";
 import { COPY_LIMITS, unverifiedCopyPlatforms } from "./store.mjs";
+import { COVER_SPECS } from "./plan-rules.mjs";
+import { coverPlatformLabel } from "./cover-selection.mjs";
 
 /** 这些红灯不阻塞使用（还没配账号、还没配对通道），所以不算整体失败。 */
-export const OPTIONAL_CHECKS = ["copy_limits", "adapters", "channel_feishu", "browser_profile", "accounts", "daemon", "account_probe", "proxy"];
+export const OPTIONAL_CHECKS = ["copy_limits", "cover_specs", "adapters", "channel_feishu", "browser_profile", "accounts", "daemon", "account_probe", "proxy"];
 
 /** 当前生效的代理：只给主机和端口，绝不带账号密码（ACC-tiktok-api-07）。 */
 export function proxySummary(env = process.env) {
@@ -102,6 +104,9 @@ export function doctorReport({
     unverified.length ? `${unverified.map((p) => COPY_LIMITS[p].label).join("、")} 的文案限制未核实，入库时不校验长度` : `${Object.keys(COPY_LIMITS).length} 个平台的文案限制都已核实`,
     unverified.length ? "查到官方数字后补进 packages/core/src/store.mjs 的 COPY_LIMITS" : null,
   );
+  const uncheckedCovers = Object.keys(COVER_SPECS).filter((platform) => !COVER_SPECS[platform].verified);
+  add("cover_specs", uncheckedCovers.length === 0,
+    uncheckedCovers.length ? `${uncheckedCovers.map(coverPlatformLabel).join("、")}的封面规格未核实` : "平台封面规格均已核实");
 
   const feishu = initialised ? open({ readonly: true }).prepare("SELECT COUNT(*) n FROM channel_binding WHERE channel='feishu'").get().n > 0 : false;
   add("channel_feishu", feishu, feishu ? "已配对" : "未配对", feishu ? null : "vk channel bind feishu");

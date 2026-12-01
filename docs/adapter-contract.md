@@ -37,10 +37,13 @@ interface PlatformAdapter {
 
 interface PublishInput {
   publishId: string;
+  covers?: Partial<Record<CoverRatio, string>>; // core 为这条平台稿选好的本地文件路径
   dryRun?: boolean;
   signal?: AbortSignal;                    // 内核到总时限时 abort；适配器据此关掉浏览器
   onStep?: (step: string) => void;         // 报「现在停在哪一步」，超时人话里要用
 }
+
+type CoverRatio = "3:4" | "4:3" | "9:16" | "16:9" | "1:1";
 
 interface Capabilities {
   publish: "api" | "web" | "cli" | "none";
@@ -50,7 +53,7 @@ interface Capabilities {
   //   必填数组，不写 null。[] = 发布时不能选（平台自己决定，如 B站先审后公开）
   //   非空 = 这些值可以在发布时指定
   draft: boolean;                          // 能否存平台草稿箱（决定 draft 模式是否可用）
-  cover?: boolean;                         // 发布时能否设置自定义封面（ACC-cover-05）
+  cover?: { slots: CoverRatio[] };         // 实际可设的封面比例，按优先级排序，[] 表示平台默认
   requiresQualification: boolean;          // 只有官方 API 路线为 true
   minScheduleLeadMs?: number;              // 平台对定时发布的最小提前量（B站 4h）
   maxFileSizeMb?: number;
@@ -60,7 +63,7 @@ interface Capabilities {
 }
 // 缺省规则（core/src/contract.mjs 的 normaliseCapabilities）：没写 publish/collect 时，
 // 有 publish() 就按 "web"，否则 "none"；draft 默认 false，visibility 默认 []，assetTypes 默认 null。
-// cover 默认 null（旧适配器未声明）。core 只在 cover 为 true 时展示这条稿会用的自定义封面。
+// cover 默认 null（旧适配器未声明）。旧声明 true 使用该内置平台已知的比例，false 等价于 slots: []。
 
 interface AccountHealth {
   state: "ok" | "expiring" | "expired" | "banned" | "manual";
@@ -85,6 +88,8 @@ interface Followup {
   verify?: "collection" | "captions" | "visibility";  // 有则系统自己核实（见 ARCHITECTURE §4.1）
 }
 ```
+
+core 按 `COVER_SPECS` 和适配器实际支持的比例挑封面。`PublishInput.covers` 有值时，适配器使用对应比例的路径。某比例缺失时使用平台默认。`COVER_SPECS` 中有但适配器尚未支持的比例会提示用户，例如 B 站已支持 4:3，16:9 暂时传不上去。
 
 **错误约定**：适配器只抛 `AdapterError(code, detail)`（`core/src/errors.mjs`），`code` 只能是
 `auth` / `platform_reject` / `quota` / `flaky_ui` / `asset_invalid` / `timeout` / `unknown` 之一。

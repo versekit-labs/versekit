@@ -5,6 +5,7 @@
 // lenient and the test is strict, a bad adapter ships and fails in front of a user instead of in CI.
 
 import { ASSET_KINDS } from "./asset-kind.mjs";
+import { COVER_RATIOS } from "../../relay/src/delivery-v1.mjs";
 
 export const CAPABILITY_VALUES = ["api", "web", "cli", "none"];
 export const VISIBILITIES = ["public", "private", "friends"];
@@ -100,7 +101,12 @@ export function validateAdapter(adapter, where = "adapter") {
   }
 
   const cover = adapter.capabilities?.cover;
-  if (cover !== undefined && typeof cover !== "boolean") fail(where, "capabilities.cover 只能是 true 或 false");
+  if (cover !== undefined && typeof cover !== "boolean") {
+    const slots = cover?.slots;
+    if (!Array.isArray(slots) || slots.some((slot) => !COVER_RATIOS.includes(slot)) || new Set(slots).size !== slots.length) {
+      fail(where, "capabilities.cover.slots 必须是没有重复的封面比例数组");
+    }
+  }
 
   if (caps.publish === "none" && caps.collect === "none") {
     fail(where, "publish 与 collect 都是 none，这个适配器没有意义");

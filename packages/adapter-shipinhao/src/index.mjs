@@ -16,6 +16,7 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath } from "../../driver-browser/src/index.mjs";
@@ -59,7 +60,7 @@ async function withEvidence(tab, accountId, tag, err) {
   return e;
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal, onStep, tab: injectedTab = null, fillOptions = {} } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, tab: injectedTab = null, fillOptions = {} } = {}) {
   if (typeof publishId !== "string" || !publishId.trim()) throw new AdapterError("unknown", "publishId 必须是非空字符串");
   const step = (label) => {
     try {
@@ -76,8 +77,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   // dryRun: true = 契约里的「发布前彩排」：只做本地校验，不开浏览器、不联网（check:contract 钉着这条）。
   // dryRun: "form" = 真的打开视频号助手把表单填完、读回、截图，停在「保存草稿」前一步，不保存任何东西。
-  const covers = coversOf(plan);
-  const target = { shortTitle: plan.shortTitle, description: plan.description, location: plan.location, aiMark: plan.aiMark, file, ...(covers ? { cover: plan.cover, covers } : {}) };
+  const covers = selectedCovers === undefined ? coversOf(plan) : { profile: selectedCovers["3:4"] ?? null, share: selectedCovers["4:3"] ?? null };
+  const target = { shortTitle: plan.shortTitle, description: plan.description, location: plan.location, aiMark: plan.aiMark, file, ...(covers?.profile || covers?.share ? { cover: selectedCovers === undefined ? plan.cover : covers.profile, covers } : {}) };
   if (dryRun === true) return { dryRun: true, target };
 
   const accountId = fillOptions.accountId ?? accountOf(publishId);
@@ -93,7 +94,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       tab = await openAccount({ accountId });
       await tab.goto(CREATE);
     }
-    const result = await fillDraft(tab, { ...plan, file, covers }, { step, dryRun: dryRun === "form", signal, ...fillOptions });
+    const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, { step, dryRun: dryRun === "form", signal, ...fillOptions });
     if (result.dryRun) {
       const shot = await capture(tab, accountId, "dry-run");
       return { dryRun: true, target, form: result.form, screenshot: shot, ...(result.notes.length ? { notes: result.notes } : {}) };
@@ -153,7 +154,7 @@ async function check(ctx = {}) {
 export default {
   platform: "shipinhao",
   capabilities: {
-    cover: true,
+    cover: { slots: BUILTIN_COVER_SLOTS.shipinhao },
     publish: "web",
     collect: "none",
     // 第一版只存草稿：人在手机上点发表。没有自动直接发表。

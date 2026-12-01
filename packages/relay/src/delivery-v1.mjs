@@ -9,6 +9,10 @@ const copy = { $ref: "#/$defs/copy" };
 
 export const DELIVERY_V1 = "hifabu.delivery/1";
 export const CUT_TARGETS = "cut-targets";
+export const CUT_COVERS = "cut-covers";
+export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS]);
+export const supportedDeliveryFeatures = (features) => DELIVERY_FEATURES.filter((key) => Array.isArray(features) && features.includes(key));
+export const COVER_RATIOS = Object.freeze(["3:4", "4:3", "9:16", "16:9", "1:1"]);
 const platformKeys = ["bilibili", "douyin", "shipinhao", "tiktok", "xiaohongshu", "youtube"];
 export const deliverySchema = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -30,6 +34,10 @@ export const deliverySchema = {
         title: label(200), language: label(32),
         platforms: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string", enum: platformKeys } },
         video: file, cover: file,
+        covers: {
+          ...object([], Object.fromEntries(COVER_RATIOS.map((ratio) => [ratio, file]))),
+          minProperties: 1, additionalProperties: false,
+        },
         copy: object([], { default: copy, bilibili: copy, douyin: copy, shipinhao: copy, tiktok: copy, xiaohongshu: copy, youtube: copy }),
       }),
     },
@@ -53,6 +61,8 @@ export const DELIVERY_UPGRADE = "请先更新发布机上的 Hifabu，再从制�
 export const isVersionedDelivery = (manifest) => manifest != null && Object.hasOwn(manifest, "schema");
 export const usesCutTargets = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
   manifest.cuts.some((cut) => cut && (Object.hasOwn(cut, "platforms") || Object.hasOwn(cut, "language")));
+export const usesCutCovers = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
+  manifest.cuts.some((cut) => cut && Object.hasOwn(cut, "covers"));
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const problem = (code, message, hint) => Object.assign(new Error(message), { code, hint });
 
@@ -80,13 +90,15 @@ export function assertNoLocalPaths(...values) {
   }
 }
 
-// The published schema uses only these validation keywords. Unknown object properties are allowed.
+// Unknown object properties are allowed unless the schema explicitly closes an object.
 function validate(value, rule, field) {
   if (rule.$ref) rule = deliverySchema.$defs[rule.$ref.slice("#/$defs/".length)];
   const invalid = () => { throw problem("invalid_manifest", "交付清单的 " + field + " 字段格式不正确。"); };
   switch (rule.type) {
     case "object":
       if (!isObject(value)) invalid();
+      if (rule.minProperties && Object.keys(value).length < rule.minProperties) invalid();
+      if (rule.additionalProperties === false && Object.keys(value).some((key) => !Object.hasOwn(rule.properties, key))) invalid();
       for (const key of rule.required ?? []) {
         if (!Object.hasOwn(value, key)) throw problem("invalid_manifest", "交付清单缺少 " + field + "." + key + "。");
       }
@@ -135,7 +147,8 @@ export function assertCutPlatforms(title, platforms, group, available) {
   }
 }
 
-export const deliveryFiles = (manifest) => manifest.cuts.flatMap(({ video, cover }) => cover ? [video, cover] : [video]);
+export const deliveryFiles = (manifest) => manifest.cuts.flatMap(({ video, cover, covers }) =>
+  [video, ...(cover ? [cover] : []), ...Object.values(covers ?? {})]);
 export const deliveryFileKey = ({ sha256, name }) => sha256.toLowerCase() + ":" + name;
 export const deliveryTitle = (manifest) => (isVersionedDelivery(manifest) ? manifest.work?.title : manifest?.title) ?? null;
 

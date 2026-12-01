@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
-import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets } from "../../relay/src/client.mjs";
+import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
-import { changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
+import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
+import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
@@ -30,7 +31,7 @@ function validateManifestForPush(manifest, clientName) {
             ? (path ? `${path}.${key}` : key)
             : path + "[" + JSON.stringify(key) + "]";
           if (Object.hasOwn(rule.properties, key)) checkFields(entry, rule.properties[key], field);
-          else unknown.push(field);
+          else if (rule.additionalProperties !== false) unknown.push(field);
         }
       }
     }
@@ -46,9 +47,10 @@ function validateManifestForPush(manifest, clientName) {
 /** v1 uses file identities on the wire. The work pipeline still takes cuts with local asset paths. */
 export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") {
   const { title, language = defaultLanguage } = manifest.work;
-  const cuts = manifest.cuts.map(({ title: cutTitle, language: cutLanguage, platforms, video, cover, copy }, i) => ({
+  const cuts = manifest.cuts.map(({ title: cutTitle, language: cutLanguage, platforms, video, cover, covers, copy }, i) => ({
     title: cutTitle ?? (manifest.cuts.length === 1 ? title : "成片 " + (i + 1)),
     ...(cover ? { cover: pathOf(cover) } : {}),
+    ...(covers ? { covers: Object.fromEntries(Object.entries(covers).map(([slot, file]) => [slot, pathOf(file)])) } : {}),
     copy: deliveryCopy(copy, platforms),
     versions: [{ language: cutLanguage ?? language, asset: pathOf(video),
       ...(platforms ? { meta: { deliveryPlatforms: platforms } } : {}) }],
@@ -78,30 +80,42 @@ async function previewPublishedChanges(cfg, workKey, manifest, checked, previewC
       return noPublishedPreview;
     }
     const oldPlan = checkWorkPlan(deliveryWorkPlan(prior, (file) => file.name), { deliveryV1: true, onCopyViolation() {} });
-    const oldCuts = new Map(oldPlan.plan.map((cut, i) => [cut.title, { ...cut, cover: prior.cuts[i].cover }]));
+    const oldCuts = new Map(oldPlan.plan.map((cut, i) => [cut.title, { ...cut, files: prior.cuts[i] }]));
     const published = new Map();
     const add = (cut, { platform, state }) => {
       if (!["published", "published_limited"].includes(state)) return;
       if (!published.has(cut)) published.set(cut, new Set());
-      published.get(cut).add(copyPlatformOf(platform));
+      published.get(cut).add(platform);
     };
     for (const draft of summary.kept ?? []) add(draft.cut, draft);
-    for (const cut of summary.cuts ?? []) for (const draft of cut.kept ?? []) add(cut.title, draft);
+    for (const cut of summary.cuts ?? []) {
+      for (const draft of cut.kept ?? []) {
+        if (![...(published.get(cut.title) ?? [])].some((platform) => copyPlatformOf(platform) === draft.platform)) add(cut.title, draft);
+      }
+    }
 
     const copyOf = (cut, platform) => {
       const versionMeta = cut.versions[0].meta;
-      return effectiveCopy({ overrides: { copy: versionMeta?.copy?.[platform] }, versionMeta, cutTitle: cut.title });
+      return effectiveCopy({ overrides: { copy: versionMeta?.copy?.[copyPlatformOf(platform)] }, versionMeta, cutTitle: cut.title });
     };
-    const coverIdentity = (cover) => cover?.sha256.toLowerCase() ?? null;
+    const coverIdentity = (files, platform) => {
+      const hash = (file) => file?.sha256.toLowerCase() ?? null;
+      const slots = BUILTIN_COVER_SLOTS[platform];
+      if (!slots) return [hash(files.cover)];
+      return slots.map((slot) => {
+        const maxBytes = COVER_SPECS[platform]?.details[slot]?.maxBytes ?? Infinity;
+        return hash([files.covers?.[slot], files.cover].find((file) => file && file.size <= maxBytes));
+      });
+    };
     const changes = [];
     for (const [i, cut] of checked.plan.entries()) {
       const oldCut = oldCuts.get(cut.title);
       if (!oldCut) continue;
       for (const platform of published.get(cut.title) ?? []) {
-        if (previewCuts[i].platforms && !previewCuts[i].platforms.includes(platform)) continue;
-        const before = { ...copyOf(oldCut, platform), cover: oldCut.cover };
-        const after = { ...copyOf(cut, platform), cover: manifest.cuts[i].cover };
-        const fields = changedPublishedFields(before, after, coverIdentity);
+        if (previewCuts[i].platforms && !previewCuts[i].platforms.includes(copyPlatformOf(platform))) continue;
+        const before = { ...copyOf(oldCut, platform), cover: coverIdentity(oldCut.files, platform) };
+        const after = { ...copyOf(cut, platform), cover: coverIdentity(manifest.cuts[i], platform) };
+        const fields = changedPublishedFields(before, after, JSON.stringify);
         if (fields.length) changes.push({ cut: cut.title, platform, fields, how: "manual", basis: `按上次交付 ${previous.id} 的回报` });
       }
     }
@@ -129,8 +143,8 @@ export function formatWorkPush(data) {
     for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在中转" : "需上传"}`);
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
   } else if (data.warning) lines.push(data.warning.message);
-  for (const { cut, reason, nextStep } of data.problems ?? []) {
-    lines.push(`  ${cut ? cut + "：" : ""}${reason}。${nextStep}后才能确认。`);
+  for (const { cut, reason, nextStep, blocksConfirm } of data.problems ?? []) {
+    lines.push(`  ${cut ? cut + "：" : ""}${reason}。${blocksConfirm === false ? "" : `${nextStep}后才能确认。`}`);
   }
   for (const warning of data.warnings ?? []) {
     if (warning.blocksConfirm) continue; // Account warnings also appear in problems.
@@ -263,9 +277,10 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         if (!rejected.some((r) => r.platform === violation.platform && r.cut === violation.cut && r.reason === violation.reason)) rejected.push(violation);
       } : undefined;
       const checked = checkWorkPlan(plan, { onCopyViolation, deliveryV1 });
-      const covers = [...new Set(cuts.flatMap((c) => [c.cover, ...c.versions.map((v) => v.cover)]).filter(Boolean))];
+      const covers = [...new Set(cuts.flatMap((c) => [c.cover, ...(deliveryV1 ? Object.values(c.covers ?? {}) : []), ...c.versions.map((v) => v.cover)]).filter(Boolean))];
       const missingCovers = covers.filter((a) => !existsSync(a) || !statSync(a).isFile());
       if (missingCovers.length) fail(`找不到封面图片：${missingCovers.join("、")}（路径相对清单所在目录）`);
+      if (deliveryV1) checkCoverRatios(cuts);
       const assets = [...new Set(cuts.flatMap((c) => c.versions.map((v) => v.asset)))];
       const missing = assets.filter((a) => !existsSync(a));
       if (missing.length) fail(`找不到成片：${missing.join("、")}（路径相对清单所在目录）`);
@@ -292,8 +307,9 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const unique = uniqueBlobs(files);
       const warnings = [];
       const explicit = usesCutTargets(raw);
+      const multiCover = usesCutCovers(raw);
       // Preserve the old snapshot lookup for ordinary v1 deliveries.
-      let target = deliveryV1 && !explicit && (dryRun || !uploadQueue?.background)
+      let target = deliveryV1 && !explicit && !multiCover && (dryRun || !uploadQueue?.background)
         ? await getDeliveryTargetGroup(cfg, groupName).catch((err) => {
           if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
           throw err;
@@ -301,12 +317,16 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       // Background registration should stay responsive when the relay is slow.
       const probe = { ...cfg, signal: !explicit && !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
       const details = await ping({ ...probe, details: true }).catch((err) => {
-        if (explicit || (dryRun && !err.retryable)) throw err;
+        if (explicit || multiCover || (dryRun && !err.retryable)) throw err;
         warnings.push({ code: err.code, message: `${err.message}。按所有文件都需要上传估算。` });
         return null;
       });
       if (explicit) target = await checkCutTargets(cfg, raw, details);
-      if (deliveryV1 && details && (explicit || dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
+      else if (multiCover) {
+        checkDeliveryFeatures(raw, details);
+        target = await getDeliveryTargetGroup(cfg, groupName);
+      }
+      if (deliveryV1 && details && (explicit || multiCover || dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
       // 旧清单和后台交付也尽量用快照判去向，预检本身不阻断已有的交付路径。
       const copyTarget = target ?? (details && (!deliveryV1 || (!explicit && !dryRun && uploadQueue?.background))
         ? await getDeliveryTargetGroup(probe, groupName).catch(() => null)
@@ -326,6 +346,14 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           }
           const warning = copyFallbackWarning(entries, platform);
           if (warning) copyWarnings.push({ ...context, ...warning });
+        }
+        const coverPlatforms = new Set((copyTarget?.accounts ?? [])
+          .filter(({ platform }) => !deliveryPlatforms || deliveryPlatforms.includes(copyPlatformOf(platform)))
+          .map(({ platform, backend }) => backend ?? platform));
+        for (const platform of coverPlatforms) {
+          for (const { message, ...issue } of selectCovers({ platform, meta: version.meta }).problems) {
+            problems.push({ ...context, platform, ...issue, reason: message });
+          }
         }
         const platforms = deliveryPlatforms ?? targetPlatforms;
         if (dryRun) {
