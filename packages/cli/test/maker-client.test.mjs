@@ -677,6 +677,12 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   const preview = JSON.parse(previewMaker.stdout);
   assert.equal(preview.dryRun, true);
   assert.deepEqual(preview.rejected.map(({ platform }) => platform), ["xiaohongshu"]);
+  assert.equal(preview.publishedChangedPreview, null);
+  assert.match(preview.publishedChangedPreviewNote, /找不到上次交付记录.*以正式回报为准/);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.confirmBlocked, 1);
+  assert.deepEqual(preview.problems.map(({ code, field, blocksConfirm }) => ({ code, field, blocksConfirm })),
+    [{ code: "copy_too_long", field: "title", blocksConfirm: true }]);
   assert.deepEqual(await pull(), []);
   assert.throws(() => statSync(join(dataDir, "queue")), { code: "ENOENT" }, "预览没有登记上传");
   evidence("FULL DRY RUN\n" + previewFull.stdout + "MAKER DRY RUN\n" + previewMaker.stdout + "MATCH: byte-for-byte (no fields excluded)");
@@ -752,6 +758,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.deepEqual(targeted.cuts, [{ title: "英文横屏", language: "en", platforms: ["youtube"] }]);
     assert.deepEqual(targeted.rejected, []);
     assert.deepEqual(targeted.warnings, []);
+    assert.equal(targeted.confirmBlocked, 0);
     delete doc.cuts[0].platforms;
     write();
     const groupWide = await previews();
@@ -759,6 +766,9 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.deepEqual(groupWide.warnings.map(({ code, platform, account }) => ({ code, platform, account })),
       [{ code: "account_needs_login", platform: "xiaohongshu", account: "短片账号" }]);
     assert.match(groupWide.warnings[0].message, /稿子会照常生成.*重新登录/);
+    assert.equal(groupWide.confirmBlocked, 2);
+    assert.deepEqual(groupWide.problems.map(({ code, blocksConfirm }) => [code, blocksConfirm]),
+      [["copy_too_long", true], ["account_needs_login", true]]);
     doc.cuts[0].platforms = ["bilibili"];
     write();
     await rejects("platform_not_in_group", /英文横屏.*bilibili.*xiaohongshu.*youtube/);
@@ -889,21 +899,86 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.deepEqual(problems.map(({ code, cut, platform, field, matches }) => ({ code, cut, platform, field, matches })), [{
       code: "copy_has_link", cut: "小红书版", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"],
     }]);
-    assert.match(problems[0].reason, /小红书.*正文.*assurelane\.ai/);
+    assert.match(problems[0].reason, /^小红书不能放链接，只有 YouTube 可以.*正文.*assurelane\.ai/);
+    assert.equal(problems[0].blocksConfirm, true);
+    assert.equal(preview.confirmBlocked, 1);
     assert.deepEqual(warnings.map(({ code, cut, platform, fields, bodyPreview }) => ({ code, cut, platform, fields, bodyPreview })), [{
       code: "copy_fallback", cut: "小红书版", platform: "xiaohongshu", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
     }]);
+    assert.equal(warnings[0].blocksConfirm, false);
     const human = (await runMaker(...args, "--dry-run", "--human")).stdout;
+    assert.match(human, /^能交，但有 1 条到了发布机也确认不了，先改再交更省事。/);
+    assert.doesNotMatch(human, /官网/);
     assert.match(human, /删掉链接后才能确认/);
     assert.match(human, /通用正文前 30 字/);
 
     for (const run of [runFull, runMaker]) {
       const submitted = JSON.parse((await run(...args, "--json")).stdout);
+      assert.equal(submitted.ok, true);
+      assert.equal(submitted.confirmBlocked, 1);
+      assert.match(submitted.message, /^能交，但有 1 条到了发布机也确认不了，先改再交更省事。/);
       assert.deepEqual(submitted.problems, problems);
       assert.deepEqual(submitted.warnings, warnings);
       const queued = await eventually(async () => (await pullTargeted()).find(({ id }) => id === submitted.id));
       assert.equal(queued.manifest.cuts[1].copy.default.body, body, "检测只报告原文");
     }
+  });
+
+  await t.test("ACC-edit-11: both CLIs preview published changes from the latest ingested delivery of the same work", async () => {
+    const doc = JSON.parse(readFileSync(manifest, "utf8"));
+    doc.work.key = "offline/preview-history";
+    const { video } = doc.cuts[0];
+    const cover = Buffer.from("published preview cover");
+    writeFileSync(join(directory, "published.png"), cover);
+    writeFileSync(join(directory, "renamed.png"), cover);
+    doc.cuts = [
+      { title: "中文竖屏", video, copy: { default: { body: "通用旧正文" }, xiaohongshu: { title: "专属标题" } } },
+      { title: "英文横屏", video, cover: { name: "published.png", sha256: hash(cover), size: cover.length } },
+      { title: "没发的草稿", video, copy: { default: { body: "原文" } } },
+    ];
+    const path = join(directory, "published-preview.json");
+    const args = ["work", "push", path];
+    const write = () => writeFileSync(path, JSON.stringify(doc));
+    const submit = async (summary) => {
+      write();
+      const { id } = JSON.parse((await runMaker(...args, "--json")).stdout);
+      await eventually(async () => (await pull()).find((row) => row.id === id));
+      if (summary) await reportState({ url, token: executor.machineToken, id, state: "ingested", summary });
+      return id;
+    };
+    const preview = async () => {
+      write();
+      const command = [...args, "--dry-run", "--json"];
+      const [full, plugin] = await Promise.all([runFull(...command), runMaker(...command)]);
+      assert.equal(plugin.stdout, full.stdout);
+      return JSON.parse(plugin.stdout);
+    };
+    const kept = [
+      { cut: "中文竖屏", platform: "xiaohongshu", state: "published" },
+      { cut: "没发的草稿", platform: "xiaohongshu", state: "queued" },
+    ];
+    await submit({ kept: [] });
+    const id = await submit({
+      kept,
+      cuts: [{ title: "英文横屏", kept: [{ platform: "xiaohongshu", state: "published_limited" }] }],
+    });
+    await submit();
+    doc.work.key = "offline/unrelated";
+    await submit({ kept: [] });
+    doc.work.key = "offline/preview-history";
+
+    assert.deepEqual((await preview()).publishedChangedPreview, []);
+    doc.cuts[0].copy.xiaohongshu.body = "小红书新正文";
+    doc.cuts[1].cover.name = "renamed.png";
+    doc.cuts[2].copy.default.body = "草稿正文改了";
+    const basis = `按上次交付 ${id} 的回报`;
+    const bodyChange = { cut: "中文竖屏", platform: "xiaohongshu", fields: ["body"], how: "manual", basis };
+    const changed = await preview();
+    assert.deepEqual(changed.publishedChangedPreview, [bodyChange]);
+    assert.match(changed.publishedChangedPreviewNote, /我已在平台上改好.*别的制作机.*以正式回报/);
+    delete doc.cuts[1].cover;
+    assert.deepEqual((await preview()).publishedChangedPreview,
+      [bodyChange, { ...bodyChange, cut: "英文横屏", fields: ["cover"] }]);
   });
 
   const envData = join(directory, "env-maker");

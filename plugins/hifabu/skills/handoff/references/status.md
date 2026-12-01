@@ -15,7 +15,7 @@
 
 有 `summary.publishedChanged` 时，原样转述 `message` 里关于已发稿的句子，逐条展示返回的成片、平台、账号、改动字段、处理方式和作品链接（如有）。`how: "manual"` 表示要到对应平台手动编辑。
 
-交付登记的 `problems`、`warnings` 和发布机回报的 `summary.problems`、`summary.warnings` 也要报告。遇到 `copy_has_link` 或 `copy_fallback`，按 [copy.md](copy.md) 处理。同一份正文预览时已经确认过，查询进度时沿用该确认。
+交付登记的 `problems`、`warnings` 和发布机回报的 `summary.problems`、`summary.warnings` 也要报告。`confirmBlocked` 大于 0 时先转述 `message` 的首句，再说明哪些问题带 `blocksConfirm: true`。遇到 `copy_has_link` 或 `copy_fallback`，按 [copy.md](copy.md) 处理。同一份正文预览时已经确认过，查询进度时沿用该确认。
 
 `summary.cuts[]` 有 `pending` 时，按 `platforms` 说明这支要发的平台，按 `pending` 说明哪些还等确认。`platforms` 有去向、`pending` 为空，且这些平台的稿在 `kept`（逐支回报或 `summary.kept`）里确实已确认或发出时，说「这支要发的平台都已经确认或发出了」。有跳过、取消或未生成的稿时，按回报说明实际情况。旧回报没有 `pending` 时，沿用 `summary.drafts` 和原有状态说明。
 

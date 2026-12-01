@@ -168,19 +168,25 @@ window.VKPanel = function createPanel(state) {
       ? `<div class="tags">${p.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join("")}</div>`
       : '<div class="bd"><span class="none">没有话题</span></div>'}</div>${detCover(p)}</div>`;
   const isOpen = (id) => Boolean(state.opened?.has(id));
+  const isCopyBlocker = (b) => b.code === "copy_has_link" || b.code === "copy_too_long";
   /** 一条平台稿的问题和动作：文案超限「改短」打开这个平台的编辑；账号问题到系统页的账号（ACC-confirm-fb-05）。 */
-  const blockerHtml = (p) => (p.blockers ?? []).map((b) => {
-    const text = `<span class="why">${esc(b.message)}</span>`;
-    if (b.code === "copy_has_link") {
-      return `${text} <button class="link" type="button" data-ed="fix-link" data-arg="${esc(p.id)}" data-field="${esc(b.field)}">改</button>`;
-    }
-    if (b.code === "copy_too_long") {
-      return p.platform === "tiktok-api" ? `${text} <span class="sub">在下面的说明里改短</span>`
-        : `${text} <button class="link" type="button" data-ed="fix" data-arg="${esc(p.id)}" data-field="${esc(b.field ?? "title")}">${esc(b.nextStep)}</button>`;
-    }
-    if (b.accountId && b.code !== "account_banned") return `${text} <a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(b.accountId)}">${esc(b.nextStep)}</a>`;
-    return `${text} <span class="sub">${esc(b.nextStep)}</span>`;
-  }).join(" · ");
+  const blockerHtml = (p) => {
+    const blockers = p.blockers ?? [];
+    const firstCopyBlocker = blockers.find(isCopyBlocker);
+    return blockers.map((b) => {
+      const text = `<span class="why">${esc(b.message)}</span>`;
+      if (p.platform !== "tiktok-api" && isCopyBlocker(b) && b !== firstCopyBlocker) return text;
+      if (b.code === "copy_has_link") {
+        return `${text} <button class="link" type="button" data-ed="fix-link" data-arg="${esc(p.id)}" data-field="${esc(b.field)}">改</button>`;
+      }
+      if (b.code === "copy_too_long") {
+        return p.platform === "tiktok-api" ? `${text} <span class="sub">在下面的说明里改短</span>`
+          : `${text} <button class="link" type="button" data-ed="fix" data-arg="${esc(p.id)}" data-field="${esc(b.field ?? "title")}">${esc(b.nextStep)}</button>`;
+      }
+      if (b.accountId && b.code !== "account_banned") return `${text} <a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(b.accountId)}">${esc(b.nextStep)}</a>`;
+      return `${text} <span class="sub">${esc(b.nextStep)}</span>`;
+    }).join(" · ");
+  };
 
   /**
    * 点了现在发却被平台规则挡住：时间格写「现在发不了：」加原因，后面跟「按这个时间发」。
@@ -306,11 +312,12 @@ window.VKPanel = function createPanel(state) {
   const skipButton = (p, label = "不发") => `<button class="link" type="button" data-skip-pub="${esc(p.id)}">${label}</button>`;
   const skippedRow = (p) => `<span class="sub">不发 · <button class="link" type="button" data-unskip-pub="${esc(p.id)}">恢复</button></span>`;
   const duplicateNotes = (p) => (p.notes ?? []).filter((n) => n.code === "duplicate_pending");
-  const duplicateHint = (p) => duplicateNotes(p).map((n) =>
-    `<div class="sub" style="grid-column:1/-1;overflow-wrap:anywhere">${esc(n.message)} ${skipButton(p, "这条不发")}</div>`).join("");
+  const duplicateHint = (p, hasCopyFix = false) => duplicateNotes(p).map((n) =>
+    `<div class="sub" style="grid-column:1/-1;overflow-wrap:anywhere">${esc(n.message)}${hasCopyFix ? "" : " " + skipButton(p, "这条不发")}</div>`).join("");
 
-  function rowState(p) {
+  function rowState(p, hasCopyFix) {
     if (isEditable(p)) {
+      if (hasCopyFix) return `<span>${skipButton(p)}</span>`;
       const edit = `<button class="link" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(pfName(p.platform))}的内容或时间">改</button>`;
       return p.state === "pending_confirm" ? `<span>${edit} ${skipButton(p)}</span>` : edit;
     }
@@ -674,7 +681,7 @@ window.VKPanel = function createPanel(state) {
       const e2 = state.ed;
       const entry = e2?.pubs.get(d.arg);
       if (entry && entry.own[f] == null) {
-        const value = fixLink ? (f === "tags" ? tagStr(entry.p.tags) : entry.p[f]) : e2.common[entry.p.versionId]?.[f];
+        const value = f === "tags" ? tagStr(entry.p.tags) : entry.p[f];
         entry.own[f] = value ?? "";
       }
       redraw();
@@ -826,6 +833,7 @@ window.VKPanel = function createPanel(state) {
       const stopped = pausedPf.has(p.platform) && ["pending_confirm", "queued"].includes(p.state);
       const tm = stopped ? "暂停中" : nowCol ? "现在发" : w.text;
       const probs = p.state === "pending_confirm" && blocked(p);
+      const hasCopyFix = probs && p.blockers.some(isCopyBlocker);
       // 带问题的行：时间格换成问题和动作，不再显示时间（ACC-confirm-fb-05）。
       const timeCell = probs
         ? `<span class="tm pbk" role="alert">${blockerHtml(p)}</span>`
@@ -835,7 +843,7 @@ window.VKPanel = function createPanel(state) {
       return `<div class="prow ${p.state === "skipped" ? "off" : ""} ${bad || probs || nowBlocked(p) ? "bad" : ""}">${pfBadge(p.platform, bad || probs || nowBlocked(p) ? "err" : ["published", "published_limited"].includes(p.state) ? "" : "off")}` +
         `<span class="nm">${esc(name)}</span>` +
         `<button class="ti tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}" title="${esc(p.title)}">${esc(p.title)}${late}</button>` +
-        `${timeCell}${rowState(p)}${duplicateHint(p)}${isOpen(p.id) ? detHtml(p) : ""}</div>`;
+        `${timeCell}${rowState(p, hasCopyFix)}${duplicateHint(p, hasCopyFix)}${isOpen(p.id) ? detHtml(p) : ""}</div>`;
     }).join("");
     // 没生成平台稿的账号各占一行，灰一档；入库时没生成的带「补上」（ACC-confirm-fb-04）。
     const missRows = (cut.missing ?? []).map((m) =>
@@ -847,12 +855,9 @@ window.VKPanel = function createPanel(state) {
 
     const stoppedBatch = pausedOf([...batch, ...solo.filter((p) => p.state === "pending_confirm")]);
     const stopNote = stoppedBatch.length ? `${[...new Set(stoppedBatch.map((p) => pfName(p.platform)))].join("、")}的出口位置变了，先暂停发布：确认后会等位置处理完再发。` : "";
-    // 底栏条数只算能确认的；有被排除的，按钮上方写是哪个平台、还差什么。没有问题时不加任何说明（ACC-confirm-fb-06）。
+    // 底栏条数只算能确认的。被排除的平台只在这里汇总，具体原因留在行上。
     const heldBack = [...blockedBatchOf(cut), ...solo.filter((p) => p.state === "pending_confirm" && blocked(p))];
-    const heldNote = heldBack.length ? heldBack.map((p) => {
-      const b = p.blockers[0];
-      return b.code === "copy_too_long" ? `${pfName(p.platform)}还要${b.field === "title" ? "改短标题" : b.field === "tags" ? "改话题" : "改短正文"}，改好后再确认` : `${b.message}，${b.nextStep}后再确认`;
-    }).join("；") : "";
+    const heldNote = heldBack.length ? `有 ${heldBack.length} 条要先改才能发：${[...new Set(heldBack.map((p) => pfName(p.platform)))].join("、")}` : "";
     const repeated = [...new Set(pending(cut).filter((p) => duplicateNotes(p).length).map((p) => pfName(p.platform)))];
     const repeats = repeated.length ? `<span class="hint" role="status">${repeated.map((name) => `${esc(name)}会发两条同一个作品`).join("。")}</span>` : "";
     // 底栏：这支先不发（链接）、按时间发（次按钮）、现在发这 N 条（主按钮）。一条时不带条数（ACC-confirm-fb-07）。

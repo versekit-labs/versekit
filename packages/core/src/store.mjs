@@ -11,10 +11,10 @@ import { queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
-import { checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, requireString } from "./plan-rules.mjs";
+import { asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 
-export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
+export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
 export const PUBLISH_MODES = ["auto", "draft", "notify", "manual"];
 export const PUBLISH_VISIBILITIES = ["public", "private", "friends", "private_then_public"];
@@ -741,48 +741,6 @@ export function deriveStatus(publishStates) {
   return { key, label: WORK_STATUS_LABEL[key] };
 }
 
-const asObject = (json) => {
-  if (!json) return {};
-  try {
-    const parsed = JSON.parse(json);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-};
-
-const nonEmpty = (value) => (typeof value === "string" && value.trim() ? value : null);
-
-const textList = (v) => (Array.isArray(v) ? v.filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim()) : null);
-
-/**
- * 一条平台稿「现在点确认，实际会发出去」的标题、正文、话题（ACC-v2-plan-03 / ACC-v2-copy-03）。
- *
- * 通用文案存在语言版本上（meta.copy.default），平台稿只存「单独写的」字段，逐字段覆盖（ACC-v3-edit-01）。
- * 取值链：人改过的（overrides 顶层的 title/body/tags）> 入库时给这个平台单独写的（overrides.copy）>
- * 语言版本的通用文案（meta.copy.default）> 语言版本 meta > 作品 meta（旧的 publish.create 把正文/话题放在这里）>
- * 成片标题 > 作品标题。正文、话题没有就是空，不编造。生效文案只在这一处算，发布、卡片、页面都读它。
- * 平台自己的限制仍在适配器里判；这里给的是页面、卡片、适配器共用的那一个值。
- */
-export function effectiveCopy({ overrides, versionMeta, workMeta, cutTitle = null, workTitle = null }) {
-  const ov = asObject(overrides);
-  if (ov.relayPublishedV1) {
-    const { title, body, tags } = ov.relayPublishedV1;
-    return { title, body, tags };
-  }
-  const oc = ov.copy && typeof ov.copy === "object" ? ov.copy : {};
-  const vm = asObject(versionMeta);
-  const vd = vm.copy && typeof vm.copy.default === "object" && vm.copy.default ? vm.copy.default : {};
-  const wm = asObject(workMeta);
-  const pick = (...vals) => vals.find((v) => nonEmpty(v)) ?? null;
-  return {
-    title: pick(ov.title, oc.title, vd.title, vm.title, wm.title, cutTitle, workTitle) ?? "",
-    // 人亲手清空的正文（空字符串）也算数：不回退到入库时写的正文。
-    body: typeof ov.body === "string" ? ov.body : pick(ov.body, ov.desc, oc.body, vd.body, vm.body, vm.description, wm.body, wm.description) ?? "",
-    tags: textList(ov.tags) ?? textList(oc.tags) ?? textList(vd.tags) ?? textList(vm.tags) ?? textList(wm.tags) ?? [],
-  };
-}
-
 /** 这条平台稿哪些字段是「单独写的」（不跟通用）：页面据此标「跟通用」或「单独写的」。 */
 export function ownCopyFields(overrides) {
   const ov = asObject(overrides);
@@ -880,24 +838,17 @@ function refreshPublishedEdit(conn, row, latest, deliveryId, now, inDelivery) {
   const before = stored ?? publishedSnapshot(conn, row);
   // Preserve the old effective copy before updating shared metadata, including for legacy deliveries.
   overrides.relayPublishedV1 = before;
-  const fields = [];
+  let fields = [];
   if (inDelivery) {
     const versionMeta = latest.versionMeta;
     const platformCopy = versionMeta?.copy?.[copyPlatformOf(row.platform)];
     const copy = effectiveCopy({ ...latest, versionMeta: JSON.stringify(versionMeta), overrides: JSON.stringify({ copy: platformCopy }) });
     const after = { ...copy, cover: versionMeta?.cover ?? null };
-    const changes = {};
-    for (const field of Object.keys(PUBLISHED_EDIT_FIELDS)) {
-      const previous = field === "cover" ? coverIdentity(before.cover) : JSON.stringify(before[field]);
-      const next = field === "cover" ? coverIdentity(after.cover) : JSON.stringify(after[field]);
-      if (previous !== next) {
-        fields.push(field);
-        changes[field] = after[field];
-      }
-    }
+    fields = changedPublishedFields(before, after, coverIdentity);
     const priorEdit = overrides.pendingEdit;
     delete overrides.pendingEdit;
     if (fields.length) {
+      const changes = Object.fromEntries(fields.map((field) => [field, after[field]]));
       overrides.pendingEdit = { ...changes, at: priorEdit?.deliveryId === deliveryId ? priorEdit.at : now, deliveryId };
     }
   }
@@ -1731,11 +1682,11 @@ export function missingPlatformSettings(row) {
 export function blockersFor({ platform, accountId = null, accountState, lastOkAt = null, copy, overrides }) {
   const name = platformName(platform);
   const out = copyBlockers(platform, copy, overrides);
-  if (accountState === "banned") out.push({ code: "account_banned", message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
+  if (accountState === "banned") out.push({ code: "account_banned", blocksConfirm: true, message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
   else if (accountState === "expired") {
     // 退出登录和从没登录过都会清掉 last_ok_at：这种叫「还没登录」，登录过又掉线的叫「登录过期」。
-    if (lastOkAt == null) out.push({ code: "account_logged_out", message: `${name}账号还没登录`, nextStep: "去登录", accountId });
-    else out.push({ code: "account_expired", message: `${name}登录过期了`, nextStep: "重新登录", accountId });
+    if (lastOkAt == null) out.push({ code: "account_logged_out", blocksConfirm: true, message: `${name}账号还没登录`, nextStep: "去登录", accountId });
+    else out.push({ code: "account_expired", blocksConfirm: true, message: `${name}登录过期了`, nextStep: "重新登录", accountId });
   }
   return out;
 }

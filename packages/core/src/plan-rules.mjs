@@ -115,8 +115,8 @@ export function copyLinkBlockers(platform, copy) {
     const matches = [...new Set(values.flatMap((value) => String(value ?? "").match(LINK_TEXT) ?? []).map(trimLink))];
     if (!matches.length) continue;
     out.push({
-      code: "copy_has_link", field, matches,
-      message: `${label}的${LINK_FIELDS[field]}里有链接（${matches.join("、")}），只有 YouTube 和官网可以放链接`,
+      code: "copy_has_link", field, matches, blocksConfirm: true,
+      message: `${label}不能放链接，只有 YouTube 可以（${LINK_FIELDS[field]}：${matches.join("、")}）`,
       nextStep: "删掉链接",
     });
   }
@@ -134,7 +134,7 @@ export function copyFallbackWarning(copy, platform) {
   const bodyPreview = fields.includes("body") ? [...fallback.body].slice(0, 30).join("") : null;
   const preview = bodyPreview ? `（通用正文前 30 字：${bodyPreview}）` : "";
   return {
-    code: "copy_fallback", platform, fields, ...(bodyPreview ? { bodyPreview } : {}),
+    code: "copy_fallback", platform, fields, blocksConfirm: false, ...(bodyPreview ? { bodyPreview } : {}),
     message: `${copyLabel(platform)}的${fields.map((field) => COPY_FIELDS[field]).join("、")}用了通用文案${preview}`,
   };
 }
@@ -230,3 +230,56 @@ const mergeCopy = (base, over) => {
 
 /** 这个平台、这份文案表里该用哪一条：逐字段，平台专属盖住默认。 */
 export const copyFor = (copy, platform) => ({ ...(copy?.default ?? {}), ...(copy?.[copyPlatformOf(platform)] ?? {}) });
+
+export const asObject = (json) => {
+  if (!json) return {};
+  if (typeof json === "object") return json;
+  try {
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+
+export const nonEmpty = (value) => (typeof value === "string" && value.trim() ? value : null);
+
+export const textList = (v) => (Array.isArray(v) ? v.filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim()) : null);
+
+/**
+ * 一条平台稿「现在点确认，实际会发出去」的标题、正文、话题（ACC-v2-plan-03 / ACC-v2-copy-03）。
+ *
+ * 通用文案存在语言版本上（meta.copy.default），平台稿只存「单独写的」字段，逐字段覆盖（ACC-v3-edit-01）。
+ * 取值链：人改过的（overrides 顶层的 title/body/tags）> 入库时给这个平台单独写的（overrides.copy）>
+ * 语言版本的通用文案（meta.copy.default）> 语言版本 meta > 作品 meta（旧的 publish.create 把正文/话题放在这里）>
+ * 成片标题 > 作品标题。正文、话题没有就是空，不编造。生效文案只在这一处算，发布、卡片、页面都读它。
+ * 平台自己的限制仍在适配器里判；这里给的是页面、卡片、适配器共用的那一个值。
+ */
+export function effectiveCopy({ overrides, versionMeta, workMeta, cutTitle = null, workTitle = null }) {
+  const ov = asObject(overrides);
+  if (ov.relayPublishedV1) {
+    const { title, body, tags } = ov.relayPublishedV1;
+    return { title, body, tags };
+  }
+  const oc = ov.copy && typeof ov.copy === "object" ? ov.copy : {};
+  const vm = asObject(versionMeta);
+  const vd = vm.copy && typeof vm.copy.default === "object" && vm.copy.default ? vm.copy.default : {};
+  const wm = asObject(workMeta);
+  const pick = (...vals) => vals.find((v) => nonEmpty(v)) ?? null;
+  return {
+    title: pick(ov.title, oc.title, vd.title, vm.title, wm.title, cutTitle, workTitle) ?? "",
+    // 人亲手清空的正文（空字符串）也算数：不回退到入库时写的正文。
+    body: typeof ov.body === "string" ? ov.body : pick(ov.body, ov.desc, oc.body, vd.body, vm.body, vm.description, wm.body, wm.description) ?? "",
+    tags: textList(ov.tags) ?? textList(oc.tags) ?? textList(vd.tags) ?? textList(vm.tags) ?? textList(wm.tags) ?? [],
+  };
+}
+
+/** 文案逐字段比较，封面由调用方解析为文件身份。 */
+export function changedPublishedFields(before, after, coverIdentity) {
+  return Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => field === "cover"
+    ? coverIdentity(before.cover) !== coverIdentity(after.cover)
+    : JSON.stringify(before[field]) !== JSON.stringify(after[field]));
+}
+
+export const confirmBlockMessage = (count) => count > 0
+  ? `能交，但有 ${count} 条到了发布机也确认不了，先改再交更省事。` : "";
