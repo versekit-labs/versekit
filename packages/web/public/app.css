@@ -379,5 +379,10 @@ video.cv{pointer-events:none}
 .cvbad{color:var(--bad);overflow-wrap:anywhere}
 .cvdet{display:flex;gap:8px;align-items:center}
 .cvdet img{height:64px;width:auto;max-width:120px;object-fit:contain;border:1px solid var(--line);border-radius:4px}
+.cvmulti{flex-direction:column}
+.cvfigs{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+.cvfig{margin:0;display:grid;gap:4px;justify-items:start}
+.cvfig figcaption{font-size:12px;color:var(--ink2)}
+.cvlist{display:grid;gap:6px}
 [data-cover-overlay]{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
 [data-cover-overlay] img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px}

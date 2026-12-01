@@ -159,9 +159,17 @@ window.VKPanel = function createPanel(state) {
   // 正文与话题：展开看；为空就明说「没有正文」「没有话题」，不阻止确认（ACC-v2-copy-04）。
   // 状态词与 docs/design/app.js 的 detHtml / editFields 逐句一致。
   const COVER_SRC = { platform: "单独的一张", version: "跟成片", platform_default: "平台默认" };
-  const detCover = (p) => !p.cover ? "" :
+  const detCover = (p) => {
+    // 一支成片有多张封面时，每个 slot 一项（ACC-covers-07）；老服务只给 cover 就按一张写。
+    if (Array.isArray(p.covers) && p.covers.length) {
+      const items = p.covers.map((c) => `<div class="cvdet" data-cover-slot="${esc(c.slot)}">${c.url ? `<img src="${esc(c.url)}" alt="${esc(pfName(p.platform))}的 ${esc(c.slot)} 封面" height="64">` : ""}` +
+        `<span class="cvsrc">${esc(c.slot)} · ${COVER_SRC[c.source] ?? "平台默认"}${c.reason ? ` · ${esc(c.reason)}` : ""}</span></div>`).join("");
+      return `<div class="dl"><span class="k">封面</span><div class="bd cvlist">${items}</div></div>`;
+    }
+    return !p.cover ? "" :
     `<div class="dl"><span class="k">封面</span><div class="bd cvdet">${p.cover.url ? `<img src="${esc(p.cover.url)}" alt="${esc(pfName(p.platform))}的封面" height="64">` : ""}` +
     `<span class="cvsrc">${COVER_SRC[p.cover.source] ?? "平台默认"}${p.cover.source === "platform_default" && p.cover.reason ? ` · ${esc(p.cover.reason)}` : ""}</span></div></div>`;
+  };
   const detHtml = (p) =>
     `<div class="pdet"><div class="dl"><span class="k">正文</span><div class="bd">${p.body ? esc(p.body) : '<span class="none">没有正文</span>'}</div></div>` +
     `<div class="dl"><span class="k">话题</span>${(p.tags ?? []).length
@@ -269,9 +277,37 @@ window.VKPanel = function createPanel(state) {
   const coverName = (p) => (p.platform === "tiktok-api" ? "TikTok 官方接口" : pfName(p.platform));
   const names = (list) => [...new Set(list.map(coverName))].join("、");
 
+  // 多张封面：按（比例，文件）去重并排放，每张下面写比例和用它的平台；设不上的 slot 写在说明里（ACC-covers-07）。
+  function coversRow(cut, live) {
+    const groups = new Map();
+    const notes = [];
+    for (const p of live) {
+      for (const c of p.covers) {
+        if (c.url) {
+          const key = c.source === "platform" ? c.url : c.slot;
+          const g = groups.get(key) ?? { slot: c.slot, url: c.url, plats: [] };
+          g.plats.push(p); groups.set(key, g);
+        }
+        if (c.reason && !notes.includes(c.reason)) notes.push(c.reason);
+      }
+    }
+    const thumbs = [...groups.values()].map((g) =>
+      `<figure class="cvfig" data-cover-slot="${esc(g.slot)}"><button class="cvthumb" type="button" data-cover-big="${esc(g.url)}" aria-label="看 ${esc(g.slot)} 封面大图"><img src="${esc(g.url)}" alt="${esc(g.slot)} 封面" height="96"></button>` +
+      `<figcaption>${esc(g.slot)} · ${esc(names(g.plats))}</figcaption></figure>`).join("");
+    const v = chosenVersion(cut);
+    const first = thumbs ? "" : v ? `<span class="cvthumb frame"><video src="${esc(VK.media(v.id))}#t=0.1" muted playsinline preload="metadata" tabindex="-1" aria-hidden="true" height="96"></video><span class="cvtag">首帧</span></span>` : "";
+    const head = thumbs ? `封面 · 发布时用这${groups.size > 1 ? ` ${groups.size} 张` : "张"}` : "封面 · 没有交封面";
+    const lines = notes.filter((n) => n !== "没有交封面").map((n) => `<div class="cvln">${esc(n)}</div>`).join("");
+    const failed = (cut.publishes ?? []).filter((p) => p.coverWarning?.message)
+      .map((p) => `<div class="cvbad" role="alert">${esc(coverName(p))} ${esc(p.coverWarning.message)}</div>`).join("");
+    return `<div class="cvrow cvmulti" data-cover-row><div class="cvfigs">${thumbs}${first}</div><div class="cvtx"><b>${head}</b>${lines || (thumbs ? "" : '<div class="cvln">各平台用自己的默认封面（通常是视频里的一帧）</div>')}${failed}</div></div>`;
+  }
+
   function coverRow(cut) {
     const v = chosenVersion(cut);
     if (!v) return "";
+    const multi = (cut.publishes ?? []).filter((p) => !["skipped", "canceled"].includes(p.state) && Array.isArray(p.covers) && p.covers.length);
+    if (multi.length) return coversRow(cut, multi);
     const live = (cut.publishes ?? []).filter((p) => !["skipped", "canceled"].includes(p.state) && p.cover);
     const by = (src) => live.filter((p) => p.cover.source === src);
     const own = by("platform");
