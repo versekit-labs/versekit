@@ -219,6 +219,8 @@ test("迁移 #11 旧库：补 removed_at，并把唯一索引换成只约束在�
   const conn = core.open();
   const cols = conn.prepare("PRAGMA table_info(account)").all().map((c) => c.name);
   assert.ok(cols.includes("removed_at"), "旧库要补 removed_at 列");
+  assert.ok(cols.includes("platform_name"), "旧库要补平台昵称列");
+  assert.equal(store.getAccount("old1").platform_name, null, "旧库不能把接入名当平台昵称");
   const index = conn.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_account_group_platform'").get();
   assert.match(index.sql, /removed_at/, "旧索引谓词必须被替换，否则移除后换号会被旧索引拦下");
   assert.equal(store.listAccounts().length, 1, "旧账号一个都不能少");

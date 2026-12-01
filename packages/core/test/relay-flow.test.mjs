@@ -23,6 +23,7 @@ const as = (home) => { process.env.HIFABU_HOME = home; };
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { setLoginRecording } = await import("../src/adapters.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { updateConfig, readConfig } = await import("../src/config.mjs");
@@ -75,6 +76,7 @@ const cloudBlobs = () => readdirSync(join(CLOUD, "blobs"));
 const cloudDeliveries = () => readdirSync(join(CLOUD, "deliveries"));
 
 before(async () => {
+  setLoginRecording(false);
   const { mkdirSync } = await import("node:fs");
   mkdirSync(join(ROOT, "src"), { recursive: true });
   relay = createRelayServer({ dataDir: CLOUD, pushToken: PUSH, pullToken: PULL, freeBytes: () => freeBytes });
@@ -1311,6 +1313,7 @@ test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机�
   as(MAKER);
   const receipt = await maker["delivery.show"]({ id: delivery.id });
   checkProblems(receipt.summary);
+  assert.ok(receipt.summary.problems.every((p) => p.accountId && p.account && p.handle));
   as(PUBLISHER);
   const { work } = await createCoreHandlers({ offline: true })["work.show"]({ workId: receipt.summary.workId });
   const draft = (cut, platform) => work.cuts.find(({ title }) => title === cut).publishes.find((p) => p.platform === platform);
@@ -1555,4 +1558,33 @@ test("ACC-plugin-fb-17/18 入库只处理清单里的成片：再交其中 1 支
   assert.match(again.message, /新增 1 条/);
   assert.match(again.message, /2 条等你确认/, "这次交的成片一共有几条等确认");
   as(MAKER);
+});
+
+test("ACC-acctname-01/02：授权后的账号组快照和交付回报使用人起的名字", async () => {
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "命名回报组" });
+  const youtube = store.addAccount({ platform: "youtube", handle: "主号", displayName: "主号", groupId: group.id });
+  const xhs = store.addAccount({ platform: "xiaohongshu", handle: "AI", displayName: "AI", groupId: group.id });
+  const rejected = store.addAccount({ platform: "shipinhao", handle: "AI", displayName: "AI", groupId: group.id });
+  const auth = createCoreHandlers({ offline: true, adapters: [{ platform: "youtube", adapter: {
+    connect: async () => ({ credentialRef: "cred/youtube", displayName: "AssureLane" }),
+  } }] });
+  assert.equal((await auth["account.connect"]({ accountId: youtube.id })).state, "connected");
+  assert.equal(store.getAccount(youtube.id).platform_name, "AssureLane");
+  await publisher["relay.pull"]();
+  const snapshot = await getGroupSnapshot({ url, token: PUSH });
+  const accounts = snapshot.groups.find(({ name }) => name === group.name).accounts;
+  assert.deepEqual(accounts.find(({ platform }) => platform === "youtube"), { platform: "youtube", name: "主号", state: "ok" });
+
+  store.setAccountState(xhs.id, "expired");
+  for (const { id } of [xhs, rejected]) publisher["account.rename"]({ accountId: id, name: "AssureLane" });
+  const receipt = await deliver(multiCutDelivery("test/account-name", group.name, ["平台稿"]));
+  const { summary } = receipt;
+  const identity = ({ account, accountId, handle }) => ({ account, accountId, handle });
+  const renamed = { account: "AssureLane", accountId: xhs.id, handle: "AI" };
+  assert.deepEqual(summary.drafts.filter((d) => d.platform === "xiaohongshu").map(identity), [renamed]);
+  assert.deepEqual(summary.problems.map(identity), [renamed]);
+  assert.deepEqual(summary.rejected.map(identity), [{ ...renamed, accountId: rejected.id }]);
+  assert.doesNotMatch(summary.message, /\bAI\b/);
 });

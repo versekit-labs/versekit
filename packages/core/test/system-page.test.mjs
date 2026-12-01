@@ -29,6 +29,19 @@ let seq = 0;
 before(() => core.migrate());
 const group = () => store.addGroup({ name: `组 ${++seq}` }).id;
 
+test("ACC-acctname-04：系统账号行只在平台昵称与账号名不同的时候加说明", () => {
+  const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
+  const [source] = html.match(/function accountRow\(a\) \{[\s\S]*?\n  \}/);
+  const render = new Function("VK", "ui", "esc", "NOTE", "credsMissing", "credsUnknown", "pfn", "statusCell", "accountActions", `${source}; return accountRow;`)(
+    { loginState: () => ({ key: "ok" }) }, { login: {}, switchedTo: {} },
+    (s) => String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;"), {}, () => false, () => false, String, () => "", () => "",
+  );
+  const account = { id: "test", platform: "youtube", display_name: "主号", handle: "@old" };
+  assert.match(render({ ...account, platform_name: "频道 <官方>" }), /主号.*<div class="sub">平台上叫 频道 &lt;官方&gt;<\/div>/);
+  for (const platform_name of [null, "主号"]) assert.doesNotMatch(render({ ...account, platform_name }), /平台上叫|@old/);
+  assert.doesNotMatch(render({ ...account, display_name: null }), /@old/);
+});
+
 function pub(accountId, scheduledAt) {
   const work = store.createWork({ title: `作品 ${++seq}`, assetPath: "/tmp/a.mp4" });
   return store.createPublish({ workId: work.id, accountId, scheduledAt }).id;

@@ -6,7 +6,7 @@ import vm from "node:vm";
 // 直接跑生产用的 panel.js（假数据，不连服务）：ACC-cover-02/03/04/06。
 const panelSrc = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
 
-function load() {
+function load(accounts = []) {
   const listeners = {};
   const body = { children: [], appendChild(n) { this.children.push(n); } };
   const doc = {
@@ -14,7 +14,7 @@ function load() {
     querySelector: (sel) => (sel === "[data-cover-overlay]" ? { remove: () => { body.children.length = 0; } } : null),
     createElement: () => ({ attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } }),
   };
-  const win = { VK: { works: async () => ({ works: [] }), media: (id) => `/media/${id}`, parseTags: () => [] }, addEventListener: () => {} };
+  const win = { VK: { works: async () => ({ works: [] }), media: (id) => `/media/${id}`, parseTags: () => [], snapshot: () => ({ accounts }) }, addEventListener: () => {} };
   const sandbox = { window: win, document: doc, MutationObserver: class { observe() {} }, console };
   vm.createContext(sandbox);
   vm.runInContext(panelSrc, sandbox);
@@ -26,6 +26,20 @@ const pub = (id, platform, cover, extra = {}) => ({ id, platform, state: "pendin
 const cutWith = (versions, publishes) => ({ id: "c1", title: "成片", versions, publishes });
 const work = (cut) => ({ id: "w1", title: "作品", cuts: [cut] });
 const text = (html) => html.replace(/<[^>]+>/g, "");
+
+test("ACC-acctname-04：TikTok 官方接口块用平台昵称，缺昵称时用账号名", () => {
+  const accounts = [{ platform: "tiktok-api", handle: "@old", display_name: "账号主号", platform_name: "昵称 <试用>" }];
+  const { panel } = load(accounts);
+  const cut = cutWith([], [pub("tt", "tiktok-api", null, { handle: "@old", accountName: "账号主号" })]);
+  const title = () => panel.confirmPanel(work(cut), cut).match(/<div class="sh">(.*?)<\/div>/)[1];
+  assert.match(title(), /TikTok · 昵称 &lt;试用&gt;/);
+  assert.doesNotMatch(title(), /账号主号|@old/);
+  accounts[0].platform_name = null;
+  assert.match(title(), /TikTok · 账号主号/);
+  assert.doesNotMatch(title(), /@old/);
+  accounts[0].display_name = null;
+  assert.doesNotMatch(title(), /TikTok ·|@old/);
+});
 
 test("ACC-cover-02 播放器：有封面带 poster，切语言跟着换；没有封面没有 poster", () => {
   const { panel, ver } = load();

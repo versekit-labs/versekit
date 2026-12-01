@@ -5,7 +5,9 @@
 // （三端一致律 + 验收 §三）。数字对不上的时候先看这里，不要先怀疑页面。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -22,6 +24,7 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
+const { call } = await import("../../cli/src/client.mjs");
 
 const execFileAsync = promisify(execFile);
 const CLI = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
@@ -214,6 +217,24 @@ test("bootstrap 已在命令表注册，HTTP 路由由命令表派生（三端�
   assert.deepEqual(command.args, {});
   assert.deepEqual(matchRoute("GET", "/api/bootstrap"), { command: "bootstrap", params: {} });
   assert.equal(matchRoute("POST", "/api/bootstrap"), null, "读接口不该接受 POST");
+});
+
+test("CLI 读守护进程响应：跨两个 HTTP 分块的 UTF-8 账号名保持完整", async () => {
+  const snapshot = { accounts: [{ display_name: "主号" }] };
+  const payload = Buffer.from(JSON.stringify(snapshot));
+  const boundary = payload.indexOf(Buffer.from("号")) + 1;
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.write(payload.subarray(0, boundary));
+    res.end(payload.subarray(boundary));
+  });
+  server.listen(core.paths().socket);
+  await once(server, "listening");
+  try {
+    assert.deepEqual(await call("bootstrap"), snapshot);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("CLI --json 与 /api/bootstrap 返回完全一致（验收 §三）", async () => {

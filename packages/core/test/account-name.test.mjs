@@ -14,13 +14,14 @@ process.env.HIFABU_HOME = HOME;
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { setLoginRecording } = await import("../src/adapters.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const driver = await import("../../driver-browser/src/index.mjs");
 
 const h = createCoreHandlers();
 
-before(() => core.migrate());
+before(() => { setLoginRecording(false); core.migrate(); });
 after(() => core.close());
 
 test("名字 = 组名、两个平台同名都能加；空名与超长被拒并说人话", () => {
@@ -45,7 +46,8 @@ test("account.rename：命令表定义一次（HTTP + CLI 派生），改名前�
   assert.match(cmd.cli.usage, /hifabu account rename <账号 id> --name/);
 
   const g = h["group.add"]({ name: "改名组" });
-  const { id } = h["account.add"]({ platform: "xiaohongshu", name: "旧名", group: g.id, credentialRef: "cred/xhs-1" });
+  const { id } = h["account.add"]({ platform: "youtube", name: "旧名", group: g.id, credentialRef: "cred/yt-1" });
+  store.applyAccountConnection({ accountId: id, credentialRef: "cred/yt-1", displayName: "频道昵称" });
   core.open().prepare("UPDATE account SET state = 'expired', last_ok_at = 123 WHERE id = ?").run(id);
   const row = () => core.open().prepare("SELECT * FROM account WHERE id = ?").get(id);
   const before_ = row();
@@ -54,6 +56,7 @@ test("account.rename：命令表定义一次（HTTP + CLI 派生），改名前�
   assert.deepEqual({ changed: r.changed, name: r.name, previous: r.previous }, { changed: true, name: "新名字", previous: "旧名" });
   const after_ = row();
   assert.equal(after_.display_name, "新名字");
+  assert.equal(after_.platform_name, "频道昵称");
   assert.deepEqual({ ...after_, display_name: null }, { ...before_, display_name: null }, "除显示名外整行不变（id、平台、handle、状态、凭据、分组）");
 
   const ev = core.open().prepare("SELECT payload_json AS payload FROM event WHERE type = 'account.renamed' ORDER BY rowid DESC LIMIT 1").get();
@@ -73,6 +76,33 @@ test("account.rename：命令表定义一次（HTTP + CLI 派生），改名前�
   assert.throws(() => h["account.rename"]({ accountId: "acc_nope", name: "x" }), /没有这个账号/);
   h["account.remove"]({ accountId: other.id });
   assert.throws(() => h["account.rename"]({ accountId: other.id, name: "x" }), /已经移除/);
+});
+
+test("ACC-acctname-01：YouTube 授权留住自定义账号名，只为未命名的旧账号补名", async () => {
+  let displayName = "AssureLane";
+  const handlers = createCoreHandlers({ offline: true, adapters: [{ platform: "youtube", adapter: {
+    connect: async () => ({ credentialRef: "cred/youtube", displayName }),
+  } }] });
+  const group = h["group.add"]({ name: "频道组" });
+  const { id } = handlers["account.add"]({ platform: "youtube", group: group.id, name: "主号" });
+  const legacyGroup = h["group.add"]({ name: "旧频道组" });
+  const legacy = store.addAccount({ platform: "youtube", groupId: legacyGroup.id, handle: "@legacy-youtube" });
+  const connect = (accountId) => handlers["account.connect"]({ accountId });
+  assert.equal((await connect(id)).state, "connected");
+  assert.equal(store.getAccount(id).display_name, "主号");
+  assert.equal(store.getAccount(id).platform_name, "AssureLane");
+  assert.equal(handlers["group.list"]().groups.find((g) => g.id === group.id).accounts[0].name, "主号");
+
+  await connect(legacy.id);
+  assert.equal(store.getAccount(legacy.id).display_name, "AssureLane");
+  assert.equal(store.getAccount(legacy.id).platform_name, "AssureLane");
+  displayName = "新频道昵称";
+  await connect(legacy.id);
+  assert.equal(store.getAccount(legacy.id).display_name, "AssureLane");
+  assert.equal(store.getAccount(legacy.id).platform_name, "新频道昵称");
+  displayName = null;
+  await connect(legacy.id);
+  assert.equal(store.getAccount(legacy.id).platform_name, "新频道昵称");
 });
 
 test("账号名规则只在 core：网页不再另加「不许同组名 / 不许同名」，组字回车不提交（静态）", () => {

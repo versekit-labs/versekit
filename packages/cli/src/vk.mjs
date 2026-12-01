@@ -18,7 +18,7 @@ import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../co
 import { createCoreHandlers } from "../../core/src/handlers.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { startDaemon } from "../../core/src/daemon.mjs";
-import { statusSnapshot, getAccount, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
+import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, qrProbe, switchToQr, readQr, refreshQr, qrStateOf, readCreatorId, QR_ACCOUNT_HINT } from "./login-xhs.mjs";
@@ -47,6 +47,8 @@ const out = (data) => {
   if (!human) process.stdout.write(JSON.stringify(data, null, 2) + "\n");
 };
 const line = (label, value) => `${label.padEnd(18)}${value}`;
+const shownAccount = (row) => row.display_name || row.accountName || row.account_name || row.handle;
+const shownAccountById = (row) => shownAccount(getAccount(row.accountId) ?? row);
 
 /** "2h" / "30m" / "2026-11-01T10:00" / epoch ms → ms timestamp. */
 function parseSchedule(raw) {
@@ -119,7 +121,7 @@ function cmdNow() {
   const data = statusSnapshot();
   if (human) {
     console.log(`账号   ${data.accounts.total} 个（ok ${data.accounts.by_state.ok} · 需处理 ${data.accounts.by_state.expiring + data.accounts.by_state.expired}）`);
-    for (const a of data.accounts.list) console.log(`       ${a.platform.padEnd(12)}${a.handle.padEnd(18)}${a.state}`);
+    for (const a of data.accounts.list) console.log(`       ${a.platform.padEnd(12)}${shownAccount(a).padEnd(18)}${a.state}`);
     console.log(`队列   待跑 ${data.queue.queued} · 运行中 ${data.queue.running} · 失败 ${data.queue.failed}`);
     console.log(`发布   成功 ${data.publishes.published} · 部分 ${data.publishes.published_limited} · 待确认 ${data.publishes.needs_human}`);
     console.log(`通道   飞书 ${data.channel.feishu === "bound" ? "已连接" : "未配对"}`);
@@ -1160,8 +1162,8 @@ async function cmdAccount() {
       if (data.group) console.log(`账号组：${data.group.name}`);
       if (!data.accounts.length) console.log(`还没有账号：hifabu account add tiktok --group ${data.group?.name ?? "<组>"} --name 主号`);
       for (const a of data.accounts) {
-        const who = a.avatar_url && a.display_name ? `  ${a.display_name}（头像 ${a.avatar_url}）` : "";
-        console.log(`${a.id.padEnd(16)}${platformLabelOf(a.platform).padEnd(12)}${a.handle.padEnd(18)}${a.state}${who}`);
+        const who = a.avatar_url ? `  （头像 ${a.avatar_url}）` : "";
+        console.log(`${a.id.padEnd(16)}${platformLabelOf(a.platform).padEnd(12)}${shownAccount(a).padEnd(18)}${a.state}${who}`);
       }
     } else out(data);
     return data;
@@ -1172,7 +1174,7 @@ async function cmdAccount() {
     const data = await send("account.show", { accountId }, { log });
     if (human) {
       const a = data.account;
-      console.log(`${a.id}  ${platformLabelOf(a.platform)}  ${a.handle}  ${a.displayState ?? a.state}`);
+      console.log(`${a.id}  ${platformLabelOf(a.platform)}  ${shownAccount(a)}  ${a.displayState ?? a.state}`);
       if (data.loginClock) console.log(`登录时长：${data.loginClock.label}`);
     } else out(data);
     return data;
@@ -1232,9 +1234,10 @@ async function cmdAccount() {
   if (sub === "remove") {
     const accountId = pos[2];
     if (!accountId) throw new Error("用法：hifabu account remove <accountId>");
+    const account = human && isInitialised() ? getAccount(accountId) : null;
     const data = await send("account.remove", { accountId }, { log });
     if (human) {
-      console.log(`已移除 ${data.platform} ${data.handle}（${accountId}）${data.group ? `，${data.group.name} 的这个平台槽位已空出` : ""}`);
+      console.log(`已移除 ${data.platform} ${shownAccount(account ?? data)}（${accountId}）${data.group ? `，${data.group.name} 的这个平台槽位已空出` : ""}`);
       if (data.historyKept) console.log(`历史 ${data.historyKept} 条发布仍保留（只移除账号，不删数据）`);
       console.log("现在可以重新添加这个平台的账号：hifabu account add <platform> --group <组> --name <名字>");
     } else out(data);
@@ -1348,7 +1351,7 @@ async function cmdBootstrap() {
     );
     console.log(`数据新鲜度      ${data.freshness.ratio} 个账号 1 小时内采集`);
     for (const account of data.accounts.filter((a) => a.group_id === data.current?.id)) {
-      console.log(`  ${account.platform.padEnd(12)}${account.handle.padEnd(18)}${account.freshness.level.padEnd(8)}${account.freshness.reason}`);
+      console.log(`  ${account.platform.padEnd(12)}${shownAccount(account).padEnd(18)}${account.freshness.level.padEnd(8)}${account.freshness.reason}`);
     }
     console.log(`组 / 矩阵       ${data.groups.length} 个组 · 跨组矩阵只读`);
   } else out(data);
@@ -1370,11 +1373,11 @@ async function cmdToday() {
     }
   }
   console.log(`\n出了问题（${data.problems.length}）`);
-  for (const p of data.problems) console.log(`  ${p.workTitle} → ${p.platform} ${p.handle}：${p.error?.message ?? p.state}`);
+  for (const p of data.problems) console.log(`  ${p.workTitle} → ${p.platform} ${shownAccount(p)}：${p.error?.message ?? p.state}`);
   console.log(`\n已确认等时间（${data.scheduled.length}）`);
-  for (const p of data.scheduled) console.log(`  ${clock(p.scheduledAt)}  ${p.workTitle} → ${p.platform} ${p.handle}`);
+  for (const p of data.scheduled) console.log(`  ${clock(p.scheduledAt)}  ${p.workTitle} → ${p.platform} ${shownAccount(p)}`);
   console.log(`\n满 24 小时的结果（${data.results.length}）`);
-  for (const r of data.results) console.log(`  ${r.workTitle} → ${r.platform} ${r.handle}：${r.play24h ?? "没数据"} 播放 · ${ratio(r)}`);
+  for (const r of data.results) console.log(`  ${r.workTitle} → ${r.platform} ${shownAccount(r)}：${r.play24h ?? "没数据"} 播放 · ${ratio(r)}`);
   if (data.others.length) console.log(`\n其他组：${data.others.map((o) => `${o.group.name} ${o.total} 件`).join("、")}`);
   return data;
 }
@@ -1414,7 +1417,7 @@ async function cmdWork() {
         console.log(`  成片 ${c.title}  ${c.status.label}`);
         for (const v of c.versions) console.log(`    版本 ${v.language.padEnd(10)}${v.asset}`);
         for (const p of c.publishes) {
-          console.log(`    平台稿 ${p.platform.padEnd(12)}${p.handle.padEnd(16)}${p.state}${p.language ? `（${p.language}）` : ""}`);
+          console.log(`    平台稿 ${p.platform.padEnd(12)}${shownAccount(p).padEnd(16)}${p.state}${p.language ? `（${p.language}）` : ""}`);
           console.log(`      标题：${p.title || "（空）"}`);
           console.log(`      正文：${p.empty?.includes("body") ? "（没有正文）" : p.body.split("\n")[0].slice(0, 60)}`);
           console.log(`      话题：${p.empty?.includes("tags") ? "（没有话题）" : p.tags.map((t) => `#${t}`).join(" ")}`);
@@ -1514,12 +1517,6 @@ async function cmdCloud() {
 
 function printDelivery(row, { showCuts = false } = {}) {
   for (const line of formatDelivery(row, { showCuts })) console.log(line);
-  for (const draft of row.summary?.drafts ?? []) {
-    console.log(`  ${platformLabelOf(draft.platform)} ${draft.account ?? draft.handle} · ${clock(draft.suggestedAt)}`);
-  }
-  for (const rejection of row.summary?.rejected ?? []) {
-    console.log(`  ${platformLabelOf(rejection.platform)} ${rejection.handle}：${rejection.reason}`);
-  }
   if (row.reason && row.state !== "failed") console.log(row.reason);
   if (row.nextStep) console.log(`下一步：${row.nextStep}`);
 }
@@ -1735,11 +1732,11 @@ async function cmdPlan() {
     console.log(`成片「${data.cutTitle}」（${data.cutId}，${data.language} 版）`);
     console.log(`建了 ${data.created.length} 条平台稿（都是待确认，不会自动发）`);
     for (const p of data.created) {
-      console.log(`  ${p.platform.padEnd(12)}${p.handle.padEnd(16)}建议 ${clock(p.suggestedAt)}  ${p.publishId}`);
+      console.log(`  ${p.platform.padEnd(12)}${shownAccountById(p).padEnd(16)}建议 ${clock(p.suggestedAt)}  ${p.publishId}`);
       console.log(`    标题：${p.title}${p.empty.includes("body") ? " · 没有正文" : ""}${p.empty.includes("tags") ? " · 没有话题" : ""}`);
     }
-    for (const p of data.skipped) console.log(`跳过 ${p.platform} ${p.handle}：${p.reason}（${p.publishId}）`);
-    for (const p of data.rejected) console.log(`没建 ${p.platform} ${p.handle}：${p.reason}`);
+    for (const p of data.skipped) console.log(`跳过 ${p.platform} ${shownAccountById(p)}：${p.reason}（${p.publishId}）`);
+    for (const p of data.rejected) console.log(`没建 ${p.platform} ${shownAccountById(p)}：${p.reason}`);
     if (data.next) console.log(data.next);
   } else out(data);
   return data;
@@ -1969,7 +1966,7 @@ async function cmdPublish() {
       console.log("没有写入任何行，也没有对外动作");
     } else {
       console.log(`已创建 ${data.publishes.length} 条发布，等你确认（确认前不会发）：`);
-      for (const p of data.publishes) console.log(`  ${p.platform.padEnd(12)}${p.handle.padEnd(18)}${p.publishId}`);
+      for (const p of data.publishes) console.log(`  ${p.platform.padEnd(12)}${shownAccount(getPublish(p.publishId) ?? p).padEnd(18)}${p.publishId}`);
       if (data.next) console.log(data.next);
     }
   } else out(data);
@@ -2046,7 +2043,7 @@ async function cmdEgress() {
   if (human) {
     for (const l of data.lines) console.log(`${l.label}：${l.error ? l.error : `${l.place}  ${l.ip}${l.datacenter ? "  机房线路，可能是代理" : ""}`}`);
     if (!data.lines.length) console.log("还没有探测过出口位置");
-    for (const a of data.paused) console.log(`暂停发布：${a.platform} ${a.handle}（平时 ${a.baseline?.countryName}，现在 ${a.now?.countryName}）${a.waiting ? "，等发布机复查" : ""}`);
+    for (const a of data.paused) console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，现在 ${a.now?.countryName}）${a.waiting ? "，等发布机复查" : ""}`);
     for (const n of data.notes) console.log(n);
     console.log(data.source);
   } else out(data);
@@ -2259,7 +2256,7 @@ async function cmdSchedule() {
       if (data.saved) console.log(`已改期：「${data.title}」${fmtTime(data.from)} → ${fmtTime(data.at)}（${data.moved.map((m) => m.platform).join("、")}）`);
       else {
         console.log(`没有保存：${data.message}`);
-        for (const c of data.conflicts) console.log(`  ${c.platform} @${c.handle}：「${c.a.title}」${fmtTime(c.a.at)} ↔「${c.b.title}」${fmtTime(c.b.at)}`);
+        for (const c of data.conflicts) console.log(`  ${c.platform} ${shownAccount(getPublish(c.a.publishId) ?? c)}：「${c.a.title}」${fmtTime(c.a.at)} ↔「${c.b.title}」${fmtTime(c.b.at)}`);
         console.log(data.next);
       }
     } else out(data);
