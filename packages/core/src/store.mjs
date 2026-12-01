@@ -13,6 +13,7 @@ import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, viol
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
 import { asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
+import { selectCovers } from "./cover-selection.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
@@ -799,7 +800,9 @@ export function resolvePublishCopy(publishId) {
   const published = asObject(row.overrides_json).relayPublishedV1;
   if (published) {
     delete meta.cover;
+    delete meta.covers;
     if (published.cover) meta.cover = published.cover;
+    if (published.covers) meta.covers = published.covers;
   }
   return {
     ...copy,
@@ -815,7 +818,8 @@ export function resolvePublishCopy(publishId) {
 function publishedSnapshot(conn, row, input) {
   const { title, body, tags, language, workTitle, cutTitle, metaJson } = input?.copy ?? resolvePublishCopy(row.id);
   const asset = input?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
-  return { title, body, tags, language, workTitle, cutTitle, asset, cover: asObject(metaJson).cover };
+  const { cover, covers } = asObject(metaJson);
+  return { title, body, tags, language, workTitle, cutTitle, asset, cover, ...(covers ? { covers } : {}) };
 }
 
 /** Record the resolved v1 draft when it leaves the queue. Subsequent cut updates can safely change shared media and defaults. */
@@ -844,11 +848,21 @@ function refreshPublishedEdit(conn, row, latest, deliveryId, now, inDelivery) {
     const platformCopy = versionMeta?.copy?.[copyPlatformOf(row.platform)];
     const copy = effectiveCopy({ ...latest, versionMeta: JSON.stringify(versionMeta), overrides: JSON.stringify({ copy: platformCopy }) });
     const after = { ...copy, cover: versionMeta?.cover ?? null };
-    fields = changedPublishedFields(before, after, coverIdentity);
+    const ratioCovers = before.covers || versionMeta?.covers;
+    if (ratioCovers) {
+      const choices = (meta) => selectCovers({ platform: row.platform, meta, overrides }).choices.filter(({ path }) => path);
+      const previous = choices(before);
+      const next = choices(versionMeta);
+      const identity = (selected) => JSON.stringify(selected.map(({ slot, path }) => [slot, coverIdentity(path)]));
+      fields = changedPublishedFields({ ...before, cover: previous }, { ...after, cover: next }, identity);
+    } else {
+      fields = changedPublishedFields(before, after, coverIdentity);
+    }
     const priorEdit = overrides.pendingEdit;
     delete overrides.pendingEdit;
     if (fields.length) {
       const changes = Object.fromEntries(fields.map((field) => [field, after[field]]));
+      if (ratioCovers && fields.includes("cover")) changes.covers = versionMeta?.covers ?? null;
       overrides.pendingEdit = { ...changes, at: priorEdit?.deliveryId === deliveryId ? priorEdit.at : now, deliveryId };
     }
   }
@@ -930,8 +944,8 @@ function availableCoverFile(path) {
 
 function publishCoverView(row, workMeta, coverSupport) {
   const platform = [platformName(row.platform), BACKEND_LABEL[row.platform]].filter(Boolean).join(" ");
-  if (coverSupport !== true) {
-    const reason = coverSupport === false ? `${platform}不能传封面` : `无法确认${platform}是否支持自定义封面`;
+  if (coverSupport !== true && !coverSupport?.slots?.length) {
+    const reason = coverSupport === false || coverSupport?.slots ? `${platform}不能传封面` : `无法确认${platform}是否支持自定义封面`;
     return { source: "platform_default", reason };
   }
   const { source, path, reason } = publishCoverChoice(row, workMeta);
@@ -943,14 +957,43 @@ function publishCoverView(row, workMeta, coverSupport) {
   return { source, url, ...(reason ? { reason } : {}) };
 }
 
-/** Local media requests identify a publish row. Never accept a filename from the request. */
-export function publishCoverFile(publishId) {
-  const row = open().prepare(
+function publishCoverRow(publishId) {
+  return open().prepare(
     `SELECT p.overrides_json, a.platform, v.meta_json AS version_meta, w.meta_json AS work_meta
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
        LEFT JOIN cut_version v ON v.id = p.version_id WHERE p.id = ?`,
   ).get(publishId);
-  return row ? publishCoverChoice(row, row.work_meta).path : null;
+}
+
+function coverSelectionOf(row, workMeta, capability) {
+  const overrides = asObject(row.overrides_json);
+  const meta = { ...asObject(workMeta), ...asObject(row.version_meta) };
+  const frozen = overrides.relayPublishedV1;
+  if (frozen) {
+    meta.cover = frozen.cover;
+    meta.covers = frozen.covers;
+  }
+  return selectCovers({ platform: row.platform, capability, meta, overrides });
+}
+
+export function publishCoverSelection(publishId, capability) {
+  const row = publishCoverRow(publishId);
+  return row ? coverSelectionOf(row, row.work_meta, capability) : { choices: [], problems: [] };
+}
+
+function publishCoversView(row, workMeta, capability) {
+  return coverSelectionOf(row, workMeta, capability).choices.map(({ path, ...choice }) => ({
+    ...choice,
+    ...(path ? { url: `/media/publish/${row.id}/cover?slot=${encodeURIComponent(choice.slot)}` } : {}),
+  }));
+}
+
+/** Local media requests identify a publish row and an optional ratio. */
+export function publishCoverFile(publishId, slot = null) {
+  const row = publishCoverRow(publishId);
+  if (!row) return null;
+  if (slot !== null) return coverSelectionOf(row, row.work_meta).choices.find((choice) => choice.slot === slot)?.path ?? null;
+  return publishCoverChoice(row, row.work_meta).path;
 }
 
 function workView(work, coverAdapters) {
@@ -1002,6 +1045,7 @@ function workView(work, coverAdapters) {
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
         const coverWarning = asObject(p.cover_warning_payload).message;
+        const capability = coverAdapters?.get(p.platform)?.cover ?? null;
         return {
         id: p.id,
         platform: p.platform,
@@ -1016,7 +1060,7 @@ function workView(work, coverAdapters) {
         empty: [...(copy.title ? [] : ["title"]), ...(copy.body ? [] : ["body"]), ...(copy.tags.length ? [] : ["tags"])],
         titleEdited: Boolean(nonEmpty(overrides.title)),
         ownFields: ownCopyFields(p.overrides_json),
-        ...(coverAdapters ? { cover: publishCoverView(p, work.meta_json, coverAdapters.get(p.platform)?.cover) } : {}),
+        ...(coverAdapters ? { cover: publishCoverView(p, work.meta_json, capability), covers: publishCoversView(p, work.meta_json, capability) } : {}),
         versionId: p.version_id,
         language: overrides.relayPublishedV1?.language ?? p.language ?? null,
         ...(pendingEdit ? { pendingEdit } : {}),
@@ -1827,6 +1871,7 @@ export function markPublishEdited({ publishId }) {
     if (pendingEdit) {
       const before = overrides.relayPublishedV1 ?? publishedSnapshot(conn, row);
       overrides.relayPublishedV1 = { ...before, ...Object.fromEntries(fields.map((field) => [field, pendingEdit[field]])) };
+      if (fields.includes("cover") && Object.hasOwn(pendingEdit, "covers")) overrides.relayPublishedV1.covers = pendingEdit.covers;
       delete overrides.pendingEdit;
       if (overrides.publishedLinksCleared) {
         for (const field of fields) delete overrides.publishedLinksCleared[field];

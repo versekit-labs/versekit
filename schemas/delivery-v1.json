@@ -35,6 +35,18 @@
           },
           "video": { "$ref": "#/$defs/file" },
           "cover": { "$ref": "#/$defs/file" },
+          "covers": {
+            "type": "object",
+            "properties": {
+              "3:4": { "$ref": "#/$defs/file" },
+              "4:3": { "$ref": "#/$defs/file" },
+              "9:16": { "$ref": "#/$defs/file" },
+              "16:9": { "$ref": "#/$defs/file" },
+              "1:1": { "$ref": "#/$defs/file" }
+            },
+            "minProperties": 1,
+            "additionalProperties": false
+          },
           "copy": {
             "type": "object",
             "properties": {

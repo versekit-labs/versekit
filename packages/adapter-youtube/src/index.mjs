@@ -24,6 +24,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { closeSync, existsSync, openSync, readSync, readFileSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { callApi, classifyError, QuotaExceededError, readJson, requestJson, backoffBaseMs } from "./api.mjs";
@@ -79,9 +80,9 @@ export function planChunks(size) {
  * 这条平台稿要发什么：把 core 解析好的文案、平台稿参数、素材信息合成 videos.insert 的请求体。
  * 纯函数（不联网、不读库）：dry-run 与真发共用它，所以彩排看到的就是真发会提交的。
  */
-export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "public", scheduledAt = null, now = Date.now(), shorts = null }) {
+export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "public", scheduledAt = null, now = Date.now(), shorts = null, selectedCover }) {
   const params = { ...asObject(meta.youtube), ...asObject(overrides.youtube) };
-  const cover = overrides.cover ?? params.cover ?? meta.cover;
+  const cover = selectedCover === undefined ? overrides.cover ?? params.cover ?? meta.cover : selectedCover;
   const title = String(copy.title ?? "").trim();
   if (!title) throw new AdapterError("asset_invalid", "这条平台稿没有标题：YouTube 必须有标题，先补上再发（没有上传）");
   if (chars(title) > MAX_TITLE_CHARS) throw new AdapterError("asset_invalid", `标题 ${chars(title)} 字，YouTube 最多 ${MAX_TITLE_CHARS} 字：改短后再发（没有上传）`);
@@ -314,7 +315,7 @@ function withPause(err, { clientId, accountId }) {
   return e;
 }
 
-async function publish({ publishId, asset, copy: givenCopy = null, dryRun = false, preview = null, signal, onStep } = {}) {
+async function publish({ publishId, asset, copy: givenCopy = null, covers: selectedCovers, dryRun = false, preview = null, signal, onStep } = {}) {
   // CLI 的 `vk publish --dry-run` 还没有平台稿（不写任何行）：core 传 preview 和文案，只走到彩排为止。
   if (!publishId && !(dryRun && preview && givenCopy)) throw new AdapterError("unknown", "缺少发布 id");
   const row = publishId
@@ -329,7 +330,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   const type = VIDEO_TYPES[extname(asset).toLowerCase()];
   const info = mp4Info(asset);
   const verdict = shortsVerdict(info);
-  const request = buildRequest({ copy, meta, overrides, visibility: row.visibility, scheduledAt: row.scheduled_at, shorts: verdict });
+  const request = buildRequest({ copy, meta, overrides, visibility: row.visibility, scheduledAt: row.scheduled_at, shorts: verdict, selectedCover: selectedCovers && (selectedCovers["16:9"] ?? null) });
   const plan = planChunks(size);
   const need = quota.estimate({ thumbnail: Boolean(request.steps.thumbnail), captions: Boolean(request.steps.captions), playlist: Boolean(request.steps.playlist) });
 
@@ -538,7 +539,7 @@ async function collect({ publishId } = {}) {
 export default {
   platform: PLATFORM,
   capabilities: {
-    cover: true,
+    cover: { slots: BUILTIN_COVER_SLOTS.youtube },
     publish: "api",
     collect: "api",
     draft: false, // 没有「存草稿箱」：要么按平台稿的可见性发，要么私享 + publishAt

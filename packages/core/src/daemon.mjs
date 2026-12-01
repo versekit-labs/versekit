@@ -141,9 +141,9 @@ function firstImageOf(p) {
 }
 
 /** Resolve a saved version or platform draft to its local media file. */
-function resolveMediaPath(versionId, { cover = false, publishId = null } = {}) {
+function resolveMediaPath(versionId, { cover = false, publishId = null, slot = null } = {}) {
   try {
-    if (publishId) return publishCoverFile(publishId);
+    if (publishId) return publishCoverFile(publishId, slot);
     if (typeof versionId !== "string" || !versionId.trim()) return null;
     const row = open().prepare("SELECT asset_path, meta_json FROM cut_version WHERE id = ?").get(versionId);
     // 入库封面（ACC-v3-fid-10）：只认库里这个版本 meta.cover 指向的文件，URL 不带任何路径。
@@ -185,8 +185,8 @@ function parseRange(header, size) {
   return { start, end: Math.min(end, size - 1) };
 }
 
-function serveMedia(req, res, { versionId, cover = false, publishId = null }) {
-  const asset = resolveMediaPath(versionId, { cover, publishId });
+function serveMedia(req, res, { versionId, cover = false, publishId = null, slot = null }) {
+  const asset = resolveMediaPath(versionId, { cover, publishId, slot });
   if (!asset) {
     return send(res, 404, {
       ok: false,
@@ -558,7 +558,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     // 素材文件（今天页看片）。只在这里按 id 查库，URL 里的任何路径片段都不会被当成路径用。
     if ((req.method === "GET" || req.method === "HEAD") && pathname.startsWith("/media/")) {
       const publishCover = /^\/media\/publish\/([a-zA-Z0-9_-]+)\/cover$/.exec(pathname);
-      if (publishCover) return serveMedia(req, res, { publishId: publishCover[1] });
+      if (publishCover) return serveMedia(req, res, { publishId: publishCover[1], slot: url.searchParams.get("slot") });
       let versionId = "";
       try {
         versionId = decodeURIComponent(pathname.slice("/media/".length)).replace(/\/+$/, "");

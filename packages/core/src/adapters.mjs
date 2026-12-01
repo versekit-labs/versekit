@@ -385,7 +385,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
           onStep: (step) => {
             if (step) progress.step = String(step).slice(0, 80);
           },
-        }, copy);
+        }, copy, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
       const deadline = new Promise((_, reject) => {
@@ -409,7 +409,8 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         if (result?.dryRun) return result;
         const applied = applyPublishResult(publishId, result, input);
         if (result?.notice?.code) recordNotice(publishId, result.notice);
-        if (Array.isArray(result?.notes) && result.notes.length) recordNotes(publishId, adapter.platform, result.notes);
+        const notes = [...(input?.coverNotes ?? []), ...(Array.isArray(result?.notes) ? result.notes : [])];
+        if (notes.length) recordNotes(publishId, adapter.platform, notes);
         // 选了「送草稿箱」不是失败也不是降级：说清楚下一步在 TikTok 收件箱里发。
         if (result?.state === "draft_pending" && result.note) {
           emit({

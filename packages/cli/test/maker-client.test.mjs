@@ -716,6 +716,36 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   const blob = await fetch(url + "/v1/blobs/" + hash(clip) + "/status", { headers: bearer(makerMachine.machineToken) });
   assert.deepEqual(await blob.json(), { complete: false, received: 0 });
 
+  await t.test("ACC-covers-02: both CLIs reject a mislabeled cover before any transport request", async () => {
+    const bytes = Buffer.alloc(33);
+    Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").copy(bytes);
+    bytes.writeUInt32BE(1200, 16);
+    bytes.writeUInt32BE(900, 20);
+    writeFileSync(join(directory, "mislabeled.png"), bytes);
+    const doc = JSON.parse(readFileSync(manifest, "utf8"));
+    Object.assign(doc.cuts[0], { title: "中文竖屏", covers: {
+      "16:9": { name: "mislabeled.png", size: bytes.length, sha256: hash(bytes) },
+    } });
+    const path = join(directory, "cover-ratio-check.json");
+    writeFileSync(path, JSON.stringify(doc));
+    const requests = [];
+    const capture = (request) => requests.push(request.url);
+    relay.server.on("request", capture);
+    try {
+      for (const flags of [[], ["--dry-run"]]) {
+        const reject = (run) => run("work", "push", path, "--json", ...flags)
+          .then(() => assert.fail("比例错误必须拒绝"), ({ stdout }) => JSON.parse(stdout).error);
+        const results = await Promise.all([reject(runFull), reject(runMaker)]);
+        assert.deepEqual(results[0], results[1]);
+        assert.equal(results[0].code, "cover_ratio_mismatch");
+        assert.match(results[0].message, /中文竖屏.*16:9.*1200×900/);
+      }
+      assert.deepEqual(requests, []);
+    } finally {
+      relay.server.off("request", capture);
+    }
+  });
+
   await t.test("ACC-plugin-fb-07/08/11 and ACC-confirm-fb-14: target and login checks agree in both CLIs", async () => {
     const report = (features, accounts) => listDeliveries({
       url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features,

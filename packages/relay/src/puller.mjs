@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { constants } from "node:fs";
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { downloadBlob, hashFile, listDeliveries, reportState, RelayError } from "./client.mjs";
-import { ACCEPTED_DELIVERY_SCHEMAS, CUT_TARGETS, deliveryFileKey, deliveryFiles, deliveryTitle, isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
+import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, deliveryFileKey, deliveryFiles, deliveryTitle, isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 
 const safeName = (n) => String(n).replace(/[\\/]/g, "_").replace(/^\.+/, "_") || "file";
 const PROGRESS_REPORT_MS = 5000;
@@ -72,7 +72,7 @@ async function reuseFile(dest, sha, size, candidates) {
  */
 export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, localFiles = () => [], onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
   const out = { seen: 0, ingested: [], failed: [], skipped: [], pending: [] };
-  const deliveries = await listDeliveries({ url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, features: [CUT_TARGETS], groupSnapshot });
+  const deliveries = await listDeliveries({ url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES, groupSnapshot });
   out.seen = deliveries.length;
 
   const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));

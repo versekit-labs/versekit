@@ -12,13 +12,14 @@ import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from 
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
-import { ACCEPTED_DELIVERY_SCHEMAS, CUT_TARGETS, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
+import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
 import { queuePublish, queueCollect, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
 import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
 import { createDeliveryHandlers, deliveryWorkPlan } from "./maker-handlers.mjs";
-import { checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
+import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
+import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
 import * as planModel from "./plan.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { setupStatus } from "./setup.mjs";
@@ -552,6 +553,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     };
     if (deliveryV1) {
       const plan = deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE);
+      if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
       const available = [...new Set(accounts.map(({ platform }) => store.copyPlatformOf(platform)))];
       for (const cut of plan.cuts) assertCutPlatforms(cut.title, cut.versions[0].meta?.deliveryPlatforms, g.name, available);
       let result;
@@ -601,6 +603,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const rejected = [];
     const cutReports = [];
     const warnings = [];
+    const coverProblems = [];
     const routes = new Map(submitted?.map((route) => [route.id, route]));
     const cuts = work.cuts.filter((cut) => delivered.has(cut.id));
     const published = [];
@@ -611,11 +614,22 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const platforms = route?.platforms ?? [...new Set([...r.created, ...r.skipped, ...r.rejected]
         .map((p) => p.platform).sort().map(store.copyPlatformOf))];
       const version = open().prepare("SELECT meta_json FROM cut_version WHERE cut_id = ? AND language = ?").get(cut.id, r.language);
-      const copy = JSON.parse(version?.meta_json ?? "null")?.copy;
+      const meta = JSON.parse(version?.meta_json ?? "null");
+      const copy = meta?.copy;
       for (const platform of platforms) {
         const warning = copyFallbackWarning(copy, platform);
         if (warning) warnings.push({ ...warning, cut: cut.title, language: r.language });
       }
+      const coverWarningsForCut = new Map();
+      for (const { platform, publishId } of [...r.created, ...r.skipped, ...r.rejected]) {
+        const capability = byPlatform.get(platform)?.cover;
+        const overrides = publishId ? store.getPublish(publishId).overrides_json : null;
+        for (const { message, ...issue } of selectCovers({ platform, capability, meta, overrides }).problems) {
+          const key = JSON.stringify([platform, issue.slot, issue.code, message]);
+          coverWarningsForCut.set(key, { cut: cut.title, language: r.language, platform, ...issue, reason: message });
+        }
+      }
+      coverProblems.push(...coverWarningsForCut.values());
       const pending = [...r.created, ...r.skipped].filter((p) => p.state === "pending_confirm");
       pendingIds.push(...pending.map((p) => p.publishId));
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
@@ -662,6 +676,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...(confirmed.length ? [`以下平台稿已确认，保留原内容和状态：${confirmed.join("、")}`] : []),
     ].join("；");
     const summary = deliverySummary({ workId: work.id, drafts, created: created.map(entry), updated: updated.map(entry), kept: kept.map(entry), rejected });
+    summary.problems.push(...coverProblems);
     if (submitted) summary.cuts = cutReports;
     if (warnings.length) summary.warnings = warnings;
     if (changes?.publishedChanged?.length) {
@@ -716,6 +731,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   const groupAccounts = (groupId, withState = false) => store.listAccounts({ groupId }).filter((account) => safeLabel(account.platform)).map((account) => ({
     platform: store.copyPlatformOf(account.platform),
     name: safeLabel(account.display_name) ? account.display_name : platformLabel(account.platform),
+    ...(withState && account.platform === "tiktok-api" ? { backend: account.platform } : {}),
     ...(withState ? { state: account.state === "expired" ? "needs_login" : "ok" } : {}),
   }));
   const defaultGroupId = (ref) => ref ? store.findGroup(ref)?.id : null;
@@ -742,7 +758,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!url || !token || (offline && !isLoopback(new URL(url)))) return;
       // Reuse the snapshot report from a pull, with no deliveries requested.
       await listDeliveries({
-        url, token, states: [], accepts: ACCEPTED_DELIVERY_SCHEMAS, features: [CUT_TARGETS],
+        url, token, states: [], accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES,
         groupSnapshot: publisherGroupSnapshot(defaultGroup),
       });
     } catch (err) {
@@ -806,13 +822,16 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           localFiles: ({ manifest }) => {
             if (!isVersionedDelivery(manifest)) return [];
             const versions = open({ readonly: true }).prepare(`
-              SELECT v.asset_path, json_extract(v.meta_json, '$.cover') AS cover
+              SELECT v.asset_path, v.meta_json
               FROM relay_work_key k
               JOIN cut c ON c.work_id = k.work_id
               JOIN cut_version v ON v.cut_id = c.id
               WHERE k.scope = ? AND k.work_key = ?
             `).all(accountId ?? "", manifest.work.key);
-            return versions.flatMap(({ asset_path, cover }) => [asset_path, cover])
+            return versions.flatMap(({ asset_path, meta_json }) => {
+              const meta = asObject(meta_json);
+              return [asset_path, meta.cover, ...Object.values(asObject(meta.covers))];
+            })
               .filter((path) => typeof path === "string" && path);
           },
           onEvent: (e) => {

@@ -13,6 +13,7 @@
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
 import { assetSetOf } from "../../core/src/asset-kind.mjs";
@@ -304,7 +305,7 @@ async function uploadVideo(tab, file, step) {
   await sleep(1000);
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, dryRun = false, signal, onStep, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, tab: injectedTab = null } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -357,7 +358,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     // 图文的平台口径（1–18 张、jpg/png/webp、可见性）在打开浏览器之前就判定。
     const imagePlan = kind === "image" ? planImageNote({ asset, files: set.files, visibility: row.visibility ?? "public" }) : null;
     const notes = [];
-    let cover = kind === "video" && note.cover ? resolve(note.cover) : null;
+    const requestedCover = selectedCovers === undefined ? note.cover : selectedCovers["3:4"];
+    let cover = kind === "video" && requestedCover ? resolve(requestedCover) : null;
     if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
       notes.push("封面没设上：封面文件不存在或不是文件");
       cover = null;
@@ -642,7 +644,7 @@ async function check(ctx = {}) {
 export default {
   platform: "xiaohongshu",
   capabilities: {
-    cover: true,
+    cover: { slots: BUILTIN_COVER_SLOTS.xiaohongshu },
     publish: "web",
     collect: "web",
     draft: false,

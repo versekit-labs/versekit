@@ -6,7 +6,7 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, renameSync,
 import { dirname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { CUT_TARGETS, assertCutPlatforms, isVersionedDelivery, validateDeliveryEnvelope, unsupportedDelivery, usesCutTargets } from "./delivery-v1.mjs";
+import { CUT_COVERS, CUT_TARGETS, assertCutPlatforms, isVersionedDelivery, validateDeliveryEnvelope, unsupportedDelivery, usesCutCovers, usesCutTargets } from "./delivery-v1.mjs";
 
 export class RelayError extends Error {
   constructor(message, { status = null, code = "relay_error", retryable = false, data = null } = {}) {
@@ -140,20 +140,27 @@ export function deliveryTargetGroup(snapshot, group) {
   return target;
 }
 
-export async function checkCutTargets(cfg, manifest, info) {
-  const outdatedService = () => new RelayError("Hifabu 服务端还没更新完，过一会儿再试。", { code: "service_outdated" });
-  const outdatedPublisher = () => new RelayError(
-    "发布机上的 Hifabu 还不支持给每支成片指定语言和平台。请先在发布机更新 Hifabu，下载地址 hifabu.com。",
+const outdatedService = () => new RelayError("Hifabu 服务端还没更新完，过一会儿再试。", { code: "service_outdated" });
+const outdatedPublisher = (feature) => new RelayError(
+    `发布机上的 Hifabu 还不支持${feature === CUT_COVERS ? "给每支成片交多张封面" : "给每支成片指定语言和平台"}。请先在发布机更新 Hifabu，下载地址 hifabu.com。`,
     { code: "publisher_outdated" });
-  const supported = (features) => Array.isArray(features) && features.includes(CUT_TARGETS);
-  if (!supported(info?.relay?.features)) throw outdatedService();
-  if (!supported(info.features)) throw outdatedPublisher();
+const supports = (features, feature) => Array.isArray(features) && features.includes(feature);
+
+export function checkDeliveryFeatures(manifest, info) {
+  const required = [...(usesCutTargets(manifest) ? [CUT_TARGETS] : []), ...(usesCutCovers(manifest) ? [CUT_COVERS] : [])];
+  if (required.some((feature) => !supports(info?.relay?.features, feature))) throw outdatedService();
+  const missing = required.find((feature) => !supports(info?.features, feature));
+  if (missing) throw outdatedPublisher(missing);
+}
+
+export async function checkCutTargets(cfg, manifest, info) {
+  checkDeliveryFeatures(manifest, info);
   const snapshot = await getGroupSnapshot(cfg, { requireRoute: true }).catch((err) => {
     if (err.status === 404) throw outdatedService();
     throw err;
   });
   const explicit = manifest.cuts.some((cut) => cut.platforms);
-  if (explicit && !supported(snapshot?.features)) throw outdatedPublisher();
+  if (explicit && !supports(snapshot?.features, CUT_TARGETS)) throw outdatedPublisher(CUT_TARGETS);
   const group = deliveryTargetGroup(snapshot, manifest.target.group.trim());
   const available = [...new Set(group?.accounts.map(({ platform }) => platform))];
   for (const cut of manifest.cuts) assertCutPlatforms(cut.title?.trim() ?? manifest.work.title, cut.platforms, group?.name, available);
@@ -245,6 +252,7 @@ export async function pushDelivery({ url, token, group, manifest, files, onProgr
     const cfg = { url, token, signal };
     const details = await withRetry(() => ping(cfg), { retries, backoffMs });
     if (usesCutTargets(manifest)) await checkCutTargets(cfg, manifest, details);
+    else checkDeliveryFeatures(manifest, details);
     assertPublisherAccepts(details, manifest.schema);
   }
   const deliveryTotal = unique.reduce((sum, file) => sum + file.size, 0);

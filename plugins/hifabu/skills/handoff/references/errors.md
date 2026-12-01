@@ -10,7 +10,7 @@
 | `schema_unsupported` | 暂停交付。请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `group_not_found` | 停在预览或现有失败投递。按原样说组名并列可用组。 |
 | `no_publisher`、`no_groups` | 账号组列表会给出 `nextStep`，按 [project-setup.md](project-setup.md) 处理。 |
-| `publisher_outdated` | 暂停使用成片级语言或平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
+| `publisher_outdated` | 暂停此次使用多封面或成片级语言、平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `service_outdated` | 暂停交付，说明 Hifabu 服务端还没更新完，请用户稍后再试。 |
 | `platform_not_in_group` | 停在预览，说明哪支成片缺哪个平台、组里现有哪些平台。由用户确认新的去向，或在发布机补上账号后重试。 |
 | `account_needs_login` | 转述平台和账号显示名。可以照常提交，发布前需要在发布机重新登录对应账号。 |
@@ -18,6 +18,8 @@
 | `unreachable`、断网 | 已登记的任务由后台自动续传。给出当前进度和投递号。预览只有网络警告、素材校验仍通过时，可以登记，然后说明在排队。 |
 | 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，下载地址为 hifabu.com。 |
 | `hash_mismatch`、`source_unavailable`、`local_path_in_manifest`、`invalid_manifest` | 核对本次暂存文件、哈希和清单，修复后再预览。 |
+| `cover_ratio_mismatch` | 暂停交付。指出成片、清单比例和实际尺寸，核对封面文件后再次预览。 |
+| `cover_missing_ratio`、`cover_unsupported`、`cover_too_large`、`cover_too_small` | 可以交付。按成片、平台和比例说明提醒及将使用的封面。 |
 | `unknown_field` | 按消息逐一核对字段位置。删去这些字段，或更新插件后重新预览。 |
 | `copy_has_link` | 可以交付。该平台稿到发布机后要先删掉链接才能确认。按 [copy.md](copy.md) 转述命中的原文并建议在交付前修改。 |
 | `copy_too_long` | 说明哪支成片的平台稿超限和需要改短的字段，建议交付前修改。 |
