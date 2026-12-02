@@ -985,6 +985,14 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-sitefix-03] 在发布机上卸载 Hifabu 时，顺手注销这台设备（已有 `cloud.logout`）：连得上就注销；连不上，卸载照常完成，并在最后一屏写「这台电脑还留在「我的 Hifabu」里，有空去移除」。下载页那句「卸载后别忘了去移除」改成和实际一致。有测试。
 - [ACC-readme-01] `plugins/hifabu/README.md`：源码标签随发版自动换成当前版本（现在写 0.3.0，插件已是 0.3.8），发版检查里加一条两处版本一致的断言（C26）。前半段给使用者的话不出现「v1 清单」「传片地址」「交付清单」「HIFABU_DEVICE_TOKEN」「cloud status」，改成人话（「需要一台装了 Hifabu 的发布机」）；环境变量、凭据位置、校验方法挪到文末「给开发者」一节，内容不删（C27）。
 
+### 流程与测试环境（2026-12-02）
+
+协调器口径，不涉及界面。
+
+- [ACC-flowops-01] `bin/orca-flow.mjs` 改派（Neon 或 Codex 额度用完，在原 worktree 改派 Sonnet）时，`task-create` 的 `--deps` 只在依赖是非空数组时才传；Orca 返回的依赖是字符串 `'[]'`、`'["task_x"]'` 时先解析，解析失败按空处理。测试覆盖 `'[]'`、`'["task_x"]'`、`[]`、`["task_x"]`、`undefined`、坏值六种输入，以及依赖为字符串 `'[]'` 时改派能成功起新 worker。
+- [ACC-offline-01] `hifabu serve --offline` 不发任何外网请求：飞书订阅探测、测试卡片、通道测试、中转拉取、更新检查、云端登录状态一律跳过，返回值带离线标记，页面写「离线模式，不连飞书」之类的实话，不伪造「已连通」。测试用替身断言离线时飞书 SDK 和 `fetch` 调用次数为 0；非离线行为不变。PR 列出检查过的外呼清单。
+- [ACC-testenv-01] `packages/cli/test/hifabu-plugin-offline.test.mjs` 启动 `claude` 时用隔离环境：PATH 只含测试自己的小程序目录、系统基本目录和 node 所在目录，不继承外层会话的插件目录和用户 bin。测试：外层 PATH 放一个假的 `hifabu`（版本 0.0.1）时，第 9 项仍用测试版本并通过；GitHub CI 上照旧跳过。
+
 ### 插件：实测反馈修订（2026-11-29）
 
 设计依据：`docs/design/plugin/FEEDBACK-2026-11-29.md`（修订 `docs/design/plugin/DESIGN.md` 的 §A.4.1、§A.4.4、§A.4.5、§A.6，冲突时以它为准）。所有者 11-29 要求：插件实测反馈需要改的重新设计，交协调器安排。涉及命令、文件、设备的改动照旧带 ACC-arch-09。
