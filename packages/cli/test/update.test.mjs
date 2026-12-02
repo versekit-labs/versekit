@@ -8,7 +8,8 @@ import { createServer, request } from "node:http";
 import { createServer as netServer } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync, renameSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir, platform, arch } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -471,6 +472,63 @@ test("ACC-update-02 已是最新时 vk update 什么都不动", { timeout: 60000
   assert.equal(r.updated, false);
   assert.equal(r.message, "已是最新");
   assert.equal(appVersion(main), "0.1.0");
+});
+
+test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，发完自动启动更新", { timeout: 60000 }, async () => {
+  const fixture = await newHome();
+  await installV1(fixture);
+  const seeded = await sh(fixture, vkOf(fixture), ["demo", "seed"], { env: { VK_HOME: fixture.home } });
+  assert.equal(seeded.code, 0, seeded.stdout + seeded.stderr);
+  const database = new DatabaseSync(join(fixture.home, ".local/state/versekit/vk.db"));
+  const row = database.prepare(`SELECT p.id, p.state FROM publish p JOIN account a ON a.id=p.account_id WHERE a.platform='bilibili' LIMIT 1`).get();
+  assert.ok(row, "预置的 B 站平台稿");
+  const source = `http://127.0.0.1:${fixture.port}/api/update`;
+  const get = async () => (await fetch(source)).json();
+  const old = await get();
+  try {
+    database.prepare("UPDATE publish SET state='auto_running' WHERE id=?").run(row.id);
+    const force = await vk(fixture, "update", "--now");
+    assert.equal(force.code, 0, force.stdout + force.stderr);
+    assert.equal(json(force).message, "已是最新", "强制更新直接检查，仍在发的稿件不挡");
+    const cmd = await vk(fixture, "update");
+    assert.equal(cmd.code, 0, cmd.stdout + cmd.stderr);
+    const queued = json(cmd);
+    assert.equal(queued.started, false);
+    assert.equal(queued.queued, true);
+    assert.match(queued.message, /^等B站「.+」这条发完就更新$/);
+    const web = await fetch(source, { method: "POST", headers: { "content-type": "application/json", "x-vk-origin": "web" }, body: "{}" });
+    assert.deepEqual(await web.json(), queued);
+    assert.equal((await get()).waiting.message, queued.message);
+    database.prepare("UPDATE publish SET state=? WHERE id=?").run(row.state, row.id);
+    const complete = await waitFor(async () => {
+      const s = await get();
+      return !s.waiting && !s.inProgress && s.lastManualResult?.id !== old.lastManualResult?.id && s.lastManualResult;
+    }, () => "在发的稿件结束了，排上的更新应自动运行");
+    assert.equal(complete.result.message, "已是最新");
+  } finally {
+    database.prepare("UPDATE publish SET state=? WHERE id=?").run(row.state, row.id);
+    database.close();
+  }
+});
+
+test("ACC-update-08 启动更新子进程失败时给 CLI 人话、留事件并退出更新状态", { timeout: 20000 }, async () => {
+  const childEntry = join(main.prefix, "app/packages/cli/src/vk.mjs");
+  const moved = `${childEntry}.test-backup`;
+  // CLI 使用工作区入口访问同一 Unix socket。离线服务仍在，但它要启动的文件不存在。
+  renameSync(childEntry, moved);
+  try {
+    const command = await sh(main, process.execPath, [join(ROOT, "packages/cli/src/vk.mjs"), "update"]);
+    assert.equal(command.code, 1, command.stdout + command.stderr);
+    const result = json(command);
+    assert.equal(result.error?.code, "update_start_failed");
+    assert.match(result.error.message, /^没能开始更新/);
+    const events = json(await sh(main, process.execPath, [join(ROOT, "packages/cli/src/vk.mjs"), "events"]));
+    assert.ok((events.events ?? events.rows ?? events).some(({ type, payload }) => type === "update.failed" && payload.error_code === "update_start_failed"));
+    const s = await (await fetch(`http://127.0.0.1:${main.port}/api/update`)).json();
+    assert.equal(s.inProgress, false);
+  } finally {
+    renameSync(moved, childEntry);
+  }
 });
 
 test("ACC-release-03 校验后用正式版安装器升级，数据保留，系统页读取该版 CHANGELOG", { timeout: 180000 }, async () => {

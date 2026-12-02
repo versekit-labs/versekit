@@ -181,11 +181,11 @@ export function loginHint(platform, accountId) {
 }
 
 /**
- * `updater`：{ apply({ now }) } 由 CLI 那一层给（更新要动服务和程序目录，不在内核里）；
- * `loginsOpen()`：守护进程里还开着的登录窗口数。
+ * `updater.apply({ now })` 由 CLI 那一层给（更新要动服务和程序目录）。
  */
-export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, loginsOpen = () => 0, uploadQueue = null, machineRelay = () => null, offline = false } = {}) {
+export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, offline = false } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
+  const manualUpdate = updater && updates.createManualUpdate({ ...updater, platformLabel, log });
   function retryPublish({ publishId, again = false }, adapters = byPlatform) {
     const row = store.getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
@@ -971,7 +971,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "relay.pull": () => pullRound(),
 
-    "update.status": () => updates.statusView(),
+    "update.status": () => {
+      const status = updates.statusView();
+      const waiting = manualUpdate?.waiting();
+      if (waiting) return { ...status, waiting };
+      return manualUpdate?.inProgress() ? { ...status, inProgress: true } : status;
+    },
+    canClaimPublish: () => manualUpdate?.canClaimPublish() ?? true,
 
     "component.list": () => listComponents(),
     "component.install": ({ name }) => changeComponent(name, "install"),
@@ -991,10 +997,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           fail(`没能查到最新版本：${err.message}（网络问题，稍后再试）`);
         }
       }
-      if (!updater) fail("这份程序不能自己更新：它不是用安装包装出来的");
-      const idle = updates.idleState({ loginsOpen: loginsOpen() });
-      if (!idle.idle && !now) fail(`现在不适合更新：${idle.reason}。等忙完再试`);
-      return updater.apply({ now });
+      if (!manualUpdate) fail("这份程序不能自己更新：它不是用安装包装出来的");
+      return manualUpdate.request(now);
     },
 
     "account.list": ({ group } = {}) => {

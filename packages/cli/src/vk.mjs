@@ -10,6 +10,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { paths, migrate, open, getMeta, isInitialised, emit } from "../../core/src/index.mjs";
@@ -240,14 +241,14 @@ async function sendTestCard(binding) {
 // 只放进程内存，不落库；daemon 重启就失效，这是有意的（验证码是一次性的）。
 const loginSessions = new Map();
 
+function rememberLogin(account, session = {}) {
+  Object.assign(session, { activityAt: Date.now(), wasOk: account.state === "ok", lastOkAt: account.last_ok_at });
+  loginSessions.set(account.id, session);
+}
+
 /** 还开着的登录窗口数（后台自动更新要等它们结束）；开了太久没动静的当作已被丢下。 */
-function activeLogins(now = Date.now()) {
-  let n = 0;
-  for (const s of loginSessions.values()) {
-    const at = s.startedAt ?? s.openedAt ?? s.sentAt ?? now;
-    if (now - at < updates.LOGIN_STALE_MS) n += 1;
-  }
-  return n;
+function activeLogins() {
+  return updates.countActiveLogins(loginSessions, getAccount);
 }
 
 /** 创作平台的登录页（所有登录动作都在这个域名下；www.xiaohongshu.com 的扫码会话进不了这里）。 */
@@ -459,8 +460,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
     log,
     doctor: doctorReport,
     // 更新要停掉守护进程本身，所以交给脱离它的 `hifabu update --now`（#217）。
-    updater: { apply: async () => service.startDetachedUpdate() },
-    loginsOpen: activeLogins,
+    updater: service.installLayout().installed ? { apply: () => startManualUpdate(log) } : null,
     uploadQueue,
     machineRelay,
     offline,
@@ -518,7 +518,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       const adapter = adapterOf(account.platform);
       if (typeof adapter?.login === "function") {
         const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
-        loginSessions.set(accountId, { openedAt: Date.now(), mode: result?.mode ?? "browser" });
+        rememberLogin(account);
         return {
           opened: true,
           url: result?.url ?? null,
@@ -531,7 +531,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
 
       // 有头浏览器：人能看见、能操作。登录成功后这个实例保持运行，发布直接复用。
       await openAccount({ accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
-      loginSessions.set(accountId, { openedAt: Date.now() });
+      rememberLogin(account);
       return {
         opened: true,
         url,
@@ -559,7 +559,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
 
       const tab = await creatorLoginTab(accountId, { fresh: true });
       await fillAndSendCode(tab, phone);
-      loginSessions.set(accountId, { phone, sentAt: Date.now() });
+      rememberLogin(account, { phone });
       // 回给页面和日志的只有打了码的手机号：完整号码只留在这台电脑的内存里（重发要用），不落库。
       return { mode: "sms", phone: `${phone.slice(0, 3)}****${phone.slice(-4)}`, sent: true, next: "验证码已发送，填进页面上的输入框" };
     },
@@ -573,7 +573,11 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       // 适配器自己会取二维码就交给它（视频号）：会话、轮询状态都在适配器里，这里只转发。
       const delegate = adapterOf(account.platform);
-      if (typeof delegate?.loginQr === "function") return delegate.loginQr({ accountId });
+      if (typeof delegate?.loginQr === "function") {
+        const result = await delegate.loginQr({ accountId });
+        if (result.state === "waiting") rememberLogin(account);
+        return result;
+      }
       if (account.platform !== "xiaohongshu") {
         throw new Error(`${account.platform} 不走这条扫码登录：在账号卡上点「重新登录」`);
       }
@@ -597,7 +601,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
         throw new Error(`打不开小红书创作平台登录页：${err.message}`);
       }
       const session = { mode: "qr", tab, ownsBrowser, startedAt: Date.now(), qr: null, qrAt: Date.now(), refreshes: 0, misses: 0, loggedInAt: null };
-      loginSessions.set(accountId, session);
+      rememberLogin(account, session);
 
       if (await pageLoggedIn(tab)) {
         await endQrSession(accountId, session);
@@ -627,13 +631,15 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       if (!session) throw new Error("登录会话已过期，重新填手机号");
       const tab = await creatorLoginTab(accountId);
       await fillAndSendCode(tab, session.phone, { skipPhoneFill: true });
-      session.sentAt = Date.now();
+      session.activityAt = Date.now();
       return { sent: true, next: "新验证码已发送，用最新一条" };
     },
 
     "account.login.status": async ({ accountId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
+      const session = loginSessions.get(accountId);
+      if (session) session.activityAt = Date.now();
 
       // 适配器能读自己的登录窗口时以它为准（B站：cookie 写文件）。写入路径回填到账号行，
       // 之后的 check / 发布 / 采集都只用这一条 credential_ref。
@@ -648,6 +654,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
             payload: { account_id: accountId, platform: account.platform, error_code, message: note },
           }),
         });
+        if (result?.state === "idle" && loginSessions.get(accountId) === session) loginSessions.delete(accountId);
         if (result?.state === "ok" && result.credentialRef && result.credentialRef !== account.credential_ref) {
           open().prepare("UPDATE account SET credential_ref=? WHERE id=?").run(result.credentialRef, accountId);
         }
@@ -883,6 +890,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       const adapter = adapterOf(account.platform);
       if (typeof adapter?.login === "function") {
         const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
+        rememberLogin(account);
         log(`[reauth] 打开 ${account.platform} 登录窗口（账号 ${accountId}）`);
         return {
           accountId,
@@ -894,6 +902,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       const url = LOGIN_URL[account.platform];
       if (!url) return core["account.reauth"]({ accountId });
       await openAccount({ accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+      rememberLogin(account);
       log(`[reauth] 打开 ${account.platform} 登录页（账号 ${accountId}）`);
       return {
         accountId,
@@ -969,7 +978,10 @@ async function cmdServe() {
   const host = has("--lan") ? "0.0.0.0" : "127.0.0.1";
   updateConfig({ server: { port, host } });
   // 后台自动更新只在「用安装命令装出来的」程序上有意义；源码目录里（开发）不启动。
-  const autoUpdate = service.installLayout().installed ? { apply: async () => service.startDetachedUpdate(), busy: activeLogins } : null;
+  const autoUpdate = service.installLayout().installed ? {
+    apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
+    busy: activeLogins,
+  } : null;
   const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate });
   void handlers.reportPublisherGroups();
   uploadQueue.start();
@@ -1047,7 +1059,31 @@ async function cmdVersion() {
   if (v.lastFailure) console.log(line("最近失败", v.lastFailure.message));
 }
 
-/** hifabu update [--check] [--auto on|off] [--now]（ACC-update-02）：检查 / 开关走和 HTTP 同一个 handler，更新在本进程里做。 */
+/** CLI 继续等即时更新的安装结果。排上的更新由守护进程接手，CLI 立即返回。 */
+async function waitForManualResult(requestId, { ref = true } = {}) {
+  const until = Date.now() + updates.MANUAL_UPDATE_WAIT_MS;
+  while (Date.now() < until) {
+    const record = updates.manualResult(requestId);
+    if (record?.id === requestId) return record.result;
+    await wait(250, undefined, { ref });
+  }
+  throw new Error("还没收到更新结果，过一会儿在系统页查看版本");
+}
+
+function startManualUpdate(log) {
+  const requestId = randomUUID();
+  const result = service.startDetachedUpdate({ requestId, onFailure(error) {
+    // 安装器自己的失败已有结果和事件。这里处理连安装器都没运行起来的情况。
+    if (updates.manualResult(requestId)) return;
+    const code = "update_start_failed";
+    const message = `没能开始更新：${error.message}`;
+    log(`[update] ${message}`);
+    emit({ type: "update.failed", severity: "warn", payload: { error_code: code, message } });
+    updates.recordManualResult(requestId, { ok: false, error: { code, message } });
+  } });
+  return { ...result, requestId, finished: waitForManualResult(requestId, { ref: false }) };
+}
+
 async function cmdUpdate() {
   const core = createCoreHandlers({});
   // --auto 不在 argv.mjs 的带值参数表里，on|off 就是紧跟在 update 后面的位置参数。
@@ -1059,10 +1095,30 @@ async function cmdUpdate() {
     else out(r);
     return r;
   }
-  const idle = updates.idleState();
-  if (!idle.idle && !has("--now")) throw new Error(`现在不适合更新：${idle.reason}。等忙完再试，或加 --now 强制更新`);
-  const r = await service.applyUpdate({ log: (m) => console.error(m) });
-  if (human) console.log(r.message);
+  const apply = () => service.applyUpdate({ log: (m) => console.error(m) });
+  let r;
+  if (has("--now")) {
+    const id = has("--detached-update") ? pos[1] : null;
+    try {
+      r = await apply();
+      if (id) updates.recordManualResult(id, r);
+    } catch (err) {
+      if (id) updates.recordManualResult(id, { ok: false, error: { code: err.code ?? "error", message: err.message } });
+      throw err;
+    }
+  } else {
+    try {
+      r = await call("update");
+    } catch (err) {
+      if (!["ENOENT", "ECONNREFUSED"].includes(err.code)) throw err;
+      r = await apply(); // 服务已停时也能升级修复，再由安装器拉起。
+    }
+    if (r.requestId) {
+      r = await waitForManualResult(r.requestId);
+      if (!r.ok && r.message) console.error(r.message);
+    }
+  }
+  if (human) console.log(r.message ?? r.error?.message);
   else out(r);
   if (!r.ok) process.exitCode = 1;
   return r;

@@ -728,21 +728,29 @@ export async function applyUpdate({ log = () => {}, env = process.env } = {}) {
  * 守护进程里要更新时用：另起一个脱离守护进程的 `hifabu update`，因为更新会停掉守护进程本身。
  * systemd 会把整个 cgroup 一起杀掉，所以那种情况用 systemd-run 让它出来单独成一个 unit。
  */
-export function startDetachedUpdate({ env = process.env } = {}) {
+export function startDetachedUpdate({ env = process.env, requestId = null, onFailure = () => {} } = {}) {
   const layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的，没法自动更新");
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
   const fd = openSync(paths().log, "a", 0o600);
-  const args = [process.execPath, CLI, "update", "--now"];
+  const args = [process.execPath, CLI, "update", "--now", ...(requestId ? ["--detached-update", requestId] : [])];
   const childEnv = { ...process.env, ...serviceEnvVars(env) };
   let child;
   const viaSystemd = readMeta()?.manager === "systemd" && run("systemd-run", ["--version"]).status === 0;
-  if (viaSystemd) {
-    child = spawn("systemd-run", ["--user", "--collect", `--unit=versekit-update-${Date.now()}`, ...args], { detached: true, stdio: ["ignore", fd, fd], env: childEnv });
-  } else {
-    child = spawn(args[0], args.slice(1), { detached: true, stdio: ["ignore", fd, fd], env: childEnv });
+  try {
+    const options = { detached: true, stdio: ["ignore", fd, fd], env: childEnv };
+    if (viaSystemd) {
+      child = spawn("systemd-run", ["--user", "--collect", ...(requestId ? ["--wait"] : []), `--unit=versekit-update-${Date.now()}`, ...args], options);
+    } else {
+      child = spawn(args[0], args.slice(1), options);
+    }
+  } finally {
+    closeSync(fd);
   }
+  child.once("error", onFailure);
+  if (requestId) child.once("exit", (code, signal) => {
+    if (code !== 0) onFailure(new Error(signal ? `更新进程收到 ${signal}` : `更新进程退出码 ${code}`));
+  });
   child.unref();
-  closeSync(fd);
   return { started: true, pid: child.pid, message: "已开始更新：服务会短暂重启，几十秒后回来；结果看系统页「设备」里这台电脑的版本" };
 }

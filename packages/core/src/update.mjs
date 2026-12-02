@@ -5,7 +5,7 @@
 // 约束：
 //   · 下载请求不带 token、不带任何个人信息，User-Agent 是固定的通用名；
 //   · 联网失败只记日志，不抛、不弹提醒，下一轮再试；
-//   · 更新只在空闲时发生：没有正在发的、没有打开的登录窗口、接下来 15 分钟内没有要发的。
+//   · 后台自动更新只在空闲时发生；手动更新只等正在发布的稿件。
 
 import { readEnv } from "./env.mjs";
 import { existsSync, readFileSync } from "node:fs";
@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { open, getMeta } from "./index.mjs";
+import { open, getMeta, emit } from "./index.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 
 export const DEFAULT_API = "https://hifabu.com/download";
@@ -21,7 +21,8 @@ export const DEFAULT_INTERVAL_HOURS = 6;
 /** 接下来这段时间里有要发的，就不更新。 */
 export const SOON_MS = 15 * 60e3;
 /** 登录窗口开了这么久还没动静，就当它已经被丢下了（不能让一个忘关的窗口永远挡住更新）。 */
-export const LOGIN_STALE_MS = 30 * 60e3;
+export const LOGIN_STALE_MS = 5 * 60e3;
+export const MANUAL_UPDATE_WAIT_MS = 30 * 60e3;
 const STATE_KEY = "update.state";
 
 export function apiBase(env = process.env) {
@@ -113,6 +114,17 @@ export function patchState(patch) {
   const next = { ...readState(), ...patch };
   open().prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(STATE_KEY, JSON.stringify(next));
   return next;
+}
+
+// The detached process records its result even if updating restarted the daemon.
+export function recordManualResult(id, result) {
+  const recent = readState().manual_results ?? [];
+  const record = { id, at: Date.now(), result };
+  patchState({ manual_results: [record, ...recent.filter((r) => r.id !== id)].slice(0, 4) });
+}
+
+export function manualResult(id) {
+  return readState().manual_results?.find((r) => r.id === id);
 }
 
 // ---------------------------------------------------------------- 检查
@@ -307,22 +319,114 @@ export async function recordCheck(opts = {}) {
 
 // ---------------------------------------------------------------- 空闲判断
 
+export function countActiveLogins(sessions, getAccount, now = Date.now()) {
+  let count = 0;
+  for (const [accountId, session] of sessions) {
+    if (now - session.activityAt >= LOGIN_STALE_MS) continue;
+    const account = getAccount(accountId);
+    if (!account) continue;
+    if (account.state === "ok" && (!session.wasOk || account.last_ok_at > session.lastOkAt)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+/** Include a run that has been claimed but has not reached the publish state transition yet. */
+export function runningPublishes(conn = open({ readonly: true })) {
+  return conn.prepare(`
+    WITH running(id) AS (
+      SELECT id FROM publish WHERE state IN ('auto_running', 'draft_running')
+      UNION
+      SELECT target_id FROM run WHERE kind = 'publish' AND state = 'running'
+    )
+    SELECT p.id, a.platform, COALESCE(NULLIF(a.display_name, ''), a.handle) AS accountName
+    FROM running r
+    LEFT JOIN publish p ON p.id = r.id
+    LEFT JOIN account a ON a.id = p.account_id
+    ORDER BY p.updated_at, r.id
+  `).all();
+}
+
 /**
  * 空闲 = 没有正在发布的、没有打开的登录窗口、接下来 15 分钟内没有要发的。
  * `loginsOpen` 由守护进程传入（登录会话在它的内存里）；不空闲就说清楚为什么。
  */
 export function idleState({ now = Date.now(), loginsOpen = 0 } = {}) {
   const conn = open({ readonly: true });
-  const running = conn.prepare("SELECT COUNT(*) AS n FROM publish WHERE state IN ('auto_running','draft_running')").get().n;
-  const runningRuns = conn.prepare("SELECT COUNT(*) AS n FROM run WHERE kind = 'publish' AND state = 'running'").get().n;
+  const running = runningPublishes(conn).length;
   const soon = conn
     .prepare("SELECT COUNT(*) AS n FROM publish WHERE state = 'queued' AND (scheduled_at IS NULL OR scheduled_at <= ?)")
     .get(now + SOON_MS).n;
   const reasons = [];
-  if (running || runningRuns) reasons.push(`有 ${Math.max(running, runningRuns)} 条正在发布`);
+  if (running) reasons.push(`有 ${running} 条正在发布`);
   if (loginsOpen > 0) reasons.push(`有 ${loginsOpen} 个登录窗口开着`);
   if (soon) reasons.push(`接下来 15 分钟内有 ${soon} 条要发`);
   return { idle: reasons.length === 0, reasons, reason: reasons.join("；") };
+}
+
+/** Hold new publishes while the current ones finish and while the updater is running. */
+export function createManualUpdate({ apply, platformLabel, log, now = Date.now, pollMs = 1000 }) {
+  let waiting = null;
+  let active = null;
+  let timer = null;
+
+  function waitStatus(publish) {
+    const label = publish?.platform ? platformLabel(publish.platform) : null;
+    return {
+      started: false,
+      queued: true,
+      waitUntil: waiting.until,
+      message: label && publish.accountName ? `等${label}「${publish.accountName}」这条发完就更新` : "等正在发布的稿件发完就更新",
+    };
+  }
+
+  function launch(force) {
+    if (active) return active;
+    clearTimeout(timer);
+    waiting = null;
+    const job = Promise.resolve().then(() => apply({ now: force }));
+    active = job.then(({ finished, ...result }) => result);
+    const release = () => { active = null; };
+    void job.then((result) => result.finished).then(release, release);
+    return active;
+  }
+
+  function checkWaiting() {
+    timer = setTimeout(async () => {
+      try {
+        const [publish] = runningPublishes();
+        if (publish && now() < waiting.until) {
+          waiting.publish = publish;
+          checkWaiting();
+          return;
+        }
+        await launch(false);
+      } catch (error) {
+        waiting = null;
+        const at = now();
+        const message = `没能开始更新：${error.message}`;
+        log(`[update] ${message}`);
+        emit({ type: "update.failed", severity: "warn", payload: { error_code: "update_start_failed", message } });
+        patchState({ last_failure: { at, message } });
+      }
+    }, Math.min(pollMs, Math.max(0, waiting.until - now())));
+    timer.unref?.();
+  }
+
+  return {
+    request(force) {
+      if (active || force) return launch(force);
+      if (waiting) return waitStatus(waiting.publish);
+      const [publish] = runningPublishes();
+      if (!publish) return launch(false);
+      waiting = { until: now() + MANUAL_UPDATE_WAIT_MS, publish };
+      checkWaiting();
+      return waitStatus(publish);
+    },
+    waiting: () => waiting ? waitStatus(waiting.publish) : null,
+    inProgress: () => Boolean(active),
+    canClaimPublish: () => !waiting && !active,
+  };
 }
 
 // ---------------------------------------------------------------- 状态视图（update.status）
@@ -359,6 +463,7 @@ export function statusView({ now = Date.now() } = {}) {
     lastUpdate: s.last_update ?? null,
     lastFailure: s.last_failure ?? null,
     inProgress: Boolean(s.in_progress && now - (s.in_progress.since ?? 0) < 30 * 60e3),
+    ...(s.manual_results?.[0] ? { lastManualResult: s.manual_results[0] } : {}),
   };
 }
 

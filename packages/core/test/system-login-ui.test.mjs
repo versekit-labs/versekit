@@ -100,13 +100,12 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     "account.logout": async ({ accountId }) => { db.prepare("UPDATE account SET state='expired' WHERE id=?").run(accountId); return { accountId, state: "expired" }; },
     "update.status": () => script.updated
       ? { version: "0.9.2", display: "0.9.2+bbbbbbb", commit: "b".repeat(40), short: "bbbbbbb", auto: true, intervalHours: 6, lastCheckAt: Date.now(), lastCheck: { latestVersion: "0.9.2", up_to_date: true, message: "已是最新" }, notes: releaseNotes, lastFailure: null, inProgress: false }
-      : { version: "0.9.1", display: "0.9.1+aaaaaaa", commit: "a".repeat(40), short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: Date.now() - 600e3, lastCheck: { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2", notes: releaseNotes }, lastUpdate: null, lastFailure: null, inProgress: script.updating > 0 && script.updating < 3 && (script.updating++, true) },
+      : { version: "0.9.1", display: "0.9.1+aaaaaaa", commit: "a".repeat(40), short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: Date.now() - 600e3, lastCheck: { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2", notes: releaseNotes }, lastUpdate: null, lastFailure: null, waiting: script.updateWaiting, inProgress: script.updating > 0 },
     update: async (args) => {
       if (args?.auto) return { auto: args.auto === "on" };
       script.seen.push({ cmd: "update" });
-      script.updating = 1;
-      setTimeout(() => { script.updated = true; }, 600);
-      return { started: true };
+      script.updateWaiting = { started: false, queued: true, waitUntil: Date.now() + 30 * 60e3, message: "等抖音「出海合规」这条发完就更新" };
+      return script.updateWaiting;
     },
   };
 
@@ -359,8 +358,16 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await click("[data-notes]");
     await shot("system-devices.png");
     await click("[data-updnow]");
+    await waitText(/等抖音「出海合规」这条发完就更新/, "ACC-update-09 等发布完成");
+    assert.equal(await tab.eval(`document.querySelector("[data-updnow]")`), null);
+    await tab.goto(`${base}/system?r=4#tab=devices&pollms=200`);
+    await waitText(/更新已排上/, "ACC-update-09 刷新后仍在排队");
+    await watch();
+    script.updateWaiting = null;
+    script.updating = 1;
     await waitText(/正在更新…/, "正在更新…");
     await shot("system-updating.png");
+    script.updated = true;
     await waitText(/0\.9\.2\+bbbbbbb/, "版本变了", 20e3);
     assert.match(await text(), /已是最新/);
     assert.ok(script.seen.some((s) => s.cmd === "update"));
