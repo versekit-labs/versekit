@@ -7,6 +7,7 @@
 // 所以规则可以被测试穷举，也不会在 HTTP 请求里卡住 3 秒去连飞书。
 
 import { OPTIONAL_CHECKS } from "./doctor.mjs";
+import { platformLabel } from "./cards.mjs";
 
 const fix = (kind, payload) => ({ kind, ...payload });
 
@@ -57,7 +58,7 @@ export function setupStatus({ doctor = null, accounts = [], channel = { bound: f
       id: "account.healthy",
       ok: bad.length === 0,
       blocking: bad.length > 0,
-      detail: bad.length ? `${bad.length} 个账号登录态失效（${bad.map((a) => `${a.platform} ${a.handle}`).join("、")}）` : "账号登录态正常",
+      detail: bad.length ? `${bad.length} 个账号登录态失效（${bad.map((a) => [platformLabel(a.platform), a.display_name].filter(Boolean).join(" ")).join("、")}）` : "账号登录态正常",
     },
   ];
   const accountDone = accounts.length > 0 && bad.length === 0;

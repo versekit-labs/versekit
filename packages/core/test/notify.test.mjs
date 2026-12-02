@@ -11,6 +11,8 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 const core = await import("../src/index.mjs");
 const { buildEventCard, resultCard, cardButtonCount } = await import("../src/cards.mjs");
 const { deliverPending, executeAction } = await import("../src/notify.mjs");
+const { addAccount, addGroup, getAccount, renameAccount } = await import("../src/store.mjs");
+const { checkAccount } = await import("../src/adapters.mjs");
 
 const db = () => core.open();
 let n = 0;
@@ -81,6 +83,8 @@ test("登录失效卡片带重新授权与转手动，且需要 accountId 才给
   const card = buildEventCard(event, {});
   assert.equal(card.header.template, "red");
   assert.equal(cardButtonCount(card), 2);
+  assert.match(JSON.stringify(card), /TikTok 的登录态已经失效/);
+  assert.doesNotMatch(JSON.stringify(card), /@me/);
 });
 
 test("内部 trace 不生成卡片，避免半夜吵醒人", () => {
@@ -96,6 +100,27 @@ test("执行结果卡片把按钮收起来", () => {
 });
 
 // ---------------------------------------------------------------- 投递
+
+test("ACC-acctname-06：登录失效事件投递时用当前账号名，旧事件载荷只有内部 handle 也能显示", async () => {
+  const group = addGroup({ name: "卡片账号组" });
+  const { id } = addAccount({ groupId: group.id, platform: "xiaohongshu", displayName: "旧名" });
+  const { handle } = getAccount(id);
+  const adapter = { platform: "xiaohongshu", adapter: { check: async () => ({ state: "expired" }) } };
+  await checkAccount([adapter], id);
+  const event = db().prepare("SELECT payload_json FROM event WHERE type = 'account.expired'").get();
+  assert.equal(JSON.parse(event.payload_json).handle, handle);
+  renameAccount(id, "主号");
+
+  const channel = fakeChannel();
+  const delivery = await deliverPending({ channel, binding: { external_user_id: "ou_1" } });
+  assert.equal(delivery.sent, 1);
+  const card = channel.sent[0].card;
+  const rendered = JSON.stringify(card);
+  assert.match(rendered, /小红书 主号 的登录态已经失效/);
+  assert.ok(!rendered.includes(handle));
+  assert.ok(!rendered.includes("旧名"));
+  assert.equal(card.elements.find((element) => element.tag === "action").actions[0].value.args.accountId, id);
+});
 
 test("同一事件只投递一次；再跑一遍不会重复发", async () => {
   const { eventId } = seed();

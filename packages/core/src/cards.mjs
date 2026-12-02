@@ -25,7 +25,9 @@ const line = (...parts) => parts.filter(Boolean).join("\n");
 /** 事件 → 卡片。返回 null 表示这类事件不发卡片（内部 trace 或还没有对应动作）。 */
 export function buildEventCard(event, { publish = null, account = null, now = Date.now(), approvalUrl = null } = {}) {
   const payload = event.payload ?? {};
-  const who = publish ? `${publish.platform} ${publish.account_name ?? `@${publish.handle}`}` : payload.platform ? `${payload.platform} @${payload.handle ?? ""}` : "";
+  const platform = account?.platform ?? publish?.platform ?? payload.platform;
+  const publishName = publish?.account_name !== publish?.handle ? publish?.account_name : null;
+  const who = [platformLabel(platform), account ? account.display_name : publishName].filter(Boolean).join(" ");
   const what = publish?.title ? `「${publish.title}」` : "";
   const reason = payload.code ? ERROR_CODES[payload.code]?.human ?? payload.message ?? "" : payload.message ?? payload.reason ?? "";
 
@@ -44,11 +46,12 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       break;
 
     case "publish.needs_human":
-      if (publish?.platform === "douyin" && (payload.reason === "result_unconfirmed" || payload.error_code === "result_unconfirmed")) {
+      if (publish && (payload.reason === "result_unconfirmed" || payload.error_code === "result_unconfirmed")) {
         if (publish.state !== "notify_pending" || publish.error_code !== "result_unconfirmed") return null;
         title = "结果待确认";
         template = "orange";
-        const caution = "先到抖音「内容管理 → 作品」核对，确认没发出去再重试，否则可能发两次。";
+        const where = publish.platform === "douyin" ? "抖音「内容管理 → 作品」" : `${platformLabel(publish.platform)} 的作品管理`;
+        const caution = `先到${where}核对，确认没发出去再重试，否则可能发两次。`;
         body = line(`${who} ${what}的发布结果待确认。`, payload.message ?? publish.error_message ?? caution);
         buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, event.id, now, "primary"));
         buttons.push({
@@ -88,7 +91,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     case "account.banned": {
       title = event.type === "account.expiring" ? "登录快过期了" : "登录失效";
       template = event.type === "account.expiring" ? "orange" : "red";
-      body = line(`${payload.platform ?? ""} @${payload.handle ?? ""} 的登录态${event.type === "account.expiring" ? "即将过期" : "已经失效"}。`, payload.detail ?? "", "点下面重新授权，会在这台电脑上打开登录页。");
+      body = line(`${who || "账号"} 的登录态${event.type === "account.expiring" ? "即将过期" : "已经失效"}。`, payload.detail ?? "", "点下面重新授权，会在这台电脑上打开登录页。");
       if (payload.accountId) {
         buttons.push(button("重新授权", "account.reauth", { accountId: payload.accountId }, event.id, now, "primary"));
         buttons.push(button("转手动", "account.mode", { accountId: payload.accountId, mode: "manual" }, event.id, now));
@@ -173,6 +176,7 @@ export const PLATFORM_LABEL = {
   xiaohongshu: "小红书",
   youtube: "YouTube",
   tiktok: "TikTok",
+  "tiktok-api": "TikTok",
 };
 export const platformLabel = (platform) => PLATFORM_LABEL[platform] ?? platform;
 

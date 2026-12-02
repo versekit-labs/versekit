@@ -25,8 +25,9 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile } from "./store.mjs";
+import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
+import { platformLabel } from "./cards.mjs";
 import { startAutoUpdate, buildInfo, displayVersion } from "./update.mjs";
 import { verifyApproval, applyApproval } from "./approval.mjs";
 import { adoptOrphanAccounts } from "../../driver-browser/src/index.mjs";
@@ -357,6 +358,8 @@ button.danger{color:#ff9b9b;border-color:#5a2a2a}
 .note{margin-top:14px;color:#8b9bab;font-size:12px}
 </style></head><body><div class="card">${body}</div></body></html>`;
 
+const escapeHtmlText = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 /**
  * 手机审批页：GET 展示，POST 执行。链接自带签名与有效期，页面不暴露任何其他能力。
  */
@@ -375,6 +378,8 @@ async function approvalPage(req, res, { token }) {
 
   const row = getPublishRow(data.p);
   if (!row) return sendHtml(404, page("找不到发布", `<h1>找不到这条发布</h1>`));
+  const account = getAccount(row.account_id, { includeRemoved: true });
+  const target = escapeHtmlText([platformLabel(row.platform), account?.display_name].filter(Boolean).join(" "));
 
   if (req.method === "POST") {
     let form;
@@ -390,7 +395,7 @@ async function approvalPage(req, res, { token }) {
         200,
         page("已处理", `<h1>${result.duplicate ? "已经处理过" : "已处理"}</h1>
           <p>${result.message}</p>
-          <p class="muted">${row.platform} @${row.handle} · ${row.title ?? ""}</p>
+          <p class="muted">${target} · ${row.title ?? ""}</p>
           <div class="note">可以关掉这个页面了。</div>`),
       );
     } catch (err) {
@@ -402,7 +407,7 @@ async function approvalPage(req, res, { token }) {
   return sendHtml(
     200,
     page("需要你拍板", `<h1>需要你拍板</h1>
-      <p class="muted">${row.platform} @${row.handle} · ${row.state}</p>
+      <p class="muted">${target} · ${row.state}</p>
       <p>${row.title ?? "（无标题）"}</p>
       ${reason ? `<p class="muted">原因：${reason}</p>` : ""}
       <form method="post" action="">

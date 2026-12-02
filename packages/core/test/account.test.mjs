@@ -8,10 +8,13 @@
 //   · 旧库（#11 的表结构）升级后同样成立。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-account-"));
 process.env.HIFABU_HOME = HOME;
@@ -21,15 +24,12 @@ const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
+const { approvalPath } = await import("../src/approval.mjs");
 
 const h = createCoreHandlers();
-let daemon = null;
 
 before(() => core.migrate());
-after(async () => {
-  await daemon?.close();
-  core.close();
-});
+after(() => core.close());
 
 test("account.add 必填 group：命令表、handler、store 三层都不允许无组账号", () => {
   assert.throws(() => parseArgs(findCommand("account.add"), { platform: "tiktok", name: "无组" }), /缺少参数：group/);
@@ -172,8 +172,9 @@ test("账号还有排队/在跑的发布时拒绝移除，避免移除后仍在�
   assert.equal(removed.removed, true);
 });
 
-test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保留旧 handle", async () => {
-  daemon = await startDaemon({ offline: true, runQueue: false, port: 0, socketPath: join(HOME, "vk-account.sock"), handlers: h });
+test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保留旧 handle", async (t) => {
+  const daemon = await startDaemon({ offline: true, runQueue: false, port: 0, handlers: h });
+  t.after(() => daemon.close());
   const base = `http://127.0.0.1:${daemon.port}`;
   const json = async (res) => ({ status: res.status, body: await res.json() });
   const post = (path, body) => fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -212,6 +213,11 @@ test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保
   assert.equal(taken.status, 400);
   assert.match(taken.body.error.message, /主号.*每个平台只能有一个/);
 
+  const work = store.createWork({ title: "重复发布测试", assetPath: "/tmp/a.mp4" });
+  const target = { workId: work.id, accountId: second.body.id };
+  store.createPublish(target);
+  assert.throws(() => store.createPublish(target), /已经发过 小红书 主号/);
+
   const removed = await json(await fetch(`${base}/api/accounts/${encodeURIComponent(added.body.id)}`, { method: "DELETE" }));
   assert.equal(removed.status, 200);
   assert.equal(removed.body.removed, true);
@@ -219,6 +225,46 @@ test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保
   const empty = await list(group);
   assert.deepEqual(empty.accounts, []);
   assert.deepEqual(empty.occupants, {});
+});
+
+test("ACC-acctname-06：手机确认页、GET /api/setup 和 vk setup 显示账号名", async (t) => {
+  const daemon = await startDaemon({ offline: true, runQueue: false, port: 0, handlers: h });
+  t.after(() => daemon.close());
+  const group = h["group.add"]({ name: "确认页测试组" });
+  const { id: accountId } = h["account.add"]({ platform: "xiaohongshu", name: "主号", group: group.id });
+  const account = store.getAccount(accountId);
+  h["group.use"]({ group: group.id });
+  store.setAccountState(account.id, "expired");
+  const work = store.createWork({ title: "手机确认测试", assetPath: "/tmp/a.mp4" });
+  const { id } = store.createPublish({ workId: work.id, accountId: account.id, mode: "notify" });
+  core.transitionPublish(id, "notify_pending", { reason: "manual" });
+
+  const base = `http://127.0.0.1:${daemon.port}`;
+  const approval = `${base}${approvalPath(id)}`;
+  const page = await fetch(approval);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /小红书 主号 · notify_pending/);
+  assert.ok(!html.includes(account.handle));
+
+  const input = new URLSearchParams({ decision: "cancel" });
+  const resultPage = await fetch(approval, { method: "POST", body: input });
+  assert.equal(resultPage.status, 200);
+  assert.match(await resultPage.text(), /小红书 主号/);
+
+  const expected = "1 个账号登录态失效（小红书 主号）";
+  const response = await fetch(`${base}/api/setup`);
+  assert.equal(response.status, 200);
+  const setup = await response.json();
+  const checks = setup.steps.find((step) => step.id === "account").checks;
+  assert.equal(checks.find((check) => check.id === "account.healthy").detail, expected);
+  const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "setup", "--human"], {
+    env: { ...process.env, HIFABU_OFFLINE: "1" },
+    timeout: 10_000,
+  });
+  assert.ok(stdout.includes(expected), stdout);
+  assert.ok(!stdout.includes(account.handle));
 });
 
 test("迁移 #11 旧库：补 removed_at，并把唯一索引换成只约束在用账号", () => {

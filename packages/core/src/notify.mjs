@@ -25,7 +25,7 @@ import {
 } from "./cards.mjs";
 import { getPublishRow } from "./publish-flow.mjs";
 import { approvalLink } from "./approval.mjs";
-import { getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
+import { getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
 import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, blockedSentences } from "./store.mjs";
 
 const RETRY_AFTER_MS = 60e3;
@@ -79,9 +79,11 @@ export async function deliverPending({ channel, binding, log = () => {}, now = D
       card = buildNewWorkCard({ ...summary, eventId: event.id, now, fromRelay: event.payload?.fromRelay });
     } else {
       const publish = event.publish_id ? getPublishRow(event.publish_id) : null;
+      const accountId = publish?.account_id ?? event.payload?.accountId;
+      const account = accountId ? getAccount(accountId, { includeRemoved: true }) : null;
       const approvalUrl =
         publish && ["publish.failed", "publish.needs_human"].includes(event.type) ? approvalLink(publish.id) : null;
-      card = buildEventCard(event, { publish, now, approvalUrl });
+      card = buildEventCard(event, { publish, account, now, approvalUrl });
     }
     if (!card) continue; // 内部 trace，不该打扰人
     // 这一类在系统页「通知」里关了：记成已跳过（重新打开后不会把旧的一股脑补发），不发卡片。

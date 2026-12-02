@@ -132,8 +132,9 @@ export function useGroup(ref) {
   return group;
 }
 
-export function getAccount(accountId) {
-  return open().prepare("SELECT * FROM account WHERE id = ? AND removed_at IS NULL").get(accountId) ?? null;
+export function getAccount(accountId, { includeRemoved = false } = {}) {
+  const sql = includeRemoved ? "SELECT * FROM account WHERE id = ?" : "SELECT * FROM account WHERE id = ? AND removed_at IS NULL";
+  return open().prepare(sql).get(accountId) ?? null;
 }
 
 export function findAccount(platform, handle = null) {
@@ -226,7 +227,7 @@ export function renameAccount(accountId, name) {
   const n = accountName(name);
   const account = open().prepare("SELECT * FROM account WHERE id = ?").get(accountId);
   if (!account) fail(`没有这个账号：${accountId}`, "vk account list");
-  if (account.removed_at) fail(`账号 ${account.handle}（${accountId}）已经移除，不能改名`);
+  if (account.removed_at) fail(`账号 ${account.display_name || platformName(account.platform)}（${accountId}）已经移除，不能改名`);
   const previous = account.display_name || account.handle;
   if (account.display_name === n) return { accountId, name: n, changed: false, previous };
   open().prepare("UPDATE account SET display_name = ? WHERE id = ?").run(n, accountId);
@@ -1194,7 +1195,8 @@ export function createPublish({
       .run(id, workId, cut, version, accountId, mode, visibility, scheduledAt, overrides ? JSON.stringify(overrides) : null, now, now);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) {
-      fail(`这支成片已经发过 ${account.platform} @${account.handle}：同一支成片对同一账号只能有一条发布`);
+      const target = [platformName(account.platform), account.display_name].filter(Boolean).join(" ");
+      fail(`这支成片已经发过 ${target}：同一支成片对同一账号只能有一条发布`);
     }
     throw err;
   }
