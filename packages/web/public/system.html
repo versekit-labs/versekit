@@ -1537,8 +1537,10 @@
   }
 
   // ── 启动 ────────────────────────────────────────────────────────────────
-  VK.ready()
-    .then(load)
+  window.VKShell.retryRead(
+    async () => { await VK.ready(); await load(); },
+    (waitingLong) => window.VKShell.showReconnect(main, "系统", waitingLong),
+  )
     .then(() => {
       if (ui.update?.waiting || ui.update?.inProgress) {
         ui.upd = { from: ui.update.commit ?? ui.update.display, since: Date.now() };
@@ -1550,8 +1552,7 @@
       if (params.get("platform") && ui.platforms.some((p) => p.platform === params.get("platform"))) { ui.addPlatform = params.get("platform"); draw(); }
       const hash = location.hash.slice(1);
       if (hash === "add") { document.getElementById("addrow")?.scrollIntoView({ block: "center" }); document.getElementById("add-name")?.focus(); }
-    })
-    .catch((err) => { main.innerHTML = `<div class="hd"><h1>系统</h1></div><div class="note bad">读不到数据：${esc(err.message)}。后台服务可能没在运行。</div>`; });
+    });
 })();
 </script>
 </body>
