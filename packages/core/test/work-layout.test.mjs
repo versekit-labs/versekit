@@ -366,3 +366,114 @@ test("ACC-layout-03 store.workView 与 daemon /media 路由为尚未生成平台
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("ACC-layout-03 单成片交付省略成片标题（cut.title === work.title）时，展开前后标题均只出现一次", async () => {
+  const home = mkdtempSync(join(tmpdir(), "vk-work-layout-single-cut-"));
+  const prevHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = home;
+  try {
+    const core = await import("../src/index.mjs");
+    const store = await import("../src/store.mjs");
+    const { createCoreHandlers } = await import("../src/handlers.mjs");
+    const { deliveryWorkPlan } = await import("../src/maker-handlers.mjs");
+    core.migrate();
+
+    const assetsDir = join(home, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(join(assetsDir, "zv.mp4"), Buffer.from("fake-mp4"));
+    writeFileSync(join(assetsDir, "zv_gen.png"), Buffer.from("fake-png"));
+
+    const TITLE = "单支成片交付的作品标题";
+    const plan = deliveryWorkPlan(
+      { work: { title: TITLE }, cuts: [{ video: "zv.mp4", cover: "zv_gen.png" }] },
+      (name) => join(assetsDir, name),
+    );
+    assert.equal(plan.cuts[0].title, plan.title, "deliveryWorkPlan 单成片省略成片名时应回退到作品标题");
+
+    const handlers = createCoreHandlers({
+      adapters: ["bilibili", "xiaohongshu"].map((platform) => ({ platform })),
+      offline: true,
+      log: () => {},
+    });
+    const group = handlers["group.add"]({ name: "单成片测试组" });
+    const bili = handlers["account.add"]({ platform: "bilibili", name: "B站号", group: group.name });
+    const xhs = handlers["account.add"]({ platform: "xiaohongshu", name: "小红书号", group: group.name });
+
+    const added = await handlers["work.add"]({
+      title: plan.title,
+      cuts: [{
+        title: plan.cuts[0].title,
+        versions: [{
+          language: "zh",
+          asset: plan.cuts[0].versions[0].asset,
+          meta: { cover: plan.cuts[0].cover },
+        }],
+      }],
+    });
+    const cutId = added.work.cuts[0].id;
+    store.createPublish({ workId: added.id, cutId, accountId: bili.id, scheduledAt: Date.now() + 3600e3 });
+    store.createPublish({ workId: added.id, cutId, accountId: xhs.id, scheduledAt: Date.now() + 7200e3 });
+
+    const work = store.showWork(added.id);
+    const { main, click } = await openWorkPage(work);
+
+    // 展开前：标题只在 H1 出现一次，成片卡片不重复写作品标题
+    assert.equal(main.innerHTML.split(TITLE).length - 1, 1, "展开前 #main 中主标题只应出现 1 次");
+    assert.match(main.innerHTML, /<span class="cn"><b>成片<\/b>/);
+
+    // 点成片卡片展开后：展开区标题和 video data-label 也不重复写作品标题
+    click({ see: cutId });
+    assert.match(main.innerHTML, new RegExp(`data-cut-viewer="${cutId}"`));
+    assert.equal(main.innerHTML.split(TITLE).length - 1, 1, "展开成片后 #main 中主标题仍只应出现 1 次");
+    assert.match(main.innerHTML, /<div class="vi-hd"><b>成片<\/b>/);
+    assert.match(main.innerHTML, /data-label="成片"/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HIFABU_HOME;
+    else process.env.HIFABU_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("ACC-layout-03 多成片中某支成片名等于作品标题时，卡片、展开区与双条平台行均不重复写主标题", async () => {
+  const TITLE = "多成片同名回退测试";
+  const work = {
+    id: "w_dup_title",
+    title: TITLE,
+    createdAt: Date.now(),
+    cuts: [
+      {
+        id: "c1",
+        title: TITLE,
+        versions: [{ id: "v1", language: "zh", cover: "/media/v1?cover=1" }],
+        publishes: [{ id: "p1", platform: "bilibili", state: "pending_confirm", title: TITLE }],
+      },
+      {
+        id: "c2",
+        title: "竖屏版",
+        versions: [{ id: "v2", language: "zh", cover: "/media/v2?cover=1" }],
+        publishes: [{ id: "p2", platform: "bilibili", state: "pending_confirm", title: TITLE }],
+      },
+    ],
+  };
+
+  const { main, click } = await openWorkPage(work);
+  assert.equal(main.innerHTML.split(TITLE).length - 1, 1, "展开前主标题只应出现 1 次");
+  assert.match(main.innerHTML, /<span class="cn"><b>成片 1<\/b>/);
+  assert.match(main.innerHTML, /data-dup-cut>成片 1<\/span>/);
+  assert.match(main.innerHTML, /data-dup-cut>竖屏版<\/span>/);
+
+  click({ see: "c1" });
+  assert.equal(main.innerHTML.split(TITLE).length - 1, 1, "展开同名成片后主标题仍只应出现 1 次");
+  assert.match(main.innerHTML, /<div class="vi-hd"><b>成片 1<\/b>/);
+
+  // 另一支被同名成片覆盖时，说明里也不重复写主标题
+  const covered = structuredClone(work);
+  covered.cuts[1].publishes[0] = {
+    id: "p2", platform: "bilibili", state: "failed", title: TITLE,
+    coveredBy: { cutTitle: TITLE, state: "published" },
+  };
+  covered.cuts[0].publishes[0].state = "published";
+  const second = await openWorkPage(covered);
+  assert.match(second.main.innerHTML, /已经用另一支成片发了/);
+  assert.equal(second.main.innerHTML.split(TITLE).length - 1, 1, "覆盖说明不应再写一遍主标题");
+});

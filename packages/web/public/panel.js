@@ -292,15 +292,15 @@ window.VKPanel = function createPanel(state) {
     return bits.length ? bits.join(" · ") : "都处理完了";
   }
 
-  function mediaBox(cut) {
+  function mediaBox(cut, label = cut.title) {
     const versions = cut.versions ?? [];
     const chosen = versions.find((v) => v.id === state.ver.get(cut.id)) ?? versions[0] ?? null;
-    if (!chosen) return fallback(cut.title, "这支成片还没有可播放的语言版本");
+    if (!chosen) return fallback(label, "这支成片还没有可播放的语言版本");
     // #t=0.1：先解出一帧当封面用，否则 video 在用户点播放前是一块黑。
     const src = `${VK.media(chosen.id)}#t=0.1`;
     // 选中版本有封面就带 poster，没点播放前看到的是封面；切语言重画时跟着换（ACC-cover-02）。
     const poster = chosen.cover ? ` poster="${esc(chosen.cover)}"` : "";
-    return `<video controls preload="metadata" src="${src}"${poster} data-media="1" data-label="${esc(cut.title)}"></video>`;
+    return `<video controls preload="metadata" src="${src}"${poster} data-media="1" data-label="${esc(label)}"></video>`;
   }
 
   // ── 封面一行（ACC-cover-03/04）：这支用哪张封面发，写在确认之前 ──────────────────
@@ -654,6 +654,9 @@ window.VKPanel = function createPanel(state) {
   function editHtml(work, cut) {
     const ed = state.ed;
     const one = work.cuts.length === 1;
+    // 成片名和作品标题一样时，副标题换成序号，不把标题再写一遍（ACC-layout-03）。
+    const cutName = String(cut.title ?? "").trim() === String(work.title ?? "").trim()
+      ? `成片 ${work.cuts.findIndex((c) => c.id === cut.id) + 1}` : cut.title;
     const langs = ed.versions.filter((v) => ed.common[v.id]);
     const cm = ed.common[ed.vid];
     const ids = [...ed.pubs.keys()].filter((id) => ed.pubs.get(id).p.versionId === ed.vid).sort((a, b) => orderOf(ed.pubs.get(a).p.platform) - orderOf(ed.pubs.get(b).p.platform));
@@ -678,7 +681,7 @@ window.VKPanel = function createPanel(state) {
         `<span class="sm" data-sum="${esc(id)}"></span><span class="tm" data-tsum="${esc(id)}"></span></button>${body}</div>`;
     }).join("");
     return `<section class="cp" aria-label="改内容" data-ed-root>` +
-      `<div class="cph"><h3>改内容</h3><span class="sub">${one ? "" : esc(cut.title)}<span data-dur${one ? "" : ' data-sep="1"'}></span></span>` +
+      `<div class="cph"><h3>改内容</h3><span class="sub">${one ? "" : esc(cutName)}<span data-dur${one ? "" : ' data-sep="1"'}></span></span>` +
       (langs.length > 1 ? `<span class="seg" role="group" aria-label="改哪个语言版本的文案">${langs.map((v) => `<button type="button" data-ed="lang" data-arg="${esc(v.id)}" aria-pressed="${v.id === ed.vid}">${esc(v.language)}</button>`).join("")}</span>` : "") + `</div>` +
       `<div class="edc"><div class="edt"><h2>通用文案${langs.length > 1 ? " · " + esc(langOf(ed, ed.vid)) : ""}</h2><span class="sub" data-folnote></span></div>` +
       FIELDS.map(([f, n]) => `<label class="lab" for="c-${f}">${n}${f === "tags" ? "（用空格分开）" : ""}</label>` +

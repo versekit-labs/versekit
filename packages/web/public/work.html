@@ -200,6 +200,14 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     (cut.publishes ?? []).map((p) => ({ p, cut, cutIndex })));
   const allPubs = (work) => allEntries(work).map((x) => x.p);
 
+  /** 成片在页面上的显示名：与作品标题相同时不再重复写一遍标题（ACC-layout-03）。 */
+  function cutLabel(work, cut, cutIndex = 0) {
+    const raw = String(cut?.title ?? "").trim();
+    const workTitle = String(work?.title ?? "").trim();
+    if (raw && raw !== workTitle) return raw;
+    return (work?.cuts?.length ?? 0) > 1 ? `成片 ${cutIndex + 1}` : "成片";
+  }
+
   function pickCut(work, prefer) {
     if (prefer && work.cuts.some((c) => c.id === prefer)) return prefer;
     return (work.cuts.find((c) => editableOf(c).length) ?? work.cuts.find(cutHasPending) ??
@@ -299,9 +307,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   function commonCopySection(work) {
     const ps = allPubs(work);
     const versions = (work.cuts ?? []).flatMap((c) => c.versions ?? []);
+    const workTitle = String(work.title ?? "").trim();
     const isAsciiTitle = (t) => typeof t === "string" && /^[A-Za-z0-9]/.test(t.trim());
-    const enTitle = ps.map((p) => p.title).find((t) => t && t !== work.title && isAsciiTitle(t)) ??
-      versions.map((v) => v.generic?.title).find((t) => t && t !== work.title && isAsciiTitle(t)) ?? "";
+    const enTitle = ps.map((p) => p.title).find((t) => t && t.trim() !== workTitle && isAsciiTitle(t)) ??
+      versions.map((v) => v.generic?.title).find((t) => t && t.trim() !== workTitle && isAsciiTitle(t)) ?? "";
     const primaryBody = ps.find((p) => p.body && !isAsciiTitle(p.title))?.body ??
       versions.find((v) => v.generic?.body)?.generic?.body ??
       ps.find((p) => p.body)?.body ?? "";
@@ -324,7 +333,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   /** 展开区：展示这一支成片的视频播放器和全部封面（含平台多比例封面及未生成平台稿的版本封面）。 */
-  function cutViewerHtml(cut) {
+  function cutViewerHtml(work, cut, cutIndex = 0) {
+    const label = cutLabel(work, cut, cutIndex);
     const versions = cut.versions ?? [];
     const showVers = versions.length > 1;
     const chosen = chosenVersion(cut);
@@ -394,9 +404,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const orient = cutOrientation(cut) === "v" ? " vert" : "";
 
     return `<div class="panel viewer${orient}" data-cut-viewer="${esc(cut.id)}">` +
-      `<div class="vv">${mediaBox(cut)}${verBar}</div>` +
+      `<div class="vv">${mediaBox(cut, label)}${verBar}</div>` +
       `<div class="vi">` +
-      `<div class="vi-hd"><b>${esc(cut.title)}</b><span class="faint" data-dur></span>` +
+      `<div class="vi-hd"><b>${esc(label)}</b><span class="faint" data-dur></span>` +
       `<button class="btn sm" type="button" data-see-close>收起</button></div>` +
       `<div class="faint" style="margin-top:10px">封面</div>` +
       `${covHtml}${noteHtml}${warnings}${noPubsNote}</div></div>`;
@@ -404,8 +414,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
   /** 成片和封面区：列出全部成片，点一支展开播放与封面（ACC-layout-03）。 */
   function cutsSection(work) {
-    const cards = (work.cuts ?? []).map((cut) => {
+    const cards = (work.cuts ?? []).map((cut, cutIndex) => {
       const orient = cutOrientation(cut);
+      const label = cutLabel(work, cut, cutIndex);
       const ps = cut.publishes ?? [];
       const badges = ps.length
         ? `<span class="pfs">${ps.map((p) => {
@@ -418,13 +429,14 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         : `<span class="faint">未生成平台稿</span>`;
       return `<button class="cut" type="button" data-see="${esc(cut.id)}" aria-pressed="${state.seeCutId === cut.id}">` +
         `<span class="cut-th ${orient}">${cutThumbHtml(cut)}<i class="play" aria-hidden="true"></i></span>` +
-        `<span class="cn"><b>${esc(cut.title)}</b><small data-cut-dur="${esc(cut.id)}">${ps.length ? `${ps.length} 个平台` : "还没生成平台稿"}</small>${badges}</span></button>`;
+        `<span class="cn"><b>${esc(label)}</b><small data-cut-dur="${esc(cut.id)}">${ps.length ? `${ps.length} 个平台` : "还没生成平台稿"}</small>${badges}</span></button>`;
     }).join("");
-    const seeCut = state.seeCutId ? (work.cuts ?? []).find((c) => c.id === state.seeCutId) : null;
+    const seeIndex = state.seeCutId ? (work.cuts ?? []).findIndex((c) => c.id === state.seeCutId) : -1;
+    const seeCut = seeIndex >= 0 ? work.cuts[seeIndex] : null;
     return `<section aria-label="成片和封面" data-cuts-section>` +
       `<div class="sec-lbl">成片和封面 · ${work.cuts.length} 支</div>` +
       `<div class="cuts">${cards}</div>` +
-      `${seeCut ? cutViewerHtml(seeCut) : ""}</section>`;
+      `${seeCut ? cutViewerHtml(work, seeCut, seeIndex) : ""}</section>`;
   }
 
   /** 顶部确认条：在标题与成片区下面、不吸底，沿用 ACC-confirm-fb-07 文案确认整部作品剩下的全部。 */
@@ -521,7 +533,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       orderOf(a.p.platform) - orderOf(b.p.platform) ||
       a.cutIndex - b.cutIndex);
 
-    const rows = restEntries.map(({ p, cut }) => {
+    const workTitle = String(work.title ?? "").trim();
+    const enTrim = String(enTitle ?? "").trim();
+    const rows = restEntries.map(({ p, cut, cutIndex }) => {
       const name = pfName(p.platform);
       const isPub = PUBLISHED.has(p.state);
       const isDup = (pfCounts.get(p.platform) ?? 0) > 1;
@@ -597,7 +611,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       }
 
       // 标题只在与主标题（及已展示的英文标题）不同、且不是成片默认回退名时才在行上注明；正常行绝不出现横屏/竖屏（同一平台有两条时除外）。
-      const diffTitle = p.title && p.title !== work.title && p.title !== enTitle && (p.titleEdited || p.title !== cut.title)
+      const pTitle = String(p.title ?? "").trim();
+      const diffTitle = pTitle && pTitle !== workTitle && pTitle !== enTrim && (p.titleEdited || p.title !== cut.title)
         ? `<div class="faint clip">标题：${esc(p.title)}</div>` : "";
       const extras = [
         duplicateHint(p, hasCopyFix),
@@ -610,7 +625,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       return `<div class="plat-row${bad ? " bad" : ""}${p.state === "skipped" ? " off" : ""}" data-platform-row="${esc(p.platform)}" data-publish-id="${esc(p.id)}">` +
         `${pfBadge(p.platform, badgeState)}${rowCoverButton(p, cut)}` +
         `<div class="grow"><div class="t"><span>${esc(name)}</span>` +
-        `${isDup ? `<span class="faint" data-dup-cut>${esc(cut.title)}</span>` : ""}` +
+        `${isDup ? `<span class="faint" data-dup-cut>${esc(cutLabel(work, cut, cutIndex))}</span>` : ""}` +
         `${p.accountName ? `<span class="faint">${esc(p.accountName)}</span>` : ""}</div>${diffTitle}</div>` +
         `${statusHtml}<div class="acts">${actsHtml}</div>` +
         `${extras.length ? `<div class="row-extra">${extras.join("")}</div>` : ""}</div>`;
@@ -679,7 +694,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const manual = p.state === "notify_pending";
     const summary = locked ? (acked ? "已标为改好" : "已发出，但被锁成了私享")
       : covered ? "这支没发出去。" : manual && !p.error ? "需要你手动处理" : "没有发出去";
-    const detail = covered ? `这个作品的${name}已经用「${covered.cutTitle}」${PUBLISHED.has(covered.state) ? "发了" : "安排发布了"}。`
+    const coveredCut = String(covered?.cutTitle ?? "").trim() === String(state.work?.title ?? "").trim()
+      ? "另一支成片" : `「${covered?.cutTitle}」`;
+    const detail = covered ? `这个作品的${name}已经用${coveredCut}${PUBLISHED.has(covered.state) ? "发了" : "安排发布了"}。`
       : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
     const history = '<a class="btn" data-open-history="1" href="#history">看经过</a>';
     const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
@@ -865,7 +882,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
             }
           }
         } catch (err) {
-          failures.push(`${cut.title}：${err.message || "没成功"}`);
+          failures.push(`${cutLabel(work, cut, work.cuts.indexOf(cut))}：${err.message || "没成功"}`);
         }
       }
       if (failures.length) {
@@ -889,7 +906,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
   /** 作品级先不发：单成片直接调 skipCut；多成片逐个调用，部分失败如实写出。 */
   function skipAllPending() {
-    const cuts = (state.work?.cuts ?? []).filter((c) => pending(c).length > 0);
+    const work = state.work;
+    const cuts = (work?.cuts ?? []).filter((c) => pending(c).length > 0);
     if (!cuts.length) return;
     act(async () => {
       const failures = [];
@@ -899,7 +917,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           await VK.skipCut(cut.id);
           done++;
         } catch (err) {
-          failures.push(`${cut.title}：${err.message || "没成功"}`);
+          failures.push(`${cutLabel(work, cut, work.cuts.indexOf(cut))}：${err.message || "没成功"}`);
         }
       }
       if (failures.length) {
@@ -968,7 +986,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         return;
       }
     }
-    if (p && d.drop) { act(() => VK.dropPublish(p.id), dropMessage(p, hit.cut.title)); return; }
+    if (p && d.drop) { act(() => VK.dropPublish(p.id), dropMessage(p, cutLabel(state.work, hit.cut, hit.cutIndex))); return; }
     if (p && d.retry) {
       if (!p.coveredBy) { act(() => VK.retryPublish(p.id), "正在重试"); return; }
       state.retryId = p.id;
