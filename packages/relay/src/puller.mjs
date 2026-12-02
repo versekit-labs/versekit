@@ -178,7 +178,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
     } catch (err) {
       onProgress(null);
       if (err instanceof RelayError && err.code === "hash_mismatch") {
-        failure = { errorCode: err.code, reason: `文件「${current?.name ?? "成片"}」下载后校验不过（sha256 不符），没收下。请从制作机重新交付一次。` };
+        failure = { errorCode: err.code, reason: `发布机收到的文件「${current?.name ?? "成片"}」不完整，请在制作机上重新交一次。` };
       }
       else if (["invalid_manifest", "local_path_in_manifest", "schema_unsupported"].includes(err.code)) {
         failure = { errorCode: err.code, reason: err.message, nextStep: err.hint };

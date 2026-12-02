@@ -130,7 +130,7 @@ test("ACC-deliver-03 CLI 退出、断网、服务重启后继续上传，丢回�
     return row.errorCode === "unreachable" && row;
   }, "断网任务排队");
   assert.equal(waiting.state, "queued");
-  assert.match(waiting.message, /网通了会自动接着传/);
+  assert.equal(waiting.message, "Hifabu 连不上，已经排队。网通后会自动接着传。");
   assert.deepEqual(putOffsets, []);
 
   // CLI 子进程已经结束，只有服务在运行。网恢复后自动开始传，传到中途再次断开。
@@ -164,7 +164,7 @@ test("ACC-deliver-03 CLI 退出、断网、服务重启后继续上传，丢回�
     return row.state === "failed" && row;
   }, "后台上传留下永久失败");
   assert.equal(failed.errorCode, "disk_low");
-  assert.match(failed.nextStep, /清出中转空间/);
+  assert.equal(failed.nextStep, "等 Hifabu 有足够的传片空间后再试。");
   const event = (await cli("events")).rows.find((row) => row.type === "delivery.failed");
   assert.ok(event);
 });

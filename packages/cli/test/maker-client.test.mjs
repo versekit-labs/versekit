@@ -1076,6 +1076,14 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   await eventually(() => !existsSync(join(envData, "uploader.lock")));
   assert.equal(existsSync(join(envData, "device.json")), false);
 
+  await t.test("ACC-words-02: both CLIs report that Hifabu is waiting for the publisher", async () => {
+    const args = ["delivery", "show", envRow.id, "--human"];
+    const [full, plugin] = await Promise.all([runFull(...args), runMaker(...args)]);
+    assert.equal(plugin.stdout, full.stdout);
+    assert.match(full.stdout, /已交到 Hifabu，等发布机来取。/);
+    assert.doesNotMatch(full.stdout, /中转/);
+  });
+
   await t.test("ACC-plugin-fb-19 / ACC-acctname-02: both CLIs display account names and confirmed destinations", async () => {
     const account = { account: "AssureLane", accountId: "acc_test", handle: "AI", platform: "xiaohongshu" };
     const summary = {

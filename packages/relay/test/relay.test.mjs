@@ -210,7 +210,9 @@ test("ACC-relay-02 失败自动重试：服务暂时 503 / 断线之后能传完
   assert.ok(hits >= 3, "前两次失败后自动重试");
   assert.ok(existsSync(join(dataDir, "blobs", f.sha256)));
   // 401 这类重试没用的错，直接说人话，不重试
-  await assert.rejects(pushBlob({ url, token: "bad", ...f, file: f.path, retries: 3, backoffMs: 1 }), /不认这个 token/);
+  await assert.rejects(pushBlob({ url, token: "bad", ...f, file: f.path, retries: 3, backoffMs: 1 }), {
+    code: "unauthorized", message: "Hifabu 无法验证这台电脑的登录，请检查 Hifabu 登录。",
+  });
 });
 
 test("ACC-relay-03 下载走 Range 续传并核对 sha256；半截文件接着下", async () => {
@@ -227,6 +229,18 @@ test("ACC-relay-03 下载走 Range 续传并核对 sha256；半截文件接着�
   assert.equal(await hashFile(dest), f.sha256);
   assert.ok(!existsSync(`${dest}.part`));
   assert.equal(statSync(dest).size, f.size);
+});
+
+test("ACC-words-02 发布机收到的文件不完整时，投递详情只提示在制作机重交", async () => {
+  const file = fileOf("failed-copy.mp4", Buffer.from("hash-mismatch-status"));
+  const sent = await pushDelivery({ url, token: PUSH, group: "组", manifest: manifest(file), files: [file] });
+  const reason = `发布机收到的文件「${file.name}」不完整，请在制作机上重新交一次。`;
+  await reportState({ url, token: PULL, id: sent.id, state: "failed", errorCode: "hash_mismatch", reason });
+  const row = await getDeliveryStatus({ url, token: PUSH, id: sent.id });
+  const status = deliveryStatusView(row, row);
+  assert.equal(status.errorCode, "hash_mismatch");
+  assert.equal(status.message, `没交成：${reason}`);
+  assert.equal(status.nextStep, "请在制作机上重新交一次。");
 });
 
 test("ACC-relay-06 拉取一轮会逐个报进展：先说共几个，每个开始/结束一条，带作品标题和大小", async () => {
@@ -259,7 +273,7 @@ test("ACC-relay-06 拉取一轮会逐个报进展：先说共几个，每个开�
   assert.deepEqual(again, [{ type: "round", total: 0 }]);
 });
 
-test("ACC-deliver-04 发布机下载进度与六小时离线文案，记住最后来取的时间与最近测速", async () => {
+test("ACC-deliver-04 / ACC-words-02 发布机下载进度与六小时离线文案，记住最后来取的时间与最近测速", async () => {
   const config = { dataDir: join(ROOT, "activity-test"), pushToken: PUSH, pullToken: PULL, now: () => clock, freeBytes: () => free };
   let cloud = createRelayServer(config);
   let baseUrl = `http://127.0.0.1:${await cloud.listen()}`;
@@ -276,19 +290,19 @@ test("ACC-deliver-04 发布机下载进度与六小时离线文案，记住最�
     const waiting = await show();
     assert.equal(waiting.state, "waiting");
     assert.equal(waiting.lastPullAt, null);
-    assert.match(waiting.message, /还没来取/);
+    assert.equal(waiting.message, "已交到 Hifabu，等发布机来取。");
     await assert.rejects(listDeliveryStatus(publisher()), { status: 401 });
 
     clock += 3000;
     await listDeliveries(publisher());
     const lastPullAt = clock;
     clock += 3 * 60_000;
-    assert.match((await show()).message, /上次来取是 3 分钟前/);
+    assert.equal((await show()).message, "已交到 Hifabu，等发布机来取。发布机上次来取是 3 分钟前。");
     clock = lastPullAt + 6 * 3600e3;
     const offline = await show();
     assert.equal(offline.lastPullAt, lastPullAt, "制作机多次看状态也不算发布机来取");
     assert.equal(offline.offline, true);
-    assert.match(offline.message, /已到中转，但发布机 6 小时没来取。打开那台电脑上的 Hifabu 就会自动下载/);
+    assert.equal(offline.message, "已交到 Hifabu，发布机 6 小时没来取。打开那台电脑上的 Hifabu 就会自动下载。");
 
     await listDeliveries(publisher());
     await reportState({ ...publisher(), id, state: "downloading", progress: { received: 400, bytesPerSecond: 12 } });

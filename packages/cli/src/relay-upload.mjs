@@ -76,10 +76,10 @@ export function createRelayUploadQueue({ log = () => {}, connection, state, onFa
         const { id, url, connectionKey, title, group, totalBytes, createdAt, uploadBytesPerSecond } = job;
         const errorCode = failure.code ?? "upload_failed";
         const reason = failure.message;
-        const nextStep = errorCode === "disk_low" || errorCode === "quota_exceeded" ? "清出中转空间后，再从制作机重新交付。"
+        const nextStep = errorCode === "disk_low" || errorCode === "quota_exceeded" ? "等 Hifabu 有足够的传片空间后再试。"
           : errorCode === "relay_disabled" ? "到我的 Hifabu 申请开通传片，再从制作机重新交付。"
           : errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
-          : "检查中转连接后，从制作机重新交付。";
+          : "请在 Hifabu 查看这条投递的失败原因。";
         const failed = { id, url, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond, sent: progress.sent, errorCode, reason, nextStep };
         onFailure(failed);
         state.finishJob(job.id, failed, updatedAt - RETENTION_MS);

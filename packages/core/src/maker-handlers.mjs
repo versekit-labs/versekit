@@ -292,8 +292,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
   const makerFailures = (cfg) => state.failures().filter((row) => sameMaker(row, cfg) && Date.now() - row.updatedAt < RETENTION_MS);
   const withNotice = (view, notices) => {
     const notice = notices.get(view.id);
-    const message = uploadQueue?.background && view.state === "waiting" ? view.message.replace(/^已到中转/, "已交到 Hifabu") : view.message;
-    return { ...view, message, ...(notice ? { notice } : {}) };
+    return { ...view, ...(notice ? { notice } : {}) };
   };
   const makerNotices = (cfg) => new Map((state.notices?.() ?? []).filter((row) => sameMaker(row, cfg)).map(({ id, notice }) => [id, notice]));
   const localStatus = (row, lastPullAt = null) => {
@@ -310,7 +309,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           ["group_not_found", "publisher_unavailable"].includes(errorCode))) {
         message = reason ?? message;
       } else if (uploadQueue?.flush) message = "已排队，下次交付时会接着传。";
-      else if (errorCode === "unreachable") message = "中转连不上，已经排队。网通了会自动接着传，不用再说一遍。";
+      else if (errorCode === "unreachable") message = "Hifabu 连不上，已经排队。网通后会自动接着传。";
       else if (errorCode) message = "上传中断，已经排队。后台会自动接着传。";
       return { ...view, label: "排队中", message, ...(errorCode ? { errorCode, reason, retryAt } : {}),
         ...(row.groupOptions ? { groupOptions: row.groupOptions } : {}), ...(row.notice ? { notice: row.notice } : {}) };
@@ -493,7 +492,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         if (freeBytes != null && freeBytes - result.bytes < minFreeBytes) {
           const gb = (n) => `${(n / 1024 ** 3).toFixed(1)}GB`;
           const message = uploadQueue?.background ? "Hifabu 传片空间暂时满了，交付会先排队。"
-            : `中转空间不够：剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。先清理中转，或等已交到发布机的旧投递满 7 天自动清理。`;
+            : `Hifabu 传片空间不足，剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。已送到发布机的旧投递满 7 天会自动清理。`;
           warnings.push({ code: "disk_low", message });
         }
         return {
@@ -516,7 +515,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const needsUpload = result.files.some(({ upload }) => upload);
       const submitted = (delivery) => ({
         id: delivery.id, state: delivery.state, group: groupName, ...result, ...deliveryNotes,
-        message: `${advisory}${needsUpload ? "已上传到中转" : "已提交清单到中转"}，投递 ${delivery.id}，等发布机拉取（发布机上之后一律待确认，不会自动发）`,
+        message: `${advisory}已交到 Hifabu，等发布机来取。投递 ${delivery.id}。发布机收下后会等你确认。`,
         ...(warnings.length ? { warning: warnings[0] } : {}),
       });
       if (uploadQueue) {
@@ -546,9 +545,9 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         return submitted(delivery);
       } catch (err) {
         const errorCode = err.code ?? "upload_failed";
-        const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "清出中转空间后，再从制作机重新交付。"
-          : errorCode === "relay_disabled" ? "到我的 Hifabu 申请开通传片，再从制作机重新交付。"
-          : "检查中转连接后，从制作机重新交付。");
+        const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "等 Hifabu 有足够的传片空间后再试。"
+          : errorCode === "relay_disabled" ? "请到「我的 Hifabu」申请开通传片。"
+          : "请在 Hifabu 查看这条投递的失败原因。");
         const failed = { ...upload, updatedAt: Date.now(), errorCode, reason: err.message, nextStep };
         state.finishJob(id, failed, Date.now() - RETENTION_MS);
         onFailure(id, failed);
