@@ -5,6 +5,13 @@ primary_target: "docs/design/system.html"
 related_targets: ["packages/web/public/system.html"]
 ---
 
+---
+version: 1
+slug: "docs-design-system-html"
+primary_target: "docs/design/system.html"
+related_targets: ["packages/web/public/system.html"]
+---
+
 # 系统
 
 **模式**：Operate。只按桌面宽度设计，窄屏不坏即可。
@@ -114,3 +121,17 @@ SIGNATURE：登录就在那一行下面展开，二维码直接在网页里。
   - 登录过程（二维码、短信、窗口、官方授权、填写应用凭证）照旧在该账号行下方就地展开。
 - **明确不做**：不改 `core` 命令语义、数据库 schema 或协议版本；不动发布前人确认和 TikTok 官方接口设置块；不在本单重排「发布方案」「设备」「通知」三个分段；不连真实平台。
 - **数据从哪来**：`account.list`、`account.add`、`account.rename`、`account.switch`、`account.remove`、`account.login.*`、`account.connect`、`account.credentials`、`platform.list`、`machine.status`、`components`。
+
+## 系统 · 这台发布机（#690，ACC-layout-08）
+
+本节取代上文「设备」分段的表格结构。
+
+- **为谁与解决什么**：创作者看一眼这台发布机是否正常。出了情况时，知道发生了什么、点哪一个按钮。
+- **对象与职责**：对象只有一台发布机，不用表格。分段名「这台发布机」，地址片段仍是 `#tab=devices`。
+- **平时的结构**：三行：这台发布机（Hifabu 账号、在线）；版本（版本号、已是最新、检查更新）；自动更新（开关，「有新版本时，在不发布的时候自己更新」）。下面默认收起的「详情」：网络位置（城市和 IP，下附「城市数据：DB-IP」署名）、接收成片（状态、上次收到的时间）、登录的账号与「退出这台」。配过旧接法的机器在「详情」里有「接入中转 / 断开中转」。
+- **提示**：只在有情况时出现在三行上方，一条一句人话加按钮：有新版本（看更新了什么、现在更新）；更新排队（发布机给的「等…这条发完就更新」，无按钮）；位置变了（是我换了网络，继续发 / 再查一次）；更新没成功（再试一次）；查城市的数据没下载下来（重新下载）；组件缺了且用得上（安装）；收不到新内容或某条没收下（现在再收一次）。
+- **状态词表**：在线 / 不在线 / 读不到；已是最新 / 有新版本 / 还没检查过 / 正在更新…；接收成片：正常 / 没开通 / 连不上 / 没收下。正常的不带颜色；黄只给等人处理的，红只给出了问题的。
+- **成功长什么样**：平时一屏三行；页面上（含展开「详情」）没有线路类型、位置库、拉取间隔、提交号、组件清单。版本只写 `0.3.9` 这种版本号。
+- **行为**：「是我换了网络，继续发」保留二次确认；「再查一次」先记 `egress.wait` 再 `egress.recheck`，关掉代理后每分钟自动复查并恢复。
+- **明确不做**：网页上移除组件、组件名称与大小、机房线路标记、位置库日期、拉取间隔；不改命令语义、数据和协议。
+- **数据从哪来**：`machine.status`、`update.status` / `update`（含 `check`、`auto`）、`egress.status` / `recheck` / `wait` / `accept` / `geodb`、`cloud.status` / `login` / `logout`、`relay.status` / `connect` / `disconnect` / `pull`、`component.list` / `install`。

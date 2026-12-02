@@ -71,8 +71,7 @@ test("③ ACC-problems-01/07 系统页计数只合计分段，平台稿不发后
     vm.runInNewContext(`${draw}; draw();`, {
       main, document: {}, VK: { current: () => group, loginState: () => ({ key: "bad" }) },
       ui: { tab: "devices", accounts: [{}], today }, TABS: [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]],
-      updateAvailable: () => false, publisherOffline: () => false, egressPaused: () => [],
-      updFailure: () => null, relayFailures: () => [{}, {}], fsTodo: () => 1,
+      publisherOffline: () => false, deviceTodo: () => 2, fsTodo: () => 1,
       tabDevices: () => "", tabNotify: () => "", syncGeoPoll() {}, syncFsPoll() {},
     });
     return main.innerHTML;
@@ -100,7 +99,8 @@ test("fid-11/13/14 页面里的文案与细节", () => {
   const sys = PUB("system.html");
   const cloudCopy = sys.match(/function cloudContent\(\) \{[\s\S]*?\n  \}/)?.[0] ?? "";
   assert.match(cloudCopy, /在这台电脑上做片、发布都不需要登录/, "Hifabu 未登录状态沿用定稿文案");
-  assert.doesNotMatch(sys.replace(cloudCopy, ""), /这台电脑/, "发布机文案写设备名");
+  // ACC-layout-08：位置变了的提示按设计原句写「这台电脑的网络位置变了」。
+  assert.doesNotMatch(sys.replace(cloudCopy, "").replace("这台电脑的网络位置变了", ""), /这台电脑/, "发布机文案写设备名");
   assert.doesNotMatch(sys, /这台发布机现在/);
   assert.doesNotMatch(PUB("today.html"), /小红书每条单独确认。<\/div>/);
   assert.doesNotMatch(PUB("works.html"), /日历只看不改/);

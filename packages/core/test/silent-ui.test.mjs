@@ -278,6 +278,151 @@ function systemRoutes() {
   };
 }
 
+// ── ACC-layout-08：系统 · 这台发布机 ─────────────────────────────────────
+const FORBIDDEN = /线路类型|机房|家庭或办公室线路|位置库|拉取|提交号|组件|biliup|lark-cli|\+aaaaaaa|\+bbbbbbb/;
+/** 看得见的字：属性里的内部名字不算。 */
+const visible = (html) => html.replace(/<[^>]+>/g, " ");
+
+function publisherRoutes() {
+  const { routes } = systemRoutes();
+  const state = {
+    update: { version: "0.9.1", display: "0.9.1+aaaaaaa", short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: clock(), lastCheck: { latestVersion: "0.9.1", up_to_date: true } },
+    egress: { paused: [], notes: ["位置库说明"], probedAt: clock(), geoDb: { hasCity: true, cityDate: clock() }, source: "线路类型：IPinfo Lite",
+      lines: [{ label: "海外平台", place: "美国 洛杉矶", ip: "192.0.2.7", datacenter: true }] },
+    cloud: { state: "ok", loggedIn: true, email: "demo@example.com", role: "executor", relayEnabled: true, reachable: true },
+    relay: { configured: true, url: "http://127.0.0.1:1", intervalMinutes: 5, connection: "ok", lastPullAt: clock(), downloading: [], pending: 0, failures: [], recent: [{ state: "ingested", title: "演示成片", at: clock() }] },
+    components: [{ name: "biliup", installed: true, lockedVersion: "1.0", size: 5e6, source: "示例来源" }],
+  };
+  routes["GET /api/update"] = () => state.update;
+  routes["/api/egress?group=g1"] = () => state.egress;
+  routes["/api/cloud/status"] = () => state.cloud;
+  routes["/api/relay"] = () => state.relay;
+  routes["/api/components"] = () => ({ components: state.components });
+  const open = (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    return openPage("system", routes, "#tab=devices");
+  };
+  return { state, routes, open };
+}
+const noticesOf = (html) => html.split('<div class="panel pub">')[0].split('class="note pub-note').slice(1);
+const buttonsOf = (html) => [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+
+test("ACC-layout-08 平时只有三行和收起的「详情」，页面上没有内部信息", async (t) => {
+  const { open } = publisherRoutes();
+  const ui = await open(t);
+  const html = ui.main.innerHTML;
+  assert.equal(noticesOf(html).length, 0);
+  assert.equal([...html.matchAll(/class="pub-row"/g)].length, 3);
+  assert.match(html, /这台发布机<\/div>.*demo@example\.com.*在线.*版本 0\.9\.1<\/div>.*已是最新.*检查更新.*自动更新.*有新版本时，在不发布的时候自己更新/s);
+  assert.match(html, /<details class="pub-more"><summary[^>]*>详情<\/summary>/);
+  assert.match(html, /网络位置<\/dt>.*美国 洛杉矶.*192\.0\.2\.7.*城市数据：.*DB-IP.*接收成片<\/dt>.*正常 · 上次收到「演示成片」.*登录的账号<\/dt>.*demo@example\.com.*退出这台/s);
+  assert.doesNotMatch(html, /接入中转|断开中转/, "用 Hifabu 账号收片的机器没有旧接法");
+  assert.doesNotMatch(visible(html), FORBIDDEN);
+  assert.doesNotMatch(html, /<table\b/);
+  await ui.click({ details: "" });
+  assert.match(ui.main.innerHTML, /<details class="pub-more" open>/);
+  assert.doesNotMatch(visible(ui.main.innerHTML), FORBIDDEN);
+});
+
+test("ACC-layout-08 有新版本：一条提示，「看更新了什么」「现在更新」", async (t) => {
+  const { state, open } = publisherRoutes();
+  state.update.lastCheck = { latestVersion: "0.9.2", up_to_date: false, notes: "新内容" };
+  const ui = await open(t);
+  const notes = noticesOf(ui.main.innerHTML);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /<b>有新版本 0\.9\.2<\/b>/);
+  assert.deepEqual(buttonsOf(notes[0]), ["看更新了什么", "现在更新"]);
+  assert.doesNotMatch(ui.main.innerHTML, /data-updcheck/);
+  await ui.click({ notes: "" });
+  assert.match(ui.main.innerHTML, /0\.9\.2 · 更新内容<\/b><div class="release-notes">新内容/);
+});
+
+test("ACC-layout-08 更新在排队：只说等哪一条发完，没有按钮", async (t) => {
+  const { state, open } = publisherRoutes();
+  state.update.waiting = { message: "等抖音「演示号」这条发完就更新" };
+  const ui = await open(t);
+  const notes = noticesOf(ui.main.innerHTML);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /等抖音「演示号」这条发完就更新/);
+  assert.deepEqual(buttonsOf(notes[0]), []);
+});
+
+test("ACC-layout-08 位置变了：两个按钮，继续发要再确认一次", async (t) => {
+  const { state, routes, open } = publisherRoutes();
+  const paused = { accountId: "a1", platform: "xiaohongshu", status: "paused", baseline: { countryName: "美国", city: "洛杉矶" }, now: { countryName: "日本", city: "东京" } };
+  state.egress = { ...state.egress, paused: [paused], accounts: [paused] };
+  const accepted = [];
+  routes["POST /api/egress/accept"] = (args) => { accepted.push(args); state.egress = { ...state.egress, paused: [] }; return {}; };
+  const ui = await open(t);
+  const notes = noticesOf(ui.main.innerHTML);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /这台电脑的网络位置变了：现在在 日本 东京，平时在 美国 洛杉矶.*为了账号安全，1 个账号.*先暂停发布/s);
+  assert.deepEqual(buttonsOf(notes[0]), ["是我换了网络，继续发", "再查一次"]);
+  await ui.click({ ipx: "stay" });
+  assert.equal(accepted.length, 0);
+  assert.match(ui.main.innerHTML, /就用新位置，恢复发布/);
+  await ui.click({ ipx: "stay-ok" });
+  assert.deepEqual(accepted, [{ group: "g1", confirm: true }]);
+  assert.equal(noticesOf(ui.main.innerHTML).length, 0);
+});
+
+test("ACC-layout-08 更新没成功：一句人话和「再试一次」，不带提交号", async (t) => {
+  const { state, open } = publisherRoutes();
+  state.update.lastFailure = { at: clock(), to: "x", reason: "新版本 0.9.2+bbbbbbb 自检没通过" };
+  const ui = await open(t);
+  const notes = noticesOf(ui.main.innerHTML);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /更新没成功.*没更新成功：新版本 0\.9\.2 自检没通过/s);
+  assert.deepEqual(buttonsOf(notes[0]), ["再试一次"]);
+  assert.doesNotMatch(visible(ui.main.innerHTML), FORBIDDEN);
+});
+
+for (const [name, change, title, button] of [
+  ["查城市的数据没下载下来", (s) => { s.egress.geoDb = { hasCity: false, error: "x", reason: "连续 30 秒没有收到数据" }; }, /还查不到发布机在哪个城市/, "重新下载"],
+  ["缺了用得上的东西", (s) => { s.components = [{ name: "biliup", installed: false, installError: "biliup 下载失败" }]; }, /B 站上传要用的东西还没装好/, "重试"],
+  ["连不上传片服务", (s) => { s.relay = { ...s.relay, connection: "error", lastError: { message: "中转连不上" } }; }, /发布机暂时收不到新内容/, "现在再收一次"],
+  ["有一条没收下", (s) => { s.relay.failures = [{ id: "d1", title: "坏掉的一条", message: "文件不完整", at: clock() }]; }, /坏掉的一条」没收下：文件不完整.*在制作机上重新交一次，再点「现在再收一次」/s, "现在再收一次"],
+]) {
+  test(`ACC-layout-08 ${name}：同样的形式，一句话加一个按钮`, async (t) => {
+    const { state, open } = publisherRoutes();
+    change(state);
+    const ui = await open(t);
+    const notes = noticesOf(ui.main.innerHTML);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], title);
+    assert.doesNotMatch(notes[0], /中转/);
+    assert.deepEqual(buttonsOf(notes[0]), [button]);
+    assert.doesNotMatch(visible(ui.main.innerHTML), FORBIDDEN);
+  });
+}
+
+test("ACC-layout-08 「现在再收一次」「检查更新」调用已有接口", async (t) => {
+  const { state, routes, open } = publisherRoutes();
+  routes["POST /api/relay/pull"] = () => ({});
+  routes["POST /api/update"] = ({ check }) => {
+    assert.equal(check, true);
+    state.update = { ...state.update, lastCheck: { latestVersion: "0.9.2", up_to_date: false } };
+    return {};
+  };
+  const ui = await open(t);
+  await ui.click({ updcheck: "" });
+  assert.match(ui.main.innerHTML, /有新版本 0\.9\.2/);
+  await ui.click({ receive: "" });
+  await settle();
+  assert.ok(ui.requests.some((r) => r.path === "/api/relay/pull"));
+});
+
+test("ACC-layout-08 旧的接法只对配过的机器显示在「详情」里", async (t) => {
+  const { state, open } = publisherRoutes();
+  state.cloud = { state: "off", loggedIn: false };
+  const ui = await open(t);
+  assert.match(ui.main.innerHTML.split('<details class="pub-more"')[1], /旧的接法.*断开中转/s);
+  state.relay = { configured: false, url: null, failures: [], downloading: [], recent: [] };
+  const fresh = await openPage("system", { ...publisherRoutes().routes, "/api/relay": () => state.relay, "/api/cloud/status": () => state.cloud }, "#tab=devices");
+  assert.doesNotMatch(fresh.main.innerHTML, /接入中转|断开中转/);
+  assert.match(fresh.main.innerHTML, /登录 Hifabu/);
+});
+
 for (const [status, message] of [
   ["ok", "位置回到英国 伦敦了，已恢复发布"],
   ["paused", "还没回到平时的位置，继续暂停"],
@@ -291,13 +436,15 @@ for (const [status, message] of [
     const view = (row, place) => ({ accounts: [row], paused: row.status === "paused" ? [row] : [],
       pausedCount: Number(row.status === "paused"), lines: [{ place }], notes: [] });
     routes["/api/egress?group=g1"] = () => view(old, "美国");
+    routes["POST /api/egress/wait"] = () => ({ waiting: ["a1"] });
     routes["POST /api/egress/recheck"] = () => view({ ...old, status }, status === "ok" ? "英国 伦敦" : status === "paused" ? "美国" : "出口位置暂不可用");
     const ui = await openPage("system", routes, "#tab=devices");
-    assert.match(ui.main.innerHTML, /出口位置变了.*美国/);
-    assert.match(ui.main.innerHTML, /现在再查一次/);
+    assert.match(ui.main.innerHTML, /网络位置变了：现在在 美国，平时在 英国 伦敦/);
+    assert.match(ui.main.innerHTML, /data-ipx="recheck"[^>]*>再查一次/);
     await ui.click({ ipx: "recheck" });
     assert.equal(ui.toasts.at(-1), message);
-    assert.equal(ui.main.innerHTML.includes("出口位置变了"), status === "paused");
+    assert.equal(ui.main.innerHTML.includes("网络位置变了"), status === "paused");
+    assert.deepEqual(ui.requests.filter((r) => r.method === "POST").map((r) => r.path), ["/api/egress/wait", "/api/egress/recheck"]);
     if (status === "ok") assert.match(ui.main.innerHTML, /英国 伦敦/);
     if (status === "unknown") assert.match(ui.main.innerHTML, /出口位置暂不可用/);
   });
@@ -330,7 +477,8 @@ test("ACC-sysfix-02 读不到更新状态、过了旧超时或页面重载，仍
   status.lastManualResult = { id: "update-a", at: clock(), result: { ok: true, updated: true, version: "0.9.2", display: "0.9.2+bbb" } };
   t.mock.timers.tick(3_000);
   await settle();
-  assert.match(reloaded.main.innerHTML, /已更新到 0\.9\.2\+bbb/);
+  assert.match(reloaded.main.innerHTML, /已更新到 0\.9\.2</);
+  assert.doesNotMatch(reloaded.main.innerHTML, /0\.9\.2\+bbb/);
   assert.doesNotMatch(reloaded.main.innerHTML, /还在更新|data-updnow>再试一次/);
 });
 

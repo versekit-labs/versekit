@@ -6,7 +6,7 @@
 <title>系统 · Hifabu</title>
 <link rel="stylesheet" href="/app.css">
 <style>
-/* 系统页：账号 / 发布方案 / 设备 / 通知。 */
+/* 系统页：账号 / 发布方案 / 这台发布机 / 通知。 */
 .app .tabs{margin:0 0 6px}
 .app .acc-hd{margin:18px 0 12px;align-items:center}
 .app .acc-hd .st{margin-left:8px}
@@ -75,19 +75,43 @@
 .app .kv{padding:14px 16px;display:grid;grid-template-columns:110px minmax(0,1fr);gap:6px 12px;font-size:14px;margin:0}
 .app .kv dt{color:var(--ink2);font-size:13px}
 .app .kv dd{margin:0}
-.app .cloud-panel{display:grid;gap:10px;padding:14px 16px}
-.app .cloud-panel p{margin:0}
-.app .cloud-panel .kv{padding:0;grid-template-columns:max-content minmax(0,1fr)}
-.app .cloud-panel dd{overflow-wrap:anywhere}
-.app .cloud-panel .acts{justify-content:flex-start}
+.app .pub-notes{display:grid;gap:10px;margin:18px 0 0}
+.app .pub-note{display:flex;gap:10px 12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-radius:var(--r-lg)}
+.app .pub-note.wait{background:var(--mark-bg);border-color:var(--mark-line)}
+.app .pub-note .grow{flex:1 1 240px;min-width:0;overflow-wrap:anywhere}
+.app .pub-note b{display:block}
+.app .pub-note p{margin:0}
+.app .pub-note.bad b,.app .pub-note.bad .say{color:var(--bad)}
+.app .pub-note .release-notes{flex:1 1 100%;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.app .pub-note .acts{flex-wrap:wrap;gap:8px}
+.app .pub{margin-top:18px}
+.app .pub-row{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap;padding:12px 16px;min-height:60px;border-top:1px solid var(--line2)}
+.app .pub-row:first-child{border-top:0}
+.app .pub-row .grow{flex:1 1 150px;min-width:0;overflow-wrap:anywhere}
+.app .pub-row .t{font-weight:600}
+.app .pub-row .say{font-size:13px;color:var(--ink2)}
+.app .pub-row .say.bad{color:var(--bad)}
+.app .pub-switch{width:40px;height:32px;min-width:40px;min-height:32px;border:0;padding:0;background:none;position:relative;flex:none;cursor:pointer}
+.app .pub-switch::before{content:"";position:absolute;left:1px;top:5px;width:38px;height:22px;border-radius:11px;background:var(--ctl)}
+.app .pub-switch::after{content:"";position:absolute;left:3px;top:7px;width:18px;height:18px;border-radius:50%;background:var(--paper)}
+.app .pub-switch[aria-checked=true]::before{background:var(--ink)}
+.app .pub-switch[aria-checked=true]::after{left:19px}
+.app .pub-switch:disabled{opacity:.45;cursor:default}
+.app .pub-more{border-top:1px solid var(--line2);padding:0 16px}
+.app .pub-more summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;color:var(--ink2);font-size:13px;list-style:none}
+.app .pub-more summary::-webkit-details-marker{display:none}
+.app .pub-more summary::before{content:"›"}
+.app .pub-more[open] summary::before{transform:rotate(90deg)}
+.app .pub-kv{display:grid;grid-template-columns:96px minmax(0,1fr);gap:12px;margin:0;padding:0 0 14px;font-size:13px}
+.app .pub-kv dt{color:var(--ink2)}
+.app .pub-kv dd{margin:0;display:grid;gap:4px;justify-items:start;overflow-wrap:anywhere}
+.app .pub-kv .sub{margin:0}
 .app .plan td:first-child{white-space:nowrap;font-weight:600}
 .app .pfs{display:flex;gap:10px 14px;flex-wrap:wrap}
 .app tr.planedit td{background:var(--mark-bg);border-bottom:1px solid var(--mark-line)}
 .app .pickpf{display:flex;gap:6px 16px;flex-wrap:wrap;margin:2px 0 10px}
 .app .pickpf label{display:inline-flex;gap:6px;align-items:center;min-height:32px;font-size:14px}
 .app input[type=number]{height:34px;width:72px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);color:var(--ink);font-family:inherit}
-.app .dev td:nth-child(1),.app .dev td:nth-child(2){white-space:nowrap}
-.app .dev td:nth-child(4){min-width:200px}
 @media (max-width:860px){.app .subin .acts{margin-left:0}.app .acc-row{flex-wrap:wrap;gap:8px 12px}.app .acc-row .acts{justify-content:flex-start}.app .acc-add-row .acts{margin-left:0}}
 </style>
 </head>
@@ -135,7 +159,7 @@
   const qrHint = (p) => (QR_ONLY.has(p) ? "用开通视频号的微信扫，并在手机上点确认；扫码登录的是微信当前的号。" : QR_HINT);
   const NOTE = { "tiktok-api": "官方接口" };
   const TIKTOK_FAMILY = ["tiktok", "tiktok-api"];
-  const TABS = [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]];
+  const TABS = [["accounts", "账号"], ["plan", "发布方案"], ["devices", "这台发布机"], ["notify", "通知"]];
   const OFFLINE_SAY = "发布机不在线，登录要它在线";
   const WINDOW_DONE = "我登录好了";
   const WINDOW_HINT = `登好后这里会自己变；没变再点「${WINDOW_DONE}」。`;
@@ -168,6 +192,8 @@
     egress: null, ipStep: null, ipBusy: false, // 出口位置：/api/egress；ipStep = null | stay（继续用新位置，行内再确认）
     plan: null, machine: null, update: null, relay: null, planEdit: null, planNote: "", planBusy: false, sectionErr: null,
     notesOpen: false, upd: null, updNote: "", updError: null, updBusy: false,
+    checking: false, checkError: "", detailsOpen: false, receiving: false,
+    cloudNoteAction: null,
     relayForm: null,      // { url, token, busy, note }：接入中转
     relayAsk: false,      // 正在二次确认「断开中转」
     fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsNote: "", fsTried: false, fsPaused: false, // 飞书通知：/api/channels/feishu/status
@@ -294,7 +320,6 @@
   const subRow = (cols, html, cls = "") => `<tr class="subrow"><td colspan="${cols}"><div class="subin${cls ? ` ${cls}` : ""}">${html}</div></td></tr>`;
   const accSub = (html, cls = "") => `<div class="acc-sub"><div class="subin${cls ? ` ${cls}` : ""}">${html}</div></div>`;
   const component = (name) => ui.components?.find((item) => item.name === name);
-  const componentLabel = (name) => name === "biliup" ? "B 站上传组件" : "飞书组件";
   const componentSize = (size) => size < 1000 ? `${size} B`
     : size < 1e6 ? `${Math.round(size / 1000)} KB` : `${(size / 1e6).toFixed(1)} MB`;
   const componentDetails = (item) => [
@@ -313,61 +338,22 @@
       `<span class="acts">${status?.busy ? progress : B(`data-component-cancel="${flow}"`, "取消", "link") + B(`data-component="${name}" data-component-flow="${flow}"`, status?.error ? "重试" : "安装并继续", "btn pri")}</span>`;
   }
 
+  /** 「详情」里「登录的账号」一格。 */
   function cloudContent() {
     const s = ui.cloud;
-    const busy = ui.cloudAction ? ' aria-disabled="true"' : "";
-    const platformAction = ui.addComponent || ui.credOpen || Object.values(ui.login).some(({ step }) => ["sms1", "sms2", "win", "auth"].includes(step));
-    const action = (key, label, cls) => B(`data-cloud-action="${key}"`, label, platformAction && cls === "btn pri" ? "btn" : cls, busy);
-    const unreadable = ui.cloudError?.code === "cloud_credential_unreadable";
-    const note = ui.cloudNote || (unreadable ? ui.cloudError.message : ui.cloudError && "读不到 Hifabu 账号状态，稍后会再试。") || s?.message;
-    const alert = note ? `<p class="note bad" role="alert">${esc(note)}</p>` : "";
-    const actions = (html) => `<div class="acts">${html}</div>`;
-    if (!s) {
-      if (unreadable) return alert + actions(action("logout", ui.cloudAction ? "正在退出…" : "退出这台", "link"));
-      return alert || `<p class="sub">正在核对 Hifabu 账号…</p>`;
-    }
-    if (s.state === "waiting") {
-      return `<div class="subin wait"><p>已经在浏览器里打开了<a class="link" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">登录页</a>。核对码 <strong class="mono">${esc(s.code)}</strong>，和网页上的一样就点「允许」。</p></div>` +
-        alert + actions(action("logout", ui.cloudAction ? "正在取消…" : "取消", "link"));
-    }
-    if (!s.loggedIn) {
-      return `<p>没登录。</p><p class="sub">在这台电脑上做片、发布都不需要登录。登录后，这台电脑可以接收你另一台电脑送来的成片。</p>` +
-        alert + actions(action("login", ui.cloudAction ? "正在打开登录页…" : "登录 Hifabu", "btn pri"));
-    }
-    const email = `<dt>Hifabu 账号</dt><dd>${esc(s.email)}</dd>`;
-    const exit = actions(action("logout", ui.cloudAction ? "正在退出…" : "退出这台", "link"));
-    const exitNote = `<p class="sub">退出这台会停止接收新成片，平台登录和已经收到的作品会保留。</p>`;
-    if (s.reachable === false) {
-      const checked = s.lastCheckedAt
-        ? `上次核对成功于 ${esc(new Date(s.lastCheckedAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }))}。`
-        : "还没有核对成功的记录。";
-      return `<dl class="kv">${email}<dt>传片</dt><dd><span class="st bad">连不上</span></dd></dl>` +
-        `<div class="subin bad"><p>连不上 hifabu.com，${checked}已经排好的发布照常进行。新送来的成片会在网络恢复后继续接收，无需重新登录。</p></div>` +
-        alert + exit + exitNote;
-    }
-    const role = s.role === "maker" ? "制作机" : "发布机";
-    const name = ui.machine?.name;
-    const machine = name && name !== "发布机" ? `${esc(name)} <span class="st">${role}</span>` : role;
-    const recent = ui.cloudRecent;
-    const receive = recent ? ` <span class="sub">上次收到：${esc(recent.title)}，${esc(whenText(recent.at))}</span>` : "";
-    const transfer = s.relayEnabled
-      ? `<span class="st done">已开通</span>${receive}`
-      : `<span class="st">没开通</span> <span class="sub">要从另一台电脑送成片过来，到 hifabu.com 申请开通。</span>`;
-    return `<dl class="kv">${email}<dt>这台机器</dt><dd>${machine}</dd><dt>传片</dt><dd>${transfer}</dd></dl>` +
-      alert + exit + (s.relayEnabled ? exitNote : "");
+    const logout = (label) => cloudButton("logout", ui.cloudAction === "logout" ? "正在退出…" : label, "link");
+    if (!s) return `<span class="sub">${ui.cloudError ? "读不到 Hifabu 账号状态，稍后会再试。" : "正在核对 Hifabu 账号…"}</span>`;
+    if (s.state === "waiting") return '<span class="sub">等你在浏览器里点「允许」</span>';
+    if (!s.loggedIn) return `<span>没登录</span><span class="sub">在这台电脑上做片、发布都不需要登录。登录后，这台电脑可以接收你另一台电脑送来的成片。</span>`;
+    return `<span>${esc(s.email)}　${logout("退出这台")}</span><span class="sub">退出这台会停止接收新成片，平台登录和已经收到的作品会保留。</span>`;
   }
 
-  function cloudBlock() {
-    return `<section aria-labelledby="cloud-heading"><h2 class="sec" id="cloud-heading" tabindex="-1">Hifabu 账号</h2>` +
-      `<div id="cloud-panel" class="panel cloud-panel" aria-live="polite">${cloudContent()}</div></section>`;
+  function cloudButton(key, label, cls) {
+    return B(`data-cloud-action="${key}"`, label, cls, ui.cloudAction ? ' aria-disabled="true"' : "");
   }
 
   function drawCloud() {
-    const box = document.getElementById("cloud-panel");
-    if (!box) return;
-    const moveFocus = box.contains(document.activeElement);
-    box.innerHTML = cloudContent();
-    if (moveFocus) (box.querySelector("button") ?? document.getElementById("cloud-heading")).focus();
+    if (ui.tab === "devices") draw();
   }
 
   let cloudTimer;
@@ -380,11 +366,13 @@
 
   async function cloudTick() {
     const revision = cloudRevision;
-    const before = cloudContent();
+    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent]);
+    const before = seen();
     try {
       const status = await VK.request("/api/cloud/status");
       const relay = status.relayEnabled && status.reachable && status.role === "executor"
         ? await VK.request("/api/relay").catch(() => null) : null;
+      if (relay && revision === cloudRevision) ui.relay = relay;
       if (revision !== cloudRevision) return;
       ui.cloudError = null;
       if (ui.cloud?.state !== status.state) ui.cloudNote = "";
@@ -394,7 +382,7 @@
       if (revision !== cloudRevision) return;
       ui.cloudError = err;
     }
-    if (before !== cloudContent()) drawCloud();
+    if (before !== seen()) drawCloud();
     scheduleCloudTick();
   }
 
@@ -404,6 +392,7 @@
     cloudRevision++;
     ui.cloudAction = action;
     ui.cloudNote = "";
+    ui.cloudNoteAction = action;
     drawCloud();
     try {
       const path = action === "login" ? "/api/cloud/login" : "/api/cloud/logout";
@@ -655,8 +644,11 @@
     return group ? planBlock(group) + rulesBlock() : '<div class="panel empty">先建一个账号组，再设发布方案。</div>';
   }
 
-  // ── 画页面：设备（发布机、中转、版本与更新）─────────────────────────────────
+  // ── 画页面：这台发布机（ACC-layout-08）：平时三行加收起的「详情」，有情况才在上面加提示 ──
   const ago = (ms) => (ms < 90e3 ? "刚刚" : ms < 3600e3 ? `${Math.round(ms / 60e3)} 分钟前` : `${Math.round(ms / 3600e3)} 小时前`);
+  /** 这一页只写版本号：发布机给的「0.3.9+短提交号」去掉加号后面那段。 */
+  const plainVersion = (text) => String(text ?? "").replace(/(\d+\.\d+\.\d+)\+(?:[0-9a-f]{3,40}(?![0-9a-z])|未知提交)/g, "$1");
+  const versionOf = (u) => u?.version ?? plainVersion(u?.display);
   const releaseCheck = (u) => u?.lastCheck?.latestVersion ? u.lastCheck : null;
   const updateAvailable = (u) => {
     const check = releaseCheck(u);
@@ -664,86 +656,85 @@
   };
   const releaseNotes = (u) => {
     if (updateAvailable(u) && u.lastCheck.notes) return { version: u.lastCheck.latestVersion, text: u.lastCheck.notes };
-    return u?.notes ? { version: u.version, text: u.notes } : null;
+    return u?.notes ? { version: versionOf(u), text: u.notes } : null;
   };
   const updateBusy = () => Boolean(ui.upd || ui.update?.waiting || ui.update?.inProgress);
 
-  /** 中转：连接状态、上次拉取、正在下载的投递和进度。没配中转就不画。 */
-  function relayRows() {
-    const r = ui.relay;
-    if (!r || !r.configured) return "";
-    const st = { ok: '<span class="st done">中转已连上</span>', error: '<span class="st bad">中转连不上</span>', never: '<span class="st">中转还没拉取过</span>' }[r.connection] ?? "";
-    const last = r.lastPullAt ? `上次拉取 ${esc(ago(Date.now() - r.lastPullAt))}` : "还没有拉取过";
-    const err = r.connection === "error" && r.lastError ? `<div class="sub">${esc(r.lastError.message)}</div>` : "";
-    const dl = r.downloading.length
-      ? r.downloading.map((d) => `<div>正在下载 ${esc(d.name)} <progress max="100" value="${esc(d.percent)}" aria-label="下载进度"></progress> <span class="sub">${esc(d.percent)}%</span></div>`).join("")
-      : r.pending ? `<div class="sub">${esc(r.pending)} 个投递还没下完，下一轮接着下</div>` : "";
-    return `<div style="margin-top:8px">${st}<div class="sub">${last}；每 ${esc(r.intervalMinutes)} 分钟拉一次；新作品送到后在「今天」等你确认</div>${err}${dl}</div>`;
+  const notice = (tone, html, acts = "", extra = "") =>
+    `<div class="note pub-note${tone ? ` ${tone}` : ""}"><div class="grow">${html}</div>${acts ? `<span class="acts">${acts}</span>` : ""}${extra}</div>`;
+  const offlineAttr = () => ui.machine?.online ? "" : ` disabled title="${esc(machineName())}不在线，上线后才能更新"`;
+  const offlineWhy = () => ui.machine?.online ? "" : `<p class="sub">${esc(machineName())}不在线，上线后才能更新</p>`;
+
+  function notesButton() {
+    return releaseNotes(ui.update) ? `<button class="link" data-notes aria-expanded="${ui.notesOpen}">${ui.notesOpen ? "收起" : "看更新了什么"}</button>` : "";
   }
 
-  function versionCell() {
+  function notesBody() {
+    const release = releaseNotes(ui.update);
+    if (!ui.notesOpen || !release) return "";
+    return `<b>${esc(release.version)} · 更新内容</b><div class="release-notes">${esc(plainVersion(release.text))}</div>`;
+  }
+
+  /** 更新的提示：排队 / 正在更新 / 没成功 / 有新版本，同一时刻只有一条。 */
+  function updateNotice() {
     const u = ui.update;
-    const ver = u ? `<span class="mono">${esc(u.display ?? `${u.version}+${u.short ?? "未知提交"}`)}</span>` : "";
-    if (updateBusy()) return `${ver}<div class="sub" role="status">还在更新，好了这里会自己变</div>`;
-    const result = ui.updNote ? `<div class="sub" role="status">${esc(ui.updNote)}</div>` : "";
-    if (!u) return '<span class="sub">读不到版本</span>' + result;
-    const behind = updateAvailable(u);
-    const state = behind ? `<span class="sub">${esc(u.lastCheck.message || "有新版本")}</span>`
-      : releaseCheck(u) ? '<span class="sub">已是最新</span>'
-      : '<span class="sub">还没检查过</span>';
-    const notes = releaseNotes(u) ? ` <button class="link" data-notes aria-expanded="${ui.notesOpen}">${ui.notesOpen ? "收起" : "看更新了什么"}</button>` : "";
-    const checked = releaseCheck(u) && u.lastCheckAt ? `<div class="sub">上次检查 ${esc(ago(Date.now() - u.lastCheckAt))}</div>` : "";
-    const auto = `<div class="sub">自动更新${u.auto ? "开着" : "关着"} <button class="link" data-autoupd="${u.auto ? "off" : "on"}"${ui.updBusy ? " disabled" : ""}>${u.auto ? "关掉" : "打开"}</button>${u.auto ? `　每 ${esc(u.intervalHours)} 小时检查，只在空闲时更新，失败自动退回` : ""}</div>`;
-    return `${ver} ${state}${notes}${result}${checked}${auto}`;
+    if (u?.waiting) return notice("", `<b role="status">${esc(u.waiting.message)}</b><p class="sub">不用等在这里，发完会自动更新。</p>`);
+    if (updateBusy()) return notice("", '<b>正在更新…</b><p class="sub" role="status">还在更新，好了这里会自己变</p>');
+    const failure = updFailure();
+    if (failure) {
+      // 下载失败只更新本次原因，后台仍会跳过已记住的失败版本。
+      const remembered = u?.lastFailure;
+      const checkedVersion = u?.lastCheckAt >= remembered?.at ? u.lastCheck?.latest : null;
+      const stopped = failure.to || (remembered?.to && (!checkedVersion || checkedVersion === remembered.to));
+      return notice("bad", `<b>更新没成功</b> <span class="sub">${esc(whenText(failure.at))}</span><div class="say sub" role="alert">没更新成功：${esc(plainVersion(failure.message))}</div>${stopped ? '<span class="sub">这个版本不会再自动重试</span>' : ""}${offlineWhy()}`,
+        B("data-updnow", "再试一次", "btn pri", offlineAttr()));
+    }
+    if (!updateAvailable(u)) return "";
+    return notice("wait", `<b>有新版本 ${esc(u.lastCheck.latestVersion)}</b><p class="sub">更新要一两分钟，排好的发布不受影响。</p>${offlineWhy()}`,
+      notesButton() + B("data-updnow", "现在更新", "btn pri", offlineAttr()), notesBody());
   }
 
-  // ── 出口位置：平台看到的你在哪（ACC-v3-egress-01/04/06）─────────────────────
+  // ── 网络位置：平台看到的你在哪（ACC-v3-egress-01/06）────────────────────────
   const egressPaused = () => ui.egress?.paused ?? [];
   const pfLabel = (a) => labelOf(a.platform);
   const placeOf = (side) => side ? `${side.countryName ?? side.country}${side.city ? " " + side.city : ""}` : "";
 
-  /** 「出口位置」这一格：每条线路一行（两条一样只写一行）；机房线路黄点「可能是代理」；位置变了黄点。 */
-  function egressCell(online) {
-    const e = ui.egress;
-    if (!e) return '<span class="sub">读不到出口位置</span>';
-    const moved = egressPaused().length > 0;
-    const shown = e.split ? e.lines : e.lines.filter((l) => !l.error).slice(0, 1).concat(e.lines.filter((l) => l.error));
-    const rows = shown.map((l) => {
-      if (l.error) return `<div class="sub">${e.split ? esc(l.label) + "：" : ""}${esc(l.error)}</div>`;
-      const net = l.datacenter === true ? `<span class="st wait">机房线路，可能是代理</span>` : l.datacenter === false ? '<span class="sub">家庭或办公室线路</span>' : '<span class="sub">线路类型查不到</span>';
-      return `<div>${e.split ? `<span class="sub">${esc(l.label)}：</span>` : ""}${esc(l.place)} ${l.ip ? `<span class="mono">${esc(l.ip)}</span>` : ""} ${net}</div>`;
-    }).join("");
-    const stale = e.probedAt && !online ? `<div class="sub">发布机不在线，这是 ${esc(ago(Date.now() - e.probedAt))}查到的</div>` : "";
-    return `${moved ? '<span class="st wait">出口位置变了</span>' : ""}${rows || '<span class="sub">还没探测过</span>'}${stale}${e.notes.map((n) => `<div class="sub">${esc(n)}</div>`).join("")}${geoButton(e)}`;
+  /** 位置变了：「是我换了网络，继续发」要再确认一次；「再查一次」同时记下等复查，回到原地自动恢复。 */
+  function egressNotice() {
+    const paused = egressPaused();
+    if (!paused.length) return "";
+    const pairs = [...new Set(paused.map((a) => `现在在 ${placeOf(a.now)}，平时在 ${placeOf(a.baseline)}`))];
+    const names = [...new Set(paused.map(pfLabel))].join("、");
+    const from = placeOf(paused[0].baseline), to = placeOf(paused[0].now);
+    const busy = ui.ipBusy ? " disabled" : "";
+    if (ui.ipStep === "stay") {
+      return notice("wait", `<b>以后把${esc(to)}当作这 ${paused.length} 个账号平时的位置，并恢复发布。</b><p class="sub">如果${esc(machineName())}其实开着代理，平台会看到这些账号突然换了国家，有被处罚的风险。确定是你自己换了地方再点。</p>`,
+        B('data-ipx="back"', "取消", "link") + B('data-ipx="stay-ok"', "就用新位置，恢复发布", "btn", busy));
+    }
+    const waiting = paused.every((a) => a.waiting) ? `发布机 1 分钟内会自己再查一次，位置回到${esc(from)}就自动恢复。` : "多半是开了代理，关掉后点「再查一次」。";
+    return notice("wait", `<b>这台电脑的网络位置变了：${esc(pairs.join("；"))}</b><p class="sub">为了账号安全，${paused.length} 个账号（${esc(names)}）先暂停发布，已确认的不会丢。${waiting}</p>`,
+      B('data-ipx="stay"', "是我换了网络，继续发") + B('data-ipx="recheck"', "再查一次", "btn pri", busy));
   }
 
-  /** 位置库「现在重新下载」：下载中不显示按钮（进度写在上面的说明里），页面每 2 秒刷新一次直到下完。 */
-  function geoButton(e) {
-    if (e.geoDb?.downloading) return "";
-    return `<div>${B('data-ipx="geodb"', "现在重新下载位置库", "link", ui.ipBusy ? " disabled" : "")}</div>`;
+  /** 查城市用的数据从来没下载成功：位置查不到，也不会因为位置暂停。 */
+  const cityDataMissing = () => Boolean(ui.egress?.geoDb && !ui.egress.geoDb.hasCity && (ui.egress.geoDb.error || ui.egress.geoDb.downloading));
+
+  function cityDataNotice() {
+    if (!cityDataMissing()) return "";
+    const g = ui.egress.geoDb;
+    if (g.downloading) {
+      const d = g.downloading;
+      return notice("", `<b role="status">正在下载查城市用的数据…${d.total ? ` ${Math.floor((d.received / d.total) * 100)}%` : ""}</b>`);
+    }
+    return notice("wait", `<b>还查不到发布机在哪个城市</b><p class="sub">需要的数据没下载下来：${esc(g.reason ?? "下载失败")}。这期间不会因为位置变了暂停发布。</p>`,
+      B('data-ipx="geodb"', "重新下载", "btn pri", ui.ipBusy ? " disabled" : ""));
   }
+
   let geoTimer = null;
   function syncGeoPoll() {
     const want = !!ui.egress?.geoDb?.downloading;
     if (want && !geoTimer) geoTimer = setInterval(async () => { try { await load(); draw(); } catch {} }, Math.max(500, POLL_MS));
     if (!want && geoTimer) { clearInterval(geoTimer); geoTimer = null; }
-  }
-
-  /** 位置变了：写清平时在哪、现在在哪、哪几个平台先暂停；两条路——继续用新位置（行内再确认）/ 我去关掉代理。 */
-  function ipRow() {
-    const paused = egressPaused();
-    if (!paused.length) return "";
-    const first = paused[0];
-    const names = [...new Set(paused.map(pfLabel))].join("、");
-    const from = placeOf(first.baseline), to = placeOf(first.now);
-    const busy = ui.ipBusy ? " disabled" : "";
-    if (ui.ipStep === "stay") {
-      return subRow(6, `<p><b>以后把${esc(to)}当作这 ${paused.length} 个账号平时的位置，并恢复发布。</b>如果${esc(machineName())}其实开着代理，平台会看到这些账号突然换了国家，有被处罚的风险。确定是你自己换了地方再点。</p><span class="acts">${B('data-ipx="back"', "取消", "link")}${B('data-ipx="stay-ok"', "就用新位置，恢复发布", "btn", busy)}</span>`, " wait");
-    }
-    if (paused.every((a) => a.waiting)) {
-      return subRow(6, `<p><span class="st wait">等发布机复查</span>　关掉代理后，发布机 1 分钟内会自己再查一次；位置回到${esc(from)}就自动恢复发布，不用再回来点。</p><span class="acts">${B('data-ipx="recheck"', "现在再查一次", "btn", busy)}</span>`, " wait");
-    }
-    return subRow(6, `<p><b>平时在${esc(from)}，现在是${esc(to)}。</b>平台看到的位置突然变了，容易被当成异常登录。${esc(names)}先暂停发布，已确认的不会丢。多半是${esc(machineName())}开了代理。</p><span class="acts">${B('data-ipx="stay"', "继续用新位置")}${B('data-ipx="fix"', "我去关掉代理")}</span>`, " wait");
   }
 
   async function ipAction(x) {
@@ -755,14 +746,13 @@
       if (x === "stay-ok") {
         await post("/api/egress/accept", { group: VK.current()?.id, confirm: true });
         toast("好，以后把新位置当作平时的位置，已恢复发布");
-      } else if (x === "fix") {
-        await post("/api/egress/wait", { group: VK.current()?.id });
-        toast("好，关掉代理后发布机会自己复查");
       } else if (x === "geodb") {
         const r = await post("/api/egress/geodb", { group: VK.current()?.id });
-        toast(r.started ? "开始下载位置库了，进度在「出口位置」里" : "位置库已经在下载了，不用重复点");
+        toast(r.started ? "开始重新下载了" : "已经在下载了，不用重复点");
       } else if (x === "recheck") {
         const paused = egressPaused();
+        // 先记下「等复查」：这次没回到原地，发布机之后每分钟自己查，回去就恢复。
+        await post("/api/egress/wait", { group: VK.current()?.id });
         const result = await post("/api/egress/recheck", { group: VK.current()?.id });
         const affected = result.accounts.filter((a) => paused.some((p) => p.accountId === a.accountId));
         const places = [...new Set(affected.map((a) => placeOf(a.baseline)).filter(Boolean))];
@@ -782,81 +772,158 @@
     await refresh();
   }
 
-  function deviceRow() {
-    const m = ui.machine;
-    const u = ui.update;
-    const online = m?.online;
-    const status = u?.waiting ? '<span class="st sched">更新已排上</span>'
-      : updateBusy() ? '<span class="st">正在更新…</span>'
-      : !m ? '<span class="st bad">读不到</span>'
-      : online ? `<span class="st done">在线</span><div class="sub">${esc(ago(m.heartbeatAgeMs ?? 0))}还连着</div>`
-      : `<span class="st bad">不在线</span><div class="sub">${m.heartbeatAgeMs == null ? "还没有收到心跳" : `${esc(ago(m.heartbeatAgeMs))}有心跳`}</div>`;
-    const accountsN = (VK.snapshot()?.accounts ?? []).length;
-    const behind = updateAvailable(u);
-    const failure = updFailure();
-    // 下载失败只更新本次原因，后台仍会跳过已记住的失败版本。
-    const rememberedFailure = u?.lastFailure;
-    const checkedVersion = u?.lastCheckAt >= rememberedFailure?.at ? u.lastCheck?.latest : null;
-    const autoRetryStopped = failure?.to || (rememberedFailure?.to && (!checkedVersion || checkedVersion === rememberedFailure.to));
-    const dis = !online ? ` disabled title="${esc(machineName())}不在线，上线后才能更新"` : "";
-    const act = !updateBusy() && u && !failure
-      ? `<span class="acts">${B("data-updnow", "现在更新", behind ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}` : "";
-    const release = releaseNotes(u);
-    const notes = ui.notesOpen && release
-      ? subRow(6, `<div class="how"><b>${esc(release.version)} · 更新内容</b><div class="release-notes">${esc(release.text)}</div></div>`)
-      : "";
-    const updMsg = u?.waiting ? subRow(6, `<p role="status">${esc(u.waiting.message)}</p>`) : "";
-    const failed = failure ? subRow(6, `<div class="how"><b>更新没成功</b> <span class="sub">${esc(whenText(failure.at))}</span><div class="say bad sub" role="alert">没更新成功：${esc(failure.message)}</div>${autoRetryStopped ? '<span class="sub">这个版本不会再自动重试</span>' : ""}</div><span class="acts">${B("data-updnow", "再试一次", "btn", dis)}</span>`, "bad") : "";
-    const ip = ipRow();
-    const sub = failed + ip + updMsg + (ip || updMsg ? "" : notes);
-    return `<tr${sub ? ' class="has-sub"' : ""}><td><b class="nm">${esc(machineName())}</b><span class="sub">发布机</span></td>` +
-      `<td>${status}${relayRows()}</td><td>${egressCell(online)}</td><td>${accountsN ? `${accountsN} 个` : '<span class="sub">没有</span>'}</td><td>${versionCell()}</td><td class="n">${act}</td></tr>${sub}`;
+  // ── 组件：只在缺了又用得上时提示，不列清单 ─────────────────────────────────
+  const COMPONENT_NEED = {
+    biliup: { title: "B 站上传要用的东西还没装好", used: () => ui.accounts.some((a) => a.platform === "bilibili") },
+    "lark-cli": { title: "发飞书卡片要用的东西还没装好", used: () => Boolean(ui.fs?.bound) },
+  };
+  const missingComponents = () => (ui.components ?? []).filter((item) => {
+    const need = COMPONENT_NEED[item.name];
+    return need && (ui.componentActions[item.name] || (!item.installed && (item.installError || need.used())));
+  });
+
+  function componentNotices() {
+    if (ui.componentsError) return notice("bad", `<b>查不到发布机装得全不全</b><p class="say sub" role="alert">${esc(ui.componentsError.replace(/组件/g, "安装情况"))}</p>`, B("data-component-reload", "再读一次", "btn pri"));
+    return missingComponents().map((item) => {
+      const status = ui.componentActions[item.name];
+      const error = status?.error || item.installError;
+      const action = status?.busy ? '<span role="status">正在下载并校验… <progress aria-label="安装进度"></progress></span>'
+        : B(`data-component="${esc(item.name)}" data-component-operation="install"`, error ? "重试" : "安装", "btn pri");
+      return notice(error ? "bad" : "wait", `<b>${COMPONENT_NEED[item.name].title}</b>${error ? `<p class="say sub" role="alert">${esc(error.replace(/(biliup|lark-cli)\s*/g, "").replace(/组件/g, ""))}</p>` : ""}`, action);
+    }).join("");
   }
 
-  /** 接入 / 断开中转：放在设备表的最后一行。 */
+  // ── 接收成片 ───────────────────────────────────────────────────────────────
+  const relayFailures = () => ui.relay?.failures ?? [];
+  const receiveBroken = () => Boolean((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error"));
+  const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
+
+  function relayFailureRows() {
+    return relayFailures().map((f) => notice("bad", `<b>${f.title ? `「${esc(f.title)}」` : "一个新作品"}没收下：${esc(String(f.message ?? "").replace(/中转/g, "传片服务").replace(/。$/, ""))}</b><p class="sub">在制作机上重新交一次，再点「现在再收一次」。</p><span class="sub">${esc(whenText(f.at))}</span>`, receiveButton())).join("");
+  }
+
+  function receiveNotice() {
+    if (!receiveBroken()) return "";
+    const at = ui.cloud?.reachable === false ? ui.cloud.lastCheckedAt : ui.relay?.lastPullAt;
+    return notice("bad", `<b>发布机暂时收不到新内容</b><p class="sub">${at ? `上次连上是 ${esc(whenText(at))}。` : "还没有连上过。"}已经排好的发布照常进行。</p>`, receiveButton());
+  }
+
+  /** 「详情」里「接收成片」一格：状态、上次收到的时间、正在下载的进度。 */
+  function relayRows() {
+    const r = ui.relay;
+    const s = ui.cloud;
+    if (r?.offline) return "<span>离线模式，不接收</span>";
+    if (s?.loggedIn && s.reachable !== false && !s.relayEnabled) return '<span>没开通</span><span class="sub">要从另一台电脑送成片过来，到 hifabu.com 申请开通。</span>';
+    if (receiveBroken()) {
+      const why = r?.lastError?.message;
+      return `<span>连不上</span>${why ? `<span class="sub">${esc(why.replace(/中转/g, "传片服务"))}</span>` : ""}`;
+    }
+    if (!r?.configured && !s?.relayEnabled) return `<span>${r ? "没开通" : "读不到"}</span>`;
+    const recent = r?.recent?.find((x) => x.state === "ingested") ?? ui.cloudRecent;
+    const got = recent ? `上次收到${recent.title ? `「${esc(recent.title)}」` : ""} ${esc(whenText(recent.at))}` : "还没收到过";
+    const dl = r?.downloading?.length
+      ? r.downloading.map((d) => `<span>正在下载 ${esc(d.name)} <progress max="100" value="${esc(d.percent)}" aria-label="下载进度"></progress> ${esc(d.percent)}%</span>`).join("")
+      : r?.pending ? `<span class="sub">${esc(r.pending)} 个还没下完，稍后接着下</span>` : "";
+    return `<span>${relayFailures().length ? "有没收下的" : "正常"} · ${got}</span>${dl}`;
+  }
+
+  /** 旧的接法（接入中转 / 断开中转）：只对配过的机器出现在「详情」里（走查 A13）；用 Hifabu 账号收片的不出现。 */
   function relayAction() {
     const r = ui.relay;
-    if (ui.relayAsk) return subRow(6, `<p>断开后${esc(machineName())}不再拉取制作机送来的作品，已经送到的作品不受影响。</p><span class="acts">${B("data-relayno", "取消", "link")}${B("data-relayoff", "断开")}</span>`);
-    if (r?.configured) return `<tr><td colspan="6"><button class="link" data-relayask>断开中转</button> <span class="sub">制作机送来的作品经中转交给${esc(machineName())}</span></td></tr>`;
+    if (!r || ui.cloud?.loggedIn || !(r.configured || r.url)) return "";
+    const row = (html) => `<dt>旧的接法</dt><dd>${html}</dd>`;
+    if (ui.relayAsk) return row(`<span>断开后${esc(machineName())}不再接收那台电脑送来的作品，已经送到的作品不受影响。</span><span class="acts">${B("data-relayno", "取消", "link")}${B("data-relayoff", "断开")}</span>`);
+    if (r.configured) return row('<button class="link" data-relayask>断开中转</button>');
     const f = ui.relayForm;
-    if (!f) return `<tr><td colspan="6"><button class="link" data-relayadd>接入中转</button> <span class="sub">让别的电脑上做好的作品送到${esc(machineName())}</span></td></tr>`;
-    return subRow(6, `<div class="how"><b>接入中转</b><span class="sub">填中转的地址和它给你的拉取令牌。令牌只保存在发布机上，不会回显。</span>${f.note ? `<span class="say bad" role="status">${esc(f.note)}</span>` : ""}</div>` +
+    if (!f) return row('<button class="link" data-relayadd>接入中转</button>');
+    return row(`<span class="sub">填中转的地址和它给你的拉取令牌。令牌只保存在发布机上，不会回显。</span>${f.note ? `<span class="say bad" role="status">${esc(f.note)}</span>` : ""}` +
       `<input type="text" id="relay-url" placeholder="中转地址" aria-label="中转地址" autocomplete="off" value="${esc(f.url)}">` +
       `<input type="password" id="relay-token" placeholder="拉取令牌" aria-label="拉取令牌" autocomplete="new-password" value="${esc(f.token)}">` +
       `<span class="acts">${B("data-relaycancel", "取消", "link")}${B("data-relaysave", "接入", "btn pri", f.busy ? " disabled" : "")}</span>`);
   }
 
-  const relayFailures = () => ui.relay?.failures ?? [];
-  function relayFailureRows() {
-    return relayFailures().map((f) => subRow(6, `<p><b>中转投递${f.title ? `「${esc(f.title)}」` : ""}</b> <span class="sub">${esc(whenText(f.at))}</span><br><span class="st bad">没收下</span> ${esc(f.message)}</p>`, "bad")).join("");
+  // ── Hifabu 账号：登录中、读不到、操作没成功 ─────────────────────────────────
+  function cloudNotice() {
+    const s = ui.cloud;
+    if (s?.state === "waiting") {
+      return notice("wait", `<b>已经在浏览器里打开了<a class="link" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">登录页</a></b><p class="sub">核对码 <strong class="mono">${esc(s.code)}</strong>，和网页上的一样就点「允许」。</p>${ui.cloudNote ? `<p class="say bad" role="alert">${esc(ui.cloudNote)}</p>` : ""}`,
+        cloudButton("logout", ui.cloudAction ? "正在取消…" : "取消", "btn"));
+    }
+    if (ui.cloudError?.code === "cloud_credential_unreadable") {
+      return notice("bad", `<b role="alert">${esc(ui.cloudNote || ui.cloudError.message)}</b>`, cloudButton("logout", ui.cloudAction ? "正在退出…" : "退出这台", "btn pri"));
+    }
+    if (ui.cloudNote) {
+      return notice("bad", `<b role="alert">${esc(ui.cloudNote)}</b>`, cloudButton(ui.cloudNoteAction ?? "login", "再试一次", "btn pri"));
+    }
+    // 离线模式带的说明不是故障。
+    return s?.message && !s.offline && s.reachable !== false ? notice("bad", `<b role="alert">${esc(s.message)}</b>`, s.loggedIn ? "" : cloudButton("login", "登录 Hifabu", "btn pri")) : "";
   }
+
+  // ── 三行和「详情」 ─────────────────────────────────────────────────────────
+  const pubRow = (title, say, side = "") => `<div class="pub-row"><div class="grow"><div class="t">${title}</div>${say}</div>${side}</div>`;
+
+  function machineRow() {
+    const m = ui.machine;
+    const s = ui.cloud;
+    const name = m?.name && m.name !== "发布机" ? `${esc(m.name)} · ` : "";
+    const who = s?.loggedIn ? esc(s.email) : s ? (s.state === "waiting" ? "等你登录 Hifabu 账号" : "没登录 Hifabu 账号")
+      : ui.cloudError ? "读不到 Hifabu 账号状态，稍后会再试。" : "正在核对 Hifabu 账号…";
+    const online = !m ? '<span class="say bad">读不到状态</span>'
+      : m.online ? '<span class="say">在线</span>'
+      : `<span class="say bad">不在线 · ${m.heartbeatAgeMs == null ? "还没连上过" : `${esc(ago(m.heartbeatAgeMs))}还连着`}</span>`;
+    const login = s && !s.loggedIn && s.state !== "waiting" && !cloudNotice() ? cloudButton("login", ui.cloudAction ? "正在打开登录页…" : "登录 Hifabu", "btn") : "";
+    return pubRow("这台发布机", `<div class="say">${name}${who}</div>`, online + login);
+  }
+
+  function versionRow() {
+    const u = ui.update;
+    if (!u) return pubRow("版本", `<div class="say">读不到版本</div>${ui.updNote ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : ""}`);
+    const behind = updateAvailable(u);
+    const state = u.waiting ? "更新已排上" : updateBusy() ? "正在更新…" : behind ? `有新版本 ${esc(u.lastCheck.latestVersion)}` : releaseCheck(u) ? "已是最新" : "还没检查过";
+    const result = ui.updNote && !updateBusy() ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : "";
+    const error = ui.checkError ? `<div class="say bad" role="alert">没查到有没有新版本：${esc(ui.checkError)}</div>` : "";
+    const idle = !behind && !updateBusy() && !updFailure();
+    const side = idle ? notesButton() + B("data-updcheck", ui.checking ? "正在检查…" : "检查更新", "btn", ` id="upd-check"${ui.checking ? " disabled" : ""}`) : "";
+    const notes = !behind && notesBody() ? `<div class="pub-row"><div class="grow">${notesBody()}</div></div>` : "";
+    return pubRow(`版本 ${esc(versionOf(u))}`, `<div class="say">${state}</div>${result}${error}`, side) + notes;
+  }
+
+  function autoRow() {
+    const u = ui.update;
+    const toggle = `<button class="pub-switch" id="auto-update" role="switch" aria-checked="${Boolean(u?.auto)}" aria-label="自动更新" data-autoupd="${u?.auto ? "off" : "on"}"${!u || ui.updBusy ? " disabled" : ""}></button>`;
+    return pubRow("自动更新", '<div class="say">有新版本时，在不发布的时候自己更新</div>', toggle);
+  }
+
+  /** 网络位置：城市和 IP。两条线路出口不一样时两条都写。 */
+  function placeRows() {
+    const e = ui.egress;
+    if (!e) return "<span>读不到</span>";
+    const shown = e.split ? e.lines : e.lines.filter((l) => !l.error).slice(0, 1).concat(e.lines.filter((l) => l.error));
+    const rows = shown.map((l) => {
+      const label = e.split ? `${esc(l.label)}：` : "";
+      return l.error ? `<span class="sub">${label}${esc(l.error)}</span>` : `<span>${label}${esc(l.place)}${l.ip ? ` · <span class="mono">${esc(l.ip)}</span>` : ""}</span>`;
+    }).join("");
+    const stale = e.probedAt && !ui.machine?.online ? `<span class="sub">发布机不在线，这是 ${esc(ago(Date.now() - e.probedAt))}查到的</span>` : "";
+    return `${rows || "<span>还没查过</span>"}${stale}<span class="sub">城市数据：<a class="link" href="https://db-ip.com" target="_blank" rel="noopener noreferrer">DB-IP</a></span>`;
+  }
+
+  function detailsBlock() {
+    return `<details class="pub-more"${ui.detailsOpen ? " open" : ""}><summary id="pub-details" data-details>详情</summary><dl class="pub-kv">` +
+      `<dt>网络位置</dt><dd>${placeRows()}</dd><dt>接收成片</dt><dd>${relayRows()}</dd><dt>登录的账号</dt><dd>${cloudContent()}</dd>${relayAction()}</dl></details>`;
+  }
+
+  /** 「这台发布机」分段计入页头的件数：不在线，加上每条等人处理的提示。 */
+  const deviceTodo = () => (publisherOffline() ? 1 : 0) + (!updateBusy() && (updFailure() || updateAvailable(ui.update)) ? 1 : 0) +
+    (egressPaused().length ? 1 : 0) + (ui.egress?.geoDb && !ui.egress.geoDb.hasCity && ui.egress.geoDb.error ? 1 : 0) +
+    missingComponents().length + (receiveBroken() ? 1 : 0) + relayFailures().length;
 
   function tabDevices() {
-    return `<h2 class="sec">发布机 · 你的平台账号在${esc(machineName())}上登录和发布，登录数据只存在它上面</h2>` +
-      `<div class="tblwrap"><table class="dev"><thead><tr><th>电脑</th><th>状态</th><th>出口位置 · 平台看到的你在哪</th><th>账号</th><th>版本</th><th class="n"></th></tr></thead><tbody>${deviceRow()}${relayAction()}${relayFailureRows()}</tbody></table></div>` +
-      `<div class="cmd">出口位置每 10 分钟查一次。它和账号平时的位置不在同一个国家时，会先暂停那个账号的发布并告诉你。${ui.egress ? esc(ui.egress.source) : ""}${ui.egress?.geoDb?.cityDate ? ` 位置库的日期：${esc(new Date(ui.egress.geoDb.cityDate).toLocaleDateString())}。` : ""}</div>` +
-      `<div class="cmd">自动更新只在空闲时进行，失败会自动退回原版本，并在发布机下方显示原因。</div>` + componentsBlock() + cloudBlock();
+    const notices = updateNotice() + egressNotice() + cityDataNotice() + componentNotices() + receiveNotice() + cloudNotice() + `${relayFailureRows()}`;
+    return (notices ? `<div class="pub-notes">${notices}</div>` : "") +
+      `<div class="panel pub">${machineRow()}${versionRow()}${autoRow()}${detailsBlock()}</div>`;
   }
 
-  function componentsBlock() {
-    const head = '<h2 class="sec" id="components">组件</h2>';
-    if (!ui.components) return head + `<div class="panel empty">${esc(ui.componentsError || "正在读组件状态…")}</div>`;
-    const rows = ui.components.map((item) => {
-      const status = ui.componentActions[item.name];
-      const error = status?.error || (!item.installed && item.installError);
-      const state = item.installed ? `已安装${item.installedVersion ? " " + item.installedVersion : ""}` : "未安装";
-      const action = item.installed ? "remove" : "install";
-      const buttons = status?.busy ? '<span role="status">正在处理…</span>'
-        : item.installed && !item.removable ? '<span class="sub">由其他工具管理</span>'
-        : B(`data-component="${esc(item.name)}" data-component-operation="${action}"`, item.installed ? "移除" : status?.error ? "重试" : "安装");
-      return `<tr><td><b class="nm">${componentLabel(item.name)} · ${esc(item.name)}</b><div class="sub">${esc(componentDetails(item))}</div>` +
-        (error ? `<div class="say bad" role="alert">${esc(error)}</div>` : "") +
-        `</td><td><span class="st${item.installed ? " done" : ""}">${esc(state)}</span></td><td class="n">${buttons}</td></tr>`;
-    }).join("");
-    return head + `<div class="tblwrap"><table><tbody>${rows}</tbody></table></div>`;
-  }
-
-  // 最近 7 天的更新失败显示在发布机行下，并计入设备分段。
+  // 最近 7 天的更新失败在上方出一条提示，并计入这个分段。
   const updFailure = () => {
     if (updateBusy()) return null;
     if (ui.updError) return ui.updError;
@@ -884,13 +951,12 @@
   function draw() {
     syncGeoPoll();
     const group = VK.current();
-    const behind = updateAvailable(ui.update);
-    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (updFailure() ? 1 : 0) + relayFailures().length;
+    const devN = deviceTodo();
     const counts = { accounts: group ? ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length : 0, plan: 0, devices: devN, notify: fsTodo() };
     const needs = Object.values(counts).reduce((sum, count) => sum + count, 0);
     const sub = needs ? `有 ${needs} 件事要处理` : group ? "一切正常" : "还没有账号组";
     const tabs = `<div class="seg tabs" role="group" aria-label="系统的哪一部分">${TABS.map(([k, n]) => `<button data-tab="${k}" aria-pressed="${k === ui.tab}">${n}${counts[k] ? ` ${counts[k]}` : ""}</button>`).join("")}</div>`;
-    const body = { accounts: () => tabAccounts(group), plan: () => tabPlan(group), devices: tabDevices, notify: tabNotify }[ui.tab]();
+    const body = { accounts: () => tabAccounts(group), plan: () => tabPlan(group), devices: () => tabDevices(), notify: tabNotify }[ui.tab]();
     // 重画前记住正在打字的输入框，重画后放回去，不丢字。
     const act = document.activeElement;
     const keep = act && main.contains(act) && act.id ? { id: act.id, s: act.selectionStart, e: act.selectionEnd } : null;
@@ -932,7 +998,7 @@
     if (ui.fsComponent) return head + `<div class="subin wait">${installStep("lark-cli", "feishu")}</div>` + link;
     if (s === "missing") {
       const failure = fsComponentFailure();
-      const failed = failure ? `<div class="note bad" role="alert" style="margin-bottom:12px"><span class="st bad">卡片发不出去</span>　${esc(whenText(failure.at))} 那张没送到：${esc(failure.reason)}。到「设备」里的「组件」重新安装，也可以在网页的「今天」里确认。</div>` : "";
+      const failed = failure ? `<div class="note bad" role="alert" style="margin-bottom:12px"><span class="st bad">卡片发不出去</span>　${esc(whenText(failure.at))} 那张没送到：${esc(failure.reason)}。到「这台发布机」里点「安装」，也可以在网页的「今天」里确认。</div>` : "";
       return head + note + failed + `<div class="tblwrap"><table><tbody><tr><td><span class="st bad">发布机上还没有飞书组件</span>` +
         `<div class="sub">接入时会安装飞书组件。要你确认的也可以在网页的「今天」里做。</div></td>` +
         `<td class="n"><span class="acts">${f.bound ? "" : B('data-fs="off"', "不用飞书", "link", busy)}${B('data-fs="connect"', f.bound ? "恢复飞书" : "接飞书", "btn pri", busy)}</span></td></tr></tbody></table></div>` + link;
@@ -1335,6 +1401,7 @@
     if (updateBusy()) return;
     ui.updNote = "";
     ui.updError = null;
+    ui.checkError = "";
     ui.upd = { since: Date.now() };
     rememberUpdate();
     draw();
@@ -1376,11 +1443,11 @@
         if (!s.waiting && !s.inProgress) {
           if (manual && (requestId ? manual.id === requestId : manual.at >= since)) {
             const { result } = manual;
-            if (result.ok) return done({ note: result.updated ? `已更新到 ${result.display ?? result.version}` : "已经是最新版本" });
+            if (result.ok) return done({ note: result.updated ? `已更新到 ${versionOf(result)}` : "已经是最新版本" });
             return done({ failure: { at: manual.at, to: failed?.to, message: result.reason || result.error?.message || failed?.reason || result.message || "发布机没有给出原因。" } });
           }
           if (!requestId) {
-            if (applied) return done({ note: `已更新到 ${applied.display ?? applied.version}` });
+            if (applied) return done({ note: `已更新到 ${versionOf(applied)}` });
             const failure = failed ?? checkError;
             if (failure) return done({ failure: { ...failure, message: failure.reason || failure.message || "发布机没有给出原因。" } });
           }
@@ -1390,6 +1457,35 @@
       setTimeout(tick, delay);
     }
     setTimeout(tick, delay);
+  }
+
+  async function checkUpdate() {
+    if (ui.checking || updateBusy()) return;
+    ui.checking = true; ui.checkError = ""; ui.updNote = "";
+    draw();
+    try {
+      await post("/api/update", { check: true });
+      ui.update = await VK.request("/api/update");
+    } catch (err) {
+      ui.checkError = plainVersion(err.message || "发布机没有返回结果。");
+    }
+    ui.checking = false;
+    draw();
+  }
+
+  /** 收不到新内容时：有传片连接就现在收一轮，再把状态读回来。 */
+  async function receiveNow() {
+    if (ui.receiving) return;
+    ui.receiving = true; draw();
+    let failed = "";
+    try {
+      if (ui.relay?.configured) await post("/api/relay/pull", {});
+    } catch (err) { failed = err.message.replace(/中转/g, "传片服务"); }
+    ui.receiving = false;
+    await refresh();
+    clearTimeout(cloudTimer);
+    await cloudTick();
+    toast(failed ? `没收成：${failed}` : receiveBroken() ? "还是连不上，稍后会再试" : "好，已经再收了一次");
   }
 
   // ── 事件 ────────────────────────────────────────────────────────────────
@@ -1449,12 +1545,19 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-component-reload]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
     const d = b.dataset;
-    if (d.tab) {
+    if ("details" in d) {
+      e.preventDefault?.();
+      ui.detailsOpen = !ui.detailsOpen;
+      draw();
+    } else if ("updcheck" in d) await checkUpdate();
+    else if ("receive" in d) await receiveNow();
+    else if ("componentReload" in d) { await loadComponents(); draw(); }
+    else if (d.tab) {
       ui.tab = d.tab;
       ui.menuAcc = null;
       history.replaceState(history.state, "", `#tab=${ui.tab}`);

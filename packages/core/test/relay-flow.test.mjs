@@ -396,15 +396,16 @@ test("ACC-relay-03 守护进程后台自动拉取：不用手动 pull，入库�
   }
 });
 
-test("ACC-relay-04 系统页设备分段在中转行下逐条显示没收下的投递", () => {
+test("ACC-relay-04 系统页「这台发布机」逐条提示没收下的投递", () => {
   const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
   assert.match(html, /\/api\/relay/);
   assert.match(html, /relayRows\(\)/);
-  assert.match(html, /上次拉取/);
+  assert.match(html, /上次收到/);
   assert.match(html, /正在下载/);
-  assert.match(html, />没收下</);
+  assert.match(html, /没收下：/);
   assert.match(html, /ui\.relay\?\.failures/);
-  assert.match(html, /\$\{relayAction\(\)\}\$\{relayFailureRows\(\)\}/);
+  assert.match(html, /\$\{relayFailureRows\(\)\}/);
+  assert.match(html, /\$\{relayAction\(\)\}/);
   assert.doesNotMatch(html, /vk relay/, "界面上不写命令（ACC-v3-nocli-01）");
 });
 
