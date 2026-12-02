@@ -1150,7 +1150,17 @@ export function listWorks({ limit = 100 } = {}) {
         versions: v.cuts.reduce((n, c) => n + c.versions.length, 0),
         publishes: v.cuts.reduce((n, c) => n + c.publishes.length, 0),
         createdAt: v.createdAt,
-        platformList: v.cuts.flatMap((c) => c.publishes.map((p) => ({ publishId: p.id, platform: p.platform, state: p.state, cutId: c.id }))),
+        platformList: v.cuts.flatMap((c) =>
+          c.publishes.map((p) => ({
+            publishId: p.id,
+            platform: p.platform,
+            state: p.state,
+            cutId: c.id,
+            ...(p.error ? { error: p.error } : {}),
+            ...(p.coveredBy ? { coveredBy: p.coveredBy } : {}),
+            ...(p.ackedAt != null ? { ackedAt: p.ackedAt } : {}),
+          })),
+        ),
         coverVersionId: (v.cuts.flatMap((c) => c.versions).find((x) => x.cover) ?? v.cuts.flatMap((c) => c.versions)[0])?.id ?? null,
         // 入库封面（ACC-v3-fid-10）：有就给地址，没有是 null，页面退回首帧。
         cover: v.cuts.flatMap((c) => c.versions).find((x) => x.cover)?.cover ?? null,

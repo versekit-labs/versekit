@@ -32,9 +32,9 @@ const group = () => store.addGroup({ name: `组 ${++seq}` }).id;
 test("ACC-acctname-04：系统账号行只在平台昵称与账号名不同的时候加说明", () => {
   const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
   const [source] = html.match(/function accountRow\(a\) \{[\s\S]*?\n  \}/);
-  const render = new Function("VK", "ui", "esc", "NOTE", "credsMissing", "credsUnknown", "pfn", "statusCell", "accountActions", `${source}; return accountRow;`)(
-    { loginState: () => ({ key: "ok" }) }, { login: {}, switchedTo: {} },
-    (s) => String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;"), {}, () => false, () => false, String, () => "", () => "",
+  const render = new Function("VK", "ui", "esc", "NOTE", "credsMissing", "credsUnknown", "pfBadge", "pfName", "publisherOffline", "OFFLINE_SAY", "statusCell", "accountActions", "accSub", `${source}; return accountRow;`)(
+    { loginState: () => ({ key: "ok" }), current: () => ({ id: "g1", name: "测试组" }) }, { login: {}, switchedTo: {} },
+    (s) => String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;"), {}, () => false, () => false, () => "", String, () => false, "发布机不在线", () => "", () => "", (h) => h,
   );
   const account = { id: "test", platform: "youtube", display_name: "主号", handle: "@old" };
   assert.match(render({ ...account, platform_name: "频道 <官方>" }), /主号.*<div class="sub">平台上叫 频道 &lt;官方&gt;<\/div>/);

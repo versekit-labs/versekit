@@ -129,28 +129,36 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     errors.push(...((await tab.eval(`window.__errors || []`).catch(() => [])) ?? []));
     await tab.eval(`window.__errors = []; window.addEventListener("error", (e) => window.__errors.push(String(e.message))); window.addEventListener("unhandledrejection", (e) => window.__errors.push("rejection:" + String((e.reason && e.reason.message) || e.reason)))`);
   };
-  const row = (id) => `tr[data-acc="${id}"]`;
-  const rowText = (id) => tab.eval(`(() => { const r = document.querySelector(${JSON.stringify(row(id))}); return r ? r.innerText + "\\n" + (r.nextElementSibling?.classList.contains("subrow") ? r.nextElementSibling.innerText : "") : ""; })()`);
+  const row = (id) => `[data-acc="${id}"]`;
+  const rowText = (id) => tab.eval(`document.querySelector(${JSON.stringify(row(id))})?.innerText || ""`);
+  const waitNormal = (id, what) => tab.waitFor(`(() => {
+    const r = document.querySelector(${JSON.stringify(row(id))});
+    return !!r && !r.querySelector("[data-login], .st, .say.bad, .acc-sub") && !/要重新登录|等你扫码|没连上|正常/.test(r.innerText);
+  })()`, [], { timeout: 15e3, every: 150, what });
 
   const waitQr = (id, what) => tab.waitFor(`(() => {
     const account = document.querySelector(${JSON.stringify(row(id))});
-    return account?.innerText.includes("等你扫码") && !!account.nextElementSibling?.querySelector(".qr img");
+    return account?.innerText.includes("等你扫码") && !!account.querySelector(".qr img");
   })()`, [], { timeout: 15e3, every: 150, what });
 
   try {
     tab = await driver.openAccount({ accountId: `sys-login-ui-${process.pid}`, url: `${base}/system#pollms=200`, headless: process.env.CI === "true" });
-    await tab.waitFor(`document.querySelector("main table")`, [], { timeout: 25e3, what: "系统页" });
+    await tab.waitFor(`document.querySelector("main [data-acc]")`, [], { timeout: 25e3, what: "系统页" });
     await watch();
 
-    // 界面上没有命令（ACC-v3-nocli-01 的运行时版）
+    // 界面上没有命令（ACC-v3-nocli-01 的运行时版），也没有账号组表格（ACC-layout-07）
     assert.doesNotMatch(await text(), /\bvk [a-z]|npm |curl |config\.json/);
     assert.equal(await tab.eval(`document.querySelectorAll("main code").length`), 0, "不用 <code> 包命令");
+    assert.equal(await tab.eval(`document.querySelectorAll("main table").length`), 0, "账号分段没有账号组表格");
+    // 正常的 B 站账号行不带状态标签和颜色；要重新登录的有红字和「重新登录」
+    assert.equal(await tab.eval(`!document.querySelector('${row("a_bili")} .st, ${row("a_bili")} .say.bad, ${row("a_bili")} [data-login]')`), true, "正常账号不标状态和颜色");
+    assert.match(await rowText("a_xhs"), /要重新登录/);
     await shot("system-accounts.png");
 
     // ── 扫码：二维码在账号那一行下面，状态自己往前走，不需要人点「我登录好了」 ──
     await click(`${row("a_xhs")} [data-login]`);
     await waitQr("a_xhs", "等你扫码并显示二维码");
-    assert.equal(await tab.eval(`!!document.querySelector(${JSON.stringify(row("a_xhs"))}).nextElementSibling.querySelector(".qr img")`), true, "二维码显示在这一行下面");
+    assert.equal(await tab.eval(`!!document.querySelector(${JSON.stringify(`${row("a_xhs")} .qr img`)})`), true, "二维码显示在这一行下面");
     assert.match(await rowText("a_xhs"), /用小红书 App 扫这个码/);
     assert.match(await rowText("a_xhs"), /改用短信验证码/);
     assert.match(await rowText("a_xhs"), /在发布机上打开登录窗口/);
@@ -163,12 +171,12 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await waitText(/二维码过期了/, "二维码过期了");
     assert.match(await rowText("a_xhs"), /换一个/);
     await shot("system-qr-expired.png");
-    await click(`${row("a_xhs")} + tr [data-loginmode="qr"]`); // 换一个
+    await click(`${row("a_xhs")} [data-loginmode="qr"]`); // 换一个
     await waitQr("a_xhs", "换了新码");
     assert.equal(script.qrCalls, 2, "换一个 = 再取一次码");
     script.qr = "ok";
-    await tab.waitFor(`/正常/.test(document.querySelector(${JSON.stringify(row("a_xhs"))}).innerText)`, [], { timeout: 15e3, every: 150, what: "扫完自己变成正常" });
-    assert.doesNotMatch(await rowText("a_xhs"), /等你扫码/);
+    await waitNormal("a_xhs", "扫完自己变成正常（不标状态）");
+    assert.equal(db.prepare("SELECT state FROM account WHERE id='a_xhs'").get().state, "ok");
 
     // ── 短信：网页上填手机号、填验证码，转给发布机；痕迹里没有 ──
     db.prepare("UPDATE account SET state='expired' WHERE id='a_xhs'").run();
@@ -193,7 +201,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       })()`);
       await click(`${row("a_xhs")} [data-login]`);
       await waitText(/等你扫码/, "又是扫码");
-      await click(`${row("a_xhs")} + tr [data-loginmode="sms"]`);
+      await click(`${row("a_xhs")} [data-loginmode="sms"]`);
       await tab.eval("window.__deliverQr()");
       await waitText(/用短信验证码登录小红书/, "短信第一步");
     });
@@ -209,7 +217,8 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await tab.eval(`(() => { document.getElementById("sms-code").value = "000000"; document.querySelector("[data-smsgo]").click(); })()`);
     await waitText(/验证码不正确/, "验证码错了有话说");
     await tab.eval(`(() => { document.getElementById("sms-code").value = ${JSON.stringify(CODE)}; document.querySelector("[data-smsgo]").click(); })()`);
-    await tab.waitFor(`/正常/.test(document.querySelector(${JSON.stringify(row("a_xhs"))}).innerText)`, [], { timeout: 15e3, every: 150, what: "短信登录后变成正常" });
+    await waitNormal("a_xhs", "短信登录后变成正常（不标状态）");
+    assert.equal(db.prepare("SELECT state FROM account WHERE id='a_xhs'").get().state, "ok");
     assert.ok(script.seen.some((s) => s.cmd === "start" && s.phone === PHONE), "手机号转给了发布机");
     assert.ok(script.seen.some((s) => s.cmd === "verify" && s.code === CODE), "验证码转给了发布机");
     // 不落库、不进日志、不进审计
@@ -231,46 +240,49 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     assert.equal(script.opened, 1);
     await shot("system-window.png");
     script.manualOk = true;
-    await tab.waitFor(`/正常/.test(document.querySelector(${JSON.stringify(row("a_dy"))}).innerText)`, [], { timeout: 15e3, every: 150, what: "窗口里登录好了自己认出来" });
+    await waitNormal("a_dy", "窗口里登录好了自己认出来");
+    assert.equal(db.prepare("SELECT state FROM account WHERE id='a_dy'").get().state, "ok");
 
     // B站的旧文件还有效时，手动确认也要先问这次登录的交换结果。
     // 拉长轮询间隔，确保这里是按钮发起检查，而不是等定时轮询出结果。
+    db.prepare("UPDATE account SET state='expired' WHERE id='a_bili'").run();
     await tab.goto(`${base}/system?r=bili#pollms=60000`);
     await tab.waitFor(`document.querySelector(${JSON.stringify(row("a_bili"))})`, [], { timeout: 15e3, what: "B 站账号行" });
     await watch();
     await click(`${row("a_bili")} [data-login]`);
     await waitText(/用 B 站 App 扫码并确认/, "B 站登录窗口已打开");
-    await click(`${row("a_bili")} + tr [data-done]`);
+    await click(`${row("a_bili")} [data-done]`);
     await waitText(new RegExp(BILI_RETRY), "B 站令牌交换失败");
     assert.match(await rowText("a_bili"), /没登上/);
     assert.doesNotMatch(await rowText("a_bili"), /正常/);
     assert.equal(script.seen.some((s) => s.cmd === "check" && s.accountId === "a_bili"), false);
     assert.equal(readFileSync(oldBiliFile, "utf8"), oldBiliContent);
+    db.prepare("UPDATE account SET state='ok' WHERE id='a_bili'").run();
     await tab.goto(`${base}/system?r=after-bili#pollms=200`);
     await tab.waitFor(`document.querySelector(${JSON.stringify(row("a_xhs"))})`, [], { timeout: 15e3, what: "恢复轮询的账号页" });
     await watch();
 
-    // ── 退出登录：行内确认 ──
-    await click(`${row("a_xhs")} [data-logout]`);
-    await waitText(/退出后会清掉这个账号/, "行内确认");
-    assert.equal(await tab.eval(`!!document.querySelector("[role=dialog]")`), false, "不弹窗");
-    await shot("system-logout-confirm.png");
-    await click("[data-logoutno]");
-
-    // ── ACC-acct-iso-05：每个平台的账号行都有「换号」；确认后清旧号、直接进入登录流程，成功后显示「已换成」──
-    for (const id of ["a_xhs", "a_dy"]) assert.equal(await tab.eval(`!!document.querySelector(${JSON.stringify(`${row(id)} [data-switch]`)})`), true, `${id} 行上没有「换号」`);
+    // ── ACC-layout-07 + ACC-acct-iso-05：「⋯」里有改名、换号、移除（退出登录已合并进换号）；确认换号后清旧号并登录，成功后显示「已换成」──
+    for (const id of ["a_xhs", "a_dy"]) {
+      await click(`${row(id)} [data-accmenu]`);
+      const items = await tab.eval(`[...document.querySelectorAll(${JSON.stringify(`${row(id)} .more-menu [role=menuitem]`)})].map((b) => b.innerText.trim())`);
+      assert.deepEqual(items, ["改名", "换号", "移除"], `${id} 行尾「⋯」菜单应只有改名、换号、移除`);
+      await click(`${row(id)} [data-accmenu]`);
+    }
+    await click(`${row("a_xhs")} [data-accmenu]`);
     await click(`${row("a_xhs")} [data-switch]`);
     await waitText(/排着的内容留在这个账号位置上，换好后按新号发/, "换号行内确认");
     assert.equal(await tab.eval(`!!document.querySelector("[role=dialog]")`), false, "不弹窗");
     await shot("system-switch-confirm.png");
     await click("[data-switchno]");
     assert.equal(script.seen.some((x) => x.cmd === "switch"), false, "取消不换号");
+    await click(`${row("a_xhs")} [data-accmenu]`);
     await click(`${row("a_xhs")} [data-switch]`);
     await click("[data-switchyes]");
-    await tab.waitFor(`/先在 App 里切到要接的号再扫/.test(document.querySelector(${JSON.stringify(row("a_xhs"))}).nextElementSibling?.innerText || "")`, [], { timeout: 15e3, every: 150, what: "换号后直接出二维码与切号提示" });
+    await tab.waitFor(`/先在 App 里切到要接的号再扫/.test(document.querySelector(${JSON.stringify(row("a_xhs"))})?.innerText || "")`, [], { timeout: 15e3, every: 150, what: "换号后直接出二维码与切号提示" });
     assert.deepEqual(script.seen.filter((x) => x.cmd === "switch"), [{ cmd: "switch", accountId: "a_xhs" }]);
     script.qr = "ok";
-    await tab.waitFor(`/已换成/.test(document.querySelector(${JSON.stringify(row("a_xhs"))}).innerText)`, [], { timeout: 15e3, every: 150, what: "换号登录成功后行内显示已换成" });
+    await tab.waitFor(`/已换成/.test(document.querySelector(${JSON.stringify(row("a_xhs"))})?.innerText || "")`, [], { timeout: 15e3, every: 150, what: "换号登录成功后行内显示已换成" });
     script.qr = "waiting";
 
     // ── ACC-youtube-02：缺应用凭证时给「填应用凭证」，不给点了必然失败的 Connect ──
@@ -278,8 +290,10 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     // 只剩红框和「取消」。这里从「接入账号」走一遍，钉住新行为：直接摆出填写表单，一次授权都不发起。
     youtube.configured = false;
     await tab.goto(`${base}/system?r=yt1#pollms=200`);
-    await tab.waitFor(`document.getElementById("add-platform")`, [], { timeout: 15e3, what: "接入账号那一行" });
+    await tab.waitFor(`document.querySelector("[data-addopen]")`, [], { timeout: 15e3, what: "接入账号按钮" });
     await watch();
+    await click("[data-addopen]");
+    await tab.waitFor(`document.getElementById("add-platform")`, [], { timeout: 15e3, what: "接入账号表单" });
     await tab.eval(`(() => {
       const s = document.getElementById("add-platform");
       s.value = "youtube";
@@ -289,7 +303,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       i.dispatchEvent(new Event("input", { bubbles: true }));
       document.querySelector("[data-add]").click();
     })()`);
-    await tab.waitFor(`!!document.querySelector('tr[data-acc] td .pfn') && [...document.querySelectorAll("tr[data-acc]")].some((r) => /YouTube/.test(r.innerText))`, [], { timeout: 15e3, every: 150, what: "YouTube 账号行" });
+    await tab.waitFor(`[...document.querySelectorAll("[data-acc]")].some((r) => /YouTube/.test(r.innerText))`, [], { timeout: 15e3, every: 150, what: "YouTube 账号行" });
     const ytId = db.prepare("SELECT id FROM account WHERE platform = 'youtube'").get().id;
     await waitText(/填你自己在 Google Cloud 控制台里建的 OAuth 客户端的凭证/, "缺凭证时直接给表单");
     assert.equal(youtube.connectCalls, 0, "缺凭证时不该发起授权（发起了必然失败）");
@@ -322,7 +336,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     youtube.platformsFail = true;
     youtube.configured = false;
     await tab.goto(`${base}/system?r=yt3#pollms=200`);
-    await tab.waitFor(`!!document.querySelector("tr[data-acc]")`, [], { timeout: 15e3, what: "平台清单读失败时的账号表" });
+    await tab.waitFor(`!!document.querySelector("[data-acc]")`, [], { timeout: 15e3, what: "平台清单读失败时的账号列表" });
     await watch();
     await waitText(/读不到平台信息/, "平台清单读失败要说出来");
     assert.match(await text(), /读不到平台信息：读平台清单失败/);
@@ -335,10 +349,24 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await tab.waitFor(`document.querySelector(${JSON.stringify(row(ytId))})`, [], { timeout: 15e3, what: "恢复后的系统页" });
     await watch();
 
+    // ── ACC-layout-07（走查 A2）：网页上移除账号，行内确认一次后移除 ──
+    await click(`${row(ytId)} [data-accmenu]`);
+    await click(`${row(ytId)} [data-remove]`);
+    await waitText(/之前发过的记录会保留/, "移除行内确认");
+    assert.equal(await tab.eval(`!!document.querySelector("[role=dialog]")`), false, "不弹窗");
+    await click("[data-removeno]");
+    assert.equal(db.prepare("SELECT removed_at FROM account WHERE id=?").get(ytId).removed_at, null, "取消不移除");
+    await click(`${row(ytId)} [data-accmenu]`);
+    await click(`${row(ytId)} [data-remove]`);
+    await click("[data-removeyes]");
+    await tab.waitFor(`!document.querySelector(${JSON.stringify(row(ytId))})`, [], { timeout: 15e3, every: 150, what: "移除后从列表消失" });
+    assert.ok(db.prepare("SELECT removed_at FROM account WHERE id=?").get(ytId).removed_at > 0, "数据库已标记移除");
+
     // ── 发布机不在线：登录按钮不可用并说明原因 ──
+    db.prepare("UPDATE account SET state='expired' WHERE id='a_dy'").run();
     store.recordHeartbeat(Date.now() - 3600e3);
     await tab.goto(`${base}/system?r=2#pollms=200`);
-    await tab.waitFor(`document.querySelector(${JSON.stringify(row("a_bili"))})`, [], { timeout: 15e3, what: "不在线时的系统页" });
+    await tab.waitFor(`document.querySelector(${JSON.stringify(row("a_dy"))})`, [], { timeout: 15e3, what: "不在线时的系统页" });
     await watch();
     await waitText(/发布机不在线，登录要它在线/, "不在线的说明");
     assert.equal(await tab.eval(`[...document.querySelectorAll("[data-login]")].every((b) => b.disabled)`), true, "每个登录按钮都不可用");

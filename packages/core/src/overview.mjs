@@ -415,7 +415,7 @@ export function listWorksInScope(works, groupId) {
   if (!groupId) return works;
   const rows = open()
     .prepare(
-      `SELECT p.id, p.work_id AS workId, p.account_id AS accountId, p.state, p.error_code, p.acked_at, p.cut_id AS cutId,
+      `SELECT p.id, p.work_id AS workId, p.account_id AS accountId, p.state, p.error_code, p.error_message, p.acked_at, p.cut_id AS cutId,
               c.title AS cutTitle, a.platform, a.group_id AS groupId
          FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut c ON c.id = p.cut_id`,
     )
@@ -430,7 +430,15 @@ export function listWorksInScope(works, groupId) {
     if (!mine.has(r.workId)) mine.set(r.workId, []);
     mine.get(r.workId).push(statusState({ ...r, coveredBy: covered.get(r.id) }));
     if (!mineRows.has(r.workId)) mineRows.set(r.workId, []);
-    mineRows.get(r.workId).push({ publishId: r.id, platform: r.platform, state: r.state, cutId: r.cutId });
+    mineRows.get(r.workId).push({
+      publishId: r.id,
+      platform: r.platform,
+      state: r.state,
+      cutId: r.cutId,
+      ...(r.error_code ? { error: { code: r.error_code, message: r.error_message ?? null } } : {}),
+      ...(covered.has(r.id) ? { coveredBy: covered.get(r.id) } : {}),
+      ...(r.acked_at != null ? { ackedAt: r.acked_at } : {}),
+    });
   }
   return works
     .filter((w) => mine.has(w.id) || !everWithPublishes.has(w.id))
