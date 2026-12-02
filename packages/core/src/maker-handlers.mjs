@@ -177,6 +177,7 @@ function alignDeliveryCovers(cuts, pathOf) {
 export const OFFLINE_QUEUE_MESSAGE = "已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。";
 export const SPACE_QUEUE_MESSAGE = "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。";
 export const waitingForSpace = (code) => ["disk_low", "quota_exceeded", "relay_disabled"].includes(code);
+export const relayInterrupted = (code) => code === "unreachable" || code === "interrupted";
 
 const describeOverage = ({ platform, label, actual, limit, unit }) => `${copyLabel(platform)}${label}超了 ${actual - limit} ${unit}`;
 const describeWarning = (warning) => warning.code === "copy_fallback" && warning.fields?.includes("body")
@@ -305,7 +306,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
     if (state === "queued") {
       const { errorCode, reason, retryAt } = row;
       let message = "已登记，等后台上传。";
-      if (uploadQueue?.background && (row.hold || waitingForSpace(errorCode) || ["unreachable", "group_not_found", "publisher_unavailable"].includes(errorCode))) {
+      if (uploadQueue?.background && (row.hold || waitingForSpace(errorCode) || relayInterrupted(errorCode) ||
+          ["group_not_found", "publisher_unavailable"].includes(errorCode))) {
         message = reason ?? message;
       } else if (uploadQueue?.flush) message = "已排队，下次交付时会接着传。";
       else if (errorCode === "unreachable") message = "中转连不上，已经排队。网通了会自动接着传，不用再说一遍。";
@@ -523,7 +525,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         const sent = await uploadQueue.flush?.(cfg, job.id);
         if (sent?.delivery) return submitted(sent.delivery);
         if (sent?.failure && !sent.failure.retryable) throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
-        const message = warnings.some(({ code }) => code === "unreachable") && uploadQueue.background
+        const message = warnings.some(({ code }) => relayInterrupted(code)) && uploadQueue.background
           ? `${OFFLINE_QUEUE_MESSAGE}发布机连上后会自动收下。投递 ${job.id}。`
           : warnings.some(({ code }) => waitingForSpace(code)) && uploadQueue.background
           ? `${SPACE_QUEUE_MESSAGE}投递 ${job.id}。`

@@ -115,7 +115,7 @@ function checkUploadSource(file, size) {
 export async function ping({ url, token, details = false, signal }) {
   const res = await request({ url, token, path: details ? "/v1/ping?details=1" : "/v1/ping", signal: pushSignal(signal) });
   if (!res.ok) throw await failOf(res, "连接中转失败");
-  return res.json();
+  return pushReply(res);
 }
 
 export function assertPublisherAccepts(info, schema) {
@@ -129,7 +129,7 @@ export async function getGroupSnapshot({ url, token, signal }, { requireRoute = 
     return null; // Older relays are still allowed on the delivery path.
   }
   if (!res.ok) throw await failOf(res, "读取账号组快照失败");
-  return (await res.json()).snapshot;
+  return (await pushReply(res)).snapshot;
 }
 
 export function deliveryTargetGroup(snapshot, group) {

@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, SPACE_QUEUE_MESSAGE, waitingForSpace } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, SPACE_QUEUE_MESSAGE, waitingForSpace, relayInterrupted } from "../../core/src/maker-handlers.mjs";
 import { getGroupSnapshot, hashFile, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
@@ -463,7 +463,7 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
       const attempts = job.attempts + 1;
       const space = waitingForSpace(errorCode);
       const retryAt = updatedAt + (space ? 30_000 * 2 ** Math.min(attempts - 1, 5) : Math.min(30_000, 1000 * 2 ** Math.min(attempts - 1, 5)));
-      const reason = space ? SPACE_QUEUE_MESSAGE : errorCode === "unreachable" ? OFFLINE_QUEUE_MESSAGE
+      const reason = space ? SPACE_QUEUE_MESSAGE : relayInterrupted(errorCode) ? OFFLINE_QUEUE_MESSAGE
         : errorCode === "publisher_unavailable" ? err.message : "暂时连不上 Hifabu，已排队，会自动接着传。";
       state.putJob({ ...row, attempts, retryAt, reason });
       return;
@@ -747,7 +747,7 @@ try {
 } catch (error) {
   const { code = "error", hint } = error;
   const message = code === "unauthorized" ? "请重新登录 Hifabu，已排队的投递会接着传。"
-    : code === "unreachable" || code === "cloud_token_expired" ? "暂时连不上 Hifabu。" : error.message;
+    : relayInterrupted(code) || code === "cloud_token_expired" ? "暂时连不上 Hifabu。" : error.message;
   if (human) console.error(`出错：${message}${hint ? "\n下一步：" + hint : ""}`);
   else out({ ok: false, error: { code, message, ...(hint ? { hint } : {}) } });
   process.exitCode = 1;

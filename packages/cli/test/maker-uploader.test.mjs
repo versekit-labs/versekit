@@ -331,6 +331,8 @@ if (process.argv[2] === "--interactive-fixture") {
     Object.assign(doc.cuts[0], { title: "B站版", platforms: ["bilibili"], covers: { "16:9": portrait, "1:1": other } });
     doc.cuts.push({ video: doc.cuts[0].video, title: "英文版", language: "en", platforms: ["youtube"] });
     writeFileSync(manifest, JSON.stringify(doc));
+    fixture.response = (url) => url.pathname === "/v1/ping" ? "incomplete" : null;
+    assert.ok((await fixture.run("work", "push", manifest, "--dry-run")).warnings.some(({ code }) => code === "interrupted"));
     fixture.response = (url) => url.pathname.startsWith("/v1/") ? "disconnect" : null;
 
     const preview = await fixture.run("work", "push", manifest, "--dry-run");

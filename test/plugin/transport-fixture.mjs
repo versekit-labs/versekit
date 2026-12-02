@@ -32,6 +32,7 @@ export async function localFixture(directory, { maker, interactive = false, data
       const url = new URL(req.url, "http://127.0.0.1");
       const response = fixture.response?.(url, req);
       if (response === "disconnect") return req.socket.destroy();
+      if (response === "incomplete") return res.writeHead(200, { "content-type": "application/json" }).end("{");
       if (response) return send(res, response.status, response.body);
       const authorized = req.headers.authorization === "Bearer " + refreshToken;
       if (url.pathname === revokePath && authorized) {
