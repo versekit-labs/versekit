@@ -13,14 +13,14 @@ async function renderWork(work, commands = {}, page = "work") {
   const main = { innerHTML: "", addEventListener: (type, listener) => { listeners[type] = listener; }, querySelectorAll: () => [], querySelector: () => null };
   const window = {
     VK: { work: async () => ({ work }), ready: async () => {}, request: async () => ({}), current: () => null, ...commands },
-    VKShell: { toast: (msg) => toasts.push(msg) },
     addEventListener() {},
   };
-  const document = { getElementById: () => main, querySelector: () => null, documentElement: {},
+  const document = { readyState: "loading", getElementById: () => main, querySelector: () => null, documentElement: {},
     addEventListener(type, listener) { (documentListeners[type] ??= []).push(listener); } };
   const location = { search: `?id=${work.id}` };
   const sandbox = vm.createContext({ window, document, location, URLSearchParams, CSS: { escape: (x) => x }, MutationObserver: class { observe() {} } });
-  vm.runInContext(source("panel.js"), sandbox);
+  for (const file of ["shell.js", "panel.js"]) vm.runInContext(source(file), sandbox);
+  window.VKShell.toast = (msg) => toasts.push(msg);
   await vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], sandbox);
   const click = (dataset) => listeners.click({ target: { closest: () => ({ dataset }) } });
   const reviewClick = async (publishId, reviewAction) => {

@@ -48,6 +48,7 @@
 <script>
 (async function () {
   const VK = window.VK;
+  const shell = window.VKShell;
   const main = document.getElementById("main");
   const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
@@ -81,22 +82,29 @@
     return [...works.values()];
   }
 
-  async function refresh({ advance = false, keepCut = false } = {}) {
-    state.data = await VK.today();
-    panel.refreshPaused?.();
+  async function refresh({ advance = false, keepCut = false, canDraw } = {}) {
+    const data = await VK.today();
     // 今天的待办、结果里没有成片，封面从作品列表（coverVersionId）按作品对上；读不到就退回占位。
-    try {
-      state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
-    } catch {
-      state.covers = new Map();
+    const works = (await VK.works().catch(() => null))?.works ?? [];
+    const awaiting = attentionWorks(data);
+    let focusId = state.focusId;
+    if (!keepCut && !awaiting.some((w) => w.workId === focusId)) {
+      // 后台更新时，如果没有下一项待办，留在当前作品，让人看到这一条的结果。
+      focusId = awaiting[0]?.workId ?? (canDraw ? focusId : null);
     }
+    const work = focusId ? (await VK.work(focusId)).work : null;
+    if (canDraw && !canDraw()) return false;
+    state.data = data;
+    state.covers = new Map(works.map((w) => [w.id, w.coverVersionId]));
     state.cache.clear();
-    const awaiting = attentionWorks(state.data);
-    if (!keepCut && !awaiting.some((w) => w.workId === state.focusId)) state.focusId = awaiting[0]?.workId ?? null;
-    const work = await loadWork(state.focusId);
+    if (work) state.cache.set(focusId, work);
+    state.focusId = focusId;
     // 单条不发后留在当前成片，便于看完成状态和恢复。
-    if (!keepCut) state.cutId = pickCut(work, advance ? null : state.cutId);
+    if (!keepCut && !(canDraw && work?.cuts.some((cut) => cut.id === state.cutId))) {
+      state.cutId = pickCut(work, advance ? null : state.cutId);
+    }
     render();
+    if (!canDraw) panel.refreshPaused?.();
   }
 
 
@@ -163,7 +171,7 @@
     if (work && cut) {
       focus = `<div class="panel focus"><div class="fh"><span class="st ${awaitingMe ? "wait" : "done"}"></span>` +
         `<a class="t" href="/work?id=${encodeURIComponent(work.id)}">${esc(work.title)}</a>` +
-        `<span class="sub">${esc(when(work.createdAt).day)} 入库</span>` +
+        `<span class="sub">${esc(when(work.createdAt).day)} 送到</span>` +
         `<span class="prog">${progressText(work)}</span></div>` +
         confirmPanel(work, cut) +
         `<div>${cutSteps(work, cut.id)}${upcomingBox(scheduled)}</div></div>`;
@@ -173,7 +181,7 @@
       focus = `<div class="panel calm"><h3>今天没有要你处理的</h3><div class="sub">${
         scheduled.length
           ? `接下来 ${scheduled.length} 条已经确认过，会按时间发。最近一条：${esc(when(scheduled[0].scheduledAt).text)}，${esc(pfName(scheduled[0].platform))}。`
-          : "没有等确认的，也没有排着要发的。新作品入库后会出现在这里。"
+          : "没有等确认的，也没有排着要发的。新作品送到后会出现在这里。"
       }</div></div>`;
     }
 
@@ -336,13 +344,24 @@
       return { work, cut: work?.cuts.find((c) => c.id === state.cutId) ?? work?.cuts[0] ?? null };
     },
   });
-  try {
+  const reconnect = (waitingLong) => shell.showReconnect(main, "今天", waitingLong);
+  await shell.retryRead(async () => {
     await VK.ready();
     await refresh();
-  } catch (err) {
-    main.innerHTML = `<div class="hd"><h1>今天</h1></div><div class="panel empty">读不到今天的待办：${esc(err.message)}</div>` +
-      `<div class="cmd">后台服务没在运行？重新打开 Hifabu 应用，或到「系统」里看发布机的状态。</div>`;
-  }
+  }, reconnect);
+
+  shell.watchPublishes({
+    displayed: () => [
+      ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
+      ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.results ?? []),
+      ...[...state.cache.values()].flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
+    ],
+    editing: () => Boolean(state.ed || main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    refresh: (canDraw) => shell.retryRead(async () => {
+      if (!canDraw() || await refresh({ canDraw }) === false) return false;
+      await shell.refreshTodo(state.data);
+    }, (waitingLong) => { if (canDraw()) reconnect(waitingLong); }),
+  });
 })();
 </script>
 </body>

@@ -1172,13 +1172,14 @@ window.VKPanel = function createPanel(state) {
   }
 
   function tkStatus(p, t) {
-    const state = p.state === "canceled" ? p.state : t.live?.state ?? p.state;
+    const state = TK_DONE.has(p.state) ? p.state : t.live?.state ?? p.state;
     const err = t.live?.error ?? p.error;
     if (state === "published" || state === "published_limited") {
       const url = t.live?.url ?? p.url;
       return ["done", "已发布到 TikTok。", url ? `<a class="link" href="${esc(url)}" target="_blank" rel="noopener">打开这条视频</a>` : ""];
     }
     if (state === "draft_pending") return ["done", "已送到 TikTok 草稿箱。", "打开 TikTok App → 收件箱，在 App 里编辑并发布；这还不算已发布。"];
+    if (TK_RUNNING.has(state) && t.waitingLong) return ["run", "还在处理，TikTok 有时要十几分钟，好了会在这里更新", state === "queued" ? withdraw(p.id) : ""];
     if (state === "queued") return ["run", "已确认，排队中，马上开始上传…", withdraw(p.id)];
     if (state === "auto_running" || state === "draft_running") return ["run", "正在发，停不下来了", ""];
     if (p.coveredBy && canDrop({ state })) return ["", "已用另一支发", ""];
@@ -1194,6 +1195,7 @@ window.VKPanel = function createPanel(state) {
     const t = tkOf(p.id);
     t.workId = workId;
     if (t.caption == null) t.caption = p.title ?? "";
+    if (!t.polling && TK_RUNNING.has(p.state)) t.live = { state: p.state, error: p.error, url: p.url };
     const status = tkStatus(p, t);
     const account = findTkAccount(VK.snapshot?.()?.accounts ?? [], p.handle);
     const name = account ? account.platform_name || account.display_name : p.accountName;
@@ -1270,21 +1272,25 @@ window.VKPanel = function createPanel(state) {
   async function tkPoll(id) {
     const t = tkOf(id);
     if (t.polling || !t.workId) return;
+    const started = Date.now();
     t.polling = true;
     try {
-      for (let i = 0; i < 200; i++) {
-        const work = await VK.request(`/api/works/${encodeURIComponent(t.workId)}`);
-        const row = (work.work ?? work).cuts?.flatMap((c) => c.publishes).find((x) => x.id === id);
-        if (row) {
-          t.live = { state: row.state, error: row.error, url: row.url };
-          tkRedraw(id);
-          if (TK_DONE.has(row.state)) return;
-        }
-        await new Promise((r) => setTimeout(r, 1200));
+      for (;;) {
+        // 暂时读不到进度时保留现有状态，等下一次查询。
+        const work = await VK.work(t.workId).catch(() => null);
+        const row = work?.work?.cuts?.flatMap((cut) => cut.publishes).find((p) => p.id === id);
+        const live = row && (TK_RUNNING.has(row.state) || TK_DONE.has(row.state))
+          ? { state: row.state, error: row.error, url: row.url } : t.live;
+        const finished = TK_DONE.has(live?.state);
+        const elapsed = Date.now() - started;
+        const waitingLong = !finished && elapsed >= 600_000;
+        const changed = waitingLong !== Boolean(t.waitingLong) || JSON.stringify(live) !== JSON.stringify(t.live);
+        t.live = live;
+        t.waitingLong = waitingLong;
+        if (changed) tkRedraw(id);
+        if (finished) return;
+        await new Promise((resolve) => setTimeout(resolve, elapsed >= 240_000 ? 10_000 : 1200));
       }
-    } catch (err) {
-      t.live = { state: "failed", error: { message: err.message || "读不到发布进度" } };
-      tkRedraw(id);
     } finally {
       t.polling = false;
     }

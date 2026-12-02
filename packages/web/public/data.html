@@ -127,14 +127,11 @@
     draw();
   });
 
-  try {
+  await window.VKShell.retryRead(async () => {
     await VK.ready();
     await load();
-    draw();
-  } catch (err) {
-    main.innerHTML = `<div class="hd"><h1>数据</h1></div><div class="panel empty">读不到数据：${esc(err.message)}</div>` +
-      `<div class="cmd">读不到数据：看看发布机是不是开着，过一会儿再刷新。</div>`;
-  }
+  }, (waitingLong) => window.VKShell.showReconnect(main, "数据", waitingLong));
+  draw();
 })();
 </script>
 </body>
