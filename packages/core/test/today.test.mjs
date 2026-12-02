@@ -401,10 +401,11 @@ test("ACC-douyin-pub-03 飞书结果待确认卡片在重试前要求先到抖�
   assert.ok(!actions.some((action) => action.url));
 });
 
-test("ACC-edit-01/14 文案有问题时打开编辑并聚焦命中的字段", () => {
+test("ACC-edit-01/14、ACC-partial-01 文案或预检有问题时打开编辑并聚焦命中的字段", () => {
   const source = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
   for (const [platform, field, code = "copy_has_link"] of [
     ["xiaohongshu", "title"], ["xiaohongshu", "body"], ["tiktok-api", "tags"], ["douyin", "title", "copy_too_long"],
+    ["shipinhao", "title", "preflight_failed"], ["shipinhao", "body", "preflight_failed"],
   ]) {
     const clicks = [];
     let html = "";
@@ -424,7 +425,7 @@ test("ACC-edit-01/14 文案有问题时打开编辑并聚焦命中的字段", ()
     const publish = {
       id: "p_link", platform, title: "参见 assurelane.ai", body: "更多见 assurelane.ai", tags: ["assurelane.ai"],
       versionId: "v1", state: "pending_confirm",
-      blockers: [{ code, field, message: "文案需要修改", nextStep: code === "copy_has_link" ? "删掉链接" : "改短" }],
+      blockers: [{ code, field, message: "文案需要修改", nextStep: { copy_has_link: "删掉链接", copy_too_long: "改短", preflight_failed: "改" }[code] }],
     };
     const cut = { id: "c1", title: "成片", versions: [{ id: "v1", generic: {} }], publishes: [publish] };
     const work = { id: "w1", title: "作品", cuts: [cut] };
@@ -433,6 +434,10 @@ test("ACC-edit-01/14 文案有问题时打开编辑并聚焦命中的字段", ()
     render();
     const button = /data-ed="([^"]+)" data-arg="(p_link)" data-field="([^"]+)">改(?:短)?<\/button>/.exec(html);
     assert.ok(button);
+    if (code === "preflight_failed") {
+      assert.equal([...html.matchAll(/data-ed="[^"]+" data-arg="p_link"/g)].length, 1);
+      assert.match(html, /有 1 条要先改才能发：视频号/);
+    }
     const [, ed, arg, clickedField] = button;
     assert.equal(clickedField, field);
     for (const click of clicks) click({ target: { closest: (sel) => sel === "[data-ed]" ? { dataset: { ed, arg, field: clickedField } } : null } });

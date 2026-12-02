@@ -213,7 +213,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   let offlineCoverAdapters;
   function readWorkWithCovers(read) {
-    if (!offline || byPlatform.size) return read({ coverAdapters: byPlatform });
+    if (!offline || byPlatform.size) return read({ coverAdapters: byPlatform, preflightDraft });
     // The offline service leaves operational adapters disabled. Use their declarations for this read only.
     offlineCoverAdapters ??= loadAdapters().then(({ adapters: installed, errors }) => {
       for (const err of errors) log(`适配器加载失败 ${err.dir}: ${err.message}`);
@@ -361,30 +361,19 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     return { ...work, cuts: work.cuts.map((c) => ({ ...c, missing: missingFor(c.id, scopeGroupId) })) };
   }
 
-  /**
-   * 确认之前把适配器能判的事先判了（视频号：短标题超 16 字、有不允许的标点、描述超 950 字）：
-   * 在人点确认的这一刻拦下并说清楚，不等到发布那天失败。适配器没有 preflight 就什么都不做。
-   */
-  function preflightDrafts({ cutId, publishId }) {
-    const rows = publishId
-      ? open().prepare("SELECT p.id, a.platform, a.handle FROM publish p JOIN account a ON a.id = p.account_id WHERE p.id = ?").all(publishId)
-      : open()
-          .prepare("SELECT p.id, p.state, p.skipped_individually, a.platform, a.handle FROM publish p JOIN account a ON a.id = p.account_id WHERE p.cut_id = ? AND p.state IN ('pending_confirm', 'skipped')")
-          .all(cutId)
-          .filter((r) => store.isCutConfirmable(r) && !store.PER_ITEM_PLATFORMS.includes(r.platform));
-    const problems = [];
-    const blockers = store.publishBlockers(rows.map(({ id }) => id));
-    for (const r of rows) {
-      if (blockers[r.id]?.some(({ code }) => code === "copy_has_link")) continue;
-      const adapter = byPlatform.get(r.platform)?.adapter;
-      if (typeof adapter?.preflight !== "function") continue;
-      try {
-        adapter.preflight({ publishId: r.id });
-      } catch (err) {
-        problems.push(`${platformLabel(r.platform)}：${String(err.message).split("\n")[0]}`);
-      }
+  /** 适配器的本地发前检查与文案检查一起现算，供读取和确认共用。 */
+  function preflightDraft({ id, platform }) {
+    const adapter = byPlatform.get(platform)?.adapter;
+    if (typeof adapter?.preflight !== "function") return null;
+    try {
+      adapter.preflight({ publishId: id });
+      return null;
+    } catch (err) {
+      const message = String(err?.message ?? err).split("\n")[0];
+      // 视频号的预检错误没有单独的字段属性，描述问题打开正文编辑。
+      const field = err?.field ?? (platform === "shipinhao" && message.startsWith("视频号描述") ? "body" : "title");
+      return { code: "preflight_failed", field, message, nextStep: "改", blocksConfirm: true };
     }
-    if (problems.length) fail(`还不能确认：${problems.join("；")}。改好之后再确认，这次没有确认任何一条`);
   }
 
   /** 人确认了视频号平台稿：这一刻查一次登录（过期了马上提醒，不等发布那天）；并让时钟重新对准「发布前 2 小时」。 */
@@ -608,10 +597,6 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }));
     const plan = { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts };
     // 0.1.0 按制作机路径匹配；更早没有来源的清单沿用投递号。
-    if (m.source == null) {
-      const { work } = handlers["work.add"](plan);
-      return applyDeliveryDrafts(delivery.id, work, g);
-    }
     const up = store.upsertWork(plan, { relay: true, relayDelivery, relayTargetIds: (version) => relayTargetIds(version) });
     return applyDeliveryDrafts(delivery.id, store.showWork(up.id), g, up);
   }
@@ -684,7 +669,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const notes = [...new Set(rejected.map((x) => `${x.platform}：${x.reason}`))];
       fail(`作品「${work.title}」已入库，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
     }
-    const blockerMap = store.publishBlockers([...new Set([...created, ...updated, ...kept].map((x) => x.publishId))]);
+    const blockerMap = store.publishBlockers([...new Set([...created, ...updated, ...kept].map((x) => x.publishId))], preflightDraft);
     const entry = ({ cutId, publishId }) => {
       const row = store.getPublish(publishId);
       return {
@@ -734,10 +719,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       return [...map.values()].map(({ cutIds, ...rest }) => ({ ...rest, cuts: cutIds.size }));
     };
     const withBlockers = drafts.flatMap((d) => d.blockers.map((b) => ({ ...b, cutId: d.cutId, platform: d.platform, accountId: d.accountId, account: d.account, handle: d.handle })));
-    const problems = merge(withBlockers, (b) => JSON.stringify([b.accountId, b.code, b.field, b.matches]), (b) => ({
+    const problems = merge(withBlockers, (b) => JSON.stringify([b.accountId, b.code, b.field, b.matches, b.overage, b.code === "preflight_failed" ? b.message : null]), (b) => ({
       accountId: b.accountId, platform: b.platform, account: b.account, handle: b.handle, code: b.code, blocksConfirm: b.blocksConfirm,
       ...(b.field ? { field: b.field } : {}), reason: b.message, nextStep: b.nextStep,
       ...(b.matches ? { matches: b.matches } : {}),
+      ...(b.overage ? { overage: b.overage } : {}),
     }));
     const confirmBlocked = problems.filter(({ blocksConfirm }) => blocksConfirm).length;
     const rejectedMerged = merge(rejected, (r) => `${r.accountId}|${r.reason}`, (r) => ({ accountId: r.accountId, platform: r.platform, account: r.account, handle: r.handle, reason: r.reason }));
@@ -1084,7 +1070,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const groupId = overview.resolveScope(group)?.id ?? null;
       const today = overview.buildToday({ groupId });
       // 等确认的平台稿带 blockers、成片带 missing（ACC-confirm-fb-02/04）：现算，页面只展示。
-      const found = store.publishBlockers(today.awaiting.flatMap((w) => w.cuts.flatMap((c) => c.publishes.map((p) => p.publishId))));
+      const found = store.publishBlockers(today.awaiting.flatMap((w) => w.cuts.flatMap((c) => c.publishes.map((p) => p.publishId))), preflightDraft);
       const slotHeld = store.slotBlocks(Object.keys(found));
       return {
         ...today,
@@ -1419,7 +1405,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           body: shown.body,
           tags: shown.tags,
           empty: [...(shown.body ? [] : ["body"]), ...(shown.tags.length ? [] : ["tags"])],
-          blockers: store.publishBlockers([made.id])[made.id] ?? [],
+          blockers: store.publishBlockers([made.id], preflightDraft)[made.id] ?? [],
         });
       }
       log(`[handlers] plan.apply ${cut.id}：建 ${created.length}、跳过 ${skipped.length}、拒绝 ${rejected.length}`);
@@ -1569,8 +1555,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。
     "publish.approve": ({ cutId = null, publishId = null, when = "scheduled" }) => {
-      preflightDrafts({ cutId, publishId });
-      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when }));
+      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when }, preflightDraft));
       checkLoginOnConfirm(result);
       return result;
     },
@@ -1579,8 +1564,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "cut.edit": ({ cutId, rev, language = null, generic = null, platforms = null }) => store.editCut({ cutId, rev, language, generic, platforms }),
 
     "publish.now": ({ publishId }) => {
-      preflightDrafts({ publishId });
-      const result = store.publishNow({ publishId });
+      const result = store.publishNow({ publishId }, preflightDraft);
       checkLoginOnConfirm({ approved: [result] });
       return result;
     },

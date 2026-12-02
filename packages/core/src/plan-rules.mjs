@@ -12,12 +12,13 @@ export const requireString = (value, field, { max = 500 } = {}) => {
 
 /**
  * 清单的校验与规整：只看清单本身，不碰库、不看文件在不在。work.add 入库前用它，
- * 制作机 `vk work push` 上传前也用它——同一套规则，不合格当场报错。
+ * 制作机 `vk work push` 上传前也用它。支持接收超限文案的发布机会保留原文，在确认时处理。
  */
-export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation, deliveryV1 = false } = {}) {
+export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation, deliveryV1 = false, allowCopyOverlimit = false } = {}) {
   const t = requireString(title, "作品标题", { max: 200 });
   if (!Array.isArray(cuts) || !cuts.length) invalidPlan("至少要有一支成片");
   const seenCuts = new Set();
+  const copyOptions = { deliveryV1, allowCopyOverlimit };
   const plan = cuts.map((c, i) => {
     const cutTitle = requireString(c?.title ?? (cuts.length === 1 ? t : ""), `第 ${i + 1} 支成片的标题`, { max: 200 });
     if (seenCuts.has(cutTitle)) invalidPlan(`成片标题重复：${cutTitle}（同一个作品里成片标题不能重名）`);
@@ -25,7 +26,7 @@ export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation,
     const versions = Array.isArray(c?.versions) ? c.versions : [];
     if (!versions.length) invalidPlan(`成片「${cutTitle}」至少要有一个语言版本`);
     const seenLang = new Set();
-    const cutCopy = normaliseCopy(c?.copy, "成片「" + cutTitle + "」的文案", onCopyViolation && ((violation) => onCopyViolation({ ...violation, cut: cutTitle })), { deliveryV1 });
+    const cutCopy = normaliseCopy(c?.copy, "成片「" + cutTitle + "」的文案", onCopyViolation && ((violation) => onCopyViolation({ ...violation, cut: cutTitle })), copyOptions);
     return {
       title: cutTitle,
       versions: versions.map((v) => {
@@ -33,7 +34,7 @@ export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation,
         if (seenLang.has(language)) invalidPlan(`成片「${cutTitle}」的语言重复：${language}`);
         seenLang.add(language);
         const where = `成片「${cutTitle}」${language} 版本`;
-        const copy = mergeCopy(cutCopy, normaliseCopy(v?.copy, `${where}的文案`, onCopyViolation && ((violation) => onCopyViolation({ ...violation, cut: cutTitle, language })), { deliveryV1 }));
+        const copy = mergeCopy(cutCopy, normaliseCopy(v?.copy, `${where}的文案`, onCopyViolation && ((violation) => onCopyViolation({ ...violation, cut: cutTitle, language })), copyOptions));
         const cover = normaliseCover(v, c, where);
         const covers = deliveryV1 ? normaliseCutCovers(c?.covers, where) : null;
         const meta0 = copy ? { ...(v?.meta ?? {}), copy } : v?.meta ?? null;
@@ -205,25 +206,44 @@ function normaliseEntry(raw, where) {
   return out;
 }
 
-/** 这份文案放进某平台超限吗？返回人话数组（空 = 合规）。未核实的平台不校验。 */
-export function copyViolations(platform, copy) {
+/** 文案超限的字数、平台稿提示及清单校验提示。未核实的平台不校验。 */
+export function copyLengthViolations(platform, copy) {
   const limit = COPY_LIMITS[copyPlatformOf(platform)];
   if (!limit || limit.verified === false) return [];
   const bad = [];
   const { title = "", body = "", tags = [] } = copy ?? {};
-  if (limit.title != null && chars(title) > limit.title) bad.push(`${limit.label} 标题最多 ${limit.title} 字，现在是 ${chars(title)} 字`);
-  if (limit.body != null && chars(body) > limit.body) bad.push(`${limit.label} 正文最多 ${limit.body} 字，现在是 ${chars(body)} 字`);
-  if (limit.tags?.max != null && tags.length > limit.tags.max) bad.push(`${limit.label} 话题最多 ${limit.tags.max} 个，现在是 ${tags.length} 个`);
+  const add = (field, label, actual, max, unit, message, reason) => {
+    bad.push({ field, message, reason, overage: { platform, label, actual, limit: max, unit } });
+  };
+  for (const [field, actual, max, unit] of [["title", chars(title), limit.title, "字"], ["body", chars(body), limit.body, "字"], ["tags", tags.length, limit.tags?.max, "个"]]) {
+    if (max == null || actual <= max) continue;
+    const label = COPY_FIELDS[field];
+    add(field, label, actual, max, unit, `${label} ${actual} ${unit}，${limit.label}最多 ${max} ${unit}`,
+      `${limit.label} ${label}最多 ${max} ${unit}，现在是 ${actual} ${unit}`);
+  }
   if (limit.tags?.each != null) {
     const long = tags.filter((t) => chars(t) > limit.tags.each);
-    if (long.length) bad.push(`${limit.label} 每个话题最多 ${limit.tags.each} 字，超限的有：${long.join("、")}`);
+    if (long.length) {
+      const longest = long.reduce((max, tag) => Math.max(max, chars(tag)), 0);
+      add("tags", "最长话题", longest, limit.tags.each, "字",
+        `话题「${long.join("、")}」超过 ${limit.tags.each} 字，${limit.label}每个话题最多 ${limit.tags.each} 字，最长 ${longest} 字`,
+        `${limit.label} 每个话题最多 ${limit.tags.each} 字，超限的有：${long.join("、")}`);
+    }
   }
   if (limit.combined != null) {
-    const total = chars([title, body, tagText(tags)].filter(Boolean).join("\n"));
-    if (total > limit.combined) bad.push(`${limit.label} 文案（标题、正文、话题合计）最多 ${limit.combined} 字，现在是 ${total} 字`);
+    const topics = tagText(tags);
+    const total = chars([title, body, topics].filter(Boolean).join("\n"));
+    if (total > limit.combined) {
+      const field = chars(title) > limit.combined ? "title" : chars(topics) > limit.combined ? "tags" : body ? "body" : "title";
+      add(field, "文案", total, limit.combined, "字", `标题、正文、话题合计 ${total} 字，${limit.label}最多 ${limit.combined} 字`,
+        `${limit.label} 文案（标题、正文、话题合计）最多 ${limit.combined} 字，现在是 ${total} 字`);
+    }
   }
   return bad;
 }
+
+/** 这份文案放进某平台超限吗？返回人话数组（空 = 合规）。 */
+export const copyViolations = (platform, copy) => copyLengthViolations(platform, copy).map(({ reason }) => reason);
 
 /**
  * 清单里的 `copy` → { default?: {...}, <platform>: {...} }。
@@ -231,7 +251,7 @@ export function copyViolations(platform, copy) {
  * 是按平台写；也可以显式写 `default`。平台名写错（表里没有）直接拒绝，免得文案悄悄落空。
  * 平台文案在这里就按平台限制校验；默认文案要到生成平台稿、知道发哪个平台时才能判（plan.apply）。
  */
-export function normaliseCopy(raw, where, onViolation, { deliveryV1 = false } = {}) {
+export function normaliseCopy(raw, where, onViolation, { deliveryV1 = false, allowCopyOverlimit = false } = {}) {
   if (raw == null) return null;
   if (typeof raw !== "object" || Array.isArray(raw)) invalidPlan(`${where}：copy 必须是对象`);
   const out = {};
@@ -247,10 +267,11 @@ export function normaliseCopy(raw, where, onViolation, { deliveryV1 = false } = 
       }
       if (!COPY_LIMITS[platform]) invalidPlan(`${where}：不认识的平台「${key}」（可选：${Object.keys(COPY_LIMITS).join(" / ")}；不分平台的默认文案直接写 title / body / tags）`);
       const entry = normaliseEntry(value, `${where} 的 ${COPY_LIMITS[platform].label} 文案`);
-      const bad = copyViolations(platform, entry);
+      const bad = allowCopyOverlimit ? [] : copyLengthViolations(platform, entry);
       if (bad.length) {
-        if (!onViolation) invalidPlan(`${where}：${bad.join("；")}（超限不会自动截断，请改短后重新入库）`);
-        onViolation({ platform, reason: bad.join("；") });
+        const reason = bad.map((b) => b.reason).join("；");
+        if (!onViolation) invalidPlan(`${where}：${reason}（超限不会自动截断，请改短后重新入库）`);
+        onViolation({ platform, reason, overages: bad.map((b) => b.overage) });
       }
       out[platform] = entry;
     }

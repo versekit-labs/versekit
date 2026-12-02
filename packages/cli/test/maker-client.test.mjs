@@ -1100,6 +1100,64 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.equal((await runFull("delivery", "show", envRow.id, "--human")).stdout, stdout);
   });
 
+  await t.test("ACC-partial-03: both CLIs require the publisher's copy-overlimit declaration before upload", async () => {
+    const report = (features) => listDeliveries({
+      url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features,
+      groupSnapshot: { ...snapshot, reportedAt: Date.now() },
+    });
+    const path = join(directory, "copy-overlimit.json");
+    const doc = JSON.parse(readFileSync(manifest, "utf8"));
+    const title = "长".repeat(25);
+    doc.work.key = "offline/copy-overlimit";
+    const bytes = Buffer.from("new video for overlimit test");
+    const video = { name: "copy-overlimit.mp4", size: bytes.length, sha256: hash(bytes) };
+    doc.cuts[0] = { video, copy: { xiaohongshu: { title } } };
+    writeFileSync(join(directory, video.name), bytes);
+    writeFileSync(path, JSON.stringify(doc));
+    const args = ["work", "push", path, "--json"];
+    await report(undefined);
+    const writes = [];
+    const capture = (req) => {
+      if (req.method === "PUT" || (req.method === "POST" && req.url === "/v1/deliveries")) writes.push(req.url);
+    };
+    relay.server.prependListener("request", capture);
+    try {
+      for (const run of [runFull, runMaker]) {
+        await assert.rejects(run(...args), ({ code, stdout }) => {
+          assert.equal(code, 1);
+          const { error } = JSON.parse(stdout);
+          assert.equal(error.code, "copy_too_long");
+          assert.match(error.message, /小红书标题超了 5 字.*制作机上改短/);
+          return true;
+        });
+        const preview = JSON.parse((await run(...args, "--dry-run")).stdout);
+        assert.match(preview.message, /^不能交：.*小红书标题超了 5 字/);
+      }
+      assert.deepEqual(writes, [], "旧发布机在上传或交清单前拒绝");
+    } finally {
+      relay.server.off("request", capture);
+    }
+
+    const features = ["copy-overlimit"];
+    await report(features);
+    const overage = { platform: "xiaohongshu", label: "标题", actual: 25, limit: 20, unit: "字" };
+    for (const run of [runFull, runMaker]) {
+      const preview = JSON.parse((await run(...args, "--dry-run")).stdout);
+      assert.deepEqual(preview.rejected, []);
+      assert.equal(preview.problems[0].blocksConfirm, true);
+      assert.deepEqual(preview.problems[0].overage, overage);
+      const submitted = JSON.parse((await run(...args)).stdout);
+      const row = await eventually(async () => (await report(features)).find(({ id }) => id === submitted.id));
+      assert.equal(row.manifest.cuts[0].copy.xiaohongshu.title, title);
+      await reportState({ url, token: executor.machineToken, id: row.id, state: "ingested", summary: {
+        message: "到了。0 条等你确认。", problems: [{ code: "copy_too_long", blocksConfirm: true, overage }],
+      } });
+      const { stdout } = await run("delivery", "show", row.id, "--human");
+      assert.match(stdout, /小红书标题超了 5 字，已经交过去，确认前在发布机上改短/);
+      assert.doesNotMatch(stdout, /入库/);
+    }
+  });
+
   const loggedOut = JSON.parse((await runMaker("cloud", "logout")).stdout);
   assert.equal(loggedOut.loggedIn, false);
   assert.throws(() => statSync(credential), { code: "ENOENT" });

@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-confirm-blockers-"));
 
@@ -14,6 +17,7 @@ const cards = await import("../src/cards.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { handleCardEvent } = await import("../src/notify.mjs");
+const { preflight: shipinhaoPreflight } = await import("../../adapter-shipinhao/src/index.mjs");
 
 const PLATFORMS = ["bilibili", "xiaohongshu", "tiktok"];
 const h = createCoreHandlers({ adapters: PLATFORMS.map((platform) => ({ platform })), log: () => {} });
@@ -45,6 +49,46 @@ function fixture({ apply = true, copy = undefined } = {}) {
 const loggedIn = (id) => db().prepare("UPDATE account SET last_ok_at = ? WHERE id = ?").run(Date.now() - 864e5, id);
 const expire = (id) => { loggedIn(id); store.setAccountState(id, "expired"); };
 const view = (f) => h["work.show"]({ workId: f.workId }).work.cuts[0];
+
+test("ACC-partial-01 视频号预检失败写在行上，三条里确认两条，改完可单独确认", async () => {
+  const f = fixture({ apply: false });
+  const shipinhao = store.addAccount({ platform: "shipinhao", handle: "视频号", groupId: f.group.id });
+  const handlers = createCoreHandlers({ adapters: [
+    ...PLATFORMS.map((platform) => ({ platform })), { platform: "shipinhao", adapter: { preflight: shipinhaoPreflight } },
+  ], offline: true });
+  const { created } = handlers["plan.apply"]({ cutId: f.cutId, accounts: [shipinhao.id, f.acc.bilibili, f.acc.xiaohongshu] });
+  const bad = created.find((p) => p.platform === "shipinhao").publishId;
+  handlers["publish.edit"]({ publishId: bad, title: "长".repeat(17) });
+  const cut = () => handlers["work.show"]({ workId: f.workId }).work.cuts[0];
+  const [blocker] = cut().publishes.find((p) => p.id === bad).blockers;
+  assert.equal(blocker.code, "preflight_failed");
+  assert.equal(blocker.field, "title");
+  assert.equal(blocker.blocksConfirm, true);
+  assert.match(blocker.message, /短标题.*超过 16 字.*17 字/);
+  const awaiting = handlers.today({}).awaiting.flatMap((w) => w.cuts).find((c) => c.cutId === f.cutId);
+  assert.deepEqual(awaiting.publishes.find((p) => p.publishId === bad).blockers, [blocker]);
+  assert.throws(() => handlers["publish.now"]({ publishId: bad }), (e) => e.code === "publish_blocked" && e.blockers[0].code === "preflight_failed");
+
+  const daemon = await startDaemon({ handlers, port: 0, runQueue: false, offline: true });
+  try {
+    const vk = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [vk, "publish", "approve", "--cut", f.cutId, "--human"]);
+    assert.match(stdout, /已确认 2 条；视频号：短标题.*没带上/);
+    assert.doesNotMatch(stdout, /这次没有确认任何一条/);
+  } finally {
+    await daemon.close();
+  }
+  assert.deepEqual(created.map((p) => [p.platform, stateOf(p.publishId)]).sort(), [
+    ["bilibili", "queued"], ["shipinhao", "pending_confirm"], ["xiaohongshu", "queued"],
+  ]);
+  assert.throws(() => handlers["publish.approve"]({ cutId: f.cutId }), (e) =>
+    e.code === "publish_blocked" && e.blocked.length === 1 && /视频号：短标题.*这次没有确认任何一条/.test(e.message));
+  handlers["publish.edit"]({ publishId: bad, title: "短题", body: "长".repeat(951) });
+  assert.deepEqual(cut().publishes.find((p) => p.id === bad).blockers.map((b) => b.field), ["body"]);
+  handlers["publish.edit"]({ publishId: bad, body: "短正文" });
+  assert.deepEqual(cut().publishes.find((p) => p.id === bad).blockers, []);
+  assert.equal(handlers["publish.approve"]({ publishId: bad }).approved[0].state, "queued");
+});
 
 test("ACC-confirm-fb-03 按成片确认：带问题的不发不排期，回执写平台、原因、下一步；没问题的照常确认", () => {
   const f = fixture();

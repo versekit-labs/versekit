@@ -8,7 +8,7 @@
 | `uploading` | 正在传。带上已传与总字节数、预计时间。 |
 | `waiting` | 等发布机来取。带上最近领取时间，超过 6 小时就请用户到另一台电脑打开 Hifabu。 |
 | `downloading` | 发布机在下载，沿用返回的进度信息和预计时间。 |
-| `awaiting_confirmation` | 发布机已入库。按下面的逐支回报说明去向和确认状态，列出返回的待确认稿、账号、建议时间和未接收的平台及原因。待确认稿可在发布机「今天」页或飞书处理。 |
+| `awaiting_confirmation` | 已交到发布机。按下面的逐支回报说明去向和确认状态，列出返回的待确认稿、账号、建议时间和未接收的平台及原因。待确认稿可在发布机「今天」页或飞书处理。 |
 | `failed` | 没交成。给出该次的原因和下一步，参见 [errors.md](errors.md)。 |
 
 以结果的 `message`、进度和回报为准。展示投递号。
@@ -16,6 +16,8 @@
 有 `summary.publishedChanged` 时，原样转述 `message` 里关于已发稿的句子，逐条展示返回的成片、平台、账号、改动字段、处理方式和作品链接（如有）。`how: "manual"` 表示要到对应平台手动编辑。
 
 交付登记的 `problems`、`warnings` 和发布机回报的 `summary.problems`、`summary.warnings` 也要报告。`confirmBlocked` 大于 0 时先转述 `message` 的首句，再说明哪些问题带 `blocksConfirm: true`。遇到 `copy_has_link` 或 `copy_fallback`，按 [copy.md](copy.md) 处理。同一份正文预览时已经确认过，查询进度时沿用该确认。
+
+发布机回报 `copy_too_long` 时，用 `overage.actual - overage.limit` 和 `overage.unit` 转述，例如「小红书标题超了 5 字，已经交过去，确认前在发布机上改短」。旧回报没有 `overage` 时转述原因与下一步。
 
 展示 `summary.drafts`、`summary.problems` 和 `summary.rejected` 时，用 `account` 写账号名。旧回报没有 `account` 时只写平台。`accountId` 用于关联，`handle` 已废弃，保留一个版本供旧插件读取。这两个字段都无需转述给用户。
 

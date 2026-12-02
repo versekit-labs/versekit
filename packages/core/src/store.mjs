@@ -514,7 +514,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
   relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts, relayDelivery,
 } = {}) {
   const deliveryV1 = deliveryKey != null;
-  const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts }, { deliveryV1 });
+  const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts }, { deliveryV1, allowCopyOverlimit: relay });
 
   const conn = open();
   const now = Date.now();
@@ -999,7 +999,7 @@ export function publishCoverFile(publishId, slot = null) {
   return publishCoverChoice(row, row.work_meta).path;
 }
 
-function workView(work, coverAdapters) {
+function workView(work, coverAdapters, preflightDraft) {
   const conn = open();
   const rows = workPublishRows(work.id);
   const covered = publishCoverage(rows);
@@ -1081,8 +1081,8 @@ function workView(work, coverAdapters) {
         ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
-        // 现算、不入库：文案超限、账号没登录或登录过期。空数组 = 可以确认（ACC-confirm-fb-02）。
-        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy, overrides: p.overrides_json }) : [],
+        // 现算：文案、账号与适配器预检问题。空数组 = 没有阻断（ACC-confirm-fb-02）。
+        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ id: p.id, platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy, overrides: p.overrides_json }, preflightDraft) : [],
         // 点过「现在发」却被平台规则挡住、至今仍挡着的：原因和最近能发的时间留在行上，刷新后还在（ACC-confirm-fb-08）。
         ...nowBlockField(p.id, p.state),
         };
@@ -1136,10 +1136,10 @@ export function listWorks({ limit = 100 } = {}) {
 }
 
 /** 按 id 找作品；找不到时抛带下一步的错。 */
-export function showWork(workId, { coverAdapters = new Map() } = {}) {
+export function showWork(workId, { coverAdapters = new Map(), preflightDraft } = {}) {
   const work = getWork(workId);
   if (!work) fail(`没有这个作品：${workId}（到作品页看有哪些）`, "vk work list");
-  return workView(work, coverAdapters);
+  return workView(work, coverAdapters, preflightDraft);
 }
 
 /**
@@ -1726,9 +1726,11 @@ export function missingPlatformSettings(row) {
  * 一条待确认平台稿现在不能确认的原因（ACC-confirm-fb-02）：每次读取时现算，不存库。
  * 每项 { code, message, nextStep }，文案问题另带 field。问题解决后，下一次读就是空数组。
  */
-export function blockersFor({ platform, accountId = null, accountState, lastOkAt = null, copy, overrides }) {
+export function blockersFor({ id, platform, accountId = null, accountState, lastOkAt = null, copy, overrides }, preflightDraft) {
   const name = platformName(platform);
   const out = copyBlockers(platform, copy, overrides);
+  const preflight = preflightDraft?.({ id, platform });
+  if (preflight) out.push(preflight);
   if (accountState === "banned") out.push({ code: "account_banned", blocksConfirm: true, message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
   else if (accountState === "expired") {
     // 退出登录和从没登录过都会清掉 last_ok_at：这种叫「还没登录」，登录过又掉线的叫「登录过期」。
@@ -1739,7 +1741,7 @@ export function blockersFor({ platform, accountId = null, accountState, lastOkAt
 }
 
 /** 按平台稿 id 现算 blockers：{ [id]: blockers[] }。今天页、飞书卡片和确认命令共用这一份。 */
-export function publishBlockers(ids) {
+export function publishBlockers(ids, preflightDraft) {
   const out = {};
   if (!ids.length) return out;
   const rows = open()
@@ -1752,7 +1754,7 @@ export function publishBlockers(ids) {
     .all(...ids);
   for (const r of rows) {
     const copy = effectiveCopy({ overrides: r.overrides_json, versionMeta: r.version_meta, workMeta: r.work_meta, cutTitle: r.cut_title, workTitle: r.work_title });
-    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy, overrides: r.overrides_json }) : [];
+    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ id: r.id, platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy, overrides: r.overrides_json }, preflightDraft) : [];
   }
   return out;
 }
@@ -1767,6 +1769,7 @@ export function blockedSentences(rows) {
     [(b) => b.code === "account_logged_out" || b.code === "account_expired", " 要先在发布机重新登录"],
     [(b) => b.code === "copy_too_long", "的文案要先改短"],
     [(b) => b.code === "copy_has_link", "的文案要先删掉链接"],
+    [(b) => b.code === "preflight_failed", "的文案要先改"],
     [(b) => b.code === "account_banned", "的账号被封禁，要先换号或申诉"],
   ];
   const out = [];
@@ -1785,6 +1788,11 @@ const blockedItem = (r, blockers) => ({
   publishId: r.id, platform: r.platform, handle: r.handle, blockers,
   reason: blockers.map((b) => b.message).join("；"), nextStep: blockers.map((b) => b.nextStep).join("；"),
 });
+const blockedReason = ({ platform, reason }) => {
+  const name = platformName(platform);
+  const detail = reason.startsWith(name) ? reason.slice(name.length).replace(/^[:：\s]+/u, "") : reason;
+  return `${name}：${detail}`;
+};
 
 /** 人确认了：进队列，按建议时间（或现在）发。mode=manual 的只记跟踪，不排 run。 */
 function admit(row, { now, immediate, schedule }) {
@@ -1908,9 +1916,9 @@ export function discardPublishEdit({ publishId }) {
   });
 }
 
-function admitOne(publishId, now, immediate) {
+function admitOne(publishId, now, immediate, preflightDraft) {
   try {
-    return admitOneIn(publishId, now, immediate);
+    return admitOneIn(publishId, now, immediate, preflightDraft);
   } catch (err) {
     // 被时段挡住：事务已回滚，另记一笔让原因留在行上（ACC-confirm-fb-08）。
     if (err.slotBlock) recordSlotBlock(err.slotBlock, { reason: err.reason, suggestedAt: err.suggestedAt, immediate });
@@ -1918,10 +1926,10 @@ function admitOne(publishId, now, immediate) {
   }
 }
 
-function admitOneIn(publishId, now, immediate) {
+function admitOneIn(publishId, now, immediate, preflightDraft) {
   return inTransaction(() => {
     const row = requireConfirmable(publishId);
-    const blockers = publishBlockers([row.id])[row.id] ?? [];
+    const blockers = publishBlockers([row.id], preflightDraft)[row.id] ?? [];
     if (blockers.length) {
       throw coded("publish_blocked", `${label(row)} 还不能确认：${blockedText(blockers)}`, { ...blockedItem(row, blockers) });
     }
@@ -1942,12 +1950,12 @@ function admitOneIn(publishId, now, immediate) {
  *  · 给 cutId：确认这支成片下的待确认平台稿（含整支先不发的稿）。TikTok 官方接口由人单独决定。
  *  · 给 publishId：只确认这一条。
  */
-export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", now = Date.now() } = {}) {
+export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", now = Date.now() } = {}, preflightDraft) {
   if (Boolean(cutId) === Boolean(publishId)) fail("确认要指定一支成片或一条平台稿，二选一");
   if (!["scheduled", "now"].includes(when)) fail(`发布方式只能是 scheduled（预约发）或 now（现在发），收到：${when}`);
   const immediate = when === "now";
   if (publishId) {
-    const approved = admitOne(publishId, now, immediate);
+    const approved = admitOne(publishId, now, immediate, preflightDraft);
     return { approved: [approved], perItem: [], ...(immediate ? { when } : {}) };
   }
   const cut = requireCut(cutId);
@@ -1959,7 +1967,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     .filter((r) => !r.removed_at && missingPlatformSettings(r))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: missingPlatformSettings(r) }));
   // 带问题的（文案超限、账号没登录）不发、不排期，留在待确认；回执里写明平台、原因和下一步，同一支里没问题的照常确认。
-  const found = publishBlockers(rows.map((r) => r.id));
+  const found = publishBlockers(rows.filter((r) => !r.removed_at).map((r) => r.id), preflightDraft);
   const blocked = rows.filter((r) => !r.removed_at && found[r.id]?.length).map((r) => blockedItem(r, found[r.id]));
   const isBlocked = (r) => Boolean(found[r.id]?.length);
   const batch = rows.filter((r) => !r.removed_at && !isBlocked(r) && !PER_ITEM_PLATFORMS.includes(r.platform) && !missingPlatformSettings(r));
@@ -1968,7 +1976,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, state: r.state, scheduledAt: r.scheduled_at }));
   if (!batch.length) {
     if (blocked.length) {
-      throw coded("publish_blocked", `成片「${cut.title}」还不能确认：${blocked.map((b) => `${b.reason}（${b.nextStep}）`).join("；")}`, { blocked, cutId });
+      throw coded("publish_blocked", `成片「${cut.title}」还不能确认：${blocked.map((b) => `${blockedReason(b)}（${b.nextStep}）`).join("；")}。这次没有确认任何一条`, { blocked, cutId });
     }
     if (incomplete.length) fail(`成片「${cut.title}」还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
     if (perItem.length) fail(`成片「${cut.title}」只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
@@ -1996,15 +2004,15 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     approved,
     perItem,
     ...(held.length ? { held } : {}),
-    ...(blocked.length ? { blocked } : {}),
+    ...(blocked.length ? { blocked, message: [`已确认 ${approved.length} 条`, ...blocked.map((b) => `${blockedReason(b)}，没带上`)].join("；") } : {}),
     ...(removed.length ? { removed } : {}),
     ...(incomplete.length ? { incomplete } : {}),
   };
 }
 
 /** publish.now：这一条现在就发（建议时间改成现在）。 */
-export function publishNow({ publishId, now = Date.now() }) {
-  return admitOne(publishId, now, true);
+export function publishNow({ publishId, now = Date.now() }, preflightDraft) {
+  return admitOne(publishId, now, true, preflightDraft);
 }
 
 /**
