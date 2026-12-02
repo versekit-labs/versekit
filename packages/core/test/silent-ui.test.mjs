@@ -594,7 +594,9 @@ test("ACC-live-01 空的作品列表自动显示新作品和后续发布状态",
   publish.state = "published";
   work.status.key = "done";
   await ui.frame([publish]);
-  assert.match(ui.element("#list").innerHTML, /新到的作品.*都发完了/);
+  assert.match(ui.element("#list").innerHTML, /新到的作品/);
+  assert.match(ui.element("#list").innerHTML, /aria-label="B站：已发布"/);
+  assert.doesNotMatch(ui.element("#list").innerHTML, /已确认，等时间|都发完了/);
   await ui.frame([publish]);
   assert.equal(ui.requests.filter(({ path }) => path === "/api/works").length, 3);
   assert.equal(ui.reloads(), 0);
@@ -611,7 +613,8 @@ test("ACC-live-01 不在最近 20 条里的作品也能收到发布结果", asyn
   older.state = "published";
   work.status.key = "done";
   await ui.frame(recent, "initial", { publishes: { published: 21 } });
-  assert.match(ui.element("#list").innerHTML, /都发完了/);
+  assert.match(ui.element("#list").innerHTML, /aria-label="B站：已发布"/);
+  assert.doesNotMatch(ui.element("#list").innerHTML, /已确认，等时间|都发完了/);
 });
 
 for (const resultAt of [300_000, 610_000]) {
