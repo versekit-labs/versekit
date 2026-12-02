@@ -66,7 +66,7 @@
     // 差的那条：同一支成片在别的平台如果和平时差不多，才说「不是成片的问题」，不凭空下结论。
     const elsewhere = worse && all.some((r) => r.workId === worse.workId && r.cutId === worse.cutId && r.platform !== worse.platform && r.baseline?.verdict === "normal");
 
-    const say = (kind, r, extra) => `<div class="note"><b>${kind}：${esc(pfName(r.platform))} · <span class="x ${ratioCls(mult(r))}">${ratioText(mult(r))}</span></b>` +
+    const say = (kind, r, extra) => `<div class="note"><b>${kind}：${pfBadge(r.platform)} ${esc(pfName(r.platform))} · <span class="x ${ratioCls(mult(r))}">${ratioText(mult(r))}</span></b>` +
       `<div>${label(r)}，24 小时 ${fmt(play(r))} 播放，平时 ${fmt(r.baseline.baselineMedian)}。${extra}</div>` +
       `<a class="link" href="${workHref(r)}">打开这个作品</a></div>`;
 

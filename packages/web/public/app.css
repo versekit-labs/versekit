@@ -108,20 +108,23 @@ button,a{-webkit-tap-highlight-color:transparent}
 .app .seg button[aria-pressed=true]{background:var(--ink);color:#fffffe;font-weight:600}
 .app input[type=text],.app input[type=search],.app input[type=datetime-local]{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);min-width:0;color:var(--ink);font-family:inherit}
 
-/* 平台与状态 */
-.pf{width:20px;height:20px;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;color:#fffffe;font-size:11px;font-weight:700;flex:none;border:1px solid transparent;background:var(--brand,#55606b)}
-/* 颜色与徽章样式以 docs/design/app.css 为准：xhs/dy 品牌底+白标志；tk/yt/bili/sph/mp 白底+品牌色标志（ACC-v3-fid-09） */
-.pf.xhs{--brand:#ff2442}.pf.dy{--brand:#010101}.pf.web{--brand:#55606b}
+/* 平台与状态：统一用通用标志图形（packages/web/public/logos/*.svg，CSS mask 染色，支持品牌色 / 灰色 / 红底白标三态，ACC-layout-01） */
+.pf{width:20px;height:20px;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;color:#fffffe;flex:none;border:1px solid transparent;background:var(--brand,#55606b)}
+.pf::before{content:"";width:14px;height:14px;background:currentColor;-webkit-mask:var(--logo) center/contain no-repeat;mask:var(--logo) center/contain no-repeat}
+/* xhs/dy/web 品牌底+白标志；tk/yt/bili/sph/mp 白底+品牌色标志 */
+.pf.xhs{--brand:#ff2442;--logo:url("/logos/xiaohongshu.svg")}.pf.xhs::before{width:16px;height:16px}
+.pf.dy{--brand:#010101;--logo:url("/logos/douyin.svg")}
+.pf.web{--brand:#55606b;--logo:url("/logos/web.svg")}
 .pf.tk,.pf.yt,.pf.bili,.pf.sph,.pf.mp{background:var(--paper);border-color:var(--ctl);color:var(--brand)}
-.pf.tk{--brand:#010101}.pf.yt{--brand:#ff0000}.pf.bili{--brand:#00a1d6}.pf.sph{--brand:#fa9d3b}.pf.mp{--brand:#07c160}
-/* 官方标志（packages/web/public/logos/<平台>.svg 存在时 panel.js 加 .lg，用 mask 画）；缺文件回落字母 */
-.pf.lg{font-size:0}
-.pf.lg::before{content:"";width:14px;height:14px;background:currentColor;-webkit-mask:var(--logo) center/contain no-repeat;mask:var(--logo) center/contain no-repeat}
-.pf.lg.xhs::before{width:16px;height:16px}.pf.lg.yt::before{width:15px;height:15px}
+.pf.tk{--brand:#010101;--logo:url("/logos/tiktok.svg")}
+.pf.yt{--brand:#ff0000;--logo:url("/logos/youtube.svg")}.pf.yt::before{width:15px;height:15px}
+.pf.bili{--brand:#00a1d6;--logo:url("/logos/bilibili.svg")}
+.pf.sph{--brand:#fa9d3b;--logo:url("/logos/shipinhao.svg")}
+.pf.mp{--brand:#07c160;--logo:url("/logos/gongzhonghao.svg")}
 /* 还没发 = 灰色标志；出了问题 = 红底白色标志 */
-.pf.off,.pf.lg.off{background:var(--paper);border-color:var(--ctl);color:var(--ink3)}
-.pf.err,.pf.lg.err{background:var(--bad);border-color:var(--bad);color:#fffffe}
-.pfn{display:inline-flex;gap:6px;align-items:center;white-space:nowrap}
+.pf.off{background:var(--paper);border-color:var(--ctl);color:var(--ink3)}
+.pf.err{display:inline-flex;background:var(--bad);border-color:var(--bad);color:#fffffe}
+.pfn{display:inline-flex;gap:6px;align-items:center;vertical-align:middle;white-space:nowrap}
 .st{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink2);white-space:nowrap}
 .st::before{content:"";width:8px;height:8px;border-radius:50%;border:1.5px solid var(--ink3);flex:none}
 .st.wait{color:var(--ink)}.st.wait::before{background:var(--mark);border-color:#b99700}

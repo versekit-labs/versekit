@@ -90,42 +90,28 @@ window.VKPanel = function createPanel(state) {
       }
     }, true);
   }
+  // 平台元数据：[显示名, 样式类名, 标志文件名]；标志文件都在 packages/web/public/logos/（ACC-layout-01）。
   const PF = {
-    xiaohongshu: ["小", "小红书", "xhs"], douyin: ["抖", "抖音", "dy"], shipinhao: ["视", "视频号", "sph"],
-    bilibili: ["B", "B站", "bili"], tiktok: ["T", "TikTok", "tk"], "tiktok-api": ["T", "TikTok", "tk"], youtube: ["Y", "YouTube", "yt"],
-    web: ["官", "官网", "web"], gongzhonghao: ["公", "公众号", "mp"],
+    xiaohongshu: ["小红书", "xhs", "xiaohongshu"],
+    douyin: ["抖音", "dy", "douyin"],
+    shipinhao: ["视频号", "sph", "shipinhao"],
+    bilibili: ["B站", "bili", "bilibili"],
+    tiktok: ["TikTok", "tk", "tiktok"],
+    "tiktok-api": ["TikTok", "tk", "tiktok"],
+    youtube: ["YouTube", "yt", "youtube"],
+    web: ["官网", "web", "web"],
+    gongzhonghao: ["公众号", "mp", "gongzhonghao"],
   };
-  const pfOf = (key) => PF[key] ?? [String(key ?? "?").slice(0, 1), String(key ?? ""), "web"];
-  // 官方标志文件：logos/<file>.svg。文件在才用标志，不在就回落字母徽章（ACC-v3-fid-09；素材清单见 logos/README.md）。
-  const LOGO_FILE = { xiaohongshu: "xiaohongshu", douyin: "douyin", shipinhao: "shipinhao", bilibili: "bilibili", tiktok: "tiktok", "tiktok-api": "tiktok", youtube: "youtube", web: "web", gongzhonghao: "gongzhonghao" };
+  const pfMeta = (key) => PF[key] ?? [String(key ?? "平台"), "web", "web"];
   const logoUrl = (f) => `/logos/${f}.svg`;
-  const LOGOS = new Set();
-  const upgradeLogos = (root = document) => root.querySelectorAll?.(".pf[data-logo]:not(.lg)").forEach((n) => {
-    if (!LOGOS.has(n.dataset.logo)) return;
-    n.style.setProperty("--logo", `url(${logoUrl(n.dataset.logo)})`);
-    n.classList.add("lg");
-  });
-  // logos/index.json 列出已放进来的文件名（没放的不去请求，免得控制台一串 404）。
-  if (typeof fetch !== "undefined" && typeof Image !== "undefined") {
-    fetch("/logos/index.json").then((r) => (r.ok ? r.json() : [])).catch(() => []).then((list) => {
-      for (const f of Array.isArray(list) ? list : []) {
-        const im = new Image();
-        im.onload = () => { LOGOS.add(f); upgradeLogos(); };
-        im.src = logoUrl(f);
-      }
-    });
-    if (typeof MutationObserver !== "undefined" && document.body) new MutationObserver(() => upgradeLogos()).observe(document.body, { childList: true, subtree: true });
-  }
   // state：""=已发布/默认（品牌色），"off"=还没发（灰色标志），"err"=出了问题（红底白标志）；tip 给读屏和悬停。
   const pfBadge = (key, state = "", tip = "") => {
-    const [ch, name, cls] = pfOf(key);
-    const f = LOGO_FILE[key];
-    const lg = f && LOGOS.has(f);
+    const [name, cls, file] = pfMeta(key);
     const label = tip ? `${name}：${tip}` : name;
-    const a11y = tip ? ` role="img" aria-label="${esc(label)}"` : "";
-    return `<span class="pf ${cls} ${state}${lg ? " lg" : ""}"${f ? ` data-logo="${f}"` : ""}${lg ? ` style="--logo:url(${logoUrl(f)})"` : ""} title="${esc(label)}"${a11y}>${esc(ch)}</span>`;
+    const classes = ["pf", cls, state].filter(Boolean).join(" ");
+    return `<span class="${classes}" data-logo="${file}" style="--logo:url(${logoUrl(file)})" title="${esc(label)}" role="img" aria-label="${esc(label)}"></span>`;
   };
-  const pfName = (key) => pfOf(key)[1];
+  const pfName = (key) => pfMeta(key)[0];
   // TikTok 官方接口单独确认，隐私级别由人选择（#173）。
   const PER_ITEM = new Set(["tiktok-api"]);
   // 平台行的顺序与设计稿一致；不在表里的平台排在后面。
@@ -1424,7 +1410,7 @@ window.VKPanel = function createPanel(state) {
   return {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
     actionContent, actionBlocked, setActionBusy,
-    esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
+    esc, BLANK, cover, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
   };
