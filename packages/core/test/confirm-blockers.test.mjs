@@ -151,12 +151,14 @@ test("ACC-confirm-fb-03/09 飞书卡片：带问题的行写原因、不算进�
   const rows = ["bilibili", "tiktok"].map((p) => ({ publishId: f.pub[p], platform: p, title: "标题", body: "", tags: [], at: Date.now() + 36e5, blockers: store.publishBlockers([f.pub[p]])[f.pub[p]] }));
   const card = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows });
   const t = JSON.stringify(card);
-  assert.match(t, /B站登录过期了（重新登录）/);
-  assert.match(t, /确认这 1 条，按时间发/, "只算能确认的");
+  assert.match(t, /B站登录过期了（回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录B站。/);
+  assert.match(t, /这支有 1 条可以确认/, "只算能确认的");
   const allBad = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows: [rows[0]] });
   assert.equal(cards.callbackValues(allBad).filter((v) => v.cmd === "publish.approve").length, 0, "全部有问题时没有确认按钮");
   const withMissing = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, missing: [{ reason: "小红书 · 入库时没生成", canApply: true }] });
   assert.match(JSON.stringify(withMissing), /小红书 · 入库时没生成/);
+  assert.match(JSON.stringify(withMissing), /这一项要在发布机的作品页处理/);
+  assert.doesNotMatch(JSON.stringify(withMissing), /到电脑上点|手机打开/);
 
   // 点卡片按钮 = 同一条命令：被拒的这一条，卡片上写明原因，平台稿仍待确认。
   const updates = [];

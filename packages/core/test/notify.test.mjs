@@ -10,6 +10,9 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 
 const core = await import("../src/index.mjs");
 const { buildHandlers, checkAccount } = await import("../src/adapters.mjs");
+const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { recordSnapshot } = await import("../src/publish-flow.mjs");
+const { createRunner } = await import("../src/runner.mjs");
 const { buildEventCard, resultCard, cardActions, cardButtonCount } = await import("../src/cards.mjs");
 const { deliverPending, executeAction, handleCardEvent } = await import("../src/notify.mjs");
 const { addAccount, addGroup, getAccount, renameAccount } = await import("../src/store.mjs");
@@ -56,7 +59,7 @@ const fakeChannel = (failTimes = 0) => {
 before(() => core.migrate());
 
 beforeEach(() => {
-  db().exec("DELETE FROM delivery; DELETE FROM event; DELETE FROM command_audit; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
+  db().exec("DELETE FROM delivery; DELETE FROM event; DELETE FROM command_audit; DELETE FROM run; DELETE FROM snapshot; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
 });
 
 // ---------------------------------------------------------------- 卡片
@@ -118,6 +121,40 @@ test("执行结果卡片把按钮收起来", () => {
   const card = resultCard("已处理", "已重新排队。", { ok: true });
   assert.equal(cardButtonCount(card), 0);
   assert.match(JSON.stringify(card), /已重新排队/);
+});
+
+test("ACC-card-09 重抓取到新快照后，在原卡更新数字", async () => {
+  const { publishId } = seed();
+  const now = Date.now();
+  db().prepare("DELETE FROM event").run();
+  db().prepare("UPDATE publish SET state = 'published' WHERE id = ?").run(publishId);
+  recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now - 1, metrics: { play: 41 } });
+  core.emit({ type: "collect.degraded", severity: "warn", publishId });
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_owner" };
+  await deliverPending({ channel, binding, now: now + 1 });
+  const action = cardActions(channel.sent[0].card).find((v) => v.cmd === "collect.now");
+  const evt = { operator_id: binding.external_user_id, message_id: "om_1", action_value: action };
+  const handlers = createCoreHandlers({});
+  const [clicked, duplicate] = await Promise.all([
+    handleCardEvent({ evt, channel, binding, handlers, now: now + 2 }),
+    handleCardEvent({ evt, channel, binding, handlers, now: now + 3 }),
+  ]);
+  assert.equal(clicked.ok, true);
+  assert.equal(duplicate.duplicate, true);
+  await deliverPending({ channel, binding, now: now + 4 });
+  assert.equal(channel.updates.length, 0, "任务完成前不显示历史数字");
+
+  const runner = createRunner({ handlers: { collect: () => recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now + 5, metrics: { play: 12_345, like: 0, comment: 12 } }) } });
+  assert.equal(await runner.tick(), 1);
+  await deliverPending({ channel, binding, now: now + 6 });
+  await deliverPending({ channel, binding, now: now + 7 });
+  assert.equal(channel.sent.length, 1);
+  assert.equal(channel.updates.length, 1);
+  assert.equal(channel.updates[0].messageId, "om_1");
+  const result = JSON.stringify(channel.updates[0].card);
+  assert.match(result, /播放 12,345 · 点赞 0 · 评论 12/);
+  assert.doesNotMatch(result, /播放 41|稍后刷新/);
 });
 
 // ---------------------------------------------------------------- 投递
