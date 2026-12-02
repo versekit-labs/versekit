@@ -432,6 +432,10 @@ test("ACC-card-01 旧翻页和改单提交先重画确认卡，过期的表单�
 
   await click(ch, refreshed, "card.edit", { messageId, now });
   const formCard = ch.updates().at(-1).card;
+  const modeSwitch = cards.callbackValues(formCard).find((action) => action.cmd === "card.edit" && action.args.when === "now");
+  await click(ch, formCard, "card.edit", { messageId, value: modeSwitch, now: modeSwitch.exp + 1 });
+  assert.equal(cb(ch.updates().at(-1).card, "publish.approve").args.when, undefined, "过期的切换不会选中现在发");
+
   const form = { title_douyin: "过期卡片上的标题" };
   await click(ch, formCard, "publish.edit", { messageId, now: cb(formCard, "publish.edit").exp + 1, form });
   const update = ch.updates().at(-1);

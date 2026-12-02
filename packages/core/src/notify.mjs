@@ -506,7 +506,11 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, now }) {
     return buildNewWorkCard({ ...summary, eventId: `${event?.id ?? args.workId}:${now}`, fromRelay: event?.payload?.fromRelay, now, note });
   }
   const inFlow = isNav(cmd) || isFormSubmit(cmd, args) || STATE_COMMANDS.has(cmd);
-  if (inFlow && typeof args?.cutId === "string") return renderConfirm(args.cutId, { now, note, when: whenOf(args) });
+  if (inFlow && typeof args?.cutId === "string") {
+    // 旧 card.edit 也用于切换发布方式，不能把这次已过期的选择带进确认卡。
+    const when = cmd === "card.edit" ? "scheduled" : whenOf(args);
+    return renderConfirm(args.cutId, { now, note, when });
+  }
   if (inFlow && typeof args?.publishId === "string") {
     const cut = cutOfPublish(args.publishId);
     if (!cut?.cut_id) return null;
