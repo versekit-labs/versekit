@@ -47,13 +47,13 @@ test("ACC-publish-01：默认只取当前组账号；失效账号不可选并返
   const mainBili = handlers["account.add"]({ platform: "bilibili", name: "@acc01-main-bili", group: main.name }).id;
 
   const side = handlers["group.add"]({ name: "ACC01 副矩阵" });
-  handlers["account.add"]({ platform: "tiktok", name: "@acc01-side-tt", group: side.name });
+  const sideTt = handlers["account.add"]({ platform: "tiktok", name: "@acc01-side-tt", group: side.name }).id;
 
   // 当前组是「副矩阵」：不带 --group 时只能选副矩阵的 tiktok，不能顺带发主矩阵的号。
   const current = handlers["publish.create"]({ asset, to: ["tiktok"] });
   assert.deepEqual(current.group, { id: side.id, name: side.name }, "响应要告诉调用方实际用了哪个组");
   assert.equal(current.publishes.length, 1, "只列当前组账号");
-  assert.equal(current.publishes[0].handle, "@acc01-side-tt");
+  assert.equal(current.publishes[0].handle, store.getAccount(sideTt).handle);
 
   // 当前组没有 bilibili：明确报错，不静默跳过，也不去别的组借账号。
   assert.throws(
@@ -65,7 +65,7 @@ test("ACC-publish-01：默认只取当前组账号；失效账号不可选并返
   // 显式 --group 才切换作用域。
   const explicit = handlers["publish.create"]({ asset, to: ["bilibili"], group: main.name });
   assert.deepEqual(explicit.group, { id: main.id, name: main.name });
-  assert.equal(explicit.publishes[0].handle, "@acc01-main-bili");
+  assert.equal(explicit.publishes[0].handle, store.getAccount(mainBili).handle);
 
   // 登录过期：不可选，原因里要有账号与重登命令。
   store.setAccountState(mainTt, "expired");
@@ -91,8 +91,8 @@ test("ACC-publish-01：默认只取当前组账号；失效账号不可选并返
 
 test("ACC-publish-01：预演也只列当前组账号，且不写库", () => {
   const g = handlers["group.add"]({ name: "ACC01 预演组" });
-  handlers["account.add"]({ platform: "tiktok", name: "@acc01-dry-tt", group: g.name });
-  handlers["account.add"]({ platform: "xiaohongshu", name: "@acc01-dry-xhs", group: g.name });
+  const tt = handlers["account.add"]({ platform: "tiktok", name: "@acc01-dry-tt", group: g.name });
+  const xhs = handlers["account.add"]({ platform: "xiaohongshu", name: "@acc01-dry-xhs", group: g.name });
 
   const worksBefore = count("SELECT COUNT(*) n FROM work");
   const publishesBefore = count("SELECT COUNT(*) n FROM publish");
@@ -101,7 +101,7 @@ test("ACC-publish-01：预演也只列当前组账号，且不写库", () => {
   assert.equal(dry.dryRun, true);
   assert.deepEqual(dry.group, { id: g.id, name: g.name });
   assert.deepEqual(dry.publishes.map((p) => p.platform).sort(), ["tiktok", "xiaohongshu"]);
-  assert.deepEqual(dry.publishes.map((p) => p.handle).sort(), ["@acc01-dry-tt", "@acc01-dry-xhs"]);
+  assert.deepEqual(dry.publishes.map((p) => p.handle).sort(), [tt, xhs].map(({ id }) => store.getAccount(id).handle).sort());
   assert.equal(count("SELECT COUNT(*) n FROM work"), worksBefore, "预演不写 work");
   assert.equal(count("SELECT COUNT(*) n FROM publish"), publishesBefore, "预演不写 publish");
 });
