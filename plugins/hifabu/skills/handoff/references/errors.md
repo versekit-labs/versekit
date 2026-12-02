@@ -18,6 +18,7 @@
 | `unauthorized` | 已登记的投递先由后台自动恢复登录并重试。只有状态要求重新登录 Hifabu 时才告诉用户，完成登录后同一投递会继续。 |
 | `unreachable`、断网 | 普通和多版交付都照常登记。说「已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。」并带上投递号和进度。 |
 | 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，下载地址为 hifabu.com。 |
+| 发布机回报文件不完整 | 指出回报里的文件，请用户在制作机上重新交一次。 |
 | `hash_mismatch`、`source_unavailable`、`local_path_in_manifest`、`invalid_manifest` | 核对本次暂存文件、哈希和清单，修复后再预览。 |
 | `cover_ratio_adjusted` | 照常交付，转述归位提示，例如「封面.png 实际是 3:4，按 3:4 用了」。 |
 | `cover_missing_ratio`、`cover_unsupported`、`cover_too_large`、`cover_too_small` | 可以交付。按成片、平台和比例说明提醒及将使用的封面。 |

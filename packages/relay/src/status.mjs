@@ -37,8 +37,10 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
   }
   if (row.state === "failed") {
     const reason = row.reason ?? "发布机没说原因";
+    const nextStep = row.next_step ?? (row.error_code === "hash_mismatch" ? "请在制作机上重新交一次。"
+      : "在发布机处理上述原因，再从制作机重新交付。");
     return { ...meta, state: "failed", label: "没交成", reason,
-      errorCode: row.error_code ?? "ingest_failed", nextStep: row.next_step ?? "在发布机处理上述原因，再从制作机重新交付。",
+      errorCode: row.error_code ?? "ingest_failed", nextStep,
       message: `没交成：${reason}` };
   }
   const current = row.progress && now - row.progress.at < PROGRESS_STALE_MS ? row.progress : null;
@@ -51,8 +53,8 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
   }
   const age = now - (lastPullAt ?? row.created_at);
   const offline = age >= OFFLINE_AFTER_MS;
-  const message = offline ? "已到中转，但发布机 6 小时没来取。打开那台电脑上的 Hifabu 就会自动下载。"
-    : lastPullAt == null ? "已到中转。发布机还没来取。"
-      : `已到中转。发布机上次来取是 ${formatDuration(Math.max(0, Math.floor(age / 1000)))}前。`;
+  const message = offline ? "已交到 Hifabu，发布机 6 小时没来取。打开那台电脑上的 Hifabu 就会自动下载。"
+    : lastPullAt == null ? "已交到 Hifabu，等发布机来取。"
+      : `已交到 Hifabu，等发布机来取。发布机上次来取是 ${formatDuration(Math.max(0, Math.floor(age / 1000)))}前。`;
   return { ...meta, state: "waiting", label: "等发布机来取", offline, message };
 }

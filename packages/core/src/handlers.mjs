@@ -616,8 +616,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   const makerConnection = () => {
     const cfg = relayConfig();
     if (!cfg.url || !cfg.pushToken) {
-      if (cfg.accountId) fail("这台机器没有制作机的传片连接。请核对 Hifabu 机器角色和中转地址。");
-      fail("还没有配置中转：先到系统页的设备里接入", "vk relay connect <地址> --token <推送 token> --push");
+      if (cfg.accountId) fail("这台电脑还不能传片。请在制作机的 Hifabu 插件里登录。");
+      fail("这台电脑还没接入 Hifabu。请在系统页的「设备」里接入，或在 Hifabu 插件里登录。", "vk relay connect <地址> --token <推送 token> --push");
     }
     return { ...cfg, token: cfg.pushToken };
   };

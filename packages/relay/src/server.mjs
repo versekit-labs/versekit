@@ -148,7 +148,7 @@ export function createRelayServer({
     const reserved = reservedBytes();
     const left = free();
     return left - reserved - incoming < minFreeBytes
-      ? `中转空间不够：云端磁盘剩余 ${gb(left)}，${left < minFreeBytes ? "不足" : "上传后会不足"} ${gb(minFreeBytes)}。先清理云端磁盘，或等已送到发布机的文件满 7 天自动清理`
+      ? `Hifabu 传片空间不足，剩余 ${gb(left)}，${left < minFreeBytes ? "不足" : "上传后会不足"} ${gb(minFreeBytes)}。已送到发布机的文件满 7 天会自动清理。`
       : null;
   };
 
@@ -475,7 +475,7 @@ export function createRelayServer({
     const controlId = /^\/v1\/control\/accounts\/([^/]+)$/.exec(url.pathname)?.[1];
     if (controlId) return controlAccount(req, res, controlId);
     const auth = authOf(req);
-    const deny = () => send(res, 401, { error: "unauthorized", message: "中转不认这个 token。请核对这台机器的 Hifabu 登录、机器角色和中转连接。" });
+    const deny = () => send(res, 401, { error: "unauthorized", message: "Hifabu 无法验证这台电脑的登录，请检查 Hifabu 登录。" });
     if (!auth) {
       drain(req);
       return deny();
@@ -548,7 +548,7 @@ export function createRelayServer({
         // 上一条连接的文件流可能还在关闭，等它结束再追加，防止两个 PUT 从同一位置写。
         if (uploading.has(partPath(key))) {
           drain(req);
-          return send(res, 409, { error: "upload_busy", received: sizeOf(partPath(key)) ?? 0, message: "中转还在收同一个文件，稍后续传" });
+          return send(res, 409, { error: "upload_busy", received: sizeOf(partPath(key)) ?? 0, message: "Hifabu 还在接收同一个文件，稍后续传。" });
         }
         return putBlob(req, res, key, url, auth);
       }

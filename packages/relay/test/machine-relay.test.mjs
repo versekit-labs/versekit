@@ -66,7 +66,9 @@ test("ACC-cloud-08 离线验签，拒绝过期、篡改、其他签名方、未�
   for (const token of [tampered, expired, wrongKey, PUSH, PULL]) {
     const res = await send(token, "GET", "/deliveries");
     assert.equal(res.status, 401);
-    assert.match((await res.json()).message, /核对.*登录/);
+    assert.deepEqual(await res.json(), {
+      error: "unauthorized", message: "Hifabu 无法验证这台电脑的登录，请检查 Hifabu 登录。",
+    });
   }
   const disabled = await send(issue(A, "executor", 1000, false), "GET", "/deliveries");
   assert.equal(disabled.status, 403);

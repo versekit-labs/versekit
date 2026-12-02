@@ -107,15 +107,15 @@ test("ACC-relay-02 / ACC-deliver-02 work.push / relay.* / delivery.* 都在命�
   assert.equal(findCommand("work.push").http.method, "POST");
 });
 
-test("ACC-relay-02 没配中转时 push 说人话；connect 校验 token 种类，写配置权限 600，token 不进日志", async () => {
+test("ACC-relay-02 / ACC-words-02 未接入 Hifabu 时说明怎么接入；connect 校验 token 种类，写配置权限 600，token 不进日志", async () => {
   as(MAKER);
   const m = manifestFile("m0.json", goodDoc());
   video("a.mp4", Buffer.from("aaaa"));
-  await assert.rejects(maker["work.push"]({ manifest: m, group: "主号组" }), /还没有配置中转/);
+  await assert.rejects(maker["work.push"]({ manifest: m, group: "主号组" }), /这台电脑还没接入 Hifabu。请在系统页的「设备」里接入，或在 Hifabu 插件里登录。/);
 
   // 拉取 token 当推送 token 用：拒绝
   await assert.rejects(maker["relay.connect"]({ url, token: PULL, push: true }), /拉取令牌/);
-  await assert.rejects(maker["relay.connect"]({ url, token: "wrong", push: true }), /不认这个 token/);
+  await assert.rejects(maker["relay.connect"]({ url, token: "wrong", push: true }), /Hifabu 无法验证这台电脑的登录/);
   assert.equal(readConfig().relay, undefined, "没连成功就不写配置");
 
   const r = await maker["relay.connect"]({ url: `${url}/`, token: PUSH, push: true });
@@ -143,12 +143,12 @@ test("ACC-relay-02 清单不合格当场报错、不上传（云端一个字节�
 });
 
 let deliveryId;
-test("ACC-relay-02 push 成功：输出投递 id 和「等发布机拉取」，制作机本地不建作品", async () => {
+test("ACC-relay-02 / ACC-words-02 交付成功：显示投递号和「等发布机来取」，制作机本地不建作品", async () => {
   as(MAKER);
   const r = await maker["work.push"]({ manifest: manifestFile("good.json", goodDoc()), group: "主号组" });
   deliveryId = r.id;
   assert.match(r.id, /^dl_[0-9a-f]+$/);
-  assert.match(r.message, /等发布机拉取/);
+  assert.equal(r.message, `已交到 Hifabu，等发布机来取。投递 ${r.id}。发布机收下后会等你确认。`);
   assert.deepEqual(r.files, [{ name: "a.mp4", size: 4, upload: true }]);
   assert.equal(store.listWorks().length, 0, "制作机本地不建作品");
   assert.ok(cloudBlobs().includes(sha(Buffer.from("aaaa"))));
@@ -327,7 +327,7 @@ function fakeRelay({ bytes, declared, slowMs = 0, id }) {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` })));
 }
 
-test("ACC-relay-03 哈希不符：不入库，写人话原因", async () => {
+test("ACC-relay-03 / ACC-words-02 哈希不符：不入库，说明怎么处理", async () => {
   const bytes = Buffer.from("actual-bytes-differ");
   const fake = await fakeRelay({ bytes, declared: sha(Buffer.from("declared-bytes")), id: "dl_" + "c".repeat(16) });
   try {
@@ -336,9 +336,9 @@ test("ACC-relay-03 哈希不符：不入库，写人话原因", async () => {
     const before = store.listWorks().length;
     const out = await publisher["relay.pull"]();
     assert.equal(out.failed.length, 1);
-    assert.match(out.failed[0].reason, /sha256 不符），没收下/);
+    assert.equal(out.failed[0].reason, "发布机收到的文件「x.mp4」不完整，请在制作机上重新交一次。");
     assert.equal(store.listWorks().length, before);
-    assert.match(publisher["relay.status"]().failures[0].message, /x\.mp4.*校验不过/);
+    assert.match(publisher["relay.status"]().failures[0].message, /文件「x\.mp4」不完整/);
   } finally {
     fake.server.closeAllConnections?.();
     fake.server.close();
@@ -1114,7 +1114,7 @@ test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时�
     assert.equal(preview.etaSeconds, preview.transfer.uploadSeconds + preview.transfer.downloadSeconds);
     assert.equal(preview.transfer.downloadSeconds, Math.ceil(preview.bytes / preview.transfer.downloadBytesPerSecond));
     assert.equal(preview.freeBytes, freeBytes);
-    assert.match(preview.warnings[0].message, /中转空间不够.*1\.5GB/);
+    assert.equal(preview.warnings[0].message, "Hifabu 传片空间不足，剩余 1.5GB，交付后需保留 2.0GB。已送到发布机的旧投递满 7 天会自动清理。");
     assert.deepEqual(preview.rejected, []);
     const defaultOverlimit = preview.problems.find((r) => r.code === "copy_too_long" && r.platform === "xiaohongshu");
     assert.match(defaultOverlimit.reason, /标题 24 字，小红书最多 20 字/);
@@ -1173,7 +1173,9 @@ test("ACC-deliver-04 制作机上传中可查看进度，默认组用于正式�
     globalThis.fetch = realFetch;
     sent = await pushing;
   }
-  assert.equal((await maker["delivery.show"]({ id: sent.id })).state, "waiting");
+  const waiting = await maker["delivery.show"]({ id: sent.id });
+  assert.equal(waiting.state, "waiting");
+  assert.match(waiting.message, /^已交到 Hifabu，等发布机来取。/);
   as(PUBLISHER);
   await publisher["relay.pull"]();
   as(MAKER);
@@ -1189,7 +1191,7 @@ test("ACC-deliver-04 制作机上传中可查看进度，默认组用于正式�
   assert.match(received.message, /1 条等你确认；小红书的文案要先改短，共 1 条/);
 });
 
-test("ACC-deliver-04 上传未到中转也有失败原因和下一步，重启后可查", async () => {
+test("ACC-deliver-04 / ACC-words-02 上传没到 Hifabu 也有失败原因和下一步，重启后可查", async () => {
   as(MAKER);
   const asset = "upload-failure.mp4";
   video(asset, "low-disk-upload");
@@ -1200,8 +1202,8 @@ test("ACC-deliver-04 上传未到中转也有失败原因和下一步，重启�
     const restarted = mk();
     const failure = (await restarted["delivery.list"]()).deliveries.find((row) => row.title === "上传失败");
     assert.equal(failure.errorCode, "disk_low");
-    assert.match(failure.reason, /中转空间不够/);
-    assert.match(failure.nextStep, /清出中转空间/);
+    assert.match(failure.reason, /^Hifabu 传片空间不足.*已送到发布机的文件满 7 天会自动清理。$/);
+    assert.equal(failure.nextStep, "等 Hifabu 有足够的传片空间后再试。");
     assert.equal((await restarted["delivery.show"]({ id: failure.id })).state, "failed");
   } finally {
     freeBytes = 50 * 1024 ** 3;

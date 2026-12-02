@@ -60,7 +60,7 @@ async function request({ url, token, method = "GET", path, body, headers = {}, d
       signal,
     });
   } catch (err) {
-    throw new RelayError(`连不上中转（${err.cause?.code ?? err.message}）`, { code: "unreachable", retryable: true });
+    throw new RelayError(`连不上 Hifabu（${err.cause?.code ?? err.message}）`, { code: "unreachable", retryable: true });
   }
   return res;
 }
@@ -72,8 +72,8 @@ async function failOf(res, fallback) {
   } catch {
     /* 没有 JSON 正文 */
   }
-  if (res.status === 401) return new RelayError(data?.message ?? "中转不认这个令牌，请核对地址和机器角色", { status: 401, code: "unauthorized", data });
-  return new RelayError(data?.message ?? `${fallback}（中转返回 ${res.status}）`, {
+  if (res.status === 401) return new RelayError(data?.message ?? "Hifabu 无法验证这台电脑的登录，请检查 Hifabu 登录。", { status: 401, code: "unauthorized", data });
+  return new RelayError(data?.message ?? `${fallback}（Hifabu 返回 ${res.status}）`, {
     status: res.status,
     code: data?.error ?? "relay_error",
     retryable: (res.status >= 500 && res.status !== 507) || res.status === 408 || res.status === 429,
@@ -90,7 +90,7 @@ async function pushReply(res) {
   try {
     return await res.json();
   } catch {
-    throw new RelayError("读取中转回报中断，稍后重试", { code: "interrupted", retryable: true });
+    throw new RelayError("读取 Hifabu 回报时连接中断，稍后重试。", { code: "interrupted", retryable: true });
   }
 }
 
@@ -114,7 +114,7 @@ function checkUploadSource(file, size) {
 
 export async function ping({ url, token, details = false, signal }) {
   const res = await request({ url, token, path: details ? "/v1/ping?details=1" : "/v1/ping", signal: pushSignal(signal) });
-  if (!res.ok) throw await failOf(res, "连接中转失败");
+  if (!res.ok) throw await failOf(res, "连接 Hifabu 失败");
   return pushReply(res);
 }
 
@@ -275,7 +275,7 @@ export async function pushDelivery({ url, token, group, manifest, files, onProgr
       const res = await request({ url, token, method: "POST", path: "/v1/deliveries", body, signal: pushSignal(signal) });
       if (!res.ok) throw await failOf(res, "建投递失败");
       const reply = await pushReply(res);
-      if (reply?.id !== id) throw new RelayError("中转回报缺少投递号，稍后重试", { code: "interrupted", retryable: true });
+      if (reply?.id !== id) throw new RelayError("Hifabu 回报缺少投递号，稍后重试。", { code: "interrupted", retryable: true });
       return reply;
     },
     { retries, backoffMs },

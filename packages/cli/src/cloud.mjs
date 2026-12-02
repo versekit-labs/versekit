@@ -400,7 +400,7 @@ export function createCloudHandlers({
     }
     const token = async () => {
       if (offline && (!url || !isLoopback(new URL(url)))) {
-        throw new RelayError("离线模式只能连接本机中转。", { code: "offline_mode" });
+        throw new RelayError("离线模式只能连接本机的 Hifabu。", { code: "offline_mode" });
       }
       const stillConnected = () => credential?.refreshToken === saved.refreshToken && credential.relayUrl === saved.relayUrl;
       if (stillConnected()) {
@@ -411,7 +411,7 @@ export function createCloudHandlers({
         }
       }
       if (!stillConnected()) {
-        throw new RelayError("Hifabu 登录或中转地址已变更，恢复此连接后会继续传片。", { code: "cloud_connection_changed", retryable: true });
+        throw new RelayError("Hifabu 登录或传片地址已变更，恢复此连接后会继续传片。", { code: "cloud_connection_changed", retryable: true });
       }
       if (credential.expiresAt <= Date.now()) {
         throw new RelayError("Hifabu 机器令牌已过期，连上账号服务后会自动更新。", { code: "cloud_token_expired", retryable: true });
