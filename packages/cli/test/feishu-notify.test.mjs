@@ -115,7 +115,7 @@ test("ACC-offline-01：已绑定的离线服务打开通知和测试卡片时，
   const [source] = html.match(/function tabNotify\(\) \{[\s\S]*?\n  \}/);
   const render = new Function("ui", "esc", `${source}; return tabNotify();`);
   const row = render({ fs: status }, String);
-  assert.match(row, /<tr><td>离线模式，不连飞书<\/td><\/tr>/);
+  assert.match(row, /离线模式，不连飞书/);
   assert.doesNotMatch(row, /接好了|发一张测试卡片/);
 
   const channel = "/api/channels/feishu";

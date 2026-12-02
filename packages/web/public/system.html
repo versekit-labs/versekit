@@ -56,6 +56,7 @@
 .app .subin{display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;padding:12px;border:1px solid var(--line);border-radius:var(--r);background:var(--hover);font-size:13px;white-space:normal}
 .app .subin p{margin:0;flex:1 1 320px;max-width:60em}
 .app .subin .acts{margin-left:auto}
+.app .subin .link{min-width:32px;justify-content:center}
 .app .subin.bad{background:var(--bad-bg);border-color:var(--bad-line)}
 .app .subin.bad p{color:var(--bad)}
 .app .subin.wait{background:var(--mark-bg);border-color:var(--mark-line)}
@@ -64,8 +65,6 @@
 .app .subin .how b{font-size:14px;font-weight:600}
 .app .subin .release-notes{white-space:pre-wrap;overflow-wrap:anywhere}
 .app .subin .how .alt{display:flex;gap:4px 16px;flex-wrap:wrap}
-.app .sw{display:inline-flex;gap:6px;align-items:center;min-height:32px;cursor:pointer;color:var(--ink2)}
-.app .sw input{width:auto}
 .app .subin ul{margin:0;padding-left:18px}
 .app .qr{width:132px;height:132px;flex:none;border:1px dashed var(--ctl);border-radius:var(--r);background:var(--paper);display:flex;align-items:center;justify-content:center;text-align:center;font-size:12px;color:var(--ink2);padding:0;overflow:hidden}
 .app .qr img{width:100%;height:100%;object-fit:contain;display:block}
@@ -91,6 +90,7 @@
 .app .pub-row .t{font-weight:600}
 .app .pub-row .say{font-size:13px;color:var(--ink2)}
 .app .pub-row .say.bad{color:var(--bad)}
+.app .pub-row .acts{flex-wrap:wrap;gap:8px}
 .app .pub-switch{width:40px;height:32px;min-width:40px;min-height:32px;border:0;padding:0;background:none;position:relative;flex:none;cursor:pointer}
 .app .pub-switch::before{content:"";position:absolute;left:1px;top:5px;width:38px;height:22px;border-radius:11px;background:var(--ctl)}
 .app .pub-switch::after{content:"";position:absolute;left:3px;top:7px;width:18px;height:18px;border-radius:50%;background:var(--paper)}
@@ -213,7 +213,7 @@
     cloudNoteAction: null,
     relayForm: null,      // { url, token, busy, note }：接入中转
     relayAsk: false,      // 正在二次确认「断开中转」
-    fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsNote: "", fsTried: false, fsPaused: false, // 飞书通知：/api/channels/feishu/status
+    fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsBusyKind: null, fsNote: "", fsPaused: false, fsMenu: false, fsDetailsOpen: false, // 飞书通知：/api/channels/feishu/status
   };
   const polls = new Map();
 
@@ -334,7 +334,6 @@
   // ── 画页面：账号 ─────────────────────────────────────────────────────────
   const pfn = (platform, name) => `<span class="pfn">${pfBadge(platform)}${esc(name ?? labelOf(platform))}</span>`;
   const B = (attrs, text, cls = "btn", extra = "") => `<button class="${cls}" ${attrs}${extra}>${text}</button>`;
-  const subRow = (cols, html, cls = "") => `<tr class="subrow"><td colspan="${cols}"><div class="subin${cls ? ` ${cls}` : ""}">${html}</div></td></tr>`;
   const accSub = (html, cls = "") => `<div class="acc-sub"><div class="subin${cls ? ` ${cls}` : ""}">${html}</div></div>`;
   const component = (name) => ui.components?.find((item) => item.name === name);
   const componentSize = (size) => size < 1000 ? `${size} B`
@@ -1010,72 +1009,109 @@
   const fsState = () => ui.fs?.state ?? null;
   const fsComponentFailure = () => ui.fs?.state === "missing" && ui.fs.bound ? ui.fs.failure : null;
   const fsTodo = () => (["sub", "bad"].includes(fsState()) || fsComponentFailure() ? 1 : 0);
-  const fsWhen = (ms) => (ms ? whenText(ms) : "还没发过");
 
   function fsQr(img, text) {
     return `<div class="qr">${img ? `<img src="${esc(img)}" alt="飞书二维码">` : esc(text)}</div>`;
   }
 
   function tabNotify() {
-    const head = `<h2 class="sec">飞书 · 要你确认的发到手机上，在卡片上就能确认</h2>`;
     const f = ui.fs;
-    if (f?.offline) return `<h2 class="sec">飞书</h2><div class="tblwrap"><table><tbody><tr><td>${esc(f.ready)}</td></tr></tbody></table></div>`;
-    if (!f) return head + `<div class="panel empty">${ui.fsErr ? `读不到飞书的状态：${esc(ui.fsErr)}。后台服务可能没在运行。` : "先建一个账号组。"}</div>`;
+    if (f?.offline) {
+      return `<div class="panel pub"><div class="pub-row"><div class="grow"><div class="t">飞书</div><div class="say">${esc(f.ready)}</div></div></div></div>`;
+    }
+    if (!f) {
+      return `<div class="panel pub"><div class="empty">${ui.fsErr ? `读不到飞书的状态：${esc(ui.fsErr)}。后台服务可能没在运行。` : "先建一个账号组。"}</div></div>`;
+    }
     // 在扫码那一步点了「取消」：页面先回到「还没接」，不再自己往下走，直到再点「接飞书」。
     const s = ui.fsPaused && f.state === "qr" && !f.create?.running ? "none" : f.state;
     const link = `<div class="cmd"><a class="link" href="feishu.html">看飞书卡片长什么样</a></div>`;
     const busy = ui.fsBusy ? " disabled" : "";
+    const when = (ms) => (ms ? whenText(ms) : "还没发过");
+    const noteBox = (tone, html, acts = "") =>
+      `<div class="note pub-note${tone ? ` ${tone}` : ""}"><div class="grow">${html}</div>${acts ? `<span class="acts">${acts}</span>` : ""}</div>`;
+    const menu = (label, items) =>
+      `<div class="more-wrap" data-fsmenu-wrap>` +
+      `<button class="more" type="button" data-fsmenu aria-haspopup="menu" aria-expanded="${ui.fsMenu ? "true" : "false"}" aria-label="${label}">⋯</button>` +
+      (ui.fsMenu ? `<div class="more-menu" role="menu" aria-label="飞书操作">${items}</div>` : "") +
+      `</div>`;
     // 重连失败后可能回到已配对状态，仍要显示这次扫码的原因。
     const noteText = ui.fsNote || (s !== "qr" && f.create?.error ? `没接成：${f.create.error}` : "");
-    const note = noteText ? `<div class="note bad" role="alert" style="margin-bottom:12px">${esc(noteText)}</div>` : "";
-    if (ui.fsComponent) return head + `<div class="subin wait">${installStep("lark-cli", "feishu")}</div>` + link;
+    const note = noteText ? noteBox("bad", `<b role="alert">${esc(noteText)}</b>`) : "";
+    if (ui.fsComponent) return `<div class="pub-notes"><div class="subin wait">${installStep("lark-cli", "feishu")}</div></div>` + link;
     if (s === "missing") {
-      const failure = fsComponentFailure();
-      const failed = failure ? `<div class="note bad" role="alert" style="margin-bottom:12px"><span class="st bad">卡片发不出去</span>　${esc(whenText(failure.at))} 那张没送到：${esc(failure.reason)}。到「这台发布机」里点「安装」，也可以在网页的「今天」里确认。</div>` : "";
-      return head + note + failed + `<div class="tblwrap"><table><tbody><tr><td><span class="st bad">发布机上还没有飞书组件</span>` +
-        `<div class="sub">接入时会安装飞书组件。要你确认的也可以在网页的「今天」里做。</div></td>` +
-        `<td class="n"><span class="acts">${f.bound ? "" : B('data-fs="off"', "不用飞书", "link", busy)}${B('data-fs="connect"', f.bound ? "恢复飞书" : "接飞书", "btn pri", busy)}</span></td></tr></tbody></table></div>` + link;
+      const failure = f.bound ? f.failure : null;
+      const failed = failure
+        ? noteBox("bad", `<b>卡片发不出去：${esc(failure.reason)}</b><p class="sub" role="alert">${esc(whenText(failure.at))} 那张没送到。到「这台发布机」里点「安装」，也可以在网页的「今天」里确认。</p>`)
+        : "";
+      const more = f.bound ? "" : menu("更多：不用飞书", `<button type="button" role="menuitem" data-fs="off"${busy}>不用飞书</button>`);
+      const primary = f.bound ? B('data-fs="connect"', "恢复飞书", "btn pri", busy) : B('data-fs="connect"', "接飞书", "btn pri", busy);
+      const mainNote = noteBox("bad", `<b>发布机上还没有飞书组件</b><p class="sub">接入时会安装飞书组件。要你确认的也可以在网页的「今天」里做。</p>`, primary + more);
+      return `<div class="pub-notes">${note}${failed}${mainNote}</div>` + link;
     }
-    if (s === "none" || s === "off") {
+    if (s === "none") {
       // 机器人早先建好了、但还没认出你是谁（老版本要扫两次码，第二次授权不了）：重新扫一次就好，不用先删旧的。
-      const half = s === "none" && f.configured && !f.bound;
-      const text = s === "off" ? "要你确认的只出现在网页的「今天」里。没有人确认，一条都不会发。"
-        : half ? "飞书里的机器人已经建好，但还不知道卡片该发给谁。点「重新接」扫一次码就接好了，不用先删旧的机器人。"
-        : "接上以后，有要你确认的、出了问题的，会发到你的飞书里。不接也可以，那就只在网页上确认。";
-      return head + note + `<div class="tblwrap"><table><tbody><tr><td><span class="st ${s === "off" ? "" : "wait"}">${s === "off" ? "不用飞书" : half ? "差一次扫码" : "还没接"}</span>` +
-        `<div class="sub">${text}</div></td>` +
-        `<td class="n"><span class="acts">${s === "off" ? "" : B('data-fs="off"', "不用飞书", "link", busy)}${B('data-fs="connect"', half ? "重新接" : "接飞书", s === "off" ? "btn" : "btn pri", busy)}</span></td></tr></tbody></table></div>` + link;
+      const half = Boolean(f.configured && !f.bound);
+      const more = menu("更多：不用飞书", `<button type="button" role="menuitem" data-fs="off"${busy}>不用飞书</button>`);
+      const mainNote = half
+        ? noteBox("wait", `<b>飞书还差一次扫码</b><p class="sub">机器人已经建好，还不知道卡片该发给谁。</p>`, B('data-fs="connect"', "扫码接上", "btn pri", busy) + more)
+        : noteBox("wait", `<b>还没接飞书</b><p class="sub">接上以后，有要你确认的、出了问题的，会发到你的飞书里。不接也可以，那就只在网页上确认。</p>`, B('data-fs="connect"', "接飞书", "btn pri", busy) + more);
+      return `<div class="pub-notes">${note}${mainNote}</div>` + link;
+    }
+    if (s === "off") {
+      return (note ? `<div class="pub-notes">${note}</div>` : "") +
+        `<div class="panel pub"><div class="pub-row"><div class="grow"><div class="t">飞书</div><div class="say">已选不用飞书。要你确认的只出现在网页的「今天」里。没有人确认，一条都不会发。</div></div><span class="acts">${B('data-fs="connect"', "接飞书", "btn", busy)}</span></div></div>` + link;
     }
     if (s === "qr") {
       // 只有一个二维码：扫完就建好机器人并认出你，后面自己往下走。
       const err = f.create?.error;
-      return head + note + (err ? `<div class="subin bad" style="margin-bottom:12px"><p><span class="st bad">没接成</span>　${esc(String(err).replace(/[。.]+$/, ""))}。</p><span class="acts">${B('data-fs="connect"', "重新来", "btn")}</span></div>` : "") +
-        (err ? "" : `<div class="subin">${fsQr(f.create?.qr, "正在取二维码…")}<div class="how"><b>用飞书 App 扫这个码</b><span class="sub">会在你的飞书里建一个只属于你的机器人「Hifabu」，卡片由它发给你。别人看不到你的卡片，你也看不到别人的。扫完这里会自己往下走。</span>` +
-        `<span class="alt">${f.create?.url ? `<a class="link" href="${esc(f.create.url)}" target="_blank" rel="noopener">扫不了？点这里打开</a>` : ""}${B('data-fs="cancel"', "取消", "link")}</span></div></div>`) + link;
+      const errNote = err ? noteBox("bad", `<b>没接成</b><p class="sub" role="alert">${esc(String(err).replace(/[。.]+$/, ""))}。</p>`, B('data-fs="connect"', "重新来", "btn")) : "";
+      const qrBox = err ? "" : `<div class="subin">${fsQr(f.create?.qr, "正在取二维码…")}<div class="how"><b>用飞书 App 扫这个码</b><span class="sub">会在你的飞书里建一个只属于你的机器人「Hifabu」，卡片由它发给你。别人看不到你的卡片，你也看不到别人的。扫完这里会自己往下走。</span>` +
+        `<span class="alt">${f.create?.url ? `<a class="link" href="${esc(f.create.url)}" target="_blank" rel="noopener">扫不了？点这里打开</a>` : ""}${B('data-fs="cancel"', "取消", "link")}</span></div></div>`;
+      return `<div class="pub-notes">${note}${errNote}${qrBox}</div>` + link;
     }
     if (s === "sub") {
       const u = f.subscription?.url;
       const checking = !f.subscription;
-      return head + note + `<div class="subin wait"><p><span class="st wait">差一步</span>　<b>让卡片上的按钮能点。</b>机器人建好了，卡片也能收到，但飞书默认不把「点了按钮」告诉我们。${checking ? "正在确认…" : "点下面的按钮到飞书里开通，开通后这里会自己变成「接好了」，不用回来按什么。"}</p>` +
-        `<span class="acts">${B('data-fs="drop-ok"', "先不接了", "link")}${u ? `<a class="btn pri" href="${esc(u)}" target="_blank" rel="noopener">去飞书里开通</a>` : B("disabled", "去飞书里开通", "btn pri", ' title="还在确认，几秒后会出现"')}</span></div>` + link;
+      const openBtn = u ? `<a class="btn pri" href="${esc(u)}" target="_blank" rel="noopener">去飞书里开通</a>` : B("disabled", "去飞书里开通", "btn pri", ' title="还在确认，几秒后会出现"');
+      const more = menu("更多：先不接了", `<button type="button" role="menuitem" data-fs="drop-ok"${busy}>先不接了</button>`);
+      const subNote = noteBox("wait", `<b>飞书还差一步：让卡片上的按钮能点</b><p class="sub">机器人建好了，卡片也能收到，但飞书默认不把「点了按钮」告诉我们。${checking ? "正在确认…" : "点下面的按钮到飞书里开通，开通后这里会自己完成，不用回来按什么。"}</p>`, openBtn + more);
+      return `<div class="pub-notes">${note}${subNote}</div>` + link;
     }
-    // ok / bad
+    // ok / bad（ACC-layout-15）：接好了不显示状态标签；三类通知各一个开关；断开、重新接在「⋯」里。
     const bad = s === "bad";
     // channel.status 沿用内核给出的投递失败原因。
     const networkFailure = f.failure?.reason === "发布机连不上飞书，可能是网络断了";
     const kinds = f.kinds ?? {};
-    const row = (k, name, what) => `<tr><td><b class="nm">${name}</b><div class="sub">${what}</div></td><td class="n"><label class="sw"><input type="checkbox" data-fson="${k}" ${kinds[k] ? "checked" : ""}> ${kinds[k] ? "发" : "不发"}</label></td></tr>`;
-    const dropAsk = ui.fsDrop ? subRow(2, `<p>断开后不再往飞书发卡片，要你确认的只出现在网页的「今天」里。飞书里的机器人不会被删，你可以自己在飞书里删掉。</p><span class="acts">${B('data-fs="keep"', "取消", "link")}${B('data-fs="drop-ok"', "断开")}</span>`) : "";
-    return head + note +
-      (bad ? `<div class="subin bad" style="margin-bottom:12px"><p><span class="st bad">卡片发不出去</span>　${esc(whenText(f.failure.at))} 那张没送到：${esc(f.failure.reason)}。${networkFailure ? "网络恢复后会自动重发，不用重新接。" : ""}要你确认的现在只出现在网页的「今天」里。</p>` +
-        (networkFailure ? "" : `<span class="acts">${B('data-fs="connect"', "重新接", "btn", busy)}</span>`) + `</div>` : "") +
-      `<div class="tblwrap"><table><tbody><tr><td><b class="nm">${bad ? '<span class="st bad">发不出去</span>' : '<span class="st done">接好了</span>'}</b><div class="sub">发给你自己的飞书 · 机器人「Hifabu」${bad ? "" : ` · 上一张卡片：${esc(fsWhen(f.lastOkAt))}`}</div></td>` +
-      `<td class="n"><span class="acts">${ui.fsDrop ? "" : `${B('data-fs="drop"', "断开", "link")}${bad ? "" : B('data-fs="test"', "发一张测试卡片", "btn", busy)}`}</span></td></tr>${dropAsk}</tbody></table></div>` +
-      `<h2 class="sec">往飞书发什么</h2><div class="tblwrap"><table><tbody>` +
-      row("confirm", "要你确认的", "新作品送到、建议的时间快到了还没确认。卡片上可以直接确认、改时间、这条不发。") +
-      row("issue", "出了问题的", "没发出去、账号要重新登录、发布机不在线、出口位置变了。") +
-      row("daily", "每天的结果", "每天早上一张：昨天发了什么、哪条比平时好、哪条差。") +
-      `</tbody></table></div><div class="cmd">关掉「要你确认的」以后，确认只能在网页上做。<a class="link" href="feishu.html">看飞书卡片长什么样</a></div>`;
+    const badNote = bad
+      ? noteBox("bad",
+          `<b>卡片发不出去：${esc(f.failure.reason)}</b><p class="sub" role="alert">${esc(whenText(f.failure.at))} 那张没送到。${networkFailure ? "网络恢复后会自动重发，不用重新接。" : ""}要你确认的现在只出现在网页的「今天」里。</p>`,
+          `${networkFailure ? "" : B('data-fs="connect"', "重新接", "btn", busy)}${B('data-fs="test"', "再发一次试试", "btn pri", busy)}`)
+      : "";
+    const notices = note + badNote;
+    const more = menu("更多：重新接、不用飞书",
+      `<button type="button" role="menuitem" data-fs="connect"${busy}>重新接</button>` +
+      `<button type="button" role="menuitem" class="bad" data-fs="drop"${busy}>断开飞书</button>`);
+    const dropAsk = ui.fsDrop
+      ? `<div class="acc-sub"><div class="subin"><p>断开后不再往飞书发卡片，要你确认的只出现在网页的「今天」里。飞书里的机器人不会被删，你可以自己在飞书里删掉。</p><span class="acts">${B('data-fs="keep"', "取消", "link")}${B('data-fs="drop-ok"', "断开", "btn", busy)}</span></div></div>`
+      : "";
+    const kindRow = (k, name, what) => {
+      const on = Boolean(kinds[k]);
+      const dis = ui.fsBusyKind === k || ui.fsBusy ? " disabled" : "";
+      return `<div class="pub-row"><div class="grow"><div class="t">${name}</div><div class="say">${what}</div></div>` +
+        `<button type="button" class="pub-switch" role="switch" aria-checked="${on}" aria-label="${name}" data-fson="${k}"${dis}></button></div>`;
+    };
+    const details = `<details class="pub-more"${ui.fsDetailsOpen ? " open" : ""}><summary id="fs-details" data-fsdetails>详情</summary>` +
+      `<dl class="pub-kv"><dt>上一张卡片</dt><dd><span>${esc(when(f.lastOkAt))}</span></dd></dl></details>`;
+    const topActs = ui.fsDrop ? "" : `<span class="acts">${bad ? "" : B('data-fs="test"', "发一张测试卡片", "btn", busy)}${more}</span>`;
+    return (notices ? `<div class="pub-notes">${notices}</div>` : "") +
+      `<div class="panel pub">` +
+      `<div class="pub-row"><div class="grow"><div class="t">飞书</div><div class="say">要你确认的会发到手机上，在卡片上就能确认</div></div>${topActs}</div>` +
+      dropAsk +
+      kindRow("confirm", "要你确认的", kinds.confirm === false ? "新作品送到、建议的时间快到了还没确认。已关闭，确认只在网页的「今天」里做。" : "新作品送到、建议的时间快到了还没确认") +
+      kindRow("issue", "出了问题的", "没发出去、账号要重新登录、发布机不在线、位置变了") +
+      kindRow("daily", "每天的结果", "每天早上一张：昨天发了什么，哪条比平时好、哪条差") +
+      details +
+      `</div>` + link;
   }
 
   async function fsCall(path, body = {}) {
@@ -1089,7 +1125,7 @@
       ui.fsComponent = true;
       return draw();
     }
-    ui.fsBusy = true; ui.fsNote = ""; ui.fsTried = false; ui.fsPaused = false; draw();
+    ui.fsBusy = true; ui.fsNote = ""; ui.fsPaused = false; draw();
     try {
       if (ui.fs?.skipped) await fsCall("unskip");
       await fsCall("app/create"); // 只扫一次码；已建应用未配对、卡片发不出去后的「重新接」也是它，不要求先删旧应用
@@ -1523,15 +1559,23 @@
 
   // ── 事件 ────────────────────────────────────────────────────────────────
   document.addEventListener("click", (e) => {
-    if (!ui.menuAcc) return;
-    if (!e.target?.closest?.("[data-accmenu-wrap]")) { ui.menuAcc = null; draw(); }
+    let redraw = false;
+    if (ui.menuAcc && !e.target?.closest?.("[data-accmenu-wrap]")) { ui.menuAcc = null; redraw = true; }
+    if (ui.fsMenu && !e.target?.closest?.("[data-fsmenu-wrap]")) { ui.fsMenu = false; redraw = true; }
+    if (redraw) draw();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || !ui.menuAcc) return;
-    const id = ui.menuAcc;
-    ui.menuAcc = null;
-    draw();
-    main.querySelector(`[data-accmenu="${CSS.escape(id)}"]`)?.focus();
+    if (e.key !== "Escape") return;
+    if (ui.menuAcc) {
+      const id = ui.menuAcc;
+      ui.menuAcc = null;
+      draw();
+      main.querySelector(`[data-accmenu="${CSS.escape(id)}"]`)?.focus();
+    } else if (ui.fsMenu) {
+      ui.fsMenu = false;
+      draw();
+      main.querySelector("[data-fsmenu]")?.focus();
+    }
   });
   main.addEventListener("input", (e) => {
     const t = e.target;
@@ -1552,14 +1596,6 @@
     }
     else if (t.id === "pe-kind" && ui.planEdit) ui.planEdit.kind = t.value;
     else if (t.id === "pe-lang" && ui.planEdit) ui.planEdit.language = t.value;
-    else if (t.dataset?.fson) {
-      const kind = t.dataset.fson;
-      t.disabled = true;
-      fsCall("settings", { [kind]: t.checked })
-        .then(() => toast(t.checked ? "已打开" : kind === "confirm" ? "已关闭：要你确认的只在网页的「今天」里做" : "已关闭"))
-        .catch((err) => { ui.fsNote = `没改成：${err.message}`; })
-        .finally(() => refresh());
-    }
     else if (t.dataset?.pePf && ui.planEdit) {
       const set = new Set(ui.planEdit.platforms);
       if (t.checked) set.add(t.dataset.pePf); else set.delete(t.dataset.pePf);
@@ -1578,7 +1614,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-component-reload]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-component-reload]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -1586,6 +1622,10 @@
     if ("details" in d) {
       e.preventDefault?.();
       ui.detailsOpen = !ui.detailsOpen;
+      draw();
+    } else if ("fsdetails" in d) {
+      e.preventDefault?.();
+      ui.fsDetailsOpen = !ui.fsDetailsOpen;
       draw();
     } else if ("planrules" in d) {
       e.preventDefault?.();
@@ -1597,8 +1637,26 @@
     else if (d.tab) {
       ui.tab = d.tab;
       ui.menuAcc = null;
+      ui.fsMenu = false;
       history.replaceState(history.state, "", `#tab=${ui.tab}`);
       draw();
+    } else if ("fsmenu" in d) {
+      e.stopPropagation?.();
+      ui.fsMenu = !ui.fsMenu;
+      draw();
+    } else if (d.fson) {
+      const kind = d.fson;
+      if (ui.fsBusyKind || ui.fsBusy) return;
+      const next = typeof b.getAttribute === "function" ? b.getAttribute("aria-checked") !== "true" : !ui.fs?.kinds?.[kind];
+      ui.fsBusyKind = kind; ui.fsNote = ""; draw();
+      try {
+        await fsCall("settings", { [kind]: next });
+        toast(next ? "已打开" : kind === "confirm" ? "已关闭：要你确认的只在网页的「今天」里做" : "已关闭");
+      } catch (err) {
+        ui.fsNote = `没改成：${err.message}`;
+      }
+      ui.fsBusyKind = null;
+      await refresh();
     } else if (d.accmenu) {
       e.stopPropagation?.();
       ui.menuAcc = ui.menuAcc === d.accmenu ? null : d.accmenu;
@@ -1730,7 +1788,7 @@
       } catch (err) { f.busy = false; f.note = err.message; draw(); }
     }
     else if (d.ipx) await ipAction(d.ipx);
-    else if (d.fs) await fsAction(d.fs);
+    else if (d.fs) { e.stopPropagation?.(); await fsAction(d.fs); }
     else if ("relayask" in d) { ui.relayAsk = true; draw(); }
     else if ("relayno" in d) { ui.relayAsk = false; draw(); }
     else if ("relayoff" in d) {
@@ -1761,6 +1819,7 @@
 
   async function fsAction(act) {
     ui.fsNote = "";
+    ui.fsMenu = false;
     if (act === "connect") return fsConnect();
     if (act === "drop") { ui.fsDrop = true; return draw(); }
     if (act === "keep") { ui.fsDrop = false; return draw(); }
