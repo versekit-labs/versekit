@@ -318,33 +318,11 @@ video.cv{pointer-events:none}
 .says{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .says .note>div{margin:4px 0 6px}
 @media (max-width:860px){.says{grid-template-columns:minmax(0,1fr)}.plr{grid-template-columns:72px minmax(0,1fr)}.plr .m{display:none}}
-/* 日历：月视图和翻页条（周视图的时间表样式在 works.html 里）。状态沿用 .st 的四种点 */
+/* 日历的视图分段和翻页条（周、月视图的样式在 works.html 里） */
 .views{margin-left:auto}
 .calnav{display:flex;gap:8px;align-items:center}
 .calnav b{font-size:15px;font-weight:600;margin:0 6px;white-space:nowrap}
-.cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--line);border-radius:12px;background:var(--paper);overflow:hidden}
-.cal .dh{padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink2);display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
-.cal .dc{min-height:340px;padding:8px 6px;display:flex;flex-direction:column;gap:8px;min-width:0}
-.cal .dh+.dh,.cal .dc+.dc{border-left:1px solid var(--line)}
-.ev,.cal .dn,.cal .more{text-decoration:none}
-.ev{display:flex;gap:5px;align-items:center;min-height:32px;padding:0 2px;border-radius:6px;font-size:13px;white-space:nowrap;min-width:0;color:var(--ink)}
-.ev:hover{background:var(--hover)}
-.ev .st{font-size:12px;gap:4px;flex:none}
-.ev.pub,.ev.pub .st{color:var(--ink2)}
-.ev.bad{background:var(--bad-bg)}
-.cal.month .dc{min-height:132px;gap:2px;padding:6px}
-.cal.month .dn{display:flex;align-items:center;min-height:32px;padding:0 4px;font-size:13px;color:var(--ink2);border-radius:6px;width:max-content}
-.cal.month .dn:hover{background:var(--hover)}
-.cal.month .dn.now{color:var(--ink);font-weight:600}.cal.month .dn.now span{background:var(--ink);color:#fffffe;border-radius:5px;padding:0 6px}
-.cal.month .dc.out{background:var(--bg)}.cal.month .dc.out .dn{color:var(--ink3)}
-.cal.month .dc:nth-child(7n+1){border-left:0}
-.cal.month .dc:nth-child(n+15){border-top:1px solid var(--line)}
-.cal.month .ev .ti{overflow:hidden;text-overflow:ellipsis;min-width:0}
-.cal.month .ev{padding:0 4px;gap:6px}.cal.month .ev .cnt{margin-left:auto;flex:none;font-size:12px}
-.cal.month .more{font-size:12px;color:var(--ink2);padding:0 4px}
-.calnote{margin:10px 0 0;font-size:12px;color:var(--ink2);display:flex;gap:16px;flex-wrap:wrap;align-items:center}
-@media (max-width:860px){.views{margin-left:0}
-  .cal.month .ev .ti,.cal.month .ev .cnt{display:none}.cal.month .dc{min-height:72px;padding:2px}.cal.month .dh{padding:6px 2px;justify-content:center}}
+@media (max-width:860px){.views{margin-left:0}}
 /* 改内容：面板的一个状态。上面通用文案，下面每个平台一行、点开单独写；底栏取消 / 保存（ACC-v3-edit-03） */
 .cp .cph .seg{margin-left:auto}
 .cp .cph .edit{margin-left:8px}
