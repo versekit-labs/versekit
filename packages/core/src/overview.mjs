@@ -10,7 +10,7 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open } from "./index.mjs";
-import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, publishedEditStatus, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
+import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
 import { copyFieldLabel, copyLabel } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
@@ -488,7 +488,7 @@ export function statsWithBaseline(rows) {
 
 export const TODAY_DEFINITIONS = {
   awaiting: "等确认的作品：有平台稿待确认、待手动处理或留在平台草稿中的作品，按成片分；「这支先不发」的不催",
-  problems: "出了问题且尚未补上的平台稿、还未标为知道了的锁成私享的稿，以及已发出待手动修改的稿",
+  problems: "出了问题且尚未补上的平台稿、结果待核对的稿、还未标为知道了的锁成私享的稿，以及已发出待手动修改的稿",
   scheduled: "已确认等时间的队列：按计划时间从早到晚，没有时间的排最后",
   results: "最近发布满 24 小时的结果：发布已满 24 小时，最近的在前；倍数见 baseline",
   relogin: "要重新扫码的账号：只在需要时查登录的平台（视频号）登录过期了，扫完码自己消失",
@@ -497,15 +497,14 @@ export const TODAY_DEFINITIONS = {
 const RESULTS_LIMIT = 20;
 const AWAITING = new Set(["pending_confirm", "notify_pending", "draft_pending"]);
 const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
-const douyinUnconfirmed = (row) => row.platform === "douyin" && row.state === "notify_pending" && row.error_code === "result_unconfirmed";
-const isAwaiting = (row) => AWAITING.has(row.state) && !douyinUnconfirmed(row);
+const isAwaiting = (row) => AWAITING.has(row.state) && !resultUnconfirmed(row);
 
 function problemRows(rows) {
   const covered = publishCoverage(rows);
   return rows.flatMap((row) => {
     if (covered.has(row.id)) return [];
     const edits = publishedEditStatus(row);
-    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private" || douyinUnconfirmed(row);
+    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private" || resultUnconfirmed(row);
     return existing || edits.pendingEdit || edits.publishedLinks.length ? [{ row, ...edits }] : [];
   });
 }

@@ -9,8 +9,8 @@
 
 ```
 内核（vs core）            队列 / 状态机 / 快照 / 事件
-   │  只调四个方法
-   ├─ PlatformAdapter        login · check · publish · collect（+ capabilities）
+   │  通过适配器契约调用
+   ├─ PlatformAdapter        login · check · publish · collect · verifyPublish（+ capabilities）
    │     │  两个实现后端任选
    │     ├─ ApiBackend       官方 API（YouTube）
    │     └─ WebBackend       浏览器自动化（TikTok / 小红书 / 抖音 / B站）
@@ -32,6 +32,7 @@ interface PlatformAdapter {
   login?(ctx): Promise<void>;             // 扫码/授权，落到 Web 页；走平台自带 CLI 登录时可为 null
   check?(ctx): Promise<AccountHealth>;    // 主动探测登录态；缺省时靠发布/采集失败反向驱动
   publish(input: PublishInput): Promise<PublishResult>;
+  verifyPublish?(input: PublishVerificationInput): Promise<{ id: string; url: string } | null>;
   collect?(input): Promise<Metrics>;
 }
 
@@ -43,12 +44,20 @@ interface PublishInput {
   onStep?: (step: string) => void;         // 报「现在停在哪一步」，超时人话里要用
 }
 
+interface PublishVerificationInput {
+  publishId: string;
+  accountId: string;
+  copy: { title: string; body: string; tags: string[] };
+  sinceMs: number | null;                 // 本轮开始发布的时间；旧记录可能缺失
+}
+
 type CoverRatio = "3:4" | "4:3" | "9:16" | "16:9" | "1:1";
 
 interface Capabilities {
   publish: "api" | "web" | "cli" | "none";
   //   api = 官方接口；web = 浏览器自动化；cli = 借助平台生态的 CLI（biliup → cli）
   collect: "api" | "web" | "cli" | "none";
+  verifyPublish?: true;                   // 声明后须提供 verifyPublish()
   visibility: Array<"public" | "private" | "friends">;
   //   必填数组，不写 null。[] = 发布时不能选（平台自己决定，如 B站先审后公开）
   //   非空 = 这些值可以在发布时指定
@@ -90,6 +99,8 @@ interface Followup {
 ```
 
 core 按 `COVER_SPECS` 和适配器实际支持的比例挑封面。`PublishInput.covers` 有值时，适配器使用对应比例的路径。某比例缺失时使用平台默认。`COVER_SPECS` 中有但适配器尚未支持的比例会提示用户，例如 B 站已支持 4:3，16:9 暂时传不上去。
+
+`verifyPublish` 为结果待确认的稿提供一次只读核对。仅在能力声明为 `true` 时由 core 调用。用 core 提供的账号、文案和本轮时间识别平台作品。明确命中时返回平台 ID 和链接，未找到唯一匹配时返回 `null`，核对失败时抛 `AdapterError`。该方法不提交、编辑或重发作品，也不迁移发布状态。
 
 **错误约定**：适配器只抛 `AdapterError(code, detail)`（`core/src/errors.mjs`），`code` 只能是
 `auth` / `platform_reject` / `quota` / `flaky_ui` / `asset_invalid` / `timeout` / `unknown` 之一。

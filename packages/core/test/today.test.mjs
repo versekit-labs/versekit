@@ -333,15 +333,18 @@ test("ACC-douyin-pub-04 旧草稿照常进入今天页，可逐条取消而不�
   assert.deepEqual(rows().map(({ publishId, state }) => ({ publishId, state })), [{ publishId: pending, state: "pending_confirm" }]);
 });
 
-test("ACC-douyin-pub-02 今天页单独显示结果待确认并给出核对原因", () => {
-  const g = group("抖音回读组");
-  const dy = account(g, "douyin", "抖音回读号");
-  const w = newWork("抖音回读作品");
-  const error = { code: "result_unconfirmed", message: "请到抖音「内容管理 → 作品」核对" };
-  const publishId = insertPublish({ workId: w.id, accountId: dy, state: "notify_pending", cutId: w.work.cuts[0].id, error });
+test("ACC-unconfirmed-01/04 今天读模型按结果码区分三平台的待核对稿", () => {
+  const g = group("发布回读组");
+  const w = newWork("回读作品");
+  const error = { code: "result_unconfirmed", message: "没能核对发布结果" };
+  const expected = ["douyin", "xiaohongshu", "youtube"].map((platform) => {
+    const accountId = account(g, platform, `${platform} 回读号`);
+    const publishId = insertPublish({ workId: w.id, accountId, state: "notify_pending", cutId: w.work.cuts[0].id, error });
+    return { platform, publishId, error };
+  });
   const today = handlers["today"]({ group: g.name });
   assert.equal(today.awaiting.length, 0);
-  assert.deepEqual(today.problems.map((p) => ({ publishId: p.publishId, error: p.error })), [{ publishId, error }]);
+  assert.deepEqual(new Set(today.problems.map(({ platform, publishId, error }) => ({ platform, publishId, error }))), new Set(expected));
 });
 
 test("ACC-douyin-pub-04 今天页、Web 确认面板和飞书卡片只对旧抖音稿提示草稿", async () => {

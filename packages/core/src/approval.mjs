@@ -11,6 +11,7 @@ import { open, enqueue, newId } from "./index.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { transitionPublish } from "./index.mjs";
 import { getPublishRow } from "./publish-flow.mjs";
+import { resultUnconfirmed } from "./store.mjs";
 
 export const APPROVAL_TTL_MS = 24 * 3600e3;
 const RETRYABLE = new Set(["failed", "blocked", "expired", "notify_pending", "draft_pending"]);
@@ -105,8 +106,8 @@ export function applyApproval(token, decision, { actor = "link", now = Date.now(
 
   if (["published", "published_limited"].includes(row.state)) throw new Error("这条已经发布成功，不需要重试");
   if (row.state === "queued") return { ok: true, duplicate: true, publishId: data.p, message: "已经在队列里了" };
-  if (row.platform === "douyin" && row.error_code === "result_unconfirmed") {
-    throw new Error("先到抖音「内容管理 → 作品」核对，确认没发出后回到作品详情点「再试一次」");
+  if (resultUnconfirmed(row)) {
+    throw Object.assign(new Error("可能已经发出去了，结果没确认到。请到作品页核对这条平台稿"), { code: "result_unconfirmed" });
   }
   if (!RETRYABLE.has(row.state)) throw new Error(`当前状态 ${row.state} 不能重试`);
 

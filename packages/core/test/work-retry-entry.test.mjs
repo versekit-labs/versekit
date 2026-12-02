@@ -1,32 +1,51 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
 
-const html = readFileSync(new URL("../../web/public/work.html", import.meta.url), "utf8");
+const web = new URL("../../web/public/", import.meta.url);
+const source = (file) => readFileSync(new URL(file, web), "utf8");
 
-test("作品页：notify_pending（无论有没有 error）都有「再试一次」入口，和发布页 / CLI 一致", () => {
-  assert.match(html, /canDrop\(p\) \|\| p\.state === "notify_pending"/);
-  assert.doesNotMatch(html, /notify_pending" && p\.error/);
-  assert.match(html, /data-retry="\$\{esc\(p\.id\)\}">再试一次/);
-});
-
-async function renderWork(work, commands = {}) {
+async function renderWork(work, commands = {}, page = "work") {
   const listeners = {};
+  const documentListeners = {};
+  const toasts = [];
   const main = { innerHTML: "", addEventListener: (type, listener) => { listeners[type] = listener; }, querySelectorAll: () => [], querySelector: () => null };
   const window = {
     VK: { work: async () => ({ work }), ready: async () => {}, request: async () => ({}), current: () => null, ...commands },
+    VKShell: { toast: (msg) => toasts.push(msg) },
     addEventListener() {},
   };
-  const document = { getElementById: () => main, addEventListener() {}, documentElement: {} };
+  const document = { getElementById: () => main, querySelector: () => null, documentElement: {},
+    addEventListener(type, listener) { (documentListeners[type] ??= []).push(listener); } };
   const location = { search: `?id=${work.id}` };
   const sandbox = vm.createContext({ window, document, location, URLSearchParams, CSS: { escape: (x) => x }, MutationObserver: class { observe() {} } });
-  const panel = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
-  vm.runInContext(panel, sandbox);
-  await vm.runInContext(html.match(/<script>\s*([\s\S]+?)<\/script>/)[1], sandbox);
+  vm.runInContext(source("panel.js"), sandbox);
+  await vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], sandbox);
   const click = (dataset) => listeners.click({ target: { closest: () => ({ dataset }) } });
-  return { main, click };
+  const reviewClick = async (publishId, reviewAction) => {
+    const button = { dataset: { reviewAction }, closest: () => ({ dataset: { reviewId: publishId } }) };
+    const event = { target: { closest: (selector) => selector.includes("[data-review-action]") ? button : null } };
+    for (const listener of documentListeners.click) await listener(event);
+  };
+  const submit = async (publishId, url) => {
+    const form = { elements: { url: { value: url } }, closest: () => ({ dataset: { reviewId: publishId } }) };
+    for (const listener of documentListeners.submit) await listener({ target: { closest: () => form }, preventDefault() {} });
+  };
+  const withdraw = async (publishId) => {
+    const event = { target: { closest: (selector) => selector.includes("[data-withdraw]") ? { dataset: { withdraw: publishId } } : null } };
+    for (const listener of documentListeners.click) await listener(event);
+  };
+  return { main, click, reviewClick, submit, withdraw, toasts };
 }
+
+test("作品页保留其他待人工处理稿的重试入口", async () => {
+  const publishes = [undefined, { code: "platform_reject", message: "平台拒稿" }].map((error, index) => ({
+    id: `p${index}`, platform: "youtube", state: "notify_pending", title: "平台稿", error,
+  }));
+  const { main } = await renderWork({ id: "w", title: "作品", cuts: [{ id: "c", title: "成片", publishes }] });
+  for (const { id } of publishes) assert.match(main.innerHTML, new RegExp(`data-retry="${id}">再试一次`));
+});
 
 test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过都不标红", async () => {
   const now = Date.now();
@@ -46,22 +65,85 @@ test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过�
   assert.doesNotMatch(main.innerHTML, /class="note bad"|没发出去|再试一次/);
 });
 
-test("ACC-douyin-pub-03 抖音结果待确认时先提示核对，再执行原有重试命令", async () => {
-  const publish = {
-    id: "p_douyin", platform: "douyin", state: "notify_pending", title: "抖音测试稿",
-    error: { code: "result_unconfirmed", message: "请到抖音「内容管理 → 作品」核对。" },
-  };
+const reviewDraft = (platform) => ({ id: `p_${platform}`, platform, state: "notify_pending", title: `${platform} 测试稿`,
+  error: { code: "result_unconfirmed", message: "没有发出去" } });
+
+test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个出口并逐步核对", async () => {
+  const publishes = ["xiaohongshu", "youtube", "douyin"].map(reviewDraft);
+  const [matched, manual, retry] = publishes;
   const calls = [];
-  const { main, click } = await renderWork({
+  const { main, reviewClick, submit, toasts } = await renderWork({
     id: "w", title: "测试作品", createdAt: Date.now(), status: { key: "awaiting_confirm" },
-    cuts: [{ id: "c", title: "成片", versions: [], publishes: [publish] }],
-  }, { retryPublish: async (id, { again }) => { calls.push([id, again]); } });
-  assert.match(main.innerHTML, /结果待确认/);
-  click({ retry: publish.id });
-  assert.deepEqual(calls, []);
-  assert.match(main.innerHTML, /先到抖音「内容管理 → 作品」核对.*可能发两次/);
-  click({ retryAgain: publish.id });
-  assert.deepEqual(calls, [[publish.id, false]]);
+    cuts: [{ id: "c", title: "成片", versions: [], publishes }],
+  }, {
+    async request(path, options) {
+      if (!path.endsWith("/confirm")) return {};
+      calls.push([path, options.body.url]);
+      manual.state = "published";
+      return { state: "published" };
+    },
+    async retryPublish(id, { again }) {
+      calls.push([id, again]);
+      if (id === matched.id) {
+        matched.state = "published";
+        return { message: "核对到了，已经发出去，没有重发" };
+      }
+      if (!again) return { requiresConfirmation: true, message: "在抖音上没找到这一条。确定没发出去的话，点重发" };
+      retry.state = "queued";
+      return {};
+    },
+  });
+  assert.match(main.innerHTML, /3 条要你核对/);
+  for (const { id } of publishes) {
+    assert.match(main.innerHTML, new RegExp(`可能已经发出去了，结果没确认到</p><div data-review-id="${id}"[^>]*>[^]*?已经发出去了[^]*?没发出去，重发[^]*?不发了`));
+  }
+  assert.doesNotMatch(main.innerHTML, /没有发出去|再试一次|0 条等你确认/);
+  await reviewClick(matched.id, "retry");
+  assert.deepEqual(calls, [[matched.id, false]]);
+  assert.equal(toasts.at(-1), "核对到了，已经发出去，没有重发");
+  assert.match(main.innerHTML, /2 条要你核对/);
+  await reviewClick(retry.id, "retry");
+  assert.match(main.innerHTML, /在抖音上没找到这一条。确定没发出去的话，点重发/);
+  assert.deepEqual(calls.at(-1), [retry.id, false]);
+  await reviewClick(retry.id, "resend");
+  assert.deepEqual(calls.at(-1), [retry.id, true]);
+  await reviewClick(manual.id, "confirm");
+  assert.match(main.innerHTML, /作品链接（选填）/);
+  await submit(manual.id, "https://example.test/work");
+  assert.deepEqual(calls.at(-1), [`/api/publishes/${manual.id}/confirm`, "https://example.test/work"]);
+  assert.doesNotMatch(main.innerHTML, /条要你核对/);
+});
+
+test("ACC-unconfirmed-01/04 今天页展开要核对的作品，其他作品只写去核对", async () => {
+  const work = { id: "w", title: "焦点作品", createdAt: Date.now(), cuts: [
+    { id: "c", title: "成片", publishes: ["xiaohongshu", "youtube", "douyin"].map(reviewDraft) },
+  ] };
+  const others = { ...reviewDraft("youtube"), publishId: "p_other", workId: "w_other", cutId: "c_other", workTitle: "其他作品" };
+  const problems = work.cuts[0].publishes.map((p) => ({ ...p, publishId: p.id, workId: work.id, workTitle: work.title, cutId: "c" }));
+  const { main } = await renderWork(work, {
+    works: async () => ({ works: [] }), today: async () => ({ awaiting: [], problems: [...problems, others] }),
+  }, "today");
+  assert.match(main.innerHTML, /焦点作品[^]*class="prog">3 条要你核对/);
+  assert.match(main.innerHTML, /其他作品[^]*1 条要你核对[^]*\/work\?id=w_other&amp;cut=c_other">去核对/);
+  assert.equal((main.innerHTML.match(/可能已经发出去了，结果没确认到/g) ?? []).length, 3);
+  assert.doesNotMatch(main.innerHTML, /都处理完了|0 条等你确认|去确认|没有发出去|再试一次/);
+  for (const file of readdirSync(web).filter((name) => /\.(js|html)$/.test(name))) {
+    assert.doesNotMatch(source(file), /window\.confirm/);
+  }
+});
+
+test("ACC-unconfirmed-05 只给排队中的稿撤回按钮，正在发的稿保留原状", async () => {
+  const queued = { id: "queued", platform: "youtube", title: "待发稿", state: "queued", scheduledAt: Date.now() + 3600e3 };
+  const running = ["auto_running", "draft_running"].map((state) => ({ id: state, platform: "douyin", title: state, state }));
+  const { main, withdraw, toasts } = await renderWork({ id: "w", title: "作品", cuts: [{ id: "c", title: "成片", publishes: [queued, ...running] }] }, {
+    async dropPublish(id) { assert.equal(id, queued.id); queued.state = "canceled"; },
+  });
+  assert.match(main.innerHTML, /改<\/button> <button[^>]*data-withdraw="queued">不发了/);
+  assert.equal((main.innerHTML.match(/正在发，停不下来了/g) ?? []).length, 2);
+  assert.equal((main.innerHTML.match(/data-withdraw=/g) ?? []).length, 1);
+  await withdraw(queued.id);
+  assert.equal(toasts.at(-1), "已撤回，不会发出");
+  assert.doesNotMatch(main.innerHTML, /data-withdraw=/);
 });
 
 test("ACC-problems-03/08 已补上的稿就地确认后才再次发布，取消保留结果和经过，私享可标已知", async () => {
