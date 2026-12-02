@@ -46,6 +46,12 @@ const gb = (n) => `${Math.round((n / 1024 ** 3) * 10) / 10}GB`;
 
 const sizeOf = (p) => statSync(p, { throwIfNoEntry: false })?.size ?? null;
 
+function publisherCanReceive(manifest, declaration) {
+  return (!isVersionedDelivery(manifest) || declaration?.accepts?.includes(manifest.schema)) &&
+    (!usesCutTargets(manifest) || declaration?.features?.includes(CUT_TARGETS)) &&
+    (!usesCutCovers(manifest) || declaration?.features?.includes(CUT_COVERS));
+}
+
 function storageAt(root) {
   const blobsDir = join(root, "blobs");
   const partialDir = join(root, "partial");
@@ -168,6 +174,12 @@ export function createRelayServer({
     ...(d.progress ? { progress: d.progress } : {}),
     ...(d.ingested_at ? { ingested_at: d.ingested_at } : {}),
     ...(d.files_purged ? { files_purged: true } : {}),
+  });
+
+  const makerView = (d, activity) => ({
+    ...view(d),
+    ...(d.state === "pending" && (activity.lastPullAt != null || Array.isArray(activity.accepts)) &&
+      !publisherCanReceive(d.manifest, activity) ? { waitingForPublisherUpdate: true } : {}),
   });
 
   /** 已入库满保留期的投递：文件不再被任何还需要它的投递引用时删掉。 */
@@ -524,9 +536,7 @@ export function createRelayServer({
       saveActivity(snapshotOnly ? patch : { features: [], ...patch, lastPullAt: now() });
       const want = (state ?? "pending,downloaded").split(",").filter((s) => STATES.includes(s));
       if (!want.length) return send(res, 200, { deliveries: [] });
-      const rows = allDeliveries().filter((d) => want.includes(d.state) && (patch || !isVersionedDelivery(d.manifest)) &&
-        (!usesCutTargets(d.manifest) || patch?.features.includes(CUT_TARGETS)) &&
-        (!usesCutCovers(d.manifest) || patch?.features.includes(CUT_COVERS)))
+      const rows = allDeliveries().filter((d) => want.includes(d.state) && publisherCanReceive(d.manifest, patch))
         .sort((a, b) => a.created_at - b.created_at);
       return send(res, 200, { deliveries: rows.map(view) });
     };
@@ -573,7 +583,7 @@ export function createRelayServer({
           if (!need("push")) return;
           const rows = allDeliveries().sort((a, b) => b.created_at - a.created_at);
           const activity = readActivity();
-          return send(res, 200, { deliveries: rows.map(view), lastPullAt: activity.lastPullAt ?? null, downloadBytesPerSecond: activity.downloadBytesPerSecond ?? null });
+          return send(res, 200, { deliveries: rows.map((d) => makerView(d, activity)), lastPullAt: activity.lastPullAt ?? null, downloadBytesPerSecond: activity.downloadBytesPerSecond ?? null });
         }
         if (!need("pull")) return;
         return pullDeliveries();
@@ -581,10 +591,10 @@ export function createRelayServer({
       if (DELIVERY_ID.test(key ?? "")) {
         if (!tail && m === "GET") {
           const d = readDelivery(key);
-          const activity = d && readActivity();
-          return d
-            ? send(res, 200, { ...view(d), lastPullAt: activity.lastPullAt ?? null, downloadBytesPerSecond: activity.downloadBytesPerSecond ?? null })
-            : send(res, 404, { error: "not_found", message: "没有这个投递" });
+          if (!d) return send(res, 404, { error: "not_found", message: "没有这个投递" });
+          const activity = readActivity();
+          const delivery = role === "push" ? makerView(d, activity) : view(d);
+          return send(res, 200, { ...delivery, lastPullAt: activity.lastPullAt ?? null, downloadBytesPerSecond: activity.downloadBytesPerSecond ?? null });
         }
         if (tail === "state" && m === "POST") return need("pull") && postState(req, res, key, storage);
       }

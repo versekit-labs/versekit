@@ -145,29 +145,25 @@ export function deliveryTargetGroup(snapshot, group) {
 }
 
 const outdatedService = () => new RelayError("Hifabu 服务端还没更新完，过一会儿再试。", { code: "service_outdated" });
-const outdatedPublisher = (feature) => new RelayError(
-    `发布机上的 Hifabu 还不支持${feature === CUT_COVERS ? "给每支成片交多张封面" : "给每支成片指定语言和平台"}。请先在发布机更新 Hifabu，下载地址 hifabu.com。`,
-    { code: "publisher_outdated" });
 const supports = (features, feature) => Array.isArray(features) && features.includes(feature);
 
+/** 服务端不支持仍须重试。发布机不支持时返回 true，文件可先交给 Hifabu。 */
 export function checkDeliveryFeatures(manifest, info) {
   const required = [...(usesCutTargets(manifest) ? [CUT_TARGETS] : []), ...(usesCutCovers(manifest) ? [CUT_COVERS] : [])];
   if (required.some((feature) => !supports(info?.relay?.features, feature))) throw outdatedService();
-  const missing = required.find((feature) => !supports(info?.features, feature));
-  if (missing) throw outdatedPublisher(missing);
+  return required.length > 0 && (!supports(info?.accepts, manifest.schema) ||
+    required.some((feature) => !supports(info?.features, feature)));
 }
 
-export async function checkCutTargets(cfg, manifest, info) {
-  checkDeliveryFeatures(manifest, info);
+export async function checkCutTargets(cfg, manifest) {
   const snapshot = await getGroupSnapshot(cfg, { requireRoute: true }).catch((err) => {
     if (err.status === 404) throw outdatedService();
     throw err;
   });
-  const explicit = manifest.cuts.some((cut) => cut.platforms);
-  if (explicit && !supports(snapshot?.features, CUT_TARGETS)) throw outdatedPublisher(CUT_TARGETS);
   const group = deliveryTargetGroup(snapshot, manifest.target.group.trim());
-  const available = [...new Set(group?.accounts.map(({ platform }) => platform))];
-  for (const cut of manifest.cuts) assertCutPlatforms(cut.title?.trim() ?? manifest.work.title, cut.platforms, group?.name, available);
+  if (!group) return;
+  const available = [...new Set(group.accounts.map(({ platform }) => platform))];
+  for (const cut of manifest.cuts) assertCutPlatforms(cut.title?.trim() ?? manifest.work.title, cut.platforms, group.name, available);
   return group;
 }
 
@@ -255,9 +251,10 @@ export async function pushDelivery({ url, token, group, manifest, files, onProgr
     validateDeliveryEnvelope({ manifest, group, blobs });
     const cfg = { url, token, signal };
     const details = publisherInfo ?? await withRetry(() => ping(cfg), { retries, backoffMs });
-    if (usesCutTargets(manifest)) await checkCutTargets(cfg, manifest, details);
-    else checkDeliveryFeatures(manifest, details);
-    assertPublisherAccepts(details, manifest.schema);
+    const targeted = usesCutTargets(manifest);
+    checkDeliveryFeatures(manifest, details);
+    if (targeted) await checkCutTargets(cfg, manifest);
+    else if (!usesCutCovers(manifest)) assertPublisherAccepts(details, manifest.schema);
   }
   const deliveryTotal = unique.reduce((sum, file) => sum + file.size, 0);
   let completedBytes = 0;

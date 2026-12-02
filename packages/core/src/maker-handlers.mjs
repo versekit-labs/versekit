@@ -176,6 +176,7 @@ function alignDeliveryCovers(cuts, pathOf) {
 
 export const OFFLINE_QUEUE_MESSAGE = "已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。";
 export const SPACE_QUEUE_MESSAGE = "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。";
+const PUBLISHER_UPDATE_MESSAGE = "发布机上的 Hifabu 版本旧，暂时收不了这一期：在那台电脑的「系统」页点「现在更新」，更新后会自动收下，不用重新交。";
 export const waitingForSpace = (code) => ["disk_low", "quota_exceeded", "relay_disabled"].includes(code);
 export const relayInterrupted = (code) => code === "unreachable" || code === "interrupted";
 
@@ -259,8 +260,12 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
 }
 
 function remoteDeliveryStatus(row, activity) {
+  const view = deliveryStatusView(row, activity);
   return {
-    ...deliveryStatusView(row, activity),
+    ...view,
+    ...(row.waitingForPublisherUpdate && view.state === "waiting" ? {
+      state: "waiting_for_publisher_update", label: "等发布机更新", message: "还在 Hifabu 上，等发布机更新后收下。",
+    } : {}),
     ...(row.summary?.confirmBlocked == null ? {} : { confirmBlocked: row.summary.confirmBlocked }),
   };
 }
@@ -413,15 +418,16 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         !Array.isArray(details.accepts) && details.lastPullAt == null && details.relay?.features?.includes("group-snapshot");
       if (waitingForPublisher) warnings.push({ code: "group_snapshot_unavailable", message: "发布机连上后会自动收下。" });
       let target;
+      let publisherOutdated = false;
       if (deliveryV1 && details && !waitingForPublisher) {
-        if (multiCover && !explicit) checkDeliveryFeatures(raw, details);
-        target = await (explicit ? checkCutTargets(probe, raw, details)
+        publisherOutdated = checkDeliveryFeatures(raw, details);
+        target = await (explicit ? checkCutTargets(probe, raw)
           : uploadQueue?.background ? getGroupSnapshot(probe).then((snapshot) => deliveryTargetGroup(snapshot, groupName))
           : getDeliveryTargetGroup(probe, groupName)).catch((err) => {
             if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
             return defer(err);
           });
-        if (!target && uploadQueue?.background && !warnings.length) {
+        if (!target && uploadQueue?.background && !publisherOutdated && !warnings.length) {
           warnings.push({ code: "group_snapshot_unavailable", message: "发布机连上后会自动收下。" });
         }
       }
@@ -434,7 +440,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         if (!dryRun) throw Object.assign(new Error(copyRefusal), { code: "copy_too_long" });
         for (const { overages, ...violation } of explicitOverages) addRejection(violation);
       }
-      if (deliveryV1 && details && !waitingForPublisher && (explicit || multiCover || dryRun || (uploadQueue && !uploadQueue.background))) {
+      if (deliveryV1 && details && !waitingForPublisher && !explicit && !multiCover && (dryRun || (uploadQueue && !uploadQueue.background))) {
         assertPublisherAccepts(details, raw.schema);
       }
       // 旧清单和后台交付也尽量用快照判去向，预检本身不阻断已有的交付路径。
@@ -484,7 +490,13 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const advisory = confirmBlockMessage(confirmBlocked);
       const copyNotes = { confirmBlocked, ...(problems.length ? { problems } : {}) };
       const notices = [...coverWarnings, ...copyWarnings];
-      const deliveryNotes = { ...copyNotes, ...(notices.length ? { warnings: notices } : {}) };
+      const reportWarnings = (registered = false) => publisherOutdated ? [{
+        code: "publisher_outdated", message: (registered ? "已经交到 Hifabu。" : "") + PUBLISHER_UPDATE_MESSAGE,
+      }, ...notices] : notices;
+      const deliveryNotes = (registered = false) => {
+        const report = reportWarnings(registered);
+        return { ...copyNotes, ...(report.length ? { warnings: report } : {}) };
+      };
       const [{ result, transfer, warning: transferWarning }, historyPreview] = await Promise.all([
         estimateTransfer(probe, unique, details),
         dryRun && deliveryV1 ? previewPublishedChanges(cfg, raw.work.key, raw, checked, previewCuts) : noPublishedPreview,
@@ -502,7 +514,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         return {
           dryRun: true, group: groupName, title: checked.t, ...result, transfer,
           freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected,
-          ...copyNotes, warnings: [...warnings, ...notices], ...historyPreview, ...((copyRefusal || advisory) ? { message: copyRefusal ?? advisory } : {}),
+          ...copyNotes, warnings: [...warnings, ...reportWarnings()], ...historyPreview, ...((copyRefusal || advisory) ? { message: copyRefusal ?? advisory } : {}),
           ...(deliveryV1 ? { cuts: previewCuts } : {}),
         };
       }
@@ -518,8 +530,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         uploadBytesPerSecond: BASELINE_TRANSFER.uploadBytesPerSecond };
       const needsUpload = result.files.some(({ upload }) => upload);
       const submitted = (delivery) => ({
-        id: delivery.id, state: delivery.state, group: groupName, ...result, ...deliveryNotes,
-        message: `${advisory}已交到 Hifabu，等发布机来取。投递 ${delivery.id}。发布机收下后会等你确认。`,
+        id: delivery.id, state: delivery.state, group: groupName, ...result, ...deliveryNotes(true),
+        message: `${advisory}${publisherOutdated ? "已交到 Hifabu，等发布机更新。" : "已交到 Hifabu，等发布机来取。"}投递 ${delivery.id}。发布机收下后会等你确认。`,
         ...(warnings.length ? { warning: warnings[0] } : {}),
       });
       if (uploadQueue) {
@@ -537,7 +549,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。` +
             (warnings.some(({ code }) => code === "group_snapshot_unavailable") ? "发布机连上后会自动收下。" : "");
         const warning = warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
-        return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes, message: advisory + message, ...(warning ? { warning } : {}) };
+        return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes(), message: advisory + message, ...(warning ? { warning } : {}) };
       }
       log(needsUpload ? `[relay] 上传文件并提交清单到中转…` : `[relay] 提交清单到中转…`);
       uploading.set(id, upload);

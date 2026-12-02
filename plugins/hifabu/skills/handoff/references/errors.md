@@ -10,7 +10,7 @@
 | `schema_unsupported` | 暂停交付。请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `group_not_found` | 预览给出这条警告时照常登记，只有一个可用组时后台自动改交并给出 `notice`。投递返回 `groupOptions` 时，请用户从这些组里选，用 `delivery retarget <投递号> --group <所选组>` 接着传同一个投递。 |
 | `no_publisher`、`no_groups` | 账号组列表会给出 `nextStep`，按 [project-setup.md](project-setup.md) 处理。 |
-| `publisher_outdated` | 暂停此次使用多封面或成片级语言、平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
+| `publisher_outdated` | 预览有这条提醒时照常交。文件已交到 Hifabu 后，转述「已经交到 Hifabu。发布机上的 Hifabu 版本旧，暂时收不了这一期：在那台电脑的『系统』页点『现在更新』，更新后会自动收下，不用重新交。」还在上传时按回报说明进度和更新步骤。 |
 | `service_outdated` | 暂停交付，说明 Hifabu 服务端还没更新完，请用户稍后再试。 |
 | `platform_not_in_group` | 停在预览，说明哪支成片缺哪个平台、组里现有哪些平台。由用户确认新的去向，或在发布机补上账号后重试。 |
 | `account_needs_login` | 转述平台和账号显示名，再说明「<平台>要在发布机重新登录；可以先确认，登录后再发」。 |
