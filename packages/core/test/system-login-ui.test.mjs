@@ -374,12 +374,13 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await shot("system-offline.png");
     store.recordHeartbeat();
 
-    // ── 设备：现在更新 ──
+    // ── 这台发布机：现在更新 ──
     await tab.goto(`${base}/system?r=3#tab=devices&pollms=200`);
-    await tab.waitFor(`document.querySelector("table.dev")`, [], { timeout: 15e3, what: "设备分段" });
+    await tab.waitFor(`document.querySelector(".pub")`, [], { timeout: 15e3, what: "这台发布机" });
     await watch();
-    await waitText(/有新版本：0\.9\.2/, "有新版本");
-    assert.match(await text(), /自动更新开着/);
+    await waitText(/有新版本 0\.9\.2/, "有新版本");
+    assert.equal(await tab.eval(`document.querySelector("[role=switch]").getAttribute("aria-checked")`), "true");
+    assert.equal(await tab.eval(`document.querySelector(".pub-more").open`), false, "详情默认收起");
     assert.doesNotMatch(await text(), /通用文案按字段覆盖/, "更新内容默认收起");
     await click("[data-notes]");
     await waitText(/0\.9\.2 · 更新内容/, "升级前可查看本版 CHANGELOG");
@@ -387,7 +388,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await shot("system-devices.png");
     await click("[data-updnow]");
     await waitText(/等抖音「出海合规」这条发完就更新/, "ACC-update-09 等发布完成");
-    await waitText(/还在更新，好了这里会自己变/, "ACC-sysfix-02 版本行显示持续等待");
+    await waitText(/更新已排上/, "版本行显示排队");
     assert.equal(await tab.eval(`document.querySelector("[data-updnow]")`), null);
     await tab.goto(`${base}/system?r=4#tab=devices&pollms=200`);
     await waitText(/更新已排上/, "ACC-update-09 刷新后仍在排队");
@@ -395,10 +396,12 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     script.updateWaiting = null;
     script.updating = 1;
     await waitText(/正在更新…/, "正在更新…");
+    await waitText(/还在更新，好了这里会自己变/, "ACC-sysfix-02 持续等待");
     await shot("system-updating.png");
     script.lastUpdate = { at: Date.now(), version: "0.9.2", display: "0.9.2+bbbbbbb", to: "b".repeat(40) };
     script.updated = true;
-    await waitText(/已更新到 0\.9\.2\+bbbbbbb/, "ACC-sysfix-02 显示更新结果", 20e3);
+    await waitText(/已更新到 0\.9\.2/, "ACC-sysfix-02 显示更新结果", 20e3);
+    assert.doesNotMatch(await text(), /bbbbbbb|aaaaaaa/, "ACC-layout-08 不写提交号");
     assert.match(await text(), /已是最新/);
     assert.ok(script.seen.some((s) => s.cmd === "update"));
     // 更新内容默认收起，点了才展开

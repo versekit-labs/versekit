@@ -152,7 +152,7 @@ async function openSystem({
   };
 }
 
-test("ACC-layout-07：账号分段没有账号组表格、不显示别的组、Hifabu 账号搬到设备分段", async () => {
+test("ACC-layout-07：账号分段没有账号组表格、不显示别的组、Hifabu 账号搬到「这台发布机」", async () => {
   const ui = await openSystem({
     accounts: [
       { id: "a_bili", platform: "bilibili", display_name: "AssureLane", state: "ok", displayState: "ok", groupId: "g1" },
@@ -167,7 +167,7 @@ test("ACC-layout-07：账号分段没有账号组表格、不显示别的组、H
   assert.doesNotMatch(ui.html, /Hifabu 账号/, "Hifabu 账号已搬离账号分段");
 
   await ui.click({ tab: "devices" });
-  assert.match(ui.html, /Hifabu 账号/, "Hifabu 账号在设备分段可用");
+  assert.match(ui.html, /<dt>登录的账号<\/dt><dd><span>demo@example\.com[\s\S]*退出这台/, "Hifabu 账号在「这台发布机」的详情里");
 });
 
 test("ACC-layout-07：正常账号行不带状态标签和颜色；要重新登录的有红字和主按钮「重新登录」", async () => {
