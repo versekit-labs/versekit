@@ -49,6 +49,7 @@
   const state = { work: null, cutId: params.get("cut"), retryId: null, opened: new Set(), ver: new Map() };
   const panel = window.VKPanel(state);
   const { esc, pfBadge, pfName, when, fmt, ratioText, ratioCls, cutHasPending, fallback, confirmPanel, cutSteps, canDrop, draftText, draftsOf, legacyDouyinDraft, resultUnconfirmed, reviewMessage, reviewText, forcedPrivate, needsAttention, dropMessage, openPublished } = panel;
+  const { studioLabel, studioHome, studioVideo, markPublic } = panel;
 
   const PUBLISHED = new Set(["published", "published_limited"]);
   const hasEdit = (p) => PUBLISHED.has(p.state) && Boolean(p.pendingEdit);
@@ -142,7 +143,7 @@
     const covered = p.coveredBy;
     const asking = state.retryId === p.id;
     const manual = p.state === "notify_pending";
-    const summary = locked ? `已发出，但被锁成了私享${acked ? "（你已经知道了）" : ""}`
+    const summary = locked ? (acked ? "已标为改好" : "已发出，但被锁成了私享")
       : covered ? "这支没发出去。" : manual && !p.error ? "需要你手动处理" : "没有发出去";
     const detail = covered ? `这个作品的${name}已经用「${covered.cutTitle}」${PUBLISHED.has(covered.state) ? "发了" : "安排发布了"}。`
       : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
@@ -150,7 +151,7 @@
     const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
     const retry = `<button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
     const buttons = acked ? "" : locked
-      ? history + `<button class="btn" type="button" data-ack="${esc(p.id)}">知道了</button>`
+      ? openPublished(studioVideo(p.url) ?? studioHome, studioLabel) + markPublic(p.id) + history
       : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
     const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
       `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
@@ -291,7 +292,7 @@
     if (d.more) { state.opened.has(d.more) ? state.opened.delete(d.more) : state.opened.add(d.more); render(); return; }
     if (d.ver) { const [cutId, versionId] = d.ver.split(":"); state.ver.set(cutId, versionId); render(); return; }
     if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
-    if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
+    if (d.ack) { act(() => VK.ackPublish(d.ack), "已标为改好"); return; }
     const cut = state.work.cuts.find((c) => c.id === state.cutId);
     if (d.retryCancel || d.retryAgain) {
       state.retryId = null;

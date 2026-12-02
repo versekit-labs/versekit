@@ -15,15 +15,16 @@ async function openPage(page, routes, hash = "", {
   history = { state: null, replaceState(state) { this.state = state; } },
 } = {}) {
   const requests = [];
-  const toasts = [];
   const observers = [];
   const pageEvents = {};
   const documentEvents = {};
   const elements = new Map();
+  const toasts = [];
   let html = "";
   const element = (selector) => {
     if (!elements.has(selector)) {
-      const tag = html.match(new RegExp(`<[^>]+ ${selector.slice(1, -1)}(?:[ >])[^>]*>`))?.[0] ?? "";
+      const attr = /^\[([^\[\]]+)\]$/.exec(selector)?.[1];
+      const tag = attr ? html.match(new RegExp(`<[^>]+ ${attr}(?:[ >])[^>]*>`))?.[0] ?? "" : "";
       elements.set(selector, {
         innerHTML: "", textContent: "", dataset: {},
         disabled: / disabled(?:\s|>)/.test(tag), hidden: / hidden(?:\s|>)/.test(tag),
@@ -85,7 +86,7 @@ async function openPage(page, routes, hash = "", {
     },
   });
   for (const file of ["api.js", "shell.js", "panel.js"]) vm.runInContext(source(file), context);
-  window.VKShell.toast = (message) => { toasts.push(message); };
+  window.VKShell.toast = (message) => toasts.push(message);
   window.VKShell.refreshHealth = () => {};
   const ready = vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], context);
   if (!deferReady) await ready;
@@ -95,6 +96,11 @@ async function openPage(page, routes, hash = "", {
   const edit = (dataset) => {
     for (const listen of documentEvents.click) {
       listen({ target: { closest: (selector) => selector === "[data-ed]" ? { dataset } : null } });
+    }
+  };
+  const scheduleNext = (id) => {
+    for (const listen of documentEvents.click) {
+      listen({ target: { closest: (selector) => selector === "[data-slot-publish]" ? { dataset: { slotPublish: id } } : null } });
     }
   };
   const input = (dataset, value) => {
@@ -107,7 +113,7 @@ async function openPage(page, routes, hash = "", {
     streams[0].onmessage({ data: JSON.stringify({ build: { commit }, publishes, status }) });
     await settle();
   };
-  return { main, click, edit, input, element, requests, toasts, history, ready, domReady, frame, reloads: () => reloads };
+  return { main, click, edit, scheduleNext, input, element, requests, toasts, history, ready, domReady, frame, reloads: () => reloads };
 }
 
 function workFixture() {
@@ -122,6 +128,53 @@ function workFixture() {
     "/api/works": () => ({ works: [] }),
   } };
 }
+
+test("ACC-flowfix-02：改已确认稿的时间才在底栏写新时间", async () => {
+  const { routes, cut } = workFixture();
+  const [draft] = cut.publishes;
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 20, 30);
+  const date = [next.getFullYear(), next.getMonth() + 1, next.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+  Object.assign(draft, { state: "queued", scheduledAt: next.getTime() - 3600e3 });
+  const ui = await openPage("work", routes);
+  ui.edit({ ed: "start" });
+  await settle();
+
+  ui.input({ edf: "c", f: "body" }, "换正文");
+  assert.match(ui.element("[data-efoot]").innerHTML, /改了 1 处/);
+  assert.doesNotMatch(ui.element("[data-efoot]").innerHTML, /原来的时间|改到|还要你确认/);
+
+  ui.input({ edf: "c", f: "body" }, "原正文");
+  ui.edit({ ed: "open", arg: draft.id });
+  ui.input({ edf: "at", id: draft.id }, `${date}T20:30`);
+  assert.match(ui.element("[data-efoot]").innerHTML, /改了 1 处。B站改到明天 20:30，不用再确认。/);
+  assert.doesNotMatch(ui.element("[data-efoot]").innerHTML, /原来的时间/);
+
+  ui.input({ edf: "at", id: draft.id }, `${date}T19:30`);
+  assert.match(ui.element("[data-efoot]").innerHTML, /还没有改动/);
+});
+
+test("ACC-flowfix-03：按这个时间发只送单条确认请求，并展示实际排上的时间", async () => {
+  const { routes, cut } = workFixture();
+  const [draft] = cut.publishes;
+  draft.nowBlock = { reason: "先前建议的时间已过", nextAt: clock() - 60e3 };
+  const now = new Date();
+  const at = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 20, 30).getTime();
+  routes["POST /api/publishes/approve"] = () => {
+    Object.assign(draft, { state: "queued", scheduledAt: at, nowBlock: undefined });
+    return { approved: [{ publishId: draft.id, scheduledAt: at }] };
+  };
+  const ui = await openPage("work", routes);
+  assert.match(ui.main.innerHTML, /data-slot-publish="p1">按这个时间发/);
+
+  ui.scheduleNext(draft.id);
+  await settle();
+  assert.deepEqual(ui.requests.filter((request) => request.method === "POST"), [
+    { method: "POST", path: "/api/publishes/approve", args: { publishId: draft.id, when: "next_available" } },
+  ]);
+  assert.equal(ui.toasts.at(-1), "已排到 明天 20:30");
+  assert.doesNotMatch(ui.main.innerHTML, /按这个时间发/);
+});
 
 test("ACC-silent-01 不同字段冲突自动合并，只重试本次改过的字段", async () => {
   const { routes, cut } = workFixture();
