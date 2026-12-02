@@ -30,7 +30,9 @@ import {
   cardKindOf,
 } from "./cards.mjs";
 import { getPublishRow } from "./publish-flow.mjs";
-import { approvalLink } from "./approval.mjs";
+import { approvalPath, baseUrl } from "./approval.mjs";
+import { readConfig } from "./config.mjs";
+import { readEnv } from "./env.mjs";
 import { getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
 import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, confirmationBlockers, blockedSentences } from "./store.mjs";
 
@@ -55,9 +57,23 @@ function eventCardContext(event, { includeRemoved = false } = {}) {
   return { publish, account };
 }
 
+const isLoopbackHost = (host) => /^(?:localhost\.?|127(?:\.\d+){3}|\[?::1\]?|\[::ffff:7f[\da-f]{2}:[\da-f]+\])$/i.test(host);
+
+function mobileApprovalUrl(publishId) {
+  const { server } = readConfig();
+  const publicUrl = readEnv("HIFABU_PUBLIC_URL") ?? server?.public_url;
+  if (publicUrl == null && (!server?.host || isLoopbackHost(server.host))) return null;
+
+  const url = URL.parse(publicUrl ?? baseUrl());
+  if (!url || !["http:", "https:"].includes(url.protocol) || isLoopbackHost(url.hostname) || url.hostname === "0.0.0.0" || url.hostname === "[::]") return null;
+
+  url.pathname = url.pathname.replace(/\/+$/, "") + approvalPath(publishId);
+  return url.href;
+}
+
 function renderEventCard(event, context, options) {
   const { publish } = context;
-  const approvalUrl = publish && ["publish.failed", "publish.needs_human"].includes(event.type) ? approvalLink(publish.id) : null;
+  const approvalUrl = publish && ["publish.failed", "publish.needs_human"].includes(event.type) ? mobileApprovalUrl(publish.id) : null;
   return buildEventCard(event, { ...context, ...options, approvalUrl });
 }
 

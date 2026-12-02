@@ -3,7 +3,8 @@
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
@@ -16,6 +17,8 @@ const { createRunner } = await import("../src/runner.mjs");
 const { buildEventCard, resultCard, cardActions, cardButtonCount } = await import("../src/cards.mjs");
 const { deliverPending, executeAction, handleCardEvent } = await import("../src/notify.mjs");
 const { addAccount, addGroup, getAccount, renameAccount } = await import("../src/store.mjs");
+const { verifyApproval } = await import("../src/approval.mjs");
+const { readConfig, writeConfig } = await import("../src/config.mjs");
 
 const db = () => core.open();
 let n = 0;
@@ -158,6 +161,70 @@ test("ACC-card-09 重抓取到新快照后，在原卡更新数字", async () =>
 });
 
 // ---------------------------------------------------------------- 投递
+
+test("ACC-card-10 发布失败和需要处理卡只带手机能访问的审批链接", async (t) => {
+  const config = readConfig();
+  const publicUrl = process.env.HIFABU_PUBLIC_URL;
+  const legacyUrl = process.env.VK_PUBLIC_URL;
+  const lanIp = "192.168.1.20";
+  let hasLan = true;
+  t.mock.method(os, "networkInterfaces", () => hasLan ? { en0: [{ family: "IPv4", internal: false, address: lanIp }] } : {});
+  syncBuiltinESMExports();
+  delete process.env.VK_PUBLIC_URL;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    writeConfig(config);
+    if (publicUrl === undefined) delete process.env.HIFABU_PUBLIC_URL;
+    else process.env.HIFABU_PUBLIC_URL = publicUrl;
+    if (legacyUrl !== undefined) process.env.VK_PUBLIC_URL = legacyUrl;
+  });
+
+  const scenarios = [
+    { name: "默认配置", server: { host: "127.0.0.1" } },
+    { name: "未配置监听地址" },
+    { name: "环境变量的公网地址优先", env: "https://env.example.test/", server: { host: "127.0.0.1", public_url: "https://config.example.test" }, origin: "https://env.example.test" },
+    { name: "配置文件的公网地址", server: { host: "127.0.0.1", public_url: "https://config.example.test" }, origin: "https://config.example.test" },
+    { name: "监听局域网", server: { host: "0.0.0.0", port: 9876 }, origin: `http://${lanIp}:9876` },
+    { name: "没有可用的局域网地址", server: { host: "0.0.0.0" }, noLan: true },
+    { name: "监听 localhost", server: { host: "localhost" } },
+    { name: "公网地址实际指向 localhost", server: { public_url: "http://localhost:8787" } },
+    { name: "公网地址实际指向 127.0.0.1", env: "http://127.0.0.1:8787" },
+    { name: "公网地址不是 HTTP", env: "file:///a" },
+  ];
+
+  for (const { name, server, env, origin, noLan } of scenarios) {
+    await t.test(name, async () => {
+      hasLan = !noLan;
+      writeConfig({ server });
+      if (env === undefined) delete process.env.HIFABU_PUBLIC_URL;
+      else process.env.HIFABU_PUBLIC_URL = env;
+
+      const { publishId } = seed();
+      core.emit({ type: "publish.needs_human", publishId });
+      const channel = fakeChannel();
+      const binding = { external_user_id: "ou_1" };
+      assert.equal((await deliverPending({ channel, binding })).sent, 2);
+      for (const { card } of channel.sent) {
+        const actions = card.elements.find((e) => e.tag === "action").actions;
+        const linkButtons = actions.filter((a) => a.url || a.text.content === "手机打开");
+        assert.doesNotMatch(JSON.stringify(card), /127\.0\.0\.1|localhost/i);
+        assert.equal(linkButtons.length, origin ? 1 : 0);
+        assert.ok(actions.some((a) => a.value?.cmd === "publish.retry"));
+        if (origin) {
+          assert.equal(linkButtons[0].text.content, "手机打开");
+          const url = new URL(linkButtons[0].url);
+          assert.equal(url.origin, origin);
+          assert.match(url.pathname, /^\/a\/[^/]+$/);
+          assert.equal(verifyApproval(url.pathname.slice(3)).p, publishId);
+        }
+      }
+      const failed = channel.sent.find(({ card }) => card.header.title.content.endsWith("发布失败"));
+      assert.match(failed.card.elements[0].text.content, /可以直接点重试。/);
+      assert.doesNotMatch(failed.card.elements[0].text.content, /在手机上重试|到电脑上看现场/);
+    });
+  }
+});
 
 test("ACC-acctname-06：登录失效事件投递时用当前账号名，旧事件载荷只有内部 handle 也能显示", async () => {
   const group = addGroup({ name: "卡片账号组" });
