@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+const publicDir = new URL("../public/", import.meta.url);
+const source = (name) => readFileSync(new URL(name, publicDir), "utf8");
+const apiSource = source("api.js");
+const connectionError = { message: "连不上发布机，可能正在重启" };
+
+function loadApi(fetch) {
+  const window = {};
+  const context = vm.createContext({ window, fetch });
+  vm.runInContext(apiSource, context);
+  return { api: window.VK, context };
+}
+
+test("ACC-words-04 断网和网关报错统一文案，写操作只发送一次", async () => {
+  const failures = [
+    () => { throw new TypeError("Failed to fetch"); },
+    () => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError("connection closed")); },
+    })),
+    () => new Response("<h1>Bad Gateway</h1>", { status: 502 }),
+    () => Response.json({ error: { message: "Service Unavailable" } }, { status: 503 }),
+    () => new Response(null, { status: 504 }),
+  ];
+  for (const fail of failures) {
+    let requests = 0;
+    const { api } = loadApi(async () => { requests++; return fail(); });
+    await assert.rejects(api.request("/api/accounts/a1/logout", { method: "POST", body: { accountId: "a1" } }), connectionError);
+    assert.equal(requests, 1);
+  }
+});
+
+test("ACC-words-04 其他请求错误用人话，保留页面需要的结构化细节", async () => {
+  const error = { message: "排期撞车", code: "E_SCHEDULE_CONFLICT", suggestedAt: 123, publishId: "p1", problems: [] };
+  const { api } = loadApi(async () => Response.json({ ok: false, error }, { status: 409 }));
+  await assert.rejects(api.request("/api/schedule"), error);
+
+  const responses = [
+    new Response("Not Found", { status: 404 }),
+    Response.json({ ok: false, error: { message: "上次请求返回 HTTP 500" } }),
+    Response.json({ ok: false, error: { message: "TypeError: Failed to fetch" } }),
+  ];
+  for (const response of responses) {
+    const { api } = loadApi(async () => response);
+    await assert.rejects(api.request("/api/today"), { message: "请求没成功，请再试一次" });
+  }
+});
+
+test("ACC-words-04 请求恢复后，ACC-live-03 继续读取数据", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let reads = 0;
+  const { api, context } = loadApi(async () => {
+    reads++;
+    if (reads === 1) throw new TypeError("Failed to fetch");
+    if (reads === 2) return new Response(null, { status: 503 });
+    return Response.json({ awaiting: [] });
+  });
+  Object.assign(context, { document: { readyState: "loading", addEventListener() {} }, Date, setTimeout });
+  vm.runInContext(source("shell.js"), context);
+
+  const retries = [];
+  const loaded = context.window.VKShell.retryRead(api.today, (waitingLong) => retries.push(waitingLong));
+  const settle = () => new Promise(setImmediate);
+  await settle();
+  assert.deepEqual(retries, [false]);
+  t.mock.timers.tick(4999);
+  assert.equal(reads, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(reads, 2);
+  assert.deepEqual(retries, [false, false]);
+  t.mock.timers.tick(5000);
+  assert.deepEqual(await loaded, { awaiting: [] });
+  assert.equal(reads, 3);
+});
+
+test("ACC-words-04 页面源码没有原始请求错误提示", () => {
+  for (const name of readdirSync(publicDir).filter((entry) => /\.(html|js)$/.test(entry))) {
+    assert.doesNotMatch(source(name), /\bHTTP\s+(?:\d+|\$\{)|\bFailed to fetch\b/i, name);
+  }
+});
