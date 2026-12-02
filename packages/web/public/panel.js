@@ -64,7 +64,12 @@ window.VKPanel = function createPanel(state) {
     document.addEventListener("error", (e) => {
       const t = e.target;
       if (t?.matches?.("img[data-cover-try]")) toFrame(t);
-      else if (t?.matches?.("video[data-cover]")) {
+      else if (t?.matches?.("video[data-cut-thumb]")) {
+        if (t.closest(".cut-th")) { t.remove(); return; }
+        const img = document.createElement("img");
+        img.className = "cut-img"; img.alt = ""; img.src = BLANK;
+        t.replaceWith(img);
+      } else if (t?.matches?.("video[data-cover]")) {
         const img = document.createElement("img");
         img.className = t.className; img.width = t.width; img.height = t.height; img.alt = "";
         img.dataset.coverImg = t.dataset.cover; img.src = t.currentSrc.split("#")[0] || t.src.split("#")[0];
@@ -74,11 +79,25 @@ window.VKPanel = function createPanel(state) {
         t.src = BLANK;
       }
     }, true);
-    // 成片视频读到元数据后：标题旁写时长，竖版的视频框高 360（ACC-v3-fid-06）。
+    // 成片视频读到元数据后：标题旁写时长，竖版的视频框高 360（ACC-v3-fid-06）；作品页成片条也同步时长和横竖比例。
     document.addEventListener("loadedmetadata", (e) => {
       const v = e.target;
+      if (v?.matches?.("video[data-cut-thumb]")) {
+        const box = v.closest(".cut-th");
+        if (box && v.videoWidth && v.videoHeight) {
+          box.classList.toggle("v", v.videoHeight > v.videoWidth);
+          box.classList.toggle("h", v.videoWidth >= v.videoHeight);
+        }
+        if (Number.isFinite(v.duration)) {
+          const sec = Math.round(v.duration);
+          const text = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+          const dur = document.querySelector(`[data-cut-dur="${CSS.escape(v.dataset.cutThumb)}"]`);
+          if (dur) dur.textContent = text;
+        }
+        return;
+      }
       if (!v?.matches?.("video[data-media]")) return;
-      const box = v.closest(".cp");
+      const box = v.closest(".cp, .viewer");
       if (!box) return;
       if (v.videoHeight > v.videoWidth) box.classList.add("vert");
       const rt = box.querySelector("[data-cover-ratio]");
@@ -418,18 +437,23 @@ window.VKPanel = function createPanel(state) {
   const reviews = new Map();
   const reviewButton = (action, label, className = "btn") => `<button class="${className}" type="button" data-review-action="${action}">${label}</button>`;
 
-  function reviewActions(p) {
+  function reviewActions(p, { compact = false } = {}) {
     const id = p.id ?? p.publishId;
     const review = reviews.get(id);
     const cancel = reviewButton("cancel", "算了", "link");
+    const cls = compact ? "btn sm" : "btn";
     let content;
     if (review?.stage === "confirm") {
       content = `<form data-review-form style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label>作品链接（选填） <input type="text" inputmode="url" name="url" value="${esc(review.url ?? "")}"></label>` +
-        `<button class="btn" type="submit">记为已发出</button>${cancel}</form>`;
+        `<button class="${cls}" type="submit">记为已发出</button>${cancel}</form>`;
     } else if (review?.stage === "checking") {
       content = '<div role="status">正在核对发布结果…</div>';
     } else if (review?.stage === "retry") {
-      content = `<div role="status">${esc(review.message)}</div>${reviewButton("resend", "重发")}${cancel}`;
+      content = `<div role="status">${esc(review.message)}</div>${reviewButton("resend", "重发", cls)}${cancel}`;
+    } else if (compact) {
+      content = reviewButton("confirm", "已经发出去了", cls) + reviewButton("retry", "没发出去，重发", cls) +
+        `<details class="more-menu"><summary class="more" aria-label="更多：不发了">⋯</summary>` +
+        `<div class="more-pop"><button class="more-item" type="button" data-review-action="drop">不发了</button></div></details>`;
     } else {
       content = reviewButton("confirm", "已经发出去了") + reviewButton("retry", "没发出去，重发") + reviewButton("drop", "不发了");
     }
@@ -933,11 +957,13 @@ window.VKPanel = function createPanel(state) {
     const ed = state.ed;
     const d = el.dataset;
     const redraw = () => ctx?.render();
+    const cutForArg = (cur, arg) => (arg && cur?.work?.cuts?.find((c) => c.publishes?.some((p) => p.id === arg))) || cur?.cut || null;
     if (d.ed === "start") {
       const cur = ctx?.current();
-      if (!cur?.cut) return;
-      if (state.ed && dirtyCount(state.ed) && state.ed.cutId !== cur.cut.id) return void guard();
-      startEdit(cur.work, cur.cut, d.arg || null);
+      const targetCut = cutForArg(cur, d.arg);
+      if (!targetCut) return;
+      if (state.ed && dirtyCount(state.ed) && state.ed.cutId !== targetCut.id) return void guard();
+      startEdit(cur.work, targetCut, d.arg || null);
       redraw();
       document.querySelector(d.arg ? `[data-ed="open"][data-arg="${CSS.escape(d.arg)}"]` : '[data-edf="c"][data-f="title"]')?.focus();
       return;
@@ -950,10 +976,11 @@ window.VKPanel = function createPanel(state) {
         return;
       }
       const cur = ctx?.current();
-      if (!cur?.cut) return;
-      if (state.ed && dirtyCount(state.ed) && state.ed.cutId !== cur.cut.id) return void guard();
+      const targetCut = cutForArg(cur, d.arg);
+      if (!targetCut) return;
+      if (state.ed && dirtyCount(state.ed) && state.ed.cutId !== targetCut.id) return void guard();
       const fixLink = d.ed === "fix-link";
-      startEdit(cur.work, cur.cut, d.arg, fixLink);
+      startEdit(cur.work, targetCut, d.arg, fixLink);
       const e2 = state.ed;
       const entry = e2?.pubs.get(d.arg);
       if (entry && entry.own[f] == null) {
@@ -965,10 +992,11 @@ window.VKPanel = function createPanel(state) {
       return;
     }
     if (d.ed === "confirm") {
-      const cur = ctx?.current();
-      if (!cur?.cut) return;
       // 两个按钮各自就是一次确认：「现在发」立刻开始，「按时间发」按各行的时间（ACC-confirm-fb-07）。
       const mode = d.arg === "now" ? "now" : "scheduled";
+      if (ctx?.confirm) { ctx.confirm(mode); return; }
+      const cur = ctx?.current();
+      if (!cur?.cut) return;
       ctx.act(async () => {
         const res = await VK.approveCut(cur.cut.id, mode);
         const held = res.held ?? [];
@@ -1095,6 +1123,14 @@ window.VKPanel = function createPanel(state) {
   bindEdit();
   bindReview();
 
+  // 两个按钮各自就是一次确认，与作品页顶部确认条共用（ACC-confirm-fb-07 / ACC-v3-fid-05）。
+  const confirmButtons = ({ count, disabled = false, skipAttrs = "", skipLabel = "先不发", scheduledClass = "btn" }) => {
+    const nowText = count === 1 ? "现在发" : `现在发这 ${count} 条`;
+    return `<button class="link" type="button" ${skipAttrs}>${esc(skipLabel)}</button>` +
+      `<button class="${scheduledClass}" type="button" data-ed="confirm" data-arg="scheduled"${disabled ? " disabled" : ""}>按时间发</button>` +
+      `<button class="btn pri lg" type="button" data-ed="confirm" data-arg="now"${disabled ? " disabled" : ""}>${nowText}</button>`;
+  };
+
   function confirmPanel(work, cut) {
     if (!cut) return "";
     if (edOf(cut.id)) return editHtml(work, cut);
@@ -1162,12 +1198,9 @@ window.VKPanel = function createPanel(state) {
     const repeated = [...new Set(pending(cut).filter((p) => duplicateNotes(p).length).map((p) => pfName(p.platform)))];
     const repeats = repeated.length ? `<span class="hint" role="status">${repeated.map((name) => `${esc(name)}会发两条同一个作品`).join("。")}</span>` : "";
     // 底栏：这支先不发（链接）、按时间发（次按钮）、现在发这 N 条（主按钮）。一条时不带条数（ACC-confirm-fb-07）。
-    const nowText = batch.length === 1 ? "现在发" : `现在发这 ${batch.length} 条`;
     const foot = (batch.length || blockedBatchOf(cut).length)
       ? `<div class="cfoot">${heldNote ? `<span class="hint pbk-note" role="status">${esc(heldNote)}</span>` : ""}${repeats}<span class="hint">${stopNote ? esc(stopNote) : "「现在发」确认后马上开始发；「按时间发」确认之后才排进发布，没确认的到时间也不会发。"}</span>` +
-        `<button class="link" type="button" data-skip="${esc(cut.id)}">${one ? "先不发" : "这支先不发"}</button>` +
-        `<button class="btn" type="button" data-ed="confirm" data-arg="scheduled"${batch.length ? "" : " disabled"}>按时间发</button>` +
-        `<button class="btn pri lg" type="button" data-ed="confirm" data-arg="now"${batch.length ? "" : " disabled"}>${nowText}</button></div>`
+        `${confirmButtons({ count: batch.length, disabled: !batch.length, skipAttrs: `data-skip="${esc(cut.id)}"`, skipLabel: one ? "先不发" : "这支先不发" })}</div>`
       : allSkipped
         ? `<div class="cfoot"><div class="done-note">这支先不发。以后可以在作品里再确认。</div></div>`
         : confirmed
@@ -1435,10 +1468,13 @@ window.VKPanel = function createPanel(state) {
   }
 
   return {
-    bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
+    bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), pausedOf, guard, startEdit,
     actionContent, actionBlocked, setActionBusy,
-    esc, BLANK, cover, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps,
+    esc, BLANK, cover, ORDER, orderOf, PER_ITEM, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
+    pending, batchOf, blockedBatchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote,
+    resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
+    blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
+    nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, duplicateNotes, duplicateHint,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
     reloginText, reloginLink,
   };

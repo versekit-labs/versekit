@@ -147,10 +147,16 @@ function resolveMediaPath(versionId, { cover = false, publishId = null, slot = n
     if (publishId) return publishCoverFile(publishId, slot);
     if (typeof versionId !== "string" || !versionId.trim()) return null;
     const row = open().prepare("SELECT asset_path, meta_json FROM cut_version WHERE id = ?").get(versionId);
-    // 入库封面（ACC-v3-fid-10）：只认库里这个版本 meta.cover 指向的文件，URL 不带任何路径。
+    // 入库封面（ACC-v3-fid-10 / ACC-layout-03）：只认库里这个版本 meta.cover / meta.covers 指向的文件，URL 不带任何路径。
     let c = null;
     if (cover) {
-      try { c = JSON.parse(row?.meta_json ?? "null")?.cover; } catch { c = null; }
+      let meta = null;
+      try { meta = JSON.parse(row?.meta_json ?? "null"); } catch { meta = null; }
+      if (slot) {
+        const bySlot = meta?.covers && typeof meta.covers === "object" && Object.hasOwn(meta.covers, slot) ? meta.covers[slot] : null;
+        return typeof bySlot === "string" && bySlot ? bySlot : null;
+      }
+      c = meta?.cover;
       if (typeof c === "string" && c) return c;
     }
     const asset = row?.asset_path ?? null;
@@ -570,7 +576,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       } catch {
         versionId = "";
       }
-      return serveMedia(req, res, { versionId, cover: url.searchParams.get("cover") === "1" });
+      return serveMedia(req, res, { versionId, cover: url.searchParams.get("cover") === "1", slot: url.searchParams.get("slot") });
     }
 
     // 浏览器打开的是本地控制台；/api/* 之外只有静态页。

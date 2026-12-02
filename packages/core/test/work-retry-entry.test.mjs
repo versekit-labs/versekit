@@ -60,8 +60,9 @@ test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过�
     }],
   };
   const { main } = await renderWork(work);
-  assert.match(main.innerHTML, /class="st pub">都发完了/);
-  assert.match(main.innerHTML, /<h2>经过<\/h2>[\s\S]*B站 已发布[\s\S]*<span class="">B站 封面没设上：封面文件不存在<\/span>/);
+  assert.match(main.innerHTML, /都发完了/);
+  assert.doesNotMatch(main.innerHTML, /class="st pub"/);
+  assert.match(main.innerHTML, /<summary>看经过<\/summary>[\s\S]*B站 已发布[\s\S]*<span class="">B站 封面没设上：封面文件不存在<\/span>/);
   assert.doesNotMatch(main.innerHTML, /class="note bad"|没发出去|再试一次/);
 });
 
@@ -95,7 +96,7 @@ test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个�
   });
   assert.match(main.innerHTML, /3 条要你核对/);
   for (const { id } of publishes) {
-    assert.match(main.innerHTML, new RegExp(`可能已经发出去了，结果没确认到</p><div data-review-id="${id}"[^>]*>[^]*?已经发出去了[^]*?没发出去，重发[^]*?不发了`));
+    assert.match(main.innerHTML, new RegExp(`可能已经发出去了，结果没确认到<\/span><div class="acts"><div data-review-id="${id}"[^>]*>[^]*?已经发出去了[^]*?没发出去，重发[^]*?不发了`));
   }
   assert.doesNotMatch(main.innerHTML, /没有发出去|再试一次|0 条等你确认/);
   await reviewClick(matched.id, "retry");
@@ -138,7 +139,7 @@ test("ACC-unconfirmed-05 只给排队中的稿撤回按钮，正在发的稿保�
   const { main, withdraw, toasts } = await renderWork({ id: "w", title: "作品", cuts: [{ id: "c", title: "成片", publishes: [queued, ...running] }] }, {
     async dropPublish(id) { assert.equal(id, queued.id); queued.state = "canceled"; },
   });
-  assert.match(main.innerHTML, /改<\/button> <button[^>]*data-withdraw="queued">不发了/);
+  assert.match(main.innerHTML, /改<\/button><details class="more-menu">[^]*?data-withdraw="queued">不发了/);
   assert.equal((main.innerHTML.match(/正在发，停不下来了/g) ?? []).length, 2);
   assert.equal((main.innerHTML.match(/data-withdraw=/g) ?? []).length, 1);
   await withdraw(queued.id);
@@ -221,19 +222,17 @@ test("ACC-problems-12/15 和 ACC-xhs-confirm-03 小红书在普通行中计数�
   const other = { id: "bili", platform: "bilibili", state: "pending_confirm", title: "第二条" };
   const sibling = { ...xhs, id: "short-xhs", notes: [{ code: "duplicate_pending", message: "这个作品的小红书在「长片」里也有一条" }] };
   const tiktok = { id: "tt", platform: "tiktok-api", state: "pending_confirm", title: "官方接口" };
-  const { main, click } = await renderWork({
+  const { main } = await renderWork({
     id: "w", title: "测试作品", createdAt: Date.now(), status: { key: "awaiting_confirm" },
     cuts: [
       { id: "long", title: "长片", versions: [], publishes: [xhs, other, tiktok] },
       { id: "short", title: "短片", versions: [], publishes: [sibling] },
     ],
   });
-  assert.match(main.innerHTML, /class="prow [^]*改小红书的内容或时间">改<\/button> <button[^>]*data-skip-pub="xhs">不发/);
+  assert.match(main.innerHTML, /class="plat-row"[^>]*data-publish-id="xhs"[^]*改小红书的内容或时间">改<\/button><details class="more-menu">[^]*?data-skip-pub="xhs">不发/);
   assert.match(main.innerHTML, /短片」里也有一条 <button[^>]*>这条不发/);
-  assert.match(main.innerHTML, /小红书会发两条同一个作品/);
-  assert.match(main.innerHTML, /data-arg="now">现在发这 2 条/);
-  assert.match(main.innerHTML, /class="solo tkset"/);
-  click({ cut: "short" });
   assert.match(main.innerHTML, /长片」里也有一条 <button[^>]*>这条不发/);
-  assert.match(main.innerHTML, /data-arg="now">现在发</);
+  assert.match(main.innerHTML, /小红书会发两条同一个作品/);
+  assert.match(main.innerHTML, /data-arg="now">现在发这 3 条/);
+  assert.match(main.innerHTML, /class="solo tkset"/);
 });
