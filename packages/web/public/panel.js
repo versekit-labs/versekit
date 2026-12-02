@@ -209,7 +209,7 @@ window.VKPanel = function createPanel(state) {
       const href = `/work?id=${encodeURIComponent(by.workId)}${by.cutId ? `&cut=${encodeURIComponent(by.cutId)}` : ""}`;
       text = text.replace(esc(by.label), `<a class="link" href="${esc(href)}">${esc(by.label)}</a>`);
     }
-    const act = b.nextAt != null ? ` <button class="link" type="button" data-slot-at="${esc(b.nextAt)}" data-pub="${esc(p.id)}">按这个时间发</button>` : "";
+    const act = b.nextAt != null ? ` <button class="link" type="button" data-slot-publish="${esc(p.id)}">按这个时间发</button>` : "";
     return `<span class="why">${b.immediate === false ? "不能按这个时间发" : "现在发不了"}：${text}</span>${act}`;
   };
 
@@ -230,6 +230,25 @@ window.VKPanel = function createPanel(state) {
   const dropMessage = (p, cutTitle) => `已不发：${pfName(p.platform)} · ${cutTitle}。记录留在作品页`;
   const openPublished = (url, label = "打开这条") => /^https?:\/\//i.test(url ?? "")
     ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : "";
+  const studioLabel = "去 YouTube Studio 改成公开";
+  const studioHome = "https://studio.youtube.com";
+  function studioVideo(url) {
+    if (!url) return null;
+    try {
+      const video = new URL(url);
+      if (!["https:", "http:"].includes(video.protocol)) return null;
+      const [, route, id] = video.pathname.split("/");
+      let videoId;
+      if (video.hostname === "youtu.be") videoId = route;
+      else if (["www.youtube.com", "youtube.com", "m.youtube.com"].includes(video.hostname)) {
+        videoId = route === "watch" ? video.searchParams.get("v") : route === "shorts" ? id : null;
+      } else if (video.origin === studioHome && route === "video") videoId = id;
+      return /^[\w-]+$/.test(videoId ?? "") ? `${studioHome}/video/${videoId}/edit` : null;
+    } catch {
+      return null;
+    }
+  }
+  const markPublic = (id) => `<button class="link" type="button" data-ack="${esc(id)}">我已改成公开</button>`;
   const legacyDouyinDraft = (p) => p.platform === "douyin" && p.state === "draft_pending";
   const legacyDraftNote = "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。";
   const draftsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter((p) => p.state === "draft_pending");
@@ -715,12 +734,23 @@ window.VKPanel = function createPanel(state) {
       b.textContent = v.language + (k ? ` · ${k} 处要处理` : "");
     }
     const n = dirtyCount(ed);
-    const conf = [...ed.pubs.values()].some((d) => d.p.state === "queued");
+    const { platforms, generics } = payloadOf(ed);
+    const timing = [];
+    let needsConfirmation = false;
+    for (const [id, d] of ed.pubs) {
+      const at = platforms[id]?.at;
+      if (d.p.state === "queued" && at != null) timing.push(`${pfName(d.p.platform)}改到${when(at).text}，不用再确认`);
+      if (d.p.state === "pending_confirm" && (platforms[id] ||
+          generics.some((g) => g.vid === d.p.versionId && Object.keys(g.generic).some((field) => d.own[field] == null)))) {
+        needsConfirmation = true;
+      }
+    }
+    const note = timing.map((message) => `${message}。`).join("") + (needsConfirmation ? "待确认的稿保存后还要你确认才会发。" : "");
     const foot = q("[data-efoot]");
     const error = ed.error ? `<p class="err" data-edit-error role="status" style="flex:1 1 100%;overflow-wrap:anywhere">${esc(ed.error)}</p>` : "";
     foot.innerHTML = error + (ed.ask
       ? `<span class="ask">放弃这 ${n} 处改动？</span><button class="btn" type="button" data-ed="keep">接着改</button><button class="btn" type="button" data-ed="drop">放弃改动</button>`
-      : `<span class="hint">${errs.length ? `<span class="err">还有 ${errs.length} 处要先处理。<button class="link" type="button" data-ed="goerr">带我去</button></span>` : n ? `改了 ${n} 处。${conf ? "已确认的仍按原来的时间发。" : "保存后还要你确认才会发。"}` : "还没有改动。"}</span>` +
+      : `<span class="hint">${errs.length ? `<span class="err">还有 ${errs.length} 处要先处理。<button class="link" type="button" data-ed="goerr">带我去</button></span>` : n ? `改了 ${n} 处。${esc(note)}` : "还没有改动。"}</span>` +
         `<button class="link" type="button" data-ed="cancel">取消</button><button class="btn pri lg" type="button" data-ed="save" ${!n || errs.length || ed.saving ? "disabled" : ""}>${ed.saving ? "正在保存…" : "保存改动"}</button>`);
   }
 
@@ -1017,15 +1047,15 @@ window.VKPanel = function createPanel(state) {
       }
       const el = e.target.closest?.("[data-ed]");
       if (el) editClick(el);
-      // 「按这个时间发」：把这一条的时间改成最近能发的，再按时间确认（ACC-confirm-fb-08）。
-      const slot = e.target.closest?.("[data-slot-at]");
+      // 点击时由确认命令重算时段，沿用实际排上的时间报回执（ACC-flowfix-03）。
+      const slot = e.target.closest?.("[data-slot-publish]");
       if (slot && ctx) {
-        const at = Number(slot.dataset.slotAt);
-        const id = slot.dataset.pub;
         ctx.act(async () => {
-          await VK.editPublish(id, { at });
-          await VK.approvePublish(id);
-        }, "已按这个时间确认", { advance: true });
+          const { approved: [item] } = await VK.request("/api/publishes/approve", {
+            method: "POST", body: { publishId: slot.dataset.slotPublish, when: "next_available" },
+          });
+          window.VKShell?.toast(`已排到 ${when(item.scheduledAt).text}`);
+        }, null, { advance: true });
         return;
       }
       // 「补上」：调已有的 plan apply，只建缺的；成功后重新读，这一行变成平台稿行（ACC-confirm-fb-04）。
@@ -1396,6 +1426,6 @@ window.VKPanel = function createPanel(state) {
     actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps,
-    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, coverRatioNote, coverRow, detHtml,
+    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
   };
 };

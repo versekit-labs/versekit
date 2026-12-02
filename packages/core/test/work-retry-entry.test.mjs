@@ -18,7 +18,7 @@ async function renderWork(work, commands = {}, page = "work") {
   const document = { readyState: "loading", getElementById: () => main, querySelector: () => null, documentElement: {},
     addEventListener(type, listener) { (documentListeners[type] ??= []).push(listener); } };
   const location = { search: `?id=${work.id}` };
-  const sandbox = vm.createContext({ window, document, location, URLSearchParams, CSS: { escape: (x) => x }, MutationObserver: class { observe() {} } });
+  const sandbox = vm.createContext({ window, document, location, URL, URLSearchParams, CSS: { escape: (x) => x }, MutationObserver: class { observe() {} } });
   for (const file of ["shell.js", "panel.js"]) vm.runInContext(source(file), sandbox);
   window.VKShell.toast = (msg) => toasts.push(msg);
   await vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], sandbox);
@@ -36,7 +36,7 @@ async function renderWork(work, commands = {}, page = "work") {
     const event = { target: { closest: (selector) => selector.includes("[data-withdraw]") ? { dataset: { withdraw: publishId } } : null } };
     for (const listener of documentListeners.click) await listener(event);
   };
-  return { main, click, reviewClick, submit, withdraw, toasts };
+  return { main, click, reviewClick, submit, withdraw, toasts, window };
 }
 
 test("作品页保留其他待人工处理稿的重试入口", async () => {
@@ -146,10 +146,11 @@ test("ACC-unconfirmed-05 只给排队中的稿撤回按钮，正在发的稿保�
   assert.doesNotMatch(main.innerHTML, /data-withdraw=/);
 });
 
-test("ACC-problems-03/08 已补上的稿就地确认后才再次发布，取消保留结果和经过，私享可标已知", async () => {
+test("ACC-problems-03/08 与 ACC-flowfix-01：已补上的稿重发前要确认，私享稿可打开 Studio 并标为改好", async () => {
   const now = Date.now();
   const failed = { id: "failed", platform: "xiaohongshu", state: "failed", title: "测试标题", coveredBy: { cutTitle: "竖屏", state: "published" } };
-  const locked = { id: "locked", platform: "youtube", state: "published_limited", title: "测试标题", error: { code: "visibility_forced_private" }, publishedAt: now };
+  const locked = { id: "locked", platform: "youtube", state: "published_limited", title: "测试标题", error: { code: "visibility_forced_private" },
+    publishedAt: now, url: "https://www.youtube.com/shorts/AbCdEf123_-" };
   const calls = [];
   const { main, click } = await renderWork({
     id: "w", title: "测试作品", createdAt: now - 3000, status: { key: "done" },
@@ -160,7 +161,9 @@ test("ACC-problems-03/08 已补上的稿就地确认后才再次发布，取消�
     ackPublish: async () => { locked.ackedAt = now; },
   });
   assert.match(main.innerHTML, /note quiet[^]*这支没发出去。[^]*这个作品的小红书已经用「竖屏」发了。[^]*btn pri[^>]*data-drop="failed"/);
-  assert.match(main.innerHTML, /href="#history">看经过<.*data-ack="locked">知道了/);
+  assert.match(main.innerHTML, /href="https:\/\/studio\.youtube\.com\/video\/AbCdEf123_-\/edit"[^>]*>去 YouTube Studio 改成公开<\/a><button[^>]*data-ack="locked">我已改成公开/);
+  assert.match(main.innerHTML, /href="#history">看经过/);
+  assert.doesNotMatch(main.innerHTML, />知道了<\/button>/);
   click({ retry: "failed" });
   assert.deepEqual(calls, []);
   assert.match(main.innerHTML, /小红书上会多一条同一个作品，确定再发吗？/);
@@ -176,8 +179,41 @@ test("ACC-problems-03/08 已补上的稿就地确认后才再次发布，取消�
   assert.match(main.innerHTML, /<td class="sub" colspan="4">不发了<\/td>/);
   click({ ack: "locked" });
   await new Promise(setImmediate);
-  assert.match(main.innerHTML, /被锁成了私享（你已经知道了）/);
+  assert.match(main.innerHTML, /YouTube：已标为改好/);
   assert.doesNotMatch(main.innerHTML, /data-ack="locked"/);
+});
+
+test("ACC-flowfix-01：今天页点击时读取正确的视频链接，标为改好后当前页就地显示", async () => {
+  const locked = { id: "locked", platform: "youtube", state: "published_limited", url: "https://youtu.be/AbCdEf123_-",
+    error: { code: "visibility_forced_private", message: "需要在 YouTube Studio 手动改成公开" } };
+  const work = { id: "w_studio", title: "私享稿", cuts: [
+    { id: "other", publishes: [{ ...locked, id: "different", url: "https://youtu.be/unrelated1" }] },
+    { id: "c_studio", publishes: [locked] },
+  ] };
+  const problem = { publishId: locked.id, workId: work.id, cutId: "c_studio", workTitle: work.title,
+    platform: locked.platform, state: locked.state, error: locked.error };
+  const calls = [];
+  const { main, click, window } = await renderWork(work, {
+    works: async () => ({ works: [] }),
+    today: async () => ({ awaiting: [], problems: locked.ackedAt ? [] : [problem] }),
+    work: async (id) => { calls.push(["work", id]); return { work }; },
+    ackPublish: async (id) => { calls.push(["ack", id]); locked.ackedAt = Date.now(); },
+  }, "today");
+  const tab = { opener: {}, location: { replace: (url) => calls.push(["replace", url]) } };
+  window.open = (url, target) => { calls.push(["open", url, target]); return tab; };
+
+  assert.match(main.innerHTML, /data-open-studio="locked">去 YouTube Studio 改成公开<\/button><button[^>]*data-ack="locked">我已改成公开/);
+  assert.doesNotMatch(main.innerHTML, />知道了<\/button>/);
+  click({ openStudio: locked.id });
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [["open", "about:blank", "_blank"], ["work", work.id], ["replace", "https://studio.youtube.com/video/AbCdEf123_-/edit"]]);
+  assert.equal(tab.opener, null);
+
+  click({ ack: locked.id });
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.at(-1), ["ack", locked.id]);
+  assert.match(main.innerHTML, /YouTube：已标为改好/);
+  assert.doesNotMatch(main.innerHTML, /data-ack="locked"|>要处理<\/h2>/);
 });
 
 test("ACC-problems-12/15 和 ACC-xhs-confirm-03 小红书在普通行中计数，两支成片分别提醒重复", async () => {
