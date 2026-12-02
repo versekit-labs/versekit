@@ -15,17 +15,35 @@
   let snapshot = null;
   let inflight = null;
 
+  const CONNECTION_ERROR = "连不上发布机，可能正在重启";
+
   async function request(path, { method = "GET", body } = {}) {
-    const res = await fetch(path, {
+    const options = {
       method,
       // 标明来自页面：服务端给页面的报错不带命令行提示（ACC-v3-nocli-02）。
       headers: { "x-vk-origin": "web", ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
+    };
+    let res;
+    try {
+      res = await fetch(path, options);
+    } catch (cause) {
+      throw new Error(CONNECTION_ERROR, { cause });
+    }
+    if ([502, 503, 504].includes(res.status)) {
+      // 网关的错误页可能还在传输。收到状态就交给页面处理。
+      void res.body?.cancel().catch(() => {});
+      throw new Error(CONNECTION_ERROR);
+    }
+    const data = await res.json().catch((cause) => {
+      if (cause.name === "SyntaxError") return {};
+      throw new Error(CONNECTION_ERROR, { cause });
     });
-    const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
       // 结构化细节（最近能排的时间、哪条平台稿、超限清单）挂在错误对象上，页面据此在原地说清楚。
-      const err = new Error(data.error?.message ?? `HTTP ${res.status}`);
+      const message = data.error?.message;
+      const technical = /\bHTTP\s+\d+\b|\bfailed\s+to\s+fetch\b/i.test(message);
+      const err = new Error(!message || technical ? "请求没成功，请再试一次" : message);
       for (const k of ["code", "suggestedAt", "publishId", "problems"]) if (data.error?.[k] != null) err[k] = data.error[k];
       throw err;
     }
