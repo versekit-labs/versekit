@@ -931,7 +931,8 @@ function genericCopyOf(metaJson) {
   return { title: d.title ?? vm.title ?? "", body: d.body ?? vm.body ?? vm.description ?? "", tags: textList(d.tags) ?? textList(vm.tags) ?? [] };
 }
 
-const versionCoverUrl = (versionId) => `/media/${versionId}?cover=1`;
+const versionCoverUrl = (versionId, slot = null) =>
+  slot ? `/media/${versionId}?cover=1&slot=${encodeURIComponent(slot)}` : `/media/${versionId}?cover=1`;
 const coverPath = (value) => typeof value === "string" && value.trim() ? resolve(value.trim()) : null;
 
 /** The same metadata layers the adapter receives through resolvePublishCopy. */
@@ -1028,14 +1029,20 @@ function workView(work, coverAdapters, preflightDraft) {
       .prepare("SELECT id, language, asset_path, created_at, meta_json FROM cut_version WHERE cut_id = ? ORDER BY rowid")
       .all(c.id)
       .map((v) => {
-        const cover = asObject(v.meta_json).cover;
+        const versionMeta = asObject(v.meta_json);
+        const cover = versionMeta.cover;
         const size = coverAdapters && readCoverDimensions(cover);
+        // 未生成平台稿的成片也要能看全部比例封面（#685，ACC-layout-03）：只读映射，不落库、不改已有字段。
+        const covers = Object.entries(asObject(versionMeta.covers))
+          .filter(([, p]) => typeof p === "string" && p.trim() && (!coverAdapters || availableCoverFile(coverPath(p))))
+          .map(([slot]) => ({ slot, url: versionCoverUrl(v.id, slot) }));
         return {
           id: v.id,
           language: v.language,
           asset: v.asset_path,
           generic: genericCopyOf(v.meta_json),
           ...(typeof cover === "string" && cover ? { cover: versionCoverUrl(v.id) } : {}),
+          ...(covers.length ? { covers } : {}),
           ...(size ? { coverWidth: size.width, coverHeight: size.height } : {}),
         };
       });

@@ -570,7 +570,7 @@ for (const page of ["today", "work"]) {
     await settle();
     await push();
     assert.equal(reads(), before + 1);
-    assert.match(ui.main.innerHTML, /class="st pub">已发布<\/span>/);
+    assert.match(ui.main.innerHTML, page === "work" ? /class="say">已发布<\/span>/ : /class="st pub">已发布<\/span>/);
     assert.doesNotMatch(ui.main.innerHTML, /data-ed-root|正在发，停不下来了/);
     assert.equal(ui.reloads(), 0);
     await ui.frame(cut.publishes, "release");

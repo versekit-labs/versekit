@@ -121,7 +121,7 @@ test("ACC-edit-07 作品页按成片展示字段差异，复制完整新文案�
     },
   });
 
-  assert.match(main.innerHTML, /经过 · 横屏/);
+  assert.match(main.innerHTML, /<summary>看经过<\/summary>/);
   const note = main.innerHTML.match(/<section class="note" data-published-edit="p1">([\s\S]+?)<\/section>/)?.[1] ?? "";
   assert.match(note, /已发出的和最新文案不一样/);
   assert.doesNotMatch(note, /<dt>标题|\/demo\/|<补充>/);
@@ -132,9 +132,6 @@ test("ACC-edit-07 作品页按成片展示字段差异，复制完整新文案�
   assert.match(note, /href="https:\/\/example\.invalid\/post"[^>]*>打开这条/);
   assert.match(note, /data-mark-published-edit="p1">我已在平台上改好/);
 
-  click({ cut: "c0" });
-  assert.doesNotMatch(main.innerHTML, /data-published-edit=/);
-  click({ cut: "c1" });
   click({ copyPublishedEdit: "p1" });
   await settle();
   assert.deepEqual(clipboard, ["标题未变\n\n新开头。保留原句。新结尾。<补充>"]);

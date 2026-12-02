@@ -89,8 +89,7 @@ async function renderWorkHeaderState(work, { group = { id: "g1", name: "测试�
   const scripts = [...readWeb("work.html").matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
   for (const code of scripts) await vm.runInContext(code, sandbox);
   const html = getEl("main").innerHTML;
-  const m = html.match(/<div class="wh">[\s\S]*?<span class="st ([^"]*)">([^<]*)<\/span><\/div>/);
-  return m ? [m[1].trim(), m[2].trim()] : null;
+  return html.match(/<div class="wh-sum">([^<]*)<\/div>/)?.[1].trim() ?? null;
 }
 
 test("ACC-layout-04 结构检查：一行一个作品、无表格/最好的一条/送到列与图例、右上角切换视图", () => {
@@ -208,7 +207,7 @@ test("ACC-layout-04 B19/B20：无「有 0 条出了问题」，计数与说法�
       cuts: [{ id: "c1", title: "主成片", versions: [{ id: "v1", language: "zh" }], publishes: c.publishes }],
     });
     assert.ok(workHeader, `${c.name} 作品页应渲染状态`);
-    assert.equal(listSay, workHeader[1], `${c.name} 列表与作品页说法必须一致`);
+    assert.ok(workHeader.endsWith(` · ${listSay}`), `${c.name} 列表与作品页说法必须一致：${workHeader}`);
   }
 
   // 兜底：即便后端/旧数据给了 status=problem 但 platformList 为空，也不出现「有 0 条出了问题」
