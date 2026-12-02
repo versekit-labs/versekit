@@ -13,7 +13,7 @@
 | `publisher_outdated` | 暂停此次使用多封面或成片级语言、平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `service_outdated` | 暂停交付，说明 Hifabu 服务端还没更新完，请用户稍后再试。 |
 | `platform_not_in_group` | 停在预览，说明哪支成片缺哪个平台、组里现有哪些平台。由用户确认新的去向，或在发布机补上账号后重试。 |
-| `account_needs_login` | 转述平台和账号显示名，再说明「稿子会照常生成，发布前请先在发布机重新登录」。 |
+| `account_needs_login` | 转述平台和账号显示名，再说明「<平台>要在发布机重新登录；可以先确认，登录后再发」。 |
 | `disk_low`、`quota_exceeded`、`relay_disabled` | 照常登记。说「Hifabu 传片空间暂时满了，已排队，空出来会自动接着传」。 |
 | `unauthorized` | 已登记的投递先由后台自动恢复登录并重试。只有状态要求重新登录 Hifabu 时才告诉用户，完成登录后同一投递会继续。 |
 | `unreachable`、断网 | 普通和多版交付都照常登记。说「已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。」并带上投递号和进度。 |

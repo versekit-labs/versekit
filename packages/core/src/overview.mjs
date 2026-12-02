@@ -9,9 +9,9 @@
 //   publishes = publish 行数；同一作品每上一个平台账号算 1 条
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
-import { open } from "./index.mjs";
+import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
-import { copyFieldLabel, copyLabel } from "./plan-rules.mjs";
+import { copyFieldLabel, copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
 import { pausedAccountIds, view as egressView } from "./egress.mjs";
@@ -514,7 +514,7 @@ function todayRows(conn, groupId) {
     .prepare(
       `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt,
               p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId, p.overrides_json,
-              p.account_id AS accountId, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
+              p.account_id AS accountId, a.platform, a.handle, a.state AS accountState, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
               w.title AS workTitle, c.title AS cutTitle, w.meta_json AS work_meta, v.meta_json AS version_meta, v.language
          FROM publish p
          JOIN account a ON a.id = p.account_id
@@ -568,7 +568,12 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   const rows = todayRows(conn, groupId);
   // 出口位置变了的账号（#310）：它们的平台稿照常保留，只是不会被领取；页面据 paused 写「暂停中」。
   const pausedSet = new Set(pausedAccountIds());
-  const item = (r) => ({ ...baseItem(r), paused: pausedSet.has(r.accountId) });
+  const item = (r) => ({
+    ...baseItem(r),
+    paused: pausedSet.has(r.accountId),
+    ...(r.state === "queued" && r.accountState === "expired" ? { waitingForLogin: true } : {}),
+    ...(r.state === "pending_confirm" && r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
+  });
 
   // 等确认：作品 → 成片 → 平台稿。
   const notes = duplicatePublishNotes(rows);
@@ -613,6 +618,13 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
 
   const byTime = (a, b) => (a.scheduledAt ?? Infinity) - (b.scheduledAt ?? Infinity) || a.publishId.localeCompare(b.publishId);
   const scheduled = rows.filter((r) => SCHEDULED.has(r.state)).map(item).sort(byTime);
+  const byPlatform = new Map();
+  for (const publish of scheduled.filter((p) => p.waitingForLogin)) {
+    const platform = copyPlatformOf(publish.platform);
+    if (!byPlatform.has(platform)) byPlatform.set(platform, []);
+    byPlatform.get(platform).push(publish);
+  }
+  const waitingForLogin = [...byPlatform].map(([platform, publishes]) => ({ platform, count: publishes.length, publishes }));
 
   const matured = rows
     .filter((r) => ["published", "published_limited"].includes(r.state) && r.publishedAt != null && now - r.publishedAt >= 24 * 3600e3)
@@ -671,6 +683,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
       place: where.lines.find((l) => !l.error)?.place ?? null,
     },
     scheduled,
+    waitingForLogin,
     results,
     others,
     definitions: TODAY_DEFINITIONS,

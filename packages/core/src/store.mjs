@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from "./index.mjs";
+import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
@@ -280,14 +280,14 @@ export function setAccountMode(accountId, mode) {
 export function applyAccountConnection({ accountId, credentialRef, displayName: platformName = null, expiresAt = null }) {
   const now = Date.now();
   const nickname = typeof platformName === "string" && platformName.trim() ? platformName : null;
-  const account = open()
+  const account = withReloginScheduling(accountId, "ok", now, () => open()
     .prepare(
       `UPDATE account SET credential_ref = ?, platform_name = COALESCE(?, platform_name),
               display_name = CASE WHEN NULLIF(TRIM(display_name), '') IS NULL THEN COALESCE(?, display_name) ELSE display_name END,
               state = 'ok', expires_at = COALESCE(?, expires_at), last_ok_at = ?, last_checked_at = ?
         WHERE id = ? AND removed_at IS NULL RETURNING display_name`,
     )
-    .get(requireString(credentialRef, "credentialRef", { max: 512 }), nickname, nickname, expiresAt, now, now, accountId);
+    .get(requireString(credentialRef, "credentialRef", { max: 512 }), nickname, nickname, expiresAt, now, now, accountId));
   if (!account) fail(`没有这个账号：${accountId}`);
   return { accountId, state: "ok", displayName: account.display_name };
 }
@@ -388,8 +388,24 @@ export function pauseAccount(accountId, { banned = false } = {}) {
 export function setAccountState(accountId, state) {
   const allowed = ["ok", "expiring", "expired", "banned", "manual"];
   if (!allowed.includes(state)) fail(`账号状态只能是 ${allowed.join(" / ")}`);
-  open().prepare("UPDATE account SET state = ? WHERE id = ?").run(state, accountId);
+  recordAccountHealth(accountId, { state });
   return { id: accountId, state };
+}
+
+export function recordAccountHealth(accountId, patch, now = Date.now()) {
+  const sets = Object.keys(patch).map((key) => `${key} = ?`).join(", ");
+  return withReloginScheduling(accountId, patch.state, now, () =>
+    open().prepare(`UPDATE account SET ${sets} WHERE id = ?`).run(...Object.values(patch), accountId));
+}
+
+function withReloginScheduling(accountId, nextState, now, save) {
+  if (!["ok", "expiring"].includes(nextState)) return save();
+  return inTransaction(() => {
+    const account = getAccount(accountId);
+    const result = save();
+    if (account?.state === "expired") rescheduleAfterRelogin(account, now);
+    return result;
+  });
 }
 
 // ------------------------------------------------------------------ work / publish
@@ -1076,6 +1092,7 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(schedule.shifted ? { originalAt: schedule.originalAt, shifted: true } : {}),
         url: p.external_url,
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
+        ...(p.state === "queued" && p.account_state === "expired" ? { waitingForLogin: true, reloginAccountId: p.account_id } : {}),
         ...(covered.has(p.id) ? { coveredBy: covered.get(p.id) } : {}),
         ...(p.acked_at != null ? { ackedAt: p.acked_at } : {}),
         ...(p.dropped_at != null ? { droppedAt: p.dropped_at } : {}),
@@ -1084,7 +1101,7 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
-        // 现算：文案、账号与适配器预检问题。空数组 = 没有阻断（ACC-confirm-fb-02）。
+        // 现算：文案、账号与适配器预检的阻断和提醒。
         blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ id: p.id, platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy, overrides: p.overrides_json }, preflightDraft) : [],
         // 点过「现在发」却被平台规则挡住、至今仍挡着的：原因和最近能发的时间留在行上，刷新后还在（ACC-confirm-fb-08）。
         ...nowBlockField(p.id, p.state),
@@ -1632,7 +1649,7 @@ const coded = (code, message, extra = {}) => Object.assign(new Error(message), {
 
 /** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
 function approvalSlot(row, now, immediate, { nextAvailable = false } = {}) {
-  if (immediate && UNUSABLE_ACCOUNT_STATES.includes(row.account_state)) {
+  if (immediate && row.account_state === "banned") {
     return { block: { code: "account_unusable", reason: accountUnusableReason({ platform: row.platform, display_name: row.display_name, handle: row.handle, state: row.account_state }), nextAt: null } };
   }
   if (nextAvailable) {
@@ -1715,7 +1732,7 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state
+      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state
          FROM publish p JOIN account a ON a.id = p.account_id
         WHERE ${where}
         ORDER BY p.created_at, p.id`,
@@ -1766,8 +1783,8 @@ export function missingPlatformSettings(row) {
 }
 
 /**
- * 一条待确认平台稿现在不能确认的原因（ACC-confirm-fb-02）：每次读取时现算，不存库。
- * 每项 { code, message, nextStep }，文案问题另带 field。问题解决后，下一次读就是空数组。
+ * 一条待确认平台稿的阻断或提醒：每次读取时现算，不存库。
+ * blocksConfirm 为 false 的项目只提示，文案问题另带 field。
  */
 export function blockersFor({ id, platform, accountId = null, accountState, lastOkAt = null, copy, overrides }, preflightDraft) {
   const name = platformName(platform);
@@ -1777,8 +1794,9 @@ export function blockersFor({ id, platform, accountId = null, accountState, last
   if (accountState === "banned") out.push({ code: "account_banned", blocksConfirm: true, message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
   else if (accountState === "expired") {
     // 退出登录和从没登录过都会清掉 last_ok_at：这种叫「还没登录」，登录过又掉线的叫「登录过期」。
-    if (lastOkAt == null) out.push({ code: "account_logged_out", blocksConfirm: true, message: `${name}账号还没登录`, nextStep: "去登录", accountId });
-    else out.push({ code: "account_expired", blocksConfirm: true, message: `${name}登录过期了`, nextStep: "重新登录", accountId });
+    const code = lastOkAt == null ? "account_logged_out" : "account_expired";
+    const message = lastOkAt == null ? `${name}账号还没登录` : `${name}登录过期了`;
+    out.push({ code, blocksConfirm: false, message, nextStep: "重新登录", accountId });
   }
   return out;
 }
@@ -1809,7 +1827,6 @@ export function publishBlockers(ids, preflightDraft) {
 const PLATFORM_ORDER = ["xiaohongshu", "douyin", "shipinhao", "bilibili", "tiktok", "tiktok-api", "youtube"];
 export function blockedSentences(rows) {
   const kinds = [
-    [(b) => b.code === "account_logged_out" || b.code === "account_expired", " 要先在发布机重新登录"],
     [(b) => b.code === "copy_too_long", "的文案要先改短"],
     [(b) => b.code === "copy_has_link", "的文案要先删掉链接"],
     [(b) => b.code === "preflight_failed", "的文案要先改"],
@@ -1825,6 +1842,8 @@ export function blockedSentences(rows) {
   }
   return out;
 }
+
+export const confirmationBlockers = (items = []) => items.filter((b) => b.blocksConfirm !== false);
 
 const blockedText = (blockers) => `${blockers.map((b) => b.message).join("；")}（${blockers.map((b) => b.nextStep).join("；")}）`;
 const blockedItem = (r, blockers) => ({
@@ -1847,6 +1866,7 @@ function admit(row, { now, immediate, schedule }) {
   const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
   const patch = immediate || shifted ? { scheduled_at: at } : {};
   if (row.skipped_individually) patch.skipped_individually = 0;
+  if (row.error_code === MISSED_WHILE_LOGGED_OUT) Object.assign(patch, { error_code: null, error_message: null });
   transitionPublish(row.id, "queued", { reason, patch });
   const runAfter = at > now ? at : null;
   const runId = row.mode === "manual" ? null : queuePublish({ id: row.id, account_id: row.account_id }, { runAfter });
@@ -1856,6 +1876,7 @@ function admit(row, { now, immediate, schedule }) {
     handle: row.handle,
     state: "queued",
     scheduledAt: at,
+    ...(row.account_state === "expired" ? { waitingForLogin: true } : {}),
     ...(shifted ? { originalAt, shifted: true } : {}),
     runAfter,
     runId,
@@ -1877,6 +1898,46 @@ function inTransaction(fn) {
 
 function cancelQueuedPublishRuns(conn, publishId) {
   conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
+}
+
+/** The account and its overdue jobs become runnable in the same transaction. */
+function rescheduleAfterRelogin(account, now) {
+  const conn = open();
+  const overdue = conn.prepare(
+    `SELECT p.id, r.id AS run_id, r.run_after, COALESCE(p.scheduled_at, r.run_after, r.created_at) AS at
+       FROM publish p JOIN run r ON r.target_id = p.id
+      WHERE p.account_id = ? AND p.state = 'queued'
+        AND r.kind = 'publish' AND r.target_type = 'publish' AND r.state = 'queued'
+        AND COALESCE(p.scheduled_at, r.run_after, r.created_at) <= ?
+      ORDER BY at, p.created_at, p.id`,
+  ).all(account.id, now);
+  if (!overdue.length) return;
+
+  const rules = planRules(account.platform);
+  const moving = new Set(overdue.map((row) => row.id));
+  const taken = takenSlots(account.id, "", { confirmedOnly: true }).filter((slot) => !moving.has(slot.publishId)).map((slot) => slot.t);
+  const movePublish = conn.prepare("UPDATE publish SET scheduled_at = ?, updated_at = ? WHERE id = ?");
+  const moveRun = conn.prepare("UPDATE run SET run_after = ? WHERE id = ?");
+  let earliest = now;
+  for (const row of overdue) {
+    if (now - row.at > 24 * 3600e3) {
+      const message = `原定 ${whenLabel(row.at, now)} 发，因为没登录错过了。还要发的话再确认一次`;
+      transitionPublish(row.id, "pending_confirm", {
+        reason: MISSED_WHILE_LOGGED_OUT,
+        patch: { scheduled_at: row.at, approved_now: 0, error_code: MISSED_WHILE_LOGGED_OUT, error_message: message },
+      });
+      cancelQueuedPublishRuns(conn, row.id);
+      continue;
+    }
+    const from = Math.max(earliest, row.run_after ?? 0);
+    // nearestAvailable is strictly later than its lower bound. Use that to search only forward.
+    const at = nearestAvailable(from, taken, rules, from - 1);
+    if (at == null) throw new Error("找不到重新登录后的可用发布时间，请检查发布方案");
+    movePublish.run(at, now, row.id);
+    moveRun.run(at, row.run_id);
+    taken.push(at);
+    earliest = at + rules.minGapMs;
+  }
 }
 
 export function recordConfirmedPublish(row, { reason, patch, collectAt }) {
@@ -1994,9 +2055,10 @@ function admitOneIn(publishId, now, { immediate, nextAvailable, acceptQueued }, 
       return {
         publishId, platform: row.platform, handle: row.handle, state: row.state,
         scheduledAt: row.scheduled_at, runAfter: null, runId: null, already: true,
+        ...(row.account_state === "expired" ? { waitingForLogin: true } : {}),
       };
     }
-    const blockers = publishBlockers([row.id], preflightDraft)[row.id] ?? [];
+    const blockers = confirmationBlockers(publishBlockers([row.id], preflightDraft)[row.id]);
     if (blockers.length) {
       throw coded("publish_blocked", `${label(row)} 还不能确认：${blockedText(blockers)}`, { ...blockedItem(row, blockers) });
     }
@@ -2040,8 +2102,9 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   const incomplete = rows
     .filter((r) => !r.removed_at && missingPlatformSettings(r))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: missingPlatformSettings(r) }));
-  // 带问题的（文案超限、账号没登录）不发、不排期，留在待确认；回执里写明平台、原因和下一步，同一支里没问题的照常确认。
+  // 确认仍受文案、封禁等阻断；等待登录的稿与其他可确认的稿一起排期。
   const found = publishBlockers(rows.filter((r) => !r.removed_at).map((r) => r.id), preflightDraft);
+  for (const id of Object.keys(found)) found[id] = confirmationBlockers(found[id]);
   const blocked = rows.filter((r) => !r.removed_at && found[r.id]?.length).map((r) => blockedItem(r, found[r.id]));
   const isBlocked = (r) => Boolean(found[r.id]?.length);
   const batch = rows.filter((r) => !r.removed_at && !isBlocked(r) && !PER_ITEM_PLATFORMS.includes(r.platform) && !missingPlatformSettings(r));

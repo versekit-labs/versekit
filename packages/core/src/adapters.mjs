@@ -18,7 +18,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { getAccount } from "./store.mjs";
+import { getAccount, recordAccountHealth } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 
 const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -112,10 +112,7 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
     const tracked = LOGIN_TRACKED.has(account.platform);
     const why = tracked ? takeCheckTrigger(accountId) : null;
     const wasOk = account.state === "ok";
-    const mark = (patch) => {
-      const sets = Object.keys(patch).map((k) => `${k}=?`).join(", ");
-      open().prepare(`UPDATE account SET ${sets} WHERE id=?`).run(...Object.values(patch), accountId);
-    };
+    const mark = (patch) => recordAccountHealth(accountId, patch);
 
     if (!adapter?.adapter?.check) {
       mark({ last_checked_at: at });
@@ -131,7 +128,7 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
       const patch = { state: health.state, last_checked_at: at };
       if (health.state === "ok") patch.last_ok_at = at;
       if (Number.isInteger(health.expiresAt)) patch.expires_at = health.expiresAt;
-      mark(patch);
+      recordAccountHealth(accountId, patch, now());
       // 从「没登录过 / 掉线」变成正常 = 一次新的登录成功；平时每次检查正常不算。
       if (health.state === "ok" && (!wasOk || account.last_ok_at == null)) await notifyLogin(accountId, at);
       if (tracked && ["ok", "expired"].includes(health.state)) recordLoginCheck(account, health.state, { at, trigger: why.trigger, publishId: why.publishId, wasOk });

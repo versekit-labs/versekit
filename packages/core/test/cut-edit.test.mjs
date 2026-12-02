@@ -342,7 +342,7 @@ test("ACC-v3-time-09：现在发照样过每日上限；小红书当天已发 1 
   }
 });
 
-test("ACC-v3-time-09：整批现在发时，过不了的平台留在待确认并写原因和最近能发的时间；账号登录失效也不发", (t) => {
+test("ACC-v3-time-09 / ACC-relogin-01：整批现在发仍检查时段，登录过期的平台先确认再等待", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: midnightNow });
   updateConfig({ plan: { rules: { platforms: { bilibili: dailyCapRules } } } });
   try {
@@ -364,12 +364,11 @@ test("ACC-v3-time-09：整批现在发时，过不了的平台留在待确认并
   }
   const g = fixture();
   core.open().prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(g.bili.id);
-  // 账号登录失效：现在归「带问题不能确认」（ACC-confirm-fb-03），不发、不排期，留在待确认。
+  // 登录过期的平台照常排队，领取前会等登录恢复。排期限制仍单独检查。
   const result = h["publish.approve"]({ cutId: g.cut().id, when: "now" });
-  assert.deepEqual(result.approved.map((a) => a.platform), ["xiaohongshu"]);
-  assert.equal(result.blocked[0].platform, "bilibili");
-  assert.match(result.blocked[0].reason, /登录/);
-  assert.equal(store.getPublish(g.pub.bilibili).state, "pending_confirm");
+  assert.deepEqual(result.approved.map((a) => a.platform).sort(), ["bilibili", "xiaohongshu"]);
+  assert.equal(result.approved.find((a) => a.platform === "bilibili").waitingForLogin, true);
+  assert.equal(store.getPublish(g.pub.bilibili).state, "queued");
 });
 
 test("迁移：旧库补上 cut.rev / cut_version.edited_fields（只加不减，带 CHECK），幂等，旧数据不丢", () => {

@@ -54,6 +54,7 @@
   const panel = window.VKPanel(state);
   const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage, openPublished } = panel;
   const { studioLabel, studioHome, studioVideo, markPublic } = panel;
+  const { reloginText, reloginLink } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
@@ -179,7 +180,8 @@
     const data = state.data;
     const current = VK.current();
     if (!data) return;
-    const scheduled = data.scheduled ?? [];
+    const scheduled = (data.scheduled ?? []).filter((p) => !p.waitingForLogin);
+    const waitingForLogin = data.waitingForLogin ?? [];
     const awaiting = attentionWorks(data);
     const problems = data.problems ?? [];
     const work = state.focusId ? state.cache.get(state.focusId) : null;
@@ -198,7 +200,7 @@
         `<div>${cutSteps(work, cut.id)}${upcomingBox(scheduled)}</div></div>`;
     } else if (awaiting.length) {
       focus = `<div class="panel calm"><h3>正在读这条作品的成片…</h3></div>`;
-    } else if (!problems.length && !data.relogin?.length && !data.egress?.pausedCount) {
+    } else if (!problems.length && !waitingForLogin.length && !data.relogin?.length && !data.egress?.pausedCount) {
       focus = `<div class="panel calm"><h3>今天没有要你处理的</h3><div class="sub">${
         scheduled.length
           ? `接下来 ${scheduled.length} 条已经确认过，会按时间发。最近一条：${esc(when(scheduled[0].scheduledAt).text)}，${esc(pfName(scheduled[0].platform))}。`
@@ -227,6 +229,15 @@
     const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
       `<div class="bd"><div class="t"><span class="pfn">${r.platform ? pfBadge(r.platform, "err") : ""}${esc(r.text)}</span></div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
       `<div class="a"><a class="btn" href="system.html#tab=accounts">去扫码</a></div></div>`).join("");
+    const waitingRows = waitingForLogin.map(({ platform, count, publishes }) => {
+      const rows = publishes.map((p) => {
+        const href = `/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : ""}`;
+        return `<div class="oth edit-todo"><span class="st wait"></span>${cover(state.covers.get(p.workId), 52, 39)}` +
+          `<div class="bd"><div class="t"><a href="${esc(href)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(reloginText(platform))}</div></div>` +
+          `<div class="a">${reloginLink(p.accountId, "btn")}</div></div>`;
+      }).join("");
+      return `<section data-waiting-for-login><h2 class="sec">${count} 条已确认，等你重新登录${esc(pfName(platform))}</h2><div class="others">${rows}</div></section>`;
+    }).join("");
 
     const results = (data.results ?? []).slice(0, 5).map((r) => {
       const q = r.multiple;
@@ -270,6 +281,7 @@
       focus +
       (badOnes || relogin ? '<h2 class="sec">要处理</h2>' : "") +
       `<div class="others" ${more || badOnes || relogin || doneOnes ? "" : "hidden"}>${relogin}${more}${badOnes}${doneOnes}</div>` +
+      waitingRows +
       `<h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>` +
       (results
         ? `<div class="tblwrap"><table><thead><tr><th>作品</th><th>平台</th><th class="n">24 小时播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${results}</tbody></table></div><div class="sub" style="padding-top:8px"><a class="link" href="data.html">看全部 →</a></div>`

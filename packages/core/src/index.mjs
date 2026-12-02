@@ -351,8 +351,10 @@ export function emit({ type, severity = "info", publishId = null, payload = null
  * Moves a publish row and records the fact. Throws on an unknown transition so a bad
  * code path fails loudly instead of writing a state nobody handles.
  */
+export const MISSED_WHILE_LOGGED_OUT = "missed_while_logged_out";
+
 export const PUBLISH_TRANSITIONS = {
-  queued: ["auto_running", "draft_running", "notify_pending", "failed", "canceled", "blocked"],
+  queued: ["auto_running", "draft_running", "notify_pending", "failed", "canceled", "blocked", "pending_confirm"],
   auto_running: ["published", "published_limited", "draft_running", "notify_pending", "failed", "blocked", "canceled"],
   draft_running: ["draft_pending", "notify_pending", "failed", "blocked", "canceled"],
   draft_pending: ["published", "notify_pending", "failed", "canceled"],
@@ -374,7 +376,9 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   const conn = open();
   const row = conn.prepare("SELECT * FROM publish WHERE id = ?").get(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
-  const allowed = PUBLISH_TRANSITIONS[row.state] ?? [];
+  const transitions = PUBLISH_TRANSITIONS[row.state] ?? [];
+  const allowed = row.state === "queued" && reason !== MISSED_WHILE_LOGGED_OUT
+    ? transitions.filter((state) => state !== "pending_confirm") : transitions;
   if (!allowed.includes(to)) {
     throw new Error(`非法状态迁移：${row.state} → ${to}（允许：${allowed.join(", ") || "无"}）`);
   }

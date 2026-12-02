@@ -183,6 +183,8 @@ const describeOverage = ({ platform, label, actual, limit, unit }) => `${copyLab
 const describeWarning = (warning) => warning.code === "copy_fallback" && warning.fields?.includes("body")
   ? `${copyLabel(warning.platform)}沿用了通用正文。` : warning.message;
 
+export const reloginDeliveryNote = (platform) => `${copyLabel(platform)}要在发布机重新登录；可以先确认，登录后再发`;
+
 export function formatWorkPush(data) {
   // A full CLI can still be talking to an older running daemon.
   const count = Array.isArray(data.files) ? data.files.filter(({ upload }) => upload !== false).length : data.files;
@@ -198,8 +200,9 @@ export function formatWorkPush(data) {
     for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在 Hifabu" : "需上传"}`);
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
   } else if (data.warning) lines.push(data.warning.message);
-  for (const { cut, reason, nextStep, blocksConfirm } of data.problems ?? []) {
-    lines.push(`  ${cut ? cut + "：" : ""}${reason}。${blocksConfirm === false ? "" : `${nextStep}后才能确认。`}`);
+  for (const { cut, account, code, reason, nextStep, blocksConfirm } of data.problems ?? []) {
+    const subject = cut ?? (code === "account_needs_login" ? account : null);
+    lines.push(`  ${subject ? subject + "：" : ""}${reason}。${blocksConfirm === false ? "" : `${nextStep}后才能确认。`}`);
   }
   for (const warning of data.warnings ?? []) {
     if (warning.blocksConfirm) continue; // Older daemons duplicate login notices in problems.
@@ -235,9 +238,11 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
     }
   }
   for (const warning of summary?.warnings ?? []) lines.push(`  ${warning.cut}：${describeWarning(warning)}`);
-  for (const { account, reason, overage } of summary?.problems ?? []) {
+  for (const { account, code, reason, overage, blocksConfirm } of summary?.problems ?? []) {
     if (overage) lines.push(`  ${describeOverage(overage)}，已经交过去，确认前在发布机上改短`);
-    else if (showCuts) lines.push(`  ${account ? account + " · " : ""}${reason}`);
+    else if (showCuts || (blocksConfirm === false && ["account_expired", "account_logged_out", "account_needs_login"].includes(code))) {
+      lines.push(`  ${account ? account + " · " : ""}${reason}`);
+    }
   }
   if (showCuts) {
     for (const { cut, platform, account, url, fields, how } of summary?.publishedChanged ?? []) {
@@ -473,8 +478,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       for (const { platform, name, state } of copyTarget?.accounts ?? []) {
         const targets = previewCuts.some((cut) => (cut.platforms ?? copyPlatforms)?.includes(platform));
         if (state !== "needs_login" || !targets) continue;
-        const reason = `${copyLabel(platform)}「${name}」需要重新登录。稿子会照常生成，发布前请先在发布机重新登录`;
-        problems.push({ code: "account_needs_login", platform, account: name, blocksConfirm: true, reason, nextStep: "在发布机重新登录" });
+        problems.push({ code: "account_needs_login", platform, account: name, blocksConfirm: false, reason: reloginDeliveryNote(platform), nextStep: "在发布机重新登录" });
       }
       const confirmBlocked = problems.filter(({ blocksConfirm }) => blocksConfirm).length;
       const advisory = confirmBlockMessage(confirmBlocked);
