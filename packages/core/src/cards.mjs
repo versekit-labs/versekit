@@ -76,7 +76,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     case "publish.failed":
       title = "发布失败";
       template = "red";
-      body = line(`${who} ${what}没有发出去。`, reason && `原因：${reason}`, "可以在手机上重试，或到电脑上看现场。");
+      body = line(`${who} ${what}没有发出去。`, reason && `原因：${reason}`, "可以直接点重试。");
       if (publish) buttons.push(button("重试", "publish.retry", { publishId: publish.id }, actionKey, now, "primary"));
       if (approvalUrl) buttons.push({ tag: "button", text: { tag: "plain_text", content: "手机打开" }, type: "default", url: approvalUrl });
       break;
