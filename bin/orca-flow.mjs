@@ -31,6 +31,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlin
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
@@ -844,19 +845,58 @@ export function rerouteExhaustedCodex(state, ctx, { dryRun = false, now = Date.n
 // ------------------------------------------------------------------ Neon 额度（ACC-harness-route-07）
 
 const NEON_EXHAUSTED = "neon-exhausted";
+const NEON_IDLE_MS = 15 * 60 * 1000;
 
-function neonExhaustion(text, now) {
-  const tail = text.split("\n").filter((line) => line.trim()).slice(-40).join(" ");
-  const notices = tail.split(/\bIndividual\s+quota\s+reached\b/i);
-  if (notices.length < 2) return null;
-  const duration = /\bResets\s+in\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?(?!\w)/i.exec(notices.at(-1));
-  let ms = now + 5 * 3600 * 1000;
+function neonCooldown(notice, now, fallbackHours) {
+  const duration = /\bResets\s+in\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?(?!\w)/i.exec(notice);
+  let ms = now + fallbackHours * 3600 * 1000;
   if (duration?.slice(1).some(Boolean)) {
     const [, days = 0, hours = 0, minutes = 0, seconds = 0] = duration;
     const reset = now + (days * 86400 + hours * 3600 + minutes * 60 + Number(seconds)) * 1000;
     if (Number.isFinite(new Date(reset).getTime())) ms = reset;
   }
   return { until: Math.floor(ms / 1000), text: fmtLocal(new Date(ms)) };
+}
+
+function neonExhaustion(lines, now) {
+  const notices = lines.join(" ").split(/\bIndividual\s+quota\s+reached\b/i);
+  if (notices.length > 1) return neonCooldown(notices.at(-1), now, 5);
+  if (lines.at(-1) !== ">") return null;
+
+  // 404 单独不算额度用完。Error ID 必须和错误一起出现在空提示符前，中间没有新的命令或输出。
+  const errorStart = lines.findLastIndex((line) => /^(?:⚠\uFE0F?\s*)?NOT_FOUND\s+\(code 404\)(?::|$)/i.test(line));
+  if (errorStart < 0) return null;
+  const detail = lines.slice(errorStart + 1, -1).filter((line) => !/^Resets\s+in\b/i.test(line));
+  if (detail.length !== 1 || !/^Error ID\b/i.test(detail[0])) return null;
+  return neonCooldown(lines.slice(errorStart, -1).join(" "), now, 1);
+}
+
+function neonStalledAtPrompt(w, lines, now) {
+  if (lines.at(-1) !== ">" || !w.resource?.worktreeId) return false;
+  // TUI 有时在活动状态行下也会保留一个空提示符。
+  if (/^(?:[\u2800-\u28ff✦✧]\s*)?(?:Thinking\b|Working\b|Running\s+\S)/i.test(lines.at(-2) ?? "")) return false;
+
+  let info;
+  try {
+    info = orca(["orchestration", "worker-show", "--dispatch", w.dispatchId]);
+  } catch (err) {
+    log(`  · 检查 Neon dispatch ${w.dispatchId} 的停滞证据失败：${err.message.slice(0, 200)}`);
+    return false;
+  }
+  const { dispatch, terminal, observation, projection } = info;
+  const activity = projection?.stage?.activity ?? w.projection?.stage?.activity;
+  if (dispatch?.status !== "dispatched" || dispatch.lastHeartbeatAt !== null ||
+      observation?.agentWait || activity === "working") return false;
+  // Orca 用 SQLite 的 UTC 时间格式；补上时区，避免在非 UTC 机器上提前改派。
+  const dispatchedAt = Date.parse(String(dispatch.dispatchedAt).replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/, "$1T$2Z"));
+  if (!(now - dispatchedAt > NEON_IDLE_MS) || !terminal?.worktreePath || terminal.worktreeId !== w.resource.worktreeId) return false;
+
+  const git = (args) => run("git", ["--no-optional-locks", "-C", terminal.worktreePath, ...args]);
+  const status = git(["status", "--porcelain", "--untracked-files=normal"]);
+  if (status.code !== 0 || status.stdout.trim()) return false;
+  const commit = git(["log", "-1", "--format=%ct"]);
+  const committedAt = Number.parseInt(commit.stdout, 10) * 1000;
+  return commit.code === 0 && now - committedAt > NEON_IDLE_MS;
 }
 
 function rerouteExhaustedNeon(state, ctx, report, { dryRun, now = Date.now() }) {
@@ -868,12 +908,17 @@ function rerouteExhaustedNeon(state, ctx, report, { dryRun, now = Date.now() }) 
     const task = byTask.get(w.taskId);
     const meta = parseTaskTitle(task?.task_title);
     if (!meta) continue;
-    const ex = neonExhaustion(readWorkerTail(w.dispatchId), now);
-    if (!ex) continue;
+    const lines = stripVTControlCharacters(readWorkerTail(w.dispatchId)).split("\n").map((line) => line.trim()).filter(Boolean).slice(-40);
+    // Neon 的空提示符上方可能有一整行界面分隔线，保留它上方的错误或活动状态作为判断依据。
+    if (lines.at(-1) === ">" && /^─{2,}$/.test(lines.at(-2) ?? "")) lines.splice(-2, 1);
+    const exhaustion = neonExhaustion(lines, now);
+    if (!exhaustion && (!task.spec || !neonStalledAtPrompt(w, lines, now))) continue;
+    const ex = exhaustion ?? neonCooldown("", now, 1);
+    const reason = exhaustion ? "额度用完" : "停住不动（空提示符、超过 15 分钟无 Git 进展且未发 heartbeat）";
     const { issue: n, kind } = meta;
     const keep = quotaCooldown(stateDir, NEON_EXHAUSTED, now);
     const cooldown = keep && keep.until >= ex.until ? keep : ex;
-    const detail = `Neon 额度用完，到 ${cooldown.text} 为止 → #${n} 改派 Sonnet`;
+    const detail = `Neon ${reason}，到 ${cooldown.text} 为止 → #${n} 改派 Sonnet`;
     if (dryRun) {
       log(`  [dry-run] ${detail}`);
       continue;
@@ -889,14 +934,14 @@ function rerouteExhaustedNeon(state, ctx, report, { dryRun, now = Date.now() }) 
       stopped = true;
       log(`  ⚠ ${detail}，原 worktree 接着做`);
       // Orca 停掉的旧 Task 会变成 blocked。复制标题和验收任务书，保留 head 与验收去重键。
-      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（Neon）因额度用完被停掉。先用 git status / git log 查看已有改动与提交，再接着做。`;
+      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（Neon）因${reason}被停掉。先用 git status / git log 查看已有改动与提交，再接着做。`;
       const taskId = createTask(ctx, { title: task.task_title, display: `#${n} ${KINDS[kind]}（改派 Sonnet）`, spec, deps: task.deps, dryRun });
       const started = startWorker(ctx, { taskId, placement: { worktreeId }, channel: SONNET, label: `改派 #${n}`, dryRun });
       report.dispatched.push({ issue: n, kind, dispatchId: started.dispatchId, rerouted: true });
       if (kind === "rework") replaceReworkDispatch(n, w.dispatchId, started.dispatchId);
     } catch (err) {
       report.errors.push(err.message);
-      coordinatorNotice(report, n, `#${n} Neon 额度用完后的改派失败（${err.message.slice(0, 300)}）`);
+      coordinatorNotice(report, n, `#${n} Neon ${reason}后的改派失败（${err.message.slice(0, 300)}）`);
     }
   }
   return stopped;
