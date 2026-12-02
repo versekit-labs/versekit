@@ -228,36 +228,51 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     render();
   }
 
+  /** 一句还差什么：计数与说法和作品列表 works.html 逐字一致（ACC-layout-04 / B19 / B20）。 */
+  function stateText(work) {
+    const ps = allPubs(work);
+    const drafts = draftsOf(work);
+    const review = reviewText(ps.filter(resultUnconfirmed).length);
+    const problems = ps.filter((p) => !resultUnconfirmed(p) && needsAttention(p)).length;
+    if (review) {
+      const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state) && !resultUnconfirmed(p)).length;
+      return [review, problems && `有 ${problems} 条出了问题`, confirms && `${confirms} 条等你确认`, draftText(drafts)].filter(Boolean).join(" · ");
+    }
+    switch (work.status?.key) {
+      case "problem":
+        return problems ? `有 ${problems} 条出了问题` : "出了问题";
+      case "awaiting_confirm": {
+        const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state)).length;
+        return [confirms && `${confirms} 条等你确认`, draftText(drafts, !!confirms)].filter(Boolean).join(" · ") ||
+          work.status.label || "等你确认";
+      }
+      case "scheduled": {
+        const sched = ps.filter((p) => ["queued", "auto_running", "draft_running"].includes(p.state)).length;
+        return sched ? `${sched} 条已确认，等时间` : "已确认，等时间";
+      }
+      case "done": {
+        const forced = ps.filter((p) => forcedPrivate(p) && needsAttention(p)).length;
+        return forced ? `${forced} 条被锁成了私享` : "都发完了";
+      }
+      case "covered":
+        return "";
+      case "canceled":
+        return "不发了";
+      default:
+        return work.status?.label ?? "";
+    }
+  }
+
   /** 页头一句小结：不标 0 条，都发完时不带状态标签（ACC-layout-03）。 */
   function workSummary(work) {
     const ps = allPubs(work);
     const platforms = new Set(ps.map((p) => pfName(p.platform)));
     const head = `${when(work.createdAt).text} 送到`;
     if (!ps.length) return `${head} · ${work.cuts.length} 支成片 · 还没有平台稿`;
-    const parts = [head, `发 ${platforms.size} 个平台`];
-    const pubN = ps.filter((p) => PUBLISHED.has(p.state)).length;
-    const reviewN = ps.filter(resultUnconfirmed).length;
-    const problemN = ps.filter((p) => !resultUnconfirmed(p) && needsAttention(p) && !forcedPrivate(p)).length;
-    const forcedN = ps.filter((p) => forcedPrivate(p) && p.ackedAt == null).length;
-    const confirmN = ps.filter((p) => p.state === "pending_confirm").length;
-    const queuedN = ps.filter((p) => ["queued", "auto_running", "draft_running"].includes(p.state)).length;
-    const drafts = draftText(draftsOf(work));
-    const statusBits = [];
-    if (pubN === ps.length && !forcedN && !reviewN && !problemN) {
-      statusBits.push("都发完了");
-    } else if (ps.every((p) => p.state === "canceled")) {
-      statusBits.push("不发了");
-    } else {
-      if (pubN) statusBits.push(`已发 ${pubN} 条`);
-      if (confirmN) statusBits.push(`${confirmN} 条等你确认`);
-      if (reviewN) statusBits.push(`${reviewN} 条要你核对`);
-      if (problemN) statusBits.push(`${problemN} 条出了问题`);
-      if (forcedN) statusBits.push(`${forcedN} 条被锁成了私享`);
-      if (queuedN) statusBits.push(`${queuedN} 条已确认`);
-      if (drafts) statusBits.push(drafts);
-    }
-    if (statusBits.length) parts.push(statusBits.join("，"));
-    return parts.join(" · ");
+    const pubN = ps.filter((p) => PUBLISHED.has(p.state) && !(forcedPrivate(p) && p.ackedAt == null)).length;
+    const status = stateText(work);
+    return [head, `发 ${platforms.size} 个平台`, pubN && status !== "都发完了" && `已发 ${pubN} 条`, status]
+      .filter(Boolean).join(" · ");
   }
 
   /** 判断某条封面图的横竖倾向，给成片卡片选择 9:16 或 16:9 占位比例。 */
