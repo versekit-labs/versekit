@@ -275,7 +275,9 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
   const id = newId("cmd");
   let result;
   try {
-    result = await handler(args);
+    result = handler(args);
+    // 同步命令在让出事件循环前记完审计，连着收到两个确认按钮时只执行第一次。
+    if (typeof result?.then === "function") result = await result;
   } catch (err) {
     conn
       .prepare("INSERT OR IGNORE INTO command_audit (id, name, actor, origin, args_json, result, reason, idempotency_key, created_at) VALUES (?,?,?,?,?,'error',?,?,?)")

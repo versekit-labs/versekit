@@ -439,11 +439,17 @@ test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一�
   const ch = fakeChannel();
   const first = await deliverNewWork(f, ch);
   const value = cb(first, "publish.approve");
-  await click(ch, first, "publish.approve", { messageId: "om_c1", value });
+  const immediate = cards.callbackValues(first).find((v) => v.cmd === "publish.approve" && v.args.when === "now");
+  const [confirmed, concurrent] = await Promise.all([
+    click(ch, first, "publish.approve", { messageId: "om_c1", value }),
+    click(ch, first, "publish.approve", { messageId: "om_c1", value: immediate }),
+  ]);
+  assert.equal(confirmed.ok, true);
+  assert.equal(concurrent.duplicate, true);
+  assert.equal(ch.updates().length, 1);
   const sentAfter = ch.sent().length;
   const updatesAfter = ch.updates().length;
-  const immediate = cards.callbackValues(first).find((v) => v.cmd === "publish.approve" && v.args.when === "now");
-  const second = await click(ch, first, "publish.approve", { messageId: "om_c1", value: immediate });
+  const second = await click(ch, first, "publish.approve", { messageId: "om_c1", value });
   assert.equal(second.duplicate, true);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE idempotency_key = ?").get(value.key).n, 1);
   assert.equal(ch.sent().length, sentAfter, "没有多发下一张");
