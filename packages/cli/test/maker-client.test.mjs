@@ -785,7 +785,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     ]);
   });
 
-  await t.test("ACC-plugin-fb-07/08/11, ACC-confirm-fb-14 and ACC-covers-10: target and login checks agree in both CLIs", async () => {
+  await t.test("ACC-outdated-01/03: both CLIs check targets and show the wait for an older publisher", async () => {
     const report = (features, accounts) => listDeliveries({
       url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features,
       groupSnapshot: {
@@ -821,7 +821,9 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     };
     write();
     await report(undefined, accounts);
-    await rejects("publisher_outdated", /发布机更新 Hifabu/);
+    const outdated = await previews();
+    assert.deepEqual(outdated.cuts, [{ title: "英文横屏", language: "en", platforms: ["youtube"] }]);
+    assert.deepEqual(outdated.warnings.map(({ code }) => code), ["publisher_outdated"]);
     await report(["cut-targets"], accounts);
     const targeted = await previews();
     assert.deepEqual(targeted.cuts, [{ title: "英文横屏", language: "en", platforms: ["youtube"] }]);
@@ -847,10 +849,33 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.equal((humanMaker.stdout.match(/短片账号：小红书要在发布机重新登录；可以先确认，登录后再发。/g) ?? []).length, 1);
     doc.cuts[0].platforms = ["bilibili"];
     write();
+    await report(undefined, accounts);
     await rejects("platform_not_in_group", /英文横屏.*bilibili.*xiaohongshu.*youtube/);
     assert.throws(() => statSync(join(dataDir, "queue")), { code: "ENOENT" });
     const untouched = await fetch(url + "/v1/blobs/" + hash(clip) + "/status", { headers: bearer(makerMachine.machineToken) });
     assert.deepEqual(await untouched.json(), { complete: false, received: 0 });
+
+    const bytes = Buffer.from("video held for publisher update");
+    const video = { name: "waiting-for-update.mp4", size: bytes.length, sha256: hash(bytes) };
+    writeFileSync(join(directory, video.name), bytes);
+    doc.work.key = "offline/publisher-update";
+    Object.assign(doc.cuts[0], { platforms: ["youtube"], video });
+    write();
+    const submitted = JSON.parse((await runMaker(...args)).stdout);
+    assert.deepEqual(submitted.warnings.map(({ code }) => code), ["publisher_outdated"]);
+    const command = ["delivery", "show", submitted.id, "--json"];
+    const waiting = await eventually(async () => {
+      const view = JSON.parse((await runMaker(...command)).stdout);
+      return view.state === "waiting_for_publisher_update" && view;
+    });
+    assert.equal(waiting.message, "还在 Hifabu 上，等发布机更新后收下。");
+    assert.deepEqual(JSON.parse((await runFull(...command)).stdout), waiting);
+    const pull = await report(["cut-targets"], accounts);
+    assert.deepEqual(pull.find(({ id }) => id === submitted.id).manifest.cuts, doc.cuts);
+    await reportState({ url, token: executor.machineToken, id: submitted.id, state: "ingested" });
+    for (const run of [runFull, runMaker]) {
+      assert.equal(JSON.parse((await run(...command)).stdout).state, "awaiting_confirmation");
+    }
   });
 
   mkdirSync(join(directory, ".hifabu"));

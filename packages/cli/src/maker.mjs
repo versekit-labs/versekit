@@ -9,7 +9,7 @@ import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, SPACE_QUEUE_MESSAGE, waitingForSpace, relayInterrupted } from "../../core/src/maker-handlers.mjs";
 import { getGroupSnapshot, hashFile, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
-import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
@@ -407,12 +407,13 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
       if (!Array.isArray(publisherInfo.accepts) && publisherInfo.lastPullAt == null && publisherInfo.relay?.features?.includes("group-snapshot")) {
         throw new RelayError("发布机连上后会自动收下。", { code: "publisher_unavailable", retryable: true });
       }
-      await getDeliveryTargetGroup({ ...connection, signal }, job.group);
+      // pushDelivery 校验成片去向，即使发布机尚不支持成片级交付。
+      if (!usesCutTargets(job.manifest)) await getDeliveryTargetGroup({ ...connection, signal }, job.group);
     }
     if (job.copyOverlimit) {
       const info = publisherInfo ?? await ping({ ...connection, signal });
       if (!info.features?.includes(COPY_OVERLIMIT)) {
-        throw new RelayError("发布机上的 Hifabu 还无法接收超长文案，请先在发布机更新 Hifabu。", { code: "copy_too_long" });
+        throw new RelayError("发布机上的 Hifabu 还无法接收超长文案，请在制作机改短后再交。", { code: "copy_too_long" });
       }
     }
     await pushDelivery({
@@ -470,7 +471,8 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
     }
     const { id, url, connectionKey, title, group, totalBytes, createdAt, uploadBytesPerSecond } = job;
     const nextStep = errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
-      : errorCode === "publisher_outdated" || errorCode === "schema_unsupported" || errorCode === "copy_too_long" ? "先在发布机更新 Hifabu。"
+      : errorCode === "copy_too_long" ? "请在制作机改短后再交。"
+      : errorCode === "publisher_outdated" || errorCode === "schema_unsupported" ? "先在发布机更新 Hifabu。"
       : "在 Hifabu 查看这个投递的详情。";
     state.finishJob(id, { id, url, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
       sent: progress.sent, errorCode, reason: err.message, nextStep }, updatedAt - RETENTION_MS);

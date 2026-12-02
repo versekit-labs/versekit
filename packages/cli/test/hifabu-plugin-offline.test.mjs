@@ -118,7 +118,7 @@ test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 
   }
 });
 
-test("ACC-plugin-fb-11: an outdated relay or known outdated publisher blocks new fields", {
+test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fields", {
   skip: process.platform === "win32",
 }, async (t) => {
   const dir = temp(t);
@@ -129,7 +129,7 @@ test("ACC-plugin-fb-11: an outdated relay or known outdated publisher blocks new
   const path = join(dir, "cut.json");
   writeFileSync(path, pretty({
     schema: "hifabu.delivery/1", work: { key: "p_local/01", title: "这一期" },
-    cuts: [{ language: "en", video: { name: "clip.mp4", size: bytes.length, sha256: sha(bytes) } }],
+    cuts: [{ language: "en", platforms: ["youtube"], video: { name: "clip.mp4", size: bytes.length, sha256: sha(bytes) } }],
     target: { group: "常用组" },
   }));
   const rejects = async (code, message) => {
@@ -147,10 +147,33 @@ test("ACC-plugin-fb-11: an outdated relay or known outdated publisher blocks new
   };
   await rejects("service_outdated", /服务端还没更新完.*再试/);
   transport.relayFeatures = ["cut-targets"];
-  await rejects("publisher_outdated", /发布机更新 Hifabu/);
   transport.publisherFeatures = ["cut-targets"];
   transport.groupSnapshotStatus = 404;
   await rejects("service_outdated", /服务端还没更新完.*再试/);
+  transport.groupSnapshotStatus = 200;
+  transport.accepts = ["hifabu.delivery/2"];
+  const warning = {
+    code: "publisher_outdated",
+    message: "发布机上的 Hifabu 版本旧，暂时收不了这一期：在那台电脑的「系统」页点「现在更新」，更新后会自动收下，不用重新交。",
+  };
+  const preview = await transport.run("work", "push", path, "--dry-run");
+  assert.deepEqual(preview.warnings, [warning]);
+  assert.equal(transport.deliveries.size, 0);
+  const { id, warnings } = await transport.run("work", "push", path);
+  assert.deepEqual(warnings, [warning]);
+  const delivery = await until(() => transport.deliveries.get(id));
+  assert.deepEqual(delivery.manifest.cuts, JSON.parse(readFileSync(path, "utf8")).cuts);
+  assert.equal(transport.blobs.get(sha(bytes)).complete, true);
+});
+
+test("ACC-outdated-05: plugin copy describes automatic receipt after updating", () => {
+  const errors = readFileSync(join(plugin, refs, "errors.md"), "utf8");
+  assert.match(errors, /^\| `publisher_outdated` .*照常交.*已经交到 Hifabu.*现在更新.*自动收下.*不用重新交/m);
+  for (const path of ["skills", "bin", "lib"]) {
+    for (const file of readdirSync(join(plugin, path), { recursive: true, withFileTypes: true })) {
+      if (file.isFile()) assert.doesNotMatch(readFileSync(join(file.parentPath, file.name), "utf8"), /暂停此次/, file.name);
+    }
+  }
 });
 
 test("ACC-plugin-v2-03: committed project identity is carried by Git worktrees and renames", (t) => {

@@ -28,7 +28,7 @@ const { setLoginRecording } = await import("../src/adapters.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { updateConfig, readConfig } = await import("../src/config.mjs");
-const { createRelayServer, getGroupSnapshot, listDeliveries, ping, pushDelivery } = await import("../../relay/src/index.mjs");
+const { createRelayServer, getDeliveryStatus, getGroupSnapshot, listDeliveries, ping, pushDelivery } = await import("../../relay/src/index.mjs");
 const { deliveryFiles } = await import("../../relay/src/delivery-v1.mjs");
 const { applyPublishResult, publishInputFor, resolvePublishAsset, resolvePublishCopy } = await import("../src/publish-flow.mjs");
 const { deliverPending, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
@@ -853,9 +853,31 @@ test("ACC-iface-03 / ACC-iface-04 中转和发布机拒绝本机路径，制作�
     const file = join(CLOUD, "deliveries", id + ".json");
     assert.ok(!existsSync(file), "拒收的清单没有落盘");
     // 模拟升级前已进入待取队列的旧中转数据。发布机必须独立检查并回报。
-    writeFileSync(file, JSON.stringify({ id, group: "主号组", manifest: broken, blobs, state: "pending", created_at: Date.now(), updated_at: Date.now() }));
+    const row = { id, group: "主号组", manifest: broken, blobs, state: "pending", created_at: Date.now(), updated_at: Date.now() };
+    writeFileSync(file, JSON.stringify(row));
     as(PUBLISHER);
-    const pulled = await publisher["relay.pull"]();
+    let pulled;
+    if (code === "schema_unsupported") {
+      const legacyRelay = createServer(async (req, res) => {
+        res.setHeader("content-type", "application/json");
+        const body = Buffer.concat(await Array.fromAsync(req));
+        if (req.url === "/v1/deliveries/pull") return res.end(JSON.stringify({ deliveries: [row] }));
+        const reply = await fetch(url + req.url, { method: "POST", headers: req.headers, body });
+        res.statusCode = reply.status;
+        res.end(await reply.text());
+      });
+      await new Promise((resolve) => legacyRelay.listen(0, "127.0.0.1", resolve));
+      const original = readConfig().relay;
+      try {
+        updateConfig({ relay: { ...original, url: `http://127.0.0.1:${legacyRelay.address().port}` } });
+        pulled = await publisher["relay.pull"]();
+      } finally {
+        updateConfig({ relay: original });
+        await new Promise((resolve) => legacyRelay.close(resolve));
+      }
+    } else {
+      pulled = await publisher["relay.pull"]();
+    }
     assert.deepEqual(pulled.failed.map((failure) => failure.id), [id]);
     assert.equal(store.getRelayDelivery(id).errorCode, code);
     assert.equal(store.listWorks().length, before);
@@ -1231,7 +1253,7 @@ async function deliver(manifest) {
   return maker["delivery.show"]({ id: pushed.id });
 }
 
-test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机仍可拉旧清单", async () => {
+test("ACC-covers-03/04/05/06、ACC-outdated-01/02/03: 多封面原样交，发布机更新后收下", async () => {
   as(PUBLISHER);
   updateConfig({ relay: { url, pull_token: PULL } });
   const group = store.addGroup({ name: "多比例封面组" });
@@ -1271,8 +1293,25 @@ test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机�
   as(MAKER);
   updateConfig({ relay: { url, push_token: PUSH } });
   const before = cloudBlobs().sort();
-  await assert.rejects(maker["work.push"]({ manifest }), { code: "publisher_outdated" });
+  const preview = await maker["work.push"]({ manifest, dryRun: true });
   assert.deepEqual(cloudBlobs().sort(), before);
+  const updateMessage = "发布机上的 Hifabu 版本旧，暂时收不了这一期：在那台电脑的「系统」页点「现在更新」，更新后会自动收下，不用重新交。";
+  assert.deepEqual(preview.warnings.filter(({ code }) => code === "publisher_outdated"), [{ code: "publisher_outdated", message: updateMessage }]);
+  const delivery = await maker["work.push"]({ manifest });
+  assert.equal(delivery.state, "pending");
+  assert.deepEqual(delivery.warnings.filter(({ code }) => code === "publisher_outdated"), [{
+    code: "publisher_outdated", message: "已经交到 Hifabu。" + updateMessage,
+  }]);
+  assert.ok(cloudBlobs().length > before.length);
+  const cloudStatus = await getDeliveryStatus({ ...makerConn, id: delivery.id });
+  assert.equal(cloudStatus.state, "pending");
+  assert.equal(cloudStatus.waitingForPublisherUpdate, true);
+  assert.deepEqual(cloudStatus.manifest, doc);
+  assert.equal(JSON.parse(readFileSync(join(CLOUD, "deliveries", delivery.id + ".json"), "utf8")).waitingForPublisherUpdate, undefined);
+  const waiting = await maker["delivery.show"]({ id: delivery.id });
+  assert.equal(waiting.state, "waiting_for_publisher_update");
+  assert.equal(waiting.message, "还在 Hifabu 上，等发布机更新后收下。");
+  assert.deepEqual((await maker["delivery.list"]()).deliveries.find(({ id }) => id === delivery.id), waiting);
   const oldRelayRequests = [];
   const oldRelay = createServer((req, res) => {
     oldRelayRequests.push(req.url);
@@ -1290,12 +1329,18 @@ test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机�
   }
   const legacy = multiCutDelivery("test/legacy-with-covers-feature", group.name, ["旧清单"]);
   const legacyPush = await maker["work.push"]({ manifest: manifestFile("cut-covers-legacy.json", legacy) });
-  assert.ok((await listDeliveries(publisherConn)).some(({ id }) => id === legacyPush.id));
-  as(PUBLISHER);
-  await publisher["relay.pull"]();
+  const oldPull = await listDeliveries(publisherConn);
+  assert.ok(oldPull.some(({ id }) => id === legacyPush.id));
+  assert.ok(!oldPull.some(({ id }) => id === delivery.id));
+  assert.equal((await maker["delivery.show"]({ id: legacyPush.id })).state, "waiting");
+  const features = ["cut-targets", "cut-covers"];
+  const wrongVersion = await listDeliveries({ ...publisherConn, accepts: ["hifabu.delivery/2"], features });
+  assert.ok(!wrongVersion.some(({ id }) => id === delivery.id));
+  assert.equal((await maker["delivery.show"]({ id: delivery.id })).state, "waiting_for_publisher_update");
+  const upgradedPull = await listDeliveries({ ...publisherConn, features });
+  assert.deepEqual(upgradedPull.find(({ id }) => id === delivery.id).manifest, doc);
+  assert.equal((await maker["delivery.show"]({ id: delivery.id })).state, "waiting");
 
-  as(MAKER);
-  const preview = await maker["work.push"]({ manifest, dryRun: true });
   const expected = [
     ["带通用", "bilibili", "4:3", "cover_missing_ratio", /通用封面/],
     ["带通用", "bilibili", "16:9", "cover_unsupported", /^B站用 4:3 那张，16:9 那张暂时用不上$/],
@@ -1314,13 +1359,12 @@ test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机�
     }
   };
   checkProblems(preview);
-  const delivery = await maker["work.push"]({ manifest });
   checkProblems(delivery);
-  assert.ok(!(await listDeliveries(publisherConn)).some(({ id }) => id === delivery.id));
   as(PUBLISHER);
-  assert.deepEqual((await publisher["relay.pull"]()).ingested, [delivery.id]);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested.sort(), [delivery.id, legacyPush.id].sort());
   as(MAKER);
   const receipt = await maker["delivery.show"]({ id: delivery.id });
+  assert.equal(receipt.state, "awaiting_confirmation");
   checkProblems(receipt.summary);
   assert.ok(receipt.summary.problems.every((p) => p.accountId && p.account && p.handle));
   as(PUBLISHER);
