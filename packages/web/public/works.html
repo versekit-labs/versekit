@@ -383,7 +383,21 @@
     }
   }
 
+  /** 周视图开着时，现在的横线和过去的钟点每分钟跟一次；焦点在表里时先不重画。 */
+  let clock = null;
+  function keepTime() {
+    if (state.view === "week") {
+      clock ??= setInterval(() => {
+        if (!document.getElementById("list").contains?.(document.activeElement)) draw();
+      }, 60000);
+    } else if (clock != null) {
+      clearInterval(clock);
+      clock = null;
+    }
+  }
+
   function draw() {
+    keepTime();
     document.getElementById("views").innerHTML = VIEWS.map(([k, n]) => `<button type="button" data-view="${k}" aria-pressed="${k === state.view}">${n}</button>`).join("");
     const cal = state.view !== "list";
     for (const id of ["seg", "q"]) document.getElementById(id).hidden = cal;
@@ -444,11 +458,6 @@
     document.getElementById("list").innerHTML = `<div class="panel empty">读不到作品：${esc(err.message)}</div>`;
     document.getElementById("seg").innerHTML = "";
   }
-
-  // 现在的横线和过去的钟点跟着时间走；焦点在表里时先不重画。
-  setInterval(() => {
-    if (state.view === "week" && !document.getElementById("list").contains?.(document.activeElement)) draw();
-  }, 60000);
 
   shell.watchPublishes({
     displayed: () => state.works.flatMap((work) => work.platformList ?? []),
