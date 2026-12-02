@@ -32,12 +32,22 @@
 .d-item .x{grid-area:x;text-align:right}
 .d-fold{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;min-height:48px;padding:10px 16px;border:0;border-top:1px solid var(--line2);border-radius:0 0 var(--r-lg) var(--r-lg);background:none;font:inherit;font-size:13px;color:var(--ink2);text-align:left;cursor:pointer}
 .d-fold:first-child{border-top:0;border-radius:var(--r-lg)}
+.d-fold:not(:last-child){border-radius:0}
 .d-fold[aria-expanded=true]{border-radius:0}
+.d-missing{border-top:1px solid var(--line2)}
+.d-missing:first-child{border-top:0}
+.d-missing summary::-webkit-details-marker{display:none}
+.d-missing .d-collapse,.d-missing[open] .d-expand{display:none}
+.d-missing[open] .d-collapse{display:inline}
+.d-item a.t{color:inherit;text-decoration:none}
+.d-item a.t:hover b{text-decoration:underline}
+.d-status{grid-column:4/-1;grid-row:1;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:0 8px}
 @media (max-width:860px){
   .d-top{grid-template-columns:minmax(0,1fr)}
   .d-pf{grid-template-columns:96px minmax(0,1fr) 40px;gap:10px;padding:0 12px}
   .app .d-item{grid-template-columns:56px 20px minmax(0,1fr) auto;grid-template-areas:"th t t t" "th pf num x";row-gap:4px;column-gap:10px;padding:12px}
   .d-num{text-align:left}.d-num small{display:inline;margin-left:6px}
+  .d-status{grid-column:3/-1;grid-row:2;justify-content:flex-start}
   .d-item .typ{display:none}
 }
 </style>
@@ -67,27 +77,29 @@
   const pos = (x) => Math.max(0, Math.min(1, (Math.log2(x) + 2) / 4)) * 100;
   const mult = (r) => r.baseline?.multiple ?? null;
   const play = (r) => r.baseline?.play24h ?? null;
+  const hasNoData = (r) => play(r) == null && r.latest == null;
   const workHref = (r) => `/work?id=${encodeURIComponent(r.workId)}${r.cutId ? "&cut=" + encodeURIComponent(r.cutId) : ""}`;
 
   async function load() {
     const data = await VK.stats();
+    view.rows = data.rows ?? [];
     try {
       state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
     } catch {
       state.covers = new Map();
     }
-    // 只留已经发布满 24 小时、有 24 小时播放的；没有数的发布不在这页出现。
-    view.rows = (data.rows ?? []).filter((r) => r.publishedAt != null && play(r) != null);
   }
 
   function draw() {
-    const since = Date.now() - view.days * DAY;
-    const all = view.rows.filter((r) => r.publishedAt >= since);
+    const now = Date.now();
+    const since = now - view.days * DAY;
+    const all = view.rows.filter((r) => r.publishedAt != null && r.publishedAt >= since && r.publishedAt <= now - DAY);
+    const measured = all.filter((r) => play(r) != null);
     const pfs = [...new Set(all.map((r) => r.platform))];
     if (view.pf !== "all" && !pfs.includes(view.pf)) view.pf = "all";
     const byX = (a, b) => (mult(b) ?? -Infinity) - (mult(a) ?? -Infinity);
     const byT = (a, b) => b.publishedAt - a.publishedAt;
-    const ranked = all.filter((r) => mult(r) != null).sort(byX);
+    const ranked = measured.filter((r) => mult(r) != null).sort(byX);
 
     // 成片名只在认不出来时注明：同一个作品在同一个平台发了不止一支。
     const version = (r) => r.cutTitle && all.some((o) => o.workId === r.workId && o.platform === r.platform && o.cutId !== r.cutId)
@@ -101,8 +113,8 @@
       : `<div class="panel d-card"><div class="d-k">${kind}</div><div class="sub">${none}</div></div>`;
     const none = ranked.length ? "能和平时比的只有一条" : "还没有能和平时比的";
 
-    const plot = pfs.map((k) => {
-      const rs = all.filter((r) => r.platform === k);
+    const plot = [...new Set(measured.map((r) => r.platform))].map((k) => {
+      const rs = measured.filter((r) => r.platform === k);
       const scored = rs.filter((r) => mult(r) != null).sort(byX);
       const name = `<span class="pfn">${pfBadge(k)}${esc(pfName(k))}</span>`;
       if (!scored.length) {
@@ -116,22 +128,40 @@
         `<span class="n">${rs.length} 条</span></div>`;
     }).join("");
 
+    const itemTitle = (r) => `<b class="d-clip">${esc(r.title)}</b><span class="sub">${esc(when(r.publishedAt).day)}${version(r)}</span>`;
     const item = (r) => {
       const q = mult(r);
-      return `<a class="d-item" href="${workHref(r)}">${cover(state.covers.get(r.workId), 56, 32)}` +
-        `<span class="t"><b class="d-clip">${esc(r.title)}</b><span class="sub">${esc(when(r.publishedAt).day)}${version(r)}</span></span>` +
-        pfBadge(r.platform) +
-        `<span class="d-num">${fmt(play(r))}${q == null ? "" : `<small>平时 ${fmt(r.baseline.baselineMedian)}</small>`}</span>` +
+      const plays = play(r);
+      const head = `<a class="d-item" href="${workHref(r)}">${cover(state.covers.get(r.workId), 56, 32)}` +
+        `<span class="t">${itemTitle(r)}</span>${pfBadge(r.platform)}`;
+      if (plays == null) return head + '<span class="d-status sub">缺少 24 小时播放数据</span></a>';
+      return head +
+        `<span class="d-num">${fmt(plays)}${q == null ? "" : `<small>平时 ${fmt(r.baseline.baselineMedian)}</small>`}</span>` +
         (q == null ? "" : `<span class="typ ${ratioCls(q)}" role="img" aria-label="${ratioText(q)}，${esc(r.baseline.verdictLabel ?? "")}"><i style="width:${Math.min(100, q * 25)}%"></i><u></u></span>`) +
         `<span class="x ${ratioCls(q)}"${q == null ? ` title="${esc(r.baseline.reason ?? "还没法比")}"` : ""}>${ratioText(q)}</span></a>`;
     };
+    const accounts = VK.snapshot()?.accounts ?? [];
+    const missingItem = (r) => {
+      // stats.works 对外用平台与 handle 标识账号。
+      const account = accounts.find((a) => a.platform === r.platform && a.handle === r.handle);
+      const action = account?.state === "expired" ? "去登录" : account?.state === "banned" ? "查看账号" : null;
+      const reason = action ? `<span class="d-status sub"><span>${esc(pfName(r.platform))}${esc(VK.loginState(account).label)}</span>` +
+        `<a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(account.id)}">${action}</a></span>` : "";
+      return `<div class="d-item">${cover(state.covers.get(r.workId), 56, 32)}` +
+        `<a class="t" href="${workHref(r)}">${itemTitle(r)}</a>${pfBadge(r.platform)}${reason}</div>`;
+    };
     const shown = all.filter((r) => view.pf === "all" || r.platform === view.pf).sort(view.sort === "x" ? byX : byT);
     const compared = shown.filter((r) => mult(r) != null);
-    const rest = shown.filter((r) => mult(r) == null);
+    const rest = shown.filter((r) => mult(r) == null && !hasNoData(r));
+    const missing = shown.filter(hasNoData);
     const fold = rest.length
       ? `<button type="button" class="d-fold" data-more aria-expanded="${view.more}"><span>另有 ${rest.length} 条还不够比</span><span>${view.more ? "收起" : "展开"}</span></button>` +
         (view.more ? rest.map(item).join("") : "")
       : "";
+    const missingOpen = main.querySelector(".d-missing")?.open;
+    const missingFold = missing.length ? `<details class="d-missing"${missingOpen ? " open" : ""}>` +
+      `<summary class="d-fold"><span>${missing.length} 条发了但没采到数据</span><span aria-hidden="true"><span class="d-expand">展开</span><span class="d-collapse">收起</span></span></summary>` +
+      missing.map(missingItem).join("") + "</details>" : "";
 
     const seg = (attr, items, on, aria) => `<span class="seg" role="group" aria-label="${aria}">${items.map(([v, t]) => `<button type="button" data-${attr}="${esc(v)}" aria-pressed="${String(v) === String(on)}">${esc(t)}</button>`).join("")}</span>`;
 
@@ -140,10 +170,10 @@
       `<span class="r">${seg("d", [[7, "最近 7 天"], [30, "最近 30 天"]], view.days, "时间范围")}</span></div>` +
       (all.length ? `
       <div class="d-top">${card("最好的一条", ranked[0], none)}${card("最差的一条", ranked.length > 1 ? ranked[ranked.length - 1] : null, none)}</div>
-      <div class="d-sec"><h2>各平台</h2><details class="d-tip"><summary>和平时比 ⓘ</summary><p>平时 = 这个账号最近 20 条在发布 24 小时的播放中位数。2 倍以上算好，一半以下算差。每个平台只和自己比。</p></details></div>
-      <div class="panel">${plot}<div class="d-pf scale" aria-hidden="true"><div class="axis"><span style="left:0">0.25 倍</span><span style="left:50%">平时</span><span style="left:100%">4 倍</span></div></div></div>
+      ${plot ? `<div class="d-sec"><h2>各平台</h2><details class="d-tip"><summary>和平时比 ⓘ</summary><p>平时 = 这个账号最近 20 条在发布 24 小时的播放中位数。2 倍以上算好，一半以下算差。每个平台只和自己比。</p></details></div>
+      <div class="panel">${plot}<div class="d-pf scale" aria-hidden="true"><div class="axis"><span style="left:0">0.25 倍</span><span style="left:50%">平时</span><span style="left:100%">4 倍</span></div></div></div>` : ""}
       <div class="dbar"><h2>每一条</h2>${seg("pf", [["all", "全部"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}${seg("s", [["x", "按倍数"], ["t", "按时间"]], view.sort, "排序")}</div>
-      <div class="panel">${compared.map(item).join("")}${fold}</div>`
+      <div class="panel">${compared.map(item).join("")}${fold}${missingFold}</div>`
       : '<div class="panel empty">这段时间还没有发布满 24 小时的内容。发布满 24 小时后，每条和平时的对比会出现在这里。</div>');
   }
 

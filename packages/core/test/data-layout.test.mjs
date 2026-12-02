@@ -21,7 +21,7 @@ function row(id, platform, play, multiple, extra = {}) {
   };
 }
 
-async function render(rows) {
+async function render(rows, accounts = []) {
   let click;
   const main = { innerHTML: "", addEventListener: (type, fn) => { if (type === "click") click = fn; }, querySelectorAll: () => [], querySelector: () => null };
   const other = () => ({ innerHTML: "", textContent: "", hidden: false, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
@@ -36,7 +36,7 @@ async function render(rows) {
     async fetch(path) {
       const key = String(path).split("?")[0];
       const body = key === "/api/stats/works" ? { rows }
-        : key === "/api/bootstrap" ? { current: { id: "g1", name: "演示组" }, groups: [{ id: "g1", name: "演示组" }], accounts: [] }
+        : key === "/api/bootstrap" ? { current: { id: "g1", name: "演示组" }, groups: [{ id: "g1", name: "演示组" }], accounts }
           : { works: [] };
       return { ok: true, status: 200, json: async () => body };
     },
@@ -129,4 +129,56 @@ test("ACC-layout-13 成片名只在同一个作品同一平台发了两支时注
   assert.doesNotMatch((await render(ROWS)).html, /中文竖屏/);
   const two = [row("a", "tiktok", 400, 4, { workId: "w", cutId: "c1" }), row("b", "tiktok", 100, 1, { workId: "w", cutId: "c2", cutTitle: "英文横屏" })];
   assert.match((await render(two)).html, /英文横屏/);
+});
+
+test("ACC-datafix-01 三条发布满 24 小时却都没采到数据，显示可展开的三条与已知登录问题", async () => {
+  const rows = [
+    row("miss-bili", "bilibili", null, null, { handle: "bili", latest: null }),
+    row("miss-yt", "youtube", null, null, { handle: "yt", latest: null }),
+    row("miss-tt", "tiktok", null, null, { handle: "tt", latest: null, publishedAt: Date.now() - DAY }),
+  ];
+  const accounts = [
+    { id: "bili/real", platform: "bilibili", handle: "bili", groupId: "g1", state: "expired" },
+    { id: "bili-other", platform: "bilibili", handle: "other", groupId: "g2", state: "banned" },
+    { id: "yt", platform: "youtube", handle: "yt", groupId: "g1", state: "ok" },
+  ];
+  const { html } = await render(rows, accounts);
+  assert.match(html, /发布满 24 小时的 3 条/);
+  assert.doesNotMatch(html, /还没有发布满 24 小时的内容|还不够比|被平台限制/);
+  assert.match(list(html), /<details class="d-missing"><summary class="d-fold"><span>3 条发了但没采到数据<\/span>/);
+  assert.deepEqual(titles(list(html)), ["标题 miss-bili", "标题 miss-yt", "标题 miss-tt"]);
+  assert.match(html, /href="\/work\?id=w_miss-bili&cut=c_miss-bili"/);
+  assert.match(html, /B站要重新登录<\/span><a class="link" href="system\.html#tab=accounts&account=bili%2Freal">去登录<\/a>/);
+  assert.equal((html.match(/>去登录</g) ?? []).length, 1);
+});
+
+test("ACC-datafix-01 缺少 24 小时播放和没有快照分别显示，播放为 0 照样算有数据", async () => {
+  const page = await render([
+    row("zero", "tiktok", 0, 0),
+    row("partial", "bilibili", null, null, { latest: { metrics: { likes: 12 } } }),
+    row("missing", "bilibili", null, null, { latest: null }),
+    row("last-week", "youtube", null, null, { latest: null, publishedAt: Date.now() - 8 * DAY }),
+  ]);
+  assert.match(page.html, /发布满 24 小时的 4 条/);
+  assert.match(list(page.html), /标题 zero[\s\S]*另有 1 条还不够比[\s\S]*2 条发了但没采到数据/);
+  assert.doesNotMatch(page.html, /标题 partial|还不够比，要发满 5 条/);
+  page.click({ more: "" });
+  assert.match(list(page.html), /标题 partial[\s\S]*缺少 24 小时播放数据/);
+  page.click({ pf: "youtube" });
+  assert.match(list(page.html), /1 条发了但没采到数据[\s\S]*标题 last-week/);
+  assert.doesNotMatch(list(page.html), /标题 partial|标题 missing/);
+  page.click({ d: "7" });
+  assert.match(page.html, /发布满 24 小时的 3 条/);
+  assert.doesNotMatch(page.html, /标题 last-week/);
+});
+
+test("ACC-datafix-01 空状态只在时间范围内没有发满 24 小时的条目时显示", async () => {
+  const { html } = await render([
+    row("unpublished", "bilibili", null, null, { publishedAt: null }),
+    row("recent", "tiktok", 1, null, { publishedAt: Date.now() - DAY + 60_000 }),
+    row("out-of-range", "youtube", null, null, { publishedAt: Date.now() - 31 * DAY }),
+  ]);
+  assert.match(html, /发布满 24 小时的 0 条/);
+  assert.match(html, /这段时间还没有发布满 24 小时的内容/);
+  assert.doesNotMatch(html, /条发了但没采到数据/);
 });
