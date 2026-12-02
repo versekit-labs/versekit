@@ -47,24 +47,43 @@ button,a{-webkit-tap-highlight-color:transparent}
 .app .nv b{min-width:18px;height:18px;border-radius:9px;background:var(--mark);color:var(--ink);font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
 .app .health{margin-top:auto;padding:10px;font-size:12px;color:var(--ink2);line-height:1.9;border-top:1px solid var(--line)}
 .app .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--good);margin-right:7px;vertical-align:1px}
+.app .dot.wait{background:var(--mark);box-shadow:inset 0 0 0 1px #b99700}
 .app .dot.bad{background:var(--bad)}
 /* 摘要每行只占一行，放不下就截断，不折行（ACC-v3-fid-04、DESIGN-HANDBACK-11-17 第 9 条） */
 .app .health .nw{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .app .health .nw.ind{padding-left:13px}
+.app .health a{display:flex;align-items:center;gap:7px;min-height:32px;padding:0 4px;margin:0 -4px;border-radius:6px;text-decoration:none;color:var(--ink)}
+.app .health a:hover{background:#e8e8e4}
+.app .health a .dot{margin-right:0;flex:none}
+.app .health a>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.app .health .loc{color:var(--ink2);padding:4px 0;font-variant-numeric:tabular-nums}
 
-/* 账号组切换（DESIGN.md「账号组切换」） */
+/* 账号组切换（DESIGN.md「账号组切换」，ACC-layout-02） */
 .app .grp{position:relative;margin:0 0 10px}
 .app .grp summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:4px 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);cursor:pointer}
 .app .grp summary::-webkit-details-marker{display:none}
 .app .grp summary::after{content:"";width:6px;height:6px;border-right:1.5px solid var(--ink2);border-bottom:1.5px solid var(--ink2);transform:rotate(45deg);margin:-3px 2px 0 0;flex:none}
-.app .grp b{font-size:13px;font-weight:600;display:block}
-.app .grp small{font-size:12px;color:var(--ink2);display:block;line-height:1.3}
-.app .grp .menu{position:absolute;left:0;right:0;top:calc(100% + 4px);min-width:188px;background:var(--paper);border:1px solid var(--ctl);border-radius:10px;padding:4px;z-index:5;display:grid;gap:2px}
-.app .grp .menu a,.app .grp .menu button{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:4px 8px;border:0;border-radius:6px;background:none;text-align:left;text-decoration:none;font:inherit;color:var(--ink);width:100%}
-.app .grp .menu a:hover,.app .grp .menu button:hover{background:var(--hover)}
+.app .grp summary>span{min-width:0;overflow:hidden}
+.app .grp b{font-size:13px;font-weight:600;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.app .grp small{font-size:12px;color:var(--ink2);display:block;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.app .grp .menu{position:absolute;left:0;right:0;top:calc(100% + 4px);min-width:216px;background:var(--paper);border:1px solid var(--ctl);border-radius:10px;padding:4px;z-index:5;display:grid;gap:2px}
+.app .grp .menu .grp-row{display:flex;align-items:center;gap:2px;min-width:0}
+.app .grp .menu .grp-pick{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:4px 8px;border:0;border-radius:6px;background:none;text-align:left;text-decoration:none;font:inherit;color:var(--ink);flex:1;min-width:0}
+.app .grp .menu .grp-pick:hover{background:var(--hover)}
+.app .grp .menu .grp-pick>span{min-width:0;overflow:hidden}
+.app .grp .menu .grp-edit{flex:none;width:auto;min-height:36px;padding:0 8px;border:0;border-radius:6px;background:none;font-size:12px;color:var(--ink2);display:inline-flex;align-items:center;justify-content:center}
+.app .grp .menu .grp-edit:hover{background:var(--hover);color:var(--ink)}
+.app .grp .menu .grp-form{display:grid;gap:6px;padding:6px 4px}
+.app .grp .menu .grp-form input[type=text]{width:100%;height:34px}
+.app .grp .menu .grp-acts{display:flex;gap:6px}
+.app .grp .menu .grp-err{font-size:12px;color:var(--bad);line-height:1.4}
 .app .grp .tick{font-style:normal;font-size:12px;color:var(--ink2);flex:none}
 .app .grp .cnt{min-width:18px;height:18px;border-radius:9px;background:var(--mark);font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;padding:0 5px;flex:none}
-.app .grp .menu .btn{margin-top:2px;justify-content:center}
+.app .grp .menu .btn{margin-top:2px;height:34px;min-height:34px;width:100%;justify-content:center;border:1px solid var(--ctl);background:var(--paper);color:var(--ink);font-size:13px}
+.app .grp .menu .btn:hover{background:var(--hover)}
+.app .grp .menu .btn.pri{background:var(--ink);border-color:var(--ink);color:#fffffe;font-weight:600}
+.app .grp .menu .btn.pri:hover{background:#0b0c0e}
+.app .grp .menu .grp-acts .btn{margin-top:0;flex:1}
 .app .grp-tools{display:flex;align-items:center;gap:6px;flex:none}
 .app .grp-empty{display:flex;align-items:center;justify-content:center;min-height:44px;margin:0 0 10px;padding:4px 10px;border:1px dashed var(--ctl);border-radius:8px;background:var(--paper);color:var(--ink2);font-size:12px;text-decoration:none;text-align:center}
 .app .grp-empty:hover{background:var(--hover);color:var(--ink)}
@@ -263,7 +282,8 @@ video.cv{pointer-events:none}
   .app{grid-template-columns:minmax(0,1fr)}
   .app .nav{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line);overflow:visible}
   .app .brand{padding:4px 10px}
-  .app .health{display:none}
+  .app .health{flex:1 1 100%;margin-top:4px;padding:6px 10px 2px;display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;min-width:0}
+  .app .health a,.app .health .loc,.app .health .nw{max-width:100%}
   .app main{padding:20px 16px 60px}
   .prow,.prow.ed{grid-template-columns:20px minmax(0,1fr) auto}
   .prow .nm{display:none}
@@ -271,7 +291,7 @@ video.cv{pointer-events:none}
   .pdet{padding-left:0}
   .cp video,.cp .poster,.cp.vert video,.cp.vert .poster,.media-fallback,.cp.vert .media-fallback{height:220px}
   .app .grp{flex:1 1 100%;margin:0}
-  .app .grp .menu{position:static;margin-top:4px}
+  .app .grp .menu{position:static;margin-top:4px;min-width:0}
   .app .hd .r{margin-left:0}
 }.st.res{font-weight:600;color:var(--ink)}
 .st.res .x{font-size:14px}

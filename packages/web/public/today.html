@@ -227,10 +227,6 @@
     const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
       `<div class="bd"><div class="t">${esc(r.text)}</div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
       `<div class="a"><a class="btn" href="system.html#tab=accounts">去扫码</a></div></div>`).join("");
-    const groupRows = (data.others ?? []).map((o) => `<div class="oth" style="margin-top:14px"><span class="st wait"></span>` +
-      `<div class="bd"><div class="t">账号组「${esc(o.group.name)}」里还有 ${o.total} 件事等你</div>` +
-      `<div class="sub">这一页只显示当前账号组${current ? "「" + esc(current.name) + "」" : ""}的内容</div></div>` +
-      `<div class="a"><button class="btn" type="button" data-group="${esc(o.group.id)}">切过去</button></div></div>`).join("");
 
     const results = (data.results ?? []).slice(0, 5).map((r) => {
       const q = r.multiple;
@@ -274,7 +270,6 @@
       focus +
       (badOnes || relogin ? '<h2 class="sec">要处理</h2>' : "") +
       `<div class="others" ${more || badOnes || relogin || doneOnes ? "" : "hidden"}>${relogin}${more}${badOnes}${doneOnes}</div>` +
-      groupRows +
       `<h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>` +
       (results
         ? `<div class="tblwrap"><table><thead><tr><th>作品</th><th>平台</th><th class="n">24 小时播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${results}</tbody></table></div><div class="sub" style="padding-top:8px"><a class="link" href="data.html">看全部 →</a></div>`
@@ -305,7 +300,7 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-ver],[data-group],[data-edit-command]");
+    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-ver],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
 
@@ -361,9 +356,6 @@
         window.VKShell?.toast(dropMessage(p, cutTitle));
       });
       return;
-    }
-    if (d.group) {
-      act(async () => { await VK.useGroup(d.group); location.reload(); });
     }
   });
 
