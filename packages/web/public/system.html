@@ -106,13 +106,30 @@
 .app .pub-kv dt{color:var(--ink2)}
 .app .pub-kv dd{margin:0;display:grid;gap:4px;justify-items:start;overflow-wrap:anywhere}
 .app .pub-kv .sub{margin:0}
-.app .plan td:first-child{white-space:nowrap;font-weight:600}
-.app .pfs{display:flex;gap:10px 14px;flex-wrap:wrap}
-.app tr.planedit td{background:var(--mark-bg);border-bottom:1px solid var(--mark-line)}
+.app .plan-hd{margin:18px 0 12px;align-items:center}
+.app .plan-hd .sub{flex:1 1 260px;min-width:0}
+.app .plan-item{border-top:1px solid var(--line2)}
+.app .plan-item:first-child{border-top:0}
+.app .plan-row{display:flex;align-items:center;gap:10px 14px;padding:12px 16px;min-height:56px}
+.app .plan-name{font-weight:600;min-width:116px;flex:none}
+.app .plan-pfs{flex:1 1 180px;min-width:0}
+.app .pfs{display:flex;gap:8px 14px;flex-wrap:wrap}
+.app .plan-rhythm{font-size:12px;color:var(--ink2);white-space:nowrap;flex:none}
+.app .plan-edit{padding:12px 16px;background:var(--mark-bg);border-top:1px solid var(--mark-line)}
+.app .plan-item:first-child>.plan-edit:first-child{border-top:0;border-radius:var(--r-lg)}
+.app .plan-item:last-child>.plan-edit:last-child{border-radius:0 0 var(--r-lg) var(--r-lg)}
+.app .plan-item:only-child>.plan-edit:only-child{border-radius:var(--r-lg)}
 .app .pickpf{display:flex;gap:6px 16px;flex-wrap:wrap;margin:2px 0 10px}
 .app .pickpf label{display:inline-flex;gap:6px;align-items:center;min-height:32px;font-size:14px}
+.app .plan-rules{margin-top:14px;padding:0 16px}
+.app .plan-rules summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;color:var(--ink2);font-size:13px;list-style:none}
+.app .plan-rules summary::-webkit-details-marker{display:none}
+.app .plan-rules summary::before{content:"›";transition:transform .15s}
+.app .plan-rules[open] summary::before{transform:rotate(90deg)}
+.app .plan-rules .kv{grid-template-columns:124px minmax(0,1fr);padding:0 0 12px 16px;font-size:13px}
+.app .plan-rules .plan-rules-note{font-size:12px;color:var(--ink2);padding:0 0 14px 16px}
 .app input[type=number]{height:34px;width:72px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);color:var(--ink);font-family:inherit}
-@media (max-width:860px){.app .subin .acts{margin-left:0}.app .acc-row{flex-wrap:wrap;gap:8px 12px}.app .acc-row .acts{justify-content:flex-start}.app .acc-add-row .acts{margin-left:0}}
+@media (max-width:860px){.app .subin .acts{margin-left:0}.app .acc-row{flex-wrap:wrap;gap:8px 12px}.app .acc-row .acts{justify-content:flex-start}.app .acc-add-row .acts{margin-left:0}.app .plan-row{flex-wrap:wrap;gap:8px 12px}.app .plan-name{min-width:0}.app .plan-pfs{flex:1 1 100%}.app .plan-rhythm{margin-right:auto}.app .plan-rules .kv{grid-template-columns:minmax(0,1fr);gap:2px 0;padding-left:0}.app .plan-rules .kv dt{margin-top:8px}.app .plan-rules .kv dt:first-child{margin-top:0}.app .plan-rules .plan-rules-note{padding-left:0}}
 </style>
 </head>
 <body data-page="system">
@@ -190,7 +207,7 @@
     checktime: null,      // { time, value, busy, note }：视频号每天检查登录的钟点
     cloud: null, cloudError: null, cloudAction: null, cloudNote: "", cloudRecent: null,
     egress: null, ipStep: null, ipBusy: false, // 出口位置：/api/egress；ipStep = null | stay（继续用新位置，行内再确认）
-    plan: null, machine: null, update: null, relay: null, planEdit: null, planNote: "", planBusy: false, sectionErr: null,
+    plan: null, machine: null, update: null, relay: null, planEdit: null, planNote: "", planBusy: false, planRulesOpen: false, sectionErr: null,
     notesOpen: false, upd: null, updNote: "", updError: null, updBusy: false,
     checking: false, checkError: "", detailsOpen: false, receiving: false,
     cloudNoteAction: null,
@@ -588,15 +605,21 @@
     return head + platformsNote() + addPanel + `<div class="panel acc-list">${list}</div>` + checktimeRow();
   }
 
-  // ── 画页面：发布方案与平台规则 ───────────────────────────────────────────
+  // ── 画页面：发布方案与平台规则（ACC-layout-14）────────────────────────────
   const KIND_OPTS = [["*", "成片"], ["video", "视频"], ["image", "图片"]];
   const LANG_OPTS = [["*", "所有语言"], ["zh", "中文"], ["en", "English"]];
+  const planRhythm = (r) => (Number(r.delayDays) > 0 ? `送到后第 ${r.delayDays} 天起排` : "送到后马上排");
 
   function planRow(r, i) {
     const ed = ui.planEdit;
     const isEdit = ed && !ed.isNew && ed.i === i;
-    const cells = `<td>${esc(r.label)}</td><td><div class="pfs">${r.platforms.map((p) => pfn(p.platform, p.name)).join("") || '<span class="sub">还没有接入平台</span>'}</div></td><td class="sub">${esc(r.rhythm)}</td><td class="n"><button class="btn" data-plan="${i}">改</button></td>`;
-    return `<tr>${cells}</tr>` + (isEdit ? planEditor(r) : "");
+    const platforms = r.platforms.map((p) => pfn(p.platform, p.name)).join("") || '<span class="sub">还没有接入平台</span>';
+    return `<div class="plan-item">` +
+      `<div class="plan-row"><div class="plan-name">${esc(r.label)}</div>` +
+      `<div class="plan-pfs"><div class="pfs">${platforms}</div></div>` +
+      `<span class="plan-rhythm">${esc(planRhythm(r))}</span>` +
+      `<button class="btn" data-plan="${i}">改</button></div>` +
+      `${isEdit ? planEditor(r) : ""}</div>`;
   }
 
   function planEditor(r) {
@@ -604,20 +627,29 @@
     const opts = (list, cur, id, dis) => `<select id="${id}" aria-label="${id === "pe-kind" ? "成片类型" : "语言"}"${dis ? " disabled" : ""}>${list.map(([v, n]) => `<option value="${v}"${v === cur ? " selected" : ""}>${n}</option>`).join("")}</select>`;
     const picks = ui.plan.installedPlatforms.map((p) => `<label><input type="checkbox" data-pe-pf="${esc(p.platform)}"${ed.platforms.includes(p.platform) ? " checked" : ""}> ${esc(p.name)}</label>`).join("");
     const canRemove = !ed.isNew && ui.plan.rows.length > 1;
-    return `<tr class="planedit"><td colspan="4"><div class="sysrow" style="margin-top:0">${ed.isNew ? `<b style="font-weight:600">加一行</b>${opts(KIND_OPTS, ed.kind, "pe-kind")}${opts(LANG_OPTS, ed.language, "pe-lang")}` : `<b style="font-weight:600">${esc(r.label)}</b>`}</div>` +
+    return `<div class="plan-edit"><div class="sysrow" style="margin-top:0">${ed.isNew ? `<b style="font-weight:600">加一行</b>${opts(KIND_OPTS, ed.kind, "pe-kind")}${opts(LANG_OPTS, ed.language, "pe-lang")}` : `<b style="font-weight:600">${esc(r.label)}</b>`}</div>` +
       `<div class="pickpf" role="group" aria-label="发到哪些平台">${picks}</div>` +
       `<div class="sysrow" style="margin-top:0"><label>节奏：送到后第 <input type="number" id="pe-days" min="0" max="60" value="${ed.delayDays}" aria-label="送到后第几天起排"> 天起排</label>` +
       `<button class="btn" data-plansave${ui.planBusy ? " disabled" : ""}>保存</button><button class="link" data-plancancel>取消</button>${canRemove ? '<button class="link" data-planremove>删掉这一行</button>' : ""}` +
-      `<span class="say${ui.planNote ? " bad" : ""}" role="status">${esc(ui.planNote)}</span></div></td></tr>`;
+      `<span class="say${ui.planNote ? " bad" : ""}" role="status">${esc(ui.planNote)}</span></div></div>`;
   }
 
-  function planBlock(group) {
-    const head = `<h2 class="sec" id="plan">发布方案 · ${esc(group.name)} · 哪种成片发到哪些平台、按什么节奏</h2>`;
-    if (!ui.plan) return `${head}<div class="note bad">读不到发布方案：${esc(ui.sectionErr ?? "未知错误")}</div>`;
+  function planBlock() {
+    const intro = "哪一版成片发到哪些平台。新作品送到时按这个排，每条仍然要你确认。";
+    if (!ui.plan) {
+      return `<div class="hd plan-hd" id="plan"><div class="sub">${intro}</div></div>` +
+        `<div class="note bad">读不到发布方案：${esc(ui.sectionErr ?? "未知错误")}</div>`;
+    }
+    const resetBtn = ui.plan.isDefault ? "" : '<button class="link" data-planreset>恢复默认方案</button>';
+    const addBtn = ui.planEdit?.isNew ? "" : '<button class="btn" data-planadd>加一行</button>';
+    const head = `<div class="hd plan-hd" id="plan"><div class="sub">${intro}</div>` +
+      `${resetBtn || addBtn ? `<div class="r">${resetBtn}${addBtn}</div>` : ""}</div>`;
     const rows = ui.plan.rows.map(planRow).join("");
-    const adding = ui.planEdit?.isNew ? planEditor({ label: "" }) : "";
-    return `${head}<div class="tblwrap"><table class="plan"><thead><tr><th>成片</th><th>发到</th><th>节奏</th><th class="n"></th></tr></thead><tbody>${rows}${adding}</tbody></table></div>` +
-      `<div class="cmd">这是你自己的习惯，可以改；新作品送到后会按它生成平台稿和建议时间，每条仍然要你确认，已经生成的平台稿不受影响。${ui.planEdit?.isNew ? "" : '<button class="link" data-planadd>加一行</button>'}${ui.plan.isDefault ? "" : '<button class="link" data-planreset>恢复默认方案</button>'}</div>`;
+    const adding = ui.planEdit?.isNew ? `<div class="plan-item">${planEditor({ label: "" })}</div>` : "";
+    const content = rows || adding
+      ? `${rows}${adding}`
+      : '<div class="empty">还没有发布方案，点右上角「加一行」开始。</div>';
+    return `${head}<div class="panel plan-list">${content}</div>`;
   }
 
   /** 同一个数值的平台并成一行：「B站、小红书　每个账号每天最多 10 条」。 */
@@ -636,12 +668,13 @@
     const rows = rules.length
       ? `<dt>每天最多</dt><dd>${ruleLines(rules, "dailyCap", "capIsDefault", (n) => `每个账号 ${n} 条`)}</dd><dt>间隔</dt><dd>${ruleLines(rules, "minGapMinutes", "gapIsDefault", (n) => `同一个账号两条之间至少隔 ${n} 分钟`)}</dd>`
       : "";
-    return `<h2 class="sec">平台规则 · 对所有人一样，不能关</h2><div class="panel"><dl class="kv"><dt>确认</dt><dd>每一条都要人确认后才会发</dd><dt>TikTok 官方接口</dt><dd>单独确认，由你选择隐私级别</dd>${rows}<dt>AI 标注</dt><dd>每个平台按它的要求标注</dd></dl></div>` +
-      `<div class="cmd">你改的时间碰到规则时，会当场告诉你并给出最近的可用时间。</div>`;
+    return `<details class="panel plan-rules"${ui.planRulesOpen ? " open" : ""}><summary id="plan-rules" data-planrules>平台规则</summary>` +
+      `<dl class="kv"><dt>确认</dt><dd>每一条都要你确认后才会发</dd><dt>TikTok 官方接口</dt><dd>单独确认，由你选择隐私级别</dd>${rows}<dt>AI 标注</dt><dd>每个平台按它的要求标注</dd></dl>` +
+      `<div class="plan-rules-note">你改的时间碰到规则时，会当场告诉你并给出最近的可用时间。</div></details>`;
   }
 
   function tabPlan(group) {
-    return group ? planBlock(group) + rulesBlock() : '<div class="panel empty">先建一个账号组，再设发布方案。</div>';
+    return group ? planBlock() + rulesBlock() : '<div class="panel empty">先建一个账号组，再设发布方案。</div>';
   }
 
   // ── 画页面：这台发布机（ACC-layout-08）：平时三行加收起的「详情」，有情况才在上面加提示 ──
@@ -1545,7 +1578,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-component-reload]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-component-reload]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -1553,6 +1586,10 @@
     if ("details" in d) {
       e.preventDefault?.();
       ui.detailsOpen = !ui.detailsOpen;
+      draw();
+    } else if ("planrules" in d) {
+      e.preventDefault?.();
+      ui.planRulesOpen = !ui.planRulesOpen;
       draw();
     } else if ("updcheck" in d) await checkUpdate();
     else if ("receive" in d) await receiveNow();
