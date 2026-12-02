@@ -13,13 +13,13 @@ const approval = await import("../src/approval.mjs");
 before(() => core.migrate());
 
 let n = 0;
-function seed(state = "notify_pending") {
+function seed(state = "notify_pending", platform = "bilibili", errorCode = null) {
   const k = ++n;
   core.open().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,?,?)").run(`w${k}`, `标题${k}`, "/tmp/a.mp4", Date.now());
-  core.open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, "bilibili", `@h${k}`, Date.now());
+  core.open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, platform, `@h${k}`, Date.now());
   core.open()
-    .prepare("INSERT INTO publish (id, work_id, account_id, state, created_at, updated_at, error_message) VALUES (?,?,?,?,?,?,?)")
-    .run(`p${k}`, `w${k}`, `a${k}`, state, Date.now(), Date.now(), "平台说不行");
+    .prepare("INSERT INTO publish (id, work_id, account_id, state, created_at, updated_at, error_message, error_code) VALUES (?,?,?,?,?,?,?,?)")
+    .run(`p${k}`, `w${k}`, `a${k}`, state, Date.now(), Date.now(), "平台说不行", errorCode);
   return `p${k}`;
 }
 
@@ -28,6 +28,15 @@ test("链接签名可验证，改一个字符就失效", () => {
   assert.equal(approval.verifyApproval(token).p, "px");
   const tampered = token.slice(0, -1) + (token.endsWith("A") ? "B" : "A");
   assert.throws(() => approval.verifyApproval(tampered), /签名/);
+});
+
+test("ACC-unconfirmed-03 旧审批链接不能绕过核对重发", () => {
+  for (const platform of ["xiaohongshu", "youtube", "douyin"]) {
+    const id = seed("notify_pending", platform, "result_unconfirmed");
+    const token = approval.signApproval({ publishId: id });
+    assert.throws(() => approval.applyApproval(token, "retry"), { code: "result_unconfirmed", message: /请到作品页核对/ });
+    assert.equal(core.open().prepare("SELECT COUNT(*) AS n FROM run WHERE target_id = ?").get(id).n, 0);
+  }
 });
 
 test("过期的链接会被拒绝", () => {

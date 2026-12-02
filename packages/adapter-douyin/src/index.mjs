@@ -299,8 +299,32 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         await guard(ctx, where);
         return result;
       }
-      if (now() >= end) throw new Error(missing);
+      if (now() >= end) {
+        if (missing) throw new Error(missing);
+        return null;
+      }
       await sleep(SETTLE.afterClickMs);
+    }
+  }
+
+  async function readPublishedWork(ctx, title, sinceMs, signal, missing) {
+    const { tab } = ctx;
+    await tab.goto(page.urls(page.baseUrl(env)).manage);
+    await guard(ctx, "内容管理");
+    const works = await pointOrNull(tab, page.findWorksTab, page.T);
+    if (works) await tab.click(works);
+    return waitAfterClick(ctx, signal, "内容管理 → 作品", TIMEOUTS.element,
+      (tab) => tab.eval(page.publishedWork, title, sinceMs), missing);
+  }
+
+  async function verifyPublish({ accountId, copy, sinceMs }) {
+    const tab = await driver.openAccount({ accountId });
+    try {
+      return await readPublishedWork(ctxOf(tab, accountId), planDraft(copy).title, sinceMs ?? Number.MAX_SAFE_INTEGER);
+    } catch (error) {
+      throw await withEvidence(tab, accountId, "douyin-verify-publish", error);
+    } finally {
+      await tab.close().catch(() => {});
     }
   }
 
@@ -320,12 +344,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         (tab) => tab.eval(page.publishOutcome, page.T.publishSuccess), "没有等到抖音跳转或显示发布成功");
 
       step("到「内容管理 → 作品」核对");
-      await tab.goto(page.urls(page.baseUrl(env)).manage);
-      await guard(ctx, "内容管理");
-      const works = await pointOrNull(tab, page.findWorksTab, page.T);
-      if (works) await tab.click(works);
-      return await waitAfterClick(ctx, signal, "内容管理 → 作品", TIMEOUTS.element,
-        (tab) => tab.eval(page.publishedWork, title, clickedAt), "抖音那边没核对到这一条");
+      return await readPublishedWork(ctx, title, clickedAt, signal, "抖音那边没核对到这一条");
     } catch (err) {
       throw unconfirmed(`已点发布，${err?.code === "timeout" ? "回读已经超时" : err?.message ?? "回读失败"}`, err);
     }
@@ -508,6 +527,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       cover: { slots: BUILTIN_COVER_SLOTS.douyin },
       publish: "web",
       collect: "none",
+      verifyPublish: true,
       draft: false,
       visibility: [], // 按发布页默认的公开可见范围发布。
       requiresQualification: false,
@@ -528,6 +548,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     check,
     loginStatus,
     publish,
+    verifyPublish,
   };
 }
 

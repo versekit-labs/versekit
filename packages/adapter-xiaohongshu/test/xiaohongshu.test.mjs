@@ -214,6 +214,17 @@ test("note manager lookup matches title and ignores older same-title notes", () 
   assert.equal(findPostedNote(bodies, "other", since), null);
 });
 
+test("ACC-unconfirmed-03 重发前只把本轮开始后、带时间的唯一同名笔记认作原稿", () => {
+  const since = Date.now();
+  const find = (...notes) => findPostedNote([{ data: { notes } }], "T", since, { strict: true });
+  const old = { id: "old", title: "T", post_time: since - 1000 };
+  const undated = { id: "undated", title: "T" };
+  const match = { id: "match", title: "T", post_time: since + 1000 };
+  assert.equal(find(old, undated), null);
+  assert.equal(find(old, undated, match), "match");
+  assert.equal(find(match, { ...match, id: "ambiguous" }), null);
+});
+
 test("result_unconfirmed is not retryable and never escalates to draft", () => {
   assert.equal(isRetryable("result_unconfirmed"), false);
   assert.equal(ERROR_CODES.result_unconfirmed.escalateTo, undefined);

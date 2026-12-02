@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit } from "./index.mjs";
-import { queuePublish } from "./runner.mjs";
+import { queueCollect, queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
@@ -654,6 +654,7 @@ export const PUBLISH_STATE_GROUP = {
   covered: "covered",
 };
 export const DROPPABLE_PUBLISH_STATES = new Set(["failed", "blocked", "expired"]);
+export const resultUnconfirmed = (row) => row.state === "notify_pending" && row.error_code === "result_unconfirmed";
 const COVERING_STATES = ["published", "published_limited", "queued", "auto_running", "draft_running", "draft_pending", "notify_pending"];
 export const isForcedPrivate = (p) => p.state === "published_limited" && (p.error?.code ?? p.error_code) === "visibility_forced_private";
 
@@ -1219,6 +1220,14 @@ export function getPublish(publishId) {
         WHERE p.id = ?`,
     )
     .get(publishId) ?? null;
+}
+
+export function publishAttemptStartedAt(publishId) {
+  return open().prepare(
+    `SELECT created_at FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
+     AND json_extract(payload_json, '$.to') IN ('auto_running', 'draft_running')
+     ORDER BY created_at DESC LIMIT 1`,
+  ).get(publishId)?.created_at ?? null;
 }
 
 /**
@@ -1828,12 +1837,29 @@ function cancelQueuedPublishRuns(conn, publishId) {
   conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
 }
 
+export function recordConfirmedPublish(row, { reason, patch, collectAt }) {
+  return inTransaction(() => {
+    transitionPublish(row.id, "published", { reason, patch });
+    if (collectAt) queueCollect(row.id, row.account_id, { runAfter: collectAt });
+  });
+}
+
+export function requeuePublish(row, patch) {
+  return inTransaction(() => {
+    transitionPublish(row.id, "queued", { reason: "manual_retry", patch });
+    queuePublish(row);
+  });
+}
+
 export function dropPublish({ publishId }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
     const oldDouyinDraft = row.platform === "douyin" && row.state === "draft_pending";
-    if (!oldDouyinDraft && !DROPPABLE_PUBLISH_STATES.has(row.state)) throw coded("not_droppable", `当前状态 ${row.state} 不能选「不发了」`);
+    if (["auto_running", "draft_running"].includes(row.state)) throw coded("not_droppable", "正在发，停不下来了");
+    if (!oldDouyinDraft && row.state !== "queued" && !resultUnconfirmed(row) && !DROPPABLE_PUBLISH_STATES.has(row.state)) {
+      throw coded("not_droppable", `当前状态 ${row.state} 不能选「不发了」`);
+    }
     transitionPublish(publishId, "canceled", { reason: "你选了不发了" });
     cancelQueuedPublishRuns(open(), publishId);
     return { publishId, state: "canceled" };
@@ -2024,7 +2050,7 @@ export function skipCut({ cutId }) {
   const rows = all.filter((r) => r.state === "pending_confirm");
   if (!rows.length) {
     if (all.some((r) => r.state === "skipped")) return { cutId, title: cut.title, skipped: [], already: true };
-    fail(`成片「${cut.title}」没有等确认的平台稿可以跳过（已确认的请在排期里取消）`);
+    fail(`成片「${cut.title}」没有等确认的平台稿可以跳过`);
   }
   const skipped = inTransaction(() =>
     rows.map((r) => {

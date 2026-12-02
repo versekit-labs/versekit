@@ -59,22 +59,28 @@ const NOTE_LIST_API = /\/api\/galaxy\/[^?]*note\/user\/posted/;
 const NOTE_MANAGER = "https://creator.xiaohongshu.com/new/note-manager";
 
 /** 笔记管理列表里按标题 + 时间找刚发的那条（早于点击时间的同名旧笔记不算）。 */
-export function findPostedNote(bodies, title, sinceMs) {
+const postedNotes = (body) => body?.data?.notes ?? body?.data?.note_infos;
+
+export function findPostedNote(bodies, title, sinceMs, { strict = false } = {}) {
+  const matches = new Set();
   for (const body of bodies) {
-    const notes = body?.data?.notes ?? body?.data?.note_infos ?? [];
+    const notes = postedNotes(body) ?? [];
     for (const n of notes) {
       if (text(n.display_title ?? n.title) !== title) continue;
       const raw = n.post_time ?? n.time ?? n.create_time ?? n.publish_time;
+      if (strict && (raw == null || !Number.isFinite(Number(raw)) || !Number.isFinite(sinceMs))) continue;
       if (raw != null) {
         const t = Number(raw);
         const ms = t < 1e12 ? t * 1000 : t;
-        if (Number.isFinite(ms) && ms < sinceMs - 5 * 60e3) continue;
+        if (Number.isFinite(ms) && ms < sinceMs - (strict ? 0 : 5 * 60e3)) continue;
       }
       const id = n.id ?? n.note_id;
-      if (id) return String(id);
+      if (!id) continue;
+      if (!strict) return String(id);
+      matches.add(String(id));
     }
   }
-  return null;
+  return matches.size === 1 ? matches.values().next().value : null;
 }
 
 const text = (v) => (v == null ? "" : String(v).trim());
@@ -239,16 +245,33 @@ function wrap(tab, accountId, tag) {
   };
 }
 
-/** 去笔记管理按标题 + 时间核对一次；拿不到（页面/接口异常）当作没核对到，不抛错。 */
-async function verifyInNoteManager(tab, title, sinceMs) {
+/** 按标题和时间核对。重发前只采用带时间的唯一匹配。 */
+async function verifyInNoteManager(tab, title, sinceMs, { strict = false } = {}) {
+  const match = (frames) => findPostedNote(frames.map(({ body }) => body), title, sinceMs, { strict });
   try {
     const found = await tab.collectJson(NOTE_LIST_API, () => tab.goto(NOTE_MANAGER, { waitUntil: "domcontentloaded" }), {
       timeout: 20e3,
-      until: (f) => !!findPostedNote(f.map((x) => x.body), title, sinceMs),
+      until: (frames) => strict ? frames.some(({ body }) => Array.isArray(postedNotes(body))) : Boolean(match(frames)),
     });
-    return findPostedNote(found.map((x) => x.body), title, sinceMs);
-  } catch {
+    if (strict && !found.some(({ body }) => Array.isArray(postedNotes(body)))) {
+      throw new AdapterError("flaky_ui", "小红书笔记管理没有返回作品列表");
+    }
+    return match(found);
+  } catch (error) {
+    if (strict) throw error;
     return null;
+  }
+}
+
+async function verifyPublish({ accountId, copy, sinceMs }) {
+  const tab = await openAccount({ accountId });
+  try {
+    const id = await verifyInNoteManager(tab, text(copy.title), sinceMs, { strict: true });
+    return id ? { id, url: `https://www.xiaohongshu.com/explore/${id}` } : null;
+  } catch (error) {
+    throw await wrap(tab, accountId, "verify-publish")(error);
+  } finally {
+    await tab.close().catch(() => {});
   }
 }
 
@@ -647,6 +670,7 @@ export default {
     cover: { slots: BUILTIN_COVER_SLOTS.xiaohongshu },
     publish: "web",
     collect: "web",
+    verifyPublish: true,
     draft: false,
     visibility: [],
     requiresQualification: false,
@@ -660,5 +684,6 @@ export default {
   },
   check,
   publish,
+  verifyPublish,
   collect,
 };

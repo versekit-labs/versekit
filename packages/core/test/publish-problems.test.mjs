@@ -86,7 +86,7 @@ test("ACC-problems-02 已补上的小红书不进今天的计数，同一平台�
   assert.equal(store.getPublish(failed).state, "failed", "覆盖关系只在读时计算");
 });
 
-test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原始失败，且只取消出问题的稿", () => {
+test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原始失败", () => {
   const f = fixture();
   const states = ["failed", "blocked", "expired", "published", "published_limited", "queued", "pending_confirm", "skipped", "canceled"];
   const drafts = states.map((state) => {
@@ -100,7 +100,7 @@ test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原�
   const before = Object.fromEntries(["publish", "run", "event"].map((table) => [table, count(table)]));
 
   for (const { state, publishId, runId } of drafts) {
-    if (!store.DROPPABLE_PUBLISH_STATES.has(state)) {
+    if (!["failed", "blocked", "expired", "queued"].includes(state)) {
       assert.throws(() => handlers["publish.drop"]({ publishId }), { code: "not_droppable", message: new RegExp(state) });
       assert.equal(store.getPublish(publishId).state, state);
       continue;
@@ -114,7 +114,7 @@ test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原�
   }
   assert.equal(count("publish"), before.publish);
   assert.equal(count("run"), before.run);
-  assert.equal(count("event"), before.event + 3);
+  assert.equal(count("event"), before.event + 4);
 });
 
 test("ACC-problems-08 作品详情只给主动选不发了的稿返回取消事件时间", () => {
@@ -163,6 +163,10 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
   const skip = f.publish(f.account("douyin"));
   const queued = f.publish(f.account("tiktok"));
   setState(queued, "queued");
+  const uncertain = f.publish(f.otherAccount("youtube"));
+  const manual = f.publish(f.otherAccount("youtube"));
+  setState(uncertain, "notify_pending", "result_unconfirmed");
+  setState(manual, "notify_pending", "result_unconfirmed");
   const daemon = await startDaemon({ offline: true, port: 0, handlers });
   const post = async (path, body = {}) => {
     const response = await fetch(`http://127.0.0.1:${daemon.port}/api/${path}`, {
@@ -184,7 +188,13 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
     setState(replaced, "failed");
     assert.equal((await post(`publishes/${replaced}/retry`, { again: true })).data.state, "queued");
     assert.equal((await command("drop", drop)).state, "canceled");
-    assert.equal((await post(`publishes/${queued}/drop`)).data.error.code, "not_droppable");
+    assert.equal((await post(`publishes/${queued}/drop`)).data.state, "canceled");
+    assert.equal((await post(`publishes/${manual}/confirm`, { url: "javascript:alert(1)" })).data.error.code, "invalid_publish_url");
+    assert.equal((await post(`publishes/${manual}/confirm`)).data.state, "published");
+    const url = "https://example.test/video/52?w=1&v=2";
+    await assert.rejects(() => runCli("publish", "confirm", uncertain, "--url", "--human"), /publish confirm.*--url/);
+    assert.equal((await command("confirm", "--url", url, uncertain)).state, "published");
+    assert.equal(store.getPublish(uncertain).external_url, url);
     assert.equal((await command("ack", limited)).state, "published_limited");
     assert.equal((await post(`publishes/${limited}/ack`)).data.ackedAt, store.getPublish(limited).acked_at);
     await cliError("not_skippable", "skip", "--publish", queued);

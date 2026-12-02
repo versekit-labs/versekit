@@ -412,12 +412,31 @@ test("ACC-douyin-pub-03 发布点击后的进程中断与重领，只有显式 p
 
   const other = setup();
   state.recordPublishClick(other.pub, sim.now());
-  assert.deepEqual(createCoreHandlers({ adapters: [info] })["publish.retry"]({ publishId: pub }), { publishId: pub, state: "queued" });
+  const retry = createCoreHandlers({ adapters: [info] })["publish.retry"];
+  const checked = await retry({ publishId: pub });
+  assert.equal(checked.check, "not_found");
+  assert.equal(checked.requiresConfirmation, true);
+  assert.ok(state.hasPublishClick(pub));
+  assert.ok(sim.site.log.includes(`goto ${new URL(page.urls(page.baseUrl()).manage).pathname}`));
+  assert.ok(!sim.site.log.includes("click PUBLISH"));
+  assert.deepEqual(retry({ publishId: pub, again: true }), { publishId: pub, state: "queued" });
   assert.equal(state.hasPublishClick(pub), false);
   assert.equal(state.hasPublishClick(other.pub), true);
   assert.equal(await runner.tick(), 1);
   assert.equal(rowOf(pub).state, "published");
   assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
+});
+
+test("ACC-unconfirmed-03 抖音重发前在作品列表认出原作品，避开上传页和发布按钮", async () => {
+  const { adapter, sim, input, pub } = setup();
+  core.transitionPublish(pub, "auto_running");
+  core.transitionPublish(pub, "notify_pending", { patch: { error_code: "result_unconfirmed" } });
+  sim.site.works.push({ id: "52", title: input().copy.title, at: Date.now() });
+  const retry = createCoreHandlers({ adapters: [validateAdapter(adapter)] })["publish.retry"];
+  assert.equal((await retry({ publishId: pub })).state, "published");
+  assert.equal(rowOf(pub).external_id, "52");
+  assert.equal(sim.site.opened, sim.site.closed);
+  assert.ok(!sim.site.log.some((line) => line.endsWith("/upload") || line === "click PUBLISH"));
 });
 
 test("ACC-douyin-pub-02 core 总时限在鼠标点击后触发时也不会允许自动重试", async () => {

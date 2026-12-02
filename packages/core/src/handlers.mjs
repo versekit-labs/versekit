@@ -13,7 +13,7 @@ import { isLoopback } from "../../cloud/src/transport.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
-import { queuePublish, queueCollect, MAX_ATTEMPTS } from "./runner.mjs";
+import { queueCollect, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
 import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
@@ -76,6 +76,16 @@ const egressSummary = (groupId) => {
 const HEARTBEAT_STALE_MS = 90e3;
 
 const RETRYABLE_STATES = new Set(["failed", "blocked", "expired", "notify_pending", "draft_pending"]);
+
+function publishLink(url) {
+  if (url == null || !url.trim()) return null;
+  const value = url.trim();
+  const parsed = URL.parse(value);
+  if (!/^https?:\/\//i.test(value) || !parsed || parsed.username || parsed.password) {
+    throw Object.assign(new Error("请填写以 https:// 或 http:// 开头的作品链接"), { code: "invalid_publish_url" });
+  }
+  return parsed.href;
+}
 
 const platformLabel = (platform) =>
   overview.MATRIX_COLUMNS.find((column) => column.platform === platform || column.aliases.includes(platform))?.label ?? overview.loginPlatformLabel(platform);
@@ -186,12 +196,78 @@ export function loginHint(platform, accountId) {
 export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, offline = false } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const manualUpdate = updater && updates.createManualUpdate({ ...updater, platformLabel, log });
+  const checking = new Map();
+  const retryReady = new Map();
+
+  function recordConfirmed(row, { url, externalId, reason = "confirmed_by_operator" } = {}) {
+    const publishedAt = row.published_at ?? Date.now();
+    const patch = {
+      published_at: publishedAt,
+      ...(url ? { external_url: url } : {}),
+      ...(externalId ? { external_id: externalId } : {}),
+      ...(store.resultUnconfirmed(row) ? { error_code: null, error_message: null } : {}),
+    };
+    const next = nextCollectAt(publishedAt);
+    store.recordConfirmedPublish(row, { reason, patch, collectAt: byPlatform.get(row.platform)?.collect === "none" ? null : next });
+    retryReady.delete(row.id);
+    return { publishId: row.id, state: "published" };
+  }
+
+  async function checkBeforeRetry(row) {
+    const publishId = row.id;
+    const adapter = byPlatform.get(row.platform)?.adapter;
+    let check = offline ? "offline" : "unsupported";
+    if (!offline && adapter?.capabilities?.verifyPublish === true) {
+      let match;
+      try {
+        match = await adapter.verifyPublish({
+          publishId,
+          accountId: row.account_id,
+          copy: store.resolvePublishCopy(publishId),
+          sinceMs: store.publishAttemptStartedAt(publishId),
+        });
+        if (match && (!match.id || !publishLink(match.url))) throw new Error("适配器未返回有效的作品 ID 和链接");
+        check = "not_found";
+      } catch (error) {
+        check = "failed";
+        match = null;
+        const message = `没能核对${platformLabel(row.platform)}上的发布结果：${error.message}`;
+        emit({ type: "publish.needs_human", severity: "warn", publishId, dedupeKey: `publish:${publishId}:verify:${row.updated_at}`,
+          payload: { error_code: error.code ?? "publish_verify_failed", message, evidence: error.evidence } });
+      }
+      // 核对时仍能手动确认或撤回。只处理刚才核对的这一轮发布。
+      const current = store.getPublish(publishId);
+      if (!current || !store.resultUnconfirmed(current) || current.updated_at !== row.updated_at) {
+        throw Object.assign(new Error("这条稿的状态已经变了，请刷新后查看"), { code: "publish_changed" });
+      }
+      if (match) {
+        return { ...recordConfirmed(current, { url: publishLink(match.url), externalId: match.id, reason: "verified_before_retry" }),
+          message: "核对到了，已经发出去，没有重发" };
+      }
+    }
+    retryReady.set(publishId, row.updated_at);
+    const platform = platformLabel(row.platform);
+    const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${platform}核对`;
+    const message = `${check === "failed" ? "没能自动核对。" : ""}${prompt}。确定没发出去的话，点重发`;
+    return { publishId, state: row.state, requiresConfirmation: true, check, message,
+      next: `确认没发出去后：vk publish retry ${publishId} --again` };
+  }
+
   function retryPublish({ publishId, again = false }, adapters = byPlatform) {
     const row = store.getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
     if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
     if (!RETRYABLE_STATES.has(row.state)) fail(`当前状态 ${row.state} 不能重试`);
+    const unconfirmed = store.resultUnconfirmed(row);
+    if (unconfirmed && (!again || retryReady.get(publishId) !== row.updated_at)) {
+      if (!checking.has(publishId)) {
+        retryReady.delete(publishId);
+        const result = checkBeforeRetry(row).finally(() => checking.delete(publishId));
+        checking.set(publishId, result);
+      }
+      return checking.get(publishId);
+    }
     const coveredBy = again === true ? null : store.coveredByFor(row);
     if (coveredBy) {
       const timing = ["published", "published_limited"].includes(coveredBy.state) ? "发了" : "安排发布了";
@@ -203,11 +279,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         retryPublish({ publishId, again }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
     }
     // 旧稿曾把 auto 写成 draft。只有人工重试还可发布的抖音稿才恢复 auto。
-    const patch = row.platform === "douyin" && row.mode === "draft" && row.state !== "draft_pending" ? { mode: "auto" } : {};
+    const patch = {
+      ...(row.platform === "douyin" && row.mode === "draft" && row.state !== "draft_pending" ? { mode: "auto" } : {}),
+      ...(unconfirmed ? { error_code: null, error_message: null } : {}),
+    };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
     if (row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
-    transitionPublish(publishId, "queued", { reason: "manual_retry", patch });
-    queuePublish({ id: publishId, account_id: row.account_id });
+    store.requeuePublish(row, patch);
+    retryReady.delete(publishId);
     return { publishId, state: "queued" };
   }
 
@@ -1529,7 +1608,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "publish.retry": (args) => retryPublish(args),
 
-    "publish.drop": store.dropPublish,
+    "publish.drop": (args) => {
+      const result = store.dropPublish(args);
+      retryReady.delete(args.publishId);
+      return result;
+    },
 
     "publish.ack": store.ackPublish,
 
@@ -1550,21 +1633,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       return { publishId, state: "published", note: "本地状态已放行；平台侧可见性核实待 followup 核实器" };
     },
 
-    "publish.confirm": ({ publishId }) => {
+    "publish.confirm": ({ publishId, url }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
       if (!["notify_pending", "draft_pending"].includes(row.state)) fail(`当前状态 ${row.state} 不需要确认`);
-      const publishedAt = row.published_at ?? Date.now();
-      transitionPublish(publishId, "published", {
-        reason: "confirmed_by_operator",
-        patch: row.published_at ? {} : { published_at: publishedAt },
-      });
-      // 人工确认的发布也要进采集节奏，否则 notify 模式的作品永远没有数据。
-      const next = nextCollectAt(publishedAt);
-      if (next && byPlatform.get(row.platform)?.collect !== "none") {
-        enqueue({ kind: "collect", targetType: "publish", targetId: publishId, lane: row.account_id, priority: 200, runAfter: next });
-      }
-      return { publishId, state: "published" };
+      return recordConfirmed(row, { url: publishLink(url) });
     },
 
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。

@@ -30,7 +30,7 @@ import { call, send, ensureDaemon } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
 import { formatBytes } from "../../relay/src/status.mjs";
-import { parseArgv, loginCommandOf } from "./argv.mjs";
+import { parseArgv, loginCommandOf, VALUE_FLAGS } from "./argv.mjs";
 import { finishWindowLogin, fallbackLoginStatus } from "./login-web.mjs";
 import { createRelayUploadQueue } from "./relay-upload.mjs";
 import * as service from "./service.mjs";
@@ -39,6 +39,8 @@ import * as updates from "../../core/src/update.mjs";
 
 // ---------------------------------------------------------------- argv
 
+// 发布结果确认只在完整版提供，制作机继续使用共用的参数表。
+VALUE_FLAGS.add("--url");
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -1974,9 +1976,15 @@ async function cmdPublish() {
   if (["retry", "release", "confirm", "drop", "ack", "unskip"].includes(sub)) {
     const command = findCommand(`publish.${sub}`);
     const publishId = pos[2];
-    if (!publishId) throw new Error(`用法：${command.cli.usage}`);
-    const data = await send(command.name, { publishId, ...(sub === "retry" && has("--again") ? { again: true } : {}) }, { log });
-    if (human) console.log(`${publishId} → ${sub === "ack" ? "知道了" : data.state}`);
+    const wantsUrl = sub === "confirm" && Object.hasOwn(flags, "--url");
+    const url = val("--url");
+    if (!publishId || (wantsUrl && !url)) throw new Error(`用法：${command.cli.usage}`);
+    const data = await send(command.name, {
+      publishId,
+      ...(sub === "retry" && has("--again") ? { again: true } : {}),
+      ...(wantsUrl ? { url } : {}),
+    }, { log, ...(sub === "retry" ? { timeout: 120_000 } : {}) });
+    if (human) console.log([`${publishId} → ${sub === "ack" ? "知道了" : data.state}`, data.message, data.next].filter(Boolean).join("\n"));
     else out(data);
     return data;
   }
@@ -2368,7 +2376,7 @@ function usage() {
       "  hifabu egress [recheck | geodb | accept --yes | wait] [--group <组>]  发布机出口位置：看、再探测、重新下载位置库、继续用新位置、等我关掉代理",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
-      ...["retry", "approve", "skip", "unskip", "drop", "ack"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
+      ...["retry", "approve", "skip", "unskip", "drop", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
       "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>]  确认前改标题或时间",

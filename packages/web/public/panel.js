@@ -222,9 +222,11 @@ window.VKPanel = function createPanel(state) {
   const cutHasPending = (cut) => pending(cut).length > 0;
   const canDrop = (p) => ["failed", "blocked", "expired"].includes(p.state);
   const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
-  const douyinUnconfirmed = (p) => p.platform === "douyin" && p.state === "notify_pending" && p.error?.code === "result_unconfirmed";
-  const retryCaution = "先到抖音「内容管理 → 作品」核对，确认没发出去再重试，否则可能发两次。";
-  const needsAttention = (p) => douyinUnconfirmed(p) || (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
+  const resultUnconfirmed = (p) => p.state === "notify_pending" && p.error?.code === "result_unconfirmed";
+  const reviewMessage = "可能已经发出去了，结果没确认到";
+  const needsAttention = (p) => resultUnconfirmed(p) || (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
+  const reviewsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter(resultUnconfirmed);
+  const reviewText = (n) => n ? `${n} 条要你核对` : "";
   const dropMessage = (p, cutTitle) => `已不发：${pfName(p.platform)} · ${cutTitle}。记录留在作品页`;
   const openPublished = (url, label = "打开这条") => /^https?:\/\//i.test(url ?? "")
     ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : "";
@@ -246,6 +248,7 @@ window.VKPanel = function createPanel(state) {
     const left = cuts.filter(cutHasPending);
     const total = cuts.reduce((n, c) => n + pending(c).length, 0);
     const drafts = draftsOf(work);
+    const review = reviewText(reviewsOf(work).length);
     const bits = [];
     if (left.length) {
       const multi = cuts.length > 1;
@@ -253,6 +256,7 @@ window.VKPanel = function createPanel(state) {
       bits.push(multi ? `${done} / ${cuts.length} 支成片已处理，还有 ${total} 条等你` : `${total} 条等你确认`);
     }
     if (drafts.length) bits.push(draftText(drafts));
+    if (review) bits.push(review);
     return bits.length ? bits.join(" · ") : "都处理完了";
   }
 
@@ -355,6 +359,7 @@ window.VKPanel = function createPanel(state) {
 
   // 现在发的平台稿确认后，开始时间就是确认那一刻：已经到点的 queued 说「正在发」（ACC-v3-time-07）。
   const sendingNow = (p) => p.state === "queued" && p.scheduledAt != null && p.scheduledAt <= Date.now();
+  const withdraw = (id) => `<button class="link" type="button" data-withdraw="${esc(id)}">不发了</button>`;
 
   const skipButton = (p, label = "不发") => `<button class="link" type="button" data-skip-pub="${esc(p.id)}">${label}</button>`;
   const skippedRow = (p) => `<span class="sub">不发 · <button class="link" type="button" data-unskip-pub="${esc(p.id)}">恢复</button></span>`;
@@ -367,11 +372,11 @@ window.VKPanel = function createPanel(state) {
       const visibility = p.platform === "douyin" && p.state === "pending_confirm" ? '<span class="sub">公开发布</span> ' : "";
       if (hasCopyFix) return `<span>${visibility}${skipButton(p)}</span>`;
       const edit = `<button class="link" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(pfName(p.platform))}的内容或时间">改</button>`;
-      return p.state === "pending_confirm" ? `<span>${visibility}${edit} ${skipButton(p)}</span>` : edit;
+      return p.state === "pending_confirm" ? `<span>${visibility}${edit} ${skipButton(p)}</span>` : `<span>${edit} ${withdraw(p.id)}</span>`;
     }
-    if (p.state === "queued") return `<span class="st sched">${sendingNow(p) ? "正在发" : "已确认"}</span>`;
-    if (p.state === "auto_running" || p.state === "draft_running") return '<span class="st sched">发布中</span>';
-    if (p.state === "notify_pending") return `<span class="st wait">${douyinUnconfirmed(p) ? "结果待确认" : "待人工确认"}</span>`;
+    if (p.state === "queued") return `<span><span class="st sched">${sendingNow(p) ? "正在发" : "已确认"}</span> ${withdraw(p.id)}</span>`;
+    if (["auto_running", "draft_running"].includes(p.state)) return '<span class="st sched">正在发，停不下来了</span>';
+    if (p.state === "notify_pending") return `<span class="st wait">${resultUnconfirmed(p) ? "结果待确认" : "待人工确认"}</span>`;
     if (legacyDouyinDraft(p)) return '<span class="st wait">抖音旧草稿</span>';
     if (p.state === "draft_pending") return '<span class="st wait">已送到草稿箱，去手机上发</span>';
     if (p.state === "skipped") return skippedRow(p);
@@ -397,6 +402,82 @@ window.VKPanel = function createPanel(state) {
   const isEditable = (p) => p.platform !== "tiktok-api" && (p.state === "pending_confirm" || (p.state === "queued" && p.scheduledAt != null && p.scheduledAt > Date.now()));
   const editableOf = (cut) => (cut?.publishes ?? []).filter(isEditable);
   let ctx = null;
+  const reviews = new Map();
+  const reviewButton = (action, label, className = "btn") => `<button class="${className}" type="button" data-review-action="${action}">${label}</button>`;
+
+  function reviewActions(p) {
+    const id = p.id ?? p.publishId;
+    const review = reviews.get(id);
+    const cancel = reviewButton("cancel", "算了", "link");
+    let content;
+    if (review?.stage === "confirm") {
+      content = `<form data-review-form style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label>作品链接（选填） <input type="text" inputmode="url" name="url" value="${esc(review.url ?? "")}"></label>` +
+        `<button class="btn" type="submit">记为已发出</button>${cancel}</form>`;
+    } else if (review?.stage === "checking") {
+      content = '<div role="status">正在核对发布结果…</div>';
+    } else if (review?.stage === "retry") {
+      content = `<div role="status">${esc(review.message)}</div>${reviewButton("resend", "重发")}${cancel}`;
+    } else {
+      content = reviewButton("confirm", "已经发出去了") + reviewButton("retry", "没发出去，重发") + reviewButton("drop", "不发了");
+    }
+    return `<div data-review-id="${esc(id)}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${content}</div>`;
+  }
+
+  function bindReview() {
+    const focusReview = (id, selector) => {
+      const target = document.querySelector(`[data-review-id="${CSS.escape(id)}"] ${selector}`);
+      target?.scrollIntoView({ block: "center" });
+      target?.focus({ preventScroll: true });
+    };
+    document.addEventListener("click", async (event) => {
+      const target = event.target.closest?.("[data-review-action],[data-withdraw]");
+      if (!target || !ctx || guard()) return;
+      const { reviewAction, withdraw: queuedId } = target.dataset;
+      if (queuedId) {
+        await ctx.act(() => VK.dropPublish(queuedId), "已撤回，不会发出");
+        return;
+      }
+      const id = target.closest("[data-review-id]").dataset.reviewId;
+      if (reviewAction === "cancel" || reviewAction === "confirm") {
+        if (reviewAction === "confirm") reviews.set(id, { stage: "confirm" });
+        else reviews.delete(id);
+        ctx.render();
+        focusReview(id, reviewAction === "confirm" ? "input" : "[data-review-action=confirm]");
+      } else if (reviewAction === "drop") {
+        await ctx.act(() => VK.dropPublish(id), "已记为不发了");
+        reviews.delete(id);
+      } else {
+        await ctx.act(async () => {
+          reviews.set(id, { stage: "checking" });
+          ctx.render();
+          try {
+            const response = await VK.retryPublish(id, { again: reviewAction === "resend" });
+            if (response.requiresConfirmation) reviews.set(id, { stage: "retry", message: response.message });
+            else window.VKShell?.toast(response.message ?? "正在重试");
+          } finally {
+            if (reviews.get(id)?.stage === "checking") reviews.delete(id);
+          }
+        });
+        if (reviews.get(id)?.stage === "retry") focusReview(id, "[data-review-action=resend]");
+      }
+    });
+    document.addEventListener("submit", async (event) => {
+      const form = event.target.closest?.("[data-review-form]");
+      if (!form || !ctx) return;
+      event.preventDefault();
+      const id = form.closest("[data-review-id]").dataset.reviewId;
+      const url = form.elements.url.value.trim();
+      await ctx.act(async () => {
+        await VK.request(`/api/publishes/${encodeURIComponent(id)}/confirm`, { method: "POST", body: url ? { url } : {} });
+        reviews.delete(id);
+      }, "已记为已发出");
+    });
+    document.addEventListener("input", (event) => {
+      const form = event.target.closest?.("[data-review-form]");
+      const review = form && reviews.get(form.closest("[data-review-id]").dataset.reviewId);
+      if (review) review.url = event.target.value;
+    });
+  }
   // 出口位置变了、暂停发布的平台（ACC-v3-egress-05）：来自 /api/egress，读不到就当没有暂停（页面上系统页会说明）。
   let pausedPf = new Set();
   const pausedOf = (list) => list.filter((p) => pausedPf.has(p.platform));
@@ -856,6 +937,7 @@ window.VKPanel = function createPanel(state) {
   }
   state.ed = state.ed ?? null;
   bindEdit();
+  bindReview();
 
   function confirmPanel(work, cut) {
     if (!cut) return "";
@@ -893,6 +975,7 @@ window.VKPanel = function createPanel(state) {
         `<span class="nm">${esc(name)}</span>` +
         `<button class="ti tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}" title="${esc(p.title)}">${esc(p.title)}${late}</button>` +
         `${timeCell}${rowState(p, hasCopyFix)}${duplicateHint(p, hasCopyFix)}` +
+        (resultUnconfirmed(p) ? `<div class="sub" style="grid-column:1/-1"><p>${reviewMessage}</p>${reviewActions(p)}</div>` : "") +
         (legacyDouyinDraft(p) ? `<div class="sub" style="grid-column:1/-1">${legacyDraftNote} <button class="btn" type="button" data-drop="${esc(p.id)}">取消</button></div>` : "") +
         `${isOpen(p.id) ? detHtml(p) : ""}</div>`;
     }).join("");
@@ -958,18 +1041,18 @@ window.VKPanel = function createPanel(state) {
   }
 
   function tkStatus(p, t) {
-    const state = t.live?.state ?? p.state;
+    const state = p.state === "canceled" ? p.state : t.live?.state ?? p.state;
     const err = t.live?.error ?? p.error;
     if (state === "published" || state === "published_limited") {
       const url = t.live?.url ?? p.url;
       return ["done", "已发布到 TikTok。", url ? `<a class="link" href="${esc(url)}" target="_blank" rel="noopener">打开这条视频</a>` : ""];
     }
     if (state === "draft_pending") return ["done", "已送到 TikTok 草稿箱。", "打开 TikTok App → 收件箱，在 App 里编辑并发布；这还不算已发布。"];
-    if (state === "queued") return ["run", "已确认，排队中，马上开始上传…", ""];
-    if (state === "auto_running") return ["run", "正在上传视频，TikTok 处理完就会发布…", ""];
-    if (state === "draft_running") return ["run", "正在把视频送到 TikTok 草稿箱…", ""];
+    if (state === "queued") return ["run", "已确认，排队中，马上开始上传…", withdraw(p.id)];
+    if (state === "auto_running" || state === "draft_running") return ["run", "正在发，停不下来了", ""];
     if (p.coveredBy && canDrop({ state })) return ["", "已用另一支发", ""];
     if (["failed", "blocked", "expired"].includes(state)) return ["bad", "没发出去。", esc(err?.message ?? "原因还没记下来；在作品页能看到经过")];
+    if (resultUnconfirmed({ state, error: err })) return ["bad", reviewMessage, reviewActions(p)];
     if (state === "notify_pending") return ["bad", "需要你处理，没有自动发。", esc(err?.message ?? "")];
     if (state === "skipped") return ["", skippedRow(p), ""];
     if (state === "canceled") return ["", "不发了", ""];
@@ -1156,11 +1239,14 @@ window.VKPanel = function createPanel(state) {
       const n = pending(c).length;
       const drafts = draftText(draftsOf({ cuts: [c] }), true);
       const conf = c.publishes.filter((p) => p.state === "queued").length;
-      const bad = c.publishes.filter(needsAttention).length;
+      const review = reviewText(c.publishes.filter(resultUnconfirmed).length);
+      const bad = c.publishes.filter((p) => !resultUnconfirmed(p) && needsAttention(p)).length;
       const skipped = c.publishes.some((p) => p.state === "skipped") && !n;
       const canceled = c.publishes.every((p) => p.state === "canceled");
       // 没有平台稿的成片不是「已发布」：和页头的「还没有平台稿」同一句（ACC-v3-fid-12）。
-      const [cls, txt] = !c.publishes.length ? ["", c.status?.label ?? "还没有平台稿"] : bad ? ["bad", `有 ${bad} 条出了问题`] : n || drafts ? ["wait", [n && `${n} 条等你确认`, drafts].filter(Boolean).join(" · ")] : skipped ? ["", "先不发"] : conf ? ["sched", "已确认，等时间"] : canceled ? ["", "不发了"] : c.publishes.every((p) => p.coveredBy) ? ["", "已用另一支发"] : ["pub", "已发布"];
+      const problem = bad ? `有 ${bad} 条出了问题` : "";
+      const todo = bad && !review ? problem : [problem, n && `${n} 条等你确认`, drafts, review].filter(Boolean).join(" · ");
+      const [cls, txt] = !c.publishes.length ? ["", c.status?.label ?? "还没有平台稿"] : todo ? [bad ? "bad" : "wait", todo] : skipped ? ["", "先不发"] : conf ? ["sched", "已确认，等时间"] : canceled ? ["", "不发了"] : c.publishes.every((p) => p.coveredBy) ? ["", "已用另一支发"] : ["pub", "已发布"];
       if (c.versions?.length && !c.versions.some((v) => v.cover)) noCover.add(c.versions[0].id); // 没有入库封面：直接用首帧，不请求 ?cover=1
       return `<button class="step" type="button" data-cut="${esc(c.id)}" aria-current="${c.id === curId}">${cover((c.versions?.find((v) => v.cover) ?? c.versions?.[0])?.id, 44, 44)}<span><b>${esc(c.title)}</b><span class="st ${cls}">${txt}</span></span></button>`;
     }).join("")}</div>`;
@@ -1169,7 +1255,7 @@ window.VKPanel = function createPanel(state) {
   return {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, douyinUnconfirmed, retryCaution, progressText, fallback, confirmPanel, cutSteps,
+    pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, coverRatioNote, coverRow, detHtml,
   };
 };
