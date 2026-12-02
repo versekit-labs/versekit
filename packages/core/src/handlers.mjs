@@ -426,7 +426,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           platform: account.platform,
           handle: account.handle,
           accountName: account.display_name || account.handle,
-          reason: placed.reject ? `${name} · ${placed.reject}` : `${name} · 入库时没生成`,
+          reason: placed.reject ? `${name} · ${placed.reject}` : `${name} · 送到时没生成`,
           code: placed.code ?? "not_generated",
           canApply: !placed.reject,
         });
@@ -746,7 +746,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const noDrafts = !created.length && !cuts.some((c) => c.publishes?.length);
     if (noDrafts) {
       const notes = [...new Set(rejected.map((x) => `${x.platform}：${x.reason}`))];
-      fail(`作品「${work.title}」已入库，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
+      fail(`作品「${work.title}」已送到，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
     }
     const blockerMap = store.publishBlockers([...new Set([...created, ...updated, ...kept].map((x) => x.publishId))], preflightDraft);
     const entry = ({ cutId, publishId }) => {
@@ -1031,7 +1031,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       updateConfig({ relay: { url: null, pull_token: null, push_token: null } });
       store.patchRelayState({ pending: 0 });
       log(`[relay] 已断开 ${cfg.url}`);
-      return { disconnected: true, message: "已断开中转，已经入库的作品不受影响" };
+      return { disconnected: true, message: "已断开中转，已经送到的作品不受影响" };
     },
 
     "relay.pull": () => pullRound(),

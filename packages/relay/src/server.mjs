@@ -148,7 +148,7 @@ export function createRelayServer({
     const reserved = reservedBytes();
     const left = free();
     return left - reserved - incoming < minFreeBytes
-      ? `中转空间不够：云端磁盘剩余 ${gb(left)}，${left < minFreeBytes ? "不足" : "上传后会不足"} ${gb(minFreeBytes)}。先清理云端磁盘，或等已入库的文件满 7 天自动清理`
+      ? `中转空间不够：云端磁盘剩余 ${gb(left)}，${left < minFreeBytes ? "不足" : "上传后会不足"} ${gb(minFreeBytes)}。先清理云端磁盘，或等已送到发布机的文件满 7 天自动清理`
       : null;
   };
 
@@ -305,7 +305,7 @@ export function createRelayServer({
       if (incoming > remainingBytes) {
         drain(req);
         log(`[relay] quota_exceeded 传片容量不足，剩余 ${remainingBytes} 字节`);
-        return send(res, 413, { error: "quota_exceeded", remainingBytes, message: `Hifabu 账号的传片容量不足，还剩 ${remainingBytes} 字节。等已入库的文件满 7 天清理后再试。` });
+        return send(res, 413, { error: "quota_exceeded", remainingBytes, message: `Hifabu 账号的传片容量不足，还剩 ${remainingBytes} 字节。等已送到发布机的文件满 7 天清理后再试。` });
       }
     }
     const low = lowDisk(incoming);

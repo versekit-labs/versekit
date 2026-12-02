@@ -54,6 +54,23 @@ test("ACC-v3-nocli-01：design:check 的 cli-in-ui 检查两处都跑", () => {
   assert.match(src, /cli-in-ui/);
 });
 
+test("ACC-words-01：网页、发布方案和投递文案里没有「入库」", () => {
+  const web = "packages/web/public";
+  const relay = "packages/relay/src";
+  const files = [
+    ...readdirSync(join(ROOT, web), { recursive: true }).filter((f) => /\.(html|js|css|json|svg|md)$/.test(f)).map((f) => join(web, f)),
+    ...["plan.mjs", "handlers.mjs", "maker-handlers.mjs"].map((f) => join("packages/core/src", f)),
+    ...readdirSync(join(ROOT, relay), { recursive: true }).filter((f) => f.endsWith(".mjs")).map((f) => join(relay, f)),
+  ];
+  for (const file of files) {
+    const source = readFileSync(join(ROOT, file), "utf8")
+      .replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[ \t])\/\/.*$/gm, "");
+    const copy = file.startsWith(web) ? source : source.replace(/\blog\((["'`])(?:\\.|(?!\1)[\s\S])*\1\)/g, "");
+    assert.ok(!copy.includes("入库"), file);
+  }
+});
+
 // ── ACC-v3-nocli-02：遍历会到达页面的报错文案 ────────────────────────────────
 
 /** 读出一段源码里 `fail(` 的第一个参数（字符串或模板字面量，含嵌套的 ${}），不含第二个参数（命令行提示）。 */
@@ -174,7 +191,7 @@ test("ACC-v3-nocli-04：CLI 完整律：上面每个入口对应的命令都在 
   assert.deepEqual(cmd.http, { method: "POST", path: "/api/relay/disconnect" });
 });
 
-test("断开中转：清掉地址和令牌，没连过就说人话；已经入库的不受影响", async () => {
+test("断开中转：清掉地址和令牌，没连过就说人话；已经送到的作品不受影响", async () => {
   const h = createCoreHandlers({ adapters: [], log: () => {} });
   assert.throws(() => h["relay.disconnect"](), /本来就没有连中转/);
   updateConfig({ relay: { url: "https://relay.example", pull_token: "tok-pull", push_token: "tok-push", interval_minutes: 7 } });
@@ -186,6 +203,7 @@ test("断开中转：清掉地址和令牌，没连过就说人话；已经入�
   assert.equal(cfg.push_token, null);
   assert.equal(cfg.interval_minutes, 7, "拉取间隔这类偏好留着");
   assert.equal(h["relay.status"]().configured, false);
+  assert.equal(r.message, "已断开中转，已经送到的作品不受影响");
   assert.deepEqual(leaks(r.message), []);
 });
 

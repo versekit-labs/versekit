@@ -73,7 +73,9 @@ test("ACC-v2-sys-08：改方案后新作品按新方案生成平台稿，已生�
 
   const view = h["plan.set"]({ kind: "video", language: "zh", platforms: ["bilibili"], delayDays: 0 });
   assert.equal(view.isDefault, false);
-  assert.ok(view.rows.some((r) => r.kind === "video" && r.language === "zh" && r.platforms.length === 1));
+  const saved = view.rows.find((r) => r.kind === "video" && r.language === "zh");
+  assert.equal(saved?.platforms.length, 1);
+  assert.equal(saved.rhythm, "尽快：送到后马上排最近的可用时间");
 
   const after = cutOf();
   assert.deepEqual(platformsOf(h["plan.apply"]({ cutId: after.id })), ["bilibili"]);
@@ -85,13 +87,13 @@ test("ACC-v2-sys-08：改方案后新作品按新方案生成平台稿，已生�
   assert.equal(core.open().prepare("SELECT COUNT(*) n FROM publish WHERE cut_id = ?").get(before.id).n, 2);
 });
 
-test("改节奏：delayDays 把建议时间往后推", () => {
+test("ACC-words-01：发布方案按送到后的天数显示节奏，并按它计算建议时间", () => {
   setup();
   h["plan.set"]({ platforms: ["bilibili"], delayDays: 2 });
   const res = h["plan.apply"]({ cutId: cutOf().id });
   const at = res.created[0].suggestedAt;
   assert.ok(at - Date.now() >= 2 * 86400e3 - 5 * 60e3, "至少晚两天");
-  assert.match(h["plan.show"]({}).rows[0].rhythm, /第 2 天/);
+  assert.equal(h["plan.show"]({}).rows[0].rhythm, "送到后第 2 天起排");
 });
 
 test("方案没有命中的行：plan.apply 说人话报错，不静默", () => {

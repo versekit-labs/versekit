@@ -13,7 +13,7 @@ export const MAX_DELAY_DAYS = 60;
 
 export const languageLabel = (l) => LANGUAGE_LABEL[l] ?? l;
 export const rowLabel = (row) => `${KIND_LABEL[row.kind] ?? row.kind} · ${languageLabel(row.language)}`;
-export const rhythmLabel = (delayDays) => (delayDays > 0 ? `入库后第 ${delayDays} 天起排` : "尽快：入库后马上排最近的可用时间");
+export const rhythmLabel = (delayDays) => (delayDays > 0 ? `送到后第 ${delayDays} 天起排` : "尽快：送到后马上排最近的可用时间");
 
 /** 默认方案：platforms 为 null 表示「组里所有已接入的平台」。 */
 export const DEFAULT_ROW = Object.freeze({ kind: "*", language: "*", platforms: null, delayDays: 0 });
