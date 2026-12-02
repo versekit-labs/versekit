@@ -25,6 +25,7 @@ import {
   platformLabel,
   resultCard,
   CARD_TTL_MS,
+  TIKTOK_PRIVACY_GUIDE,
   TIKTOK_REVIEW_GUIDE,
   WORK_PAGE_GUIDE,
   cardKindOf,
@@ -32,7 +33,7 @@ import {
 import { getPublishRow } from "./publish-flow.mjs";
 import { approvalLink } from "./approval.mjs";
 import { getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
-import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, confirmationBlockers, blockedSentences } from "./store.mjs";
+import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings } from "./store.mjs";
 
 const RETRY_AFTER_MS = 60e3;
 const MAX_ATTEMPTS = 3;
@@ -65,7 +66,7 @@ function renderEventCard(event, context, options) {
  * Sends cards for events that have no successful delivery yet. Returns what happened so the
  * daemon can log it; failures are retried (with a cap) instead of being dropped.
  */
-export async function deliverPending({ channel, binding, log = () => {}, now = Date.now(), limit = 20 } = {}) {
+export async function deliverPending({ channel, binding, handlers = {}, log = () => {}, now = Date.now(), limit = 20 } = {}) {
   if (!binding?.external_user_id) return { sent: 0, skipped: "unbound" };
   // 「不用飞书」：一张都不发。要你确认的只在网页的「今天」里，没有人确认，一条都不会发（ACC-v3-feishu-04）。
   const settings = getFeishuSettings();
@@ -90,7 +91,7 @@ export async function deliverPending({ channel, binding, log = () => {}, now = D
     if (event.type === "work.awaiting_confirm") {
       // 为了等一批平台稿建完，晚一点再发（仍在 ACC-v2-card-01 的 1 分钟内）。
       if (now - event.created_at < NEW_WORK_DELAY_MS) continue;
-      card = renderArrival(event.payload?.workId, { now, fromRelay: event.payload?.fromRelay });
+      card = renderArrival(event.payload?.workId, { handlers, now, fromRelay: event.payload?.fromRelay });
       if (!card) {
         // 投递时已经没有等确认的了（在别处确认或取消）：不打扰，也别每 5 秒重判一次。
         markDelivery(conn, event.id, channel.channel, "skipped", null, now);
@@ -205,7 +206,15 @@ export const actionExpiry = (now = Date.now()) => now + CARD_TTL_MS;
 const OLD_CARD_GUIDE = "这张卡片太旧了，到发布机的「今天」页处理";
 const REFRESHED_CARD_GUIDE = "卡片已刷新，再点一次";
 
+function describePlanApply({ created = [], rejected = [], skipped = [] } = {}) {
+  const reasons = [...rejected, ...skipped].map(({ platform, reason }) =>
+    `${platformLabel(platform)}：${cardGuidance(reason, "生成条件已变化")}`);
+  const summary = created.length ? `已补上 ${created.length} 条，等你确认。` : "这次没有补上平台稿。";
+  return [summary, ...reasons].join("\n");
+}
+
 const RESULT_TEXT = {
+  "plan.apply": describePlanApply,
   "publish.retry": () => "已重新排队，马上会再试一次。",
   "publish.drop": () => "你选了不发了。记录留在作品页。",
   "publish.ack": () => "已记下：你知道这条发布被锁成了私享。",
@@ -269,6 +278,10 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
   } catch {
     return { ok: false, message: "按钮里的信息不完整，请到发布机的「今天」页处理。" };
   }
+  if (command.name === "plan.apply" && (!parsed.key || !args.group?.trim() || !args.accounts?.length ||
+      args.accounts.some((id) => typeof id !== "string" || !id.trim()))) {
+    return { ok: false, message: "补稿按钮没有指定账号组和账号，请重新打开确认卡。" };
+  }
 
   const handler = handlers[command.name];
   if (!handler) return { ok: false, message: "发布机暂时无法处理这个操作。" };
@@ -300,7 +313,7 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
 //
 // 没有会话状态：「下一张发什么」每次都从数据库当前状态推出（作品里按成片顺序第一支还有待确认
 // 平台稿的成片），所以守护进程重启、在电脑上改过、两处同时点，都不会发错或发重。
-// 真正改数据的只有 publish.* 命令，走 executeAction（四道闸）；这里只管翻页、拼卡片、原地更新。
+// 真正改数据的命令走 executeAction（四道闸）；这里只管翻页、拼卡片、原地更新。
 // ---------------------------------------------------------------------------------------------
 
 // 翻页按钮来自 commands.mjs 的 CARD_VIEWS（单一来源）。表单提交是 publish.edit 命令本身（带 cutId、没有
@@ -339,7 +352,7 @@ const rowCopy = (r) => effectiveCopy({ overrides: r.overrides_json, versionMeta:
 function loadCut(cutId) {
   const rows = open()
     .prepare(
-      `SELECT p.id AS publish_id, p.state, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
+      `SELECT p.id AS publish_id, p.state, p.mode, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
               a.platform, a.display_name, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
@@ -365,11 +378,10 @@ const toRow = (r, found = {}) => ({
   ...(r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
 });
 
-/** 缺稿（面板上「补上」的那几行）：core 现算，卡片只展示；handlers 由 handleCardEvent 登记。 */
-let cardHandlers = {};
-const missingOf = (cutId, { work_id: workId, group_id: group }) => {
+/** 缺稿用作品页同一份数据。 */
+const missingOf = (handlers, cutId, { work_id: workId, group_id: group }) => {
   try {
-    return cardHandlers["work.show"]?.({ workId, group }).work.cuts.find((c) => c.id === cutId)?.missing ?? [];
+    return handlers["work.show"]?.({ workId, group }).work.cuts.find((c) => c.id === cutId)?.missing ?? [];
   } catch {
     return [];
   }
@@ -390,21 +402,22 @@ function cutPosition(workId, cutId) {
 
 const whenOf = (args) => (args?.when === "now" ? "now" : "scheduled");
 
-function renderConfirm(cutId, { now, note = null, when = "scheduled", arrival = null } = {}) {
+function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null }) {
   const { batch, perItem, first } = loadCut(cutId);
-  const target = batch[0] ?? perItem[0];
+  const target = groupId ? [...batch, ...perItem].find((row) => row.group_id === groupId) : batch[0] ?? perItem[0];
   if (!target) return null;
   const { index, total } = cutPosition(first.work_id, cutId);
-  const found = publishBlockers(batch.map((r) => r.publish_id));
+  const found = publishBlockers([...batch, ...perItem].map((r) => r.publish_id));
   return buildConfirmCard({
     cut: { id: cutId, title: first.cut_title },
     index,
     total,
     workTitle: first.work_title,
     rows: batch.map((r) => toRow(r, found)),
-    missing: missingOf(cutId, target),
+    missing: missingOf(handlers, cutId, target),
+    groupId: target.group_id,
     groupName: groupNameOf(target.group_id),
-    perItem,
+    perItem: perItem.map((r) => ({ ...toRow(r, found), needsPrivacy: Boolean(missingPlatformSettings(r)) })),
     arrival,
     now,
     note,
@@ -439,7 +452,7 @@ function nextCut(workId, excludeCutId = null) {
     .get(workId, excludeCutId, excludeCutId)?.cut_id;
 }
 
-function renderArrival(workId, { now, note = null, fromRelay = false } = {}) {
+function renderArrival(workId, { handlers, now, note = null, fromRelay = false }) {
   const cutId = workId && nextCut(workId);
   if (!cutId) return null;
   const rows = open().prepare(
@@ -450,13 +463,13 @@ function renderArrival(workId, { now, note = null, fromRelay = false } = {}) {
   const readyCount = rows.filter((r) => !confirmationBlockers(found[r.id]).length).length;
   const relaySummary = fromRelay ? relayArrivalMessage(rows[0].title, readyCount) : null;
   const blockedLines = blockedSentences(rows.filter((r) => r.cut_id !== cutId).map((r) => ({ platform: r.platform, blockers: found[r.id] })));
-  return renderConfirm(cutId, { now, note, arrival: { readyCount, relaySummary, blockedLines } });
+  return renderConfirm(cutId, { handlers, now, note, arrival: { readyCount, relaySummary, blockedLines } });
 }
 
-async function sendNext({ workId, channel, binding, now, log, excludeCutId = null }) {
+async function sendNext({ workId, channel, binding, handlers, now, log, excludeCutId = null }) {
   const cutId = nextCut(workId, excludeCutId);
   if (!cutId) return false;
-  const card = renderConfirm(cutId, { now });
+  const card = renderConfirm(cutId, { handlers, now });
   if (!card) return false;
   await channel.send({
     openId: binding.external_user_id,
@@ -498,12 +511,12 @@ function refreshEventCard(event, now) {
 }
 
 // 过期点击只读现状。按钮上的操作和表单字段都要等人对刷新后的卡片再点一次。
-function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, now }) {
+function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, handlers, now }) {
   if (!findCommand(cmd)?.remote && !isNav(cmd) && cmd !== LEGACY_SAVE) return null;
   const note = { text: REFRESHED_CARD_GUIDE };
   if (cmd === "card.review" && typeof args?.workId === "string") {
     const event = deliveredEvent(channel.channel, evt.message_id);
-    return renderArrival(args.workId, { now, note, fromRelay: event?.payload?.fromRelay });
+    return renderArrival(args.workId, { handlers, now, note, fromRelay: event?.payload?.fromRelay });
   }
   if (cmd === "publish.unskip" && Array.isArray(args.publishIds)) {
     const { first, rows } = undoRows(args);
@@ -515,13 +528,16 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, now }) {
   }
   if (isStripLinks(cmd, args)) {
     const cut = cutOfPublish(args.publishId);
-    return cut?.cut_id ? renderConfirm(cut.cut_id, { now, note }) : null;
+    return cut?.cut_id ? renderConfirm(cut.cut_id, { handlers, now, note }) : null;
+  }
+  if (cmd === "plan.apply" && typeof args?.cutId === "string") {
+    return renderConfirm(args.cutId, { handlers, now, note, groupId: args.group });
   }
   const inFlow = isNav(cmd) || isFormSubmit(cmd, args) || STATE_COMMANDS.has(cmd);
   if (inFlow && typeof args?.cutId === "string") {
     // 旧 card.edit 也用于切换发布方式，不能把这次已过期的选择带进确认卡。
     const when = cmd === "card.edit" ? "scheduled" : whenOf(args);
-    return renderConfirm(args.cutId, { now, note, when });
+    return renderConfirm(args.cutId, { handlers, now, note, when });
   }
   if (inFlow && typeof args?.publishId === "string") {
     const cut = cutOfPublish(args.publishId);
@@ -557,7 +573,8 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
     }
     for (const x of r.blocked ?? []) lines.push(`没带上：${platformLabel(x.platform)} ${cardGuidance(x.reason, "这条稿还需要处理")}。${WORK_PAGE_GUIDE}`);
     for (const x of r.held ?? []) lines.push(`等确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
-    if (r.perItem?.length || r.incomplete?.length) lines.push(TIKTOK_REVIEW_GUIDE);
+    if (r.incomplete?.length) lines.push(TIKTOK_PRIVACY_GUIDE);
+    else if (r.perItem?.length) lines.push(TIKTOK_REVIEW_GUIDE);
     return { title: `${cutTitle} · 已确认`, lines };
   }
   const item = r.approved?.[0] ?? r;
@@ -574,7 +591,6 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
  * 新作品确认流程里的按钮在这里处理；其余按钮（重试、重新授权…）照旧走 executeAction 再原地更新成一句结论。
  */
 export async function handleCardEvent({ evt, channel, binding, handlers = {}, log = () => {}, now = Date.now() } = {}) {
-  cardHandlers = handlers;
   const gate = preflight({ action: evt.action_value, operator: evt.operator_id, binding, now });
   const cmd = gate.parsed?.cmd ?? peekCmd(evt.action_value);
   const inFlow = isNav(cmd) || isFormSubmit(cmd, gate.parsed?.args) || STATE_COMMANDS.has(cmd);
@@ -586,7 +602,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   }
 
   if (gate.code === "expired" && Number.isFinite(gate.parsed.exp)) {
-    const card = refreshExpiredCard({ parsed: gate.parsed, channel, evt, now });
+    const card = refreshExpiredCard({ parsed: gate.parsed, channel, evt, handlers, now });
     const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "卡片已过期", lines: [OLD_CARD_GUIDE] }), log);
     const message = card && updated ? REFRESHED_CARD_GUIDE : OLD_CARD_GUIDE;
     log(`[channel] ${message}`);
@@ -596,6 +612,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   if (gate.ok) {
     const parsed = gate.parsed;
     const context = { parsed, evt, channel, binding, handlers, log, now };
+    if (cmd === "plan.apply") return fillMissingDrafts(context);
     if (isStripLinks(cmd, parsed.args)) return stripDraftLinks(context);
     if (cmd === "publish.unskip" && Array.isArray(parsed.args?.publishIds)) return undoSkip(context);
     if (cmd === "collect.now" && typeof parsed.args?.publishId === "string" && evt.message_id) return collectForCard(context);
@@ -636,7 +653,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     // 没执行成功（比如账号已移除、状态变了）：能留着按钮就留着并说明原因，否则换成红色结果。
     const cutLevel = Boolean(args.cutId);
     const detail = cardGuidance(res.message, "请到发布机的「今天」页查看原因。");
-    const again = cutLevel && cutId ? renderConfirm(cutId, { now, note: { error: true, text: `没有执行：${detail}` } }) : null;
+    const again = cutLevel && cutId ? renderConfirm(cutId, { handlers, now, note: { error: true, text: `没有执行：${detail}` } }) : null;
     await updateCard(channel, evt, again ?? buildCardResult({ title: "没有执行", lines: [detail], ok: false, groupName }), log);
     return res;
   }
@@ -645,7 +662,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   await updateCard(channel, evt, buildCardResult({ ...shown, groupName }), log);
   if (workId) {
     try {
-      await sendNext({ workId, channel, binding, now, log, excludeCutId: args.cutId ?? null });
+      await sendNext({ workId, channel, binding, handlers, now, log, excludeCutId: args.cutId ?? null });
     } catch (err) {
       log(`[card] 下一张没发出去：${err.message}`);
       await updateCard(channel, evt, buildCardResult({ ...shown, lines: [...shown.lines, "下一张没发出来，到作品页继续确认。"], groupName }), log);
@@ -762,9 +779,24 @@ async function undoSkip({ parsed, evt, channel, binding, handlers, log, now }) {
     return { ok: false, message: failures.join("；") };
   }
   const message = rows.length ? "已撤销，回到待确认。" : "已经处理过。";
-  const card = cutId && renderConfirm(cutId, { now, note: { text: message } });
+  const card = cutId && renderConfirm(cutId, { handlers, now, note: { text: message } });
   await updateCard(channel, evt, card || buildCardResult({ title: "没有等确认的平台稿", lines: [message] }), log);
   return { ok: true, message, ...(rows.length ? {} : { duplicate: true }) };
+}
+
+async function fillMissingDrafts({ parsed, evt, channel, binding, handlers, log, now }) {
+  const res = await executeAction({ action: parsed, operator: evt.operator_id, binding, handlers, now });
+  if (res.duplicate) return res;
+  const { cutId, group } = parsed.args ?? {};
+  const created = Boolean(res.result?.created?.length);
+  const message = cardGuidance(res.message, "没有补上平台稿，请重新打开确认卡。");
+  const note = { error: !created, text: message };
+  const card = typeof cutId === "string" && renderConfirm(cutId, { handlers, now, note, groupId: group });
+  await updateCard(channel, evt, card || buildCardResult({
+    title: created ? "已补稿，等你确认" : "没有补上平台稿", lines: [message], ok: created,
+  }), log);
+  log(`[card] 补稿：${message}`);
+  return res;
 }
 
 async function stripDraftLinks({ parsed, evt, channel, binding, handlers, log, now }) {
@@ -788,7 +820,7 @@ async function stripDraftLinks({ parsed, evt, channel, binding, handlers, log, n
     : { ok: true, message: "这条平台稿已经没有链接。" };
   if (res.duplicate) return res;
   const note = res.ok ? { text: hasLinks ? "已删掉链接。" : res.message } : { error: true, text: cardGuidance(res.message, WORK_PAGE_GUIDE) };
-  await updateCard(channel, evt, res.ok ? renderConfirm(cutId, { now, when, note }) : renderEdit(cutId, { now, when, note }), log);
+  await updateCard(channel, evt, res.ok ? renderConfirm(cutId, { handlers, now, when, note }) : renderEdit(cutId, { now, when, note }), log);
   return res;
 }
 
@@ -817,14 +849,14 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
 
   async function reviewView() {
     const event = deliveredEvent(channel.channel, evt.message_id);
-    const card = renderArrival(args.workId, { now, fromRelay: event?.payload?.fromRelay });
+    const card = renderArrival(args.workId, { handlers, now, fromRelay: event?.payload?.fromRelay });
     const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "新作品", lines: ["没有等确认的平台稿了。"] }), log);
     if (updated) recordNav({ cmd, parsed, args, operator: evt.operator_id, now, text: "started" });
     return done;
   }
 
   async function showView() {
-    const card = renderConfirm(args.cutId, { now, when: whenOf(args) });
+    const card = renderConfirm(args.cutId, { handlers, now, when: whenOf(args) });
     return card ? (await updateCard(channel, evt, card, log), done) : gone(args.cutId);
   }
   async function editView() {
@@ -892,7 +924,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       return { ok: false, message: failures.join("；") };
     }
     recordNav({ cmd: "publish.edit", parsed, args, operator: evt.operator_id, now, text: `edited ${edits.length}` });
-    const card = renderConfirm(cutId, { now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });
+    const card = renderConfirm(cutId, { handlers, now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });
     if (!card) return gone(cutId);
     await updateCard(channel, evt, card, log);
     return done;

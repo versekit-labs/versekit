@@ -4,6 +4,7 @@
 // 也不碰任何平台的真实账号。时间用假时钟钉住，不靠真的等 30 秒。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +22,8 @@ const db = () => core.open();
 const H = 3600e3;
 const OPERATOR = "ou_owner";
 const PLATFORMS = ["douyin", "bilibili", "xiaohongshu"];
-const handlers = createCoreHandlers({ adapters: PLATFORMS.map((platform) => ({ platform })), log: () => {} });
+const adapters = [...PLATFORMS, "youtube", "tiktok", "tiktok-api"].map((platform) => ({ platform }));
+const handlers = createCoreHandlers({ adapters, offline: true, log: () => {} });
 const binding = { external_user_id: OPERATOR };
 
 before(() => core.migrate());
@@ -86,17 +88,17 @@ function fixture({ groupName = null, twoGroups = false } = {}) {
 }
 
 const cb = (card, cmd) => cards.callbackValues(card).find((v) => v.cmd === cmd);
-const click = (channel, card, cmd, { messageId = "om_click", form = undefined, operator = OPERATOR, value = null, now = Date.now() } = {}) => {
+const click = (channel, card, cmd, { messageId = "om_click", form = undefined, operator = OPERATOR, value = null, now = Date.now(), commandHandlers = handlers } = {}) => {
   const v = value ?? cb(card, cmd);
   assert.ok(v, `卡片上没有 ${cmd} 按钮`);
-  return handleCardEvent({ evt: { action_value: v, operator_id: operator, message_id: messageId, form_value: form }, channel, binding, handlers, now });
+  return handleCardEvent({ evt: { action_value: v, operator_id: operator, message_id: messageId, form_value: form }, channel, binding, handlers: commandHandlers, now });
 };
 const text = (card) => JSON.stringify(card);
 const stateOf = (id) => store.getPublish(id).state;
 
 /** 把新作品卡片发出来（假时钟 T0+31s），返回它。 */
 async function deliverNewWork(f, channel) {
-  const res = await deliverPending({ channel, binding, now: f.T0 + NEW_WORK_DELAY_MS + 1e3 });
+  const res = await deliverPending({ channel, binding, handlers, now: f.T0 + NEW_WORK_DELAY_MS + 1e3 });
   assert.equal(res.sent, 1);
   return channel.sent().at(-1).card;
 }
@@ -419,19 +421,107 @@ test("ACC-card-07 撤销整支跳过只恢复这次跳过的稿，原地回到�
   assert.equal(ch.sent().length, 2, "撤销只更新原消息");
 });
 
-test("ACC-card-09 TikTok 官方接口在确认卡和回执中引导到发布机作品页", async () => {
+test("ACC-card-12 TikTok 缺隐私选择、账号没登录或登录过期时，确认卡如实写在哪里处理", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  const account = store.addAccount({ platform: "tiktok-api", handle: "@official", groupId: f.groupId });
-  const publishId = store.createPublish({ workId: f.workId, cutId: f.cutIds[0], accountId: account.id, scheduledAt: Date.now() + 5 * H }).id;
+  db().prepare("UPDATE account SET state = 'expired', last_ok_at = ? WHERE id = ?").run(Date.now() - H, f.acc.bilibili);
+  db().prepare("UPDATE account SET state = 'expired', last_ok_at = NULL WHERE id = ?").run(f.acc.douyin);
+  store.addAccount({ platform: "tiktok-api", handle: "@official", groupId: f.groupId });
   const first = await deliverNewWork(f, ch);
-  const guidance = /TikTok 官方接口要先选谁能看到，这一项在发布机的作品页上选/;
-  assert.match(text(first), guidance);
-  await click(ch, first, "publish.approve", { messageId: "om_1" });
+  const filled = await click(ch, first, "plan.apply", { messageId: "om_1" });
+  const [{ publishId }] = filled.result.created;
+  const filledCard = ch.updates()[0].card;
+  const guidance = /TikTok 要先选谁能看到，这一项在发布机的作品页上选/;
+  assert.ok(filledCard.body.elements.some((e) => e.tag === "markdown" && e.content.startsWith("**TikTok**") && guidance.test(e.content)));
+  assert.match(text(filledCard), /回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录B站/);
+  assert.match(text(filledCard), /回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录抖音/);
+  assert.doesNotMatch(text(filledCard), /https?:|手机打开|account\.reauth/);
+  await click(ch, filledCard, "publish.approve", { messageId: "om_1" });
   const result = ch.updates().at(-1).card;
   assert.match(text(result), guidance);
   assert.doesNotMatch(text(result), /手机打开|127\.0\.0\.1/);
   assert.equal(stateOf(publishId), "pending_confirm");
+});
+
+test("ACC-card-11 新进程第一次投递确认卡就带补稿按钮，无需先点击任何卡片", () => {
+  const f = fixture();
+  const account = store.addAccount({ platform: "youtube", handle: "@missing", groupId: f.groupId });
+  const code = `
+    import { createCoreHandlers } from ${JSON.stringify(import.meta.resolve("../src/handlers.mjs"))};
+    import { deliverPending } from ${JSON.stringify(import.meta.resolve("../src/notify.mjs"))};
+    const channel = {
+      channel: "feishu",
+      async send({ card }) {
+        console.log(JSON.stringify(card));
+        return { messageId: "om_first" };
+      },
+    };
+    const handlers = createCoreHandlers({ adapters: ${JSON.stringify(adapters)}, offline: true });
+    await deliverPending({ channel, handlers, binding: ${JSON.stringify(binding)}, now: ${f.T0 + NEW_WORK_DELAY_MS + 1e3} });
+  `;
+  const card = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", code], { encoding: "utf8" }));
+  assert.match(text(card), /补上缺的 1 条/);
+  assert.deepEqual(cb(card, "plan.apply").args, { cutId: f.cutIds[0], accounts: [account.id], group: f.groupId });
+});
+
+test("ACC-card-11 只生成按钮指定的账号稿，原消息新增待确认行", async () => {
+  const f = fixture({ twoGroups: true });
+  const ch = fakeChannel();
+  const missing = store.addAccount({ platform: "youtube", handle: "@missing", groupId: f.groupId });
+  const unsupported = store.addAccount({ platform: "shipinhao", handle: "@unsupported", groupId: f.groupId });
+  const first = await deliverNewWork(f, ch);
+  const value = cb(first, "plan.apply");
+  assert.match(text(first), /补上缺的 1 条/);
+  assert.deepEqual(value.args, { cutId: f.cutIds[0], accounts: [missing.id], group: f.groupId });
+  const countRows = (card) => card.body.elements.filter((e) => e.tag === "markdown" && /^\*\*/.test(e.content)).length;
+  assert.equal(countRows(first), 3);
+
+  // 收到卡之后新接入的账号，以及本机后来切换的组，都不能改变这次补稿的范围。
+  const late = store.addAccount({ platform: "tiktok", handle: "@late", groupId: f.groupId });
+  store.useGroup(store.listGroups().find((group) => group.id !== f.groupId).id);
+  const target = { messageId: "om_1", now: value.exp - H };
+  assert.equal((await click(ch, first, "plan.apply", { ...target, operator: "ou_other" })).code, "operator");
+  assert.equal(ch.updates().length, 0);
+  const [res, duplicate] = await Promise.all([
+    click(ch, first, "plan.apply", target),
+    click(ch, first, "plan.apply", target),
+  ]);
+  assert.equal(res.ok, true);
+  assert.equal(duplicate.duplicate, true);
+  assert.deepEqual(res.result.created.map((row) => row.accountId), [missing.id]);
+  assert.equal(stateOf(res.result.created[0].publishId), "pending_confirm");
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM publish WHERE account_id IN (?, ?)").get(late.id, unsupported.id).n, 0);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM run WHERE kind = 'publish'").get().n, 0);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM command_audit WHERE name = 'plan.apply'").get().n, 1);
+  assert.deepEqual(ch.log.map((entry) => `${entry.op}:${entry.messageId}`), ["send:om_1", "update:om_1"]);
+  const updated = ch.updates()[0].card;
+  assert.match(text(updated), /已补上 1 条，等你确认。/);
+  assert.equal(countRows(updated), 4);
+  assert.ok(cb(updated, "publish.approve"));
+  assert.deepEqual(cb(updated, "plan.apply").args.accounts, [late.id]);
+});
+
+test("ACC-card-11 补稿按钮过期只刷新，适配器变为不可用时补不上并写原因", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  const missing = store.addAccount({ platform: "youtube", handle: "@missing", groupId: f.groupId });
+  const first = await deliverNewWork(f, ch);
+  const expiredAt = cb(first, "plan.apply").exp + 1;
+  const expired = await click(ch, first, "plan.apply", { messageId: "om_1", now: expiredAt });
+  assert.equal(expired.code, "expired");
+  const refreshed = ch.updates()[0].card;
+  assert.match(text(refreshed), /卡片已刷新，再点一次/);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM publish WHERE account_id = ?").get(missing.id).n, 0);
+
+  const withoutYouTube = createCoreHandlers({ adapters: adapters.filter(({ platform }) => platform !== "youtube"), offline: true });
+  await click(ch, refreshed, "plan.apply", { messageId: "om_1", now: expiredAt + 1, commandHandlers: withoutYouTube });
+  const updated = ch.updates()[1].card;
+  assert.match(text(updated), /这次没有补上平台稿。/);
+  assert.match(text(updated), /YouTube：没有 YouTube 适配器，发不出去/);
+  assert.ok(cb(updated, "publish.approve"));
+  assert.equal(cb(updated, "plan.apply"), undefined);
+  assert.doesNotMatch(text(updated), /到电脑上点|这一项要在发布机的作品页处理|https?:|手机打开/);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM publish WHERE account_id = ?").get(missing.id).n, 0);
 });
 
 test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一次，不重复更新、不重复发下一张", async () => {
