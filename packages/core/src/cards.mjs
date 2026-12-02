@@ -78,11 +78,12 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       break;
 
     case "publish.needs_human":
-      if (publish?.platform === "douyin" && (payload.reason === "result_unconfirmed" || payload.error_code === "result_unconfirmed")) {
+      if (publish && (payload.reason === "result_unconfirmed" || payload.error_code === "result_unconfirmed")) {
         if (publish.state !== "notify_pending" || publish.error_code !== "result_unconfirmed") return null;
         title = "结果待确认";
         template = "orange";
-        const caution = "先到抖音「内容管理 → 作品」核对，确认没发出去再重试，否则可能发两次。";
+        const where = publish.platform === "douyin" ? "抖音「内容管理 → 作品」" : `${platformLabel(publish.platform)} 的作品管理`;
+        const caution = `先到${where}核对，确认没发出去再重试，否则可能发两次。`;
         body = line(`${who} ${what}的发布结果待确认。`, guidance(payload.message ?? publish.error_message, caution));
         buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
         buttons.push({

@@ -132,8 +132,9 @@ export function useGroup(ref) {
   return group;
 }
 
-export function getAccount(accountId) {
-  return open().prepare("SELECT * FROM account WHERE id = ? AND removed_at IS NULL").get(accountId) ?? null;
+export function getAccount(accountId, { includeRemoved = false } = {}) {
+  const sql = includeRemoved ? "SELECT * FROM account WHERE id = ?" : "SELECT * FROM account WHERE id = ? AND removed_at IS NULL";
+  return open().prepare(sql).get(accountId) ?? null;
 }
 
 export function findAccount(platform, handle = null) {
@@ -166,7 +167,7 @@ export function accountName(name) {
 export function addAccount({ platform, handle, displayName = null, credentialRef = null, groupId = null }) {
   if (displayName !== null) displayName = accountName(displayName);
   const p = requireString(platform, "platform", { max: 32 });
-  const h = requireString(handle, "handle", { max: 200 });
+  const h = handle == null ? null : requireString(handle, "handle", { max: 200 });
   if (!groupId) fail("接入账号要先选账号组：先建一个账号组，或在已有的组里接入", "vk group add <名字>");
   const group = open().prepare("SELECT id, name FROM account_group WHERE id = ?").get(groupId);
   if (!group) fail(`没有这个账号组：${groupId}`);
@@ -177,7 +178,7 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
     const others = open()
       .prepare(`SELECT * FROM account WHERE platform IN (${family.map(() => "?").join(",")}) AND platform != ? AND removed_at IS NULL`)
       .all(...family, p);
-    const same = others.find((a) => normHandle(a.handle) === normHandle(h));
+    const same = h === null ? null : others.find((a) => normHandle(a.handle) === normHandle(h));
     if (same) {
       fail(`${same.display_name || handleLabel(same.handle)} 已经用「${BACKEND_LABEL[same.platform]}」接入 TikTok（${same.id}）：同一个账号不能同时挂两个后端；要换，先到系统页退出并移除旧账号`, `vk account remove ${same.id}`);
     }
@@ -187,7 +188,7 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
     }
   }
 
-  const existing = open().prepare("SELECT * FROM account WHERE platform = ? AND handle = ?").get(p, h);
+  const existing = h === null ? null : open().prepare("SELECT * FROM account WHERE platform = ? AND handle = ?").get(p, h);
   if (existing && !existing.removed_at) {
     if (existing.group_id !== groupId) {
       const other = open().prepare("SELECT name FROM account_group WHERE id = ?").get(existing.group_id);
@@ -213,9 +214,10 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
   }
 
   const id = newId("acc");
+  // 未提供平台 handle 时，用内部值占位；实际平台身份由登录后的 recordPlatformUid 判断。
   open()
     .prepare("INSERT INTO account (id, platform, handle, display_name, credential_ref, state, created_at, group_id) VALUES (?,?,?,?,?, 'ok', ?, ?)")
-    .run(id, p, h, displayName, credentialRef, Date.now(), groupId);
+    .run(id, p, h ?? `internal:${id}`, displayName, credentialRef, Date.now(), groupId);
   return { id, existed: false };
 }
 
@@ -225,7 +227,7 @@ export function renameAccount(accountId, name) {
   const n = accountName(name);
   const account = open().prepare("SELECT * FROM account WHERE id = ?").get(accountId);
   if (!account) fail(`没有这个账号：${accountId}`, "vk account list");
-  if (account.removed_at) fail(`账号 ${account.handle}（${accountId}）已经移除，不能改名`);
+  if (account.removed_at) fail(`账号 ${account.display_name || platformName(account.platform)}（${accountId}）已经移除，不能改名`);
   const previous = account.display_name || account.handle;
   if (account.display_name === n) return { accountId, name: n, changed: false, previous };
   open().prepare("UPDATE account SET display_name = ? WHERE id = ?").run(n, accountId);
@@ -1193,7 +1195,8 @@ export function createPublish({
       .run(id, workId, cut, version, accountId, mode, visibility, scheduledAt, overrides ? JSON.stringify(overrides) : null, now, now);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) {
-      fail(`这支成片已经发过 ${account.platform} @${account.handle}：同一支成片对同一账号只能有一条发布`);
+      const target = [platformName(account.platform), account.display_name].filter(Boolean).join(" ");
+      fail(`这支成片已经发过 ${target}：同一支成片对同一账号只能有一条发布`);
     }
     throw err;
   }

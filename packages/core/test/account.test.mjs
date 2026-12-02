@@ -8,10 +8,13 @@
 //   · 旧库（#11 的表结构）升级后同样成立。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-account-"));
 process.env.HIFABU_HOME = HOME;
@@ -21,15 +24,12 @@ const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
+const { approvalPath } = await import("../src/approval.mjs");
 
 const h = createCoreHandlers();
-let daemon = null;
 
 before(() => core.migrate());
-after(async () => {
-  await daemon?.close();
-  core.close();
-});
+after(() => core.close());
 
 test("account.add 必填 group：命令表、handler、store 三层都不允许无组账号", () => {
   assert.throws(() => parseArgs(findCommand("account.add"), { platform: "tiktok", name: "无组" }), /缺少参数：group/);
@@ -48,7 +48,7 @@ test("ACC-add-01：组已锁定；已接入平台返回占用者，不能重复�
 
   const list = h["account.list"]({ group: g });
   assert.deepEqual(list.group, { id: g, name: "添加账号组" }, "组由命令参数锁定，读回来的还是同一个组");
-  assert.deepEqual(list.occupants.bilibili, { accountId: first.id, handle: "一号", name: "一号" }, "核心返回占用者信息，页面据此灰掉平台");
+  assert.deepEqual(list.occupants.bilibili, { accountId: first.id, handle: list.accounts[0].handle, name: "一号" }, "核心返回占用者信息，页面据此灰掉平台");
 
   assert.throws(
     () => h["account.add"]({ platform: "bilibili", name: "二号", group: g }),
@@ -59,9 +59,9 @@ test("ACC-add-01：组已锁定；已接入平台返回占用者，不能重复�
   // 不同组各自有 bilibili 槽位，互不影响（ACC-account-01 的反向断言）。
   const other = h["group.add"]({ name: "另一组" }).id;
   h["account.add"]({ platform: "bilibili", name: "三号", group: other });
-  assert.deepEqual(h["account.list"]({ group: g }).accounts.map((a) => a.handle), ["一号"]);
-  assert.deepEqual(h["account.list"]({ group: other }).accounts.map((a) => a.handle), ["三号"]);
-  assert.equal(h["account.list"]({ group: other }).occupants.bilibili.handle, "三号");
+  assert.deepEqual(h["account.list"]({ group: g }).accounts.map((a) => a.display_name), ["一号"]);
+  assert.deepEqual(h["account.list"]({ group: other }).accounts.map((a) => a.display_name), ["三号"]);
+  assert.equal(h["account.list"]({ group: other }).occupants.bilibili.name, "三号");
 });
 
 test("ACC-account-01：account.list --group 只返回当前组在用账号；不带组时不混入其它组", () => {
@@ -75,7 +75,7 @@ test("ACC-account-01：account.list --group 只返回当前组在用账号；不
   h2["group.use"]({ group: a });
   const aOnly = h2["account.list"]({ group: a });
   assert.deepEqual(aOnly.accounts.map((x) => x.id), [inA.id]);
-  assert.equal(aOnly.accounts.some((x) => x.platform === "tiktok" && x.handle === "@B"), false);
+  assert.equal(aOnly.accounts.some((x) => x.platform === "tiktok" && x.display_name === "@B"), false);
   assert.deepEqual(Object.keys(aOnly.occupants), ["tiktok"]);
 
   const bOnly = h2["account.list"]({ group: b });
@@ -88,6 +88,7 @@ test("ACC-account-01：account.list --group 只返回当前组在用账号；不
 test("同组同平台唯一约束有数据库层兜底；移除后槽位空出可换号，历史发布仍在", () => {
   const g = h["group.add"]({ name: "换号组" }).id;
   const old = h["account.add"]({ platform: "xiaohongshu", name: "@旧号", group: g });
+  const oldHandle = store.getAccount(old.id).handle;
   assert.throws(
     () =>
       core
@@ -118,13 +119,13 @@ test("同组同平台唯一约束有数据库层兜底；移除后槽位空出�
   const row = core.open().prepare("SELECT removed_at FROM account WHERE id = ?").get(old.id);
   assert.ok(row.removed_at > 0, "行保留，removed_at 有值");
   assert.equal(store.getPublish(publishId).state, "published", "历史发布仍能通过 account_id 追到");
-  assert.equal(store.getPublish(publishId).handle, "@旧号");
+  assert.equal(store.getPublish(publishId).handle, oldHandle);
 
   // 同平台换号：唯一索引只约束在用账号，新号可以进同一个槽位。
   const next = h["account.add"]({ platform: "xiaohongshu", name: "@新号", group: g });
   assert.notEqual(next.id, old.id);
   assert.equal(next.existed, false);
-  assert.deepEqual(h["account.list"]({ group: g }).accounts.map((a) => a.handle), ["@新号"]);
+  assert.deepEqual(h["account.list"]({ group: g }).accounts.map((a) => a.display_name), ["@新号"]);
 
   assert.throws(
     () =>
@@ -140,16 +141,21 @@ test("同组同平台唯一约束有数据库层兜底；移除后槽位空出�
   assert.throws(() => h["account.remove"]({ accountId: "acc_nope" }), /没有这个账号/);
 });
 
-test("同一个 handle 移除后重新接入：复活原行，保留历史，不撞 UNIQUE(platform, handle)", () => {
+test("ACC-acctname-06：显式 handle 保留原有的幂等、跨组查重和复活行为", () => {
   const g = h["group.add"]({ name: "复活组" }).id;
-  const first = h["account.add"]({ platform: "youtube", name: "@revive", group: g });
+  const other = h["group.add"]({ name: "另一个复活组" }).id;
+  const add = (group, name) => h["account.add"]({ platform: "youtube", handle: "@revive", name, group });
+  const first = add(g, "原名");
+  assert.deepEqual(add(g, "另一个名字"), { id: first.id, existed: true, group: first.group, next: null });
+  assert.equal(store.getAccount(first.id).display_name, "原名");
+  assert.throws(() => add(other, "另一个名字"), /已经在账号组「复活组」里/);
   h["account.remove"]({ accountId: first.id });
 
-  const again = h["account.add"]({ platform: "youtube", name: "@revive", group: g });
+  const again = add(g, "新名");
   assert.equal(again.id, first.id, "同一个 handle 不新造一行，旧历史不割裂");
   assert.equal(again.revived, true);
   assert.equal(store.getAccount(first.id).group_id, g);
-  assert.ok(store.getAccount(first.id));
+  assert.equal(store.getAccount(first.id).handle, "@revive");
 });
 
 test("账号还有排队/在跑的发布时拒绝移除，避免移除后仍在后台发出去", () => {
@@ -166,32 +172,99 @@ test("账号还有排队/在跑的发布时拒绝移除，避免移除后仍在�
   assert.equal(removed.removed, true);
 });
 
-test("HTTP 派生：POST 缺 group 是 400；DELETE /api/accounts/:id 移除；GET 返回占用者", async () => {
-  daemon = await startDaemon({ runQueue: false, port: 0, socketPath: join(HOME, "vk-account.sock"), handlers: h });
+test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保留旧 handle", async (t) => {
+  const daemon = await startDaemon({ offline: true, runQueue: false, port: 0, handlers: h });
+  t.after(() => daemon.close());
   const base = `http://127.0.0.1:${daemon.port}`;
   const json = async (res) => ({ status: res.status, body: await res.json() });
   const post = (path, body) => fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
-  const group = (await json(await post("/api/groups", { name: "HTTP 账号组" }))).body;
+  const legacyGroup = store.addGroup({ name: "旧账号组" });
+  const legacy = store.addAccount({ platform: "xiaohongshu", handle: "主号", displayName: "旧显示名", groupId: legacyGroup.id });
+  const legacyRow = store.getAccount(legacy.id);
+  const group = (await json(await post("/api/groups", { name: "A 组" }))).body;
+  const other = (await json(await post("/api/groups", { name: "B 组" }))).body;
   const missingGroup = await json(await post("/api/accounts", { platform: "tiktok", name: "无组" }));
   assert.equal(missingGroup.status, 400);
   assert.match(missingGroup.body.error.message, /group/);
 
-  const added = await json(await post("/api/accounts", { platform: "tiktok", name: "@HTTP", group: group.id }));
+  const add = async (group) => json(await post("/api/accounts", { platform: "xiaohongshu", name: "主号", group: group.id }));
+  const added = await add(group);
+  const second = await add(other);
   assert.equal(added.status, 200);
-  assert.equal(added.body.id.startsWith("acc_"), true);
+  assert.equal(second.status, 200);
+  assert.equal(added.body.existed, false);
+  assert.equal(second.body.existed, false);
+  assert.notEqual(added.body.id, second.body.id);
 
-  const listed = await (await fetch(`${base}/api/accounts?group=${encodeURIComponent(group.id)}`)).json();
-  assert.deepEqual(listed.accounts.map((a) => a.handle), ["@HTTP"]);
-  assert.equal(listed.occupants.tiktok.handle, "@HTTP", "ACC-add-01：HTTP 也返回占用者");
+  const list = async (group) => (await fetch(`${base}/api/accounts?group=${encodeURIComponent(group.id)}`)).json();
+  const listed = await list(group);
+  const listedOther = await list(other);
+  for (const [view, result] of [[listed, added], [listedOther, second]]) {
+    assert.deepEqual(view.accounts.map((a) => [a.id, a.display_name]), [[result.body.id, "主号"]]);
+    const [account] = view.accounts;
+    assert.ok(account.handle && account.handle !== "主号");
+    assert.deepEqual(view.occupants.xiaohongshu, { accountId: account.id, handle: account.handle, name: "主号" });
+  }
+  assert.notEqual(listed.accounts[0].handle, listedOther.accounts[0].handle);
+  assert.deepEqual(store.getAccount(legacy.id), legacyRow);
+
+  const taken = await add(group);
+  assert.equal(taken.status, 400);
+  assert.match(taken.body.error.message, /主号.*每个平台只能有一个/);
+
+  const work = store.createWork({ title: "重复发布测试", assetPath: "/tmp/a.mp4" });
+  const target = { workId: work.id, accountId: second.body.id };
+  store.createPublish(target);
+  assert.throws(() => store.createPublish(target), /已经发过 小红书 主号/);
 
   const removed = await json(await fetch(`${base}/api/accounts/${encodeURIComponent(added.body.id)}`, { method: "DELETE" }));
   assert.equal(removed.status, 200);
   assert.equal(removed.body.removed, true);
 
-  const empty = await (await fetch(`${base}/api/accounts?group=${encodeURIComponent(group.id)}`)).json();
+  const empty = await list(group);
   assert.deepEqual(empty.accounts, []);
   assert.deepEqual(empty.occupants, {});
+});
+
+test("ACC-acctname-06：手机确认页、GET /api/setup 和 vk setup 显示账号名", async (t) => {
+  const daemon = await startDaemon({ offline: true, runQueue: false, port: 0, handlers: h });
+  t.after(() => daemon.close());
+  const group = h["group.add"]({ name: "确认页测试组" });
+  const { id: accountId } = h["account.add"]({ platform: "xiaohongshu", name: "主号", group: group.id });
+  const account = store.getAccount(accountId);
+  h["group.use"]({ group: group.id });
+  store.setAccountState(account.id, "expired");
+  const work = store.createWork({ title: "手机确认测试", assetPath: "/tmp/a.mp4" });
+  const { id } = store.createPublish({ workId: work.id, accountId: account.id, mode: "notify" });
+  core.transitionPublish(id, "notify_pending", { reason: "manual" });
+
+  const base = `http://127.0.0.1:${daemon.port}`;
+  const approval = `${base}${approvalPath(id)}`;
+  const page = await fetch(approval);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /小红书 主号 · notify_pending/);
+  assert.ok(!html.includes(account.handle));
+
+  const input = new URLSearchParams({ decision: "cancel" });
+  const resultPage = await fetch(approval, { method: "POST", body: input });
+  assert.equal(resultPage.status, 200);
+  assert.match(await resultPage.text(), /小红书 主号/);
+
+  const expected = "1 个账号登录态失效（小红书 主号）";
+  const response = await fetch(`${base}/api/setup`);
+  assert.equal(response.status, 200);
+  const setup = await response.json();
+  const checks = setup.steps.find((step) => step.id === "account").checks;
+  assert.equal(checks.find((check) => check.id === "account.healthy").detail, expected);
+  const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "setup", "--human"], {
+    env: { ...process.env, HIFABU_OFFLINE: "1" },
+    timeout: 10_000,
+  });
+  assert.ok(stdout.includes(expected), stdout);
+  assert.ok(!stdout.includes(account.handle));
 });
 
 test("迁移 #11 旧库：补 removed_at，并把唯一索引换成只约束在用账号", () => {

@@ -1273,7 +1273,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const shown = store.accountName(name);
       const result = store.addAccount({
         platform,
-        handle: handle ?? shown,
+        handle,
         displayName: shown,
         credentialRef: credentialRef ?? null,
         groupId: g.id,

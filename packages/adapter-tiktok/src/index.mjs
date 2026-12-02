@@ -5,7 +5,7 @@
 //   · 账号（@assurelane6）、目录约定、filesOf、中文 notes 字符串全部剥掉；
 //     账号、成片、封面、文案、可见性都来自 publish/account/work 行。
 //   · 工厂把「还要去改公开」写成一句 notes；这里返回 followup，由 core 落库并负责核实。
-//   · 适配器不写库：只 open() + SELECT 读行，返回结果或抛 AdapterError，状态迁移与事件归 core。
+//   · 从 core 读取平台稿，返回结果或抛 AdapterError，状态迁移与事件归 core。
 //
 // 这个平台最脆的三处（也是移植时保留超时/回读的原因）：
 //   1. Draft.js 描述框会预填文件名，macOS 上合成 Cmd+A 无效，必须用 commands:['selectAll']；
@@ -14,7 +14,7 @@
 
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { open } from "../../core/src/index.mjs";
+import { getPublish } from "../../core/src/store.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
@@ -359,8 +359,26 @@ const coverPreview = ([labels, before]) => {
 
 const onContentPage = () => /tiktokstudio\/content/.test(location.pathname);
 
-const profileVideos = () => {
-  const links = [...document.querySelectorAll('a[href*="/video/"]')].map((a) => a.href);
+// 作品管理页属于当前登录账号。只从个人主页入口或这页自己的作品链接读取 @用户名。
+const studioUsername = () => {
+  if (location.origin !== "https://www.tiktok.com" || !/^\/tiktokstudio\/content(?:\/|$)/.test(location.pathname)) return null;
+  const usernameOf = (link, pattern) => {
+    if (!link || !URL.canParse(link.href)) return null;
+    const url = new URL(link.href);
+    if (url.origin !== "https://www.tiktok.com") return null;
+    return url.pathname.match(pattern)?.[1] ?? null;
+  };
+  const profile = document.querySelector('header a[data-e2e="profile-link"], [role="banner"] a[data-e2e="profile-link"]');
+  const username = usernameOf(profile, /^\/@([\w.]+)\/?$/);
+  if (username) return username;
+  const links = document.querySelectorAll('main a[href*="/video/"], [role="main"] a[href*="/video/"]');
+  const owners = new Set([...links].map((link) => usernameOf(link, /^\/@([\w.]+)\/video\/\d+\/?$/)).filter(Boolean));
+  return owners.size === 1 ? [...owners][0] : null;
+};
+
+const profileVideos = (username) => {
+  const prefix = `https://www.tiktok.com/@${username}/video/`;
+  const links = [...document.querySelectorAll('a[href*="/video/"]')].map((a) => a.href).filter((href) => href.startsWith(prefix));
   return links.length ? links : "";
 };
 
@@ -408,32 +426,14 @@ function requireFile(value, what) {
   return path;
 }
 
-function normaliseHandle(value) {
-  const handle = asText(value)
-    .replace(/^https?:\/\/[^/]+\//i, "")
-    .replace(/^@+/, "")
-    .replace(/[/?#].*$/, "");
-  if (!handle) throw new AdapterError("unknown", "账号没有 TikTok handle，无法在主页核实作品");
-  return handle;
-}
-
 // ------------------------------------------------------------------ 读库（只读）
 
 // 标题、正文、话题由 core 按平台稿解析后传入（ACC-v2-copy-03），这里不再 JOIN work 表。
 function load(publishId, copy = resolvePublishCopy(publishId)) {
-  const db = open();
-  const base = db
-    .prepare(
-      `SELECT p.*, a.platform, a.handle, a.id AS account_id
-         FROM publish p
-         JOIN account a ON a.id = p.account_id
-        WHERE p.id = ?`,
-    )
-    .get(publishId);
-  const row = base ? { ...base, ...copyRowFields(copy) } : base;
-  if (!row) throw new AdapterError("unknown", `找不到发布：${publishId}`);
-  if (row.platform !== "tiktok") throw new AdapterError("unknown", `账号 ${row.account_id} 不是 TikTok`);
-  return row;
+  const publish = getPublish(publishId);
+  if (!publish) throw new AdapterError("unknown", `找不到发布：${publishId}`);
+  if (publish.platform !== "tiktok") throw new AdapterError("unknown", `账号 ${publish.account_id} 不是 TikTok`);
+  return { ...publish, ...copyRowFields(copy) };
 }
 
 const requirePublishId = (publishId) => {
@@ -484,7 +484,6 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       notes.push("封面没设上：封面文件不存在或不是文件");
       cover = null;
     }
-    const handle = normaliseHandle(row.handle);
     const steps = [];
 
     // dry-run 是契约测试与「先看一眼」的入口：它必须零对外动作，所以放在开浏览器之前。
@@ -660,17 +659,21 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       await sleep(2000);
     }
 
-    // 不信返回页：回主页拿最新视频链接，id 必须来自平台，拿不到就报错，绝不用标题冒充。
-    await uiStep("打开 TikTok 主页核实作品", () => tab.goto(`https://www.tiktok.com/@${handle}`));
-    let hrefs = [];
-    try {
-      hrefs = await tab.waitFor(profileVideos, [], { timeout: 90e3, every: 1000, what: "主页上的新视频" });
-    } catch {
-      hrefs = [];
+    // 已点发布。核实只能用当前登录账号的主页，拿不到结果交给人确认，避免自动重发。
+    const username = await tab.waitFor(studioUsername, [], { timeout: 8e3, what: "TikTok 登录账号的用户名" }).catch(() => null);
+    if (!username) {
+      throw new AdapterError("result_unconfirmed", "已在 TikTok 点发布，未读到登录账号的用户名。请到 TikTok Studio 的作品管理核对后再决定是否重试。");
     }
-    const id = newestVideoId(hrefs);
+    const profile = `https://www.tiktok.com/@${username}`;
+    let id;
+    try {
+      await uiStep("打开 TikTok 主页核实作品", () => tab.goto(profile));
+      id = newestVideoId(await tab.waitFor(profileVideos, [username], { timeout: 90e3, every: 1000, what: "主页上的新视频" }));
+    } catch (cause) {
+      throw new AdapterError("result_unconfirmed", "已在 TikTok 点发布，主页回读失败。请到 TikTok Studio 的作品管理核对后再决定是否重试。", { cause });
+    }
     if (!id) {
-      throw new AdapterError("unknown", `发布后没有在 @${handle} 主页找到 /video/ 链接，无法确认作品 id`);
+      throw new AdapterError("result_unconfirmed", "已在 TikTok 点发布，主页没有读到作品链接。请到 TikTok Studio 的作品管理核对后再决定是否重试。");
     }
 
     const followups =
@@ -680,7 +683,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
     return {
       id,
-      url: `https://www.tiktok.com/@${handle}/video/${id}`,
+      url: `${profile}/video/${id}`,
       visibility: plan.visibility,
       state: policy === "private_then_public" ? "published_limited" : "published",
       ...(followups.length ? { followups } : {}),

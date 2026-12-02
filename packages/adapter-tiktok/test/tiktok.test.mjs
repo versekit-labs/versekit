@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 // 必须在 import 之前指好状态目录：适配器会 import core，但测试不碰库。
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-tiktok-"));
@@ -22,6 +23,7 @@ const {
 } = await import("../src/index.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { AdapterError, ERROR_CODES } = await import("../../core/src/errors.mjs");
+const { buildHandlers } = await import("../../core/src/adapters.mjs");
 const core = await import("../../core/src/index.mjs");
 const { attachVersion } = await import("../../core/test/fixtures/attach-version.mjs");
 
@@ -70,7 +72,7 @@ test("planPost 从 work/meta 取默认值，标题在前、正文在后", () => 
   });
 });
 
-test("ACC-cover-01 TikTok 网页版用版本封面，上传失败或文件缺失时仍发布", async () => {
+test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录的用户名核实作品", async () => {
   core.migrate();
   const db = core.open();
   const now = Date.now();
@@ -78,7 +80,7 @@ test("ACC-cover-01 TikTok 网页版用版本封面，上传失败或文件缺失
   const cover = join(process.env.HIFABU_HOME, "cover.jpg");
   writeFileSync(asset, "video");
   writeFileSync(cover, "cover");
-  db.prepare("INSERT INTO account (id,platform,handle,created_at) VALUES ('a_cover','tiktok','@cover',?)").run(now);
+  db.prepare("INSERT INTO account (id,platform,handle,display_name,created_at) VALUES ('a_cover','tiktok','internal:acc_cover','主号',?)").run(now);
   db.prepare("INSERT INTO work (id,title,asset_path,created_at) VALUES ('w_cover','封面测试',?,?)").run(asset, now);
   db.prepare("INSERT INTO publish (id,work_id,account_id,state,created_at,updated_at) VALUES ('p_cover','w_cover','a_cover','queued',?,?)").run(now, now);
   attachVersion(db, "p_cover");
@@ -86,18 +88,31 @@ test("ACC-cover-01 TikTok 网页版用版本封面，上传失败或文件缺失
   setCover(cover);
   const publishId = "p_cover";
   assert.equal((await adapter.publish({ publishId, dryRun: true })).cover, cover);
-  for (const scenario of ["ok", "missing", "rejected"]) {
+  for (const scenario of ["ok", "missing", "rejected", "unknown-owner"]) {
     setCover(scenario === "missing" ? `${cover}.missing` : cover);
     const uploads = [];
     const clicks = [];
+    const destinations = [];
     let modalOpen = false;
     let caption = "";
     const tab = {
-      async goto() {},
+      async goto(url) { destinations.push(url); },
       async send() {},
       async waitFor(fn, args, { what }) {
         if (what === "TikTok Studio 上传页") return "form";
-        if (what === "主页上的新视频") return ["https://www.tiktok.com/@cover/video/123456789"];
+        if (what === "TikTok 登录账号的用户名") {
+          const document = {
+            querySelector: () => scenario === "ok" ? { href: "https://www.tiktok.com/@cover" } : null,
+            querySelectorAll: () => scenario === "unknown-owner"
+              ? [{ href: "https://www.tiktok.com/@cover/video/123456789" }, { href: "https://www.tiktok.com/@other/video/123456780" }]
+              : [{ href: "https://www.tiktok.com/@cover/video/123456789" }],
+          };
+          return runInNewContext(`(${fn})()`, { document, URL, location: new URL("https://www.tiktok.com/tiktokstudio/content") });
+        }
+        if (what === "主页上的新视频") {
+          assert.deepEqual(args, ["cover"]);
+          return ["https://www.tiktok.com/@cover/video/123456789"];
+        }
         if (what.includes("编辑框")) assert.equal(modalOpen, false);
         return true;
       },
@@ -127,8 +142,24 @@ test("ACC-cover-01 TikTok 网页版用版本封面，上传失败或文件缺失
         return true;
       },
     };
+    if (scenario === "unknown-owner") {
+      const stubAdapter = validateAdapter({ ...adapter, publish: (input) => adapter.publish({ ...input, tab }) }, "adapter-tiktok");
+      const handlers = buildHandlers([stubAdapter]);
+      assert.deepEqual(await handlers.publish({ target_id: publishId }), { state: "notify_pending", error: "result_unconfirmed" });
+      const row = db.prepare("SELECT error_code, error_message FROM publish WHERE id = ?").get(publishId);
+      assert.equal(row.error_code, "result_unconfirmed");
+      assert.match(row.error_message, /未读到登录账号的用户名.*核对/);
+      const events = db.prepare("SELECT payload_json FROM event WHERE type = 'publish.needs_human' AND publish_id = ?").all(publishId);
+      assert.equal(events.length, 1);
+      assert.equal(JSON.parse(events[0].payload_json).reason, "result_unconfirmed");
+      assert.equal(clicks.filter((label) => label === "发布").length, 1);
+      assert.deepEqual(destinations, ["https://www.tiktok.com/tiktokstudio/upload?lang=en"]);
+      continue;
+    }
     const result = await adapter.publish({ publishId, tab });
     assert.equal(result.state, "published");
+    assert.equal(result.url, "https://www.tiktok.com/@cover/video/123456789");
+    assert.equal(destinations.at(-1), "https://www.tiktok.com/@cover");
     assert.deepEqual(uploads, scenario === "missing" ? [asset] : [asset, cover]);
     assert.equal(clicks.filter((label) => label === "发布").length, 1);
     if (scenario === "ok") assert.equal(result.notes, undefined);

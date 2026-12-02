@@ -115,10 +115,11 @@ test("同组同平台只能有一个账号；不同组互不影响；新账号�
 
   const inG1 = h["account.list"]({ group: "唯一性一" });
   assert.equal(inG1.group.id, g1);
-  assert.deepEqual(inG1.accounts.map((a) => a.handle), ["一号"], "只看当前组（ACC-account-01）");
-  assert.deepEqual(inG1.occupants.bilibili, { accountId: inG1.accounts[0].id, handle: "一号", name: "一号" }, "ACC-add-01：核心返回占用者");
+  assert.deepEqual(inG1.accounts.map((a) => a.display_name), ["一号"], "只看当前组（ACC-account-01）");
+  const [account] = inG1.accounts;
+  assert.deepEqual(inG1.occupants.bilibili, { accountId: account.id, handle: account.handle, name: "一号" }, "ACC-add-01：核心返回占用者");
   assert.equal(h["account.list"]({ group: g2 }).accounts.length, 1);
-  assert.deepEqual(h["account.list"]().accounts.map((a) => a.handle).sort(), ["一号", "三号"], "不带 --group 时只列在用的账号");
+  assert.deepEqual(h["account.list"]().accounts.map((a) => a.display_name).sort(), ["一号", "三号"], "不带 --group 时只列在用的账号");
   assert.equal(h["group.list"]().groups.find((g) => g.id === g1).account_count, 1);
   assert.throws(() => h["account.add"]({ platform: "tiktok", name: "x", group: "没有的组" }), /没有这个账号组/);
 });

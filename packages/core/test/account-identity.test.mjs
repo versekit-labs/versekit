@@ -21,14 +21,16 @@ const mk = (groupName, name) => {
   return { g, id: h["account.add"]({ platform: "xiaohongshu", name, group: g.id }).id };
 };
 
-test("ACC-acct-iso-02：同一个小红书号接在另一个组的账号上 → 不标正常，行内给人话", () => {
+test("ACC-acctname-06 / ACC-acct-iso-02：同名账号可以分别登录，平台标识相同时才提示串号", () => {
   const a = mk("AssureLane", "主号");
-  const b = mk("Test", "测试号");
+  const b = mk("Test", "主号");
   store.setAccountState(a.id, "ok");
   assert.deepEqual(store.recordPlatformUid(a.id, "creator-123"), { ok: true, uid: "creator-123" });
   assert.equal(store.getPlatformUid(a.id), "creator-123");
 
   store.setAccountState(b.id, "ok");
+  assert.deepEqual(store.recordPlatformUid(b.id, "creator-456"), { ok: true, uid: "creator-456" });
+  assert.equal(store.getAccount(b.id).state, "ok");
   const r = store.recordPlatformUid(b.id, "creator-123");
   assert.equal(r.ok, false);
   assert.equal(
@@ -36,6 +38,7 @@ test("ACC-acct-iso-02：同一个小红书号接在另一个组的账号上 → 
     "这个小红书号已经接在「AssureLane」的 主号 上；要接另一个号，先点「退出登录」，再扫码或短信登录另一个号",
   );
   assert.notEqual(store.getAccount(b.id).state, "ok", "冲突的账号不能是正常");
+  assert.equal(store.getPlatformUid(b.id), null);
   const row = h["account.list"]({ group: b.g.id }).accounts.find((x) => x.id === b.id);
   assert.equal(row.identityConflict, r.message);
   assert.equal(h["account.list"]({ group: a.g.id }).accounts[0].identityConflict, undefined, "A 不受影响");

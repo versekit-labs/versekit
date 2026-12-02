@@ -182,7 +182,8 @@ test("ACC-matrix-01：跨组只读矩阵由 core 产出，五列固定", () => {
   assert.equal(main.slots, 5);
   const xhsCell = main.cells.find((c) => c.platform === "xiaohongshu");
   assert.equal(xhsCell.filled, true);
-  assert.equal(xhsCell.account.handle, "主号小红书");
+  assert.equal(xhsCell.account.id, xhs);
+  assert.equal(xhsCell.account.handle, store.getAccount(xhs).handle);
   assert.equal(xhsCell.account.freshness.level, "bad", "矩阵里的状态与账号页同源");
 
   const other = data.matrix.groups.find((g) => g.id === g2.id);

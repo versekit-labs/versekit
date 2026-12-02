@@ -9,12 +9,13 @@ import { join } from "node:path";
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 
 const core = await import("../src/index.mjs");
-const { buildHandlers } = await import("../src/adapters.mjs");
+const { buildHandlers, checkAccount } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { recordSnapshot } = await import("../src/publish-flow.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { buildEventCard, resultCard, cardActions, cardButtonCount } = await import("../src/cards.mjs");
 const { deliverPending, executeAction, handleCardEvent } = await import("../src/notify.mjs");
+const { addAccount, addGroup, getAccount, renameAccount } = await import("../src/store.mjs");
 
 const db = () => core.open();
 let n = 0;
@@ -157,6 +158,38 @@ test("ACC-card-09 重抓取到新快照后，在原卡更新数字", async () =>
 });
 
 // ---------------------------------------------------------------- 投递
+
+test("ACC-acctname-06：登录失效事件投递时用当前账号名，旧事件载荷只有内部 handle 也能显示", async () => {
+  const group = addGroup({ name: "卡片账号组" });
+  const { id } = addAccount({ groupId: group.id, platform: "xiaohongshu", displayName: "旧名" });
+  const { handle } = getAccount(id);
+  const adapter = { platform: "xiaohongshu", adapter: { check: async () => ({ state: "expired" }) } };
+  await checkAccount([adapter], id);
+  const event = db().prepare("SELECT payload_json FROM event WHERE type = 'account.expired'").get();
+  assert.equal(JSON.parse(event.payload_json).handle, handle);
+  renameAccount(id, "主号");
+
+  const channel = fakeChannel();
+  const delivery = await deliverPending({ channel, binding: { external_user_id: "ou_1" } });
+  assert.equal(delivery.sent, 1);
+  const card = channel.sent[0].card;
+  const rendered = JSON.stringify(card);
+  assert.match(rendered, /小红书 主号 登录已失效/);
+  assert.ok(!rendered.includes(handle));
+  assert.ok(!rendered.includes("旧名"));
+  assert.equal(card.elements.find((element) => element.tag === "action").actions[0].value.args.accountId, id);
+});
+
+test("TikTok 待核对卡的重试提示指向 TikTok，刷新后两个按钮都使用新幂等键", () => {
+  const event = { id: "evt_tiktok", type: "publish.needs_human", payload: { reason: "result_unconfirmed" } };
+  const publish = { id: "p_tiktok", platform: "tiktok", state: "notify_pending", error_code: "result_unconfirmed" };
+  const actionKey = "evt_tiktok:refreshed";
+  const card = buildEventCard(event, { publish, actionKey });
+  const actions = card.elements.find((element) => element.tag === "action").actions;
+  assert.deepEqual(actions.map((action) => action.value.cmd), ["publish.confirm", "publish.retry"]);
+  assert.ok(actions.every((action) => action.value.key.startsWith(actionKey)));
+  assert.match(actions[1].confirm.text.content, /TikTok 的作品管理/);
+});
 
 test("同一事件只投递一次；再跑一遍不会重复发", async () => {
   const { eventId } = seed();

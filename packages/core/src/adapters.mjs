@@ -18,6 +18,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
+import { getAccount } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 
 const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -341,7 +342,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
       // 队列里同账号的其他平台稿不能绕过暂停继续往外发。不静默：转「待人处理」并留事件。
       if (adapter.adapter.respectsPause) {
         resumeLapsedPauses(adapter);
-        const acc = open().prepare("SELECT is_manual, display_name FROM account WHERE id = ?").get(row.account_id);
+        const acc = getAccount(row.account_id, { includeRemoved: true });
         if (acc?.is_manual) {
           const name = acc.display_name?.trim() || platformLabel(row.platform);
           const message = `账号 ${name} 已被暂停自动发布（${adapter.adapter.pausedWhy ?? "TikTok 风控或用户上限"}）：这条没有发；确认没问题后到系统页恢复自动发布，再重新确认`;

@@ -47,10 +47,10 @@ function parsePayload(row) {
   }
 }
 
-function eventCardContext(event) {
+function eventCardContext(event, { includeRemoved = false } = {}) {
   const publish = event.publish_id ? getPublishRow(event.publish_id) : null;
-  const accountId = event.payload?.accountId ?? publish?.account_id;
-  const account = accountId ? getAccount(accountId) : null;
+  const accountId = publish?.account_id ?? event.payload?.accountId;
+  const account = accountId ? getAccount(accountId, { includeRemoved }) : null;
   return { publish, account };
 }
 
@@ -96,7 +96,7 @@ export async function deliverPending({ channel, binding, log = () => {}, now = D
         continue;
       }
     } else {
-      card = renderEventCard(event, eventCardContext(event), { now });
+      card = renderEventCard(event, eventCardContext(event, { includeRemoved: true }), { now });
     }
     if (!card) continue; // 内部 trace，不该打扰人
     // 这一类在系统页「通知」里关了：记成已跳过（重新打开后不会把旧的一股脑补发），不发卡片。
