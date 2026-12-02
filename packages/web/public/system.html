@@ -782,6 +782,10 @@
     const accountsN = (VK.snapshot()?.accounts ?? []).length;
     const behind = updateAvailable(u);
     const failure = updFailure();
+    // 下载失败只更新本次原因，后台仍会跳过已记住的失败版本。
+    const rememberedFailure = u?.lastFailure;
+    const checkedVersion = u?.lastCheckAt >= rememberedFailure?.at ? u.lastCheck?.latest : null;
+    const autoRetryStopped = failure?.to || (rememberedFailure?.to && (!checkedVersion || checkedVersion === rememberedFailure.to));
     const dis = !online ? ` disabled title="${esc(machineName())}不在线，上线后才能更新"` : "";
     const act = !updateBusy() && u && !failure
       ? `<span class="acts">${B("data-updnow", "现在更新", behind ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}` : "";
@@ -790,7 +794,7 @@
       ? subRow(6, `<div class="how"><b>${esc(release.version)} · 更新内容</b><div class="release-notes">${esc(release.text)}</div></div>`)
       : "";
     const updMsg = u?.waiting ? subRow(6, `<p role="status">${esc(u.waiting.message)}</p>`) : "";
-    const failed = failure ? subRow(6, `<div class="how"><b>更新没成功</b> <span class="sub">${esc(whenText(failure.at))}</span><div class="say bad sub" role="alert">没更新成功：${esc(failure.message)}</div>${failure.to ? '<span class="sub">这个版本不会再自动重试</span>' : ""}</div><span class="acts">${B("data-updnow", "再试一次", "btn", dis)}</span>`, "bad") : "";
+    const failed = failure ? subRow(6, `<div class="how"><b>更新没成功</b> <span class="sub">${esc(whenText(failure.at))}</span><div class="say bad sub" role="alert">没更新成功：${esc(failure.message)}</div>${autoRetryStopped ? '<span class="sub">这个版本不会再自动重试</span>' : ""}</div><span class="acts">${B("data-updnow", "再试一次", "btn", dis)}</span>`, "bad") : "";
     const ip = ipRow();
     const sub = failed + ip + updMsg + (ip || updMsg ? "" : notes);
     return `<tr${sub ? ' class="has-sub"' : ""}><td><b class="nm">${esc(machineName())}</b><span class="sub">发布机</span></td>` +

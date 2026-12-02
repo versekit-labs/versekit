@@ -275,6 +275,39 @@ test("ACC-sysfix-03 失败行按失败结果命名，记住失败版本时说明
   assert.doesNotMatch(ui.main.innerHTML, /自动更新失败/);
 });
 
+for (const [scenario, latest, checkedAfterFailure, stillStopped] of [
+  ["同一版本", "bbb", true, true],
+  ["新版本", "ccc", true, false],
+  ["检查早于失败记录", "aaa", false, true],
+  ["还没有检查记录", null, false, true],
+]) {
+  test(`ACC-sysfix-03 手动重试下载失败后，按发布机记录显示自动重试说明（${scenario}）`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const { routes } = systemRoutes();
+    const status = {
+      display: "0.9.1+aaa",
+      lastCheck: latest ? { latest } : null,
+      lastCheckAt: latest ? clock() - (checkedAfterFailure ? 30_000 : 90_000) : null,
+      lastFailure: { at: clock() - 60_000, to: "bbb", reason: "自检没通过" },
+    };
+    routes["GET /api/update"] = () => status;
+    routes["POST /api/update"] = () => ({ started: true, requestId: "retry" });
+    const ui = await openPage("system", routes, "#tab=devices");
+    assert.match(ui.main.innerHTML, /自检没通过.*这个版本不会再自动重试.*再试一次/);
+
+    await ui.click({ updnow: "" });
+    await settle();
+    assert.match(ui.main.innerHTML, /还在更新，好了这里会自己变/);
+    status.lastManualResult = { id: "retry", at: clock() + 10, result: { ok: false, reason: "下载新版本失败（HTTP 503）" } };
+    t.mock.timers.tick(3_000);
+    await settle();
+
+    assert.match(ui.main.innerHTML, /<b>更新没成功<\/b>.*没更新成功：下载新版本失败（HTTP 503）.*data-updnow>再试一次/);
+    assert.doesNotMatch(ui.main.innerHTML, /自检没通过/);
+    assert.equal(ui.main.innerHTML.includes("这个版本不会再自动重试"), stillStopped);
+  });
+}
+
 test("ACC-sysfix-04 平台清单最多自动重读三次，间隔逐次拉长，也能就地手动重读", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
   const { account, routes } = systemRoutes();
