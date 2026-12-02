@@ -172,9 +172,8 @@ test("ACC-plugin-dist-05: dry-run 打包插件并打印四个 SHA-256，不运�
     `  claude plugin install hifabu --marketplace ${publicUrl}marketplace.json`,
   ));
   assert.ok(install.includes("/reload-plugins"));
-  assert.ok(install.split("\n").includes(
-    "  claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu",
-  ));
+  assert.ok(install.includes("Hifabu 插件有新版本，要我现在更新吗？"));
+  assert.doesNotMatch(install, /claude plugin marketplace update/);
   assert.ok(install.includes(`${digests[archive]}  ${archive}`));
   const html = readFileSync(join(output, "index.html"), "utf8");
   assert.ok(html.includes(digests[archive]));

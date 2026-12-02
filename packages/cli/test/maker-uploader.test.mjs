@@ -202,30 +202,179 @@ if (process.argv[2] === "--interactive-fixture") {
     t.diagnostic(`uploader ${before} SIGKILL; delivery list started ${after}; resumed offset=${resumedAt}; local bytes=${running.progress.bytes}, ETA=${running.progress.etaSeconds}s; remote state=waiting`);
   });
 
-  test("maker records invalid relay group with a local error and event before uploading", {
-    skip: process.platform === "win32", timeout: 15_000,
-  }, async (t) => {
-    const { directory, fixture } = await setup(t);
+  async function versionedAsset(directory, group, key = "offline/17") {
     const { manifest, hashes: [sha256] } = await makeAssets(directory, 1024);
-    const group = "不存在的组";
-    writeFileSync(manifest, JSON.stringify({
-      schema: "hifabu.delivery/1", work: { key: "offline/invalid-group", title: "分组检查" },
+    const doc = {
+      schema: "hifabu.delivery/1", work: { key, title: "分组检查" },
       cuts: [{ video: { name: "fixture.mp4", size: 1024, sha256 } }], target: { group }, from: { client: "maker-test" },
-    }));
-    fixture.groupSnapshot = { groups: [{ name: "已有组", accounts: [] }] };
-    const { id, state } = await fixture.run("work", "push", manifest);
-    assert.equal(state, "pending");
-    const failed = await eventually(async () => {
-      const view = await fixture.run("delivery", "show", id);
-      return view.state === "failed" && view;
+    };
+    writeFileSync(manifest, JSON.stringify(doc));
+    return { manifest, doc };
+  }
+
+  const recordOf = (fixture, id) => JSON.parse(readFileSync(join(fixture.dataDir, "queue", id + ".json"), "utf8"));
+  const queuedWith = async (fixture, id, code) => eventually(() => {
+    const row = recordOf(fixture, id);
+    return row.job?.errorCode === code && row;
+  });
+
+  test("ACC-plugin-flow-03: missing group is replaced or chosen on the original delivery", { timeout: 15_000 }, async (t) => {
+    for (const groups of [["已有组"], ["甲组", "乙组"]]) {
+      await t.test(groups.join("、"), async (t) => {
+        const { directory, fixture } = await setup(t);
+        const group = "以前的组";
+        const { manifest } = await versionedAsset(directory, group);
+        fixture.groupSnapshot = { groups: groups.map((name) => ({ name, accounts: [] })) };
+        const { id, state } = await fixture.run("work", "push", manifest);
+        assert.equal(state, "pending");
+        const target = groups.at(-1);
+        if (groups.length > 1) {
+          const { event, job } = await queuedWith(fixture, id, "group_not_found");
+          assert.deepEqual(event, { type: "delivery.upload_queued", at: job.updatedAt, error_code: "group_not_found" });
+          const waiting = await fixture.run("delivery", "show", id);
+          assert.equal(waiting.state, "queued");
+          assert.deepEqual(waiting.groupOptions, groups);
+          assert.match(waiting.message, /请选择账号组/);
+          assert.equal(fixture.deliveries.size, 0);
+          await assert.rejects(fixture.run("delivery", "retarget", id, "--group", "无效组"), ({ stdout }) => {
+            assert.equal(JSON.parse(stdout).error.code, "group_not_found");
+            return true;
+          });
+          assert.equal((await fixture.run("delivery", "retarget", id, "--group", target)).id, id);
+        }
+        const row = await eventually(() => fixture.deliveries.get(id));
+        assert.equal(row.group, target);
+        assert.equal(row.manifest.target.group, target);
+        assert.equal(fixture.deliveries.size, 1);
+        await eventually(() => !existsSync(fixture.lock));
+        assert.match((await fixture.run("delivery", "show", id)).notice, new RegExp(target));
+      });
+    }
+  });
+
+  test("ACC-plugin-flow-03: upload renews login once, keeps a rejected job, and resumes after login", { timeout: 15_000 }, async (t) => {
+    for (const limit of [1, 2]) {
+      await t.test(limit === 1 ? "automatic refresh" : "login required", async (t) => {
+        const { directory, fixture } = await setup(t);
+        const { manifest } = await versionedAsset(directory, "已有组");
+        const tokens = [];
+        const refreshCounts = [];
+        let rejects = 0;
+        fixture.response = (url, req) => {
+          if (!url.pathname.startsWith("/v1/blobs/") || req.method !== "PUT") return;
+          tokens.push(req.headers.authorization);
+          refreshCounts.push(fixture.refreshRequests);
+          if (rejects++ < limit) return { status: 401, body: { error: "unauthorized", message: "internal" } };
+        };
+        const { id } = await fixture.run("work", "push", manifest);
+        if (limit === 2) {
+          const { job } = await queuedWith(fixture, id, "unauthorized");
+          assert.equal(job.hold, "login");
+          assert.equal(tokens.length, 2);
+          assert.equal((await fixture.run("delivery", "show", id)).message, "请重新登录 Hifabu，已排队的投递会接着传。");
+          assert.equal(fixture.deliveries.size, 0);
+          await eventually(() => !existsSync(fixture.lock));
+          await fixture.run("cloud", "login");
+        }
+        await eventually(() => fixture.deliveries.has(id));
+        assert.equal(tokens.length, limit + 1);
+        assert.notEqual(tokens[0], tokens[1]);
+        assert.equal(refreshCounts[1], refreshCounts[0] + 1);
+        assert.equal(fixture.deliveries.size, 1);
+      });
+    }
+  });
+
+  test("ACC-plugin-flow-03: capacity and a disabled upload stay queued with a longer delay", { timeout: 15_000 }, async (t) => {
+    for (const [code, status] of [["disk_low", 507], ["relay_disabled", 403]]) {
+      await t.test(code, async (t) => {
+        const { directory, fixture } = await setup(t);
+        const { manifest } = await versionedAsset(directory, "已有组");
+        fixture.response = (url, req) => {
+          if (url.pathname.startsWith("/v1/blobs/") && req.method === "PUT") return { status, body: { error: code } };
+        };
+        const { id } = await fixture.run("work", "push", manifest);
+        const { job, event } = await queuedWith(fixture, id, code);
+        assert.equal(job.retryAt - job.updatedAt, 30_000);
+        assert.equal(event.error_code, code);
+        const view = await fixture.run("delivery", "show", id);
+        assert.equal(view.state, "queued");
+        assert.equal(view.message, "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。");
+        assert.equal(fixture.deliveries.size, 0);
+        // Simulate the retry deadline passing while this computer was off.
+        const pid = pidOf(fixture.lock);
+        process.kill(pid, "SIGKILL");
+        const queueFile = join(fixture.dataDir, "queue", id + ".json");
+        writeFileSync(queueFile, JSON.stringify({ job: { ...job, retryAt: Date.now() - 1 }, event }));
+        fixture.response = null;
+        await fixture.run("delivery", "show", id);
+        await eventually(() => fixture.deliveries.has(id));
+        assert.equal(fixture.deliveries.size, 1);
+      });
+    }
+  });
+
+  test("ACC-plugin-flow-04/05/08: a multi-version delivery with multiple covers survives offline and normalizes on upload", { timeout: 15_000 }, async (t) => {
+    const { directory, fixture } = await setup(t);
+    const { manifest, doc } = await versionedAsset(directory, "已有组");
+    const cover = async (name, width, height) => {
+      const bytes = Buffer.alloc(33);
+      Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").copy(bytes);
+      bytes.writeUInt32BE(width, 16);
+      bytes.writeUInt32BE(height, 20);
+      const path = join(directory, name);
+      writeFileSync(path, bytes);
+      return { name, size: bytes.length, sha256: await hashFile(path) };
+    };
+    const portrait = await cover("封面.png", 1080, 1440);
+    const other = await cover("通用.png", 1650, 1000);
+    Object.assign(doc.cuts[0], { title: "B站版", platforms: ["bilibili"], covers: { "16:9": portrait, "1:1": other } });
+    doc.cuts.push({ video: doc.cuts[0].video, title: "英文版", language: "en", platforms: ["youtube"] });
+    writeFileSync(manifest, JSON.stringify(doc));
+    fixture.response = (url) => url.pathname === "/v1/ping" ? "incomplete" : null;
+    assert.ok((await fixture.run("work", "push", manifest, "--dry-run")).warnings.some(({ code }) => code === "interrupted"));
+    fixture.response = (url) => url.pathname.startsWith("/v1/") ? "disconnect" : null;
+
+    const preview = await fixture.run("work", "push", manifest, "--dry-run");
+    assert.equal(preview.dryRun, true);
+    assert.ok(preview.warnings.some(({ message }) => message === "封面.png 实际是 3:4，按 3:4 用了。"));
+    assert.ok(preview.warnings.some(({ message }) => message === "通用.png 实际是 1650×1000，按通用封面用了。"));
+    const delivery = await fixture.run("work", "push", manifest);
+    const resumeText = "已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。";
+    assert.ok(delivery.message.includes(resumeText));
+    await queuedWith(fixture, delivery.id, "unreachable");
+    assert.equal((await fixture.run("delivery", "show", delivery.id)).message, resumeText);
+    assert.equal(fixture.deliveries.size, 0);
+
+    fixture.publisherFeatures = fixture.relayFeatures = ["cut-covers", "cut-targets"];
+    fixture.groupSnapshot = { features: fixture.publisherFeatures, groups: [{ name: "已有组", accounts: [
+      { platform: "bilibili", name: "B" }, { platform: "youtube", name: "Y" },
+    ] }] };
+    fixture.response = null;
+    const row = await eventually(() => fixture.deliveries.get(delivery.id));
+    assert.equal(row.manifest.cuts.length, 2);
+    assert.deepEqual(row.manifest.cuts[0].covers, { "3:4": portrait });
+    assert.deepEqual(row.manifest.cuts[0].cover, other);
+    assert.equal(row.manifest.cuts[1].language, "en");
+    assert.equal(fixture.deliveries.size, 1);
+  });
+
+  test("ACC-plugin-flow-09: use same-episode published evidence only when a history record is missing", { timeout: 15_000 }, async (t) => {
+    const { directory, fixture } = await setup(t);
+    const { manifest, doc } = await versionedAsset(directory, "已有组");
+    const preview = () => fixture.run("work", "push", manifest, "--dry-run");
+    assert.equal((await preview()).publishedChangedPreviewNote, null);
+
+    const add = (id, key, summary) => fixture.deliveries.set(id, {
+      id, manifest: { ...doc, work: { ...doc.work, key } }, group: doc.target.group, state: "ingested", summary,
     });
-    assert.equal(failed.errorCode, "group_not_found");
-    assert.match(failed.reason, /已有组/);
-    assert.match(failed.nextStep, /重新交付/);
-    const record = JSON.parse(readFileSync(join(directory, "maker", "queue", id + ".json"), "utf8"));
-    assert.deepEqual(record.event, { type: "delivery.upload_failed", at: record.failure.updatedAt, error_code: failed.errorCode });
-    // A read-only status probe can add an empty entry to the test relay's map.
-    assert.deepEqual(fixture.blobs.get(sha256)?.offsets ?? [], []);
-    await eventually(() => !existsSync(fixture.lock));
+    const published = { kept: [{ cut: doc.work.title, platform: "bilibili", state: "published_limited" }] };
+    const missing = "dl_1111111111111111";
+    add(missing, doc.work.key);
+    add("dl_2222222222222222", "offline/another", published);
+    assert.equal((await preview()).publishedChangedPreviewNote, null);
+    add("dl_3333333333333333", doc.work.key, published);
+    fixture.response = (url) => url.pathname.endsWith(missing) ? { status: 404, body: { error: "not_found" } } : null;
+    assert.equal((await preview()).publishedChangedPreviewNote, "找不到上次交付记录，以正式回报为准。");
   });
 }

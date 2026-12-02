@@ -73,13 +73,13 @@
     <dt>Does not</dt>
     <dd>Publish anything, sign in to your platform accounts, or install the publishing computer software.</dd>
     <dt>On first use</dt>
-    <dd>If this computer has no Node.js 22.13 or later, it asks before downloading the official Node.js runtime (about 50MB, checked against its SHA-256) into the plugin's own folder. It also turns on automatic updates for itself; Claude shows you the settings change first, and you can turn it off in <code>/plugin</code>.</dd>
+    <dd>If this computer has no Node.js 22.13 or later, Claude asks before downloading the official Node.js runtime (about 50MB, checked against its SHA-256) into the plugin's own folder.</dd>
     <dt>Keeps</dt>
     <dd>Your Hifabu sign-in in the macOS Keychain, under the name <code>hifabu</code>. Uploads in progress and the runtime in <code>~/.claude/plugins/data/hifabu-hifabu/</code>. Each project's settings in <code>.hifabu/project.json</code> inside that project.</dd>
     <dt>Source and checksum</dt>
     <dd>Version <span data-release="version">{{version}}</span> (<span data-release="released_at">{{released_at}}</span>). <a data-release="source_url" href="{{source_url}}">Source code</a> · <a data-release="changelog_url" href="{{changelog_url}}">Changes</a>. SHA-256 of <a data-release="zip_url" href="{{zip_url}}"><span data-release="zip_name">{{zip_name}}</span></a>: <code class="hash" data-release="zip_sha256">{{zip_sha256}}</code></dd>
   </dl>
-  <p class="zh" lang="zh-CN">装了什么：一个技能和一个命令行小程序 hifabu；没有 hooks、没有 MCP、不注册后台服务。连哪里：只连 hifabu.com，只上传你要交的成片、封面和文案。不做什么：不发布，不登录你的平台账号，不装发布机。第一次使用时：电脑上没有 Node.js 22.13 以上时，先问你，再下载官方 Node.js 运行时（约 50MB，按 SHA-256 校验）到插件自己的目录；同时打开插件自己的自动更新，Claude 会先给你看要改的设置，你可以在 /plugin 里关掉。存在哪：Hifabu 登录存在 macOS 钥匙串里，名字是 hifabu；正在上传的任务和运行时在 ~/.claude/plugins/data/hifabu-hifabu/；每个项目的设置在项目里的 .hifabu/project.json。</p>
+  <p class="zh" lang="zh-CN">装了什么：一个技能和一个命令行小程序 hifabu；没有 hooks、没有 MCP、不注册后台服务。连哪里：只连 hifabu.com，只上传你要交的成片、封面和文案。不做什么：不发布，不登录你的平台账号，不装发布机。第一次使用时：电脑上没有 Node.js 22.13 以上时，Claude 会先问你，再下载官方 Node.js 运行时（约 50MB，按 SHA-256 校验）到插件自己的目录。存在哪：Hifabu 登录存在 macOS 钥匙串里，名字是 hifabu；正在上传的任务和运行时在 ~/.claude/plugins/data/hifabu-hifabu/；每个项目的设置在项目里的 .hifabu/project.json。</p>
 </section>
 
 <section id="before-you-start">
@@ -134,10 +134,8 @@
 
 <section id="update">
   <h2>Update</h2>
-  <p>After your first handoff, the plugin updates itself when a new version is out. To update by hand, run this in a terminal. It refreshes the marketplace first, then updates the plugin:</p>
-  <div class="cmd wrap"><code>claude plugin marketplace update hifabu &amp;&amp; claude plugin update hifabu@hifabu</code><button type="button" data-copy="claude plugin marketplace update hifabu &amp;&amp; claude plugin update hifabu@hifabu">Copy</button></div>
-  <p>Then run <code>/reload-plugins</code> in Claude Code.</p>
-  <p class="zh" lang="zh-CN">第一次交过之后，插件有新版本会自己更新。要手动更新，在终端运行上面这一行：先刷新市场，再更新插件。然后在 Claude Code 里运行 /reload-plugins。</p>
+  <p>With automatic updates on, Claude Code keeps the plugin up to date. Otherwise Claude asks whether you want the new version after the handoff and runs the update when you agree.</p>
+  <p class="zh" lang="zh-CN">打开自动更新后，Claude Code 会自动更新插件。未开启时，交付完成后 Claude 会问「Hifabu 插件有新版本，要我现在更新吗？」你同意后，Claude 会执行更新。</p>
 </section>
 
 <section id="uninstall">

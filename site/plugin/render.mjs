@@ -22,8 +22,6 @@ export const TEMPLATE_TOKENS = Object.freeze(
   Object.fromEntries(REQUIRED_PLACEHOLDERS.map((key) => [key, `{{${key}}}`])),
 );
 
-export const UPDATE_COMMAND =
-  "claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu";
 export const UNINSTALL_COMMAND = "claude plugin uninstall hifabu@hifabu";
 
 const escapeHtml = (value) => String(value)
@@ -166,7 +164,8 @@ export function renderInstallTxt(release, { publicUrl = DEFAULT_PUBLIC_URL, allo
     ...flowLines,
     "",
     "Update",
-    `  ${UPDATE_COMMAND}`,
+    "  With automatic updates on, Claude Code keeps the plugin up to date.",
+    "  Otherwise Claude asks after the handoff and runs the update when you agree.",
     "",
     "Uninstall",
     '  Say "sign out of Hifabu" in Claude Code first, then:',
@@ -199,7 +198,8 @@ export function renderInstallTxt(release, { publicUrl = DEFAULT_PUBLIC_URL, allo
     "  也会请用户允许。装完后，在 Claude Code 里运行 /reload-plugins 或重开会话，插件才会加载。",
     "",
     "更新",
-    `  ${UPDATE_COMMAND}`,
+    "  打开自动更新后，Claude Code 会自动更新插件。未开启时，交付完成后 Claude 会问",
+    "  「Hifabu 插件有新版本，要我现在更新吗？」你同意后，Claude 会执行更新。",
     "",
     "卸载",
     "  先在 Claude Code 里说「退出 Hifabu」，再运行：",

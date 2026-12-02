@@ -24,7 +24,8 @@ Expected flow
   in Claude Code, or by starting a new session.
 
 Update
-  claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu
+  With automatic updates on, Claude Code keeps the plugin up to date.
+  Otherwise Claude asks after the handoff and runs the update when you agree.
 
 Uninstall
   Say "sign out of Hifabu" in Claude Code first, then:
@@ -57,7 +58,8 @@ Hifabu Claude Code 插件 · 安装说明
   也会请用户允许。装完后，在 Claude Code 里运行 /reload-plugins 或重开会话，插件才会加载。
 
 更新
-  claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu
+  打开自动更新后，Claude Code 会自动更新插件。未开启时，交付完成后 Claude 会问
+  「Hifabu 插件有新版本，要我现在更新吗？」你同意后，Claude 会执行更新。
 
 卸载
   先在 Claude Code 里说「退出 Hifabu」，再运行：

@@ -30,6 +30,10 @@ export async function localFixture(directory, { maker, interactive = false, data
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://127.0.0.1");
+      const response = fixture.response?.(url, req);
+      if (response === "disconnect") return req.socket.destroy();
+      if (response === "incomplete") return res.writeHead(200, { "content-type": "application/json" }).end("{");
+      if (response) return send(res, response.status, response.body);
       const authorized = req.headers.authorization === "Bearer " + refreshToken;
       if (url.pathname === revokePath && authorized) {
         fixture.credentialPresentAtRevoke = existsSync(credentialPath);
@@ -37,7 +41,8 @@ export async function localFixture(directory, { maker, interactive = false, data
         return send(res, 200, { revoked });
       }
       if (url.pathname === refreshPath && authorized && !revoked) {
-        const machineToken = "fake." + Buffer.from(JSON.stringify({ sub: accountId })).toString("base64url") + ".fake";
+        fixture.refreshRequests++;
+        const machineToken = "fake." + Buffer.from(JSON.stringify({ sub: accountId })).toString("base64url") + "." + fixture.refreshRequests;
         return send(res, 200, { email, role: "maker", relayEnabled: true, relayUrl: origin, machineToken, expiresAt: Date.now() + 3600_000 });
       }
       if (url.pathname === "/v1/ping") {
@@ -104,6 +109,7 @@ export async function localFixture(directory, { maker, interactive = false, data
     lock, origin, blobs, deliveries, args, dataDir, credentialPath,
     accepts: ["hifabu.delivery/1"],
     publisherFeatures: [], relayFeatures: [],
+    refreshRequests: 0,
     groupSnapshotsSupported: true, groupSnapshotStatus: 200,
     useFakeKeychain() {
       const bin = join(directory, "fake-system-bin");

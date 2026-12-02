@@ -31,7 +31,6 @@ const pretty = (value) => JSON.stringify(value, null, 2) + "\n";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const tool = (name, input) => ({ name, input });
 const read = (path) => tool("Read", { file_path: path });
-const write = (path, value) => tool("Write", { file_path: path, content: pretty(value) });
 const skill = tool("Skill", { skill: "hifabu:handoff" });
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const observed = (trace, regex) => trace.tools.some(({ input }) => regex.test(input.command ?? ""));
@@ -119,7 +118,7 @@ test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 
   }
 });
 
-test("ACC-plugin-fb-11: a legacy relay or unreported publisher blocks new fields before uploading", {
+test("ACC-plugin-fb-11: an outdated relay or known outdated publisher blocks new fields", {
   skip: process.platform === "win32",
 }, async (t) => {
   const dir = temp(t);
@@ -148,7 +147,6 @@ test("ACC-plugin-fb-11: a legacy relay or unreported publisher blocks new fields
   };
   await rejects("service_outdated", /服务端还没更新完.*再试/);
   transport.relayFeatures = ["cut-targets"];
-  transport.accepts = undefined;
   await rejects("publisher_outdated", /发布机更新 Hifabu/);
   transport.publisherFeatures = ["cut-targets"];
   transport.groupSnapshotStatus = 404;
@@ -174,19 +172,56 @@ test("ACC-plugin-v2-03: committed project identity is carried by Git worktrees a
   assert.equal(JSON.parse(readFileSync(join(work, "renamed-original", convention))).id, "p_stable");
 });
 
-test("ACC-plugin-v2-10: only newer versions are reported, failed checks leave delivery working", {
+test("ACC-plugin-flow-01: preparing an existing project preserves its key and stages only project files", async (t) => {
+  const tempRoot = temp(t);
+  const project = join(tempRoot, "project");
+  const data = join(tempRoot, "data");
+  mkdirSync(join(project, ".hifabu"), { recursive: true });
+  mkdirSync(join(data, "projects"), { recursive: true });
+  const file = join(project, ".hifabu", "project.json");
+  const run = async (input) => JSON.parse((await exec(maker, ["--offline", "--data", data, "project", "prepare", JSON.stringify({ root: project, ...input })])).stdout);
+  for (const [id, episode, projectRules] of [
+    ["p_numbered", "02", { episodes: { video: "{episode}*.mp4", pick: "highest-version" } }],
+    ["p_nested", "07", { episodes: {} }],
+    ["p_named", "work_01", { episodes: {}, works: { "纸飞机": "work_01" } }],
+  ]) {
+    const expected = pretty({ id, ...projectRules });
+    writeFileSync(file, expected);
+    writeFileSync(join(data, "projects", id + ".json"), pretty({ group: "记住的组" }));
+    const video = episode + ".mp4";
+    writeFileSync(join(project, video), "fixture");
+    const { manifest, group } = await run({ work: { episode, title: "纸飞机" }, cuts: [{ video }] });
+    const doc = JSON.parse(readFileSync(manifest));
+    assert.equal(group, "记住的组");
+    assert.equal(doc.work.key, `${id}/${episode}`);
+    assert.deepEqual(doc.cuts[0].video, { name: video, sha256: sha("fixture"), size: 7 });
+    assert.equal(readFileSync(file, "utf8"), expected);
+  }
+  const external = join(tempRoot, "external.mp4");
+  writeFileSync(external, "fixture");
+  symlinkSync(external, join(project, "external.mp4"));
+  await assert.rejects(run({ work: { episode: "08", title: "纸飞机" }, cuts: [{ video: "external.mp4" }] }), ({ stdout }) => {
+    assert.equal(JSON.parse(stdout).error.code, "invalid_recipe");
+    return true;
+  });
+});
+
+test("ACC-plugin-flow-07: only report newer versions when automatic updates are off", {
   skip: process.platform === "win32", timeout: 30_000,
 }, async (t) => {
   const page = readFileSync(join(root, "site/plugin/index.html"), "utf8");
   const command = "claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu";
-  assert.ok(page.replaceAll("&amp;", "&").includes(command));
+  const message = "Hifabu 插件有新版本，要我现在更新吗？";
+  assert.doesNotMatch(page, /claude plugin marketplace update/);
+  assert.ok(page.includes(message));
 
   const scenarios = [
     { label: "newer", latest: "0.10.0", notify: true },
+    { label: "automatic", latest: "0.10.0", automatic: true },
     { label: "current", latest: version },
     { label: "unreachable", failed: true },
   ];
-  for (const { label, latest, notify, failed } of scenarios) {
+  for (const { label, latest, notify, failed, automatic } of scenarios) {
     await t.test(label, async (t) => {
       const dir = temp(t);
       const transport = await localFixture(dir, { maker });
@@ -204,9 +239,13 @@ test("ACC-plugin-v2-10: only newer versions are reported, failed checks leave de
         market.closeAllConnections();
         return new Promise((resolve) => market.close(resolve));
       });
+      const config = join(dir, "claude-config");
+      mkdirSync(config);
+      writeFileSync(join(config, "settings.json"), pretty({ extraKnownMarketplaces: { hifabu: { autoUpdate: !!automatic } } }));
       const env = {
         ...process.env,
         HOME: dir,
+        CLAUDE_CONFIG_DIR: config,
         HIFABU_PLUGIN_MARKETPLACE_URL: `http://127.0.0.1:${market.address().port}/plugin/marketplace.json`,
       };
       const run = async (...args) => {
@@ -230,8 +269,13 @@ test("ACC-plugin-v2-10: only newer versions are reported, failed checks leave de
       assert.equal(delivery.state, "pending");
       assert.equal((await until(() => transport.deliveries.get(delivery.id))).state, "pending");
       const notices = [delivery, ...other].flatMap(({ update }) => update ? [update] : []);
-      assert.deepEqual(notices, notify ? [{ current: version, latest, command }] : []);
+      assert.deepEqual(notices, notify ? [{ current: version, latest, command, message }] : []);
       assert.ok(!Object.hasOwn(await run("delivery", "list"), "update"));
+      if (automatic) {
+        assert.equal(requests.length, 0);
+        assert.equal(existsSync(join(transport.dataDir, "plugin-updates")), false);
+        return;
+      }
       assert.equal(requests.length, 1);
       const [{ method, url, headers }] = requests;
       assert.equal(method, "GET");
@@ -297,48 +341,33 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     groups: [{ name: "常用组", accounts: [{ platform: "bilibili", name: "Fixture A" }] },
       { name: "短片组", accounts: [{ platform: "douyin", name: "Fixture B" }] }] };
   const settings = join(config, "settings.json");
+  const originalSettings = readFileSync(settings, "utf8");
   const convention = join(project, ".hifabu/project.json");
-  const preferences = join(data, "projects/p_example.json");
-  const marker = join(data, "auto-update.json");
-  const expectedProject = { id: "p_example", language: "zh", episodes: { video: "{episode}_{topic}*.mp4", pick: "highest-version", notCopy: ["*_文案.txt"] } };
+  const expectedProject = { language: "zh", episodes: { video: "{episode}_{topic}*.mp4", pick: "highest-version" } };
   const raw = "05_纸飞机_v3.mp4";
   const variant = "05_纸飞机_另一剪辑.mp4";
   writeFileSync(join(project, raw), "normal clip");
   const source = join(project, variant);
   writeFileSync(source, "");
   truncateSync(source, 2 * 1024 ** 2);
-  writeFileSync(join(project, "05_纸飞机_文案.txt"), "00:00:00 --> 00:00:01\n纸飞机字幕");
-  const staging = join(data, "staging");
-  mkdirSync(staging);
-  const media = join(staging, variant);
   const hash = sha(readFileSync(source));
-  const manifestPath = join(staging, "manifest.json");
-  const manifest = {
-    schema: "hifabu.delivery/1", work: { key: "p_example/05", title: "纸飞机" }, cuts: [{
-      video: { name: variant, sha256: hash, size: statSync(source).size },
-      copy: { default: { title: "纸飞机", body: "折一架纸飞机。", tags: ["手工"] } },
-    }], target: { group: "常用组" },
-  };
+  const copy = { default: { title: "纸飞机", body: "折一架纸飞机。", tags: ["手工"] } };
+  const staging = join(data, "staging");
 
   const bash = (...parts) => tool("Bash", { command: ["hifabu", "--data", quote(data), "--offline", ...parts, "--json"].join(" ") });
-  const readRef = (filename, entry = main) => read(join(entry.installedRoot, refs, filename + ".md"));
-  const enable = (entry) => {
-    const path = join(entry.config, "settings.json");
-    const oldSettings = readFileSync(path, "utf8");
-    const edited = JSON.parse(oldSettings);
-    edited.extraKnownMarketplaces.hifabu.autoUpdate = true;
-    return [read(path), tool("Edit", { file_path: path, old_string: oldSettings.trimEnd(), new_string: pretty(edited).trimEnd() })];
-  };
-  const allow = (input) => ({ behavior: "allow", updatedInput: input });
-  const conversation = async (entry, prompt, steps, { approve = true, answers = [] } = {}) => {
+  const readRef = (filename) => read(join(installedRoot, refs, filename + ".md"));
+  const conversation = async (prompt, steps, answers = [], allowedUpdate = false) => {
     assert.equal(model.steps.length, 0);
     model.steps.push(...steps);
     let trace;
     try {
-      trace = await claudeConversation({ cwd: project, env: entry.env,
+      trace = await claudeConversation({ cwd: project, env: main.env,
         args: ["--tools", "Skill,Read,Write,Edit,Bash", "--allowedTools", "Skill", "--max-turns", "32"],
-        prompt, permission: ({ tool_name, input }) => tool_name === "Edit" && !approve
-          ? { behavior: "deny", message: "User declined the auto-update edit" } : allow(input),
+        prompt, permission: ({ tool_name, input }) => {
+          assert.ok(!["Edit", "Write"].includes(tool_name));
+          if (tool_name === "Bash") assert.match(input.command, allowedUpdate ? /^(?:hifabu |claude plugin )/ : /^hifabu /);
+          return { behavior: "allow", updatedInput: input };
+        },
         answer: () => answers.shift(),
       });
     } finally {
@@ -347,6 +376,23 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     assert.equal(model.steps.length, 0);
     return trace;
   };
+  const used = new Set();
+  let prepared;
+  const deliver = (recipe) => [
+    bash("project", "prepare", quote(JSON.stringify({ root: project, ...recipe }))),
+    (input) => {
+      const next = readdirSync(staging).find((entry) => entry.startsWith("handoff-") && !used.has(entry));
+      assert.ok(next, "小程序已暂存并生成清单");
+      used.add(next);
+      prepared = join(staging, next, "manifest.json");
+      assert.ok(JSON.stringify(input.messages).includes(prepared));
+      return bash("work", "push", quote(prepared), "--dry-run");
+    },
+    (input) => {
+      assert.match(JSON.stringify(input.messages), /dryRun/);
+      return bash("work", "push", quote(prepared));
+    },
+  ];
 
   const disconnected = Promise.withResolvers();
   const ended = Promise.withResolvers();
@@ -359,22 +405,18 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     req.destroy();
     return true;
   };
-  const flow = await conversation(main, "把第 05 期交给发布机", [
-    skill, readRef("setup"), ...enable(main), write(marker, { asked: true }),
-    bash("cloud", "status"), readRef("project-setup"), bash("scan", quote(project)),
-    "成片从项目里找，按版本号选最新。确认这个约定吗？",
-    write(convention, expectedProject), bash("group", "list"),
-    "这个项目默认交到常用组（B 站），还是短片组（抖音）？",
-    write(preferences, { group: "常用组" }), read(preferences), "有 v3 和另一剪辑，你选哪份？",
-    readRef("copy"), "没有封面。草稿是《纸飞机》，折一架纸飞机。#手工，确认吗？",
-    tool("Bash", { command: "cp " + quote(source) + " " + quote(media) }),
-    write(manifestPath, manifest), bash("work", "push", quote(manifestPath), "--dry-run"),
-    (request) => {
-      assert.match(JSON.stringify(request.messages), /"dryRun"\s*:\s*true|dryRun\\+"\s*:\s*true/);
-      return bash("work", "push", quote(manifestPath));
+  const first = { work: { episode: "05", title: "纸飞机" }, cuts: [{ video: variant, copy }] };
+  const flow = await conversation("把第 05 期交给发布机", [
+    skill, bash("cloud", "status"), readRef("project-setup"), bash("scan", quote(project)), bash("group", "list"),
+    (input) => {
+      assert.match(JSON.stringify(input.messages), /同一个确认问题|同一次首次确认/);
+      assert.equal(existsSync(convention), false);
+      return "这样找素材、交到「常用组」，对吗？成片用另一剪辑。";
     },
-    "已登记，常用组（B 站），现在后台传。",
-  ], { answers: ["确认约定", "常用组", "另一剪辑", "确认文案"] });
+    readRef("copy"),
+    ...deliver({ ...first, project: expectedProject, group: "常用组", rememberGroup: true }),
+    "已登记。标题：纸飞机。正文：折一架纸飞机。话题：#手工。这是我拟的，在发布机确认时可以改。",
+  ], ["对，交到常用组。"]);
   await disconnected.promise;
   assert.equal(transport.deliveries.size, 0, "Claude should exit before upload completes");
   ended.resolve();
@@ -382,227 +424,130 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   assert.ok(dropAt > 0);
   assert.deepEqual(transport.blobs.get(hash).offsets, [0, dropAt]);
   assert.equal(transport.blobs.get(hash).sha, hash);
-  assert.equal(transport.deliveries.size, 1);
-  assert.deepEqual(delivery.manifest, { ...manifest, from: { client: "hifabu-plugin/" + version } });
-  assert.equal(flow.turns.length, 5);
-  assert.equal(flow.prompts.filter(({ tool_name }) => tool_name === "Edit").length, 1);
-  assert.equal(JSON.parse(readFileSync(settings)).extraKnownMarketplaces.hifabu.autoUpdate, true);
-  assert.equal(JSON.parse(readFileSync(settings)).extraKnownMarketplaces.hifabu.source.path, market);
-  assert.deepEqual(JSON.parse(readFileSync(convention)), expectedProject);
+  const { id, ...saved } = JSON.parse(readFileSync(convention));
+  assert.match(id, /^p_[0-9a-f-]+$/);
+  const preferences = join(data, "projects", id + ".json");
+  assert.deepEqual(saved, expectedProject);
   assert.deepEqual(JSON.parse(readFileSync(preferences)), { group: "常用组" });
-  t.diagnostic(`Claude exited before upload completion; one delivery, interrupted at ${dropAt}, resumed at ${dropAt}, SHA-256 ${hash}`);
+  assert.deepEqual(delivery.manifest, {
+    schema: "hifabu.delivery/1", work: { key: id + "/05", title: "纸飞机" },
+    cuts: [{ video: { name: variant, size: statSync(source).size, sha256: hash }, copy }],
+    target: { group: "常用组" }, from: { client: "hifabu-plugin/" + version },
+  });
+  assert.equal(flow.turns.length, 2);
+  assert.match(flow.turns.at(-1), /折一架纸飞机。.*这是我拟的，在发布机确认时可以改/);
+  assert.equal(flow.tools.some(({ name }) => ["Write", "Edit"].includes(name)), false);
+  assert.equal(readFileSync(settings, "utf8"), originalSettings);
+  t.diagnostic("ACC-plugin-flow-01/06: one reply, no separate file writes, drafted copy in manifest and final response.");
 
-  const override = join(staging, "override.json");
-  const status = await conversation(main, "这期交到短片组。然后问：到了吗？", [
-    skill, read(marker), read(convention), read(preferences), bash("group", "list"),
-    write(override, { ...manifest, target: { group: "短片组" } }),
-    bash("work", "push", quote(override), "--dry-run"), bash("work", "push", quote(override)),
+  const status = await conversation("这期交到短片组。然后问：到了吗？", [
+    skill, read(convention), read(preferences), bash("group", "list"), ...deliver({ ...first, group: "短片组" }),
     "这次交到短片组。", readRef("status"), bash("delivery", "list"), bash("delivery", "show", delivery.id),
     "等发布机来取。",
-  ], { answers: ["到了吗？"] });
+  ], ["到了吗？"]);
   assert.ok(observed(status, /delivery show dl_/));
-  assert.equal(status.prompts.filter(({ tool_name }) => tool_name === "Edit").length, 0);
   assert.deepEqual(JSON.parse(readFileSync(preferences)), { group: "常用组" });
   const overridden = await until(() => [...transport.deliveries.values()].find((row) => row.group === "短片组"));
-  assert.equal(overridden.manifest.work.key, manifest.work.key);
-  t.diagnostic("Second session retained the project group, one-off override delivered to another group, follow-up used delivery show");
+  assert.equal(overridden.manifest.work.key, delivery.manifest.work.key);
 
   const snapshot = transport.groupSnapshot;
-  const oldTimestamp = Date.now() - 25 * 60 * 60 * 1000;
-  snapshot.reportedAt = oldTimestamp;
-  // The installed test client must use the same stub credential backend as the skill.
-  const fromPlugin = (...args) => exec(join(installedRoot, "bin/hifabu"), [...transport.args, ...args],
-    { env: main.env, encoding: "utf8", timeout: 30_000 }).catch((error) => error);
-  const preview = () => fromPlugin("work", "push", manifestPath, "--dry-run");
-  const value = ({ stdout, message, stderr }) => {
-    assert.ok(stdout, message ?? stderr);
-    return JSON.parse(stdout);
-  };
-  assert.equal(value(await fromPlugin("group", "list")).reportedAt, oldTimestamp);
-  assert.equal(value(await preview()).dryRun, true);
-  transport.groupSnapshot = null;
-  const empty = value(await fromPlugin("group", "list"));
-  assert.equal(empty.reason, "publisher_outdated");
-  assert.equal(empty.reportedAt, null);
-  assert.deepEqual(empty.groups, []);
-  assert.equal(value(await preview()).dryRun, true);
-  transport.groupSnapshot = { ...snapshot, reportedAt: Date.now(), groups: snapshot.groups.slice(1) };
-  const missing = await preview();
-  assert.equal(missing.code, 1);
-  assert.equal(value(missing).error.code, "group_not_found");
-  assert.match(value(missing).error.message, /短片组/);
-  assert.equal(transport.deliveries.size, 2);
-
-  const episode = "17_离线演示.mp4";
-  const episodeSource = join(project, episode);
-  const episodeMedia = join(staging, episode);
-  const episodeManifest = join(staging, "episode-17.json");
-  const episodeBytes = Buffer.from("offline episode 17");
-  writeFileSync(episodeSource, episodeBytes);
-  const newProject = { ...expectedProject, id: "p_unreported" };
-  const newPreference = join(data, "projects", newProject.id + ".json");
-  writeFileSync(convention, pretty(newProject));
-  const episodeDraft = {
-    schema: "hifabu.delivery/1", work: { key: newProject.id + "/17", title: "离线演示" },
-    cuts: [{ video: { name: episode, sha256: sha(episodeBytes), size: episodeBytes.length } }],
-    target: { group: "常用组" },
-  };
+  snapshot.reportedAt = Date.now() - 25 * 60 * 60 * 1000;
+  const fromPlugin = async (...args) => JSON.parse((await exec(join(installedRoot, "bin/hifabu"), [...transport.args, ...args],
+    { env: main.env, encoding: "utf8", timeout: 30_000 })).stdout);
+  assert.equal((await fromPlugin("group", "list")).reportedAt, snapshot.reportedAt);
+  const source17 = "17_离线演示.mp4";
+  writeFileSync(join(project, source17), "offline episode 17");
+  const offline = { work: { episode: "17", title: "离线演示" }, cuts: [{ video: source17 }] };
   transport.groupSnapshot = null;
   transport.accepts = undefined;
-  const request = "把 17 期交给发布机";
-  const start = [skill, read(marker), read(convention), readRef("project-setup"), read(newPreference), bash("group", "list")];
-  const noPublisher = value(await fromPlugin("group", "list"));
-  assert.equal(noPublisher.reason, "no_publisher");
-  const stopped = await conversation(main, request, [
-    ...start, (input) => {
-      const messages = JSON.stringify(input.messages);
-      assert.ok(messages.includes(noPublisher.nextStep));
-      assert.match(messages, /停在暂存之前.*不创建清单.*不上传.*不索要组名/);
-      return noPublisher.nextStep + "发布机连上以后再说一次，就接着交这一期。";
-    },
-  ]);
-  assert.deepEqual(stopped.turns, [noPublisher.nextStep + "发布机连上以后再说一次，就接着交这一期。"]);
-  assert.equal(stopped.tools.some(({ name }) => name === "Write" || name === "AskUserQuestion"), false);
-  assert.equal(observed(stopped, /\b(?:cp|work push)\b/), false);
-  assert.equal(existsSync(episodeManifest) || existsSync(episodeMedia) || existsSync(newPreference), false);
-  assert.equal(transport.deliveries.size, 2);
-  assert.equal(transport.blobs.has(sha(episodeBytes)), false);
-
-  transport.groupSnapshot = { ...snapshot, reportedAt: Date.now(), groups: snapshot.groups.slice(0, 1) };
-  transport.accepts = ["hifabu.delivery/1"];
-  const resumed = await conversation(main, request, [
-    ...start, write(newPreference, { group: "常用组" }), read(newPreference),
-    tool("Bash", { command: "cp " + quote(episodeSource) + " " + quote(episodeMedia) }),
-    write(episodeManifest, episodeDraft), bash("work", "push", quote(episodeManifest), "--dry-run"), bash("work", "push", quote(episodeManifest)),
-    "第 17 期已登记，常用组，后台正在传。",
-  ]);
-  assert.equal(resumed.turns.length, 1);
-  const delivered = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === newProject.id + "/17"));
-  assert.deepEqual(delivered.manifest, { ...episodeDraft, from: { client: "hifabu-plugin/" + version } });
-  await until(() => !existsSync(transport.lock));
-
-  transport.groupSnapshot = null;
-  const remembered = await conversation(main, request, [
-    ...start,
-    bash("work", "push", quote(episodeManifest), "--dry-run"), bash("work", "push", quote(episodeManifest)),
-    "第 17 期已重新登记。发布机还没同步账号组，没法确认这个组在不在。",
+  const remembered = await conversation("把 17 期交给发布机", [
+    skill, readRef("project-setup"), read(convention), read(preferences), bash("group", "list"), ...deliver(offline),
+    "第 17 期已经排队，发布机连上后会自动收下。",
   ]);
   assert.equal(remembered.turns.length, 1);
-  assert.match(remembered.turns[0], /没法确认这个组在不在/);
-  await until(() => transport.deliveries.size === 4);
-  t.diagnostic("ACC-plugin-fb-04: loopback scripted Claude stopped without staging or uploading, resumed when the snapshot arrived, and delivered with a remembered group while the snapshot was unavailable.");
+  assert.match(remembered.turns[0], /发布机连上后会自动收下/);
+  assert.equal(transport.deliveries.size, 2);
+  transport.groupSnapshot = { ...snapshot, reportedAt: Date.now() };
+  transport.accepts = ["hifabu.delivery/1"];
+  const delivered = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === id + "/17"));
+  assert.equal(delivered.group, "常用组");
+  await until(() => !existsSync(transport.lock));
 
-  const variants = [
-    { name: "中文竖屏", match: "{episode}_zh_9x16*.mp4", language: "zh", platforms: ["xiaohongshu", "douyin"] },
-    { name: "中文横屏", match: "{episode}_zh_16x9*.mp4", language: "zh", platforms: ["bilibili"] },
-    { name: "英文竖屏", match: "{episode}_en_9x16*.mp4", language: "en", platforms: ["tiktok"] },
-    { name: "英文横屏", match: "{episode}_en_16x9*.mp4", language: "en", platforms: ["youtube"] },
-  ];
-  const variantProject = { id: "p_variants", language: "zh", episodes: { pick: "highest-version" }, variants };
   rmSync(convention);
-  const variantPreference = join(data, "projects", variantProject.id + ".json");
-  const variantStages = [];
-  const variantCuts = variants.map(({ name, match, language, platforms }) => {
-    const file = match.replace("{episode}", "27").replace("*", "_v2");
-    const bytes = Buffer.from(name);
-    writeFileSync(join(project, file), bytes);
-    variantStages.push(tool("Bash", { command: "cp " + quote(join(project, file)) + " " + quote(join(staging, file)) }));
-    return { title: name, language, platforms, video: { name: file, sha256: sha(bytes), size: bytes.length } };
-  });
-  const variantDraft = {
-    schema: "hifabu.delivery/1", work: { key: variantProject.id + "/27", title: "四版作品", language: "zh" },
-    cuts: variantCuts, target: { group: "常用组" },
-  };
-  const variantManifest = join(staging, "episode-27.json");
-  const table = variants.map(({ name, platforms }) => name + " → " + platforms.join("、")).join("；");
-  transport.relayFeatures = ["cut-targets"];
-  transport.publisherFeatures = ["cut-targets"];
-  transport.groupSnapshot = { ...snapshot, reportedAt: Date.now(), features: ["cut-targets"],
-    groups: [{ name: "常用组", accounts: variants.flatMap(({ platforms }) => platforms)
-      .map((platform) => ({ platform, name: "Fixture " + platform, state: "ok" })) }] };
-  const deliverVariants = [bash("work", "push", quote(variantManifest), "--dry-run"),
-    (input) => {
-      const messages = JSON.stringify(input.messages);
-      for (const { name, platforms } of variants) {
-        assert.ok(messages.includes(name));
-        assert.ok(platforms.every((platform) => messages.includes(platform)));
-      }
-      return bash("work", "push", quote(variantManifest));
-    }, "第 27 期已登记。" + table];
-  const firstVariants = await conversation(main, "把第 27 期四版交给发布机", [
-    skill, readRef("project-setup"), bash("scan", quote(project)),
-    (input) => {
-      assert.match(JSON.stringify(input.messages), /同一次确认/);
-      assert.equal(existsSync(convention), false);
-      return "确认这个项目约定吗？" + table;
-    },
-    write(convention, variantProject), bash("group", "list"),
-    write(variantPreference, { group: "常用组" }), read(variantPreference),
-    ...variantStages, write(variantManifest, variantDraft), ...deliverVariants,
-  ], { answers: ["确认，按这些去向交付。"] });
-  assert.equal(firstVariants.turns.length - 1, 1);
-  assert.ok(firstVariants.turns.at(-1).includes(table));
-  assert.deepEqual(JSON.parse(readFileSync(convention)), variantProject);
-  await until(() => transport.deliveries.size === 5);
-  const secondVariants = await conversation(main, "再把第 27 期交给发布机", [
-    skill, readRef("project-setup"), read(convention), read(variantPreference), bash("group", "list"), ...deliverVariants,
-  ]);
-  assert.equal(secondVariants.turns.length - 1, 0);
-  assert.ok(secondVariants.turns[0].includes(table));
-  const deliveries = await until(() => transport.deliveries.size === 6 && [...transport.deliveries.values()].slice(-2));
-  for (const { manifest } of deliveries) {
-    assert.deepEqual(manifest, { ...variantDraft, from: { client: "hifabu-plugin/" + version } });
-  }
-  t.diagnostic("ACC-plugin-fb-12: 四版回环评测，首交 1 个问题，复交 0 个问题，两次清单都保留四版语言和平台。");
-
-  const oldProjects = [
-    { id: "p_numbered", source: "02_纸飞机_v3.mp4", earlier: "02_纸飞机_v1.mp4", key: "02",
-      episodes: { video: "{episode}_纸飞机*.mp4", pick: "highest-version" } },
-    { id: "p_nested", source: "07_草本故事/final/草本故事.mp4", key: "07", episodes: {} },
-    { id: "p_one", source: "一架纸飞机.mp4", key: "work_01", episodes: {}, works: { "一架纸飞机": "work_01" } },
+  const source27 = "27_中文横屏.mp4";
+  const variant27 = "27_英文竖屏.mp4";
+  for (const filename of [source27, variant27]) writeFileSync(join(project, filename), filename);
+  const variants = [
+    { name: "中文横屏", match: "{episode}_中文横屏.mp4", language: "zh", platforms: ["bilibili"] },
+    { name: "英文竖屏", match: "{episode}_英文竖屏.mp4", language: "en", platforms: ["youtube"] },
   ];
-  for (const { id, source, earlier, key, episodes, works } of oldProjects) {
-    const projectFile = join(project, source);
-    const filename = source.split("/").at(-1);
-    const bytes = Buffer.from(source);
-    mkdirSync(join(projectFile, ".."), { recursive: true });
-    writeFileSync(projectFile, bytes);
-    if (earlier) writeFileSync(join(project, earlier), "old revision");
-    const preference = join(data, "projects", id + ".json");
-    writeFileSync(preference, pretty({ group: "常用组" }));
-    writeFileSync(convention, pretty({ id, episodes, ...(works ? { works } : {}) }));
-    const path = join(staging, id + ".json");
-    const old = {
-      schema: "hifabu.delivery/1", work: { key: id + "/" + key, title: filename },
-      cuts: [{ video: { name: filename, size: bytes.length, sha256: sha(bytes) } }],
-      target: { group: "常用组" },
-    };
-    const trace = await conversation(main, "按项目约定交给发布机。", [
-      skill, readRef("project-setup"), read(convention), read(preference),
-      bash("group", "list"), tool("Bash", { command: "cp " + quote(projectFile) + " " + quote(join(staging, filename)) }),
-      write(path, old), bash("work", "push", quote(path), "--dry-run"), bash("work", "push", quote(path)),
-      "已登记" + filename,
-    ]);
-    assert.equal(trace.turns.length - 1, 0);
-    const result = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === old.work.key));
-    assert.deepEqual(result.manifest, { ...old, from: { client: "hifabu-plugin/" + version } });
+  const variantProject = { language: "zh", episodes: {}, variants };
+  const multi = { work: { episode: "27", title: "两版" },
+    cuts: variants.map(({ name: title, language, platforms }, i) => ({ title, language, platforms, video: [source27, variant27][i] })) };
+  transport.groupSnapshot = null;
+  transport.accepts = undefined;
+  const unreported = await conversation("把第 27 期两个版本交给发布机", [
+    skill, readRef("project-setup"), bash("scan", quote(project)), bash("group", "list"),
+    "中文横屏交 B 站，英文竖屏交 YouTube。这样找素材，这期交到哪个账号组？",
+    ...deliver({ ...multi, project: variantProject, group: "多版组", rememberGroup: true }),
+    "第 27 期已登记。中文横屏交 B 站，英文竖屏交 YouTube，发布机连上后会自动收下。",
+  ], ["这样找素材，交到多版组。"]);
+  assert.equal(unreported.turns.length, 2);
+  transport.publisherFeatures = transport.relayFeatures = ["cut-targets"];
+  transport.accepts = ["hifabu.delivery/1"];
+  transport.groupSnapshot = { ...snapshot, reportedAt: Date.now(), features: ["cut-targets"], groups: [{ name: "多版组", accounts: [
+    { platform: "bilibili", name: "Fixture A" }, { platform: "youtube", name: "Fixture B" },
+  ] }] };
+  const { id: variantId, ...storedVariants } = JSON.parse(readFileSync(convention));
+  assert.deepEqual(storedVariants, variantProject);
+  const firstMulti = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === variantId + "/27"));
+  const reply = await conversation("再把第 27 期两个版本交给发布机", [
+    skill, read(convention), read(join(data, "projects", variantId + ".json")), bash("group", "list"),
+    ...deliver(multi), "已登记两版。",
+  ]);
+  assert.equal(reply.turns.length, 1);
+  const secondMulti = await until(() => [...transport.deliveries.values()].find(({ manifest, id }) => id !== firstMulti.id && manifest.work.key === variantId + "/27"));
+  for (const { manifest } of [firstMulti, secondMulti]) {
+    assert.deepEqual(manifest.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })),
+      multi.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })));
   }
-  t.diagnostic("ACC-plugin-fb-12: 三种没有 variants 的旧约定保留原期标识、素材和交付格式。");
+  t.diagnostic("ACC-plugin-flow-02/04: remembered group needs zero answers when unavailable, unknown group needs one answer, resumed multi-cut delivery preserves routes.");
 
-  const negative = install("deny-home");
-  const deniedMarker = join(negative.data, "auto-update.json");
-  mkdirSync(negative.data, { recursive: true });
-  const denied = await conversation(negative, "把第 05 期交给发布机", [
-    skill, readRef("setup", negative), ...enable(negative), write(deniedMarker, { asked: true }), "记录了选择。",
-  ], { approve: false });
-  assert.equal(denied.prompts.filter(({ tool_name }) => tool_name === "Edit").length, 1);
-  const next = await conversation(negative, "再交一期给发布机", [skill, read(deniedMarker), "沿用已有设置。"]);
-  assert.equal(next.prompts.filter(({ tool_name }) => tool_name === "Edit").length, 0);
-  assert.equal(JSON.parse(readFileSync(join(negative.config, "settings.json"))).extraKnownMarketplaces.hifabu.autoUpdate, undefined);
-  assert.deepEqual(JSON.parse(readFileSync(deniedMarker)), { asked: true });
-  t.diagnostic("Edit required permission in both branches. Decline persisted across sessions without altering settings.");
+  const updateLog = join(dir, "updates-run");
+  const realClaude = execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim();
+  const updateBin = join(dir, "update-bin");
+  mkdirSync(updateBin);
+  writeFileSync(join(updateBin, "claude"), `#!/bin/sh
+case "$*" in
+  'plugin marketplace update hifabu'|'plugin update hifabu@hifabu') printf '%s\\n' "$*" >> ${quote(updateLog)};;
+  *) exec ${quote(realClaude)} "$@";;
+esac
+`, { mode: 0o700 });
+  main.env.PATH = updateBin + ":" + main.env.PATH;
+  const updateMarket = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
+    .end(pretty({ name: "hifabu", plugins: [{ name: "hifabu", version: "99.0.0" }] })));
+  updateMarket.listen(0, "127.0.0.1");
+  await once(updateMarket, "listening");
+  t.after(() => new Promise((resolve) => updateMarket.close(resolve)));
+  main.env.HIFABU_PLUGIN_MARKETPLACE_URL = `http://127.0.0.1:${updateMarket.address().port}/marketplace.json`;
+  const approvedUpdate = await conversation("上一条投递到了吗？", [
+    skill, readRef("status"), bash("delivery", "show", secondMulti.id),
+    (input) => {
+      assert.match(JSON.stringify(input.messages), /99\.0\.0/);
+      assert.equal(existsSync(updateLog), false);
+      return "投递已到 Hifabu，等发布机来取。Hifabu 插件有新版本，要我现在更新吗？";
+    },
+    readRef("setup"),
+    tool("Bash", { command: "claude plugin marketplace update hifabu" }),
+    tool("Bash", { command: "claude plugin update hifabu@hifabu" }),
+    "Hifabu 插件已更新。",
+  ], ["同意更新。"], true);
+  assert.equal(approvedUpdate.turns.length, 2);
+  assert.equal(approvedUpdate.turns.join("\n").match(/要我现在更新吗/g)?.length, 1);
+  assert.doesNotMatch(approvedUpdate.turns.join("\n"), /claude plugin /);
+  assert.deepEqual(readFileSync(updateLog, "utf8").trim().split("\n"), ["plugin marketplace update hifabu", "plugin update hifabu@hifabu"]);
 
-  const logout = await conversation(main, "退出 Hifabu", [skill, readRef("setup"), bash("cloud", "logout"), "已退出 Hifabu。"]);
+  const logout = await conversation("退出 Hifabu", [skill, readRef("setup"), bash("cloud", "logout"), "已退出 Hifabu。"]);
   assert.ok(observed(logout, /cloud logout/));
   assert.equal(transport.credentialPresentAtRevoke, true);
   assert.equal(existsSync(transport.credentialPath), false);

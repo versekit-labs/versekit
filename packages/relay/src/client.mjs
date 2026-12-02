@@ -115,7 +115,7 @@ function checkUploadSource(file, size) {
 export async function ping({ url, token, details = false, signal }) {
   const res = await request({ url, token, path: details ? "/v1/ping?details=1" : "/v1/ping", signal: pushSignal(signal) });
   if (!res.ok) throw await failOf(res, "连接中转失败");
-  return res.json();
+  return pushReply(res);
 }
 
 export function assertPublisherAccepts(info, schema) {
@@ -129,14 +129,18 @@ export async function getGroupSnapshot({ url, token, signal }, { requireRoute = 
     return null; // Older relays are still allowed on the delivery path.
   }
   if (!res.ok) throw await failOf(res, "读取账号组快照失败");
-  return (await res.json()).snapshot;
+  return (await pushReply(res)).snapshot;
 }
 
 export function deliveryTargetGroup(snapshot, group) {
   if (!snapshot) return;
   const target = snapshot.groups.find(({ name }) => name === group);
-  if (!target) throw new RelayError("发布机上没有「" + group + "」组，现在有：" +
-    (snapshot.groups.map(({ name }) => name).join("、") || "没有账号组") + "。", { code: "group_not_found" });
+  if (!target) {
+    const groups = snapshot.groups.map(({ name }) => name);
+    throw new RelayError("发布机上没有「" + group + "」组，现在有：" + (groups.join("、") || "没有账号组") + "。", {
+      code: "group_not_found", data: { groups },
+    });
+  }
   return target;
 }
 
@@ -243,14 +247,14 @@ export async function pushBlob({ url, token, file, sha256, size, onProgress = ()
 export const newDeliveryId = () => `dl_${randomBytes(8).toString("hex")}`;
 
 /** 上传一次投递：所有文件（同 sha 只传一次）+ 清单。返回投递 id。 */
-export async function pushDelivery({ url, token, group, manifest, files, onProgress = () => {}, retries = 5, backoffMs = 1000, id = newDeliveryId(), signal }) {
+export async function pushDelivery({ url, token, group, manifest, files, onProgress = () => {}, retries = 5, backoffMs = 1000, id = newDeliveryId(), signal, publisherInfo }) {
   // files: [{ sha256, size, name, path }]
   const unique = uniqueBlobs(files);
   const blobs = unique.map(({ sha256, size, name }) => ({ sha256, size, name }));
   if (isVersionedDelivery(manifest)) {
     validateDeliveryEnvelope({ manifest, group, blobs });
     const cfg = { url, token, signal };
-    const details = await withRetry(() => ping(cfg), { retries, backoffMs });
+    const details = publisherInfo ?? await withRetry(() => ping(cfg), { retries, backoffMs });
     if (usesCutTargets(manifest)) await checkCutTargets(cfg, manifest, details);
     else checkDeliveryFeatures(manifest, details);
     assertPublisherAccepts(details, manifest.schema);
