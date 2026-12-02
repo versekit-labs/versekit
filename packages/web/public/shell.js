@@ -169,6 +169,8 @@
 
     menu.addEventListener("click", async (event) => {
       if (busy) return;
+      // 下面三个按钮会重画菜单，被点的按钮随即脱离 DOM；再冒泡到 document 会被当成点了菜单外面而收起。
+      if (event.target.closest("[data-group-add], [data-group-rename], [data-group-cancel]")) event.stopPropagation();
       const addBtn = event.target.closest("[data-group-add]");
       if (addBtn) {
         event.preventDefault();
@@ -280,6 +282,11 @@
     return Boolean(check && !check.up_to_date && check.latestVersion !== u.version && !u?.inProgress);
   }
 
+  /** 只数确实要重新登录的号：登录过期、快过期，或登到了别的号。超过一天没检查（待确认）、没连上、被平台限制都不算。 */
+  function needsRelogin(a) {
+    return Boolean(a.identityConflict) || ["expiring", "expired"].includes(a.displayState ?? a.state);
+  }
+
   /** 侧栏底部常驻一行灰色小字：城市和 IP（ACC-layout-09，所有者 12-02 定）。 */
   function egressLine(machine) {
     const e = machine?.egress;
@@ -312,7 +319,7 @@
     machine = machRes;
     update = updRes;
 
-    const reloginCount = accounts.filter((a) => window.VK.loginState(a).key !== "ok" || a.identityConflict).length;
+    const reloginCount = accounts.filter(needsRelogin).length;
     const hasUpdate = updateAvailable(update);
     const lines = [
       ...(failed

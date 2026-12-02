@@ -127,6 +127,7 @@ function makeElement(tag, attrs = {}) {
     get innerHTML() { return _innerHTML; },
     set innerHTML(html) {
       _innerHTML = String(html ?? "");
+      for (const c of children) c.parentNode = null; // 与真实 DOM 一致：重画后旧节点脱离树
       children.length = 0;
       const parsed = parseFragment(_innerHTML);
       for (const c of parsed) {
@@ -206,22 +207,29 @@ function parseFragment(html) {
   return root.children;
 }
 
+/** 与真实 DOM 一致：传播路径在派发开始时定下（处理中重画也照走），末端是 document，stopPropagation 有效。 */
 async function dispatch(target, type, extra = {}) {
   let defaultPrevented = false;
+  let stopped = false;
   const event = {
     type,
     target,
     preventDefault() { defaultPrevented = true; },
+    stopPropagation() { stopped = true; },
     get defaultPrevented() { return defaultPrevented; },
     ...extra,
   };
-  let cur = target;
-  while (cur) {
-    for (const fn of [...(cur._listeners?.get(type) ?? [])]) {
-      await fn(event);
-    }
-    cur = cur.parentNode;
+  const path = [];
+  for (let cur = target; cur; cur = cur.parentNode) path.push(cur);
+  const documentListeners = path.at(-1).documentListeners;
+  if (documentListeners) path.push({ _listeners: documentListeners });
+  const pending = [];
+  for (const cur of path) {
+    // 监听器同步依次调用，不等异步处理完才冒泡。
+    for (const fn of [...(cur._listeners?.get(type) ?? [])]) pending.push(fn(event));
+    if (stopped) break;
   }
+  await Promise.all(pending);
   return event;
 }
 
@@ -241,6 +249,7 @@ function createShellHarness({
 } = {}) {
   const docListeners = new Map();
   const body = makeElement("body", { "data-page": page });
+  body.documentListeners = docListeners;
   const nav = makeElement("nav", { class: "nav" });
   const brand = makeElement("div", { class: "brand" });
   nav.append(brand);
@@ -457,6 +466,50 @@ test("ACC-layout-02 侧栏切换菜单支持切换、直接点开新建并聚焦
   await pickB.click();
   assert.deepEqual(calls.use, ["g_b"]);
   assert.equal(h.reloads, 3);
+});
+
+test("ACC-layout-02 点「新建账号组」「改名」「取消」后事件冒泡到 document 也不收起菜单；点菜单外面才收起", async () => {
+  const gA = { id: "g_a", name: "AssureLane" };
+  const h = createShellHarness({ groups: [gA], current: gA });
+  await h.shell.render();
+  const box = h.nav.querySelector("details.grp");
+  const menu = box.querySelector(".menu");
+  box.open = true;
+
+  await menu.querySelector("[data-group-add]").click();
+  assert.equal(box.open, true);
+  assert.equal(menu.querySelector('form[data-group-form="add"] input[name="name"]')?.focused, true);
+
+  await menu.querySelector("[data-group-cancel]").click();
+  assert.equal(box.open, true);
+  assert.equal(menu.querySelector("form"), null);
+
+  await menu.querySelector('[data-group-rename="g_a"]').click();
+  assert.equal(box.open, true);
+  assert.equal(menu.querySelector('form[data-group-form="rename"] input[name="name"]')?.focused, true);
+
+  await h.nav.querySelector(".brand").click();
+  assert.equal(box.open, false);
+});
+
+test("ACC-layout-09 待确认、没连上、被平台限制的账号不算「要重新登录」", async () => {
+  const gA = { id: "g_a", name: "AssureLane" };
+  const quiet = [
+    { id: "a1", platform: "bilibili", state: "ok", displayState: "unconfirmed" },
+    { id: "a2", platform: "youtube", displayState: "unknown" },
+    { id: "a3", platform: "tiktok", displayState: "banned" },
+  ];
+  const none = createShellHarness({ groups: [gA], current: gA, groupAccounts: async () => quiet });
+  await none.shell.render();
+  assert.doesNotMatch(none.nav.querySelector(".health").innerHTML, /要重新登录/);
+
+  const some = createShellHarness({
+    groups: [gA],
+    current: gA,
+    groupAccounts: async () => [...quiet, { id: "a4", platform: "douyin", displayState: "expired" }, { id: "a5", platform: "bilibili", displayState: "ok", identityConflict: "登录到了别的号" }],
+  });
+  await some.shell.render();
+  assert.match(some.nav.querySelector(".health").innerHTML, /2 个账号要重新登录/);
 });
 
 test("ACC-layout-02 还没有账号组时，点开侧栏入口直接出现新建输入框", async () => {
