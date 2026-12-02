@@ -28,6 +28,7 @@
 .calm{padding:36px 28px}
 .calm h3{margin-bottom:4px}
 .side h2{margin-bottom:6px}
+[data-action-controls]:disabled button:not(.btn){opacity:.45;cursor:default}
 @media (max-width:1040px){.focus{grid-template-columns:minmax(0,1fr)}.others{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:560px){.oth{flex-wrap:wrap}.oth .a{margin-left:0}}
 </style>
@@ -234,7 +235,7 @@
     const arrivals = (data.arrivals ?? []).map(({ message }) =>
       `<div class="sub" data-delivery-arrival style="padding:0 0 10px">${esc(message)}</div>`).join("");
 
-    main.innerHTML =
+    main.innerHTML = panel.actionContent(
       `<div class="hd"><h1>今天</h1><span class="sub">${heading}${current ? " · " + esc(current.name) : ""}</span></div>` +
       (current ? "" : `<div class="panel empty">还没有账号组。<a class="link" href="/system#groups">先建一个账号组 →</a></div>`) +
       egressTodo +
@@ -247,8 +248,7 @@
       `<h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>` +
       (results
         ? `<div class="tblwrap"><table><thead><tr><th>作品</th><th>平台</th><th class="n">24 小时播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${results}</tbody></table></div><div class="sub" style="padding-top:8px"><a class="link" href="data.html">看全部 →</a></div>`
-        : '<div class="panel empty">发布满 24 小时后，这里会出现每条和平时的对比。</div>') +
-      "";
+        : '<div class="panel empty">发布满 24 小时后，这里会出现每条和平时的对比。</div>'));
 
     for (const video of main.querySelectorAll("video[data-media]")) {
       video.addEventListener("error", () => {
@@ -257,10 +257,9 @@
     }
   }
 
-  let busy = false;
   async function act(fn, okMessage, opts) {
-    if (busy) return;
-    busy = true;
+    if (panel.actionBlocked()) return;
+    panel.setActionBusy(true);
     try {
       await fn();
       if (okMessage) window.VKShell?.toast(okMessage);
@@ -271,13 +270,13 @@
       // 被平台规则挡住的原因已经记在这一行上：重新读一次，让它马上显示出来（ACC-confirm-fb-08）。
       await refresh().catch(() => {});
     } finally {
-      busy = false;
+      panel.setActionBusy(false);
     }
   }
 
   main.addEventListener("click", (event) => {
     const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-ver],[data-group],[data-edit-command]");
-    if (!el) return;
+    if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
 
     if (d.cut && !d.miss) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; render(); return; }
@@ -299,7 +298,7 @@
     }
     if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
     if (Object.hasOwn(editCommands, d.editCommand)) {
-      if (busy || panel.guard()) return;
+      if (panel.guard()) return;
       act(async () => {
         const result = await editCommands[d.editCommand](d.publishId);
         window.VKShell?.toast(result.message);
@@ -327,8 +326,10 @@
   });
 
   panel.bind({
+    main,
     render: () => render(),
     reload: () => refresh(),
+    acceptLatest: (work) => state.cache.set(work.id, work),
     act: (fn, msg, opts) => act(fn, msg, opts),
     current: () => {
       const work = state.focusId ? state.cache.get(state.focusId) : null;
