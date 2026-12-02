@@ -18,8 +18,8 @@ async function openPage(page, routes) {
     querySelectorAll: () => [],
     querySelector: () => null,
   };
-  const window = { addEventListener() {}, VKShell: { toast: (message) => toasts.push(message) } };
-  const document = { getElementById: () => main, addEventListener() {}, documentElement: {} };
+  const window = { addEventListener() {} };
+  const document = { readyState: "loading", getElementById: () => main, addEventListener() {}, querySelector: () => null, documentElement: {} };
   const sandbox = vm.createContext({
     window, document, URLSearchParams, location: { search: "?id=w1" },
     navigator: { clipboard: { writeText: (text) => clipboard.push(text) } },
@@ -33,7 +33,8 @@ async function openPage(page, routes) {
       return { ok: false, status: 404, json: async () => ({ error: { message: "找不到请求" } }) };
     },
   });
-  for (const file of ["api.js", "panel.js"]) vm.runInContext(source(file), sandbox);
+  for (const file of ["api.js", "shell.js", "panel.js"]) vm.runInContext(source(file), sandbox);
+  window.VKShell.toast = (message) => toasts.push(message);
   await vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], sandbox);
   const click = (dataset) => listeners.click({ target: { closest: () => ({ dataset }) } });
   return { main, click, requests, clipboard, toasts };
