@@ -173,6 +173,8 @@ const LOGIN_URL = {
   douyin: "https://creator.douyin.com/",
   youtube: "https://studio.youtube.com/",
 };
+const windowLoginNext = (platform, mode) =>
+  `已在 ${platform} 的浏览器窗口打开登录页。${mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : ""}登好后这里会自己变；没变再点「我登录好了」。`;
 const LOGIN_SITE = {
   tiktok: "tiktok.com",
   xiaohongshu: "xiaohongshu.com",
@@ -526,7 +528,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
           opened: true,
           url: result?.url ?? null,
           mode: result?.mode ?? "browser",
-          next: result?.next ?? `已在 ${account.platform} 的浏览器窗口打开登录页，登录完不用回来点任何按钮，页面会自动识别`,
+          next: windowLoginNext(account.platform, result?.mode),
         };
       }
       const url = LOGIN_URL[account.platform];
@@ -538,7 +540,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       return {
         opened: true,
         url,
-        next: `已在 ${account.platform} 的浏览器窗口打开登录页，登录完不用回来点任何按钮，页面会自动识别`,
+        next: windowLoginNext(account.platform),
       };
     },
 
@@ -899,7 +901,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
           accountId,
           started: true,
           mode: result?.mode ?? "browser",
-          next: result?.next ?? `已在 ${account.platform} 的浏览器窗口打开登录窗口，完成后页面会自动确认`,
+          next: windowLoginNext(account.platform, result?.mode),
         };
       }
       const url = LOGIN_URL[account.platform];
@@ -910,7 +912,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       return {
         accountId,
         started: true,
-        next: `已在 ${account.platform} 的浏览器里打开登录页，扫码/登录完成后回来点刷新`,
+        next: windowLoginNext(account.platform),
       };
     },
   };

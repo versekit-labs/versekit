@@ -99,7 +99,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     "account.switch": async ({ accountId }) => { script.seen.push({ cmd: "switch", accountId }); db.prepare("UPDATE account SET state='expired' WHERE id=?").run(accountId); return { accountId, state: "expired", switched: true }; },
     "account.logout": async ({ accountId }) => { db.prepare("UPDATE account SET state='expired' WHERE id=?").run(accountId); return { accountId, state: "expired" }; },
     "update.status": () => script.updated
-      ? { version: "0.9.2", display: "0.9.2+bbbbbbb", commit: "b".repeat(40), short: "bbbbbbb", auto: true, intervalHours: 6, lastCheckAt: Date.now(), lastCheck: { latestVersion: "0.9.2", up_to_date: true, message: "已是最新" }, notes: releaseNotes, lastFailure: null, inProgress: false }
+      ? { version: "0.9.2", display: "0.9.2+bbbbbbb", commit: "b".repeat(40), short: "bbbbbbb", auto: true, intervalHours: 6, lastCheckAt: Date.now(), lastCheck: { latestVersion: "0.9.2", up_to_date: true, message: "已是最新" }, notes: releaseNotes, lastFailure: null, lastUpdate: script.lastUpdate, inProgress: false }
       : { version: "0.9.1", display: "0.9.1+aaaaaaa", commit: "a".repeat(40), short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: Date.now() - 600e3, lastCheck: { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2", notes: releaseNotes }, lastUpdate: null, lastFailure: null, waiting: script.updateWaiting, inProgress: script.updating > 0 },
     update: async (args) => {
       if (args?.auto) return { auto: args.auto === "on" };
@@ -226,7 +226,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await click(`${row("a_dy")} [data-login]`);
     await waitText(/在打开的窗口里登录抖音/, "窗口登录");
     const dyRow = await rowText("a_dy");
-    assert.match(dyRow, /我登录好了/);
+    assert.match(dyRow, /登好后这里会自己变；没变再点「我登录好了」/);
     assert.doesNotMatch(dyRow, /改用短信验证码|改用扫码/, "抖音发布机取不了二维码，只给窗口");
     assert.equal(script.opened, 1);
     await shot("system-window.png");
@@ -359,6 +359,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await shot("system-devices.png");
     await click("[data-updnow]");
     await waitText(/等抖音「出海合规」这条发完就更新/, "ACC-update-09 等发布完成");
+    await waitText(/还在更新，好了这里会自己变/, "ACC-sysfix-02 版本行显示持续等待");
     assert.equal(await tab.eval(`document.querySelector("[data-updnow]")`), null);
     await tab.goto(`${base}/system?r=4#tab=devices&pollms=200`);
     await waitText(/更新已排上/, "ACC-update-09 刷新后仍在排队");
@@ -367,8 +368,9 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     script.updating = 1;
     await waitText(/正在更新…/, "正在更新…");
     await shot("system-updating.png");
+    script.lastUpdate = { at: Date.now(), version: "0.9.2", display: "0.9.2+bbbbbbb", to: "b".repeat(40) };
     script.updated = true;
-    await waitText(/0\.9\.2\+bbbbbbb/, "版本变了", 20e3);
+    await waitText(/已更新到 0\.9\.2\+bbbbbbb/, "ACC-sysfix-02 显示更新结果", 20e3);
     assert.match(await text(), /已是最新/);
     assert.ok(script.seen.some((s) => s.cmd === "update"));
     // 更新内容默认收起，点了才展开
@@ -401,7 +403,15 @@ test("ACC-v3-login-01/03/05：页面里三种登录方式、「我登录好了�
   // 「我登录好了」只出现在 win 这一种方式的分支里
   const hits = [...page.matchAll(/我登录好了/g)].length;
   assert.equal(hits, 1, "「我登录好了」只在窗口登录一处出现");
-  assert.match(page, /case "win":[\s\S]*?我登录好了/);
+  assert.match(page, /case "win":[\s\S]*?data-done[\s\S]*?WINDOW_DONE/);
+});
+
+test("ACC-sysfix-02/04/05 字面检查：等待和重读留在页面，窗口登录给出实际按钮名", () => {
+  const cli = readFileSync(new URL("../../cli/src/vk.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(page, /过一会儿回来看|过一会儿在这一行查看|刷新页面|登录完回到这里点一下/);
+  assert.match(page, /登好后这里会自己变；没变再点「\$\{WINDOW_DONE\}」/);
+  assert.match(cli, /登好后这里会自己变；没变再点「我登录好了」/);
+  assert.match(cli, /"account\.login\.open":[\s\S]*?next: windowLoginNext/);
 });
 
 test("ACC-v3-login-06：写「这台电脑」的地方换成发布机的名字，扫码或短信的提示保留", () => {
