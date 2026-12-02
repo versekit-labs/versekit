@@ -15,12 +15,6 @@
     { key: "system", href: "/system", label: "系统" },
   ];
 
-  // 侧栏摘要里的平台叫法（与 panel.js 的 PF 一致；这里不依赖 panel.js，它比 shell.js 晚加载）。
-  const PLATFORM_NAME = {
-    xiaohongshu: "小红书", douyin: "抖音", shipinhao: "视频号", bilibili: "B站", tiktok: "TikTok", "tiktok-api": "TikTok",
-    youtube: "YouTube", web: "官网", gongzhonghao: "公众号",
-  };
-
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const el = (html) => {
     const t = document.createElement("template");
@@ -67,45 +61,150 @@
   }
   if (todoUpdates) todoUpdates.onmessage = () => { void refreshTodo(); };
 
-  const groupBadge = (group, count) =>
-    `<span class="grp-tools">${group.id === window.VK.current()?.id ? '<i class="tick">当前</i>' : ""}${
-      count ? `<b class="cnt" title="这个组里有 ${count} 件事等你">${count}</b>` : ""
-    }</span>`;
+  let outsideGroupListener = null;
 
   /**
-   * 账号组切换：收起时是「名字 + 一行说明」，展开是组列表（当前组标"当前"，
-   * 别的组有待办时带数字）和"新建账号组"（账号组管理在系统页）。
+   * 账号组切换（ACC-layout-02）：收起时显示当前组名和「N 个账号」，
+   * 展开后在菜单里直接完成切换、改名和新建（点了入口直接能输入名字）。
    */
-  function renderGroupSwitch(nav, groups, current, pending) {
-    if (!current) {
-      // 还没建组：不假装有一个组，指向选组/建组页。
-      const empty = el(
-        `<a class="grp-empty" href="/system#groups">还没有账号组 · 去建一个</a>`,
-      );
-      nav.querySelector(".brand")?.after(empty);
-      return;
+  function renderGroupSwitch(nav, groups, current) {
+    nav.querySelector(".grp, .grp-empty")?.remove();
+    if (outsideGroupListener) {
+      document.removeEventListener("click", outsideGroupListener);
+      outsideGroupListener = null;
     }
-    const accountCount = VK.snapshot()?.accounts?.filter((account) => account.groupId === current.id).length ?? 0;
-    const sub = groups.length > 1 ? `${accountCount} 个账号 · ${groups.length} 个组` : `${accountCount} 个账号`;
-    const menu = groups
-      .map((group) => {
-        const isCurrent = group.id === current.id;
-        const count = isCurrent ? 0 : Number(pending[group.id] ?? 0);
-        return `<a href="/system#groups" data-group="${esc(group.id)}"${isCurrent ? ' aria-current="true"' : ""}><span><b>${esc(
-          group.name,
-        )}</b><small>${isCurrent ? "当前组" : count ? `${count} 件事等你` : "没有等你处理的"}</small></span>${groupBadge(group, count)}</a>`;
-      })
-      .join("");
-    const box = el(
-      `<details class="grp"><summary aria-label="账号组：${esc(current.name)}，点开切换"><span><b>${esc(
-        current.name,
-      )}</b><small>${esc(sub)}</small></span></summary><div class="menu">${menu}<a class="btn" href="/system#groups">新建账号组</a></div></details>`,
-    );
-    box.addEventListener("click", async (event) => {
-      const link = event.target.closest("a[data-group]");
-      if (!link) return; // 「新建账号组」是普通链接，浏览器自己走
+    const countAccounts = (groupId) =>
+      window.VK.snapshot()?.accounts?.filter((account) => account.groupId === groupId).length ?? 0;
+
+    const summaryHtml = current
+      ? `<summary aria-label="账号组：${esc(current.name)}，点开切换"><span><b>${esc(current.name)}</b><small>${countAccounts(current.id)} 个账号</small></span></summary>`
+      : `<summary aria-label="还没有账号组，点开新建"><span><b>还没有账号组</b><small>点这里新建</small></span></summary>`;
+    const box = el(`<details class="grp">${summaryHtml}<div class="menu"></div></details>`);
+    const menu = box.querySelector(".menu");
+
+    let mode = null; // null | "add" | "rename"
+    let renameId = null;
+    let busy = false;
+    let errorText = "";
+
+    const focusName = (select = false) => {
+      const input = menu.querySelector('input[name="name"]');
+      if (!input) return;
+      input.focus();
+      if (select) input.select?.();
+    };
+
+    const drawMenu = () => {
+      const rows = groups.map((group) => {
+        const isCurrent = current && group.id === current.id;
+        if (box.open && mode === "rename" && renameId === group.id) {
+          return `<form class="grp-form" data-group-form="rename" data-group-id="${esc(group.id)}">` +
+            `<input type="text" name="name" value="${esc(group.name)}" placeholder="账号组名" aria-label="账号组新名字" autocomplete="off"${busy ? " disabled" : ""}>` +
+            `<div class="grp-err" role="alert"${errorText ? "" : " hidden"}>${esc(errorText)}</div>` +
+            `<div class="grp-acts"><button type="submit" class="btn pri"${busy ? " disabled" : ""}>${busy ? "保存中…" : "保存"}</button>` +
+            `<button type="button" class="btn" data-group-cancel${busy ? " disabled" : ""}>取消</button></div></form>`;
+        }
+        return `<div class="grp-row">` +
+          `<button type="button" class="grp-pick" data-group="${esc(group.id)}"${isCurrent ? ' aria-current="true"' : ""}>` +
+          `<span><b>${esc(group.name)}</b><small>${countAccounts(group.id)} 个账号</small></span>${isCurrent ? '<i class="tick">当前</i>' : ""}</button>` +
+          `<button type="button" class="grp-edit" data-group-rename="${esc(group.id)}" aria-label="改名 ${esc(group.name)}">改名</button></div>`;
+      }).join("");
+
+      const addBlock = box.open && mode === "add"
+        ? `<form class="grp-form" data-group-form="add">` +
+          `<input type="text" name="name" value="" placeholder="账号组名" aria-label="新账号组名" autocomplete="off"${busy ? " disabled" : ""}>` +
+          `<div class="grp-err" role="alert"${errorText ? "" : " hidden"}>${esc(errorText)}</div>` +
+          `<div class="grp-acts"><button type="submit" class="btn pri"${busy ? " disabled" : ""}>${busy ? "新建中…" : "新建"}</button>` +
+          `${current ? `<button type="button" class="btn" data-group-cancel${busy ? " disabled" : ""}>取消</button>` : ""}</div></form>`
+        : `<button type="button" class="btn" data-group-add>新建账号组</button>`;
+
+      menu.innerHTML = rows + addBlock;
+    };
+
+    const showFormError = (msg) => {
+      errorText = msg;
+      const errEl = menu.querySelector(".grp-err");
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.hidden = !msg;
+      }
+      for (const ctl of menu.querySelectorAll("input, button")) ctl.disabled = false;
+      const submitBtn = menu.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.textContent = mode === "rename" ? "保存" : "新建";
+      focusName(false);
+    };
+
+    drawMenu();
+
+    box.addEventListener("toggle", () => {
+      if (box.open) {
+        if (!current) {
+          mode = "add";
+          renameId = null;
+          errorText = "";
+          drawMenu();
+          focusName(false);
+        }
+      } else {
+        mode = null;
+        renameId = null;
+        busy = false;
+        errorText = "";
+        drawMenu();
+      }
+    });
+
+    box.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (mode && current) {
+        event.preventDefault();
+        mode = null;
+        renameId = null;
+        errorText = "";
+        drawMenu();
+      } else if (box.open) {
+        box.open = false;
+      }
+    });
+
+    menu.addEventListener("click", async (event) => {
+      if (busy) return;
+      // 下面三个按钮会重画菜单，被点的按钮随即脱离 DOM；再冒泡到 document 会被当成点了菜单外面而收起。
+      if (event.target.closest("[data-group-add], [data-group-rename], [data-group-cancel]")) event.stopPropagation();
+      const addBtn = event.target.closest("[data-group-add]");
+      if (addBtn) {
+        event.preventDefault();
+        mode = "add";
+        renameId = null;
+        errorText = "";
+        box.open = true;
+        drawMenu();
+        focusName(false);
+        return;
+      }
+      const renameBtn = event.target.closest("[data-group-rename]");
+      if (renameBtn) {
+        event.preventDefault();
+        mode = "rename";
+        renameId = renameBtn.dataset.groupRename;
+        errorText = "";
+        box.open = true;
+        drawMenu();
+        focusName(true);
+        return;
+      }
+      if (event.target.closest("[data-group-cancel]")) {
+        event.preventDefault();
+        mode = null;
+        renameId = null;
+        errorText = "";
+        drawMenu();
+        return;
+      }
+      const pick = event.target.closest("[data-group]");
+      if (!pick) return;
       event.preventDefault();
-      const id = link.dataset.group;
+      const id = pick.dataset.group;
       box.open = false;
       if (id === window.VK.current()?.id) return;
       try {
@@ -115,76 +214,146 @@
         toast(`没切过去：${err.message}`);
       }
     });
-    document.addEventListener("click", (event) => {
-      if (!box.contains(event.target)) box.open = false;
+
+    menu.addEventListener("submit", async (event) => {
+      const form = event.target.closest("form[data-group-form]");
+      if (!form || busy) return;
+      event.preventDefault();
+      const kind = form.dataset.groupForm;
+      const input = form.querySelector('input[name="name"]');
+      const name = (input?.value ?? "").trim();
+      if (!name) {
+        showFormError(kind === "rename" ? "组名不能为空" : "请填写账号组名称");
+        return;
+      }
+      if (kind === "rename") {
+        const id = form.dataset.groupId;
+        const target = groups.find((g) => g.id === id);
+        if (target && name === target.name) {
+          mode = null;
+          renameId = null;
+          errorText = "";
+          drawMenu();
+          return;
+        }
+        busy = true;
+        errorText = "";
+        for (const ctl of form.querySelectorAll("input, button")) ctl.disabled = true;
+        const submitBtn = form.querySelector('button[type="submit"]');
+        if (submitBtn) submitBtn.textContent = "保存中…";
+        try {
+          await window.VK.renameGroup(id, name);
+          busy = false;
+          box.open = false;
+          toast("已改名");
+          location.reload();
+        } catch (err) {
+          busy = false;
+          showFormError(err.message || "没改成功");
+        }
+        return;
+      }
+      busy = true;
+      errorText = "";
+      for (const ctl of form.querySelectorAll("input, button")) ctl.disabled = true;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.textContent = "新建中…";
+      try {
+        await window.VK.addGroup(name);
+        busy = false;
+        box.open = false;
+        location.reload();
+      } catch (err) {
+        busy = false;
+        showFormError(err.message || "没新建成功");
+      }
     });
+
+    outsideGroupListener = (event) => {
+      if (!box.contains(event.target)) box.open = false;
+    };
+    document.addEventListener("click", outsideGroupListener);
     nav.querySelector(".brand")?.after(box);
   }
 
-  /**
-   * 出口位置（ACC-v3-egress-02）：灰字 + 墨色地名 + IP；和账号平时的国家不一样时黄点「出口位置变了」。
-   * 两条线路出口不一样时侧栏只写第一条，两条都写在系统页。
-   */
-  function egressLines(machine) {
+  /** 判断是否有可安装的新版本（与系统页同口径：update.status 的 lastCheck）。 */
+  function updateAvailable(u) {
+    const check = u?.lastCheck?.latestVersion ? u.lastCheck : null;
+    return Boolean(check && !check.up_to_date && check.latestVersion !== u.version && !u?.inProgress);
+  }
+
+  /** 只数确实要重新登录的号：登录过期、快过期，或登到了别的号。超过一天没检查（待确认）、没连上、被平台限制都不算。 */
+  function needsRelogin(a) {
+    return Boolean(a.identityConflict) || ["expiring", "expired"].includes(a.displayState ?? a.state);
+  }
+
+  /** 侧栏底部常驻一行灰色小字：城市和 IP（ACC-layout-09，所有者 12-02 定）。 */
+  function egressLine(machine) {
     const e = machine?.egress;
-    if (!e) return [];
-    if (e.pausedCount) return [`<div class="nw"><span class="dot" style="background:var(--mark)"></span>出口位置变了</div>`, ...(e.place ? [`<div class="nw ind">${esc(e.place)}${e.ip ? ` · ${esc(e.ip)}` : ""}</div>`] : [])];
-    if (e.place) return [`<div class="nw ind"><b style="color:var(--ink);font-weight:500">${esc(e.place)}</b>${e.ip ? ` <span style="color:var(--ink2)">${esc(e.ip)}</span>` : ""}</div>`];
-    return [`<div class="nw ind" title="${esc(e.note ?? "")}">出口位置：查不到</div>`];
+    if (!e) return "";
+    if (e.place) {
+      const text = `${e.place}${e.ip ? ` · ${e.ip}` : ""}`;
+      return `<div class="loc nw" title="${esc(text)}">${esc(text)}</div>`;
+    }
+    return `<div class="loc nw" title="${esc(e.note ?? "")}">出口位置：查不到</div>`;
   }
 
   /**
-   * 侧栏底部摘要：几个账号登录正常、发布机在线、今天还能发几条。
-   * 读 account.list 的同一份结果（与系统页账号表同源），所以两处不会各说各话。
+   * 侧栏底部（ACC-layout-09）：
+   * 常驻城市和 IP；正常时不标状态，只在三种情况与发布机不在线时在上面各加一行可点提示直达系统页对应位置。
    */
-  async function renderHealth(nav, current, notify = null) {
+  async function renderHealth(nav, current) {
     let accounts = [];
     let failed = null;
     let machine = null; // 与系统页「发布机」同源：GET /api/machine（machine.status）
-    try {
-      accounts = current ? await window.VK.groupAccounts(current.id) : [];
-    } catch (err) {
-      failed = err;
-    }
-    try {
-      machine = await window.VK.request(`/api/machine${current ? `?group=${encodeURIComponent(current.id)}` : ""}`);
-    } catch {
-      machine = null;
-    }
-    const ok = accounts.filter((a) => window.VK.loginState(a).key === "ok").length;
-    const bad = accounts.length - ok;
-    // 今天还能发：按平台说，不跨平台相加（ACC-v3-fid-04）。不限额的账号不出现。
-    const leftBy = new Map();
-    for (const a of accounts) {
-      if (!a.quota) continue;
-      const name = PLATFORM_NAME[a.platform] ?? a.platform;
-      leftBy.set(name, (leftBy.get(name) ?? 0) + (a.quota.left ?? 0));
-    }
-    const leftLines = [...leftBy].map(([name, n]) => `${name} ${n} 条`);
-    const quotaLines = !leftLines.length ? []
-      : leftLines.length === 1 ? [`<div class="nw"><span class="dot"></span>今天还能发：${esc(leftLines[0])}</div>`]
-        : [`<div class="nw"><span class="dot"></span>今天还能发</div>`, ...leftLines.map((t) => `<div class="nw ind">${esc(t)}</div>`)];
-    const lines = failed
-      ? [`<div><span class="dot bad"></span>读不到账号状态</div>`]
-      : [
-          // 有问题只写「N 个账号要处理」，全正常写「N 个账号登录正常」：一行放得下，不折行。
-          ...(machine?.egress?.pausedCount
-            ? [`<div class="nw"><span class="dot" style="background:var(--mark)"></span>${machine.egress.pausedCount} 个账号暂停发布</div>`]
-            : []),
-          `<div class="nw"><span class="dot${bad ? " bad" : ""}"></span>${
-            accounts.length ? (bad ? `${bad} 个账号要处理` : `${ok} 个账号登录正常`) : "还没有接入账号"
-          }</div>`,
-          machine?.online
-            ? `<div class="nw"><span class="dot"></span>发布机在线</div>`
-            : `<div class="nw"><span class="dot bad"></span>${machine ? "发布机不在线" : "读不到发布机状态"}</div>`,
-          ...egressLines(machine),
-          // 飞书卡片发不出去：和系统页「通知」分段同源（today.notify），点进去看原因、重新接。
-          ...(notify?.why === "failed" ? [`<div class="nw"><span class="dot bad"></span><a href="/system#tab=notify" style="color:inherit;text-decoration:none">飞书卡片发不出去</a></div>`] : []),
-          ...quotaLines,
-        ];
+    let update = null;  // 与系统页「版本」同源：GET /api/update（update.status）
+    const [accRes, machRes, updRes] = await Promise.all([
+      current
+        ? window.VK.groupAccounts(current.id).then((value) => ({ ok: true, value }), (err) => ({ ok: false, err }))
+        : Promise.resolve({ ok: true, value: [] }),
+      window.VK.request(`/api/machine${current ? `?group=${encodeURIComponent(current.id)}` : ""}`).catch(() => null),
+      window.VK.request("/api/update").catch(() => null),
+    ]);
+    if (accRes.ok) accounts = accRes.value ?? [];
+    else failed = accRes.err;
+    machine = machRes;
+    update = updRes;
+
+    const reloginCount = accounts.filter(needsRelogin).length;
+    const hasUpdate = updateAvailable(update);
+    const lines = [
+      ...(failed
+        ? [`<div class="nw"><span class="dot bad"></span>读不到账号状态</div>`]
+        : reloginCount > 0
+          ? [`<a class="nw" href="/system#tab=accounts" data-health-link="accounts"><span class="dot bad"></span><span>${reloginCount} 个账号要重新登录</span></a>`]
+          : []),
+      ...(machine?.egress?.pausedCount
+        ? [`<a class="nw" href="/system#tab=devices" data-health-link="devices"><span class="dot wait"></span><span>位置变了，暂停发布</span></a>`]
+        : []),
+      ...(hasUpdate
+        ? [`<a class="nw" href="/system#tab=devices" data-health-link="devices"><span class="dot wait"></span><span>有新版本</span></a>`]
+        : []),
+      ...(machine?.online
+        ? []
+        : [`<a class="nw" href="/system#tab=devices" data-health-link="devices"><span class="dot bad"></span><span>${machine ? "发布机不在线" : "读不到发布机状态"}</span></a>`]),
+    ];
+    const loc = egressLine(machine);
+    if (loc) lines.push(loc);
+
     nav.querySelector(".health")?.remove();
+    if (!lines.length) return;
     const health = el(`<div class="health" data-health></div>`);
     health.innerHTML = lines.join("");
+    health.addEventListener("click", (event) => {
+      const link = event.target.closest("a[data-health-link]");
+      if (!link || pageKey() !== "system") return;
+      const tab = link.dataset.healthLink;
+      const btn = document.querySelector(`[data-tab="${tab}"]`);
+      if (!btn) return;
+      event.preventDefault();
+      btn.click();
+      btn.scrollIntoView?.({ block: "nearest" });
+    });
     nav.append(health);
   }
 
@@ -220,28 +389,27 @@
     const current = VK.current();
     const groups = VK.groups();
 
-    // 待办数与其他组的待办数都来自 today：四块里「等确认的成片 + 出了问题的」就是这个人今天要做的事。
+    // 待办数来自 today：等确认的成片 + 出了问题的就是当前组今天要做的事。
     let today = null;
     try {
       today = await VK.today();
     } catch {
       today = null;
     }
-    const pending = {};
-    for (const other of today?.others ?? []) pending[other.group.id] = other.total;
 
-    renderGroupSwitch(nav, groups, current, pending);
+    renderGroupSwitch(nav, groups, current);
     fillTodo(nav, countTodo(today));
-    await renderHealth(nav, current, today?.notify ?? null);
+    await renderHealth(nav, current);
   }
 
-  /** 页面改了账号（登录成功、接入、重新登录）后调用：侧栏摘要重新读一遍。 */
+  /** 页面改了账号（登录成功、接入、重新登录）后调用：侧栏账号组计数与底部提示重新读一遍。 */
   async function refreshHealth() {
     const nav = document.querySelector("nav.nav");
     if (!nav || !window.VK) return;
     await window.VK.bootstrap({ force: true }).catch(() => {});
-    const today = await window.VK.today().catch(() => null);
-    await renderHealth(nav, window.VK.current(), today?.notify ?? null);
+    const current = window.VK.current();
+    renderGroupSwitch(nav, window.VK.groups(), current);
+    await renderHealth(nav, current);
   }
 
   /* 发布机换了版本后，已打开的页面跟着换新（ACC-update-07）。

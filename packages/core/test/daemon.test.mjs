@@ -207,11 +207,12 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   assert.match(panel, /isPub && p\.publishedAt != null \? p\.publishedAt : p\.scheduledAt/);
   assert.match(panel, /videoHeight > v\.videoWidth/);
   assert.match(css, /\.cp\.vert video[^{]*\{[^}]*height:360px/);
-  // 侧栏：今天还能发按平台说，不相加；摘要不折行
+  // 侧栏（ACC-layout-09）：不跨平台相加限额、正常不标状态、三种情况可点直达系统页；摘要不折行
   assert.doesNotMatch(shell, /reduce\(\(n, a\) => n \+ \(a\.quota/);
-  assert.match(shell, /今天还能发：/);
-  assert.match(shell, /\$\{bad\} 个账号要处理/);
-  assert.doesNotMatch(shell, /个账号登录正常\$\{bad/);
+  assert.doesNotMatch(shell, /今天还能发|个账号登录正常|发布机在线/);
+  assert.match(shell, /个账号要重新登录/);
+  assert.match(shell, /位置变了，暂停发布/);
+  assert.match(shell, /有新版本/);
   assert.match(css, /\.health \.nw\{white-space:nowrap/);
 });
 
