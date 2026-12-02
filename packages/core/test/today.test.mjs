@@ -348,6 +348,7 @@ test("ACC-unconfirmed-01/04 今天读模型按结果码区分三平台的待核�
 });
 
 test("ACC-douyin-pub-04 今天页、Web 确认面板和飞书卡片只对旧抖音稿提示草稿", async () => {
+  const shellSrc = readFileSync(new URL("../../web/public/shell.js", import.meta.url), "utf8");
   const panelSrc = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
   const todaySrc = readFileSync(new URL("../../web/public/today.html", import.meta.url), "utf8").match(/<script>([\s\S]*?)<\/script>/)[1];
   const publish = { id: "p_dy", platform: "douyin", state: "pending_confirm", title: "抖音标题", scheduledAt: null };
@@ -362,8 +363,9 @@ test("ACC-douyin-pub-04 今天页、Web 确认面板和飞书卡片只对旧抖�
     },
     addEventListener() {},
   };
-  const doc = { getElementById: () => main, addEventListener() {}, querySelectorAll: () => [], documentElement: {} };
+  const doc = { readyState: "loading", getElementById: () => main, addEventListener() {}, querySelectorAll: () => [], documentElement: {} };
   const sandbox = vm.createContext({ window: win, document: doc, MutationObserver: class { observe() {} }, console });
+  vm.runInContext(shellSrc, sandbox);
   vm.runInContext(panelSrc, sandbox);
   const panel = win.VKPanel({ opened: new Set(), ver: new Map(), mode: new Map() });
   const renderedToday = async () => {

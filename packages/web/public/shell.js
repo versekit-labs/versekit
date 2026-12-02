@@ -216,12 +216,7 @@
 
     const VK = window.VK;
     if (!VK) return;
-    try {
-      await VK.ready();
-    } catch (err) {
-      nav.append(el(`<div class="health"><div><span class="dot bad"></span>读不到数据：${esc(err.message)}</div></div>`));
-      return;
-    }
+    await retryRead(() => VK.ready());
     const current = VK.current();
     const groups = VK.groups();
 
@@ -301,20 +296,96 @@
     };
   }
 
-  function watchBuild() {
+  const streamListeners = new Set();
+  let latestFrame;
+
+  function subscribeStream(listener) {
+    streamListeners.add(listener);
+    if (latestFrame) listener(latestFrame);
+    return () => streamListeners.delete(listener);
+  }
+
+  function watchStream() {
     if (typeof EventSource === "undefined") return;
-    const onBuild = makeBuildWatcher();
     const es = new EventSource("/api/stream");
     es.onmessage = (e) => {
+      let frame;
       try {
-        onBuild(JSON.parse(e.data).build);
+        frame = JSON.parse(e.data);
       } catch {
-        /* 坏帧忽略 */
+        return;
       }
+      if (!frame || typeof frame !== "object") return;
+      latestFrame = frame;
+      for (const listener of streamListeners) listener(frame);
     };
   }
 
-  window.VKShell = { render, NAV, toast, pageKey, refreshHealth, refreshTodo, makeBuildWatcher, hasUnsavedInput };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => (render(), watchBuild()));
-  else (render(), watchBuild());
+  function watchPublishes({ displayed, refresh, editing = () => false }) {
+    const canDraw = () => !editing() && !hasUnsavedInput();
+    let seen = new Map();
+    let lastTotals;
+    let pending = false;
+    let reading = false;
+    return subscribeStream(async ({ publishes, status }) => {
+      if (!Array.isArray(publishes)) return;
+      const next = new Map(publishes.map(({ id, state, updated_at }) => [id, JSON.stringify([state, updated_at])]));
+      const totals = status?.publishes && JSON.stringify(status.publishes);
+      // 终态总数的变化也能让早于最近 20 条的稿重新读到结果。
+      if (lastTotals && totals && totals !== lastTotals) pending = true;
+      lastTotals = totals;
+      // 第一帧也可能比初次读取新。帧只含最近 20 条（含其他组），同一条信号只消费一次。
+      if (!pending) {
+        const drawn = new Map(displayed().map((p) => [p.publishId ?? p.id, p.state]));
+        pending = publishes.some(({ id, state }) =>
+          next.get(id) !== seen.get(id) && (seen.has(id) || drawn.get(id) !== state));
+      }
+      seen = next;
+      if (!pending || reading || !canDraw()) return;
+      pending = false;
+      reading = true;
+      try {
+        if (await refresh(canDraw) === false) pending = true;
+      } catch {
+        // 读取没成功。下一帧仍有机会补上这次刷新。
+        pending = true;
+      } finally {
+        reading = false;
+      }
+    });
+  }
+
+  async function retryRead(read, onRetry = () => {}) {
+    let started;
+    for (;;) {
+      try {
+        return await read();
+      } catch {
+        started ??= Date.now();
+        onRetry(Date.now() - started >= 60_000);
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+      }
+    }
+  }
+
+  function showReconnect(main, title, waitingLong) {
+    const text = "发布机没响应，正在重连…" + (waitingLong ? "重新打开 Hifabu 应用试试。" : "");
+    const current = main.querySelector("[data-reconnecting]");
+    if (current) {
+      if (current.textContent !== text) current.textContent = text;
+      return;
+    }
+    main.innerHTML = `<div class="hd"><h1>${esc(title)}</h1></div><div class="panel empty" role="status" data-reconnecting>${text}</div>`;
+  }
+
+  function init() {
+    const onBuild = makeBuildWatcher();
+    subscribeStream(({ build }) => onBuild(build));
+    watchStream();
+    void render();
+  }
+
+  window.VKShell = { render, NAV, toast, pageKey, refreshHealth, refreshTodo, makeBuildWatcher, hasUnsavedInput, subscribeStream, watchPublishes, retryRead, showReconnect };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
 })();

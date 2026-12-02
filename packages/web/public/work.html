@@ -42,6 +42,7 @@
 <script>
 (async function () {
   const VK = window.VK;
+  const shell = window.VKShell;
   const main = document.getElementById("main");
   const params = new URLSearchParams(location.search);
   const id = params.get("id");
@@ -61,8 +62,11 @@
       work.cuts.find((cut) => cut.publishes.some((p) => hasEdit(p) || legacyDouyinDraft(p))) ?? work.cuts[0])?.id ?? null;
   }
 
-  async function load({ advance = false } = {}) {
-    state.work = (await VK.work(id)).work;
+  async function load({ advance = false, canDraw } = {}) {
+    const { work } = await VK.work(id);
+    if (canDraw && !canDraw()) return false;
+    if (canDraw && JSON.stringify(state.work) === JSON.stringify(work)) return;
+    state.work = work;
     const publishId = params.get("publish");
     const fromPublish = publishId && state.work.cuts.find((cut) => cut.publishes.some((p) => p.id === publishId))?.id;
     const prefer = advance ? (state.work.cuts.find(cutHasPending)?.id ?? state.cutId) : state.cutId ?? fromPublish;
@@ -98,7 +102,7 @@
 
   /** 经过：只列库里记着时间的事——入库、已发布、已确认等时间；出了问题的挂在计划时间上。 */
   function events(work, cut) {
-    const ev = [[work.createdAt, `Claude 入库${work.cuts.length > 1 ? `，${work.cuts.length} 支成片` : ""}`, false]];
+    const ev = [[work.createdAt, `Claude 送到${work.cuts.length > 1 ? `，${work.cuts.length} 支成片` : ""}`, false]];
     for (const p of cut.publishes) {
       const name = pfName(p.platform);
       if (PUBLISHED.has(p.state) && p.publishedAt != null) ev.push([p.publishedAt, `${name} 已发布`, false]);
@@ -245,7 +249,7 @@
 
     main.innerHTML = panel.actionContent(
       `<a class="crumb" href="/works">← 作品</a>` +
-      `<div class="wh"><h1>${esc(work.title)}</h1><span class="sub">${esc(when(work.createdAt).text)} 入库${multi ? ` · ${work.cuts.length} 支成片` : ""}${current ? " · " + esc(current.name) : ""}</span>` +
+      `<div class="wh"><h1>${esc(work.title)}</h1><span class="sub">${esc(when(work.createdAt).text)} 送到${multi ? ` · ${work.cuts.length} 支成片` : ""}${current ? " · " + esc(current.name) : ""}</span>` +
       `<span class="st ${cls}">${esc(txt)}</span></div>` +
       `<div class="panel grid"><div>${confirmPanel(work, cut)}</div>` +
       `<div>${cutSteps(work, cut.id)}<div id="history" class="sidebox ${multi ? "" : "first"}" tabindex="-1"><h2>经过${multi ? " · " + esc(cut.title) : ""}</h2>` +
@@ -340,6 +344,12 @@
     main.innerHTML = `<div class="hd"><h1>作品详情</h1></div><a class="crumb" href="/works">← 作品</a><div class="panel empty">读不到这个作品：${esc(err.message)}</div>` +
       ``;
   }
+
+  shell.watchPublishes({
+    displayed: () => state.work?.cuts.flatMap((cut) => cut.publishes) ?? [],
+    editing: () => Boolean(state.ed || state.retryId || main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    refresh: (canDraw) => load({ canDraw }),
+  });
 })();
 </script>
 </body>

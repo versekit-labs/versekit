@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
 
 const source = (file) => readFileSync(new URL(`../../web/public/${file}`, import.meta.url), "utf8");
@@ -9,7 +9,11 @@ const clock = () => Date.now();
 const reject = (message, code) => ({ ok: false, error: { message, code } });
 const conflict = () => reject("这支成片刚在别处改过", "E_REV_CONFLICT");
 
-async function openPage(page, routes, hash = "", history = { state: null, replaceState(state) { this.state = state; } }) {
+async function openPage(page, routes, hash = "", {
+  deferReady = false,
+  tkBox,
+  history = { state: null, replaceState(state) { this.state = state; } },
+} = {}) {
   const requests = [];
   const toasts = [];
   const observers = [];
@@ -24,8 +28,12 @@ async function openPage(page, routes, hash = "", history = { state: null, replac
         innerHTML: "", textContent: "", dataset: {},
         disabled: / disabled(?:\s|>)/.test(tag), hidden: / hidden(?:\s|>)/.test(tag),
         classList: { toggle() {} }, focus() {},
+        addEventListener() {},
         querySelector: element, querySelectorAll: () => [],
       });
+      if (selector === "[data-reconnecting]") {
+        elements.get(selector).textContent = html.match(/data-reconnecting>([^<]*)/)?.[1] ?? "";
+      }
     }
     return elements.get(selector);
   };
@@ -37,18 +45,32 @@ async function openPage(page, routes, hash = "", history = { state: null, replac
       queueMicrotask(() => observers.forEach((notify) => notify([])));
     },
     addEventListener(type, listener) { pageEvents[type] = listener; },
-    querySelector: element,
+    querySelector(selector) {
+      if (selector === "[data-reconnecting]" && !html.includes("data-reconnecting")) return null;
+      if (selector === "[data-review-form], [data-action-controls]:disabled" &&
+          !html.includes("<form data-review-form") && !/<fieldset data-action-controls[^>]* disabled/.test(html)) return null;
+      return element(selector);
+    },
     querySelectorAll: () => [],
   };
   const document = {
-    getElementById: (id) => id === "main" ? main : null,
+    readyState: "loading",
+    getElementById: (id) => id === "main" ? main : page === "works" ? element("#" + id) : null,
     addEventListener(type, listener) { (documentEvents[type] ??= []).push(listener); },
-    querySelector: (selector) => selector === "[data-ed-root]" && html.includes("data-ed-root") ? element(selector) : null,
+    querySelector(selector) {
+      if (selector === "[data-ed-root]" && html.includes("data-ed-root") || selector === ".legend" && page === "works") return element(selector);
+      if (tkBox && selector === `[data-tk="${tkBox.dataset.tk}"]`) return tkBox;
+      return null;
+    },
+    querySelectorAll: (selector) => tkBox && selector === "[data-tk]:not([data-tk-ready])" ? [tkBox] : [],
     documentElement: {},
   };
-  const window = { addEventListener() {}, VKShell: { toast(message) { toasts.push(message); }, refreshHealth() {} } };
+  const window = { addEventListener() {} };
+  const streams = [];
+  let reloads = 0;
   const context = vm.createContext({
-    window, document, history, URLSearchParams, location: { search: "?id=w1", hash },
+    window, document, history, URLSearchParams, location: { search: "?id=w1", hash, reload() { reloads++; } },
+    EventSource: class { constructor(path) { this.path = path; streams.push(this); } },
     CSS: { escape: (value) => value },
     Date, setInterval, clearInterval, setTimeout, clearTimeout,
     MutationObserver: class { constructor(notify) { observers.push(notify); } observe() {} },
@@ -62,8 +84,11 @@ async function openPage(page, routes, hash = "", history = { state: null, replac
       return { ok: data.ok !== false, json: async () => structuredClone(data) };
     },
   });
-  for (const file of ["api.js", "panel.js"]) vm.runInContext(source(file), context);
-  await vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], context);
+  for (const file of ["api.js", "shell.js", "panel.js"]) vm.runInContext(source(file), context);
+  window.VKShell.toast = (message) => { toasts.push(message); };
+  window.VKShell.refreshHealth = () => {};
+  const ready = vm.runInContext(source(`${page}.html`).match(/<script>\s*([\s\S]+?)<\/script>/)[1], context);
+  if (!deferReady) await ready;
   await settle();
   assert.doesNotMatch(html, /读不到(数据|这个作品|今天的待办)：/);
   const click = (dataset) => pageEvents.click({ target: { closest: () => ({ dataset }) } });
@@ -75,7 +100,14 @@ async function openPage(page, routes, hash = "", history = { state: null, replac
   const input = (dataset, value) => {
     for (const listen of documentEvents.input) listen({ target: { dataset, value } });
   };
-  return { main, click, edit, input, element, requests, toasts, history };
+  const domReady = () => documentEvents.DOMContentLoaded.forEach((listener) => listener());
+  const frame = async (publishes, commit = "initial", status) => {
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0].path, "/api/stream");
+    streams[0].onmessage({ data: JSON.stringify({ build: { commit }, publishes, status }) });
+    await settle();
+  };
+  return { main, click, edit, input, element, requests, toasts, history, ready, domReady, frame, reloads: () => reloads };
 }
 
 function workFixture() {
@@ -236,7 +268,7 @@ test("ACC-sysfix-02 读不到更新状态、过了旧超时或页面重载，仍
   assert.match(ui.main.innerHTML, /还在更新，好了这里会自己变/);
 
   status = { display: "0.9.2+bbb", commit: "new", lastManualResult: { id: "另一次", at: clock(), result: { ok: true, updated: false } } };
-  const reloaded = await openPage("system", routes, "#tab=devices", ui.history);
+  const reloaded = await openPage("system", routes, "#tab=devices", { history: ui.history });
   t.mock.timers.tick(3_000);
   await settle();
   assert.match(reloaded.main.innerHTML, /还在更新，好了这里会自己变/);
@@ -457,6 +489,161 @@ test("ACC-silent-03 登录连接失败三次才提示，恢复后继续，持续
   await settle();
   assert.match(ui.main.innerHTML, /连不上发布机：连接恢复后/);
   assert.doesNotMatch(ui.main.innerHTML, /没有检测到登录完成/);
+});
+
+for (const page of ["today", "work"]) {
+  test(`ACC-live-01 ${page} 编辑面板打开时不重画，关闭后显示已发布`, async () => {
+    const { routes, cut } = workFixture();
+    const running = { ...cut.publishes[0], id: "running", platform: "youtube", state: "auto_running" };
+    cut.publishes.unshift(running);
+    const ui = await openPage(page, routes);
+    ui.domReady();
+    const push = () => ui.frame(cut.publishes);
+    await push();
+    assert.match(ui.main.innerHTML, /正在发，停不下来了/);
+
+    const reads = () => ui.requests.filter(({ path }) => path === "/api/works/w1").length;
+    const before = reads();
+    ui.edit({ ed: "start" });
+    await settle();
+    assert.match(ui.main.innerHTML, /data-ed-root/);
+    const editing = ui.main.innerHTML;
+    running.state = "published";
+    await push();
+    assert.equal(reads(), before);
+    assert.equal(ui.main.innerHTML, editing);
+
+    ui.edit({ ed: "cancel" });
+    await settle();
+    await push();
+    assert.equal(reads(), before + 1);
+    assert.match(ui.main.innerHTML, /class="st pub">已发布<\/span>/);
+    assert.doesNotMatch(ui.main.innerHTML, /data-ed-root|正在发，停不下来了/);
+    assert.equal(ui.reloads(), 0);
+    await ui.frame(cut.publishes, "release");
+    assert.equal(ui.reloads(), 1, "网页版本监听使用同一条流");
+  });
+}
+
+test("ACC-live-01 空的作品列表自动显示新作品和后续发布状态", async () => {
+  const works = [];
+  const ui = await openPage("works", { "/api/works": () => ({ works }) });
+  ui.domReady();
+  await ui.frame([]);
+  assert.match(ui.element("#list").innerHTML, /新作品送到后会出现在这里/);
+  const publish = { id: "p", platform: "bilibili", state: "auto_running" };
+  const work = {
+    id: "w", title: "新到的作品", publishes: 1, cuts: 1, platformList: [publish], status: { key: "scheduled" },
+  };
+  works.push(work);
+  await ui.frame([publish]);
+  assert.match(ui.element("#list").innerHTML, /新到的作品.*已确认，等时间/);
+  publish.state = "published";
+  work.status.key = "done";
+  await ui.frame([publish]);
+  assert.match(ui.element("#list").innerHTML, /新到的作品.*都发完了/);
+  await ui.frame([publish]);
+  assert.equal(ui.requests.filter(({ path }) => path === "/api/works").length, 3);
+  assert.equal(ui.reloads(), 0);
+});
+
+test("ACC-live-01 不在最近 20 条里的作品也能收到发布结果", async () => {
+  const older = { id: "older", platform: "bilibili", state: "auto_running" };
+  const work = { id: "w", title: "早先的作品", publishes: 1, cuts: 1, platformList: [older], status: { key: "scheduled" } };
+  const ui = await openPage("works", { "/api/works": () => ({ works: [work] }) });
+  const recent = Array.from({ length: 20 }, (_, n) => ({ id: String(n), state: "published" }));
+  ui.domReady();
+  await ui.frame(recent, "initial", { publishes: { published: 20 } });
+  assert.match(ui.element("#list").innerHTML, /已确认，等时间/);
+  older.state = "published";
+  work.status.key = "done";
+  await ui.frame(recent, "initial", { publishes: { published: 21 } });
+  assert.match(ui.element("#list").innerHTML, /都发完了/);
+});
+
+for (const resultAt of [300_000, 610_000]) {
+  test(`ACC-live-02 TikTok 在 ${resultAt / 1000} 秒后收到结果时更新原行`, async (t) => {
+    const started = 1_000_000;
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: started });
+    const { routes, cut } = workFixture();
+    const publish = cut.publishes[0];
+    Object.assign(publish, { platform: "tiktok-api", state: "auto_running", handle: "test" });
+    let online = true;
+    const work = routes["/api/works/w1"];
+    routes["/api/works/w1"] = () => {
+      if (!online) return reject("暂时连不上");
+      if (clock() - started >= resultAt) publish.state = "published";
+      return work();
+    };
+    const tkBox = {
+      dataset: { tk: publish.id, handle: publish.handle },
+      querySelector: () => null, querySelectorAll: () => [],
+      insertAdjacentHTML(_, html) { this.result = html; },
+    };
+    const ui = await openPage("work", routes, "", { tkBox });
+    assert.match(ui.main.innerHTML, /正在发，停不下来了/);
+    ui.domReady();
+    await settle();
+
+    async function tick(ms) { t.mock.timers.tick(ms); await settle(); }
+    for (let elapsed = 0; elapsed < 240_000; elapsed += 1200) await tick(1200);
+    online = false;
+    await tick(10_000);
+    assert.doesNotMatch(tkBox.result ?? "", /没发出去/);
+    online = true;
+    for (let elapsed = 250_000; elapsed < resultAt; elapsed += 10_000) {
+      if (elapsed === 600_000) assert.match(tkBox.result, /还在处理，TikTok 有时要十几分钟，好了会在这里更新/);
+      await tick(10_000);
+    }
+    assert.match(tkBox.result, /已发布到 TikTok/);
+    const reads = ui.requests.length;
+    await tick(10_000);
+    assert.equal(ui.requests.length, reads, "到终态后停止查询");
+    assert.equal(ui.reloads(), 0);
+  });
+}
+
+const reconnectCases = [
+  ["today", "/api/today", () => ({ awaiting: [], problems: [] }), /今天没有要你处理的/],
+  ["data", "/api/stats/works", () => ({ rows: [] }), /还没有发布满 24 小时的内容/],
+  ["system", "/api/accounts?group=g1", systemRoutes().routes["/api/accounts?group=g1"], /演示账号/],
+];
+for (const [page, path, response, rendered] of reconnectCases) {
+  test(`ACC-live-03 ${page} 每五秒重试，一分钟后加提示，恢复时自动重画`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    let online = false;
+    const routes = { ...systemRoutes().routes };
+    routes[path] = () => online ? response() : reject("服务暂时不可用");
+    const ui = await openPage(page, routes, "", { deferReady: true });
+    const status = () => ui.element("[data-reconnecting]").textContent;
+    const reads = () => ui.requests.filter((entry) => entry.path === path).length;
+    assert.equal(reads(), 1);
+    assert.equal(status(), "发布机没响应，正在重连…");
+    assert.equal((ui.main.innerHTML.match(/data-reconnecting/g) ?? []).length, 1);
+    t.mock.timers.tick(4999);
+    await settle();
+    assert.equal(reads(), 1);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(reads(), 2);
+    for (let elapsed = 5000; elapsed < 60_000; elapsed += 5000) {
+      assert.doesNotMatch(status(), /重新打开/);
+      t.mock.timers.tick(5000);
+      await settle();
+    }
+    assert.equal(status(), "发布机没响应，正在重连…重新打开 Hifabu 应用试试。");
+    online = true;
+    t.mock.timers.tick(5000);
+    await ui.ready;
+    await settle();
+    assert.match(ui.main.innerHTML, rendered);
+    assert.doesNotMatch(ui.main.innerHTML, /data-reconnecting/);
+  });
+}
+
+test("ACC-live-03 断线时不再让用户打开系统页或手动刷新", () => {
+  const files = readdirSync(new URL("../../web/public/", import.meta.url)).filter((name) => /\.(html|js)$/.test(name));
+  for (const file of files) assert.doesNotMatch(source(file), /到「系统」里看|过一会儿再刷新/, file);
 });
 
 for (const page of ["today", "work"]) {
