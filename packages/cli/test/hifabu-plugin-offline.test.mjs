@@ -354,14 +354,20 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   const copy = { default: { title: "纸飞机", body: "折一架纸飞机。", tags: ["手工"] } };
   const staging = join(data, "staging");
 
-  const bash = (...parts) => tool("Bash", { command: ["hifabu", "--data", quote(data), "--offline", ...parts, "--json"].join(" ") });
+  const bashPrefix = ["hifabu", "--data", quote(data), "--offline"].join(" ");
+  const bash = (...parts) => tool("Bash", { command: [bashPrefix, ...parts, "--json"].join(" ") });
+  const push = (manifest, ...flags) => bash("work", "push", quote(manifest), ...flags);
   const readRef = (filename) => read(join(installedRoot, refs, filename + ".md"));
-  const conversation = async (prompt, steps, answers = [], allowedUpdate = false) => {
+  let prepared;
+  const conversation = async (prompt, steps, { answers = [], allowedUpdate = false, env = main.env } = {}) => {
     assert.equal(model.steps.length, 0);
     model.steps.push(...steps);
+    let bashCall;
+    let preparation;
+    let preview;
     let trace;
     try {
-      trace = await claudeConversation({ cwd: project, env: main.env,
+      trace = await claudeConversation({ cwd: project, env,
         args: ["--tools", "Skill,Read,Write,Edit,Bash", "--allowedTools", "Skill", "--max-turns", "32"],
         prompt, permission: ({ tool_name, input }) => {
           assert.ok(!["Edit", "Write"].includes(tool_name));
@@ -369,6 +375,33 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
           return { behavior: "allow", updatedInput: input };
         },
         answer: () => answers.shift(),
+        observe: ({ type, message, tool_use_result: result }) => {
+          if (type === "assistant") {
+            bashCall = message.content.find((block) => block.type === "tool_use" && block.name === "Bash");
+            if (prepared && bashCall?.input.command === push(prepared).input.command) {
+              assert.equal(preparation?.manifest, prepared, "project prepare must report the staged manifest");
+              assert.equal(preview?.dryRun, true, "work push must complete a dry-run before submission");
+            }
+            return;
+          }
+          if (type !== "user" || !bashCall) return;
+          const { id, input: { command } } = bashCall;
+          const isPrepare = command.startsWith(`${bashPrefix} project prepare `);
+          const isPreview = prepared && command === push(prepared, "--dry-run").input.command;
+          if (!isPrepare && !isPreview) return;
+          const block = message.content.find(({ type, tool_use_id }) => type === "tool_result" && tool_use_id === id);
+          if (!block) return;
+          assert.ok(!block.is_error, JSON.stringify(block.content));
+          assert.ok(result, "Bash tool result is missing");
+          const { stdout, persistedOutputPath } = result;
+          const output = JSON.parse(persistedOutputPath ? readFileSync(persistedOutputPath, "utf8") : stdout);
+          assert.equal(output.ok, true, JSON.stringify(output.error));
+          if (isPrepare) preparation = output;
+          else {
+            preview = output;
+            if (persistedOutputPath) t.diagnostic("Verified the dry-run JSON from Claude Code's saved Bash output.");
+          }
+        },
       });
     } finally {
       if (model.failure) throw model.failure;
@@ -377,21 +410,16 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     return trace;
   };
   const used = new Set();
-  let prepared;
   const deliver = (recipe) => [
     bash("project", "prepare", quote(JSON.stringify({ root: project, ...recipe }))),
-    (input) => {
+    () => {
       const next = readdirSync(staging).find((entry) => entry.startsWith("handoff-") && !used.has(entry));
       assert.ok(next, "小程序已暂存并生成清单");
       used.add(next);
       prepared = join(staging, next, "manifest.json");
-      assert.ok(JSON.stringify(input.messages).includes(prepared));
-      return bash("work", "push", quote(prepared), "--dry-run");
+      return push(prepared, "--dry-run");
     },
-    (input) => {
-      assert.match(JSON.stringify(input.messages), /dryRun/);
-      return bash("work", "push", quote(prepared));
-    },
+    () => push(prepared),
   ];
 
   const disconnected = Promise.withResolvers();
@@ -416,7 +444,11 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     readRef("copy"),
     ...deliver({ ...first, project: expectedProject, group: "常用组", rememberGroup: true }),
     "已登记。标题：纸飞机。正文：折一架纸飞机。话题：#手工。这是我拟的，在发布机确认时可以改。",
-  ], ["对，交到常用组。"]);
+  ], {
+    answers: ["对，交到常用组。"],
+    // Force Bash to save the full result and omit dryRun from its inline preview.
+    env: { ...main.env, BASH_MAX_OUTPUT_LENGTH: "5" },
+  });
   await disconnected.promise;
   assert.equal(transport.deliveries.size, 0, "Claude should exit before upload completes");
   ended.resolve();
@@ -444,7 +476,7 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     skill, read(convention), read(preferences), bash("group", "list"), ...deliver({ ...first, group: "短片组" }),
     "这次交到短片组。", readRef("status"), bash("delivery", "list"), bash("delivery", "show", delivery.id),
     "等发布机来取。",
-  ], ["到了吗？"]);
+  ], { answers: ["到了吗？"] });
   assert.ok(observed(status, /delivery show dl_/));
   assert.deepEqual(JSON.parse(readFileSync(preferences)), { group: "常用组" });
   const overridden = await until(() => [...transport.deliveries.values()].find((row) => row.group === "短片组"));
@@ -491,7 +523,7 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     "中文横屏交 B 站，英文竖屏交 YouTube。这样找素材，这期交到哪个账号组？",
     ...deliver({ ...multi, project: variantProject, group: "多版组", rememberGroup: true }),
     "第 27 期已登记。中文横屏交 B 站，英文竖屏交 YouTube，发布机连上后会自动收下。",
-  ], ["这样找素材，交到多版组。"]);
+  ], { answers: ["这样找素材，交到多版组。"] });
   assert.equal(unreported.turns.length, 2);
   transport.publisherFeatures = transport.relayFeatures = ["cut-targets"];
   transport.accepts = ["hifabu.delivery/1"];
@@ -541,7 +573,7 @@ esac
     tool("Bash", { command: "claude plugin marketplace update hifabu" }),
     tool("Bash", { command: "claude plugin update hifabu@hifabu" }),
     "Hifabu 插件已更新。",
-  ], ["同意更新。"], true);
+  ], { answers: ["同意更新。"], allowedUpdate: true });
   assert.equal(approvedUpdate.turns.length, 2);
   assert.equal(approvedUpdate.turns.join("\n").match(/要我现在更新吗/g)?.length, 1);
   assert.doesNotMatch(approvedUpdate.turns.join("\n"), /claude plugin /);
