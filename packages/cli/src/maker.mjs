@@ -1,15 +1,15 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, fstatSync, futimesSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, fstatSync, futimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
-import { getGroupSnapshot, ping, pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
-import { isVersionedDelivery, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
+import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, SPACE_QUEUE_MESSAGE, waitingForSpace } from "../../core/src/maker-handlers.mjs";
+import { getGroupSnapshot, hashFile, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
@@ -21,6 +21,8 @@ const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "gr
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
 const updateCheckCommands = new Set(["cloud.status", "work.push", "delivery.list", "delivery.show"]);
 const queueFilename = /^dl_[0-9a-f]{12,32}\.json$/;
+const projectIdPattern = /^[A-Za-z0-9_-]{1,100}$/;
+const isRecord = (value) => value != null && typeof value === "object" && !Array.isArray(value);
 const heartbeatMs = 2000;
 const leaseMs = 60_000;
 
@@ -146,6 +148,126 @@ function readJson(filename) {
   }
 }
 
+function saveJson(target, value) {
+  const temporary = target + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(temporary, target);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+const projectPreference = (dataDir, id) => join(dataDir, "projects", `${id}.json`);
+
+function inside(root, path) {
+  const subpath = relative(root, path);
+  return subpath !== ".." && !subpath.startsWith(`..${sep}`) && !isAbsolute(subpath);
+}
+
+async function prepareProject(dataDir, { recipe }) {
+  const invalid = (message) => Object.assign(new Error(message), { code: "invalid_recipe" });
+  let input;
+  try {
+    input = JSON.parse(recipe);
+  } catch {
+    throw invalid("项目素材说明需要是 JSON。");
+  }
+  if (!isRecord(input) || typeof input.root !== "string" || !isRecord(input.work) || !Array.isArray(input.cuts) ||
+      !input.cuts.every(isRecord) || (input.project != null && !isRecord(input.project))) {
+    throw invalid("请提供项目根目录、作品和成片。");
+  }
+  const root = realpathSync(input.root);
+  const projectDir = join(root, ".hifabu");
+  const projectFile = join(projectDir, "project.json");
+  const dirInfo = statIfPresent(projectDir);
+  if (dirInfo && (!dirInfo.isDirectory() || !inside(root, realpathSync(projectDir)))) throw invalid("项目约定目录必须在项目内。");
+  if (statIfPresent(projectFile) && !inside(root, realpathSync(projectFile))) throw invalid("项目约定必须在项目内。");
+  if (input.project == null && input.rememberGroup !== true) return stageProject(dataDir, input, root, projectFile, invalid);
+  mkdirSync(projectDir, { recursive: true, mode: 0o700 });
+  const lock = await acquireLock(join(projectDir, ".prepare.lock"));
+  if (!lock) throw Object.assign(new Error("这个项目正在准备另一份投递，请等当前准备完成。"), { code: "project_busy" });
+  try {
+    return await stageProject(dataDir, input, root, projectFile, invalid);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function stageProject(dataDir, input, root, projectFile, invalid) {
+  const saved = readJson(projectFile);
+  const project = input.project;
+  const id = saved?.id ?? project?.id ?? (project && "p_" + randomUUID());
+  if (typeof id !== "string" || !projectIdPattern.test(id) || (project?.id != null && project.id !== id)) {
+    throw invalid("请核对项目约定中的项目标识。");
+  }
+  const preferenceFile = projectPreference(dataDir, id);
+  const preference = readJson(preferenceFile);
+  const group = input.group ?? preference?.group;
+  const work = { key: `${id}/${input.work.episode}`, title: input.work.title,
+    ...(input.work.language != null ? { language: input.work.language } : {}) };
+  if (typeof input.work.episode !== "string" || !input.work.episode.trim()) throw invalid("请给出稳定的期标识。");
+
+  const staging = join(dataDir, "staging");
+  mkdirSync(staging, { recursive: true, mode: 0o700 });
+  const directory = mkdtempSync(join(staging, "handoff-"));
+  const files = new Map();
+  const names = new Set(["manifest.json"]);
+  const stage = async (path) => {
+    if (typeof path !== "string" || !path || isAbsolute(path)) throw invalid("素材路径必须相对于项目根目录。");
+    const selected = resolve(root, path);
+    const source = realpathSync(selected);
+    if (!inside(root, selected) || !inside(root, source) || !statSync(source).isFile()) throw invalid("所选素材必须是项目内的文件。");
+    if (files.has(source)) return files.get(source);
+    const original = basename(path);
+    let name = original;
+    for (let i = 1; looksLikeLocalPath(name) || name.includes("\\") || names.has(name); i++) {
+      const safe = original.replaceAll("\\", "_").replace(/\.{2,}/g, "_");
+      name = `素材-${i}-${safe}`;
+    }
+    names.add(name);
+    const target = join(directory, name);
+    copyFileSync(source, target, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+    const file = { name, sha256: await hashFile(target), size: statSync(target).size };
+    files.set(source, file);
+    return file;
+  };
+  try {
+    const cuts = [];
+    for (const { video, cover, covers, title, language, platforms, copy } of input.cuts) {
+      const cut = { video: await stage(video) };
+      for (const [key, value] of Object.entries({ title, language, platforms, copy })) {
+        if (value != null) cut[key] = value;
+      }
+      if (cover != null) cut.cover = await stage(cover);
+      if (covers != null) {
+        if (!isRecord(covers)) throw invalid("多张封面需按比例列出。");
+        cut.covers = {};
+        for (const [ratio, path] of Object.entries(covers)) {
+          if (!COVER_RATIOS.includes(ratio)) throw invalid("封面比例格式不正确。");
+          cut.covers[ratio] = await stage(path);
+        }
+      }
+      cuts.push(cut);
+    }
+    const manifest = { schema: DELIVERY_V1, work, target: { group }, cuts, from: { client: pluginClientName() } };
+    validateDeliveryV1(manifest);
+    const path = join(directory, "manifest.json");
+    saveJson(path, manifest);
+    if (project) {
+      saveJson(projectFile, { ...project, id });
+    }
+    if (input.rememberGroup === true) {
+      mkdirSync(dirname(preferenceFile), { recursive: true, mode: 0o700 });
+      saveJson(preferenceFile, { ...preference, group });
+    }
+    return { manifest: path, group, projectId: id };
+  } catch (err) {
+    rmSync(directory, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 function pluginClientName() {
   const plugin = readJson(new URL("../.claude-plugin/plugin.json", import.meta.url)) ??
     readJson(new URL("../../../plugins/hifabu/.claude-plugin/plugin.json", import.meta.url));
@@ -164,18 +286,20 @@ const groupNextSteps = {
 
 async function makerGroupList(connection) {
   const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
-  const info = await ping({ ...connection, details: true });
-  if (!Array.isArray(info.relay?.features) || !info.relay.features.includes("group-snapshot")) return empty("service_outdated");
-  let snapshot;
   try {
-    snapshot = await getGroupSnapshot(connection, { requireRoute: true });
+    const info = await ping({ ...connection, details: true });
+    if (!info.relay?.features?.includes("group-snapshot")) return empty("service_outdated");
+    const snapshot = await getGroupSnapshot(connection, { requireRoute: true });
+    if (!snapshot) return empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
+    const view = projectGroupSnapshot(snapshot);
+    return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
   } catch (err) {
     if (err.status === 404) return empty("service_outdated");
+    if (err.retryable || waitingForSpace(err.code) || err.code === "unauthorized") {
+      return { ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" };
+    }
     throw err;
   }
-  if (!snapshot) return empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
-  const view = projectGroupSnapshot(snapshot);
-  return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
 }
 
 function fileUploadState(directory) {
@@ -194,26 +318,22 @@ function fileUploadState(directory) {
     const name = `${id}.json`;
     if (!queueFilename.test(name)) throw new Error("投递号不合法。");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const target = join(directory, name);
-    const temporary = target + "." + randomUUID() + ".tmp";
-    try {
-      writeFileSync(temporary, JSON.stringify(record), { mode: 0o600, flag: "wx" });
-      renameSync(temporary, target);
-    } finally {
-      rmSync(temporary, { force: true });
-    }
+    saveJson(join(directory, name), record);
   }
 
   return {
     jobs: () => records().flatMap(({ job }) => job ? [job] : []).sort((a, b) => a.createdAt - b.createdAt),
     failures: () => records().flatMap(({ failure }) => failure ? [failure] : []),
+    notices: () => records().flatMap(({ receipt }) => receipt && Date.now() - receipt.updatedAt < RETENTION_MS ? [receipt] : []),
     putJob(job) {
-      save(job.id, { job });
+      const event = job.errorCode && { type: "delivery.upload_queued", at: job.updatedAt, error_code: job.errorCode };
+      save(job.id, { job, ...(event ? { event } : {}) });
     },
-    finishJob(id, failure, since) {
-      if (!failure) return rmSync(join(directory, id + ".json"), { force: true });
-      save(id, { failure, event: { type: "delivery.upload_failed", at: failure.updatedAt, error_code: failure.errorCode } });
-      const history = this.failures().sort((a, b) => b.updatedAt - a.updatedAt);
+    finishJob(id, failure, since, receipt) {
+      if (failure) save(id, { failure, event: { type: "delivery.upload_failed", at: failure.updatedAt, error_code: failure.errorCode } });
+      else if (receipt) save(id, { receipt });
+      else rmSync(join(directory, id + ".json"), { force: true });
+      const history = records().flatMap((row) => [row.failure ?? row.receipt].filter(Boolean)).sort((a, b) => b.updatedAt - a.updatedAt);
       for (const [i, row] of history.entries()) {
         const name = row.id + ".json";
         if (queueFilename.test(name) && (i >= 20 || row.updatedAt < since)) rmSync(join(directory, name), { force: true });
@@ -243,39 +363,123 @@ function makerUploadQueue(state, lockPath) {
   };
 }
 
-async function uploadJob(job, cfg, { state, signal, checkOwnership, progress }) {
+function changeJobGroup(job, group) {
+  const manifest = isVersionedDelivery(job.manifest)
+    ? { ...job.manifest, target: { ...job.manifest.target, group } } : job.manifest;
+  const notice = `发布机上没有「${job.group}」，这次交到「${group}」。`;
+  return { ...job, group, manifest, notice, retryAt: 0, hold: null, errorCode: null, reason: null, groupOptions: null };
+}
+
+function rememberReplacement(dataDir, job, group) {
+  const id = job.manifest?.work?.key?.split("/")[0];
+  if (!projectIdPattern.test(id ?? "")) return;
+  const path = projectPreference(dataDir, id);
+  const preference = readJson(path);
+  if (preference?.group === job.group) saveJson(path, { ...preference, group });
+}
+
+async function retargetDelivery(dataDir, state, queue, cfg, { id, group }) {
+  const missing = () => Object.assign(new Error("找不到正在等选择账号组的投递。"), { code: "delivery_not_waiting" });
+  if (!queueFilename.test(id + ".json")) throw missing();
+  if (!queue.matching(cfg).some((row) => row.id === id && row.hold === "group")) throw missing();
+  const lock = await acquireLock(join(dataDir, "queue", id + ".retarget"));
+  if (!lock) throw missing();
   try {
-    if (isVersionedDelivery(job.manifest) && !usesCutTargets(job.manifest)) await getDeliveryTargetGroup(cfg, job.group);
+    const job = queue.matching(cfg).find((row) => row.id === id && row.hold === "group");
+    if (!job) throw missing();
+    if (!job.groupOptions.includes(group)) {
+      throw Object.assign(new Error(`请选择发布机上的账号组：${job.groupOptions.join("、")}。`), { code: "group_not_found" });
+    }
+    const changed = changeJobGroup(job, group);
+    rememberReplacement(dataDir, job, group);
+    state.putJob(changed);
+    return { id, group, state: "pending", message: `${changed.notice}原投递会接着传。` };
+  } finally {
+    await lock.release();
+  }
+}
+
+async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, refresh, dataDir }) {
+  const send = async (connection) => {
+    let publisherInfo;
+    if (isVersionedDelivery(job.manifest)) {
+      publisherInfo = await ping({ ...connection, signal, details: true });
+      if (!Array.isArray(publisherInfo.accepts) && publisherInfo.lastPullAt == null && publisherInfo.relay?.features?.includes("group-snapshot")) {
+        throw new RelayError("发布机连上后会自动收下。", { code: "publisher_unavailable", retryable: true });
+      }
+      await getDeliveryTargetGroup({ ...connection, signal }, job.group);
+    }
+    if (job.copyOverlimit) {
+      const info = publisherInfo ?? await ping({ ...connection, signal });
+      if (!info.features?.includes(COPY_OVERLIMIT)) {
+        throw new RelayError("发布机上的 Hifabu 还无法接收超长文案，请先在发布机更新 Hifabu。", { code: "copy_too_long" });
+      }
+    }
     await pushDelivery({
-      ...cfg, id: job.id, group: job.group, manifest: job.manifest, files: job.files, retries: 0, signal,
+      ...connection, id: job.id, group: job.group, manifest: job.manifest, files: job.files, retries: 0, signal, publisherInfo,
       onProgress: ({ deliverySent }) => { progress.sent = deliverySent; },
     });
+  };
+  const isUnauthorized = (err) => err.code === "unauthorized" || err.status === 401;
+  try {
+    const grantMayHaveChanged = job.errorCode === "relay_disabled" || job.errorCode === "quota_exceeded";
+    const connection = grantMayHaveChanged ? (await refresh() ?? cfg) : cfg;
+    try {
+      await send(connection);
+    } catch (err) {
+      if (!isUnauthorized(err)) throw err;
+      const updated = await refresh();
+      if (!updated) throw err;
+      await send(updated);
+    }
     checkOwnership();
-    state.finishJob(job.id);
+    const updatedAt = Date.now();
+    const { id, url, connectionKey, notice } = job;
+    state.finishJob(id, null, updatedAt - RETENTION_MS, notice && { id, url, connectionKey, notice, updatedAt });
   } catch (err) {
     checkOwnership();
     const updatedAt = Date.now();
     const errorCode = err.code ?? "upload_failed";
-    if (err.retryable) {
+    const row = { ...job, updatedAt, sent: progress.sent, errorCode };
+    if (err.code === "group_not_found") {
+      const groupOptions = err.data?.groups ?? [];
+      if (groupOptions.length === 1) {
+        const changed = changeJobGroup(row, groupOptions[0]);
+        if (job.notice) changed.retryAt = updatedAt + 1000;
+        rememberReplacement(dataDir, job, changed.group);
+        state.putJob(changed);
+      } else {
+        const reason = groupOptions.length ? `发布机上没有「${job.group}」。请选择账号组，原投递会接着传。`
+          : `发布机上还没有账号组。建好账号组后，原投递会接着传。`;
+        state.putJob({ ...row, groupOptions, reason, ...(groupOptions.length ? { hold: "group" } : { retryAt: updatedAt + 30_000 }) });
+      }
+      return;
+    }
+    if (isUnauthorized(err)) {
+      state.putJob({ ...row, hold: "login", reason: "请重新登录 Hifabu，已排队的投递会接着传。" });
+      return;
+    }
+    if (err.retryable || waitingForSpace(errorCode)) {
       const attempts = job.attempts + 1;
-      const retryAt = updatedAt + Math.min(30_000, 1000 * 2 ** Math.min(attempts - 1, 5));
-      state.putJob({ ...job, attempts, retryAt, updatedAt, sent: progress.sent, errorCode, reason: err.message });
+      const space = waitingForSpace(errorCode);
+      const retryAt = updatedAt + (space ? 30_000 * 2 ** Math.min(attempts - 1, 5) : Math.min(30_000, 1000 * 2 ** Math.min(attempts - 1, 5)));
+      const reason = space ? SPACE_QUEUE_MESSAGE : errorCode === "unreachable" ? OFFLINE_QUEUE_MESSAGE
+        : errorCode === "publisher_unavailable" ? err.message : "暂时连不上 Hifabu，已排队，会自动接着传。";
+      state.putJob({ ...row, attempts, retryAt, reason });
       return;
     }
     const { id, url, connectionKey, title, group, totalBytes, createdAt, uploadBytesPerSecond } = job;
-    const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "清出中转空间后，再从制作机重新交付。"
-      : errorCode === "relay_disabled" ? "到我的 Hifabu 申请开通传片，再从制作机重新交付。"
-      : errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
-      : errorCode === "group_not_found" ? "选一个存在的账号组，再从制作机重新交付。"
-      : "检查中转连接后，从制作机重新交付。");
+    const nextStep = errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
+      : errorCode === "publisher_outdated" || errorCode === "schema_unsupported" || errorCode === "copy_too_long" ? "先在发布机更新 Hifabu。"
+      : "在 Hifabu 查看这个投递的详情。";
     state.finishJob(id, { id, url, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
       sent: progress.sent, errorCode, reason: err.message, nextStep }, updatedAt - RETENTION_MS);
   }
 }
 
-async function runUploader({ state, queue, lockPath, connection }) {
+async function runUploader({ state, queue, lockPath, connection, refresh, dataDir }) {
   const cfg = connection();
-  if (!cfg || !queue.matching(cfg).length) return;
+  if (!cfg || !queue.matching(cfg).some((row) => !row.hold)) return;
   const lock = await acquireLock(lockPath);
   if (!lock) return;
   const controller = new AbortController();
@@ -284,12 +488,18 @@ async function runUploader({ state, queue, lockPath, connection }) {
     if (!lock.owns() || !current || current.url !== cfg.url || current.accountId !== cfg.accountId) controller.abort();
     controller.signal.throwIfAborted();
   };
-  const secured = { ...cfg, async token() {
+  const secure = (source) => ({ ...source, async token() {
     checkOwnership();
-    const token = await cfg.token();
+    const token = await source.token();
     checkOwnership();
     return token;
-  } };
+  } });
+  let secured = secure(cfg);
+  const renew = async () => {
+    const updated = await refresh();
+    checkOwnership();
+    if (updated?.url === cfg.url && updated.accountId === cfg.accountId) return secured = secure(updated);
+  };
   let progress;
   let sample;
   const timer = setInterval(() => {
@@ -313,7 +523,7 @@ async function runUploader({ state, queue, lockPath, connection }) {
   try {
     for (;;) {
       checkOwnership();
-      const jobs = queue.matching(cfg);
+      const jobs = queue.matching(cfg).filter((row) => !row.hold);
       if (!jobs.length) return true;
       const now = Date.now();
       const job = jobs.find((row) => row.retryAt <= now);
@@ -324,7 +534,7 @@ async function runUploader({ state, queue, lockPath, connection }) {
       progress = { ...job, uploaderPid: process.pid, errorCode: null, updatedAt: now };
       sample = { sent: job.sent, at: now };
       state.putJob(progress);
-      await uploadJob(job, secured, { state, signal: controller.signal, checkOwnership, progress });
+      await uploadJob(job, secured, { state, signal: controller.signal, checkOwnership, progress, refresh: renew, dataDir });
       progress = null;
     }
   } catch (err) {
@@ -370,7 +580,8 @@ function usage() {
 function commandArgs(command, target, flags) {
   const args = {};
   if (command.name === "work.push" && target) args.manifest = resolve(target);
-  if (command.name === "delivery.show" && target) args.id = target;
+  if (["delivery.show", "delivery.retarget"].includes(command.name) && target) args.id = target;
+  if (command.name === "project.prepare" && target) args.recipe = target;
   if (command.name === "scan" && target) args.root = resolve(target);
   if (target && !Object.keys(args).length) throw new Error(command.cli.usage);
   for (const [flag, value] of Object.entries(flags)) {
@@ -400,12 +611,18 @@ function printHuman(name, data) {
     }
   } else if (name === "work.push") {
     console.log(formatWorkPush(data).join("\n"));
+  } else if (name === "project.prepare") {
+    console.log(data.manifest);
+  } else if (name === "delivery.retarget") {
+    console.log(data.message);
   } else {
     if (data.warning) console.log(data.warning);
     const rows = data.deliveries ?? [data];
     if (!rows.length) console.log("还没有投递");
     for (const row of rows) {
       for (const line of formatDelivery(row, { showCuts: name === "delivery.show" })) console.log(line);
+      if (row.notice) console.log(row.notice);
+      if (row.groupOptions?.length) console.log(row.groupOptions.join("、"));
       if (row.nextStep) console.log(`下一步：${row.nextStep}`);
     }
   }
@@ -430,10 +647,10 @@ try {
     const cfg = cloud.relayConnection();
     if (!cfg) throw Object.assign(new Error("这台电脑还没登录 Hifabu。"), { code: "cloud_login_required", hint: "hifabu cloud login" });
     if (cfg.role !== "maker" || !cfg.url) {
-      throw Object.assign(new Error("这台机器没有制作机的传片连接。请核对 Hifabu 机器角色和中转地址。"), { code: "maker_relay_unavailable" });
+      throw Object.assign(new Error("这台电脑暂时无法传片，请核对 Hifabu 登录状态。"), { code: "maker_relay_unavailable" });
     }
     if (offline && !isLoopback(new URL(cfg.url))) {
-      throw Object.assign(new Error("离线模式只能连接本机中转。"), { code: "offline_mode" });
+      throw Object.assign(new Error("离线模式只能连接本机的 Hifabu。"), { code: "offline_mode" });
     }
     return cfg;
   };
@@ -444,12 +661,12 @@ try {
   const state = fileUploadState(join(dataDir, "queue"));
   const uploadQueue = makerUploadQueue(state, lockPath);
   async function kickUploader() {
-    if (!state.jobs().length) return;
+    if (!state.jobs().some((row) => !row.hold)) return;
     const { live, pid } = readLock(lockPath);
     if (live && pid) return;
     await cloud.prepareEnvironmentCredential();
     const cfg = connection();
-    if (!cfg || !uploadQueue.matching(cfg).length) return;
+    if (!cfg || !uploadQueue.matching(cfg).some((row) => !row.hold)) return;
     const child = spawn(process.execPath, [process.argv[1], "_uploader", "--data", dataDir, ...(offline ? ["--offline"] : [])],
       { detached: true, stdio: "ignore" });
     await once(child, "spawn");
@@ -458,7 +675,16 @@ try {
 
   if (pos.length === 1 && pos[0] === "_uploader") {
     const usesEnvironment = await cloud.prepareEnvironmentCredential();
-    const options = { state, queue: uploadQueue, lockPath, connection: () => connection(usesEnvironment ? cloud : makeCloud()) };
+    const refresh = async () => {
+      const fresh = makeCloud();
+      try {
+        const status = await fresh["cloud.status"]();
+        if (status.loggedIn && status.reachable !== false) return connection(fresh);
+      } catch (err) {
+        log(`[upload] ${err.code ?? "cloud_refresh_failed"} 暂时无法更新 Hifabu 登录。`);
+      }
+    };
+    const options = { state, queue: uploadQueue, lockPath, dataDir, refresh, connection: () => connection(usesEnvironment ? cloud : makeCloud()) };
     // Recheck after releasing the lock in case a foreground command saw the
     // live worker while it was finishing and queued another job.
     while (await runUploader(options)) {}
@@ -476,7 +702,7 @@ try {
       if (command.name !== "scan" && !(command.name === "cloud.logout" && process.env.HIFABU_DEVICE_TOKEN !== undefined)) {
         await kickUploader();
       }
-      if (["work.push", "delivery.list", "delivery.show", "group.list"].includes(command.name)) {
+      if (["work.push", "delivery.list", "delivery.show", "delivery.retarget", "group.list"].includes(command.name)) {
         await cloud.prepareEnvironmentCredential();
       }
       const handlers = {
@@ -486,6 +712,8 @@ try {
         }),
         scan: scanProject,
         "group.list": () => makerGroupList(makerConnection()),
+        "project.prepare": (args) => prepareProject(dataDir, args),
+        "delivery.retarget": (args) => retargetDelivery(dataDir, state, uploadQueue, makerConnection(), args),
       };
       let data = await handlers[command.name](args);
       if (command.name === "cloud.login" && data.state === "waiting") {
@@ -500,18 +728,26 @@ try {
           throw Object.assign(new Error(data.message ?? "这次接入没有完成，请重新登录 Hifabu。"), { code });
         }
       }
-      if ((command.name === "work.push" && !data.dryRun) || command.name === "cloud.login") await kickUploader();
+      if (command.name === "cloud.login" && data.loggedIn) {
+        const cfg = connection();
+        if (cfg) for (const row of uploadQueue.matching(cfg).filter(({ hold }) => hold === "login")) {
+          state.putJob({ ...row, hold: null, errorCode: null, reason: null, retryAt: 0 });
+        }
+      }
+      if ((command.name === "work.push" && !data.dryRun) || ["cloud.login", "delivery.retarget"].includes(command.name)) await kickUploader();
       const update = updateCheckCommands.has(command.name) && !data.dryRun
         ? await checkPluginUpdate({ dataDir, offline })
         : undefined;
       if (human) {
         printHuman(command.name, data);
-        if (update) console.log(`Hifabu 插件 ${update.latest} 已发布（当前 ${update.current}）。更新命令：${update.command}`);
+        if (update) console.log(update.message);
       } else out({ ...data, ok: true, ...(update && { update }) });
     }
   }
 } catch (error) {
-  const { code = "error", message, hint } = error;
+  const { code = "error", hint } = error;
+  const message = code === "unauthorized" ? "请重新登录 Hifabu，已排队的投递会接着传。"
+    : code === "unreachable" || code === "cloud_token_expired" ? "暂时连不上 Hifabu。" : error.message;
   if (human) console.error(`出错：${message}${hint ? "\n下一步：" + hint : ""}`);
   else out({ ok: false, error: { code, message, ...(hint ? { hint } : {}) } });
   process.exitCode = 1;

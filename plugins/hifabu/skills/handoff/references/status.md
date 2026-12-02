@@ -13,9 +13,11 @@
 
 以结果的 `message`、进度和回报为准。展示投递号。
 
+有 `notice` 就转述，例如已自动改交到发布机唯一的组。`groupOptions` 非空时，请用户选择并用 `delivery retarget` 续传原投递。需要重新登录时保留投递号，登录后会继续。断网时按返回文案说明电脑重启后的恢复时机。
+
 有 `summary.publishedChanged` 时，原样转述 `message` 里关于已发稿的句子，逐条展示返回的成片、平台、账号、改动字段、处理方式和作品链接（如有）。`how: "manual"` 表示要到对应平台手动编辑。
 
-交付登记的 `problems`、`warnings` 和发布机回报的 `summary.problems`、`summary.warnings` 也要报告。`confirmBlocked` 大于 0 时先转述 `message` 的首句，再说明哪些问题带 `blocksConfirm: true`。遇到 `copy_has_link` 或 `copy_fallback`，按 [copy.md](copy.md) 处理。同一份正文预览时已经确认过，查询进度时沿用该确认。
+交付登记的 `problems`、`warnings` 和发布机回报的 `summary.problems`、`summary.warnings` 也要报告。`confirmBlocked` 大于 0 时先转述 `message` 的首句，再说明哪些问题带 `blocksConfirm: true`。遇到 `copy_has_link` 或 `copy_fallback`，按 [copy.md](copy.md) 处理。
 
 发布机回报 `copy_too_long` 时，用 `overage.actual - overage.limit` 和 `overage.unit` 转述，例如「小红书标题超了 5 字，已经交过去，确认前在发布机上改短」。旧回报没有 `overage` 时转述原因与下一步。
 

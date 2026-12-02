@@ -14,14 +14,14 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 ## 会运行和发送什么
 
-- `handoff` 运行随包附带的 `hifabu` 小程序，读取你指定的项目和账号组，在本机预览。第一次写项目约定、开启 Claude Code 的自动更新时会提示确认。打开自动更新后，Claude Code 会在启动后刷新 Hifabu 市场并更新插件，磁盘上的版本可能随之变化。可以在 `/plugin` 中关闭。
+- `handoff` 运行随包附带的 `hifabu` 小程序。第一次交付时一起确认怎么找素材和交到哪个账号组。小程序保存约定、暂存素材并在本机预览。打开自动更新后，Claude Code 会自动更新插件。未开启时，Claude 会在交付完成后询问并在你同意后执行更新。
 - 浏览器授权和投递使用 hifabu.com；实际上传使用 Hifabu 账号提供的传片地址。登记后，后台进程把选中的成片、封面和发布文案连同交付清单发往你的 Hifabu，直到发布机来取。它可在 Claude Code 退出后继续，上传完成后退出。不注册开机启动服务。项目约定、账号组偏好和本机素材路径留在本地。
 - 启动器先找系统 Node.js ≥ 22.13，其次找插件数据目录的 Node。两处均不可用时，你同意后才调用 `hifabu-runtime` 从 nodejs.org 下载固定版本，校验 SHA-256 后安装在插件数据目录下。
 
 ## 本机数据与卸载
 
 - 项目只保存一份 `.hifabu/project.json`，可提交并随工作树移动。约定可记录素材定位规则、稳定标识，以及各版成片的语言和平台。
-- 插件数据默认在 `~/.claude/plugins/data/` 下本插件的目录，由 Claude Code 提供路径，跨升级保留。目录含设备记录、项目账号组选择、自动更新处理状态、上传队列、暂存素材和可能安装的 Node 运行时。
+- 插件数据默认在 `~/.claude/plugins/data/` 下本插件的目录，由 Claude Code 提供路径，跨升级保留。目录含设备记录、项目账号组选择、上传队列、暂存素材和可能安装的 Node 运行时。
 - 刷新凭据优先存在 macOS 钥匙串（服务名 `hifabu`）或 Linux Secret Service。系统存储锁着或写入失败时，登录自动改存插件数据目录内权限为 600 的 `device.json`。`cloud status` 显示凭据位置。机器令牌只在小程序内存中。
 - 脚本可用环境变量 `HIFABU_DEVICE_TOKEN` 提供设备刷新凭据，跳过本地凭据读写。此时 `cloud logout` 返回错误并提示从环境移除变量，设备须在「我的 Hifabu」移除才能彻底作废。
 - 卸载前在 Claude Code 里说「退出 Hifabu」，或用插件小程序的 `hifabu --data <插件数据目录> cloud logout`。这会清理本机凭据并请求 Hifabu 注销此设备。离线时可稍后到「我的 Hifabu」移除设备。

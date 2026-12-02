@@ -2,10 +2,11 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { COPY_OVERLIMIT, DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
-import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
+import { selectCovers } from "./cover-selection.mjs";
+import { readCoverDimensions } from "./cover-dimensions.mjs";
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
@@ -65,25 +66,34 @@ export async function getDeliveryTargetGroup(cfg, group) {
 
 const noPublishedPreview = {
   publishedChangedPreview: null,
-  publishedChangedPreviewNote: "找不到上次交付记录，没法预告已发出的改动，以正式回报为准。",
+  publishedChangedPreviewNote: null,
 };
 
+const publishedState = (state) => state === "published" || state === "published_limited";
+const hasPublished = (summary) => summary?.kept?.some(({ state }) => publishedState(state)) ||
+  summary?.cuts?.some((cut) => cut.kept?.some(({ state }) => publishedState(state)));
+
 async function previewPublishedChanges(cfg, workKey, manifest, checked, previewCuts) {
+  let missing = noPublishedPreview;
   try {
     const { deliveries } = await listDeliveryStatus(cfg);
     // The maker list is newest first by delivery time, including pending deliveries.
-    const previous = deliveries.find((row) => row.state === "ingested" && row.manifest?.work?.key === workKey);
+    const history = deliveries.filter((row) => row.state === "ingested" && row.manifest?.work?.key === workKey);
+    if (history.some(({ summary }) => hasPublished(summary))) {
+      missing = { ...noPublishedPreview, publishedChangedPreviewNote: "找不到上次交付记录，以正式回报为准。" };
+    }
+    const [previous] = history;
     if (!previous) return noPublishedPreview;
     const { manifest: prior, summary, state } = await getDeliveryStatus({ ...cfg, id: previous.id });
     if (state !== "ingested" || prior?.work?.key !== workKey ||
         !(Array.isArray(summary?.kept) || summary?.cuts?.some((cut) => Array.isArray(cut.kept)))) {
-      return noPublishedPreview;
+      return missing;
     }
     const oldPlan = checkWorkPlan(deliveryWorkPlan(prior, (file) => file.name), { deliveryV1: true, onCopyViolation() {} });
     const oldCuts = new Map(oldPlan.plan.map((cut, i) => [cut.title, { ...cut, files: prior.cuts[i] }]));
     const published = new Map();
     const add = (cut, { platform, state }) => {
-      if (!["published", "published_limited"].includes(state)) return;
+      if (!publishedState(state)) return;
       if (!published.has(cut)) published.set(cut, new Set());
       published.get(cut).add(platform);
     };
@@ -121,14 +131,56 @@ async function previewPublishedChanges(cfg, workKey, manifest, checked, previewC
     }
     return {
       publishedChangedPreview: changes,
-      publishedChangedPreviewNote: "发布机上手动标记过「我已在平台上改好」，或从别的制作机交过，都可能影响预告。以正式回报的已发稿改动为准。",
+      publishedChangedPreviewNote: changes.length ? "以正式回报为准。" : null,
     };
   } catch {
-    return noPublishedPreview;
+    return missing;
   }
 }
 
+function alignDeliveryCovers(cuts, pathOf) {
+  const warnings = [];
+  for (const cut of cuts) {
+    if (!cut.covers) continue;
+    const assigned = {};
+    const mismatched = [];
+    for (const [slot, file] of Object.entries(cut.covers)) {
+      const size = readCoverDimensions(pathOf(file.name));
+      const matches = (ratio) => {
+        if (!size) return false;
+        const [w, h] = ratio.split(":").map(Number);
+        return Math.abs(size.width * h - size.height * w) * 100 <= 2 * size.height * w;
+      };
+      if (matches(slot)) assigned[slot] = file;
+      else mismatched.push({ file, ratio: COVER_RATIOS.find(matches), size });
+    }
+    for (const { file, ratio, size } of mismatched) {
+      const actual = ratio ?? (size && `${size.width}×${size.height}`);
+      let used;
+      if (ratio && !assigned[ratio]) {
+        assigned[ratio] = file;
+        used = `按 ${ratio} 用了`;
+      } else if (!cut.cover) {
+        cut.cover = file;
+        used = "按通用封面用了";
+      } else {
+        used = "已有对应比例或通用封面，保留原来的封面";
+      }
+      warnings.push({ code: "cover_ratio_adjusted", message: `${file.name}${actual ? ` 实际是 ${actual}` : " 读不到宽高"}，${used}。` });
+    }
+    if (Object.keys(assigned).length) cut.covers = assigned;
+    else delete cut.covers;
+  }
+  return warnings;
+}
+
+export const OFFLINE_QUEUE_MESSAGE = "已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。";
+export const SPACE_QUEUE_MESSAGE = "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。";
+export const waitingForSpace = (code) => ["disk_low", "quota_exceeded", "relay_disabled"].includes(code);
+
 const describeOverage = ({ platform, label, actual, limit, unit }) => `${copyLabel(platform)}${label}超了 ${actual - limit} ${unit}`;
+const describeWarning = (warning) => warning.code === "copy_fallback" && warning.fields?.includes("body")
+  ? `${copyLabel(warning.platform)}沿用了通用正文。` : warning.message;
 
 export function formatWorkPush(data) {
   // A full CLI can still be talking to an older running daemon.
@@ -142,7 +194,7 @@ export function formatWorkPush(data) {
     for (const cut of data.cuts ?? []) {
       if (cut.platforms) lines.push(`  ${cut.title}（${cut.language}） → ${cut.platforms.join("、") || "无平台"}`);
     }
-    for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在中转" : "需上传"}`);
+    for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在 Hifabu" : "需上传"}`);
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
   } else if (data.warning) lines.push(data.warning.message);
   for (const { cut, reason, nextStep, blocksConfirm } of data.problems ?? []) {
@@ -150,7 +202,7 @@ export function formatWorkPush(data) {
   }
   for (const warning of data.warnings ?? []) {
     if (warning.blocksConfirm) continue; // Older daemons duplicate login notices in problems.
-    lines.push(warning.cut ? `  ${warning.cut}：${warning.message}` : warning.message);
+    lines.push(warning.cut ? `  ${warning.cut}：${describeWarning(warning)}` : describeWarning(warning));
   }
   for (const { cut, platform, fields, basis } of data.publishedChangedPreview ?? []) {
     lines.push(`  ${cut} · ${copyLabel(platform)} · ${fields.map(copyFieldLabel).join("、")} · 手动编辑（${basis}）`);
@@ -181,7 +233,7 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
       lines.push("    这支要发的平台都已经确认或发出了");
     }
   }
-  for (const warning of summary?.warnings ?? []) lines.push(`  ${warning.cut}：${warning.message}`);
+  for (const warning of summary?.warnings ?? []) lines.push(`  ${warning.cut}：${describeWarning(warning)}`);
   for (const { account, reason, overage } of summary?.problems ?? []) {
     if (overage) lines.push(`  ${describeOverage(overage)}，已经交过去，确认前在发布机上改短`);
     else if (showCuts) lines.push(`  ${account ? account + " · " : ""}${reason}`);
@@ -216,7 +268,7 @@ async function estimateTransfer(cfg, files, details) {
     return { file: { name, size, upload }, bytes: upload ? size - partial : 0, error };
   }));
   const error = estimates.find((estimate) => estimate.error)?.error;
-  const warning = error && { code: error.code, message: `未能核对中转已有文件，未确认的文件按需要上传估算：${error.message}` };
+  const warning = error && { code: error.code, message: "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。" };
   const totalBytes = files.reduce((n, { size }) => n + size, 0);
   const bytes = estimates.reduce((n, estimate) => n + estimate.bytes, 0);
   const speeds = { ...BASELINE_TRANSFER };
@@ -237,6 +289,12 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
   const uploading = new Map();
   const sameMaker = (row, cfg) => row.url === cfg.url && (row.connectionKey ? row.connectionKey === relayConnectionKey(cfg) : !cfg.accountId);
   const makerFailures = (cfg) => state.failures().filter((row) => sameMaker(row, cfg) && Date.now() - row.updatedAt < RETENTION_MS);
+  const withNotice = (view, notices) => {
+    const notice = notices.get(view.id);
+    const message = uploadQueue?.background && view.state === "waiting" ? view.message.replace(/^已到中转/, "已交到 Hifabu") : view.message;
+    return { ...view, message, ...(notice ? { notice } : {}) };
+  };
+  const makerNotices = (cfg) => new Map((state.notices?.() ?? []).filter((row) => sameMaker(row, cfg)).map(({ id, notice }) => [id, notice]));
   const localStatus = (row, lastPullAt = null) => {
     const elapsed = (Date.now() - row.createdAt) / 1000;
     const speed = !row.uploaderPid && elapsed >= 1 && row.sent ? row.sent / elapsed : row.uploadBytesPerSecond;
@@ -247,16 +305,19 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
     if (state === "queued") {
       const { errorCode, reason, retryAt } = row;
       let message = "已登记，等后台上传。";
-      if (uploadQueue?.flush) message = "已排队，下次交付时会接着传。";
+      if (uploadQueue?.background && (row.hold || waitingForSpace(errorCode) || ["unreachable", "group_not_found", "publisher_unavailable"].includes(errorCode))) {
+        message = reason ?? message;
+      } else if (uploadQueue?.flush) message = "已排队，下次交付时会接着传。";
       else if (errorCode === "unreachable") message = "中转连不上，已经排队。网通了会自动接着传，不用再说一遍。";
       else if (errorCode) message = "上传中断，已经排队。后台会自动接着传。";
-      return { ...view, label: "排队中", message, ...(errorCode ? { errorCode, reason, retryAt } : {}) };
+      return { ...view, label: "排队中", message, ...(errorCode ? { errorCode, reason, retryAt } : {}),
+        ...(row.groupOptions ? { groupOptions: row.groupOptions } : {}), ...(row.notice ? { notice: row.notice } : {}) };
     }
     if (state === "failed") {
       const { errorCode, reason, nextStep } = row;
       return { ...view, label: "没交成", errorCode, reason, nextStep, message: `没交成：${reason}` };
     }
-    return { ...view, label: "正在传",
+    return { ...view, label: "正在传", ...(row.notice ? { notice: row.notice } : {}),
       message: `正在传 ${title}：${formatBytes(progress.bytes)} / ${formatBytes(totalBytes)}，还要约 ${formatDuration(progress.etaSeconds)}。` };
   };
 
@@ -277,6 +338,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       if (deliveryV1 && group != null && group.trim() !== groupName) fail("指定的账号组和清单里的目标组不一致。", "让 --group 和清单的 target.group 一致。");
       const baseDir = dirname(resolvePath(manifest));
       const rel = (p) => (typeof p === "string" && p ? resolvePath(baseDir, p) : p);
+      const declaredFiles = deliveryV1 ? deliveryFiles(raw) : [];
+      const coverWarnings = deliveryV1 ? alignDeliveryCovers(raw.cuts, rel) : [];
       const legacyCuts = () => (Array.isArray(raw?.cuts) ? raw.cuts : []).map((c) => ({
         ...c,
         ...(c?.cover ? { cover: rel(c.cover) } : {}),
@@ -294,24 +357,24 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const covers = [...new Set(cuts.flatMap((c) => [c.cover, ...(deliveryV1 ? Object.values(c.covers ?? {}) : []), ...c.versions.map((v) => v.cover)]).filter(Boolean))];
       const missingCovers = covers.filter((a) => !existsSync(a) || !statSync(a).isFile());
       if (missingCovers.length) fail(`找不到封面图片：${missingCovers.join("、")}（路径相对清单所在目录）`);
-      if (deliveryV1) checkCoverRatios(cuts);
       const assets = [...new Set(cuts.flatMap((c) => c.versions.map((v) => v.asset)))];
       const missing = assets.filter((a) => !existsSync(a));
       if (missing.length) fail(`找不到成片：${missing.join("、")}（路径相对清单所在目录）`);
       const nonFiles = assets.filter((a) => !statSync(a).isFile());
-      if (nonFiles.length) fail(`中转目前只支持视频文件，不支持图片目录：${nonFiles.join("、")}`);
+      if (nonFiles.length) fail(`Hifabu 目前只支持视频文件，不支持图片目录：${nonFiles.join("、")}`);
 
       const files = [];
       const bySha = new Map();
-      for (const path of new Set([...assets, ...covers])) {
-        const size = statSync(path).size;
+      const usedPaths = new Set([...assets, ...covers]);
+      for (const path of new Set([...usedPaths, ...declaredFiles.map(({ name }) => rel(name))])) {
+        const size = statSync(path, { throwIfNoEntry: false })?.size;
         if (!size) fail(`文件是空的：${path}，补好后再交付`);
         const sha256 = await hashFile(path);
-        files.push({ path, sha256, size, name: basename(path) });
+        if (usedPaths.has(path)) files.push({ path, sha256, size, name: basename(path) });
         bySha.set(path, { sha256, size });
       }
       if (deliveryV1) {
-        for (const file of deliveryFiles(raw)) {
+        for (const file of declaredFiles) {
           const actual = bySha.get(rel(file.name));
           if (actual.sha256 !== file.sha256.toLowerCase() || actual.size !== file.size) {
             throw Object.assign(new Error("素材「" + file.name + "」和清单里的 SHA-256 或大小不一致，请重新生成清单。"), { code: "hash_mismatch" });
@@ -322,35 +385,54 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const warnings = [];
       const explicit = usesCutTargets(raw);
       const multiCover = usesCutCovers(raw);
-      // Preserve the old snapshot lookup for ordinary v1 deliveries.
-      let target = deliveryV1 && !explicit && !multiCover && (dryRun || !uploadQueue?.background)
-        ? await getDeliveryTargetGroup(cfg, groupName).catch((err) => {
-          if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
-          throw err;
-        }) : undefined;
-      // Background registration should stay responsive when the relay is slow.
-      const probe = { ...cfg, signal: !explicit && !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
+      const canDefer = (err) => uploadQueue?.background && (err.retryable || waitingForSpace(err.code) ||
+        err.code === "group_not_found" || err.code === "unauthorized");
+      const probe = { ...cfg, signal: !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
+      const defer = (err) => {
+        if (!canDefer(err)) throw err;
+        const groups = err.data?.groups ?? [];
+        const message = waitingForSpace(err.code) ? SPACE_QUEUE_MESSAGE
+          : err.code === "group_not_found" && groups.length === 1 ? `发布机上只有「${groups[0]}」，Hifabu 会改交到这个组。`
+          : err.code === "group_not_found" ? "Hifabu 会核对账号组并接着传。" : "发布机连上后会自动收下。";
+        warnings.push({ code: err.code, message });
+        return null;
+      };
       const details = await ping({ ...probe, details: true }).catch((err) => {
+        if (canDefer(err)) return defer(err);
         if (explicit || multiCover || (dryRun && !err.retryable)) throw err;
-        warnings.push({ code: err.code, message: `${err.message}。按所有文件都需要上传估算。` });
+        warnings.push({ code: err.code, message: "暂时连不上 Hifabu，按所有文件都需要上传估算。" });
         return null;
       });
+      const waitingForPublisher = uploadQueue?.background && deliveryV1 && details &&
+        !Array.isArray(details.accepts) && details.lastPullAt == null && details.relay?.features?.includes("group-snapshot");
+      if (waitingForPublisher) warnings.push({ code: "group_snapshot_unavailable", message: "发布机连上后会自动收下。" });
+      let target;
+      if (deliveryV1 && details && !waitingForPublisher) {
+        if (multiCover && !explicit) checkDeliveryFeatures(raw, details);
+        target = await (explicit ? checkCutTargets(probe, raw, details)
+          : uploadQueue?.background ? getGroupSnapshot(probe).then((snapshot) => deliveryTargetGroup(snapshot, groupName))
+          : getDeliveryTargetGroup(probe, groupName)).catch((err) => {
+            if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
+            return defer(err);
+          });
+        if (!target && uploadQueue?.background && !warnings.length) {
+          warnings.push({ code: "group_snapshot_unavailable", message: "发布机连上后会自动收下。" });
+        }
+      }
       const acceptsOverlimit = Array.isArray(details?.features) && details.features.includes(COPY_OVERLIMIT);
+      const deferredCopyCheck = (!details && uploadQueue?.background) || waitingForPublisher;
       let copyRefusal;
-      if (!acceptsOverlimit && explicitOverages.length) {
+      if (!acceptsOverlimit && !deferredCopyCheck && explicitOverages.length) {
         const notes = explicitOverages.map(({ cut, overages }) => `「${cut}」${overages.map(describeOverage).join("、")}`);
         copyRefusal = `不能交：${notes.join("；")}。请在制作机上改短后再交。`;
         if (!dryRun) throw Object.assign(new Error(copyRefusal), { code: "copy_too_long" });
         for (const { overages, ...violation } of explicitOverages) addRejection(violation);
       }
-      if (explicit) target = await checkCutTargets(cfg, raw, details);
-      else if (multiCover) {
-        checkDeliveryFeatures(raw, details);
-        target = await getDeliveryTargetGroup(cfg, groupName);
+      if (deliveryV1 && details && !waitingForPublisher && (explicit || multiCover || dryRun || (uploadQueue && !uploadQueue.background))) {
+        assertPublisherAccepts(details, raw.schema);
       }
-      if (deliveryV1 && details && (explicit || multiCover || dryRun || (uploadQueue && !uploadQueue.background))) assertPublisherAccepts(details, raw.schema);
       // 旧清单和后台交付也尽量用快照判去向，预检本身不阻断已有的交付路径。
-      const copyTarget = target ?? (details && (!deliveryV1 || (!explicit && !dryRun && uploadQueue?.background))
+      const copyTarget = target ?? (details && !deliveryV1
         ? await getDeliveryTargetGroup(probe, groupName).catch(() => null)
         : null);
       const targetPlatforms = target ? [...new Set(target.accounts.map(({ platform }) => platform))] : undefined;
@@ -378,7 +460,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           }
         }
         const platforms = deliveryPlatforms ?? targetPlatforms;
-        if (dryRun && !acceptsOverlimit) {
+        if (dryRun && !acceptsOverlimit && !deferredCopyCheck) {
           for (const platform of platforms ?? Object.keys(COPY_LIMITS)) {
             const copy = copyFor(entries, platform);
             const bad = copyViolations(platform, { ...copy, title: copy.title ?? cut.title });
@@ -396,7 +478,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const confirmBlocked = problems.filter(({ blocksConfirm }) => blocksConfirm).length;
       const advisory = confirmBlockMessage(confirmBlocked);
       const copyNotes = { confirmBlocked, ...(problems.length ? { problems } : {}) };
-      const deliveryNotes = { ...copyNotes, ...(copyWarnings.length ? { warnings: copyWarnings } : {}) };
+      const notices = [...coverWarnings, ...copyWarnings];
+      const deliveryNotes = { ...copyNotes, ...(notices.length ? { warnings: notices } : {}) };
       const [{ result, transfer, warning: transferWarning }, historyPreview] = await Promise.all([
         estimateTransfer(probe, unique, details),
         dryRun && deliveryV1 ? previewPublishedChanges(cfg, raw.work.key, raw, checked, previewCuts) : noPublishedPreview,
@@ -404,15 +487,17 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       if (transferWarning) warnings.push(transferWarning);
       if (dryRun) {
         const { freeBytes = null, minFreeBytes = MIN_FREE_BYTES } = details ?? {};
-        if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: "中转未回报剩余空间，请更新中转后再检查。" });
+        if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: "暂时查不到 Hifabu 的剩余传片空间。" });
         if (freeBytes != null && freeBytes - result.bytes < minFreeBytes) {
           const gb = (n) => `${(n / 1024 ** 3).toFixed(1)}GB`;
-          warnings.push({ code: "disk_low", message: `中转空间不够：剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。先清理中转，或等已交到发布机的旧投递满 7 天自动清理。` });
+          const message = uploadQueue?.background ? "Hifabu 传片空间暂时满了，交付会先排队。"
+            : `中转空间不够：剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。先清理中转，或等已交到发布机的旧投递满 7 天自动清理。`;
+          warnings.push({ code: "disk_low", message });
         }
         return {
           dryRun: true, group: groupName, title: checked.t, ...result, transfer,
           freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected,
-          ...copyNotes, warnings: [...warnings, ...copyWarnings], ...historyPreview, ...((copyRefusal || advisory) ? { message: copyRefusal ?? advisory } : {}),
+          ...copyNotes, warnings: [...warnings, ...notices], ...historyPreview, ...((copyRefusal || advisory) ? { message: copyRefusal ?? advisory } : {}),
           ...(deliveryV1 ? { cuts: previewCuts } : {}),
         };
       }
@@ -433,13 +518,19 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         ...(warnings.length ? { warning: warnings[0] } : {}),
       });
       if (uploadQueue) {
-        const job = uploadQueue.register({ ...upload, manifest: wire, files: unique });
+        const job = uploadQueue.register({ ...upload, manifest: wire, files: unique,
+          ...(deferredCopyCheck && explicitOverages.length ? { copyOverlimit: true } : {}) });
         const sent = await uploadQueue.flush?.(cfg, job.id);
         if (sent?.delivery) return submitted(sent.delivery);
         if (sent?.failure && !sent.failure.retryable) throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
-        const message = uploadQueue.flush
+        const message = warnings.some(({ code }) => code === "unreachable") && uploadQueue.background
+          ? `${OFFLINE_QUEUE_MESSAGE}发布机连上后会自动收下。投递 ${job.id}。`
+          : warnings.some(({ code }) => waitingForSpace(code)) && uploadQueue.background
+          ? `${SPACE_QUEUE_MESSAGE}投递 ${job.id}。`
+          : uploadQueue.flush
           ? `已排队，投递 ${job.id}。下次交付会继续${needsUpload ? "上传" : "提交清单"}。`
-          : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。`;
+          : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。` +
+            (warnings.some(({ code }) => code === "group_snapshot_unavailable") ? "发布机连上后会自动收下。" : "");
         const warning = warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
         return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes, message: advisory + message, ...(warning ? { warning } : {}) };
       }
@@ -470,11 +561,12 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const active = uploadQueue ? uploadQueue.list(cfg) : [...uploading.values()].filter((row) => sameMaker(row, cfg));
       const local = active.concat(makerFailures(cfg));
       const result = await listDeliveryStatus(cfg).catch((err) => {
-        if (!local.length || (!err.retryable && err.code !== "relay_disabled")) throw err;
-        return { deliveries: [], warning: err.message };
+        if (!local.length || (!err.retryable && !waitingForSpace(err.code) && err.code !== "unauthorized")) throw err;
+        return { deliveries: [], warning: local.some((row) => row.hold === "login") ? undefined : "暂时无法查询 Hifabu 上的其他投递。" };
       });
       const { lastPullAt = null, downloadBytesPerSecond, warning } = result;
-      const deliveries = result.deliveries.map((row) => remoteDeliveryStatus(row, { lastPullAt, downloadBytesPerSecond }));
+      const notices = makerNotices(cfg);
+      const deliveries = result.deliveries.map((row) => withNotice(remoteDeliveryStatus(row, { lastPullAt, downloadBytesPerSecond }), notices));
       const remoteIds = new Set(deliveries.map((row) => row.id));
       for (const row of local) if (!remoteIds.has(row.id)) deliveries.push(localStatus(row, lastPullAt));
       deliveries.sort((a, b) => b.createdAt - a.createdAt);
@@ -488,7 +580,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       if (active && sameMaker(active, cfg)) return localStatus(active);
       try {
         const cloud = await getDeliveryStatus({ ...cfg, id });
-        return remoteDeliveryStatus(cloud, cloud);
+        return withNotice(remoteDeliveryStatus(cloud, cloud), makerNotices(cfg));
       } catch (err) {
         const failed = makerFailures(cfg).find((row) => row.id === id);
         if (failed && (err.status === 404 || err.retryable || err.code === "relay_disabled")) return localStatus(failed);

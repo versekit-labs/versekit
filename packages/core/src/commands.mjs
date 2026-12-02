@@ -1158,6 +1158,32 @@ export const MAKER_COMMANDS = [
     card: null,
     audit: "never",
   },
+  {
+    name: "project.prepare",
+    roles: ["maker"],
+    summary: "按已确认的项目约定暂存素材、生成交付清单并记住账号组",
+    permission: "local",
+    remote: false,
+    localOnly: true,
+    args: { recipe: "string" },
+    http: null,
+    cli: { usage: "hifabu project prepare '<项目与素材 JSON>'" },
+    card: null,
+    audit: "never",
+  },
+  {
+    name: "delivery.retarget",
+    roles: ["maker"],
+    summary: "为等选择账号组的原投递换组并续传",
+    permission: "local",
+    remote: false,
+    localOnly: true,
+    args: { id: "string", group: "string" },
+    http: null,
+    cli: { usage: "hifabu delivery retarget <投递号> --group <账号组>" },
+    card: null,
+    audit: "never",
+  },
 ];
 
 // 云端命令只挂在 Hifabu 账号服务，供它的 CLI 和 HTTP 投影使用。

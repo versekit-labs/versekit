@@ -6,24 +6,25 @@
 
 | 信号 | 处理 |
 | --- | --- |
-| `runtime_required`、`cloud_login_required`、`relay_disabled` | 读 [setup.md](setup.md)。未开通时告诉用户开通后接着交，保留本次选择。 |
+| `runtime_required`、`cloud_login_required` | 读 [setup.md](setup.md)，恢复后继续当前请求。 |
 | `schema_unsupported` | 暂停交付。请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
-| `group_not_found` | 停在预览或现有失败投递。按原样说组名并列可用组。 |
+| `group_not_found` | 预览给出这条警告时照常登记，只有一个可用组时后台自动改交并给出 `notice`。投递返回 `groupOptions` 时，请用户从这些组里选，用 `delivery retarget <投递号> --group <所选组>` 接着传同一个投递。 |
 | `no_publisher`、`no_groups` | 账号组列表会给出 `nextStep`，按 [project-setup.md](project-setup.md) 处理。 |
 | `publisher_outdated` | 暂停此次使用多封面或成片级语言、平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `service_outdated` | 暂停交付，说明 Hifabu 服务端还没更新完，请用户稍后再试。 |
 | `platform_not_in_group` | 停在预览，说明哪支成片缺哪个平台、组里现有哪些平台。由用户确认新的去向，或在发布机补上账号后重试。 |
 | `account_needs_login` | 转述平台和账号显示名，再说明「稿子会照常生成，发布前请先在发布机重新登录」。 |
-| `disk_low`、`quota_exceeded` | 说明可用空间和需要保留的空间（有则给出），请清理后预览。 |
-| `unreachable`、断网 | 已登记的任务由后台自动续传。给出当前进度和投递号。预览只有网络警告、素材校验仍通过时，可以登记，然后说明在排队。 |
+| `disk_low`、`quota_exceeded`、`relay_disabled` | 照常登记。说「Hifabu 传片空间暂时满了，已排队，空出来会自动接着传」。 |
+| `unauthorized` | 已登记的投递先由后台自动恢复登录并重试。只有状态要求重新登录 Hifabu 时才告诉用户，完成登录后同一投递会继续。 |
+| `unreachable`、断网 | 普通和多版交付都照常登记。说「已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。」并带上投递号和进度。 |
 | 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，下载地址为 hifabu.com。 |
 | `hash_mismatch`、`source_unavailable`、`local_path_in_manifest`、`invalid_manifest` | 核对本次暂存文件、哈希和清单，修复后再预览。 |
-| `cover_ratio_mismatch` | 暂停交付。指出成片、清单比例和实际尺寸，核对封面文件后再次预览。 |
+| `cover_ratio_adjusted` | 照常交付，转述归位提示，例如「封面.png 实际是 3:4，按 3:4 用了」。 |
 | `cover_missing_ratio`、`cover_unsupported`、`cover_too_large`、`cover_too_small` | 可以交付。按成片、平台和比例说明提醒及将使用的封面。 |
 | `unknown_field` | 按消息逐一核对字段位置。删去这些字段，或更新插件后重新预览。 |
 | `copy_has_link` | 可以交付。该平台稿到发布机后要先删掉链接才能确认。按 [copy.md](copy.md) 转述命中的原文并建议在交付前修改。 |
 | `copy_too_long` | 发布机支持时可以交付，指出哪支成片的哪个平台、哪个字段超了多少，确认前要在发布机上改短。预览写「不能交」或上传命令返回此错误时，先在制作机改短再交。 |
-| `copy_fallback` | 按 [copy.md](copy.md) 核对回退字段，把回退来的完整正文念给用户确认。 |
+| `copy_fallback` | 正文回退只说「<平台>沿用了通用正文」，继续交付。 |
 | 文案被拒绝 | 带上具体平台和字段，按 [copy.md](copy.md) 改短并先给用户看。 |
 
 预览估计时间较长时一并报告文件大小和 ETA。遇到其他错误时用已返回的人话原因和下一步。

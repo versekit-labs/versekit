@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 
@@ -48,13 +49,24 @@ function marketplaceUrl(offline) {
   return null;
 }
 
+function autoUpdateEnabled() {
+  const config = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  const read = (name) => {
+    try { return JSON.parse(readFileSync(join(config, name), "utf8")); }
+    catch { return null; }
+  };
+  const settings = read("settings.json");
+  const preference = settings?.extraKnownMarketplaces?.hifabu?.autoUpdate ?? settings?.additionalMarketplaces?.hifabu?.autoUpdate;
+  return (preference ?? read("plugins/known_marketplaces.json")?.hifabu?.autoUpdate) === true;
+}
+
 export async function checkPluginUpdate({ dataDir, offline }) {
   let logFile;
   const checkedAt = new Date();
   const day = localDay(checkedAt);
   try {
     const url = marketplaceUrl(offline);
-    if (!url) return;
+    if (!url || autoUpdateEnabled()) return;
     const { version: current } = JSON.parse(readFileSync(pluginManifest, "utf8"));
     const installed = parseVersion(current);
     if (!installed) return;
@@ -76,7 +88,7 @@ export async function checkPluginUpdate({ dataDir, offline }) {
     const published = parseVersion(latest);
     if (name !== "hifabu" || !published) throw new Error("插件市场版本无效。");
     if (localDay(new Date()) === day && isNewer(published, installed)) {
-      return { current, latest, command: updateCommand };
+      return { current, latest, command: updateCommand, message: "Hifabu 插件有新版本，要我现在更新吗？" };
     }
   } catch {
     if (logFile) {

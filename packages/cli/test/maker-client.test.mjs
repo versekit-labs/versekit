@@ -105,8 +105,15 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
   assert.deepEqual(listed, MAKER_COMMANDS.map(({ cli }) => cli.usage));
   assert.deepEqual(
     MAKER_COMMANDS.map(({ name, roles }) => { assert.deepEqual(roles, ["maker"]); return name; }),
-    [...COMMANDS.filter(({ roles }) => roles?.includes("maker")).map(({ name }) => name), "scan"],
+    [...COMMANDS.filter(({ roles }) => roles?.includes("maker")).map(({ name }) => name), "scan", "project.prepare", "delivery.retarget"],
   );
+  for (const name of ["project.prepare", "delivery.retarget"]) {
+    const command = MAKER_COMMANDS.find((entry) => entry.name === name);
+    assert.equal(command.permission, "local");
+    assert.equal(command.remote, false);
+    assert.equal(command.http, null);
+    assert.equal(command.card, null);
+  }
 });
 
 test("ACC-maker-03: publishing-machine versions and unrelated commands leave maker artifacts unchanged", (t) => {
@@ -679,7 +686,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   assert.equal(preview.dryRun, true);
   assert.deepEqual(preview.rejected.map(({ platform }) => platform), ["xiaohongshu"]);
   assert.equal(preview.publishedChangedPreview, null);
-  assert.match(preview.publishedChangedPreviewNote, /找不到上次交付记录.*以正式回报为准/);
+  assert.equal(preview.publishedChangedPreviewNote, null);
   assert.equal(preview.ok, true);
   assert.equal(preview.confirmBlocked, 1);
   assert.deepEqual(preview.problems.map(({ code, field, blocksConfirm }) => ({ code, field, blocksConfirm })),
@@ -726,29 +733,20 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     return { name, size: bytes.length, sha256: hash(bytes) };
   };
 
-  await t.test("ACC-covers-02: both CLIs reject a mislabeled cover before any transport request", async () => {
+  await t.test("ACC-plugin-flow-05: both CLI previews realign a mislabeled cover", async () => {
+    await listDeliveries({ url, token: executor.machineToken, accepts: ["hifabu.delivery/1"],
+      features: ["cut-covers"], groupSnapshot: snapshot });
     const doc = JSON.parse(readFileSync(manifest, "utf8"));
     Object.assign(doc.cuts[0], { title: "中文竖屏", covers: {
-      "16:9": coverFile("mislabeled.png", 1200, 900),
+      "16:9": coverFile("mislabeled.png", 1080, 1440),
     } });
     const path = join(directory, "cover-ratio-check.json");
     writeFileSync(path, JSON.stringify(doc));
-    const requests = [];
-    const capture = (request) => requests.push(request.url);
-    relay.server.on("request", capture);
-    try {
-      for (const flags of [[], ["--dry-run"]]) {
-        const reject = (run) => run("work", "push", path, "--json", ...flags)
-          .then(() => assert.fail("比例错误必须拒绝"), ({ stdout }) => JSON.parse(stdout).error);
-        const results = await Promise.all([reject(runFull), reject(runMaker)]);
-        assert.deepEqual(results[0], results[1]);
-        assert.equal(results[0].code, "cover_ratio_mismatch");
-        assert.match(results[0].message, /中文竖屏.*16:9.*1200×900/);
-      }
-      assert.deepEqual(requests, []);
-    } finally {
-      relay.server.off("request", capture);
-    }
+    const preview = (run) => run("work", "push", path, "--dry-run", "--json").then(({ stdout }) => JSON.parse(stdout));
+    const [fullPreview, makerPreview] = await Promise.all([preview(runFull), preview(runMaker)]);
+    assert.deepEqual(makerPreview, fullPreview);
+    assert.ok(makerPreview.warnings.some(({ code, message }) =>
+      code === "cover_ratio_adjusted" && message === "mislabeled.png 实际是 3:4，按 3:4 用了。"));
   });
 
   await t.test("ACC-covers-09: both CLIs report which cover each platform will use", async () => {
@@ -876,7 +874,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   await eventually(() => JSON.parse(readFileSync(jobFile, "utf8")).job.errorCode === "unreachable");
   const queuedView = JSON.parse((await runMaker("delivery", "show", queued.id)).stdout);
   assert.equal(queuedView.state, "queued");
-  assert.match(queuedView.message, /网通了会自动接着传/);
+  assert.match(queuedView.message, /重启后，下次用 Hifabu 时接着传/);
   await startRelay();
   assert.deepEqual(await eventually(async () => {
     const rows = await pull();
@@ -988,7 +986,8 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.match(human, /^能交，但有 1 条到了发布机也确认不了，先改再交更省事。/);
     assert.doesNotMatch(human, /官网/);
     assert.match(human, /删掉链接后才能确认/);
-    assert.match(human, /通用正文前 30 字/);
+    assert.match(human, /小红书沿用了通用正文/);
+    assert.doesNotMatch(human, /通用正文前 30 字/);
 
     for (const run of [runFull, runMaker]) {
       const submitted = JSON.parse((await run(...args, "--json")).stdout);
@@ -1053,7 +1052,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     const bodyChange = { cut: "中文竖屏", platform: "xiaohongshu", fields: ["body"], how: "manual", basis };
     const changed = await preview();
     assert.deepEqual(changed.publishedChangedPreview, [bodyChange]);
-    assert.match(changed.publishedChangedPreviewNote, /我已在平台上改好.*别的制作机.*以正式回报/);
+    assert.equal(changed.publishedChangedPreviewNote, "以正式回报为准。");
     delete doc.cuts[1].cover;
     assert.deepEqual((await preview()).publishedChangedPreview,
       [bodyChange, { ...bodyChange, cut: "英文横屏", fields: ["cover"] }]);
