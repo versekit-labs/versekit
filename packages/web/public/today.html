@@ -145,12 +145,12 @@
       ? `<button class="btn" type="button" data-open-studio="${esc(p.publishId)}">${studioLabel}</button>${markPublic(p.publishId)}` : "";
     if (resultUnconfirmed(p)) {
       return `<div class="oth edit-todo"><span class="st wait"></span>${thumb}` +
-        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(pfName(p.platform))}：${reviewMessage}</div></div>` +
+        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${pfBadge(p.platform)} ${esc(pfName(p.platform))}：${reviewMessage}</div></div>` +
         `<div class="a">${reviewActions(p)}</div></div>`;
     }
     if (p.pendingEdit || p.publishedLinks?.length) {
       const links = p.publishedLinks ?? [];
-      const account = [p.cutTitle, pfName(p.platform), p.accountName].filter(Boolean).join(" · ");
+      const account = [p.cutTitle ? esc(p.cutTitle) : "", `<span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>`, p.accountName ? esc(p.accountName) : ""].filter(Boolean).join(" · ");
       const edit = p.pendingEdit ? (p.error?.code === "published_copy_changed" ? p.error.message
         : `已发出的和最新文案不一样，请在${pfName(p.platform)}里编辑。`) : "";
       const linkNotes = p.error?.code === "copy_has_link" ? [p.error.message] : links.map((link) => link.message);
@@ -162,16 +162,16 @@
       }).join("");
       const tone = links.length || privateAction ? "bad" : "wait";
       return `<div class="oth edit-todo ${tone}" data-published-todo="${esc(p.publishId)}"><span class="st ${tone}"></span>${thumb}` +
-        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(account)}</div>` +
+        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${account}</div>` +
         messages.map((message) => `<div class="sub${links.length ? " why" : ""}">${esc(message)}</div>`).join("") +
         (privateAction ? `<div class="sub why">${esc(p.error.message)} ${history}</div>` : "") +
         (privateDone ? '<div class="sub" role="status">已标为改好</div>' : "") +
         `</div><div class="a">${privateAction}${actions}</div></div>`;
     }
     if (privateDone) return `<div class="oth"><span class="st done"></span>${thumb}` +
-      `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub" role="status">YouTube：已标为改好</div></div></div>`;
+      `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub" role="status">${pfBadge(p.platform)} ${esc(pfName(p.platform))}：已标为改好</div></div></div>`;
     return `<div class="oth bad"><span class="st bad"></span>${thumb}` +
-      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${p.state === "published_limited" ? "已发出，但" : ""}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
+      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${pfBadge(p.platform, "err")} ${esc(pfName(p.platform))}：${p.state === "published_limited" ? "已发出，但" : ""}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
       `<div class="a">${privateAction}${history}${canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : ""}</div></div>`;
   }
 
@@ -225,7 +225,7 @@
     const doneOnes = [...state.privateDone.values()].filter((p) => !problems.some((row) => row.publishId === p.publishId)).map(problemRow).join("");
     // 要重新扫码的账号（视频号）：登录过期了，提前放进「要处理」，不等到发布失败才知道。
     const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
-      `<div class="bd"><div class="t">${esc(r.text)}</div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
+      `<div class="bd"><div class="t"><span class="pfn">${r.platform ? pfBadge(r.platform, "err") : ""}${esc(r.text)}</span></div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
       `<div class="a"><a class="btn" href="system.html#tab=accounts">去扫码</a></div></div>`).join("");
 
     const results = (data.results ?? []).slice(0, 5).map((r) => {

@@ -28,7 +28,7 @@
 (async function () {
   const VK = window.VK;
   const shell = window.VKShell;
-  const { esc, cover, pfOf, ORDER, pfBadge, when, ratioText, ratioCls } = window.VKPanel({ editing: new Set(), ver: new Map() });
+  const { esc, cover, ORDER, pfBadge, pfName, when, ratioText, ratioCls } = window.VKPanel({ editing: new Set(), ver: new Map() });
 
   const PROBLEM = new Set(["failed", "blocked", "expired"]);
   const PUBLISHED = new Set(["published", "published_limited"]);
@@ -119,7 +119,7 @@
   function quota(day, rows) {
     const here = new Set(rows.map((r) => r.platform));
     return (state.cal?.quota ?? []).filter((q) => q.day === day && here.has(q.platform)).map((q) => {
-      const name = pfOf(q.platform)[1];
+      const name = pfName(q.platform);
       return `<span class="q ${q.over ? "over" : ""}" title="${esc(name)}每天最多 ${q.cap} 条">${esc(name)} ${q.used} / ${q.cap}${q.over ? " 超了" : ""}</span>`;
     }).join("");
   }
@@ -139,8 +139,8 @@
         b.rs.push(r);
       }
       return `<div class="dc ${k < tk ? "past" : ""}" data-day="${WDS[i]} ${md(d)}">${blocks.map((b) => `<div class="blk"><div class="bt" title="${esc(b.title)}${b.cutTitle ? " · " + esc(b.cutTitle) : ""}"><span>${esc(b.title)}</span>${b.cutCount > 1 && b.cutTitle ? `<i>· ${esc(b.cutTitle)}</i>` : ""}</div>${b.rs.map((r) => {
-        const [ch, name, cls] = pfOf(r.platform), time = when(r.at).t;
-        return `<a class="ev ${r.cal}" href="${evHref(r)}" title="${esc(name)} · ${time} · ${esc(r.calLabel)}"><span class="t">${time}</span><span class="pf ${cls}" role="img" aria-label="${esc(name)}">${esc(ch)}</span><span class="st ${r.cal}">${esc(r.calLabel)}</span></a>`;
+        const name = pfName(r.platform), time = when(r.at).t;
+        return `<a class="ev ${r.cal}" href="${evHref(r)}" title="${esc(name)} · ${time} · ${esc(r.calLabel)}"><span class="t">${time}</span>${pfBadge(r.platform)}<span class="st ${r.cal}">${esc(r.calLabel)}</span></a>`;
       }).join("")}</div>`).join("")}</div>`;
     }).join("");
     document.getElementById("list").innerHTML = `<div class="cal">${head}${cols}</div>${calNote()}`;

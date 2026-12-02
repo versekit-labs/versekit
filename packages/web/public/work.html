@@ -155,7 +155,7 @@
       : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
     const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
       `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
-    return `<div class="note ${covered || acked ? "quiet" : "bad"}"><b>${esc(name)}：${esc(summary)}</b>` +
+    return `<div class="note ${covered || acked ? "quiet" : "bad"}"><b>${pfBadge(p.platform, covered || acked ? "" : "err")} ${esc(name)}：${esc(summary)}</b>` +
       (detail ? `<div class="why">${esc(detail)}</div>` : "") +
       (asking ? confirm : buttons ? `<div class="acts">${buttons}</div>` : "") + "</div>";
   }
