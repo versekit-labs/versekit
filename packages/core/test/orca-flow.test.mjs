@@ -665,28 +665,35 @@ test("route-07：Neon 重置时间解析不出时按 5 小时冷却", async (t) 
   assert.ok(Number(until) >= start + 5 * 3600 && Number(until) <= Math.floor(Date.now() / 1000) + 5 * 3600, until);
 });
 
+const neonPromptDivider = "─".repeat(120);
+
 test("ACC-flowops-02：Neon 404 加 Error ID 后停在提示符，冷却 1 小时并改派原 worktree", async (t) => {
   const error = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
   const errorId = "Error ID: quota-fixture";
   const screens = [
-    [error, errorId, "", "\x1b[32m> \x1b[0m"],
-    [error, ">"],
+    [error, errorId, "", neonPromptDivider, "\x1b[32m> \x1b[0m"],
+    [error, "", neonPromptDivider, ">"],
     [error, errorId, "> npm run ci", "> node --test", "TAP version 13"],
+    [error, errorId, "", ">"],
+    [error, errorId, "> npm run ci", "TAP version 13", neonPromptDivider, ">"],
   ];
-  const issues = [520, 521, 522];
+  const issues = [520, 521, 522, 532, 533];
   const runner = await offlineTick(t, {
     issues: issues.map((issue) => boardIssue(issue, "doing")),
     tasks: issues.map((issue) => ({ ...task(`task-${issue}`, taskTitle("impl", issue)), spec: "原任务书" })),
-    workers: issues.map((issue, i) => neonWorker(`d-${issue}`, `task-${issue}`, issue, screens[i])),
+    workers: issues.map((issue, i) => ({
+      ...neonWorker(`d-${issue}`, `task-${issue}`, issue, screens[i]), lastHeartbeatAt: new Date().toISOString(),
+    })),
     lanes: issues.length,
   });
   const start = Math.floor(Date.now() / 1000);
   const result = await runner.tick();
+  assert.deepEqual(result.stops, ["d-520", "d-532"]);
   const [until] = readFileSync(join(runner.dir, "neon-exhausted"), "utf8").split("\t");
   assert.ok(Number(until) >= start + 3600 && Number(until) <= Math.floor(Date.now() / 1000) + 3600, until);
-  assert.deepEqual(result.stops, ["d-520"]);
   assert.deepEqual(result.starts.map(({ agent, model, worktree }) => [agent, model, worktree]), [
     ["claude", "sonnet", "id:repo::/wt/issue-520"],
+    ["claude", "sonnet", "id:repo::/wt/issue-532"],
   ]);
 });
 
@@ -711,15 +718,16 @@ test("ACC-flowops-02：只改派超过 15 分钟无改动、提交或 heartbeat 
     { issue: 525, lastHeartbeatAt: old },
     { issue: 526, worktreePath: dirty },
     { issue: 527, worktreePath: gitWorktree(recent) },
-    { issue: 528, screen: ["⠋ Thinking…", ">"] },
+    { issue: 528, screen: ["⠋ Thinking…", "", neonPromptDivider, ">"] },
     { issue: 529, screen: ["> npm run ci", "> node --test", "TAP version 13"], activity: "working" },
     { issue: 530, activity: "working" },
     { issue: 531, agentWait: { source: "prompt-text" } },
+    { issue: 534, screen: ["Running npm run ci", neonPromptDivider, ">"] },
   ];
   const runner = await offlineTick(t, {
     issues: cases.map(({ issue }) => boardIssue(issue, "doing")),
     tasks: cases.map(({ issue }) => ({ ...task(`task-${issue}`, taskTitle("impl", issue)), spec: "原任务书" })),
-    workers: cases.map(({ issue, screen = ["目标：任务书", "", ">"], activity = "idle", ...evidence }) => {
+    workers: cases.map(({ issue, screen = ["目标：任务书", "", neonPromptDivider, ">"], activity = "idle", ...evidence }) => {
       const w = neonWorker(`d-${issue}`, `task-${issue}`, issue, screen);
       return {
         ...w, worktreePath: clean, lastHeartbeatAt: null, dispatchedAt: old.slice(0, 19).replace("T", " "), ...evidence,

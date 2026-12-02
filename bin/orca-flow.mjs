@@ -909,6 +909,8 @@ function rerouteExhaustedNeon(state, ctx, report, { dryRun, now = Date.now() }) 
     const meta = parseTaskTitle(task?.task_title);
     if (!meta) continue;
     const lines = stripVTControlCharacters(readWorkerTail(w.dispatchId)).split("\n").map((line) => line.trim()).filter(Boolean).slice(-40);
+    // Neon 的空提示符上方可能有一整行界面分隔线，保留它上方的错误或活动状态作为判断依据。
+    if (lines.at(-1) === ">" && /^─{2,}$/.test(lines.at(-2) ?? "")) lines.splice(-2, 1);
     const exhaustion = neonExhaustion(lines, now);
     if (!exhaustion && (!task.spec || !neonStalledAtPrompt(w, lines, now))) continue;
     const ex = exhaustion ?? neonCooldown("", now, 1);
