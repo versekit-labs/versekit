@@ -8,8 +8,36 @@
 <style>
 /* 系统页：账号 / 发布方案 / 设备 / 通知。 */
 .app .tabs{margin:0 0 6px}
+.app .acc-hd{margin:18px 0 12px;align-items:center}
+.app .acc-hd .st{margin-left:8px}
+.app .acc-add{padding:12px 16px;margin-bottom:12px;display:grid;gap:8px}
+.app .acc-add-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.app .acc-add-row input[type=text]{flex:1 1 200px;max-width:280px}
+.app .acc-add-row .acts{margin-left:auto}
+.app .acc-item{border-top:1px solid var(--line2)}
+.app .acc-item:first-child{border-top:0}
+.app .acc-row{display:flex;align-items:center;gap:12px;padding:12px 16px;min-height:56px}
+.app .acc-row>.pf{width:28px;height:28px;border-radius:8px}
+.app .acc-row>.pf::before{width:16px;height:16px}
+.app .acc-row>.pf.xhs::before{width:22px;height:22px}
+.app .acc-row>.pf.yt::before{width:18px;height:18px}
+.app .acc-row .grow{flex:1 1 160px;min-width:0}
+.app .acc-row .t{font-weight:600;display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.app .acc-who{min-width:0}
+.app .acc-row .say{font-size:13px;color:var(--ink2);display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.app .acc-row .say .dot{margin-right:0;flex:none}
+.app .acc-row .acts{gap:8px;flex-wrap:wrap}
+.app .acc-sub{padding:0 16px 12px}
+.app .more-wrap{position:relative;flex:none}
+.app .more{width:32px;height:32px;min-width:32px;min-height:32px;border:0;background:none;border-radius:7px;color:var(--ink2);font-size:18px;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+.app .more:hover,.app .more[aria-expanded=true]{background:var(--hover);color:var(--ink)}
+.app .more-menu{position:absolute;right:0;top:calc(100% + 4px);min-width:112px;background:var(--paper);border:1px solid var(--ctl);border-radius:10px;padding:4px;z-index:10;display:grid;gap:2px}
+.app .more-menu button{min-height:34px;padding:0 10px;border:0;border-radius:6px;background:none;text-align:left;font-size:13px;color:var(--ink);display:flex;align-items:center;width:100%;white-space:nowrap}
+.app .more-menu button:hover:not(:disabled){background:var(--hover)}
+.app .more-menu button:disabled{opacity:.45;cursor:default}
+.app .more-menu button.bad{color:var(--bad)}
 .app .sysrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
-.app .sysrow select,.app .addrow select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
+.app .sysrow select,.app .acc-add-row select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
 .app .sysrow input[type=text],.app .sysrow input[type=password]{width:220px}
 .app .sysrow .say{flex:1 1 100%;font-size:13px;color:var(--ink2);line-height:1.6}
 .app input[type=password],.app input[type=tel]{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);min-width:0;color:var(--ink);font-family:inherit}
@@ -60,7 +88,7 @@
 .app input[type=number]{height:34px;width:72px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);color:var(--ink);font-family:inherit}
 .app .dev td:nth-child(1),.app .dev td:nth-child(2){white-space:nowrap}
 .app .dev td:nth-child(4){min-width:200px}
-@media (max-width:860px){.app .subin .acts{margin-left:0}}
+@media (max-width:860px){.app .subin .acts{margin-left:0}.app .acc-row{flex-wrap:wrap;gap:8px 12px}.app .acc-row .acts{justify-content:flex-start}.app .acc-add-row .acts{margin-left:0}}
 </style>
 </head>
 <body data-page="system">
@@ -97,7 +125,6 @@
   const labelOf = (p) => LABEL[p] ?? p;
   // 走官方接口的账号：先填应用凭证，再在新标签页授权；不靠发布机的浏览器资料（TikTok 官方接口、YouTube）。
   const OFFICIAL = { "tiktok-api": { name: "TikTok", idName: "client key", where: "TikTok 开发者后台里这个应用的凭证" }, youtube: { name: "YouTube", idName: "client id", where: "你自己在 Google Cloud 控制台里建的 OAuth 客户端的凭证" } };
-  const WEB_LOGIN = (p) => !OFFICIAL[p]; // 有「退出登录」的平台：浏览器资料（含 B站的凭据文件）都能清；官方接口平台用「换号」清授权令牌
   // 发布机能在后台替你取二维码、发短信验证码的平台；其余平台只有「在发布机上打开登录窗口」。
   const HEADLESS = new Set(["xiaohongshu"]);   // 能取二维码也能发短信
   const QR_ONLY = new Set(["shipinhao"]);      // 只能取二维码（视频号：用开通视频号的微信扫）
@@ -106,7 +133,7 @@
   const TRACKED = new Set(["shipinhao"]);
   const QR_HINT = "扫码登录的是手机 App 当前的号；要接另一个号，先在 App 里切换账号，或者改用短信验证码。";
   const qrHint = (p) => (QR_ONLY.has(p) ? "用开通视频号的微信扫，并在手机上点确认；扫码登录的是微信当前的号。" : QR_HINT);
-  const NOTE = { "tiktok-api": "走官方接口", youtube: "走官方接口" };
+  const NOTE = { "tiktok-api": "官方接口" };
   const TIKTOK_FAMILY = ["tiktok", "tiktok-api"];
   const TABS = [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]];
   const OFFLINE_SAY = "发布机不在线，登录要它在线";
@@ -123,14 +150,15 @@
     accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
     // accountId → { step: qr | scanned | qrold | sms1 | sms2 | win | auth | fail, qr, text, masked }
     login: {},
-    logoutAsk: null,      // 正在二次确认「退出登录」的账号 id
+    menuAcc: null,        // 正在展开「⋯」菜单的账号 id
     switchAsk: null,      // 正在二次确认「换号」的账号 id
+    removeAsk: null,      // 正在二次确认「移除」的账号 id
+    removeBusy: false, removeErr: "",
     switched: {},         // 换号后正在登录的账号：{ [id]: true }；登录成功后行内显示「已换成 <新号>」
     switchedTo: {},       // 换号登录成功后的提示：{ [id]: "已换成 …" }
     credOpen: null,       // 展开「填应用凭证」的账号 id
     credsMissingIds: new Set(), // 后端明确说「没有应用凭证」的账号 id（平台清单可能晚一拍，别让状态盖回去）
-    renaming: null, newGroup: false, newGroupName: "", groupBusy: false, groupNote: "",
-    addPlatform: "", addName: "", addBusy: false, addNote: "",
+    addOpen: false, addPlatform: "", addName: "", addBusy: false, addNote: "",
     addComponent: false, fsComponent: false,
     components: null, componentsError: "", componentActions: {},
     renamingAcc: null, renameAccName: "", renameAccBusy: false, renameAccNote: "",
@@ -145,14 +173,6 @@
     fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsNote: "", fsTried: false, fsPaused: false, // 飞书通知：/api/channels/feishu/status
   };
   const polls = new Map();
-
-  const stamp = (ms) => {
-    if (!ms) return "还没检查过";
-    const d = new Date(ms), now = new Date();
-    const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 864e5);
-    return `${days <= 0 ? "今天" : days === 1 ? "昨天" : `${days} 天前`} ${hm} 检查过`;
-  };
 
   const platformInfo = (p) => ui.platforms.find((x) => x.platform === p) ?? null;
   const credsMissing = (a) => Boolean(OFFICIAL[a.platform]) && (ui.credsMissingIds.has(a.id) || platformInfo(a.platform)?.credentials?.configured === false);
@@ -272,6 +292,7 @@
   const pfn = (platform, name) => `<span class="pfn">${pfBadge(platform)}${esc(name ?? labelOf(platform))}</span>`;
   const B = (attrs, text, cls = "btn", extra = "") => `<button class="${cls}" ${attrs}${extra}>${text}</button>`;
   const subRow = (cols, html, cls = "") => `<tr class="subrow"><td colspan="${cols}"><div class="subin${cls ? ` ${cls}` : ""}">${html}</div></td></tr>`;
+  const accSub = (html, cls = "") => `<div class="acc-sub"><div class="subin${cls ? ` ${cls}` : ""}">${html}</div></div>`;
   const component = (name) => ui.components?.find((item) => item.name === name);
   const componentLabel = (name) => name === "biliup" ? "B 站上传组件" : "飞书组件";
   const componentSize = (size) => size < 1000 ? `${size} B`
@@ -398,7 +419,7 @@
     }
   }
 
-  /** 这一行的登录状态词和颜色：正常 / 要重新登录 / 登录到了别的号 / 等你扫码 / 二维码过期了 / 缺应用凭证。 */
+  /** 这一行的登录状态词和颜色：正常不标（ACC-layout-07）；只标要重新登录、登录到了别的号、缺应用凭证、待确认、登录进行中。 */
   function statusCell(a, st, lg) {
     // 缺应用凭证比「账号上次没登上」更靠前：凭证没填时 Connect 一定失败，状态词要指向能做的事。
     if (credsMissing(a)) return '<span class="st wait">缺应用凭证</span>';
@@ -411,27 +432,28 @@
       }[lg.step] ?? ["wait", "等你登录"];
       return `<span class="st ${w[0]}">${w[1]}</span>`;
     }
-    if (a.identityConflict) return '<span class="st bad">登录到了别的号</span>';
-    if (TRACKED.has(a.platform) && st.key === "relogin") return `<span class="st bad">${esc(labelOf(a.platform))}要重新扫码</span> <span class="sub">${stamp(a.lastCheckedAt)}${a.loginClock ? ` · ${esc(a.loginClock.label)}` : ""}</span>`;
-    // 登录时长接在「检查过」后面：这次登录已多久、最近几次平均撑多久；记录不够时写「还在记录」。
-    return `<span class="st ${st.cls}">${st.label}</span> <span class="sub">${stamp(a.lastCheckedAt)}${a.loginClock ? ` · ${esc(a.loginClock.label)}` : ""}</span>`;
+    if (a.identityConflict) return '<span class="say bad"><i class="dot bad"></i>登录到了别的号</span>';
+    if (st.key === "ok") return "";
+    if (st.key === "unconfirmed") return '<span class="st wait">待确认</span>';
+    if (TRACKED.has(a.platform) && st.key === "relogin") return `<span class="say bad"><i class="dot bad"></i>${esc(labelOf(a.platform))}要重新扫码</span>`;
+    return `<span class="say bad"><i class="dot bad"></i>${esc(st.label)}</span>`;
   }
 
   function accountActions(a, st, lg) {
     if (a.identityConflict) return "";
     // 缺凭证（或正开着填写表单）优先于任何登录进行态/失败态：这一行能做的只有填凭证。
-    if (credsMissing(a) || ui.credOpen === a.id) return B(`data-credopen="${esc(a.id)}"`, "填应用凭证");
+    if (credsMissing(a) || ui.credOpen === a.id) return `<span class="acts">${B(`data-credopen="${esc(a.id)}"`, "填应用凭证")}</span>`;
     if (credsUnknown(a)) return "";
     if (lg) return "";
     if (!platformInfo(a.platform)) return ""; // 平台清单读不到：不给点了必然失败的登录入口
+    if (st.key === "ok") return "";
     const off = publisherOffline();
     const dis = off ? ` disabled title="${OFFLINE_SAY}"` : "";
-    let html;
-    if (OFFICIAL[a.platform]) html = B(`data-login="${esc(a.id)}"`, connected(a) ? "重新授权" : `Connect ${OFFICIAL[a.platform].name}`, connected(a) ? "link" : "btn", dis);
-    else if (st.key === "ok") html = (WEB_LOGIN(a.platform) ? B(`data-logout="${esc(a.id)}"`, "退出登录", "link") : "") + B(`data-login="${esc(a.id)}"`, "重新登录", "link", dis);
-    else html = (WEB_LOGIN(a.platform) && st.key !== "down" ? B(`data-logout="${esc(a.id)}"`, "退出登录", "link") : "") + B(`data-login="${esc(a.id)}"`, st.key === "down" ? "登录" : "重新登录", "btn", dis);
-    html = B(`data-switch="${esc(a.id)}"`, "换号", "link", dis) + html;
-    return `<span class="acts">${html}</span>${off ? `<div class="sub">${OFFLINE_SAY}</div>` : ""}`;
+    const cls = st.key === "unconfirmed" ? "btn" : "btn pri";
+    let label;
+    if (OFFICIAL[a.platform]) label = connected(a) ? "重新授权" : `Connect ${OFFICIAL[a.platform].name}`;
+    else label = st.key === "down" ? "登录" : "重新登录";
+    return `<span class="acts">${B(`data-login="${esc(a.id)}"`, label, cls, dis)}</span>`;
   }
 
   function loginSub(a, lg) {
@@ -445,24 +467,24 @@
     const box = (inner, cls = "") => `<div class="qr${cls ? ` ${cls}` : ""}">${inner}</div>`;
     switch (lg.step) {
       case "qr":
-        return subRow(6, `${box(lg.qr ? `<img src="${esc(lg.qr)}" alt="登录二维码">` : esc(lg.text || "正在取二维码…"))}<div class="how"><b>用${esc(pf)} App 扫这个码</b><span class="sub">二维码是发布机「${m}」取回来的，几分钟内有效。登录数据只存在那台电脑上，这个服务拿不到。${esc(qrHint(a.platform))}${ui.switched[a.id] ? " 换号：先在 App 里切到要接的号再扫。" : ""}${lg.note ? ` ${esc(lg.note)}` : ""}</span>${reconnecting}${alt(sms, win)}</div>`);
+        return accSub(`${box(lg.qr ? `<img src="${esc(lg.qr)}" alt="登录二维码">` : esc(lg.text || "正在取二维码…"))}<div class="how"><b>用${esc(pf)} App 扫这个码</b><span class="sub">二维码是发布机「${m}」取回来的，几分钟内有效。登录数据只存在那台电脑上，这个服务拿不到。${esc(qrHint(a.platform))}${ui.switched[a.id] ? " 换号：先在 App 里切到要接的号再扫。" : ""}${lg.note ? ` ${esc(lg.note)}` : ""}</span>${reconnecting}${alt(sms, win)}</div>`);
       case "scanned":
-        return subRow(6, `${box("已扫码")}<div class="how"><b>在手机上点「确认登录」</b><span class="sub">点完这里会自己变成正常，不用回来按什么。</span>${reconnecting}${alt()}</div>`);
+        return accSub(`${box("已扫码")}<div class="how"><b>在手机上点「确认登录」</b><span class="sub">点完这里会自己变成正常，不用回来按什么。</span>${reconnecting}${alt()}</div>`);
       case "qrold":
-        return subRow(6, `${box("二维码<br>过期了", "old")}<div class="how"><b>二维码过期了</b><span class="sub">超过几分钟没有扫。</span><span class="alt">${B(`data-loginmode="qr" data-id="${id}"`, "换一个")}${sms}${cancel}</span></div>`);
+        return accSub(`${box("二维码<br>过期了", "old")}<div class="how"><b>二维码过期了</b><span class="sub">超过几分钟没有扫。</span><span class="alt">${B(`data-loginmode="qr" data-id="${id}"`, "换一个")}${sms}${cancel}</span></div>`);
       case "sms1":
-        return subRow(6, `<div class="how"><b>用短信验证码登录${esc(pf)}</b><span class="sub">手机号只用来登录这一次，不会存下来。</span>${lg.text ? `<span class="say bad" role="status">${esc(lg.text)}</span>` : ""}${alt(qr, win)}</div><input type="tel" id="sms-phone" inputmode="numeric" placeholder="手机号" aria-label="手机号" autocomplete="off" maxlength="11">${B(`data-smssend="${id}"`, "发验证码", "btn pri", lg.busy ? " disabled" : "")}`);
+        return accSub(`<div class="how"><b>用短信验证码登录${esc(pf)}</b><span class="sub">手机号只用来登录这一次，不会存下来。</span>${lg.text ? `<span class="say bad" role="status">${esc(lg.text)}</span>` : ""}${alt(qr, win)}</div><input type="tel" id="sms-phone" inputmode="numeric" placeholder="手机号" aria-label="手机号" autocomplete="off" maxlength="11">${B(`data-smssend="${id}"`, "发验证码", "btn pri", lg.busy ? " disabled" : "")}`);
       case "sms2":
-        return subRow(6, `<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
+        return accSub(`<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
       case "win":
-        return subRow(6, `<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+        return accSub(`<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
       case "auth": {
         const platform = OFFICIAL[a.platform].name;
         const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
-        return subRow(6, `<div class="how"><b>${lg.url ? "在平台授权页同意授权" : "正在取授权地址…"}</b>${lg.url ? '<span class="sub">同意之后这里会自己变成正常。</span>' : ""}${alt()}</div>${link}`);
+        return accSub(`<div class="how"><b>${lg.url ? "在平台授权页同意授权" : "正在取授权地址…"}</b>${lg.url ? '<span class="sub">同意之后这里会自己变成正常。</span>' : ""}${alt()}</div>${link}`);
       }
       case "fail":
-        return subRow(6, `<p>${esc(lg.text)}</p><span class="acts">${cancel}</span>`, "bad");
+        return accSub(`<p>${esc(lg.text)}</p><span class="acts">${cancel}</span>`, "bad");
       default:
         return "";
     }
@@ -477,82 +499,69 @@
       : esc(name);
     const who = ui.renamingAcc === a.id
       ? `<div class="grpname"><input type="text" id="acc-rename-input" value="${esc(ui.renameAccName)}" aria-label="账号的新名字" autocomplete="off" maxlength="40"><button class="btn" data-accrenamesave="${esc(a.id)}"${ui.renameAccBusy ? " disabled" : ""}>保存</button><button class="link" data-accrenamecancel>取消</button></div>${ui.renameAccNote ? `<span class="say bad" role="status">${esc(ui.renameAccNote)}</span>` : ""}`
-      : `${shown} <button class="link" data-accrename="${esc(a.id)}" aria-label="给 ${esc(name)} 改名">改名</button>`;
+      : `<span class="sub">${shown}</span>`;
     const platformName = a.platform_name && a.platform_name !== name
       ? `<div class="sub">平台上叫 ${esc(a.platform_name)}</div>` : "";
-    const q = a.quota;
-    const sendable = !lg && !credsMissing(a) && !credsUnknown(a) && !a.identityConflict && st.key === "ok";
-    const quota = !q ? '<span class="sub">不限</span>' : sendable ? `${q.left} 条 <span class="sub">每天最多 ${q.cap} 条</span>` : '<span class="sub">现在发不了</span>';
     const switchedNote = ui.switchedTo[a.id] ? ` <span class="sub" role="status">${esc(ui.switchedTo[a.id])}</span>` : "";
     const note = [NOTE[a.platform], a.mode === "manual" ? "仅手动跟踪" : ""].filter(Boolean).join("，");
+    const menuOpen = ui.menuAcc === a.id;
+    const off = publisherOffline();
+    const more = `<div class="more-wrap" data-accmenu-wrap="${esc(a.id)}">` +
+      `<button class="more" type="button" data-accmenu="${esc(a.id)}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" aria-label="更多：改名、换号、移除">⋯</button>` +
+      (menuOpen
+        ? `<div class="more-menu" role="menu" aria-label="${esc(name)} 的操作">` +
+          `<button type="button" role="menuitem" data-accrename="${esc(a.id)}">改名</button>` +
+          `<button type="button" role="menuitem" data-switch="${esc(a.id)}"${off ? ` disabled title="${OFFLINE_SAY}"` : ""}>换号</button>` +
+          `<button type="button" role="menuitem" class="bad" data-remove="${esc(a.id)}">移除</button>` +
+          `</div>`
+        : "") +
+      `</div>`;
 
     let sub = "";
-    if (ui.switchAsk === a.id) {
-      sub = subRow(6, `<p>会清掉这个号在发布机「${esc(machineName())}」上的登录数据（浏览器资料、平台凭据文件、官方接口授权令牌）；排着的内容留在这个账号位置上，换好后按新号发。</p><span class="acts">${B("data-switchno", "取消", "link")}${B(`data-switchyes="${esc(a.id)}"`, "换号并登录")}</span>`);
-    } else if (ui.logoutAsk === a.id) {
-      sub = subRow(6, `<p>退出后会清掉这个账号在发布机「${esc(machineName())}」上的登录数据，要重新登录才能发；排着要发的这个账号的内容，退出后不会发。</p><span class="acts">${B("data-logoutno", "取消", "link")}${B(`data-logoutyes="${esc(a.id)}"`, "退出登录")}</span>`);
+    if (ui.removeAsk === a.id) {
+      const gname = VK.current?.()?.name;
+      const where = gname ? `从「${esc(gname)}」` : "";
+      sub = accSub(
+        `<p>${where}移除 ${esc(pfName(a.platform))} 账号「${esc(name)}」？之前发过的记录会保留，之后可以重新接入。${ui.removeErr ? `<span class="say bad" role="status" style="display:block;margin-top:4px">${esc(ui.removeErr)}</span>` : ""}</p>` +
+        `<span class="acts">${B("data-removeno", "取消", "link", ui.removeBusy ? " disabled" : "")}${B(`data-removeyes="${esc(a.id)}"`, ui.removeBusy ? "正在移除…" : "确认移除", "btn", ui.removeBusy ? " disabled" : "")}</span>`,
+        "bad",
+      );
+    } else if (ui.switchAsk === a.id) {
+      sub = accSub(`<p>会清掉这个号在发布机「${esc(machineName())}」上的登录数据（浏览器资料、平台凭据文件、官方接口授权令牌）；排着的内容留在这个账号位置上，换好后按新号发。</p><span class="acts">${B("data-switchno", "取消", "link")}${B(`data-switchyes="${esc(a.id)}"`, "换号并登录")}</span>`);
     // 缺凭证时，就算上一次 Connect 已经失败（lg.step = fail），也直接给填写的表单，不留红框死路。
     } else if ((credsMissing(a) || ui.credOpen === a.id) && (ui.credOpen === a.id || lg?.step === "fail")) {
       const c = ui.cred;
       const of = OFFICIAL[a.platform];
-      sub = subRow(6, `<p>填${esc(of.where)}。它保存在发布机上，不会回显，也不进日志。</p>` +
+      sub = accSub(`<p>填${esc(of.where)}。它保存在发布机上，不会回显，也不进日志。</p>` +
         `<input type="text" id="cred-key" placeholder="${of.idName}" aria-label="${of.idName}" autocomplete="off" value="${esc(c.key)}">` +
         `<input type="password" id="cred-secret" placeholder="client secret" aria-label="client secret" autocomplete="new-password" value="${esc(c.secret)}">` +
         `<span class="acts">${B("data-credcancel", "取消", "link")}${B("data-credsave", "保存", "btn pri", c.busy ? " disabled" : "")}</span>` +
         (c.note ? `<span class="${c.bad ? "say bad" : "sub"}" role="status" style="flex:1 1 100%">${esc(c.note)}</span>` : ""), "wait");
     } else if (lg && !credsUnknown(a)) sub = loginSub(a, lg);
     else if (a.identityConflict) {
-      sub = subRow(6, `<p>${esc(a.identityConflict)}</p><span class="acts">${B(`data-logoutyes="${esc(a.id)}"`, "退出登录，换一个号")}</span>`, "bad");
+      sub = accSub(`<p>${esc(a.identityConflict)}</p><span class="acts">${B(`data-logoutyes="${esc(a.id)}"`, "退出登录，换一个号")}</span>`, "bad");
     }
-    const row = `<tr${sub ? ' class="has-sub"' : ""} data-acc="${esc(a.id)}"><td>${pfn(a.platform)}</td><td class="acct">${who}${switchedNote}${platformName}</td><td>${statusCell(a, st, lg)}</td><td>${quota}</td><td class="sub">${esc(note)}</td><td class="n">${accountActions(a, st, lg)}</td></tr>`;
-    return row + sub;
+    return `<div class="acc-item${sub ? " has-sub" : ""}" data-acc="${esc(a.id)}">` +
+      `<div class="acc-row">${pfBadge(a.platform)}<div class="grow acct"><div class="t">${esc(pfName(a.platform))}${note ? `<span class="sub">${esc(note)}</span>` : ""}</div><div class="acc-who">${who}${switchedNote}${platformName}</div></div>${statusCell(a, st, lg)}${accountActions(a, st, lg)}${more}</div>` +
+      `${sub}</div>`;
   }
 
-  function nameCell(g) {
-    return ui.renaming === g.id
-      ? `<div class="grpname"><input type="text" id="rename-input" value="${esc(g.name)}" aria-label="新名字" maxlength="60"><button class="btn" data-renamesave="${esc(g.id)}">保存</button><button class="link" data-renamecancel>取消</button></div>`
-      : `<b class="nm">${esc(g.name)}</b>`;
-  }
-
-  function groupRows(pending) {
-    const accountsOf = (id) => (VK.snapshot()?.accounts ?? []).filter((a) => a.groupId === id);
-    return VK.groups().map((g) => {
-      const isCur = g.id === VK.current()?.id;
-      const mine = ui.today ? ui.today.awaiting.length + ui.today.problems.length : 0;
-      const n = isCur ? mine : Number(pending[g.id] ?? 0);
-      const accs = accountsOf(g.id);
-      const names = accs.length ? `${accs.length} 个 <span class="sub">· ${accs.map((a) => esc(pfName(a.platform))).join("、")}</span>` : '<span class="sub">还没有账号</span>';
-      const act = isCur ? '<span class="sub">当前</span>' : `<a class="btn" href="/system" data-sw="${esc(g.id)}">切过去</a>`;
-      return `<tr><td>${nameCell(g)}</td><td>${names}</td><td>${n ? `<span class="st wait">${n} 件</span>` : '<span class="st">没有</span>'}</td>` +
-        `<td class="n"><span class="acts">${ui.renaming === g.id ? "" : `<button class="link" data-rename="${esc(g.id)}">改名</button>`}${act}</span></td></tr>`;
-    }).join("");
-  }
-
-  /** 新建账号组：放在表格最后一行，点开就地填名字。 */
-  function newGroupRow() {
-    if (ui.newGroup || !VK.groups().length) {
-      return `<tr class="addrow"><td><input type="text" id="ng-name" placeholder="新账号组的名字" aria-label="新账号组的名字" maxlength="60" value="${esc(ui.newGroupName)}"></td><td colspan="2" class="sub">${ui.groupNote ? `<span class="say bad" role="status">${esc(ui.groupNote)}</span>` : "建好后切过去，再接入这一套平台账号。飞书卡片标题会带上账号组的名字。"}</td>` +
-        `<td class="n"><span class="acts">${VK.groups().length ? B("data-ngcancel", "取消", "link") : ""}${B("data-ngsave", "建好", "btn", ui.groupBusy ? " disabled" : "")}</span></td></tr>`;
-    }
-    return '<tr><td colspan="4"><button class="link" data-newg>新建账号组</button></td></tr>';
-  }
-
-  /** 接入账号：表格的最后一行。 */
+  /** 接入账号：点右上角「接入账号」后在账号列表上方就地展开。 */
   function addRow(group) {
     const taken = (p) => ui.accounts.some((a) => a.platform === p || (TIKTOK_FAMILY.includes(p) && TIKTOK_FAMILY.includes(a.platform)));
     const none = !ui.platforms.length;
     const allTaken = !none && ui.platforms.every((p) => taken(p.platform));
     // 「读失败」和「真的一个平台都没装」不是一回事：前者要说出来，不能显示成后者（静默失败是 P0）。
     if (ui.platformsErr) return "";
-    if (none) return '<tr><td colspan="6" class="sub">没有已安装的平台。</td></tr>';
-    if (allTaken) return '<tr><td colspan="6" class="sub">这个组能接的平台都接上了。一个组里每个平台接一个号；要接第二个号，新建一个账号组。</td></tr>';
+    if (none) return '<div class="sub">没有已安装的平台。</div>';
+    if (allTaken) return '<div class="sub">这个组能接的平台都接上了。一个组里每个平台接一个号；要接第二个号，新建一个账号组。</div>';
     const opts = ui.platforms.map((p) => `<option value="${esc(p.platform)}"${p.platform === ui.addPlatform && !taken(p.platform) ? " selected" : ""}${taken(p.platform) ? " disabled" : ""}>${esc(labelOf(p.platform))}${taken(p.platform) ? "（已接入）" : ""}</option>`).join("");
     const installing = ui.addComponent && ui.componentActions.biliup?.busy;
-    return `<tr class="addrow" id="addrow"><td><select id="add-platform" aria-label="要接入的平台"${installing ? " disabled" : ""}>${opts}</select></td>` +
-      `<td><input type="text" id="add-name" placeholder="账号名（你自己认得出就行，不影响平台）" aria-label="账号名" autocomplete="off" maxlength="40" value="${esc(ui.addName)}"${installing ? " disabled" : ""}></td>` +
-      `<td colspan="3" class="sub"><span class="say${ui.addBad ? " bad" : ""}" role="status">${ui.addNote ? esc(ui.addNote) : `接入后当场登录，归到「${esc(group.name)}」。`}</span></td>` +
-      `<td class="n">${B("data-add", "接入账号", "btn", ui.addBusy || ui.addComponent || !group ? " disabled" : "")}</td></tr>` +
-      (ui.addComponent ? subRow(6, installStep("biliup", "account"), " wait") : "");
+    return `<div class="acc-add-row"><select id="add-platform" aria-label="要接入的平台"${installing ? " disabled" : ""}>${opts}</select>` +
+      `<input type="text" id="add-name" placeholder="账号名（你自己认得出就行，不影响平台）" aria-label="账号名" autocomplete="off" maxlength="40" value="${esc(ui.addName)}"${installing ? " disabled" : ""}>` +
+      `<span class="acts">${B("data-addcancel", "取消", "link")}${B("data-add", "接入账号", "btn pri", ui.addBusy || ui.addComponent || !group ? " disabled" : "")}</span></div>` +
+      `<div class="sub"><span class="say${ui.addBad ? " bad" : ""}" role="status">${ui.addNote ? esc(ui.addNote) : `接入后当场登录，归到「${esc(group.name)}」。`}</span></div>` +
+      (ui.addComponent ? `<div class="subin wait">${installStep("biliup", "account")}</div>` : "");
   }
 
   /** 平台清单读不到时，账号表上方说清楚：不能把「读失败」显示成「都正常」或「没装平台」。 */
@@ -562,7 +571,7 @@
     const why = ui.platformsErr
       ? `读平台清单失败：${esc(ui.platformsErr)}`
       : `平台清单里没有 ${unknown.map((p) => esc(labelOf(p))).join("、")} 的应用凭证状态`;
-    return `<div class="note bad" id="platforms-err"><span role="status">读不到平台信息：${why}。${platformRead || platformRetryTimer !== null ? " 正在重读…" : ""}</span> ${B("data-platforms-retry", "再读一次", "btn", platformRead ? " disabled" : "")}</div>`;
+    return `<div class="note bad" id="platforms-err" style="margin-bottom:12px"><span role="status">读不到平台信息：${why}。${platformRead || platformRetryTimer !== null ? " 正在重读…" : ""}</span> ${B("data-platforms-retry", "再读一次", "btn", platformRead ? " disabled" : "")}</div>`;
   }
 
   /** 视频号每天检查登录的钟点：现有的设置行样式（sysrow）。只有接了视频号账号才出现。 */
@@ -575,16 +584,19 @@
       `<div class="cmd">视频号的登录撑不了多久，所以只在发布机启动时、每天这个钟点、你确认视频号平台稿时、计划发布前 2 小时查一次；不会定时打开页面「续命」。登录已经过期时不再反复查，等你重新扫码。</div>`;
   }
 
-  function tabAccounts(group, pending) {
-    const groupsTable = `<div class="tblwrap"><table><thead><tr><th>账号组</th><th>账号</th><th>等你处理</th><th class="n"></th></tr></thead><tbody>${groupRows(pending)}${newGroupRow()}</tbody></table></div>`;
+  function tabAccounts(group) {
     if (!group) {
-      return `<h2 class="sec">账号组 · 一个组是一套平台账号，有自己的作品、待办、数据和发布方案</h2>${groupsTable}<div class="panel empty" style="margin-top:12px">先建一个账号组，账号才有地方放。</div>`;
+      return '<div class="panel empty" style="margin-top:18px">还没有账号组。点左上角的账号组菜单先新建一个，账号才有地方放。</div>';
     }
-    const where = publisherOffline() ? `<span class="st bad" style="margin-left:10px">${OFFLINE_SAY}</span>` : `在发布机「${esc(machineName())}」上登录和发布`;
-    const accountsTable = `<div class="tblwrap"><table><thead><tr><th>平台</th><th>账号</th><th>登录</th><th>今天还能发</th><th>说明</th><th class="n"></th></tr></thead><tbody>${ui.accounts.map(accountRow).join("")}${addRow(group)}</tbody></table></div>`;
-    return `<h2 class="sec">账号组 · 一个组是一套平台账号，有自己的作品、待办、数据和发布方案</h2>${groupsTable}` +
-      `<h2 class="sec" id="accounts">账号 · ${esc(group.name)} · ${where}</h2>${platformsNote()}${accountsTable}${checktimeRow()}` +
-      `<div class="cmd">平台的登录数据只存在你自己的发布机上，这个服务拿不到。手机上的通知和确认都在飞书里。</div>`;
+    const offline = publisherOffline() ? ` <span class="st bad">${OFFLINE_SAY}</span>` : "";
+    const head = `<div class="hd acc-hd"><div class="sub">${esc(group.name)} 的平台账号${offline}</div>` +
+      `<div class="r">${B("data-addopen", "接入账号", "btn", ` aria-expanded="${ui.addOpen ? "true" : "false"}"`)}</div></div>`;
+    const addHtml = ui.addOpen ? addRow(group) : "";
+    const addPanel = addHtml ? `<div class="panel acc-add" id="addrow">${addHtml}</div>` : "";
+    const list = ui.accounts.length
+      ? ui.accounts.map(accountRow).join("")
+      : '<div class="empty">还没有接入平台账号，点右上角「接入账号」开始。</div>';
+    return head + platformsNote() + addPanel + `<div class="panel acc-list">${list}</div>` + checktimeRow();
   }
 
   // ── 画页面：发布方案与平台规则 ───────────────────────────────────────────
@@ -823,7 +835,7 @@
     return `<h2 class="sec">发布机 · 你的平台账号在${esc(machineName())}上登录和发布，登录数据只存在它上面</h2>` +
       `<div class="tblwrap"><table class="dev"><thead><tr><th>电脑</th><th>状态</th><th>出口位置 · 平台看到的你在哪</th><th>账号</th><th>版本</th><th class="n"></th></tr></thead><tbody>${deviceRow()}${relayAction()}${relayFailureRows()}</tbody></table></div>` +
       `<div class="cmd">出口位置每 10 分钟查一次。它和账号平时的位置不在同一个国家时，会先暂停那个账号的发布并告诉你。${ui.egress ? esc(ui.egress.source) : ""}${ui.egress?.geoDb?.cityDate ? ` 位置库的日期：${esc(new Date(ui.egress.geoDb.cityDate).toLocaleDateString())}。` : ""}</div>` +
-      `<div class="cmd">自动更新只在空闲时进行，失败会自动退回原版本，并在发布机下方显示原因。</div>` + componentsBlock();
+      `<div class="cmd">自动更新只在空闲时进行，失败会自动退回原版本，并在发布机下方显示原因。</div>` + componentsBlock() + cloudBlock();
   }
 
   function componentsBlock() {
@@ -872,15 +884,13 @@
   function draw() {
     syncGeoPoll();
     const group = VK.current();
-    const pending = {};
-    for (const o of ui.today?.others ?? []) pending[o.group.id] = o.total;
     const behind = updateAvailable(ui.update);
     const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (updFailure() ? 1 : 0) + relayFailures().length;
     const counts = { accounts: group ? ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length : 0, plan: 0, devices: devN, notify: fsTodo() };
     const needs = Object.values(counts).reduce((sum, count) => sum + count, 0);
     const sub = needs ? `有 ${needs} 件事要处理` : group ? "一切正常" : "还没有账号组";
     const tabs = `<div class="seg tabs" role="group" aria-label="系统的哪一部分">${TABS.map(([k, n]) => `<button data-tab="${k}" aria-pressed="${k === ui.tab}">${n}${counts[k] ? ` ${counts[k]}` : ""}</button>`).join("")}</div>`;
-    const body = { accounts: () => cloudBlock() + tabAccounts(group, pending), plan: () => tabPlan(group), devices: tabDevices, notify: tabNotify }[ui.tab]();
+    const body = { accounts: () => tabAccounts(group), plan: () => tabPlan(group), devices: tabDevices, notify: tabNotify }[ui.tab]();
     // 重画前记住正在打字的输入框，重画后放回去，不丢字。
     const act = document.activeElement;
     const keep = act && main.contains(act) && act.id ? { id: act.id, s: act.selectionStart, e: act.selectionEnd } : null;
@@ -1261,13 +1271,13 @@
       const isOfficial = Boolean(OFFICIAL[ui.addPlatform]);
       const body = { platform: ui.addPlatform, name: isOfficial ? name.replace(/^@/, "") : name, group: group.id, ...(isOfficial ? { handle: name.startsWith("@") ? name : `@${name}` } : {}) };
       const r = await post("/api/accounts", body);
-      ui.addName = ""; ui.addBusy = false; ui.addNote = ""; ui.addBad = false;
+      ui.addOpen = false; ui.addName = ""; ui.addBusy = false; ui.addNote = ""; ui.addBad = false;
       await refresh();
       if (r.existed) return toast("这个账号已经在组里了");
       await startLogin(r.id);
     } catch (err) {
       ui.addBusy = false;
-      say(/占用|已经在账号组/.test(err.message) ? `${err.message}（换号要先退出登录，再把旧账号移走）` : err.message);
+      say(/占用|已经在账号组/.test(err.message) ? `${err.message}（可在行尾「⋯」里换号或移除旧账号）` : err.message);
     }
   }
 
@@ -1294,19 +1304,6 @@
     }
     await loadFeishu();
     draw();
-  }
-
-  async function groupAction(fn, okMsg) {
-    ui.groupBusy = true; ui.groupNote = ""; draw();
-    try {
-      await fn();
-      ui.groupBusy = false;
-      if (okMsg) toast(okMsg);
-      return true;
-    } catch (err) {
-      ui.groupBusy = false; ui.groupNote = err.message; draw();
-      return false;
-    }
   }
 
   async function saveCreds() {
@@ -1396,11 +1393,21 @@
   }
 
   // ── 事件 ────────────────────────────────────────────────────────────────
+  document.addEventListener("click", (e) => {
+    if (!ui.menuAcc) return;
+    if (!e.target?.closest?.("[data-accmenu-wrap]")) { ui.menuAcc = null; draw(); }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !ui.menuAcc) return;
+    const id = ui.menuAcc;
+    ui.menuAcc = null;
+    draw();
+    main.querySelector(`[data-accmenu="${CSS.escape(id)}"]`)?.focus();
+  });
   main.addEventListener("input", (e) => {
     const t = e.target;
     if (t.id === "add-name") ui.addName = t.value;
     else if (t.id === "acc-rename-input") ui.renameAccName = t.value;
-    else if (t.id === "ng-name") ui.newGroupName = t.value;
     else if (t.id === "cred-key") ui.cred.key = t.value;
     else if (t.id === "cred-secret") ui.cred.secret = t.value;
     else if (t.id === "relay-url" && ui.relayForm) ui.relayForm.url = t.value;
@@ -1437,21 +1444,33 @@
     const id = e.target.id;
     if (id === "add-name") { e.preventDefault(); addAccount(); }
     else if (id === "acc-rename-input") { e.preventDefault(); main.querySelector("[data-accrenamesave]")?.click(); }
-    else if (id === "ng-name") { e.preventDefault(); main.querySelector("[data-ngsave]")?.click(); }
-    else if (id === "rename-input") { e.preventDefault(); main.querySelector("[data-renamesave]")?.click(); }
     else if (id === "cred-secret") { e.preventDefault(); saveCreds(); }
     else if (id === "sms-phone") { e.preventDefault(); main.querySelector("[data-smssend]")?.click(); }
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-sw],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-newg],[data-ngsave],[data-ngcancel],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-rename],[data-renamesave],[data-renamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logout],[data-logoutyes],[data-logoutno],[data-switch],[data-switchyes],[data-switchno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
     const d = b.dataset;
     if (d.tab) {
       ui.tab = d.tab;
+      ui.menuAcc = null;
       history.replaceState(history.state, "", `#tab=${ui.tab}`);
+      draw();
+    } else if (d.accmenu) {
+      e.stopPropagation?.();
+      ui.menuAcc = ui.menuAcc === d.accmenu ? null : d.accmenu;
+      draw();
+    } else if ("addopen" in d) {
+      ui.menuAcc = null;
+      ui.addOpen = !ui.addOpen;
+      if (!ui.addOpen) { ui.addNote = ""; ui.addComponent = false; }
+      draw();
+      if (ui.addOpen) document.getElementById("add-name")?.focus();
+    } else if ("addcancel" in d) {
+      ui.addOpen = false; ui.addNote = ""; ui.addComponent = false;
       draw();
     } else if ("platformsRetry" in d) {
       clearTimeout(platformRetryTimer);
@@ -1465,11 +1484,10 @@
       if (d.componentCancel === "account") ui.addComponent = false;
       else ui.fsComponent = false;
       draw();
-    } else if ("sw" in d) {
-      e.preventDefault();
-      try { await VK.useGroup(d.sw); location.reload(); } catch (err) { toast(`没切过去：${err.message}`); }
-    } else if (d.switch) { ui.switchAsk = d.switch; ui.logoutAsk = null; draw(); }
-    else if ("switchno" in d) { ui.switchAsk = null; draw(); }
+    } else if (d.switch) {
+      e.stopPropagation?.();
+      ui.menuAcc = null; ui.switchAsk = d.switch; ui.removeAsk = null; ui.removeErr = ""; draw();
+    } else if ("switchno" in d) { ui.switchAsk = null; draw(); }
     else if (d.switchyes) {
       const id = d.switchyes;
       ui.switchAsk = null; stopPoll(id); delete ui.login[id]; delete ui.switchedTo[id];
@@ -1480,11 +1498,28 @@
         await refresh();
         await startLogin(id);
       } catch (err) { toast(`没换成：${err.message}`); await refresh(); }
-    } else if (d.logout) { ui.logoutAsk = d.logout; ui.switchAsk = null; draw(); }
-    else if ("logoutno" in d) { ui.logoutAsk = null; draw(); }
-    else if (d.logoutyes) {
+    } else if (d.remove) {
+      e.stopPropagation?.();
+      ui.menuAcc = null; ui.removeAsk = d.remove; ui.removeErr = ""; ui.switchAsk = null; draw();
+    } else if ("removeno" in d) { ui.removeAsk = null; ui.removeErr = ""; draw(); }
+    else if (d.removeyes) {
+      if (ui.removeBusy) return;
+      const id = d.removeyes;
+      ui.removeBusy = true; ui.removeErr = ""; draw();
+      try {
+        await VK.removeAccount(id);
+        ui.removeAsk = null; ui.removeBusy = false; ui.removeErr = "";
+        stopPoll(id); delete ui.login[id]; delete ui.switched[id]; delete ui.switchedTo[id];
+        if (ui.renamingAcc === id) ui.renamingAcc = null;
+        if (ui.credOpen === id) ui.credOpen = null;
+        toast("已移除账号");
+        await refresh();
+      } catch (err) {
+        ui.removeBusy = false; ui.removeErr = err.message; draw();
+      }
+    } else if (d.logoutyes) {
       const id = d.logoutyes;
-      ui.logoutAsk = null; stopPoll(id); delete ui.login[id]; delete ui.switched[id]; delete ui.switchedTo[id];
+      stopPoll(id); delete ui.login[id]; delete ui.switched[id]; delete ui.switchedTo[id];
       try { await post(accPath(id, "logout"), { accountId: id }); toast("已退出登录，现在可以重新登录另一个号"); }
       catch (err) { toast(`没退出成功：${err.message}`); }
       await refresh();
@@ -1494,7 +1529,7 @@
       try { const r = await post("/api/login-check/time", { time: ct.value }); ui.checktime = { time: r.time, value: r.time, busy: false, note: r.note, bad: false }; toast(r.note); }
       catch (err) { ct.busy = false; ct.bad = true; ct.note = err.message; }
       draw();
-    } else if (d.login) startLogin(d.login);
+    } else if (d.login) { ui.menuAcc = null; startLogin(d.login); }
     else if (d.loginmode) startLogin(d.id, d.loginmode);
     else if (d.smssend) smsSend(d.smssend);
     else if (d.smsresend) smsSend(d.smsresend, true);
@@ -1512,16 +1547,10 @@
       post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
-    else if (d.credopen) { ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }
+    else if (d.credopen) { ui.menuAcc = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }
     else if ("credcancel" in d) { ui.credOpen = null; draw(); }
     else if ("credsave" in d) saveCreds();
-    else if ("newg" in d) { ui.newGroup = true; draw(); document.getElementById("ng-name")?.focus(); }
-    else if ("ngcancel" in d) { ui.newGroup = false; ui.groupNote = ""; ui.newGroupName = ""; draw(); }
-    else if ("ngsave" in d) {
-      const name = ui.newGroupName.trim();
-      if (!name) { ui.groupNote = "请填账号组名称"; return draw(); }
-      if (await groupAction(() => VK.addGroup(name), `已新建「${name}」并切到它`)) { location.reload(); }
-    } else if (d.plan != null) {
+    else if (d.plan != null) {
       const r = ui.plan.rows[Number(d.plan)];
       ui.planNote = "";
       ui.planEdit = { i: Number(d.plan), kind: r.kind, language: r.language, platforms: r.platforms.map((p) => p.platform).filter((p) => ui.plan.installedPlatforms.some((x) => x.platform === p)), delayDays: r.delayDays };
@@ -1570,8 +1599,9 @@
       catch (err) { toast(`没断开：${err.message}`); }
       await refresh();
     } else if (d.accrename) {
+      e.stopPropagation?.();
       const a = acc(d.accrename);
-      ui.renamingAcc = d.accrename; ui.renameAccName = a?.display_name || ""; ui.renameAccNote = "";
+      ui.menuAcc = null; ui.renamingAcc = d.accrename; ui.renameAccName = a?.display_name || ""; ui.renameAccNote = "";
       draw(); document.getElementById("acc-rename-input")?.select();
     } else if ("accrenamecancel" in d) { ui.renamingAcc = null; ui.renameAccNote = ""; draw(); }
     else if (d.accrenamesave) {
@@ -1586,12 +1616,6 @@
         ui.renameAccBusy = false; ui.renameAccNote = err.message; draw();
         document.getElementById("acc-rename-input")?.focus();
       }
-    } else if (d.rename) { ui.renaming = d.rename; ui.groupNote = ""; draw(); document.getElementById("rename-input")?.select(); }
-    else if ("renamecancel" in d) { ui.renaming = null; draw(); }
-    else if (d.renamesave) {
-      const name = document.getElementById("rename-input")?.value.trim();
-      if (!name) return toast("组名不能为空");
-      if (await groupAction(() => VK.renameGroup(d.renamesave, name), "已改名")) { ui.renaming = null; await refresh(); }
     }
   });
 
@@ -1634,10 +1658,10 @@
       draw();
       void cloudTick();
       const params = new URLSearchParams(location.search);
-      if (params.get("platform") && ui.platforms.some((p) => p.platform === params.get("platform"))) { ui.addPlatform = params.get("platform"); draw(); }
-      focusLinkedAccount();
       const hash = location.hash.slice(1);
-      if (hash === "add") { document.getElementById("addrow")?.scrollIntoView({ block: "center" }); document.getElementById("add-name")?.focus(); }
+      if (params.get("platform") && ui.platforms.some((p) => p.platform === params.get("platform"))) { ui.addPlatform = params.get("platform"); ui.addOpen = true; draw(); }
+      focusLinkedAccount();
+      if (hash === "add") { ui.addOpen = true; draw(); document.getElementById("addrow")?.scrollIntoView({ block: "center" }); document.getElementById("add-name")?.focus(); }
     });
 })();
 </script>

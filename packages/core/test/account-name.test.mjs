@@ -133,7 +133,7 @@ test("ACC-acctname-06：系统页在两个账号组里都显示小红书账号�
       if (tab) await tab.goto(url);
       else tab = await driver.openAccount({ accountId: `acc-display-${process.pid}`, url, headless: true });
 
-      const cell = `document.querySelector('tr[data-acc="${id}"] .acct')`;
+      const cell = `document.querySelector('[data-acc="${id}"] .acct')`;
       await tab.waitFor(cell, [], { timeout: 15e3, what: name });
       const shown = await tab.eval(`${cell}.innerText`);
       assert.match(shown, /主号/);
@@ -162,7 +162,9 @@ test("系统页（真浏览器）：组字中的回车不提交；改名就地�
   let tab = null;
   try {
     tab = await driver.openAccount({ accountId: `acc-name-${process.pid}`, url: `http://127.0.0.1:${daemon.port}/system`, headless: process.env.CI === "true" });
-    await tab.waitFor(`document.querySelector("#add-name")`, [], { timeout: 25e3, what: "添加账号表单" });
+    await tab.waitFor(`document.querySelector("[data-addopen]")`, [], { timeout: 25e3, what: "接入账号按钮" });
+    await tab.eval(`document.querySelector("[data-addopen]").click()`);
+    await tab.waitFor(`document.querySelector("#add-name")`, [], { timeout: 10e3, what: "添加账号表单" });
     await tab.eval(`window.__marker = "same-document"`);
 
     const press = (id, init) => tab.eval(`(() => { const el = document.getElementById(${JSON.stringify(id)}); el.focus(); el.dispatchEvent(new KeyboardEvent("keydown", Object.assign({ key: "Enter", bubbles: true, cancelable: true }, ${JSON.stringify(init)}))); return true; })()`);
@@ -183,16 +185,18 @@ test("系统页（真浏览器）：组字中的回车不提交；改名就地�
     assert.equal(seen.length, 1, "正常回车提交了一次");
     assert.equal(seen[0].name, groupName);
 
-    // 改名：就地编辑；组字回车不保存，正常回车保存，页面没刷新。
-    await tab.waitFor(`document.querySelector('tr[data-acc="${keep.id}"] [data-accrename]')`, [], { timeout: 15e3, what: "改名按钮" });
-    await tab.eval(`document.querySelector('tr[data-acc="${keep.id}"] [data-accrename]').click()`);
+    // 改名：在行尾「⋯」菜单里打开，就地编辑；组字回车不保存，正常回车保存，页面没刷新。
+    await tab.waitFor(`document.querySelector('[data-acc="${keep.id}"] [data-accmenu]')`, [], { timeout: 15e3, what: "行尾更多菜单" });
+    await tab.eval(`document.querySelector('[data-acc="${keep.id}"] [data-accmenu]').click()`);
+    await tab.waitFor(`document.querySelector('[data-acc="${keep.id}"] [data-accrename]')`, [], { timeout: 5e3, what: "改名按钮" });
+    await tab.eval(`document.querySelector('[data-acc="${keep.id}"] [data-accrename]').click()`);
     await tab.waitFor(`document.getElementById("acc-rename-input")`, [], { timeout: 5e3, what: "改名输入框" });
     await typeInto("acc-rename-input", "主号");
     await press("acc-rename-input", { isComposing: true });
     await new Promise((r) => setTimeout(r, 400));
     assert.equal(core.open().prepare("SELECT display_name FROM account WHERE id = ?").get(keep.id).display_name, groupName, "组字回车没有保存改名");
     await press("acc-rename-input", {});
-    await tab.waitFor(`/主号/.test(document.querySelector('tr[data-acc="${keep.id}"]')?.innerText ?? "")`, [], { timeout: 15e3, what: "新名字显示" });
+    await tab.waitFor(`/主号/.test(document.querySelector('[data-acc="${keep.id}"]')?.innerText ?? "")`, [], { timeout: 15e3, what: "新名字显示" });
     assert.equal(await tab.eval(`window.__marker`), "same-document", "没有刷新页面");
     assert.equal(core.open().prepare("SELECT display_name FROM account WHERE id = ?").get(keep.id).display_name, "主号");
   } finally {
