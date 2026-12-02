@@ -27,9 +27,22 @@ export function accountReauthGuide(platform) {
 }
 
 // 事件和命令可能带给排障用的原话，卡片只显示可以直接照做的指引。
+const CARD_COMMAND = /\b(?:vk|hifabu|biliup|lark-cli)\s+[a-z][a-z-]*\b/i;
 export function cardGuidance(message, fallback = "") {
-  if (typeof message !== "string" || !message || /\b(?:vk|hifabu|biliup|lark-cli)\s+[a-z][a-z-]*\b/i.test(message)) return fallback;
+  if (typeof message !== "string" || !message || CARD_COMMAND.test(message)) return fallback;
   return message.replaceAll("控制台", "Hifabu").replace(PLATFORM_CODE, (code) => platformLabel(code));
+}
+
+function eventGuidance(handles, name) {
+  const tokens = [...new Set(handles.filter((handle) => typeof handle === "string").map((handle) => handle.replace(/^@/, "")).filter(Boolean))]
+    .sort((a, b) => b.length - a.length)
+    .map((handle) => handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!tokens.length) return cardGuidance;
+  const handle = new RegExp(`(?<!\\w)@?(?:${tokens.join("|")})(?!\\w)`, "g");
+  return (message, fallback = "") => {
+    if (typeof message !== "string" || CARD_COMMAND.test(message)) return fallback;
+    return cardGuidance(message.replace(handle, () => name || "这个账号"), fallback);
+  };
 }
 
 /** 事件 → 卡片。返回 null 表示这类事件不发卡片（内部 trace 或还没有对应动作）。 */
@@ -38,11 +51,17 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
   const platform = account?.platform ?? publish?.platform ?? payload.platform;
   // 旧发布查询的 account_name 在空名字时会回退到 handle，卡片不能沿用这个后备值。
   const publishName = publish?.account_name === publish?.handle ? null : publish?.account_name;
-  const name = account ? account.display_name : publishName;
-  const who = [platform && platformLabel(platform), name?.trim()].filter(Boolean).join(" ");
+  const name = (account ? account.display_name : publishName)?.trim();
+  const who = [platform && platformLabel(platform), name].filter(Boolean).join(" ");
   const what = publish?.title ? `「${publish.title}」` : "";
+  const guidance = eventGuidance([account?.handle, publish?.handle, payload.handle], name);
   const code = payload.code ?? payload.error_code;
-  const reason = ERROR_CODES[code]?.human ?? cardGuidance(payload.message ?? payload.reason);
+  let reason;
+  if (code === "account_paused" || payload.reason === "account_paused") {
+    // 历史事件的正文内嵌了当时的 handle，只取平台提供的暂停原因。
+    const detail = guidance(/^账号 .+? 已被暂停自动发布（(.+)）：这条没有发；/.exec(payload.message)?.[1]);
+    reason = `账号已暂停自动发布${detail ? `（${detail}）` : ""}。确认没问题后到「系统」页恢复自动发布，再重新确认。`;
+  } else reason = ERROR_CODES[code]?.human ?? guidance(payload.message ?? payload.reason);
 
   let title = null;
   let template = TEMPLATE[event.severity] ?? "blue";
@@ -64,7 +83,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
         title = "结果待确认";
         template = "orange";
         const caution = "先到抖音「内容管理 → 作品」核对，确认没发出去再重试，否则可能发两次。";
-        body = line(`${who} ${what}的发布结果待确认。`, cardGuidance(payload.message ?? publish.error_message, caution));
+        body = line(`${who} ${what}的发布结果待确认。`, guidance(payload.message ?? publish.error_message, caution));
         buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
         buttons.push({
           ...button("重试", "publish.retry", { publishId: publish.id }, actionKey, now),
@@ -93,7 +112,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     case "publish.needs_followup": {
       title = "还差一步";
       template = "orange";
-      const hint = cardGuidance(payload.hint, "平台侧还有一处要补。");
+      const hint = guidance(payload.hint, "平台侧还有一处要补。");
       body = line(`${who} ${what}已经上线，但平台还要求补一件事：`, hint, "这一步需要你到平台后台完成。");
       break;
     }
@@ -104,7 +123,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       title = event.type === "account.expiring" ? "登录快过期了" : "登录失效";
       template = event.type === "account.expiring" ? "orange" : "red";
       const status = event.type === "account.expiring" ? "登录快过期了" : "登录已失效";
-      body = line(`${who ? `${who} ` : ""}${status}。`, cardGuidance(payload.detail), accountReauthGuide(platform));
+      body = line(`${who ? `${who} ` : ""}${status}。`, guidance(payload.detail), accountReauthGuide(platform));
       if (payload.accountId) buttons.push(button("转手动", "account.mode", { accountId: payload.accountId, mode: "manual" }, actionKey, now));
       break;
     }

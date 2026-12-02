@@ -9,6 +9,7 @@ import { join } from "node:path";
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 
 const core = await import("../src/index.mjs");
+const { buildHandlers } = await import("../src/adapters.mjs");
 const { buildEventCard, resultCard, cardActions, cardButtonCount } = await import("../src/cards.mjs");
 const { deliverPending, executeAction, handleCardEvent } = await import("../src/notify.mjs");
 
@@ -139,7 +140,9 @@ test("同一事件只投递一次；再跑一遍不会重复发", async () => {
 test("ACC-card-08 发布事件和登录失效事件都读取最新账号名，官方接口使用品牌名", async () => {
   const { accountId } = seed("tiktok-api");
   db().prepare("UPDATE account SET display_name='新名字', state='expired' WHERE id=?").run(accountId);
-  core.emit({ type: "account.expired", payload: { accountId, platform: "tiktok-api", handle: "@历史账号" } });
+  core.emit({ type: "account.expired", payload: {
+    accountId, platform: "tiktok-api", handle: "@历史账号", detail: "@历史账号 需要重新登录。",
+  } });
   const channel = fakeChannel();
   const { sent } = await deliverPending({ channel, binding: { external_user_id: "ou_1" } });
   assert.equal(sent, 2);
@@ -147,6 +150,54 @@ test("ACC-card-08 发布事件和登录失效事件都读取最新账号名，�
     assert.match(card.elements[0].text.content, /TikTok 新名字/);
     assert.doesNotMatch(card.elements[0].text.content, /tiktok-api|@历史账号|@h\d+/);
   }
+});
+
+test("ACC-card-08 暂停发布的事件在投递和过期重画时均显示当前账号名", async () => {
+  const { publishId, accountId } = seed("douyin");
+  db().exec("DELETE FROM event");
+  db().prepare("UPDATE publish SET state='queued' WHERE id=?").run(publishId);
+  db().prepare("UPDATE account SET handle='raw.handle_x9', display_name='我的抖音号', is_manual=1 WHERE id=?").run(accountId);
+  const { publish } = buildHandlers([{ platform: "douyin", publish: "auto", adapter: {
+    respectsPause: true,
+    pausedWhy: "抖音要你在发布机的窗口里手动过一下验证",
+    publish: () => assert.fail("暂停中的账号不能执行发布"),
+  } }]);
+  assert.deepEqual(await publish({ target_id: publishId }), { state: "notify_pending", error: "account_paused" });
+  const detailEvent = db().prepare("SELECT id, payload_json FROM event WHERE json_extract(payload_json, '$.error_code') = 'account_paused'").get();
+  const detailPayload = JSON.parse(detailEvent.payload_json);
+  assert.match(detailPayload.message, /账号 我的抖音号 已被暂停自动发布/);
+  assert.doesNotMatch(detailPayload.message, /raw\.handle_x9/);
+
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_1" };
+  assert.equal((await deliverPending({ channel, binding })).sent, 2);
+  for (const { card } of channel.sent) {
+    assert.match(card.elements[0].text.content, /抖音 我的抖音号/);
+    assert.match(card.elements[0].text.content, /暂停自动发布/);
+    assert.doesNotMatch(card.elements[0].text.content, /raw\.handle_x9|account_paused/);
+  }
+  const detailed = channel.sent.find(({ card }) => card.elements[0].text.content.includes("手动过一下验证"));
+  assert.ok(detailed, "保留平台给出的处理指引");
+  const action = cardActions(detailed.card).find((a) => a.cmd === "publish.retry");
+  const messageId = `om_${channel.sent.indexOf(detailed) + 1}`;
+  db().prepare("UPDATE account SET display_name='新抖音号' WHERE id=?").run(accountId);
+  detailPayload.message = detailPayload.message.replace("我的抖音号", "previous.handle_x9");
+  db().prepare("UPDATE event SET payload_json=? WHERE id=?").run(JSON.stringify(detailPayload), detailEvent.id);
+  const eventRows = db().prepare("SELECT * FROM event ORDER BY id").all();
+  const res = await handleCardEvent({
+    evt: { action_value: action, operator_id: binding.external_user_id, message_id: messageId },
+    channel, binding, now: action.exp + 1,
+    handlers: { "publish.retry": () => assert.fail("过期点击不能执行重试") },
+  });
+  assert.equal(res.message, "卡片已刷新，再点一次");
+  assert.equal(channel.updates.length, 1);
+  assert.equal(channel.updates[0].messageId, messageId);
+  const shown = channel.updates[0].card.elements[1].text.content;
+  assert.match(shown, /抖音 新抖音号/);
+  assert.match(shown, /手动过一下验证/);
+  assert.doesNotMatch(shown, /raw\.handle_x9|previous\.handle_x9|我的抖音号|account_paused/);
+  assert.deepEqual(db().prepare("SELECT * FROM event ORDER BY id").all(), eventRows);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM command_audit").get().n, 0);
 });
 
 test("发送失败会记 failed，并在冷却后重试，不会静默丢掉", async () => {
