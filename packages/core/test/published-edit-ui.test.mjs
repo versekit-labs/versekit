@@ -75,7 +75,7 @@ test("ACC-edit-06/08 今天显示每条已发稿的动作，确认与放弃后�
     "/api/publishes/discard/discard-edit": remove,
   });
 
-  assert.match(main.innerHTML, /<h2 class="sec">要处理<\/h2>/);
+  assert.match(main.innerHTML, /data-task="w1"/);
   assert.doesNotMatch(main.innerHTML, /今天没有要你处理的/);
   assert.match(main.innerHTML, /href="https:\/\/example\.invalid\/post" target="_blank" rel="noopener noreferrer">打开这条/);
   assert.match(main.innerHTML, /正文里有链接（example\.invalid）/);

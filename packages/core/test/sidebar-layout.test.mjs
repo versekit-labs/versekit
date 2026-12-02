@@ -351,7 +351,7 @@ test("ACC-layout-02 今天页只显示当前账号组，不出现「账号组「
       current: () => ({ id: "g_a", name: "AssureLane" }),
       works: async () => ({ works: [] }),
       today: async () => ({
-        awaiting: [{ workId: work.id, cuts: [cut] }],
+        awaiting: [{ workId: work.id, title: work.title, cuts: [cut] }],
         problems: [],
         scheduled: [],
         results: [],

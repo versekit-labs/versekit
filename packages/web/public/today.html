@@ -6,31 +6,63 @@
 <title>今天 · Hifabu</title>
 <link rel="stylesheet" href="/app.css">
 <style>
-.focus{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:28px;padding:22px}
-.fh{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
-.fh .t{display:inline-flex;align-items:center;min-height:32px;font-size:18px;font-weight:700;letter-spacing:-.01em;color:inherit;text-decoration:none;min-width:0;overflow-wrap:anywhere}
-.fh .t:hover{text-decoration:underline}
-.prog{margin-left:auto;font-size:13px;color:var(--ink2)}
-.others{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}
-.oth{display:flex;gap:12px;align-items:center;padding:12px 14px;background:var(--paper);border:1px solid var(--line);border-radius:12px;min-width:0}
-.oth.bad{background:var(--bad-bg);border-color:var(--bad-line)}
-.oth .t{font-weight:600}
-.oth .bd{min-width:0}
-.oth .bd .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.oth .a{margin-left:auto;display:flex;gap:8px;flex:none}
-.oth.bad,.oth.edit-todo{flex-wrap:wrap}
-.oth.bad .bd,.oth.edit-todo .bd{flex:1 1 160px}
-.oth.bad .a,.oth.edit-todo .a{flex:0 1 auto;flex-wrap:wrap}
-.oth.edit-todo:not(.bad){border-color:var(--mark-line)}
-.oth.edit-todo .t a{display:inline-block;max-width:100%;line-height:32px;overflow:hidden;text-overflow:ellipsis;vertical-align:top;color:inherit}
-.oth.edit-todo .sub{overflow-wrap:anywhere}
-.oth .why{color:var(--bad);overflow-wrap:anywhere}
-.calm{padding:36px 28px}
-.calm h3{margin-bottom:4px}
-.side h2{margin-bottom:6px}
+/* 一个要处理的作品一块（REDESIGN2 第 1 节） */
+.hints{display:grid;gap:10px;margin-bottom:14px}
+.hint-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 16px;border:1px solid var(--mark-line);background:var(--mark-bg);border-radius:12px}
+.hint-bar.bad{border-color:var(--bad-line);background:var(--bad-bg)}
+.hint-bar .grow{flex:1;min-width:200px;overflow-wrap:anywhere}
+.task{margin-bottom:6px}
+.task-wrap{margin-bottom:22px}
+.row{display:flex;align-items:center;gap:12px;padding:10px 16px;border-top:1px solid var(--line2);min-height:56px;flex-wrap:wrap}
+.row:first-child{border-top:0;border-radius:11px 11px 0 0}
+.row:last-child{border-radius:0 0 11px 11px}
+.row .grow{flex:1;min-width:0}
+.row .t{font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.row .t small{font-size:12px;font-weight:400;color:var(--ink2)}
+.row .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.row .pf.big{width:28px;height:28px;border-radius:8px}
+.row .pf.big::before{width:16px;height:16px}
+.row.bad{background:var(--bad-bg)}
+.row .grow.words{min-width:150px}
+.say{font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
+.say.wait{color:var(--ink)}
+.say.bad{color:var(--bad);font-weight:600}
+.say.good{color:var(--good);font-weight:600}
+.task-head{align-items:flex-start;padding:16px}
+.task-thumb{display:block;flex:none;min-width:32px;min-height:32px}
+.task-thumb .cv{width:132px;height:74px;border-radius:8px}
+.task-head .grow{min-width:180px}
+.task-title{display:inline-flex;align-items:center;min-height:32px;font-size:16px;font-weight:700;color:inherit;text-decoration:none;overflow-wrap:anywhere}
+.task-title:hover{text-decoration:underline}
+.chips{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap}
+.chipx{display:inline-flex;align-items:center;gap:5px;color:var(--ink);white-space:nowrap}
+.chipx small{font-size:12px;color:var(--ink2)}
+.task-more{margin-left:2px}
+.tm{min-width:96px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .grow.link-title{display:flex;align-items:center;min-height:32px;text-decoration:none;color:inherit;min-width:120px}
+.row.next .more-menu,.row.next .pf,.row.recent .pf{flex:none}
+.row .grow.link-title span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .grow.link-title:hover span{text-decoration:underline}
+.more-menu{position:relative;display:inline-block}
+.more-menu summary.more{list-style:none;width:32px;height:32px;border-radius:7px;color:var(--ink2);font-size:18px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;user-select:none}
+.more-menu summary{list-style:none;cursor:pointer}
+.more-menu summary::-webkit-details-marker{display:none}
+.more-menu summary.more:hover,.more-menu[open] summary.more{background:var(--hover);color:var(--ink)}
+.more-pop{position:absolute;right:0;top:calc(100% + 4px);min-width:136px;background:var(--paper);border:1px solid var(--ctl);border-radius:9px;padding:4px;z-index:10;display:grid;gap:2px}
+.more-item{border:0;background:none;border-radius:6px;min-height:36px;padding:0 10px;text-align:left;font-size:13px;color:var(--ink);white-space:nowrap;display:flex;align-items:center;text-decoration:none}
+.more-item:hover{background:var(--hover)}
+.calm{padding:36px 28px;text-align:center;margin-bottom:22px}
 [data-action-controls]:disabled button:not(.btn){opacity:.45;cursor:default}
-@media (max-width:1040px){.focus{grid-template-columns:minmax(0,1fr)}.others{grid-template-columns:minmax(0,1fr)}}
-@media (max-width:560px){.oth{flex-wrap:wrap}.oth .a{margin-left:0}}
+@media (max-width:860px){
+  .task-thumb .cv{width:96px;height:54px}
+  .task-head .acts{width:100%;justify-content:flex-start}
+  .row.todo .acts{width:100%;justify-content:flex-start;padding-left:40px}
+  .tm{min-width:0}
+  .row.next,.row.recent{flex-wrap:nowrap;gap:8px}
+  .row.next .link-title,.row.recent .link-title{min-width:0}
+  .row.recent .say{white-space:nowrap}
+}
 </style>
 </head>
 <body data-page="today">
@@ -50,28 +82,23 @@
   const VK = window.VK;
   const shell = window.VKShell;
   const main = document.getElementById("main");
-  const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map(), privateDone: new Map() };
+  const state = { covers: new Map(), data: null, privateDone: new Map() };
   const panel = window.VKPanel(state);
-  const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage, openPublished } = panel;
-  const { studioLabel, studioHome, studioVideo, markPublic } = panel;
-  const { reloginText, reloginLink } = panel;
+  const { esc, cover, pfBadge, pfName, when, ratioText, ratioCls, WD, orderOf, PER_ITEM } = panel;
+  const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
+  const { legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewText, draftText } = panel;
+  const { canDrop, forcedPrivate, dropMessage, openPublished, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
     "publish.discardEdit": VK.discardPublishEdit,
   };
 
-  async function loadWork(id) {
-    if (!id) return null;
-    if (!state.cache.has(id)) state.cache.set(id, (await VK.work(id)).work);
-    return state.cache.get(id);
-  }
-
   async function openPrivateVideo(p) {
     const tab = window.open("about:blank", "_blank");
     if (tab) tab.opener = null;
     try {
-      const work = await loadWork(p.workId);
+      const { work } = await VK.work(p.workId);
       const draft = work?.cuts.flatMap((cut) => cut.publishes).find((row) => row.id === p.publishId);
       const url = studioVideo(draft?.url) ?? studioHome;
       if (tab) tab.location.replace(url);
@@ -82,225 +109,310 @@
     }
   }
 
-  function pickCut(work, prefer = null) {
-    if (!work) return null;
-    const needsReview = (cut) => cut.publishes.some(resultUnconfirmed);
-    if (prefer && work.cuts.some((c) => c.id === prefer && (cutHasPending(c) || needsReview(c)))) return prefer;
-    return (work.cuts.find(cutHasPending) ?? work.cuts.find(needsReview) ?? work.cuts.find((cut) => cut.publishes.some(legacyDouyinDraft)) ?? work.cuts[0])?.id ?? null;
-  }
-
-  function attentionWorks(data) {
-    const works = new Map((data.awaiting ?? []).map((w) => [w.workId, { ...w, reviews: [] }]));
-    for (const p of data.problems ?? []) {
-      if (!resultUnconfirmed(p) || !p.cutId) continue;
-      if (!works.has(p.workId)) works.set(p.workId, { workId: p.workId, title: p.workTitle, cuts: [], reviews: [] });
-      works.get(p.workId).reviews.push(p);
-    }
-    return [...works.values()];
-  }
-
-  async function refresh({ advance = false, keepCut = false, canDraw } = {}) {
+  async function refresh({ canDraw } = {}) {
     const data = await VK.today();
-    // 今天的待办、结果里没有成片，封面从作品列表（coverVersionId）按作品对上；读不到就退回占位。
+    // 今天的待办里没有成片，封面从作品列表（coverVersionId）按作品对上；读不到就退回占位。
     const works = (await VK.works().catch(() => null))?.works ?? [];
-    const awaiting = attentionWorks(data);
-    let focusId = state.focusId;
-    if (!keepCut && !awaiting.some((w) => w.workId === focusId)) {
-      // 后台更新时，如果没有下一项待办，留在当前作品，让人看到这一条的结果。
-      focusId = awaiting[0]?.workId ?? (canDraw ? focusId : null);
-    }
-    const work = focusId ? (await VK.work(focusId)).work : null;
     if (canDraw && !canDraw()) return false;
     state.data = data;
     state.covers = new Map(works.map((w) => [w.id, w.coverVersionId]));
-    state.cache.clear();
-    if (work) state.cache.set(focusId, work);
-    state.focusId = focusId;
-    // 单条不发后留在当前成片，便于看完成状态和恢复。
-    if (!keepCut && !(canDraw && work?.cuts.some((cut) => cut.id === state.cutId))) {
-      state.cutId = pickCut(work, advance ? null : state.cutId);
-    }
     render();
     if (!canDraw) panel.refreshPaused?.();
   }
 
+  const workUrl = (workId, { cutId, publishId } = {}) => `/work?id=${encodeURIComponent(workId)}` +
+    (cutId ? "&cut=" + encodeURIComponent(cutId) : publishId ? "&publish=" + encodeURIComponent(publishId) : "");
+  const btnLink = (href, label) => `<a class="btn" href="${esc(href)}">${esc(label)}</a>`;
+  const moreMenu = (items, label) => `<details class="more-menu"><summary class="more" aria-label="${esc(label)}">⋯</summary><div class="more-pop">${items.join("")}</div></details>`;
+  const moreLink = (href, label) => `<a class="more-item" href="${esc(href)}">${label}</a>`;
+  const moreButton = (attrs, label) => `<button class="more-item" type="button" ${attrs}>${label}</button>`;
+  const say = (tone, text) => `<div class="say ${tone}">${tone ? `<span class="dot ${tone}"></span>` : ""}${text}</div>`;
 
-  const egressWhere = (a) => `平时在${a.baseline?.countryName ?? "?"}${a.baseline?.city ? " " + a.baseline.city : ""}，现在是${a.now?.countryName ?? "?"}${a.now?.city ? " " + a.now.city : ""}`;
+  /** 要处理的作品：有平台稿等人，或有出了问题 / 要核对的稿。按最早要发的时间排。 */
+  function tasksOf(data) {
+    const tasks = new Map();
+    const at = (workId, title) => {
+      if (!tasks.has(workId)) tasks.set(workId, { workId, title: title ?? "", cuts: [], problems: [] });
+      const task = tasks.get(workId);
+      task.title ||= title ?? "";
+      return task;
+    };
+    for (const w of data.awaiting ?? []) {
+      at(w.workId, w.title).cuts = (w.cuts ?? []).map((c) => ({
+        ...c,
+        publishes: (c.publishes ?? []).map((p) => ({ ...p, id: p.publishId ?? p.id, cutId: c.cutId ?? c.id, cutTitle: c.title })),
+      }));
+    }
+    const listed = new Set((data.problems ?? []).map((p) => p.publishId));
+    for (const p of data.problems ?? []) at(p.workId, p.workTitle).problems.push(p);
+    // 刚标为改好的私享稿，当前页就地留一行结果。
+    for (const p of state.privateDone.values()) if (!listed.has(p.publishId)) at(p.workId, p.workTitle).problems.push(p);
+    const first = (task) => Math.min(Infinity, ...pendingOf(task).map((p) => p.scheduledAt ?? Number.MAX_SAFE_INTEGER));
+    return [...tasks.values()].sort((a, b) => first(a) - first(b));
+  }
+  const publishesOf = (task) => task.cuts.flatMap((c) => c.publishes);
+  const pendingOf = (task) => publishesOf(task).filter((p) => p.state === "pending_confirm");
+  const blocked = (p) => hardBlockers(p).length > 0;
+  /** 主按钮能确认的：TikTok 官方接口要单独设置，有阻断的要先处理。 */
+  const batchOf = (task) => pendingOf(task).filter((p) => !PER_ITEM.has(p.platform) && !blocked(p))
+    .sort((a, b) => (a.scheduledAt ?? Infinity) - (b.scheduledAt ?? Infinity) || orderOf(a.platform) - orderOf(b.platform));
 
-  function upcomingBox(all) {
-    // 现在发的确认后已经在发，不出现在「接下来要发」（ACC-v3-time-07）。
-    const scheduled = all.filter((r) => r.scheduledAt == null || r.scheduledAt > Date.now());
-    // 出口位置变了的账号：时间列写「暂停中」，位置处理完才会发（ACC-v3-egress-05）。
-    const list = scheduled.slice(0, 7).map((r) => `<div class="nx"><b>${esc(r.paused ? "暂停中" : when(r.scheduledAt).text)}</b>${pfBadge(r.platform)}` +
-      `<span class="ti" title="${esc(r.workTitle)}">${esc(r.workTitle)}</span></div>`).join("");
-    return `<div class="sidebox"><h2>接下来要发 · 你确认过的</h2>${scheduled.length ? "" : '<div class="sub">还没有确认过的。</div>'}${list}` +
-      `${scheduled.length > 7 ? `<div class="sub" style="padding-top:4px">还有 ${scheduled.length - 7} 条在后面</div>` : ""}</div>`;
+  /** 同一个平台在这个作品里有两条时，注明是哪一版。 */
+  function versionNote(task, p) {
+    const all = [...publishesOf(task), ...task.problems];
+    if (all.filter((x) => x.platform === p.platform).length < 2 || !p.cutTitle) return "";
+    const index = task.cuts.findIndex((c) => (c.cutId ?? c.id) === p.cutId);
+    const name = p.cutTitle !== task.title ? p.cutTitle : index >= 0 ? `成片 ${index + 1}` : "";
+    return name ? `<small>${esc(name)}</small>` : "";
   }
 
-  function problemRow(p) {
-    const thumb = cover(state.covers.get(p.workId), 52, 39);
-    const workUrl = `/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : "&publish=" + encodeURIComponent(p.publishId)}`;
-    const history = `<a class="btn" href="${esc(workUrl)}#history">看经过</a>`;
+  function row(task, p, { bad = false, words, actions = "", attrs = "", note = versionNote(task, p) }) {
+    return `<div class="row todo${bad ? " bad" : ""}" data-row="${esc(p.publishId ?? p.id ?? "")}"${attrs}>${bigBadge(p.platform, bad)}` +
+      `<div class="grow words"><div class="t">${esc(pfName(p.platform))}${note}</div>${words}</div>` +
+      (actions ? `<div class="acts">${actions}</div>` : "") + "</div>";
+  }
+  const bigBadge = (platform, bad) => pfBadge(platform, bad ? "err big" : "big");
+
+  /** 等确认的稿里，主按钮解决不了或要人多看一眼的，各占一行。 */
+  function pendingRows(task) {
+    return publishesOf(task).map((p) => {
+      const url = workUrl(task.workId, { cutId: p.cutId, publishId: p.id });
+      if (p.state === "pending_confirm") {
+        const blockers = hardBlockers(p);
+        const missed = p.reconfirmReason ? say("wait", esc(p.reconfirmReason)) : "";
+        if (blockers.length) {
+          const account = blockers.find((b) => b.accountId && b.code !== "account_banned" && !isCopyBlocker(b));
+          const reasons = blockers.map((b) => say("bad", esc([b.message, b.code === "account_banned" ? b.nextStep : ""].filter(Boolean).join(" "))));
+          return row(task, p, {
+            bad: true, words: reasons.join("") + missed,
+            actions: account ? btnLink(`system.html#tab=accounts&account=${encodeURIComponent(account.accountId)}`, account.nextStep)
+              : btnLink(url, PER_ITEM.has(p.platform) ? "去设置" : "去改"),
+          });
+        }
+        if (PER_ITEM.has(p.platform)) {
+          const login = loginAdvisory(p) ? `<div class="say">${pendingLoginHtml(p)}</div>` : "";
+          return row(task, p, { words: say("wait", "TikTok 要单独设置后发") + missed + login, actions: btnLink(url, "去设置") });
+        }
+        const rows = [];
+        if (p.nowBlock?.reason) {
+          const b = p.nowBlock;
+          let text = esc(b.reason);
+          if (b.by?.label && b.by.workId) text = text.replace(esc(b.by.label), `<a class="link" href="${esc(workUrl(b.by.workId, { cutId: b.by.cutId }))}">${esc(b.by.label)}</a>`);
+          rows.push(row(task, p, {
+            bad: true, words: say("bad", `${b.immediate === false ? "不能按这个时间发" : "现在发不了"}：${text}`) + missed,
+            actions: b.nextAt != null ? `<button class="btn" type="button" data-slot-publish="${esc(p.id)}">按这个时间发</button>` : btnLink(url, "去改"),
+          }));
+        } else if (loginAdvisory(p)) {
+          rows.push(row(task, p, {
+            words: say("wait", `可以先确认，重新登录${esc(pfName(p.platform))}后发`) + missed,
+            actions: reloginLink(loginAccountId(p), "btn"),
+          }));
+        } else if (missed) {
+          rows.push(row(task, p, { words: missed }));
+        }
+        return rows.join("");
+      }
+      if (legacyDouyinDraft(p)) {
+        return row(task, p, { words: say("wait", legacyDraftNote), actions: `<button class="btn" type="button" data-drop="${esc(p.id)}">取消</button>` });
+      }
+      if (p.state === "draft_pending") return row(task, p, { words: say("wait", draftText([p])), actions: btnLink(url, "看这一条") });
+      if (p.state === "notify_pending") return row(task, p, { words: say("wait", "需要你手动处理"), actions: btnLink(url, "去处理") });
+      return "";
+    }).join("") + duplicateRows(task) + missingRows(task);
+  }
+
+  /** 同一个平台会发两条，要人决定：一个平台说一句，按钮里选不发哪一条。 */
+  function duplicateRows(task) {
+    const groups = new Map();
+    for (const p of publishesOf(task).filter((x) => x.state === "pending_confirm" && duplicateNotes(x).length)) {
+      if (!groups.has(p.platform)) groups.set(p.platform, []);
+      groups.get(p.platform).push(p);
+    }
+    return [...groups].map(([platform, list]) => {
+      const label = (p) => cutName(task, p.cutId);
+      const words = list.length > 1 ? `会发两条同一个作品：${list.map((p) => esc(label(p))).join("、")}`
+        : duplicateNotes(list[0]).map((n) => esc(n.message)).join("");
+      const choices = list.map((p) => moreButton(`data-skip-pub="${esc(p.id)}"`, `不发「${esc(label(p))}」这条`));
+      return row(task, { platform }, {
+        note: "", words: say("wait", words),
+        actions: `<details class="more-menu"><summary class="btn">选一条不发</summary><div class="more-pop">${choices.join("")}</div></details>`,
+      });
+    }).join("");
+  }
+
+  /** 送到时没生成、现在能补上的平台稿（ACC-confirm-fb-04）；补不了的在作品页看。 */
+  function missingRows(task) {
+    const seen = new Set();
+    return task.cuts.flatMap((cut) => (cut.missing ?? []).map((m) => ({ cut, m }))).filter(({ m }) => {
+      if (!m.canApply || seen.has(m.accountId)) return false;
+      seen.add(m.accountId);
+      return true;
+    }).map(({ cut, m }) => row(task, { platform: m.platform }, {
+      words: say("", esc(String(m.reason ?? "").replace(/^[^·]*·\s*/, ""))),
+      actions: `<button class="btn" type="button" data-miss="${esc(m.accountId)}" data-cut="${esc(cut.cutId ?? cut.id)}">补上</button>`,
+    })).join("");
+  }
+
+  function problemRow(task, p) {
+    const url = workUrl(p.workId, { cutId: p.cutId, publishId: p.publishId });
+    const history = `${url}#history`;
+    const name = pfName(p.platform);
     const privateDone = state.privateDone.has(p.publishId);
-    const privateAction = forcedPrivate(p) && !privateDone
-      ? `<button class="btn" type="button" data-open-studio="${esc(p.publishId)}">${studioLabel}</button>${markPublic(p.publishId)}` : "";
+    const privateActions = forcedPrivate(p) && !privateDone
+      ? `<button class="btn" type="button" data-open-studio="${esc(p.publishId)}">${studioLabel}</button><button class="btn" type="button" data-ack="${esc(p.publishId)}">我已改成公开</button>` : "";
+    const historyMenu = moreMenu([moreLink(history, "看经过")], `更多：${name}`);
     if (resultUnconfirmed(p)) {
-      return `<div class="oth edit-todo"><span class="st wait"></span>${thumb}` +
-        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${pfBadge(p.platform)} ${esc(pfName(p.platform))}：${reviewMessage}</div></div>` +
-        `<div class="a">${reviewActions(p)}</div></div>`;
+      return row(task, p, { words: say("wait", reviewMessage), actions: reviewActions(p, { compact: true }) });
     }
     if (p.pendingEdit || p.publishedLinks?.length) {
       const links = p.publishedLinks ?? [];
-      const account = [p.cutTitle ? esc(p.cutTitle) : "", `<span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>`, p.accountName ? esc(p.accountName) : ""].filter(Boolean).join(" · ");
-      const edit = p.pendingEdit ? (p.error?.code === "published_copy_changed" ? p.error.message
-        : `已发出的和最新文案不一样，请在${pfName(p.platform)}里编辑。`) : "";
+      const account = [p.cutTitle, p.accountName].filter(Boolean).map(esc).join(" · ");
+      const edit = p.pendingEdit ? (p.error?.code === "published_copy_changed" ? p.error.message : `已发出的和最新文案不一样，请在${name}里编辑。`) : "";
       const linkNotes = p.error?.code === "copy_has_link" ? [p.error.message] : links.map((link) => link.message);
       const messages = [...linkNotes, edit].filter(Boolean);
-      const actions = (p.actions ?? []).map(({ label, url, command, args }) => {
-        if (url) return openPublished(url, label);
+      const actions = (p.actions ?? []).map(({ label, url: href, command, args }) => {
+        if (href) return openPublished(href, label);
         if (!Object.hasOwn(editCommands, command) || args?.publishId !== p.publishId) return "";
         return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
       }).join("");
-      const tone = links.length || privateAction ? "bad" : "wait";
-      return `<div class="oth edit-todo ${tone}" data-published-todo="${esc(p.publishId)}"><span class="st ${tone}"></span>${thumb}` +
-        `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${account}</div>` +
-        messages.map((message) => `<div class="sub${links.length ? " why" : ""}">${esc(message)}</div>`).join("") +
-        (privateAction ? `<div class="sub why">${esc(p.error.message)} ${history}</div>` : "") +
-        (privateDone ? '<div class="sub" role="status">已标为改好</div>' : "") +
-        `</div><div class="a">${privateAction}${actions}</div></div>`;
+      const bad = links.length > 0 || Boolean(privateActions);
+      return row(task, p, {
+        // 成片和账号写在下面一行，名字旁不再重复版本。
+        bad, note: "", attrs: ` data-published-todo="${esc(p.publishId)}"`,
+        words: (account ? `<div class="say">${account}</div>` : "") +
+          messages.map((message) => say(links.length ? "bad" : "wait", esc(message))).join("") +
+          (privateActions ? say("bad", esc(p.error.message)) : "") +
+          (privateDone ? '<div class="say" role="status">已标为改好</div>' : ""),
+        actions: privateActions + actions + historyMenu,
+      });
     }
-    if (privateDone) return `<div class="oth"><span class="st done"></span>${thumb}` +
-      `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub" role="status">${pfBadge(p.platform)} ${esc(pfName(p.platform))}：已标为改好</div></div></div>`;
-    return `<div class="oth bad"><span class="st bad"></span>${thumb}` +
-      `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${pfBadge(p.platform, "err")} ${esc(pfName(p.platform))}：${p.state === "published_limited" ? "已发出，但" : ""}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
-      `<div class="a">${privateAction}${history}${canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : ""}</div></div>`;
+    if (privateDone) return row(task, p, { words: `<div class="say" role="status">${esc(name)}：已标为改好</div>` });
+    const limited = p.state === "published_limited";
+    const reason = p.error?.message ?? "原因还没记下来";
+    const droppable = canDrop(p);
+    return row(task, p, {
+      bad: true,
+      words: say("bad", `${limited ? "已发出，但" : "没发出去："}${esc(reason)}`),
+      actions: privateActions + (droppable ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button>` : "") +
+        moreMenu([moreLink(history, "看经过"), ...(droppable ? [moreButton(`data-drop="${esc(p.publishId)}"`, "不发了")] : [])], `更多：${name}`),
+    });
+  }
+
+  const chipTime = (p) => {
+    const w = p.scheduledAt == null ? null : when(p.scheduledAt);
+    const time = p.paused ? "暂停中" : !w ? "还没定时间" : w.day === "今天" ? w.t : w.text;
+    return p.platform === "douyin" ? `${time} · 公开发布` : time;
+  };
+
+  function taskBlock(task, primary) {
+    const batch = batchOf(task);
+    const reviews = task.problems.filter(resultUnconfirmed).length;
+    const first = task.cuts.length ? workUrl(task.workId) : workUrl(task.workId, { cutId: task.problems[0]?.cutId, publishId: task.problems[0]?.publishId });
+    const chips = batch.length
+      ? `<span>${batch.length} 条等你确认：</span>` + batch.map((p) => `<span class="chipx">${pfBadge(p.platform)}${esc(chipTime(p))}${versionNote(task, p)}</span>`).join("")
+      : "";
+    const review = reviews ? `<span>${reviewText(reviews)}</span>` : "";
+    const id = esc(task.workId);
+    const actions = batch.length
+      ? `<div class="acts"><button class="btn" type="button" data-confirm="${id}" data-mode="now">现在就发</button>` +
+        `<button class="btn${primary ? " pri" : ""}" type="button" data-confirm="${id}" data-mode="scheduled">确认，按时间发</button>` +
+        `<span class="task-more">${moreMenu([moreButton(`data-skip-work="${id}"`, "先不发")], "更多：先不发")}</span></div>`
+      : "";
+    return `<div class="task-wrap" data-task="${id}"><section class="panel task" aria-label="${esc(task.title)}">` +
+      `<div class="row task-head"><a class="task-thumb" href="${esc(first)}" tabindex="-1" aria-hidden="true">${cover(state.covers.get(task.workId), 132, 74)}</a>` +
+      `<div class="grow"><a class="task-title" href="${esc(first)}">${esc(task.title)}</a>` +
+      (chips || review ? `<div class="chips sub">${chips}${review}</div>` : "") + `</div>${actions}</div>` +
+      pendingRows(task) + task.problems.map((p) => problemRow(task, p)).join("") +
+      `</section><a class="link" href="${esc(first)}">看内容、改标题或时间</a></div>`;
+  }
+
+  const hint = (words, action, { bad = false, attrs = "" } = {}) =>
+    `<div class="hint-bar${bad ? " bad" : ""}"${attrs}><div class="grow">${words}</div>${action}</div>`;
+
+  /** 要人动手、又不属于某个作品的事，页顶各一句话。 */
+  function hintsOf(data, hasTasks) {
+    const out = [];
+    // 出口位置变了：排在最上面（ACC-v3-egress-03）。
+    const eg = data.egress;
+    if (eg?.pausedCount) {
+      const a = eg.paused[0];
+      const place = (x) => `${x?.countryName ?? "?"}${x?.city ? " " + x.city : ""}`;
+      out.push(hint(`出口位置变了：平时在${esc(place(a.baseline))}，现在是${esc(place(a.now))}。` +
+        `${esc([...new Set(eg.paused.map((x) => pfName(x.platform)))].join("、"))}先暂停发布，已确认的不会丢。`,
+        btnLink("system.html#tab=devices", "去处理"), { attrs: " data-egress-todo" }));
+    }
+    // 视频号登录过期：提前放在这里，不等到发布失败才知道。
+    for (const r of data.relogin ?? []) {
+      out.push(hint(`<span class="pfn">${r.platform ? pfBadge(r.platform, "err") : ""}${esc(r.text)}</span>：扫完之前，排着要发的内容发不出去。`,
+        btnLink("system.html#tab=accounts", "去扫码"), { bad: true }));
+    }
+    // 飞书到不了时，确认只能在这里做，别让人干等手机上的卡片。
+    const nt = data.notify;
+    const why = { off: "你选了不用飞书", failed: `飞书卡片发不出去（${nt?.reason ?? "原因见系统页"}）`, confirm_off: "「要你确认的」没有发往飞书" }[nt?.why];
+    if (why && hasTasks) out.push(hint(`${esc(why)}，要你确认的只在这里。`, btnLink("system.html#tab=notify", "去看通知"), { attrs: " data-notify-note" }));
+    return out.length ? `<div class="hints">${out.join("")}</div>` : "";
+  }
+
+  function waitingSections(list) {
+    return list.map(({ platform, count, publishes }) => {
+      const rows = publishes.map((p) => `<div class="row todo">${bigBadge(p.platform ?? platform, false)}<div class="grow words">` +
+        `<a class="task-title" href="${esc(workUrl(p.workId, { cutId: p.cutId }))}">${esc(p.workTitle)}</a>${say("wait", esc(reloginText(platform)))}</div>` +
+        `<div class="acts">${reloginLink(p.accountId, "btn")}</div></div>`).join("");
+      return `<section data-waiting-for-login><h2 class="sec">${count} 条已确认，等你重新登录${esc(pfName(platform))}</h2><div class="panel">${rows}</div></section>`;
+    }).join("");
+  }
+
+  /** 接下来要发：只列已确认还没发的（现在发的确认后已经在发，不在这里，ACC-v3-time-07）。 */
+  function upcomingSection(all) {
+    const list = all.filter((p) => p.state === "queued" && !p.waitingForLogin && (p.paused || p.scheduledAt == null || p.scheduledAt > Date.now()))
+      .sort((a, b) => (a.scheduledAt ?? Infinity) - (b.scheduledAt ?? Infinity));
+    if (!list.length) return "";
+    return `<section data-upcoming><h2 class="sec">接下来要发</h2><div class="panel">${list.map((p) => {
+      const url = workUrl(p.workId, { cutId: p.cutId, publishId: p.publishId });
+      const menu = moreMenu([moreLink(url, "改时间"), moreButton(`data-withdraw="${esc(p.publishId)}"`, "不发了")], "更多：改时间、不发了");
+      // 出口位置变了的账号：时间列写「暂停中」（ACC-v3-egress-05）。
+      return `<div class="row next"><b class="tm">${esc(p.paused ? "暂停中" : when(p.scheduledAt).text)}</b>${pfBadge(p.platform)}` +
+        `<a class="grow link-title" href="${esc(url)}"><span>${esc(p.workTitle)}</span></a>${menu}</div>`;
+    }).join("")}</div></section>`;
+  }
+
+  /** 最近发的：只列和平时差得多的（2 倍以上或一半以下），最多 3 行。 */
+  function recentSection(results) {
+    const list = results.filter((r) => ratioCls(r.multiple)).slice(0, 3);
+    if (!list.length) return "";
+    return `<section data-recent><h2 class="sec">最近发的</h2><div class="panel">${list.map((r) => {
+      const up = ratioCls(r.multiple) === "up";
+      return `<div class="row recent">${pfBadge(r.platform)}<a class="grow link-title" href="${esc(workUrl(r.workId, { cutId: r.cutId, publishId: r.publishId }))}"><span>${esc(r.workTitle)}</span></a>` +
+        `<span class="say ${up ? "good" : "bad"}">${ratioText(r.multiple)}，比平时${up ? "好" : "差"}</span></div>`;
+    }).join("")}</div><a class="link" href="data.html">看全部数据</a></section>`;
   }
 
   function render() {
     const data = state.data;
-    const current = VK.current();
     if (!data) return;
-    const scheduled = (data.scheduled ?? []).filter((p) => !p.waitingForLogin);
-    const waitingForLogin = data.waitingForLogin ?? [];
-    const awaiting = attentionWorks(data);
-    const problems = data.problems ?? [];
-    const work = state.focusId ? state.cache.get(state.focusId) : null;
-    const cut = work?.cuts.find((c) => c.id === state.cutId) ?? work?.cuts[0] ?? null;
-    const left = work ? work.cuts.filter(cutHasPending) : [];
-    const awaitingMe = left.length + draftsOf(work).length + reviewsOf(work).length;
-    const heading = `${new Date().getMonth() + 1} 月 ${new Date().getDate()} 日 ${WD[new Date().getDay()]}`;
-
-    let focus = "";
-    if (work && cut) {
-      focus = `<div class="panel focus"><div class="fh"><span class="st ${awaitingMe ? "wait" : "done"}"></span>` +
-        `<a class="t" href="/work?id=${encodeURIComponent(work.id)}">${esc(work.title)}</a>` +
-        `<span class="sub">${esc(when(work.createdAt).day)} 送到</span>` +
-        `<span class="prog">${progressText(work)}</span></div>` +
-        confirmPanel(work, cut) +
-        `<div>${cutSteps(work, cut.id)}${upcomingBox(scheduled)}</div></div>`;
-    } else if (awaiting.length) {
-      focus = `<div class="panel calm"><h3>正在读这条作品的成片…</h3></div>`;
-    } else if (!problems.length && !waitingForLogin.length && !data.relogin?.length && !data.egress?.pausedCount) {
-      focus = `<div class="panel calm"><h3>今天没有要你处理的</h3><div class="sub">${
-        scheduled.length
-          ? `接下来 ${scheduled.length} 条已经确认过，会按时间发。最近一条：${esc(when(scheduled[0].scheduledAt).text)}，${esc(pfName(scheduled[0].platform))}。`
-          : "没有等确认的，也没有排着要发的。新作品送到后会出现在这里。"
-      }</div></div>`;
-    }
-
-    const others = awaiting.filter((w) => w.workId !== state.focusId);
-    const more = others.map((w) => {
-      const pend = w.cuts.flatMap((c) => c.publishes.filter((p) => p.state === "pending_confirm"));
-      const n = pend.length;
-      const drafts = draftsOf(w);
-      const draftSummary = draftText(drafts);
-      const legacy = drafts.some(legacyDouyinDraft) ? `<div class="sub">${legacyDraftNote}</div>` : "";
-      const review = w.reviews[0];
-      const summary = [n && `${n} 条等你确认`, reviewText(w.reviews.length), draftSummary].filter(Boolean).join(" · ");
-      const href = `/work?id=${encodeURIComponent(w.workId)}${!n && review ? `&cut=${encodeURIComponent(review.cutId)}` : ""}`;
-      const action = n ? "去确认" : review ? "去核对" : drafts.length ? "看草稿" : "查看";
-      return `<div class="oth"><span class="st wait"></span>${cover(state.covers.get(w.workId), 52, 39)}` +
-        `<div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${summary}</div>${legacy}</div>` +
-        `<div class="a"><a class="btn" href="${esc(href)}">${action}</a></div></div>`;
-    }).join("");
-    const badOnes = problems.filter((p) => !resultUnconfirmed(p) || !p.cutId).map(problemRow).join("");
-    const doneOnes = [...state.privateDone.values()].filter((p) => !problems.some((row) => row.publishId === p.publishId)).map(problemRow).join("");
-    // 要重新扫码的账号（视频号）：登录过期了，提前放进「要处理」，不等到发布失败才知道。
-    const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
-      `<div class="bd"><div class="t"><span class="pfn">${r.platform ? pfBadge(r.platform, "err") : ""}${esc(r.text)}</span></div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
-      `<div class="a"><a class="btn" href="system.html#tab=accounts">去扫码</a></div></div>`).join("");
-    const waitingRows = waitingForLogin.map(({ platform, count, publishes }) => {
-      const rows = publishes.map((p) => {
-        const href = `/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : ""}`;
-        return `<div class="oth edit-todo"><span class="st wait"></span>${cover(state.covers.get(p.workId), 52, 39)}` +
-          `<div class="bd"><div class="t"><a href="${esc(href)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(reloginText(platform))}</div></div>` +
-          `<div class="a">${reloginLink(p.accountId, "btn")}</div></div>`;
-      }).join("");
-      return `<section data-waiting-for-login><h2 class="sec">${count} 条已确认，等你重新登录${esc(pfName(platform))}</h2><div class="others">${rows}</div></section>`;
-    }).join("");
-
-    const results = (data.results ?? []).slice(0, 5).map((r) => {
-      const q = r.multiple;
-      const width = q == null ? 0 : Math.min(100, q * 40);
-      const verdict = q == null ? "还没法比" : esc(r.verdictLabel ?? "");
-      const verdictTitle = q == null ? ` title="${esc(r.reason ?? "")}"` : "";
-      const typ = q == null ? '<span class="sub">—</span>'
-        : `<div class="typ ${ratioCls(q)}" role="img" aria-label="${ratioText(q)}，${verdict}" title="竖线是这个账号最近 20 条的中位数"><i style="width:${width}%"></i><u></u></div>`;
-      return `<tr><td><a class="wcell" href="/work?id=${encodeURIComponent(r.workId)}${r.cutId ? "&cut=" + encodeURIComponent(r.cutId) : ""}">` +
-        `${cover(state.covers.get(r.workId), 48, 36)}<span><b>${esc(r.workTitle)}</b>` +
-        `<span class="sub">${esc(r.cutTitle ?? "")}${r.cutTitle ? " · " : ""}${esc(when(r.publishedAt).day)} 发</span></span></a></td>` +
-        `<td><span class="pfn">${pfBadge(r.platform)}${esc(pfName(r.platform))}</span>${r.accountName ? `<div class="sub">${esc(r.accountName)}</div>` : ""}</td>` +
-        `<td class="n">${fmt(r.play24h)}</td><td class="n sub">${fmt(r.baselineMedian)}</td><td>${typ}</td>` +
-        `<td class="n"><span class="x ${ratioCls(q)}">${ratioText(q)}</span><div class="sub"${verdictTitle}>${verdict}</div></td></tr>`;
-    }).join("");
-
-    // 出口位置变了：最上面（确认面板之上）一条待办，点「去处理」到系统页的设备分段（ACC-v3-egress-03）。
-    const eg = data.egress;
-    const egressTodo = eg?.pausedCount
-      ? `<div class="others" data-egress-todo><div class="oth"><span class="st wait"></span>` +
-        `<div class="bd"><div class="t">出口位置变了：${esc(egressWhere(eg.paused[0]))}</div>` +
-        `<div class="sub why">${esc([...new Set(eg.paused.map((a) => pfName(a.platform)))].join("、"))}先暂停发布，已确认的不会丢。多半是发布机开了代理。</div></div>` +
-        `<div class="a"><a class="btn" href="system.html#tab=devices">去处理</a></div></div></div>`
-      : "";
-
-    // 飞书关了、没送到、或关了「要你确认的」：确认只能在网页上做。写一句，别让人干等手机上的卡片。
-    const nt = data.notify;
-    const notifyWhy = { off: "你选了不用飞书", failed: `飞书卡片发不出去（${nt?.reason ?? "原因见系统页"}）`, confirm_off: "「要你确认的」没有发往飞书" }[nt?.why];
-    const notifyNote = notifyWhy && awaiting.length
-      ? `<div class="sub" data-notify-note style="padding:0 0 10px">${esc(notifyWhy)}，要你确认的只在这里。<a class="link" href="system.html#tab=notify">去看通知</a></div>`
-      : "";
-    const arrivals = (data.arrivals ?? []).map(({ message }) =>
-      `<div class="sub" data-delivery-arrival style="padding:0 0 10px">${esc(message)}</div>`).join("");
-
+    const tasks = tasksOf(data);
+    const waiting = data.waitingForLogin ?? [];
+    const primary = tasks.find((task) => batchOf(task).length)?.workId;
+    const busy = (data.awaiting?.length ?? 0) || (data.problems?.length ?? 0) || waiting.length || data.relogin?.length || data.egress?.pausedCount;
+    const now = new Date();
     main.innerHTML = panel.actionContent(
-      `<div class="hd"><h1>今天</h1><span class="sub">${heading}${current ? " · " + esc(current.name) : ""}</span></div>` +
-      (current ? "" : `<div class="panel empty">还没有账号组。<a class="link" href="/system#groups">先建一个账号组 →</a></div>`) +
-      egressTodo +
-      notifyNote +
-      arrivals +
-      focus +
-      (badOnes || relogin ? '<h2 class="sec">要处理</h2>' : "") +
-      `<div class="others" ${more || badOnes || relogin || doneOnes ? "" : "hidden"}>${relogin}${more}${badOnes}${doneOnes}</div>` +
-      waitingRows +
-      `<h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>` +
-      (results
-        ? `<div class="tblwrap"><table><thead><tr><th>作品</th><th>平台</th><th class="n">24 小时播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${results}</tbody></table></div><div class="sub" style="padding-top:8px"><a class="link" href="data.html">看全部 →</a></div>`
-        : '<div class="panel empty">发布满 24 小时后，这里会出现每条和平时的对比。</div>'));
-
-    for (const video of main.querySelectorAll("video[data-media]")) {
-      video.addEventListener("error", () => {
-        video.outerHTML = fallback(video.dataset.label || "这支成片", "成片文件读不到");
-      }, { once: true });
-    }
+      `<div class="hd"><h1>今天</h1><span class="sub">${now.getMonth() + 1} 月 ${now.getDate()} 日 ${WD[now.getDay()]}</span></div>` +
+      (VK.current() ? "" : `<div class="panel empty">还没有账号组。<a class="link" href="/system#groups">先建一个账号组 →</a></div>`) +
+      hintsOf(data, Boolean(data.awaiting?.length)) +
+      (busy ? "" : '<div class="panel calm">今天没有要你处理的。新作品送到后会出现在这里。</div>') +
+      tasks.map((task) => taskBlock(task, task.workId === primary)).join("") +
+      waitingSections(waiting) +
+      upcomingSection(data.scheduled ?? []) +
+      recentSection(data.results ?? []));
   }
 
-  async function act(fn, okMessage, opts) {
+  async function act(fn, okMessage) {
     if (panel.actionBlocked()) return;
     panel.setActionBusy(true);
     try {
       await fn();
       if (okMessage) window.VKShell?.toast(okMessage);
-      await refresh(opts);
+      await refresh();
       await window.VKShell?.refreshTodo?.(state.data, { notify: true });
     } catch (err) {
       window.VKShell?.toast(err.message || "没成功");
@@ -311,35 +423,68 @@
     }
   }
 
+  const cutIdsOf = (task, list) => [...new Set(list.map((p) => p.cutId))].filter((id) => task.cuts.some((c) => (c.cutId ?? c.id) === id));
+  const cutName = (task, cutId) => {
+    const index = task.cuts.findIndex((c) => (c.cutId ?? c.id) === cutId);
+    const title = task.cuts[index]?.title;
+    return title && title !== task.title ? title : task.cuts.length > 1 ? `成片 ${index + 1}` : "成片";
+  };
+
+  /** 一个作品一次确认：待确认的成片逐支确认，部分没成功时说清是哪支。两个按钮各自就是一次确认。 */
+  function confirmWork(workId, mode) {
+    const task = tasksOf(state.data).find((t) => t.workId === workId);
+    if (!task) return;
+    const batch = batchOf(task);
+    act(async () => {
+      const lines = [];
+      const failures = [];
+      let waitN = 0;
+      for (const cutId of cutIdsOf(task, batch)) {
+        try {
+          const res = await VK.approveCut(cutId, mode);
+          waitN += pausedOf(batch.filter((p) => p.cutId === cutId)).length;
+          if (res.blocked?.length) lines.push(res.message ?? [`已确认 ${res.approved?.length ?? 0} 条`,
+            ...res.blocked.map((b) => `${pfName(b.platform)}：${b.reason}，没带上`)].join("；"));
+          for (const h of res.held ?? []) lines.push(`${pfName(h.platform)} ${mode === "now" ? "现在发不了" : "不能按这个时间发"}：${h.reason}`);
+          for (const p of res.approved ?? []) if (p.waitingForLogin) lines.push(reloginText(p.platform));
+        } catch (err) {
+          failures.push(`${cutName(task, cutId)}：${err.message || "没成功"}`);
+        }
+      }
+      if (failures.length) lines.unshift(`没确认上：${failures.join("；")}`);
+      const done = waitN ? `已确认，其中 ${waitN} 条等位置处理完再发` : mode === "now" ? "已确认，现在开始发" : "已确认，会按时间发";
+      window.VKShell?.toast(lines.length ? [...new Set(lines)].join("；") : done);
+    });
+  }
+
+  function skipWork(workId) {
+    const task = tasksOf(state.data).find((t) => t.workId === workId);
+    if (!task) return;
+    act(async () => {
+      for (const cutId of cutIdsOf(task, pendingOf(task))) await VK.skipCut(cutId);
+    }, "好，先不发");
+  }
+
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-ver],[data-edit-command]");
+    const el = event.target.closest("[data-confirm],[data-skip-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
+    const problem = (id) => state.data.problems?.find((p) => p.publishId === id);
 
-    if (d.cut && !d.miss) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; render(); return; }
-
-    if (d.more) { state.opened.has(d.more) ? state.opened.delete(d.more) : state.opened.add(d.more); render(); return; }
-
-    if (d.ver) {
-      const [cutId, versionId] = d.ver.split(":");
-      state.ver.set(cutId, versionId);
-      render();
-      return;
-    }
-
-    if (d.skip) { act(() => VK.skipCut(d.skip), "好，这支先不发", { advance: true }); return; }
+    if (d.confirm) { confirmWork(d.confirm, d.mode); return; }
+    if (d.skipWork) { skipWork(d.skipWork); return; }
     if (d.retry) {
-      const p = state.data.problems.find((p) => p.publishId === d.retry);
+      const p = problem(d.retry);
       if (p && !resultUnconfirmed(p)) act(() => VK.retryPublish(d.retry), "正在重试");
       return;
     }
     if (d.openStudio) {
-      const p = state.data.problems.find((p) => p.publishId === d.openStudio);
+      const p = problem(d.openStudio);
       if (p) openPrivateVideo(p);
       return;
     }
     if (d.ack) {
-      const p = state.data.problems.find((p) => p.publishId === d.ack);
+      const p = problem(d.ack);
       if (p) act(async () => {
         await VK.ackPublish(d.ack);
         state.privateDone.set(d.ack, p);
@@ -347,7 +492,6 @@
       return;
     }
     if (Object.hasOwn(editCommands, d.editCommand)) {
-      if (panel.guard()) return;
       act(async () => {
         const result = await editCommands[d.editCommand](d.publishId);
         window.VKShell?.toast(result.message);
@@ -355,32 +499,26 @@
       return;
     }
     if (d.drop) {
-      const focus = state.cache.get(state.focusId);
-      if (draftsOf(focus).some((p) => p.id === d.drop && legacyDouyinDraft(p))) {
-        act(() => VK.dropPublish(d.drop), "已取消这条旧草稿");
-        return;
-      }
-      const p = state.data.problems.find((p) => p.publishId === d.drop);
+      const old = (state.data.awaiting ?? []).flatMap((w) => w.cuts.flatMap((c) => c.publishes))
+        .find((p) => (p.publishId ?? p.id) === d.drop && legacyDouyinDraft(p));
+      if (old) { act(() => VK.dropPublish(d.drop), "已取消这条旧草稿"); return; }
+      const p = problem(d.drop);
       if (p) act(async () => {
-        const work = p.cutTitle ? null : await loadWork(p.workId).catch(() => null);
-        const cutTitle = p.cutTitle ?? work?.cuts.find((cut) => cut.publishes.some((row) => row.id === p.publishId))?.title ?? p.workTitle;
+        const work = p.cutTitle ? null : (await VK.work(p.workId).catch(() => null))?.work;
+        const cutTitle = p.cutTitle ?? work?.cuts.find((cut) => cut.publishes.some((x) => x.id === p.publishId))?.title ?? p.workTitle;
         await VK.dropPublish(p.publishId);
         window.VKShell?.toast(dropMessage(p, cutTitle));
       });
-      return;
     }
   });
 
+  // 「按这个时间发」「这条不发」「补上」、撤回和结果核对三个出口由共用部件处理。
   panel.bind({
     main,
     render: () => render(),
     reload: () => refresh(),
-    acceptLatest: (work) => state.cache.set(work.id, work),
-    act: (fn, msg, opts) => act(fn, msg, opts),
-    current: () => {
-      const work = state.focusId ? state.cache.get(state.focusId) : null;
-      return { work, cut: work?.cuts.find((c) => c.id === state.cutId) ?? work?.cuts[0] ?? null };
-    },
+    act: (fn, msg) => act(fn, msg),
+    current: () => ({ work: null, cut: null }),
   });
   const reconnect = (waitingLong) => shell.showReconnect(main, "今天", waitingLong);
   await shell.retryRead(async () => {
@@ -392,9 +530,8 @@
     displayed: () => [
       ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
       ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.results ?? []),
-      ...[...state.cache.values()].flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
     ],
-    editing: () => Boolean(state.ed || main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    editing: () => Boolean(main.querySelector("[data-review-form], [data-action-controls]:disabled")),
     refresh: (canDraw) => shell.retryRead(async () => {
       if (!canDraw() || await refresh({ canDraw }) === false) return false;
       await shell.refreshTodo(state.data);
