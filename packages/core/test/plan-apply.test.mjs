@@ -180,7 +180,8 @@ test("ACC-confirm-fb-01/02：默认文案放进某平台超限：照常生成，
   assert.equal(r.rejected.length, 0);
   const view = () => store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "xiaohongshu");
   assert.equal(view().title, "x".repeat(25), "不自动截断");
-  assert.deepEqual(view().blockers, [{ code: "copy_too_long", field: "title", blocksConfirm: true, message: "标题 25 字，小红书最多 20 字", nextStep: "改短" }]);
+  assert.deepEqual(view().blockers, [{ code: "copy_too_long", field: "title", blocksConfirm: true, message: "标题 25 字，小红书最多 20 字", nextStep: "改短",
+    overage: { platform: "xiaohongshu", label: "标题", actual: 25, limit: 20, unit: "字" } }]);
   assert.deepEqual(store.showWork(work.id).cuts[1].publishes.find((p) => p.platform === "bilibili").blockers, []);
   store.editPublish({ publishId: view().id, title: "x".repeat(20) });
   assert.deepEqual(view().blockers, [], "标题改到 20 字以内后再读，blockers 为空");

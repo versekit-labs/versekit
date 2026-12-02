@@ -176,7 +176,7 @@ window.VKPanel = function createPanel(state) {
       ? `<div class="tags">${p.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join("")}</div>`
       : '<div class="bd"><span class="none">没有话题</span></div>'}</div>${detCover(p)}</div>`;
   const isOpen = (id) => Boolean(state.opened?.has(id));
-  const isCopyBlocker = (b) => b.code === "copy_has_link" || b.code === "copy_too_long";
+  const isCopyBlocker = (b) => b.code === "copy_has_link" || b.code === "copy_too_long" || b.code === "preflight_failed";
   /** 一条平台稿的问题和动作：文案超限「改短」打开这个平台的编辑；账号问题到系统页的账号（ACC-confirm-fb-05）。 */
   const blockerHtml = (p) => {
     const blockers = p.blockers ?? [];
@@ -187,7 +187,7 @@ window.VKPanel = function createPanel(state) {
       if (b.code === "copy_has_link") {
         return `${text} <button class="link" type="button" data-ed="fix-link" data-arg="${esc(p.id)}" data-field="${esc(b.field)}">改</button>`;
       }
-      if (b.code === "copy_too_long") {
+      if (isCopyBlocker(b)) {
         return p.platform === "tiktok-api" ? `${text} <span class="sub">在下面的说明里改短</span>`
           : `${text} <button class="link" type="button" data-ed="fix" data-arg="${esc(p.id)}" data-field="${esc(b.field ?? "title")}">${esc(b.nextStep)}</button>`;
       }
@@ -828,10 +828,12 @@ window.VKPanel = function createPanel(state) {
         const held = res.held ?? [];
         // 暂停期间确认：不说「现在开始发」，说其中几条等位置处理完再发（ACC-v3-egress-05）。
         const waitN = pausedOf(batchOf(cur.cut)).length;
-        const skippedBlocked = res.blocked ?? [];
         // 提示条只是提醒；原因同时留在被挡住的那一行上，刷新后还在（ACC-confirm-fb-08）。
-        if (held.length) window.VKShell?.toast(held.map((h) => `${pfName(h.platform)} ${mode === "now" ? "现在发不了" : "不能按这个时间发"}：${h.reason}`).join("；"));
-        else if (skippedBlocked.length) window.VKShell?.toast(`已确认，${skippedBlocked.map((b) => `${pfName(b.platform)}${b.reason}，没带上`).join("；")}`);
+        const heldLines = held.map((h) => `${pfName(h.platform)} ${mode === "now" ? "现在发不了" : "不能按这个时间发"}：${h.reason}`);
+        const skippedBlocked = res.blocked ?? [];
+        const blockedNote = skippedBlocked.length && (res.message ?? [`已确认 ${res.approved?.length ?? 0} 条`,
+          ...skippedBlocked.map((b) => `${pfName(b.platform)}：${b.reason}，没带上`)].join("；"));
+        if (heldLines.length || blockedNote) window.VKShell?.toast([blockedNote, ...heldLines].filter(Boolean).join("；"));
         else if (waitN) window.VKShell?.toast(`已确认，其中 ${waitN} 条等位置处理完再发`);
         else if (mode === "now") window.VKShell?.toast("已确认，现在开始发");
         else window.VKShell?.toast("已确认，会按时间发");

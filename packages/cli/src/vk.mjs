@@ -1905,6 +1905,8 @@ async function cmdPublish() {
     if (!cutId && !publishId) throw new Error("用法：hifabu publish approve --cut <cutId> | --publish <publishId> [--now]");
     const data = await send("publish.approve", { cutId, publishId, ...(has("--now") ? { when: "now" } : {}) }, { log });
     if (human) {
+      if (data.blocked?.length) console.log(data.message ?? [`已确认 ${data.approved.length} 条`,
+        ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
       for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
       for (const x of data.held ?? []) console.log(`没发 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       for (const x of data.incomplete ?? []) console.log(`还不能确认 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);

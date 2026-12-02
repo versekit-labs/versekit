@@ -22,7 +22,7 @@
 | `cover_missing_ratio`、`cover_unsupported`、`cover_too_large`、`cover_too_small` | 可以交付。按成片、平台和比例说明提醒及将使用的封面。 |
 | `unknown_field` | 按消息逐一核对字段位置。删去这些字段，或更新插件后重新预览。 |
 | `copy_has_link` | 可以交付。该平台稿到发布机后要先删掉链接才能确认。按 [copy.md](copy.md) 转述命中的原文并建议在交付前修改。 |
-| `copy_too_long` | 说明哪支成片的平台稿超限和需要改短的字段，建议交付前修改。 |
+| `copy_too_long` | 发布机支持时可以交付，指出哪支成片的哪个平台、哪个字段超了多少，确认前要在发布机上改短。预览写「不能交」或上传命令返回此错误时，先在制作机改短再交。 |
 | `copy_fallback` | 按 [copy.md](copy.md) 核对回退字段，把回退来的完整正文念给用户确认。 |
 | 文案被拒绝 | 带上具体平台和字段，按 [copy.md](copy.md) 改短并先给用户看。 |
 

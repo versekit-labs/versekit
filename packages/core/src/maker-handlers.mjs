@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
@@ -128,12 +128,14 @@ async function previewPublishedChanges(cfg, workKey, manifest, checked, previewC
   }
 }
 
+const describeOverage = ({ platform, label, actual, limit, unit }) => `${copyLabel(platform)}${label}超了 ${actual - limit} ${unit}`;
+
 export function formatWorkPush(data) {
   // A full CLI can still be talking to an older running daemon.
   const count = Array.isArray(data.files) ? data.files.filter(({ upload }) => upload !== false).length : data.files;
   const eta = data.dryRun && count ? `，传输约 ${formatDuration(data.etaSeconds)}` : "";
   const lines = data.dryRun ? [`预览「${data.title}」→ 账号组「${data.group}」${eta}`] : [data.message];
-  if (data.dryRun && data.confirmBlocked > 0) lines.unshift(confirmBlockMessage(data.confirmBlocked));
+  if (data.dryRun && (data.message || data.confirmBlocked > 0)) lines.unshift(data.message ?? confirmBlockMessage(data.confirmBlocked));
   if (!count) lines.push("这次只更新文案，不用重传视频");
   else if (!data.dryRun) lines.push(`${count} 个文件需上传，${formatBytes(data.bytes)} → 账号组「${data.group}」`);
   if (data.dryRun) {
@@ -162,7 +164,9 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
   const cuts = showCuts ? (summary?.cuts ?? []).filter(({ pending }) => Array.isArray(pending)) : [];
   const advisory = confirmBlockMessage(summary?.confirmBlocked);
   const statusMessage = advisory && message.startsWith(advisory) ? message.slice(advisory.length) : message;
-  const lines = [`${id}${title ? ` · ${title}` : ""} · ${cuts.length ? "已入库" : label}：${statusMessage}`];
+  const hasOverage = summary?.problems?.some(({ overage }) => overage);
+  const statusLabel = hasOverage ? "已交到发布机" : cuts.length ? "已入库" : label;
+  const lines = [`${id}${title ? ` · ${title}` : ""} · ${statusLabel}：${statusMessage}`];
   if (advisory) lines.unshift(advisory);
   const labels = (platforms) => platforms.map((platform) => COPY_LIMITS[platform]?.label ?? platform).join("、");
   for (const cut of cuts) {
@@ -178,8 +182,11 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
     }
   }
   for (const warning of summary?.warnings ?? []) lines.push(`  ${warning.cut}：${warning.message}`);
+  for (const { account, reason, overage } of summary?.problems ?? []) {
+    if (overage) lines.push(`  ${describeOverage(overage)}，已经交过去，确认前在发布机上改短`);
+    else if (showCuts) lines.push(`  ${account ? account + " · " : ""}${reason}`);
+  }
   if (showCuts) {
-    for (const { account, reason } of summary?.problems ?? []) lines.push(`  ${account ? account + " · " : ""}${reason}`);
     for (const { cut, platform, account, url, fields, how } of summary?.publishedChanged ?? []) {
       lines.push(`  ${cut} · ${copyLabel(platform)} ${account} · ${fields.map(copyFieldLabel).join("、")} · ${how === "manual" ? "手动编辑" : how}${url ? ` · ${url}` : ""}`);
     }
@@ -277,12 +284,13 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       }));
       const plan = deliveryV1 ? deliveryWorkPlan(raw, (file) => rel(file.name)) : { title: raw?.title, source: raw?.source, cuts: legacyCuts() };
       const { cuts } = plan;
-      // 规则和 work.add 同一套：不合格当场报错，一个字节都不上传。
+      // 结构仍按 work.add 校验。专属文案的超限由发布机能力决定是否允许交付。
       const rejected = [];
-      const onCopyViolation = dryRun ? (violation) => {
+      const explicitOverages = [];
+      const addRejection = (violation) => {
         if (!rejected.some((r) => r.platform === violation.platform && r.cut === violation.cut && r.reason === violation.reason)) rejected.push(violation);
-      } : undefined;
-      const checked = checkWorkPlan(plan, { onCopyViolation, deliveryV1 });
+      };
+      const checked = checkWorkPlan(plan, { onCopyViolation: (violation) => explicitOverages.push(violation), deliveryV1 });
       const covers = [...new Set(cuts.flatMap((c) => [c.cover, ...(deliveryV1 ? Object.values(c.covers ?? {}) : []), ...c.versions.map((v) => v.cover)]).filter(Boolean))];
       const missingCovers = covers.filter((a) => !existsSync(a) || !statSync(a).isFile());
       if (missingCovers.length) fail(`找不到封面图片：${missingCovers.join("、")}（路径相对清单所在目录）`);
@@ -327,6 +335,14 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         warnings.push({ code: err.code, message: `${err.message}。按所有文件都需要上传估算。` });
         return null;
       });
+      const acceptsOverlimit = Array.isArray(details?.features) && details.features.includes(COPY_OVERLIMIT);
+      let copyRefusal;
+      if (!acceptsOverlimit && explicitOverages.length) {
+        const notes = explicitOverages.map(({ cut, overages }) => `「${cut}」${overages.map(describeOverage).join("、")}`);
+        copyRefusal = `不能交：${notes.join("；")}。请在制作机上改短后再交。`;
+        if (!dryRun) throw Object.assign(new Error(copyRefusal), { code: "copy_too_long" });
+        for (const { overages, ...violation } of explicitOverages) addRejection(violation);
+      }
       if (explicit) target = await checkCutTargets(cfg, raw, details);
       else if (multiCover) {
         checkDeliveryFeatures(raw, details);
@@ -362,11 +378,11 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           }
         }
         const platforms = deliveryPlatforms ?? targetPlatforms;
-        if (dryRun) {
+        if (dryRun && !acceptsOverlimit) {
           for (const platform of platforms ?? Object.keys(COPY_LIMITS)) {
             const copy = copyFor(entries, platform);
             const bad = copyViolations(platform, { ...copy, title: copy.title ?? cut.title });
-            if (bad.length) onCopyViolation({ ...context, platform, reason: bad.join("；") });
+            if (bad.length) addRejection({ ...context, platform, reason: bad.join("；") });
           }
         }
         return { title: cut.title, language: version.language, platforms: platforms ?? null };
@@ -391,12 +407,12 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: "中转未回报剩余空间，请更新中转后再检查。" });
         if (freeBytes != null && freeBytes - result.bytes < minFreeBytes) {
           const gb = (n) => `${(n / 1024 ** 3).toFixed(1)}GB`;
-          warnings.push({ code: "disk_low", message: `中转空间不够：剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。先清理中转，或等已入库的旧期满 7 天自动清理。` });
+          warnings.push({ code: "disk_low", message: `中转空间不够：剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。先清理中转，或等已交到发布机的旧投递满 7 天自动清理。` });
         }
         return {
           dryRun: true, group: groupName, title: checked.t, ...result, transfer,
           freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected,
-          ...copyNotes, warnings: [...warnings, ...copyWarnings], ...historyPreview, ...(advisory ? { message: advisory } : {}),
+          ...copyNotes, warnings: [...warnings, ...copyWarnings], ...historyPreview, ...((copyRefusal || advisory) ? { message: copyRefusal ?? advisory } : {}),
           ...(deliveryV1 ? { cuts: previewCuts } : {}),
         };
       }

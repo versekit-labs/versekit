@@ -23,6 +23,7 @@ const as = (home) => { process.env.HIFABU_HOME = home; };
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { formatDelivery } = await import("../src/maker-handlers.mjs");
 const { setLoginRecording } = await import("../src/adapters.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
@@ -885,7 +886,7 @@ test("ACC-iface-06 发布机账号组快照字段白名单，账号 ID、Cookie 
   assert.deepEqual(first, {
     device: { id: first.device.id, name: "测试发布机" },
     reportedAt: first.reportedAt,
-    features: ["cut-targets", "cut-covers"],
+    features: ["cut-targets", "cut-covers", "copy-overlimit"],
     groups: [
       { name: "主号组", default: true, accounts: [{ platform: "bilibili", name: "测试显示名", state: "ok" }, { platform: "xiaohongshu", name: "小红书", state: "ok" }] },
       { name: "空组", accounts: [] },
@@ -1112,11 +1113,14 @@ test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时�
     assert.equal(preview.transfer.downloadSeconds, Math.ceil(preview.bytes / preview.transfer.downloadBytesPerSecond));
     assert.equal(preview.freeBytes, freeBytes);
     assert.match(preview.warnings[0].message, /中转空间不够.*1\.5GB/);
-    assert.deepEqual(preview.rejected.map((r) => r.platform), ["xiaohongshu"]);
-    assert.match(preview.rejected[0].reason, /标题最多 20 字，现在是 24 字/);
+    assert.deepEqual(preview.rejected, []);
+    const defaultOverlimit = preview.problems.find((r) => r.code === "copy_too_long" && r.platform === "xiaohongshu");
+    assert.match(defaultOverlimit.reason, /标题 24 字，小红书最多 20 字/);
     const named = await maker["work.push"]({ manifest: explicitManifest, group: "临时组", dryRun: true });
     assert.equal(named.group, "临时组");
-    assert.match(named.rejected[0].reason, /标题最多 20 字，现在是 25 字/);
+    assert.deepEqual(named.rejected, []);
+    const explicitOverlimit = named.problems.find((r) => r.code === "copy_too_long" && r.platform === "xiaohongshu");
+    assert.match(explicitOverlimit.reason, /标题 25 字，小红书最多 20 字/);
     assert.deepEqual({ blobs: cloudBlobs(), deliveries: cloudDeliveries(), config: readConfig() }, before);
     assert.ok(wireCalls.every(([method]) => method === "GET"));
     assert.deepEqual(wireCalls.map(([, path]) => path).sort(), [
@@ -1453,6 +1457,41 @@ test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", a
     }
   }
   as(MAKER);
+});
+
+test("ACC-partial-02 发布机接收完整的超长专属标题，报告超量，改短即可确认", async () => {
+  as(PUBLISHER);
+  const group = store.addGroup({ name: "专属超限组" });
+  store.addAccount({ platform: "xiaohongshu", handle: "离线小红书", groupId: group.id });
+  await publisher["relay.pull"]();
+  assert.ok((await ping({ url, token: PUSH })).features.includes("copy-overlimit"));
+  const doc = multiCutDelivery("test/copy-overlimit", group.name, ["专属超限成片"]);
+  const original = "长".repeat(25);
+  doc.cuts[0].copy.xiaohongshu = { title: original };
+
+  const receipt = await deliver(doc);
+  assert.equal(receipt.state, "awaiting_confirmation");
+  assert.deepEqual(receipt.summary.rejected, []);
+  const [{ publishId }] = receipt.summary.drafts;
+  const [problem] = receipt.summary.problems;
+  assert.equal(problem.code, "copy_too_long");
+  assert.equal(problem.blocksConfirm, true);
+  assert.deepEqual(problem.overage, { platform: "xiaohongshu", label: "标题", actual: 25, limit: 20, unit: "字" });
+  assert.match(problem.reason, /标题 25 字，小红书最多 20 字/);
+  const output = formatDelivery(receipt, { showCuts: true }).join("\n");
+  assert.match(output, /小红书标题超了 5 字，已经交过去，确认前在发布机上改短/);
+  assert.doesNotMatch(output, /入库/);
+
+  as(PUBLISHER);
+  try {
+    assert.equal(resolvePublishCopy(publishId).title, original);
+    assert.throws(() => publisher["publish.approve"]({ publishId }), (e) => e.code === "publish_blocked");
+    publisher["publish.edit"]({ publishId, title: "改短的专属标题" });
+    assert.deepEqual(store.publishBlockers([publishId])[publishId], []);
+    assert.equal(publisher["publish.approve"]({ publishId }).approved[0].state, "queued");
+  } finally {
+    as(MAKER);
+  }
 });
 
 test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提醒，修正后清零", async () => {

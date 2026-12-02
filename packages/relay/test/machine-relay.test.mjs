@@ -96,7 +96,7 @@ test("ACC-iface-06 两个 Hifabu 账号的快照和版本声明隔离，快照�
   await listDeliveries({ ...conn(publisherB), accepts: ["hifabu.delivery/2"], groupSnapshot: null });
   assert.equal(await getGroupSnapshot(conn(makerB)), null);
   const makerPing = await ping(conn(makerA));
-  assert.deepEqual(makerPing.relay.features, ["group-snapshot", "cut-targets", "cut-covers"]);
+  assert.deepEqual(makerPing.relay.features, ["group-snapshot", "cut-targets", "cut-covers", "copy-overlimit"]);
   assert.deepEqual(makerPing.features, ["cut-targets"]);
   assert.deepEqual(makerPing.accepts, ["hifabu.delivery/1"]);
   assert.deepEqual((await ping(conn(makerB))).accepts, ["hifabu.delivery/2"]);
