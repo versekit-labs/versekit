@@ -385,22 +385,74 @@ test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一�
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish' AND target_id = ?").get(f.pubs["0:douyin"]).n, 1, "只排了一次队");
 });
 
-test("ACC-v2-card-02 四道闸仍在：别人点的不执行也不动卡片；过期的不执行", async () => {
+test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按钮才确认", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const first = ch.sent()[1].card;
+  await click(ch, await deliverNewWork(f, ch), "card.review", { now: f.T0 + 32e3 });
+  const { card: first, messageId } = ch.sent()[1];
+  const action = cb(first, "publish.approve");
+  const now = action.exp + 1;
+  store.editPublish({ publishId: f.pubs["0:douyin"], title: "发布机刚改过的标题" });
   const before = ch.log.length;
-  const res = await click(ch, first, "publish.approve", { operator: "ou_stranger" });
+  const res = await click(ch, first, "publish.approve", { messageId, now, operator: "ou_stranger" });
   assert.equal(res.ok, false);
   assert.equal(ch.log.length, before, "别人乱点不会把你的确认卡弄没");
-  assert.equal(stateOf(f.pubs["0:douyin"]), "pending_confirm");
 
-  const stale = { ...cb(first, "publish.approve"), exp: Date.now() - 1 };
-  const expired = await click(ch, first, "publish.approve", { value: stale });
-  assert.equal(expired.ok, false);
-  assert.equal(stateOf(f.pubs["0:douyin"]), "pending_confirm");
-  assert.match(text(ch.updates().at(-1).card), /过期/);
+  const expired = await click(ch, first, "publish.approve", { messageId, now, value: JSON.stringify(action) });
+  assert.deepEqual(expired, { ok: false, code: "expired", message: "卡片已刷新，再点一次" });
+  assert.equal(ch.log.length, before + 1, "过期点击只更新这条消息");
+  const update = ch.updates().at(-1);
+  assert.equal(update.messageId, messageId);
+  assert.equal(update.card.header.template, first.header.template);
+  assert.match(text(update.card), /卡片已刷新，再点一次/);
+  assert.match(text(update.card), /发布机刚改过的标题/);
+  const refreshed = cb(update.card, "publish.approve");
+  assert.ok(refreshed.exp > now);
+  assert.notEqual(refreshed.key, action.key);
+  for (const p of PLATFORMS) assert.equal(stateOf(f.pubs[`0:${p}`]), "pending_confirm");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE name = 'publish.approve'").get().n, 0);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind = 'publish'").get().n, 0);
+
+  const confirmed = await click(ch, update.card, "publish.approve", { messageId, now });
+  assert.equal(confirmed.ok, true);
+  assert.equal(stateOf(f.pubs["0:douyin"]), "queued");
+});
+
+test("ACC-card-01 旧翻页和改单提交先重画确认卡，过期的表单内容不会保存", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  await click(ch, await deliverNewWork(f, ch), "card.review", { now: f.T0 + 32e3 });
+  const { card: first, messageId } = ch.sent()[1];
+  const now = cb(first, "card.edit").exp + 1;
+  await click(ch, first, "card.edit", { messageId, now });
+  const refreshed = ch.updates().at(-1).card;
+  assert.ok(cb(refreshed, "publish.approve"));
+  assert.ok(!cb(refreshed, "publish.edit"));
+  assert.match(text(refreshed), /卡片已刷新，再点一次/);
+
+  await click(ch, refreshed, "card.edit", { messageId, now });
+  const formCard = ch.updates().at(-1).card;
+  const form = { title_douyin: "过期卡片上的标题" };
+  await click(ch, formCard, "publish.edit", { messageId, now: cb(formCard, "publish.edit").exp + 1, form });
+  const update = ch.updates().at(-1);
+  assert.equal(update.messageId, messageId);
+  assert.ok(cb(update.card, "publish.approve"));
+  assert.match(text(update.card), /卡片已刷新，再点一次/);
+  assert.doesNotMatch(text(update.card), /过期卡片上的标题/);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE name = 'publish.edit'").get().n, 0);
+});
+
+test("ACC-card-01 对象已不存在时原地给出今天页指引", async () => {
+  fixture();
+  const ch = fakeChannel();
+  const value = { cmd: "card.show", args: { cutId: "cut_gone" }, exp: 1 };
+  const res = await click(ch, null, "card.show", { now: 2, value });
+  const { card } = ch.updates()[0];
+  assert.equal(res.message, "这张卡片太旧了，到发布机的「今天」页处理");
+  assert.equal(card.header.template, "grey");
+  assert.match(text(card), /这张卡片太旧了，到发布机的「今天」页处理/);
+  assert.deepEqual(cards.callbackValues(card), []);
+  assert.equal(ch.sent().length, 0);
 });
 
 test("ACC-v2-card-02 命令执行失败（账号已移除）：确认卡片留着并带原因，不假装成功", async () => {
