@@ -60,13 +60,7 @@ export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLO
     for (const slot of provided) unsupported(slot, `${reason}，交的 ${slot} 封面用不上，${defaultReason}`);
   }
 
-  for (const slot of expected) {
-    if (!slots.includes(slot)) {
-      const primary = choices.find(({ path }) => path);
-      unsupported(slot, `${label}的 ${slot} 封面暂时传不上去，${platform === "bilibili" && primary ? "B站会自己从 4:3 那张裁" : defaultReason}`);
-      continue;
-    }
-
+  function choose(slot) {
     const direct = slot === slots[0] ? overrides.cover ?? platformFields.cover : null;
     const channelCover = platform === "shipinhao" ? platformFields[slot === "3:4" ? "cover34" : "cover43"] : null;
     const specific = channelCover ?? direct;
@@ -78,7 +72,7 @@ export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLO
     ];
     const rejected = [];
     let choice;
-    let fallback = defaultReason;
+    let useReason;
     const checked = new Set();
     for (const { source, value, description, generic } of candidates) {
       if (typeof value !== "string" || !value.trim()) continue;
@@ -100,19 +94,34 @@ export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLO
         const actualRatio = size && COVER_RATIOS.find((ratio) => ratioMatches(size, ratio));
         const actual = size ? `（${actualRatio ? actualRatio + "，" : ""}${size.width}×${size.height}）` : "";
         const crop = generic && size && !ratioMatches(size, slot) ? "，比例不一致，平台可能会裁切" : "";
-        fallback = `会用${description}${actual}${crop}`;
-        choice = { slot, source, path, ...(crop ? { reason: fallback } : {}) };
+        useReason = `会用${description}${actual}${crop}`;
+        choice = { slot, source, path, ...(crop ? { reason: useReason } : {}) };
         break;
       }
     }
+    return { choice, rejected, useReason, missingRatio: provided.length > 0 && !specific && !ratio };
+  }
+
+  const selections = new Map(expected.filter((slot) => slots.includes(slot)).map((slot) => [slot, choose(slot)]));
+  const primary = [...selections.values()].find(({ choice }) => choice)?.choice;
+  for (const slot of expected) {
+    const otherCover = primary && `${label}用 ${primary.slot} 那张，${slot} 那张暂时用不上`;
+    const selection = selections.get(slot);
+    if (!selection) {
+      unsupported(slot, otherCover ?? `${label}的 ${slot} 封面暂时传不上去，${defaultReason}`);
+      continue;
+    }
+
+    const { choice, rejected, useReason, missingRatio } = selection;
+    const fallback = useReason ?? otherCover ?? defaultReason;
     for (const { code, message } of rejected) {
       if (code) add(slot, code, `${message}，${fallback}`);
     }
-    if (provided.length && !specific && !ratio) {
+    if (missingRatio) {
       add(slot, "cover_missing_ratio", `${label}要 ${slot} 封面，这支没给，${fallback}`);
     }
     const reason = rejected.length ? `封面没设上：${rejected.map(({ message }) => message).join("；")}，${fallback}` : null;
-    choices.push({ ...(choice ?? { slot, source: "platform_default", reason: provided.length ? fallback : "没有交封面" }), ...(reason ? { reason } : {}) });
+    choices.push({ ...(choice ?? { slot, source: "platform_default", reason: provided.length || primary ? fallback : "没有交封面" }), ...(reason ? { reason } : {}) });
   }
   return { choices, problems, hasRatioCovers: provided.length > 0 };
 }

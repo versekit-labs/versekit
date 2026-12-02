@@ -1289,7 +1289,7 @@ test("ACC-covers-03/04/05/06: 多封面从制作机到平台稿，旧发布机�
   const preview = await maker["work.push"]({ manifest, dryRun: true });
   const expected = [
     ["带通用", "bilibili", "4:3", "cover_missing_ratio", /通用封面/],
-    ["带通用", "bilibili", "16:9", "cover_unsupported", /4:3 那张裁/],
+    ["带通用", "bilibili", "16:9", "cover_unsupported", /^B站用 4:3 那张，16:9 那张暂时用不上$/],
     ["无通用", "bilibili", "4:3", "cover_missing_ratio", /B站默认封面/],
     ["封面太大", "youtube", "16:9", "cover_too_large", /3145728.*2097152.*通用封面/],
     ["封面太小", "youtube", "16:9", "cover_too_small", /320px.*640px.*默认封面/],

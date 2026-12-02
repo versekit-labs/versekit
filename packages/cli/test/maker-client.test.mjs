@@ -717,15 +717,19 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   const blob = await fetch(url + "/v1/blobs/" + hash(clip) + "/status", { headers: bearer(makerMachine.machineToken) });
   assert.deepEqual(await blob.json(), { complete: false, received: 0 });
 
-  await t.test("ACC-covers-02: both CLIs reject a mislabeled cover before any transport request", async () => {
+  const coverFile = (name, width, height) => {
     const bytes = Buffer.alloc(33);
     Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").copy(bytes);
-    bytes.writeUInt32BE(1200, 16);
-    bytes.writeUInt32BE(900, 20);
-    writeFileSync(join(directory, "mislabeled.png"), bytes);
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    writeFileSync(join(directory, name), bytes);
+    return { name, size: bytes.length, sha256: hash(bytes) };
+  };
+
+  await t.test("ACC-covers-02: both CLIs reject a mislabeled cover before any transport request", async () => {
     const doc = JSON.parse(readFileSync(manifest, "utf8"));
     Object.assign(doc.cuts[0], { title: "中文竖屏", covers: {
-      "16:9": { name: "mislabeled.png", size: bytes.length, sha256: hash(bytes) },
+      "16:9": coverFile("mislabeled.png", 1200, 900),
     } });
     const path = join(directory, "cover-ratio-check.json");
     writeFileSync(path, JSON.stringify(doc));
@@ -747,7 +751,43 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     }
   });
 
-  await t.test("ACC-plugin-fb-07/08/11 and ACC-confirm-fb-14: target and login checks agree in both CLIs", async () => {
+  await t.test("ACC-covers-09: both CLIs report which cover each platform will use", async () => {
+    await listDeliveries({
+      url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features: ["cut-targets", "cut-covers"],
+      groupSnapshot: {
+        ...snapshot, reportedAt: Date.now(), groups: [{ name: group, accounts: [
+          { platform: "douyin", name: "抖音号", state: "ok" },
+          { platform: "bilibili", name: "B站号", state: "ok" },
+        ] }],
+      },
+    });
+    const vertical = coverFile("vertical.png", 1080, 1920);
+    const portrait = coverFile("portrait.png", 1080, 1440);
+    const standard = coverFile("standard.png", 1200, 900);
+    const landscape = coverFile("landscape.png", 1280, 720);
+    const doc = JSON.parse(readFileSync(manifest, "utf8"));
+    const [cut] = doc.cuts;
+    doc.cuts = [
+      { ...cut, title: "抖音两张", platforms: ["douyin"], covers: { "9:16": vertical, "3:4": portrait } },
+      { ...cut, title: "B站两张", platforms: ["bilibili"], covers: { "4:3": standard, "16:9": landscape } },
+      { ...cut, title: "抖音只有 3:4", platforms: ["douyin"], covers: { "3:4": portrait } },
+    ];
+    const path = join(directory, "cover-preview.json");
+    writeFileSync(path, JSON.stringify(doc));
+    const args = ["work", "push", path, "--dry-run", "--json"];
+    const [fromFull, fromMaker] = await Promise.all([runFull(...args), runMaker(...args)]);
+    assert.equal(fromMaker.stdout, fromFull.stdout);
+    const { problems } = JSON.parse(fromMaker.stdout);
+    assert.deepEqual(problems.map(({ cut, platform, slot, code, reason, blocksConfirm }) =>
+      [cut, platform, slot, code, reason, blocksConfirm]), [
+      ["抖音两张", "douyin", "3:4", "cover_unsupported", "抖音用 9:16 那张，3:4 那张暂时用不上", false],
+      ["B站两张", "bilibili", "16:9", "cover_unsupported", "B站用 4:3 那张，16:9 那张暂时用不上", false],
+      ["抖音只有 3:4", "douyin", "9:16", "cover_missing_ratio", "抖音要 9:16 封面，这支没给，会用抖音默认封面", false],
+      ["抖音只有 3:4", "douyin", "3:4", "cover_unsupported", "抖音的 3:4 封面暂时传不上去，会用抖音默认封面", false],
+    ]);
+  });
+
+  await t.test("ACC-plugin-fb-07/08/11, ACC-confirm-fb-14 and ACC-covers-10: target and login checks agree in both CLIs", async () => {
     const report = (features, accounts) => listDeliveries({
       url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features,
       groupSnapshot: {
@@ -794,12 +834,19 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     write();
     const groupWide = await previews();
     assert.equal(groupWide.rejected[0].platform, "xiaohongshu");
-    assert.deepEqual(groupWide.warnings.map(({ code, platform, account }) => ({ code, platform, account })),
-      [{ code: "account_needs_login", platform: "xiaohongshu", account: "短片账号" }]);
-    assert.match(groupWide.warnings[0].message, /稿子会照常生成.*重新登录/);
+    assert.deepEqual(groupWide.warnings, []);
+    assert.deepEqual(groupWide.problems.filter(({ code }) => code === "account_needs_login"), [{
+      code: "account_needs_login", platform: "xiaohongshu", account: "短片账号", blocksConfirm: true,
+      reason: "小红书「短片账号」需要重新登录。稿子会照常生成，发布前请先在发布机重新登录",
+      nextStep: "在发布机重新登录",
+    }]);
     assert.equal(groupWide.confirmBlocked, 2);
     assert.deepEqual(groupWide.problems.map(({ code, blocksConfirm }) => [code, blocksConfirm]),
       [["copy_too_long", true], ["account_needs_login", true]]);
+    const humanArgs = ["work", "push", path, "--dry-run", "--human"];
+    const [humanFull, humanMaker] = await Promise.all([runFull(...humanArgs), runMaker(...humanArgs)]);
+    assert.equal(humanFull.stdout, humanMaker.stdout);
+    assert.equal((humanMaker.stdout.match(/稿子会照常生成，发布前请先在发布机重新登录。/g) ?? []).length, 1);
     doc.cuts[0].platforms = ["bilibili"];
     write();
     await rejects("platform_not_in_group", /英文横屏.*bilibili.*xiaohongshu.*youtube/);

@@ -2,7 +2,7 @@
 
 从 `error.code`、`errorCode`、`rejected`、`problems`、`warnings` 或投递回报读取原因。说明哪一步、哪一期和下一步，保留已有投递号。对外用 Hifabu、发布机和投递号描述内部服务。
 
-`blocksConfirm: true` 表示发布机要先处理这条问题才能确认；`blocksConfirm: false` 表示提醒。同一个重新登录问题同时出现在 `problems` 和 `warnings` 时，只报告一次。
+`blocksConfirm: true` 表示发布机要先处理这条问题才能确认；`blocksConfirm: false` 表示提醒。重新登录提醒从 `problems` 读取，每个账号报告一次。
 
 | 信号 | 处理 |
 | --- | --- |
@@ -13,7 +13,7 @@
 | `publisher_outdated` | 暂停此次使用多封面或成片级语言、平台的交付，请用户到发布机更新 Hifabu，下载地址为 hifabu.com。 |
 | `service_outdated` | 暂停交付，说明 Hifabu 服务端还没更新完，请用户稍后再试。 |
 | `platform_not_in_group` | 停在预览，说明哪支成片缺哪个平台、组里现有哪些平台。由用户确认新的去向，或在发布机补上账号后重试。 |
-| `account_needs_login` | 转述平台和账号显示名。可以照常提交，发布前需要在发布机重新登录对应账号。 |
+| `account_needs_login` | 转述平台和账号显示名，再说明「稿子会照常生成，发布前请先在发布机重新登录」。 |
 | `disk_low`、`quota_exceeded` | 说明可用空间和需要保留的空间（有则给出），请清理后预览。 |
 | `unreachable`、断网 | 已登记的任务由后台自动续传。给出当前进度和投递号。预览只有网络警告、素材校验仍通过时，可以登记，然后说明在排队。 |
 | 发布机超过 6 小时没取 | 请用户到发布机那台电脑打开 Hifabu，下载地址为 hifabu.com。 |
