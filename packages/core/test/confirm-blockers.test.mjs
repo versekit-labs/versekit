@@ -90,17 +90,19 @@ test("ACC-partial-01 视频号预检失败写在行上，三条里确认两条�
   assert.equal(handlers["publish.approve"]({ publishId: bad }).approved[0].state, "queued");
 });
 
-test("ACC-confirm-fb-03 按成片确认：带问题的不发不排期，回执写平台、原因、下一步；没问题的照常确认", () => {
+test("ACC-relogin-01 按成片确认：过期的和正常的一起排队，被封禁的照旧留在待确认", () => {
   const f = fixture();
   expire(f.acc.bilibili);
+  store.setAccountState(f.acc.xiaohongshu, "banned");
   const res = h["publish.approve"]({ cutId: f.cutId, when: "now" });
-  assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["tiktok", "xiaohongshu"]);
+  assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok"]);
+  assert.equal(res.approved.find((a) => a.platform === "bilibili").waitingForLogin, true);
   assert.equal(res.blocked.length, 1);
-  assert.equal(res.blocked[0].platform, "bilibili");
-  assert.match(res.blocked[0].reason, /B站登录过期了/);
-  assert.equal(res.blocked[0].nextStep, "重新登录");
-  assert.equal(stateOf(f.pub.bilibili), "pending_confirm", "留在待确认");
-  assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id = ?").get(f.pub.bilibili).n, 0, "没排队");
+  assert.equal(res.blocked[0].platform, "xiaohongshu");
+  assert.match(res.blocked[0].reason, /账号被平台封禁/);
+  assert.equal(stateOf(f.pub.xiaohongshu), "pending_confirm");
+  assert.equal(stateOf(f.pub.bilibili), "queued");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id = ? AND state = 'queued'").get(f.pub.bilibili).n, 1);
 });
 
 test("ACC-confirm-fb-03 按单条确认（带不带 now 都算）：带问题的拒绝并留在待确认，错误里有原因", () => {
@@ -117,24 +119,28 @@ test("ACC-confirm-fb-03 按单条确认（带不带 now 都算）：带问题的
 
 test("ACC-confirm-fb-03 整支都有问题：报错而不是静默，全部留在待确认", () => {
   const f = fixture();
-  for (const p of PLATFORMS) expire(f.acc[p]);
+  for (const p of PLATFORMS) store.setAccountState(f.acc[p], "banned");
   assert.throws(() => h["publish.approve"]({ cutId: f.cutId }), (e) => e.code === "publish_blocked" && e.blocked.length === 3);
   for (const p of PLATFORMS) assert.equal(stateOf(f.pub[p]), "pending_confirm");
 });
 
-test("ACC-confirm-fb-03 HTTP：409 以外的 400 里带 blocked / reason / nextStep，路由是命令表派生的", async () => {
+test("ACC-relogin-01 HTTP：从未登录的账号可以单条确认，封禁的 400 仍带原因和下一步", async () => {
   const f = fixture();
-  expire(f.acc.bilibili);
+  store.setAccountState(f.acc.bilibili, "banned");
+  store.setAccountState(f.acc.xiaohongshu, "expired");
   const { join: j } = await import("node:path");
-  const daemon = await startDaemon({ runQueue: false, port: 0, socketPath: j(process.env.HIFABU_HOME, "vk.sock"), handlers: h });
+  const daemon = await startDaemon({ runQueue: false, port: 0, socketPath: j(process.env.HIFABU_HOME, "vk.sock"), handlers: h, offline: true });
   const post = (path, body) => fetch(`http://127.0.0.1:${daemon.port}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
   try {
     const one = await post("/api/publishes/approve", { publishId: f.pub.bilibili });
     assert.equal(one.status, 400);
     assert.equal(one.body.error.code, "publish_blocked");
     assert.equal(one.body.error.platform, "bilibili");
-    assert.equal(one.body.error.nextStep, "重新登录");
+    assert.equal(one.body.error.nextStep, "换号或申诉解封");
     assert.ok(one.body.error.blockers.length);
+    const loggedOut = await post("/api/publishes/approve", { publishId: f.pub.xiaohongshu });
+    assert.equal(loggedOut.status, 200);
+    assert.equal(loggedOut.body.approved[0].waitingForLogin, true);
     const cut = await post("/api/publishes/approve", { cutId: f.cutId });
     assert.equal(cut.status, 200);
     assert.equal(cut.body.blocked[0].platform, "bilibili");
@@ -144,32 +150,33 @@ test("ACC-confirm-fb-03 HTTP：409 以外的 400 里带 blocked / reason / nextS
   }
 });
 
-test("ACC-confirm-fb-03/09 飞书卡片：带问题的行写原因、不算进按钮条数；按钮走同一条命令，被拒时写明原因", async () => {
+test("ACC-relogin-01 飞书卡片：过期账号算进可确认条数，回执说明等待重新登录", async () => {
   const f = fixture();
   expire(f.acc.bilibili);
   db().prepare("DELETE FROM command_audit").run();
   const rows = ["bilibili", "tiktok"].map((p) => ({ publishId: f.pub[p], platform: p, title: "标题", body: "", tags: [], at: Date.now() + 36e5, blockers: store.publishBlockers([f.pub[p]])[f.pub[p]] }));
   const card = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows });
   const t = JSON.stringify(card);
-  assert.match(t, /B站登录过期了（回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录B站。/);
-  assert.match(t, /这支有 1 条可以确认/, "只算能确认的");
-  const allBad = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows: [rows[0]] });
+  assert.match(t, /确认后，等你重新登录B站后发。回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录B站。/);
+  assert.match(t, /这支有 2 条可以确认/);
+  const blocked = { ...rows[0], blockers: [{ code: "account_banned", message: "封禁", blocksConfirm: true }] };
+  const allBad = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows: [blocked] });
   assert.equal(cards.callbackValues(allBad).filter((v) => v.cmd === "publish.approve").length, 0, "全部有问题时没有确认按钮");
   const withMissing = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, missing: [{ reason: "小红书 · 送到时没生成", canApply: true }] });
   assert.match(JSON.stringify(withMissing), /小红书 · 送到时没生成/);
   assert.match(JSON.stringify(withMissing), /这一项要在发布机的作品页处理/);
   assert.doesNotMatch(JSON.stringify(withMissing), /到电脑上点|手机打开/);
 
-  // 点卡片按钮 = 同一条命令：被拒的这一条，卡片上写明原因，平台稿仍待确认。
+  // 飞书点击与其他端走同一条人工确认命令。
   const updates = [];
   const channel = { channel: "feishu", send: async () => ({ messageId: "m" }), updateCard: async (u) => updates.push(u) };
   const binding = { external_user_id: "ou_owner" };
-  const value = { cmd: "publish.approve", args: { publishId: f.pub.bilibili }, exp: Date.now() + 36e5, key: `blocked:${f.pub.bilibili}`, op: "ou_owner" };
+  const value = cards.callbackValues(card).find((v) => v.cmd === "publish.approve");
   const handlers = { ...h };
   const res = await handleCardEvent({ evt: { action_value: value, operator_id: "ou_owner", message_id: "om1" }, channel, binding, handlers });
-  assert.equal(res.ok, false);
-  assert.match(res.message, /B站登录过期了/);
-  assert.equal(stateOf(f.pub.bilibili), "pending_confirm");
+  assert.equal(res.ok, true);
+  assert.match(JSON.stringify(updates[0].card), /已确认，等你重新登录B站后发。.*系统.*重新登录B站/);
+  assert.equal(stateOf(f.pub.bilibili), "queued");
 });
 
 test("ACC-confirm-fb-04 缺稿看得见：旧规则造的缺小红书稿的成片，missing 里有「送到时没生成」和 canApply，补上后变成平台稿", () => {

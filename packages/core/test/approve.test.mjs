@@ -327,7 +327,7 @@ test("状态机：待确认 / 先不发的合法与非法迁移", () => {
   }
   core.transitionPublish(f.pub.tiktok, "pending_confirm");
   core.transitionPublish(f.pub.tiktok, "queued");
-  assert.throws(() => core.transitionPublish(f.pub.tiktok, "pending_confirm"), /非法状态迁移/, "进了队列不会退回待确认");
+  assert.throws(() => core.transitionPublish(f.pub.tiktok, "pending_confirm"), /非法状态迁移/, "只有登录恢复后确认已错过的稿可以退回待确认");
   assert.throws(() => core.transitionPublish(f.pub.tiktok, "skipped"), /非法状态迁移/);
   for (const from of ["pending_confirm", "skipped"]) {
     assert.ok(core.PUBLISH_TRANSITIONS[from].includes("canceled"), `${from} 可以取消`);

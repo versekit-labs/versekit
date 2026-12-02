@@ -347,6 +347,47 @@ test("ACC-unconfirmed-01/04 今天读模型按结果码区分三平台的待核�
   assert.deepEqual(new Set(today.problems.map(({ platform, publishId, error }) => ({ platform, publishId, error }))), new Set(expected));
 });
 
+test("ACC-relogin-01/04 今天单独数等待重登的平台稿，确认面板链接到对应账号", async () => {
+  const g = group("等登录组");
+  const xhs = account(g, "xiaohongshu", "等登录小红书");
+  const bili = account(g, "bilibili", "B站");
+  const w = newWork("等重新登录", ["第一支", "第二支"]);
+  const [first, second] = w.work.cuts;
+  const add = (accountId, cutId, state, error) => insertPublish({ workId: w.id, accountId, cutId, state, error });
+  const held = [add(xhs, first.id, "queued"), add(xhs, second.id, "queued")];
+  const pending = add(bili, first.id, "pending_confirm");
+  const review = add(bili, second.id, "notify_pending", { code: "result_unconfirmed", message: "需要核对" });
+  conn().prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(xhs);
+
+  const today = handlers.today({ group: g.name });
+  assert.deepEqual(today.waitingForLogin.map(({ platform, count }) => ({ platform, count })), [{ platform: "xiaohongshu", count: 2 }]);
+  assert.deepEqual(today.waitingForLogin[0].publishes.map((p) => p.publishId), held);
+  assert.deepEqual(today.awaiting.flatMap((work) => work.cuts.flatMap((cut) => cut.publishes.map((p) => p.publishId))), [pending]);
+  assert.deepEqual(today.problems.map((p) => p.publishId), [review]);
+  const work = handlers["work.show"]({ workId: w.id, group: g.name }).work;
+
+  const main = { addEventListener() {}, querySelectorAll: () => [] };
+  const win = { VK: {
+    ready: async () => {}, current: () => ({ name: g.name }), works: async () => ({ works: [] }),
+    today: async () => today, work: async () => ({ work }), media: () => "/media", request: async () => ({}),
+  }, addEventListener() {} };
+  const doc = { readyState: "loading", getElementById: () => main, addEventListener() {}, querySelectorAll: () => [], documentElement: {} };
+  const sandbox = vm.createContext({ window: win, document: doc, MutationObserver: class { observe() {} }, console });
+  for (const file of ["shell.js", "panel.js", "today.html"]) {
+    const source = readFileSync(new URL(`../../web/public/${file}`, import.meta.url), "utf8");
+    await vm.runInContext(file.endsWith(".html") ? source.match(/<script>([\s\S]*?)<\/script>/)[1] : source, sandbox);
+  }
+  assert.match(main.innerHTML, /2 条已确认，等你重新登录小红书/);
+  assert.match(main.innerHTML, /已确认，等你重新登录小红书后发/);
+  const loginLink = `href="system.html#tab=accounts&account=${xhs}">重新登录`;
+  assert.equal(main.innerHTML.slice(main.innerHTML.indexOf("<section data-waiting-for-login")).split(loginLink).length - 1, 2);
+  const panel = win.VKPanel({ opened: new Set(), ver: new Map() });
+  const confirmation = panel.confirmPanel(work, work.cuts.find((cut) => cut.id === first.id));
+  assert.ok(confirmation.includes(loginLink), confirmation);
+  assert.match(confirmation, /已确认，等你重新登录小红书后发/);
+  assert.doesNotMatch(main.innerHTML, /正在发/);
+});
+
 test("ACC-douyin-pub-04 今天页、Web 确认面板和飞书卡片只对旧抖音稿提示草稿", async () => {
   const shellSrc = readFileSync(new URL("../../web/public/shell.js", import.meta.url), "utf8");
   const panelSrc = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
@@ -482,10 +523,13 @@ test("ACC-edit-13/14 平台稿行仅保留一个文案修改入口，底栏只�
     assert.match(line, new RegExp(`data-ed="${action}" data-arg="${id}" data-field="${field}"`));
     assert.equal([...line.matchAll(new RegExp(`data-skip-pub="${id}"`, "g"))].length, 1);
   }
-  publishes[2].blockers = [{ code: "account_expired", message: "小红书登录过期了", nextStep: "重新登录", accountId: "acc-xhs" }];
+  publishes[2].accountId = "acc-xhs";
+  publishes[2].blockers = [{ code: "account_expired", message: "小红书登录过期了", nextStep: "重新登录", accountId: "acc-xhs", blocksConfirm: false }];
   const accountRow = row(render(), "xiaohongshu");
   assert.match(accountRow, /data-ed="start" data-arg="xiaohongshu"/);
   assert.match(accountRow, /href="system.html#tab=accounts&account=acc-xhs">重新登录/);
+  assert.match(accountRow, /可以先确认，重新登录小红书后发/);
+  assert.ok(panel.batchOf(cut).includes(publishes[2]));
   for (const p of publishes) p.blockers = [];
   assert.doesNotMatch(render(), /条要先改才能发/);
 });

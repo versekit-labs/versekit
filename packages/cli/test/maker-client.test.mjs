@@ -834,17 +834,17 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     assert.equal(groupWide.rejected[0].platform, "xiaohongshu");
     assert.deepEqual(groupWide.warnings, []);
     assert.deepEqual(groupWide.problems.filter(({ code }) => code === "account_needs_login"), [{
-      code: "account_needs_login", platform: "xiaohongshu", account: "短片账号", blocksConfirm: true,
-      reason: "小红书「短片账号」需要重新登录。稿子会照常生成，发布前请先在发布机重新登录",
+      code: "account_needs_login", platform: "xiaohongshu", account: "短片账号", blocksConfirm: false,
+      reason: "小红书要在发布机重新登录；可以先确认，登录后再发",
       nextStep: "在发布机重新登录",
     }]);
-    assert.equal(groupWide.confirmBlocked, 2);
+    assert.equal(groupWide.confirmBlocked, 1);
     assert.deepEqual(groupWide.problems.map(({ code, blocksConfirm }) => [code, blocksConfirm]),
-      [["copy_too_long", true], ["account_needs_login", true]]);
+      [["copy_too_long", true], ["account_needs_login", false]]);
     const humanArgs = ["work", "push", path, "--dry-run", "--human"];
     const [humanFull, humanMaker] = await Promise.all([runFull(...humanArgs), runMaker(...humanArgs)]);
     assert.equal(humanFull.stdout, humanMaker.stdout);
-    assert.equal((humanMaker.stdout.match(/稿子会照常生成，发布前请先在发布机重新登录。/g) ?? []).length, 1);
+    assert.equal((humanMaker.stdout.match(/短片账号：小红书要在发布机重新登录；可以先确认，登录后再发。/g) ?? []).length, 1);
     doc.cuts[0].platforms = ["bilibili"];
     write();
     await rejects("platform_not_in_group", /英文横屏.*bilibili.*xiaohongshu.*youtube/);

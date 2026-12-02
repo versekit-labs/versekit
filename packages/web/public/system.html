@@ -1610,6 +1610,16 @@
     await refresh();
   }
 
+  function focusLinkedAccount() {
+    if (ui.tab !== "accounts" || !HASH.account) return;
+    const row = main.querySelector(`[data-acc="${CSS.escape(HASH.account)}"]`);
+    if (!row) return;
+    row.tabIndex = -1;
+    const target = row.querySelector("[data-login]:enabled") ?? row;
+    target.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center" });
+  }
+
   // ── 启动 ────────────────────────────────────────────────────────────────
   window.VKShell.retryRead(
     async () => { await VK.ready(); await load(); },
@@ -1624,6 +1634,7 @@
       void cloudTick();
       const params = new URLSearchParams(location.search);
       if (params.get("platform") && ui.platforms.some((p) => p.platform === params.get("platform"))) { ui.addPlatform = params.get("platform"); draw(); }
+      focusLinkedAccount();
       const hash = location.hash.slice(1);
       if (hash === "add") { document.getElementById("addrow")?.scrollIntoView({ block: "center" }); document.getElementById("add-name")?.focus(); }
     });

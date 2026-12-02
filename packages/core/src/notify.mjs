@@ -5,11 +5,12 @@
 //   · 投递幂等：同一个事件不会发两次卡片（delivery 行 + event_id 唯一）
 //   · 动作幂等：同一张卡点两次只会执行一次（command_audit.idempotency_key 唯一）
 
-import { open, newId, emit } from "./index.mjs";
+import { open, newId, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { EVENTS, relayArrivalMessage } from "./events.mjs";
 import { findCommand, findCardView, parseArgs } from "./commands.mjs";
 import {
   accountReauthGuide,
+  reloginCardLine,
   cardGuidance,
   buildEventCard,
   buildConfirmCard,
@@ -31,7 +32,7 @@ import {
 import { getPublishRow } from "./publish-flow.mjs";
 import { approvalLink } from "./approval.mjs";
 import { getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
-import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, blockedSentences } from "./store.mjs";
+import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, confirmationBlockers, blockedSentences } from "./store.mjs";
 
 const RETRY_AFTER_MS = 60e3;
 const MAX_ATTEMPTS = 3;
@@ -338,7 +339,7 @@ const rowCopy = (r) => effectiveCopy({ overrides: r.overrides_json, versionMeta:
 function loadCut(cutId) {
   const rows = open()
     .prepare(
-      `SELECT p.id AS publish_id, p.state, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id,
+      `SELECT p.id AS publish_id, p.state, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
               a.platform, a.display_name, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
@@ -359,7 +360,10 @@ function loadCut(cutId) {
   };
 }
 
-const toRow = (r, found = {}) => ({ ...rowCopy(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [] });
+const toRow = (r, found = {}) => ({
+  ...rowCopy(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [],
+  ...(r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
+});
 
 /** 缺稿（面板上「补上」的那几行）：core 现算，卡片只展示；handlers 由 handleCardEvent 登记。 */
 let cardHandlers = {};
@@ -443,7 +447,7 @@ function renderArrival(workId, { now, note = null, fromRelay = false } = {}) {
       WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL`,
   ).all(workId);
   const found = publishBlockers(rows.map((r) => r.id));
-  const readyCount = rows.filter((r) => !found[r.id]?.length).length;
+  const readyCount = rows.filter((r) => !confirmationBlockers(found[r.id]).length).length;
   const relaySummary = fromRelay ? relayArrivalMessage(rows[0].title, readyCount) : null;
   const blockedLines = blockedSentences(rows.filter((r) => r.cut_id !== cutId).map((r) => ({ platform: r.platform, blockers: found[r.id] })));
   return renderConfirm(cutId, { now, note, arrival: { readyCount, relaySummary, blockedLines } });
@@ -543,8 +547,10 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   }
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
-    const lines = [`已确认 ${r.approved?.length ?? 0} 条，${immediate ? "现在发：" : "按时间发："}`];
-    for (const a of r.approved ?? []) lines.push(`${platformLabel(a.platform)}　${immediate ? "现在发" : formatWhen(a.scheduledAt, now)}`);
+    const approved = r.approved ?? [];
+    const heldForLogin = approved.some((a) => a.waitingForLogin);
+    const lines = [`已确认 ${approved.length} 条${heldForLogin ? "。" : immediate ? "，现在发：" : "，按时间发："}`];
+    for (const a of approved) lines.push(`${platformLabel(a.platform)}　${a.waitingForLogin ? reloginCardLine(a.platform, true) : immediate ? "现在发" : formatWhen(a.scheduledAt, now)}`);
     for (const x of r.removed ?? []) {
       const name = cutRows.find((row) => row.publish_id === x.publishId)?.display_name?.trim() || "账号";
       lines.push(`没带上：${platformLabel(x.platform)} ${name} 已从账号组移除`);
@@ -554,8 +560,10 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
     if (r.perItem?.length || r.incomplete?.length) lines.push(TIKTOK_REVIEW_GUIDE);
     return { title: `${cutTitle} · 已确认`, lines };
   }
-  const who = platformLabel(r.platform ?? "xiaohongshu");
-  if (cmd === "publish.approve") return { title: `${who} · 已确认`, lines: [`${who}　${formatWhen(r.scheduledAt, now)} 发。`] };
+  const item = r.approved?.[0] ?? r;
+  const who = platformLabel(item.platform ?? "xiaohongshu");
+  if (item.waitingForLogin) return { title: `${who} · 已确认`, lines: [reloginCardLine(item.platform, true)] };
+  if (cmd === "publish.approve") return { title: `${who} · 已确认`, lines: [`${who}　${formatWhen(item.scheduledAt, now)} 发。`] };
   if (cmd === "publish.now") return { title: `${who} · 现在发`, lines: [`${who}　已排到现在发。`] };
   return { title: `${who} · 你自己发`, lines: [`${who}　不自动发了：在 App 里发完后点「我已发布」。`] };
 }

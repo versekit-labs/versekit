@@ -1536,7 +1536,7 @@ test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提�
   assert.deepEqual(second.summary.warnings ?? [], []);
 });
 
-test("ACC-confirm-fb-13 投递回报：3 个登录过期的账号、4 支成片，问题按「账号 + 原因」合并成 3 项，登录后不用重交就能确认", async () => {
+test("ACC-relogin-04 投递回报：3 个登录过期账号合并成 3 个提醒，12 条平台稿都可确认", async () => {
   as(PUBLISHER);
   const g = store.addGroup({ name: "三号组" });
   const ids = ["xiaohongshu", "tiktok", "youtube"].map((platform) => store.addAccount({ platform, handle: `@${platform}-3`, groupId: g.id }).id);
@@ -1548,21 +1548,23 @@ test("ACC-confirm-fb-13 投递回报：3 个登录过期的账号、4 支成片�
   const row = await deliver(multiCutDelivery("p_fb13/1", "三号组", ["一", "二", "三", "四"]));
   const { summary } = row;
   assert.equal(summary.problems.length, 3, "同一个账号的同一个原因只出现一次");
-  assert.equal(summary.confirmBlocked, 3);
-  assert.ok(summary.problems.every(({ code, blocksConfirm }) => code === "account_expired" && blocksConfirm));
+  assert.equal(summary.confirmBlocked, 0);
+  assert.ok(summary.problems.every(({ code, blocksConfirm }) => code === "account_expired" && blocksConfirm === false));
   assert.deepEqual(summary.problems.map((x) => x.cuts), [4, 4, 4], "带上涉及的成片数");
   assert.equal(summary.drafts.length, 12, "带问题的稿也在 drafts 里");
   assert.ok(summary.drafts.every((d) => d.blockers.length === 1));
   assert.deepEqual(summary.rejected, []);
-  assert.match(row.message, /^能交，但有 3 条到了发布机也确认不了，先改再交更省事。到了。.*0 条等你确认；小红书、TikTok、YouTube 要先在发布机重新登录，共 12 条。$/);
+  assert.match(row.message, /^到了。.*12 条等你确认。$/);
+  assert.match(formatDelivery(row).join("\n"), /小红书要在发布机重新登录；可以先确认，登录后再发/);
 
-  // 用户在发布机重新登录：不用重新交付，原来的平台稿就能确认。
+  // 用户可以先在发布机确认，再登录，无需重新交付。
   as(PUBLISHER);
-  for (const id of ids) store.setAccountState(id, "ok");
   const work = store.showWork(store.getRelayDelivery(row.id).workId);
-  assert.ok(work.cuts.every((c) => c.publishes.every((p) => p.blockers.length === 0)));
   const approved = publisher["publish.approve"]({ cutId: work.cuts[0].id });
   assert.ok(approved.approved.length + approved.perItem.length === 3);
+  assert.ok(approved.approved.every((p) => p.waitingForLogin));
+  for (const id of ids) store.setAccountState(id, "ok");
+  assert.ok(store.showWork(work.id).cuts.every((c) => c.publishes.every((p) => p.blockers.length === 0 && !p.waitingForLogin)));
   as(MAKER);
 });
 

@@ -6,6 +6,7 @@
 import { ERROR_CODES } from "./errors.mjs";
 import { CARD_VIEWS, cardCallbackValue, findCommand } from "./commands.mjs";
 import { relayArrivalMessage } from "./events.mjs";
+import { confirmationBlockers } from "./store.mjs";
 
 export const CARD_TTL_MS = 24 * 3600e3;
 
@@ -25,6 +26,9 @@ const line = (...parts) => parts.filter(Boolean).join("\n");
 export function accountReauthGuide(platform) {
   return `回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录${platform ? platformLabel(platform) : "这个账号"}。`;
 }
+
+export const reloginCardLine = (platform, confirmed = false) =>
+  `${confirmed ? "已确认" : "确认后"}，等你重新登录${platformLabel(platform)}后发。${accountReauthGuide(platform)}`;
 
 // 事件和命令可能带给排障用的原话，卡片只显示可以直接照做的指引。
 const CARD_COMMAND = /\b(?:vk|hifabu|biliup|lark-cli)\s+[a-z][a-z-]*\b/i;
@@ -358,14 +362,17 @@ export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName
   const immediate = when === "now";
   const lines = [];
   // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
-  const ready = rows.filter((r) => !r.blockers?.length);
+  const ready = rows.filter((r) => !confirmationBlockers(r.blockers).length);
   rows.forEach((r, i) => {
     if (i) lines.push({ tag: "hr" });
-    const timeLine = r.blockers?.length
-      ? `<font color='red'>${r.blockers.map((b) => `${cardGuidance(b.message, "这条稿要先处理")}（${blockerGuidance(b, r.platform)}）`).join("；")}</font>`
+    const blockers = confirmationBlockers(r.blockers);
+    const timeLine = blockers.length
+      ? `<font color='red'>${blockers.map((b) => `${cardGuidance(b.message, "这条稿要先处理")}（${blockerGuidance(b, r.platform)}）`).join("；")}</font>`
       : grey(formatWhen(r.at, now));
+    const login = r.blockers?.some((b) => b.blocksConfirm === false) ? `\n${grey(reloginCardLine(r.platform))}` : "";
+    const reconfirm = r.reconfirmReason ? `\n${grey(r.reconfirmReason)}` : "";
     const visibility = r.platform === "douyin" ? `\n${grey("公开发布")}` : "";
-    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${visibility}\n${copyLines(r)}`));
+    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${login}${reconfirm}${visibility}\n${copyLines(r)}`));
     if (r.blockers?.some((b) => b.code === "copy_has_link" && ["title", "body", "tags"].includes(b.field))) {
       lines.push(cardButton("删掉链接", commandButton("publish.edit", { publishId: r.publishId, stripLinks: true, when }, { key: `${cardKey}:strip:${r.publishId}`, now })));
     }
@@ -490,6 +497,7 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
 /** 小红书单独确认：三个按钮，各对应一条真命令（按建议时间发 / 现在发 / 我自己发）。 */
 export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}`, blockers = [], note = null }) {
   const when = formatWhen(at, now);
+  const hardBlocks = confirmationBlockers(blockers);
   const facts = [assetNote, Number.isFinite(at) ? `建议 ${when} 发` : "还没定时间", Number.isInteger(quotaLeft) ? `今天还能发 ${quotaLeft} 条` : null].filter(Boolean);
   const half = (label, cmd) => ({
     tag: "column",
@@ -503,8 +511,9 @@ export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "",
     elements: [
       ...noteLine(note),
       md(`**${title}**\n${grey(facts.join(" · "))}\n${copyLines({ body, tags })}`),
-      ...(blockers.length
-        ? [md(`<font color='red'>${blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}。处理好之前不能确认。</font>`)]
+      ...(blockers.some((b) => b.blocksConfirm === false) ? [md(grey(reloginCardLine("xiaohongshu")))] : []),
+      ...(hardBlocks.length
+        ? [md(`<font color='red'>${hardBlocks.map((b) => `${b.message}（${b.nextStep}）`).join("；")}。处理好之前不能确认。</font>`)]
         : [
             {
               tag: "button",

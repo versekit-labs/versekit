@@ -74,6 +74,10 @@ export function createRunner({
              AND (r.kind <> 'publish' OR ?)
              AND (r.lane IS NULL OR r.lane NOT IN (SELECT lane FROM run WHERE state='running' AND lane IS NOT NULL))
              AND NOT (r.kind='publish' AND r.lane IN (SELECT value FROM json_each(?)))
+             AND NOT (r.kind='publish' AND EXISTS (
+               SELECT 1 FROM publish p JOIN account a ON a.id = p.account_id
+               WHERE p.id = r.target_id AND p.state = 'queued' AND a.state = 'expired'
+             ))
            ORDER BY r.priority ASC, r.created_at ASC
            LIMIT 1)
            AND state='queued'
