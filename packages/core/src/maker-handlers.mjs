@@ -218,7 +218,7 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
   const advisory = confirmBlockMessage(summary?.confirmBlocked);
   const statusMessage = advisory && message.startsWith(advisory) ? message.slice(advisory.length) : message;
   const hasOverage = summary?.problems?.some(({ overage }) => overage);
-  const statusLabel = hasOverage ? "已交到发布机" : cuts.length ? "已入库" : label;
+  const statusLabel = hasOverage ? "已交到发布机" : cuts.length ? "已送到" : label;
   const lines = [`${id}${title ? ` · ${title}` : ""} · ${statusLabel}：${statusMessage}`];
   if (advisory) lines.unshift(advisory);
   const labels = (platforms) => platforms.map((platform) => COPY_LIMITS[platform]?.label ?? platform).join("、");

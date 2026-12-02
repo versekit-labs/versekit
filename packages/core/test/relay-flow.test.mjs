@@ -336,7 +336,7 @@ test("ACC-relay-03 哈希不符：不入库，写人话原因", async () => {
     const before = store.listWorks().length;
     const out = await publisher["relay.pull"]();
     assert.equal(out.failed.length, 1);
-    assert.match(out.failed[0].reason, /sha256 不符/);
+    assert.match(out.failed[0].reason, /sha256 不符），没收下/);
     assert.equal(store.listWorks().length, before);
     assert.match(publisher["relay.status"]().failures[0].message, /x\.mp4.*校验不过/);
   } finally {
@@ -396,12 +396,13 @@ test("ACC-relay-03 守护进程后台自动拉取：不用手动 pull，入库�
   }
 });
 
-test("ACC-relay-04 系统页设备分段在中转行下逐条显示没入库的投递", () => {
+test("ACC-relay-04 系统页设备分段在中转行下逐条显示没收下的投递", () => {
   const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
   assert.match(html, /\/api\/relay/);
   assert.match(html, /relayRows\(\)/);
   assert.match(html, /上次拉取/);
   assert.match(html, /正在下载/);
+  assert.match(html, />没收下</);
   assert.match(html, /ui\.relay\?\.failures/);
   assert.match(html, /\$\{relayAction\(\)\}\$\{relayFailureRows\(\)\}/);
   assert.doesNotMatch(html, /vk relay/, "界面上不写命令（ACC-v3-nocli-01）");
@@ -1069,7 +1070,7 @@ test("ACC-plugin-fb-19 已确认及已发的成片保留清单去向，CLI 说�
     assert.match(waiting, /等你确认：抖音、小红书/);
     assert.doesNotMatch(waiting, /都已经确认或发出了/);
     const output = await cli("delivery", "show", id, "--human");
-    assert.match(output, /· 已入库：/);
+    assert.match(output, /· 已送到：/);
     assert.match(output, /中文竖屏 · 去向：小红书、抖音/);
     assert.match(output, /这支要发的平台都已经确认或发出了/);
   } finally {

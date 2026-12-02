@@ -155,8 +155,8 @@ test("ACC-confirm-fb-03/09 飞书卡片：带问题的行写原因、不算进�
   assert.match(t, /这支有 1 条可以确认/, "只算能确认的");
   const allBad = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows: [rows[0]] });
   assert.equal(cards.callbackValues(allBad).filter((v) => v.cmd === "publish.approve").length, 0, "全部有问题时没有确认按钮");
-  const withMissing = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, missing: [{ reason: "小红书 · 入库时没生成", canApply: true }] });
-  assert.match(JSON.stringify(withMissing), /小红书 · 入库时没生成/);
+  const withMissing = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, missing: [{ reason: "小红书 · 送到时没生成", canApply: true }] });
+  assert.match(JSON.stringify(withMissing), /小红书 · 送到时没生成/);
   assert.match(JSON.stringify(withMissing), /这一项要在发布机的作品页处理/);
   assert.doesNotMatch(JSON.stringify(withMissing), /到电脑上点|手机打开/);
 
@@ -172,14 +172,14 @@ test("ACC-confirm-fb-03/09 飞书卡片：带问题的行写原因、不算进�
   assert.equal(stateOf(f.pub.bilibili), "pending_confirm");
 });
 
-test("ACC-confirm-fb-04 缺稿看得见：旧规则造的缺小红书稿的成片，missing 里有「入库时没生成」和 canApply，补上后变成平台稿", () => {
+test("ACC-confirm-fb-04 缺稿看得见：旧规则造的缺小红书稿的成片，missing 里有「送到时没生成」和 canApply，补上后变成平台稿", () => {
   const f = fixture({ apply: false });
   // 旧规则下小红书没建出来：只给 B站、TikTok 建稿。
   h["plan.apply"]({ cutId: f.cutId, accounts: [f.acc.bilibili, f.acc.tiktok] });
   const cut = view(f);
   assert.deepEqual(cut.missing, [{
     accountId: f.acc.xiaohongshu, platform: "xiaohongshu", handle: `@xiaohongshu${seq}`, accountName: `@xiaohongshu${seq}`,
-    reason: "小红书 · 入库时没生成", code: "not_generated", canApply: true,
+    reason: "小红书 · 送到时没生成", code: "not_generated", canApply: true,
   }]);
   const today = h.today({});
   const awaiting = today.awaiting.flatMap((w) => w.cuts).find((c) => c.cutId === f.cutId);

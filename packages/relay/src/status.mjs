@@ -45,7 +45,7 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
   if (current || row.state === "downloaded") {
     const progress = deliveryProgress(current?.received ?? totalBytes, totalBytes,
       current?.bytesPerSecond || downloadBytesPerSecond || BASELINE_TRANSFER.downloadBytesPerSecond);
-    const message = row.state === "downloaded" ? "发布机已下载，正在入库。"
+    const message = row.state === "downloaded" ? "发布机已下载，正在处理作品。"
       : `发布机在下载：${progress.percent}%，还要约 ${formatDuration(progress.etaSeconds)}。`;
     return { ...meta, state: "downloading", label: "发布机在下载", progress, message };
   }
