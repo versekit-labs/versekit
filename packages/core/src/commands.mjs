@@ -508,13 +508,14 @@ export const COMMANDS = [
   {
     name: "plan.apply",
     summary: "按成片生成平台稿（待确认）：默认当前账号组里所有已接入平台各一条，建议时间守平台规则，文案取入库时写好的；已有平台稿的账号跳过",
-    remote: false,
-    localOnly: true,
+    remote: true,
     args: { cutId: "string", accounts: "string[]?", group: "string?" },
+    idempotent: (a) => `plan.apply:${a.cutId}:${a.group ?? ""}:${[...(a.accounts ?? [])].sort().join(",")}`,
+    ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/cuts/:cutId/plan" },
     cli: { usage: "hifabu plan apply <cutId> [--accounts a,b] [--group <组>]" },
-    card: null,
-    audit: "never",
+    card: { label: "补上缺的", style: "default", confirm: false },
+    audit: "always",
   },
   {
     name: "plan.show",

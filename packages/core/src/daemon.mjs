@@ -999,7 +999,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       const binding = getBinding(channel.channel);
       if (!binding) continue;
       try {
-        const res = await deliverPending({ channel, binding, log });
+        const res = await deliverPending({ channel, binding, handlers, log });
         if (res.sent) log(`[channel] ${channel.channel} 发出 ${res.sent} 张卡片`);
       } catch (err) {
         log(`[channel] ${channel.channel} 投递失败：${err.message}`);

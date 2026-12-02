@@ -162,10 +162,10 @@ test("ACC-relogin-01 飞书卡片：过期账号算进可确认条数，回执�
   const blocked = { ...rows[0], blockers: [{ code: "account_banned", message: "封禁", blocksConfirm: true }] };
   const allBad = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows: [blocked] });
   assert.equal(cards.callbackValues(allBad).filter((v) => v.cmd === "publish.approve").length, 0, "全部有问题时没有确认按钮");
-  const withMissing = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, missing: [{ reason: "小红书 · 送到时没生成", canApply: true }] });
-  assert.match(JSON.stringify(withMissing), /小红书 · 送到时没生成/);
-  assert.match(JSON.stringify(withMissing), /这一项要在发布机的作品页处理/);
-  assert.doesNotMatch(JSON.stringify(withMissing), /到电脑上点|手机打开/);
+  const withMissing = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, groupId: f.group.id,
+    missing: [{ accountId: "acc_unavailable", reason: "小红书 · 近期排不进去", canApply: false }] });
+  assert.match(JSON.stringify(withMissing), /小红书 · 近期排不进去/);
+  assert.doesNotMatch(JSON.stringify(withMissing), /这一项要在发布机的作品页处理|补上缺的|到电脑上点|手机打开/);
 
   // 飞书点击与其他端走同一条人工确认命令。
   const updates = [];

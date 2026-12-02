@@ -281,8 +281,8 @@ const md = (content) => ({ tag: "markdown", content });
 const grey = (text) => `<font color='grey'>${text}</font>`;
 
 /** value 里的 key 是幂等键：同一次渲染的同一个按钮只执行一次；重新渲染（now 不同）才是新的一次。 */
-function callback(cmd, args, { key = null, now }) {
-  return [{ type: "callback", value: cardCallbackValue(cmd, args, { key, now, ttlMs: CARD_TTL_MS }) }];
+function callback(cmd, args, { key = null, now, ttlMs = CARD_TTL_MS }) {
+  return [{ type: "callback", value: cardCallbackValue(cmd, args, { key, now, ttlMs }) }];
 }
 // 两种按钮都经 commands.mjs 校验造出：命令按钮是 remote 命令本身，翻页按钮来自 CARD_VIEWS（名字取自表，不手写）。
 const commandButton = (name, args, opts) => callback(findCommand(name).name, args, opts);
@@ -347,7 +347,8 @@ const buttonRow = (...buttons) => ({
 });
 
 export const WORK_PAGE_GUIDE = "这一项要在发布机的作品页处理。";
-export const TIKTOK_REVIEW_GUIDE = "TikTok 官方接口要先选谁能看到，这一项在发布机的作品页上选。";
+export const TIKTOK_PRIVACY_GUIDE = "TikTok 要先选谁能看到，这一项在发布机的作品页上选";
+export const TIKTOK_REVIEW_GUIDE = "TikTok 官方接口的平台稿要在发布机的作品页逐条确认。";
 
 function blockerGuidance(blocker, platform) {
   if (blocker.code === "copy_has_link" && ["title", "body", "tags"].includes(blocker.field)) return "删掉链接";
@@ -358,7 +359,7 @@ function blockerGuidance(blocker, platform) {
 }
 
 /** 一支成片的确认卡。需要逐条确认的 TikTok 官方接口平台稿单独说明。 */
-export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null }) {
+export function buildConfirmCard({ cut, index, total, workTitle, rows, groupId = null, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null }) {
   const immediate = when === "now";
   const lines = [];
   // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
@@ -377,11 +378,24 @@ export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName
       lines.push(cardButton("删掉链接", commandButton("publish.edit", { publishId: r.publishId, stripLinks: true, when }, { key: `${cardKey}:strip:${r.publishId}`, now })));
     }
   });
+  for (const r of perItem) {
+    if (lines.length) lines.push({ tag: "hr" });
+    const guide = r.needsPrivacy ? TIKTOK_PRIVACY_GUIDE : TIKTOK_REVIEW_GUIDE;
+    const login = r.blockers?.some((b) => b.blocksConfirm === false) ? reloginCardLine(r.platform) : null;
+    lines.push(md(line(`**${platformLabel(r.platform)}**　${r.title}`, grey(guide), login && grey(login))));
+  }
   if (missing.length) {
     lines.push({ tag: "hr" });
-    lines.push(md(grey(missing.map((m) => `${cardGuidance(m.reason, "缺少平台稿")}。${WORK_PAGE_GUIDE}`).join("\n"))));
+    lines.push(md(grey(missing.map((m) => cardGuidance(m.reason, "缺少平台稿")).join("\n"))));
+    const accounts = missing.filter((m) => m.canApply).map((m) => m.accountId);
+    if (accounts.length && groupId) {
+      const command = findCommand("plan.apply");
+      const args = { cutId: cut.id, accounts, group: groupId };
+      lines.push(cardButton(`${command.card.label} ${accounts.length} 条`, commandButton(
+        "plan.apply", args, { key: `${cardKey}:${command.idempotent(args)}`, now, ttlMs: command.ttlMs },
+      ), command.card.style));
+    }
   }
-  if (perItem.length) lines.push(md(grey(TIKTOK_REVIEW_GUIDE)));
   const cutHeading = `${cut.title} · 第 ${index} 支，共 ${total} 支`;
   const approve = (mode, label) => cardButton(label, commandButton(
     "publish.approve", { cutId: cut.id, ...(mode === "now" ? { when: "now" } : {}) },
@@ -606,7 +620,8 @@ export function sampleCards(now = 1_800_000_000_000) {
     "collect-result": buildCollectionResult({ retry: { publishId: "pub_a", key: "collect-retry" }, now }),
     "new-work": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now, arrival: { readyCount: 1 } }),
     "legacy-review": buildNewWorkCard({ workId: "work_sample", workTitle: "样例作品", cutCount: 1, publishCount: 2, eventId: "evt_new", now }),
-    "confirm:scheduled": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now }),
+    "confirm:scheduled": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now, groupId: "group_sample",
+      missing: [{ accountId: "acc_sample", reason: "小红书 · 送到时没生成", canApply: true }] }),
     "confirm:now": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now, when: "now" }),
     "edit:scheduled": buildEditCard({ cut, rows, now }),
     "edit:now": buildEditCard({ cut, rows, now, when: "now" }),
