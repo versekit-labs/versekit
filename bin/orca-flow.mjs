@@ -926,7 +926,15 @@ export function chooseChannel(role, labels = [], round = "", { dryRun = false } 
 function createTask(ctx, { title, display, spec, deps, dryRun }) {
   if (dryRun) return `dry-${title}`;
   const args = ["orchestration", "task-create", "--run", ctx.runId, "--from", ctx.from, "--task-title", title, "--display-name", display, "--spec", spec];
-  if (deps?.length) args.push("--deps", JSON.stringify(deps));
+  let taskDeps = deps;
+  if (typeof taskDeps === "string") {
+    try {
+      taskDeps = JSON.parse(taskDeps);
+    } catch {
+      taskDeps = [];
+    }
+  }
+  if (Array.isArray(taskDeps) && taskDeps.length) args.push("--deps", JSON.stringify(taskDeps));
   return orca(args).task.id;
 }
 

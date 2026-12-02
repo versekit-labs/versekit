@@ -443,7 +443,14 @@ function fakeOrca() {
       result = {};
       break;
     case "orchestration task-create": {
-      const task = { id: `new-task-${state.tasks.length}`, task_title: arg("--task-title"), spec: arg("--spec"), deps: args.includes("--deps") ? JSON.parse(arg("--deps")) : [] };
+      const depsArg = args.includes("--deps") ? arg("--deps") : null;
+      const deps = depsArg === null ? [] : JSON.parse(depsArg);
+      if (!Array.isArray(deps)) {
+        process.stdout.write(JSON.stringify({ ok: false, error: { message: "Invalid --deps: must be a JSON array of task IDs" } }));
+        process.exit(1);
+      }
+      const task = { id: `new-task-${state.tasks.length}`, task_title: arg("--task-title"), spec: arg("--spec"), deps };
+      state.taskCreateDeps.push(depsArg);
       state.tasks.unshift(task);
       save();
       result = { task };
@@ -487,7 +494,7 @@ async function offlineTick(t, { issues, pulls = [], tasks = [], workers = [], fa
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
   const flowLog = join(dir, "orca-flow.log");
-  writeFileSync(fixture, JSON.stringify({ tasks, workers, fail, reason: REASON, starts: [], stops: [] }));
+  writeFileSync(fixture, JSON.stringify({ tasks, workers, fail, reason: REASON, starts: [], stops: [], taskCreateDeps: [] }));
   writeFileSync(join(dir, "run"), "offline-run");
   mkdirSync(join(dir, "home"));
   writeFileSync(join(dir, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
@@ -575,14 +582,14 @@ function neonWorker(dispatchId, taskId, issue, screen) {
 
 test("route-07：实现、返工、验收的 Neon 额度用完，停掉后同一轮在原 worktree 改派 Sonnet", async (t) => {
   const original = [
-    { ...task("impl", "vk#501 实现"), spec: "原实现任务书" },
-    { ...task("rework", "vk#502 返工 r1"), spec: "原返工任务书" },
-    { ...task("accept", `vk#503 验收 ${testHead.slice(0, 7)}`), spec: `原验收任务书\nhead_sha: ${testHead}`, deps: ["prev-impl"] },
+    { ...task("impl", "vk#501 实现"), spec: "原实现任务书", deps: "[]" },
+    { ...task("rework", "vk#502 返工 r1"), spec: "原返工任务书", deps: [] },
+    { ...task("accept", `vk#503 验收 ${testHead.slice(0, 7)}`), spec: `原验收任务书\nhead_sha: ${testHead}`, deps: ["task_x"] },
   ];
   const limit = ["Individual quota reached for this model.", "Resets in 91h36m40s"];
   const runner = await offlineTick(t, {
     issues: [boardIssue(501, "doing"), boardIssue(502, "doing"), boardIssue(503, "review"), boardIssue(504, "review")],
-    tasks: [...original, task("prev-impl", "vk#503 实现", "completed"), task("healthy", "vk#504 验收 bbbbbbb")],
+    tasks: [...original, task("task_x", "vk#503 实现", "completed"), task("healthy", "vk#504 验收 bbbbbbb")],
     workers: [
       neonWorker("d1", "impl", 501, limit), neonWorker("d2", "rework", 502, limit),
       neonWorker("d3", "accept", 503, limit), neonWorker("healthy", "healthy", 504, ["Quota settings: Resets in 1h"]),
@@ -597,6 +604,7 @@ test("route-07：实现、返工、验收的 Neon 额度用完，停掉后同一
   assert.match(text, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
   assert.equal(existsSync(join(runner.dir, "codex-exhausted")), false);
   assert.deepEqual(result.stops, ["d1", "d2", "d3"]);
+  assert.deepEqual(result.taskCreateDeps, [null, null, '["task_x"]']);
   assert.deepEqual(result.starts.map(({ issue, agent, model, worktree }) => [issue, agent, model, worktree]), [
     [501, "claude", "sonnet", "id:repo::/wt/issue-501"],
     [502, "claude", "sonnet", "id:repo::/wt/issue-502"],
@@ -616,6 +624,27 @@ test("route-07：实现、返工、验收的 Neon 额度用完，停掉后同一
   assert.deepEqual(acceptance.deps, original[2].deps);
   assert.equal(hasAcceptTask(result, 503, testHead.slice(0, 7)), true);
   assert.deepEqual((await runner.tick()).starts, result.starts);
+});
+
+test("ACC-flowops-01：改派时解析依赖字符串，省略未提供或无效的依赖", async (t) => {
+  const cases = [
+    { issue: 510, deps: '["task_x"]', expected: '["task_x"]' },
+    { issue: 511, deps: undefined, expected: null },
+    { issue: 512, deps: "坏值", expected: null },
+    { issue: 513, deps: '"task_x"', expected: null },
+  ];
+  const limit = ["Individual quota reached for this model.", "Resets in 1h"];
+  const runner = await offlineTick(t, {
+    issues: cases.map(({ issue }) => boardIssue(issue, "doing")),
+    tasks: [
+      task("task_x", "vk#509 实现", "completed"),
+      ...cases.map(({ issue, deps }) => ({ ...task(`task-${issue}`, taskTitle("impl", issue)), spec: "原任务书", deps })),
+    ],
+    workers: cases.map(({ issue }) => neonWorker(`d-${issue}`, `task-${issue}`, issue, limit)),
+    lanes: cases.length,
+  });
+  const result = await runner.tick();
+  assert.deepEqual(result.taskCreateDeps, cases.map(({ expected }) => expected));
 });
 
 test("route-07：Neon 重置时间解析不出时按 5 小时冷却", async (t) => {
