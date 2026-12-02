@@ -11,6 +11,10 @@ import { fileURLToPath } from "node:url";
 
 const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const FAKE_CHROME = fileURLToPath(new URL("../../driver-browser/test/fixtures/fake-chrome.mjs", import.meta.url));
+const START_FAKE_BROWSER = "data:text/javascript," + encodeURIComponent(`
+  import { openAccount } from ${JSON.stringify(new URL("../../driver-browser/src/index.mjs", import.meta.url).href)};
+  await openAccount({ accountId: "acct_shutdown" });
+`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () =>
   new Promise((resolve) => {
@@ -50,20 +54,11 @@ async function scenario(signal) {
   delete env.HIFABU_CHROME_PROFILE;
   const init = spawn(process.execPath, [VK, "init"], { env, stdio: "ignore" });
   await new Promise((r) => init.on("close", r));
-  const serve = spawn(process.execPath, [VK, "serve", "--offline", "--port", String(port)], { env, stdio: "ignore" });
+  const serve = spawn(process.execPath, ["--import", START_FAKE_BROWSER, VK, "serve", "--offline", "--port", String(port)], { env, stdio: "ignore" });
   const exited = new Promise((r) => serve.on("exit", (code, sig) => r({ code, sig })));
   const base = `http://127.0.0.1:${port}`;
-  const call = async (method, path, body) => {
-    const res = await fetch(`${base}${path}`, { method, body: JSON.stringify(body ?? {}) });
-    return res.json().catch(() => ({}));
-  };
   try {
     await until(async () => (await fetch(`${base}/api/bootstrap`).catch(() => null))?.ok, "守护进程起来");
-    await call("POST", "/api/groups", { name: "g" }).catch(() => {});
-    const added = await call("POST", "/api/accounts", { platform: "tiktok", name: "n", group: "g" });
-    const accountId = added.data?.id ?? added.id ?? added.data?.accountId;
-    assert.ok(accountId, `应该建出账号：${JSON.stringify(added)}`);
-    await call("POST", `/api/accounts/${accountId}/reauth`);
     const { execFileSync } = await import("node:child_process");
     const chromePid = await until(() => {
       const ps = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });

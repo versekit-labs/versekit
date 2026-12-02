@@ -20,6 +20,7 @@ const DIR = mkdtempSync(join(tmpdir(), "vk-feishu-reg-"));
 const AUDIT = join(DIR, "audit.log");
 const VK = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
 const FAKE_LARK = fileURLToPath(new URL("../../cli/test/fixtures/fake-lark.mjs", import.meta.url));
+const FIXTURE_NETWORK = new URL("../../cli/test/fixtures/feishu-test-network.mjs", import.meta.url).href;
 
 // ── 假的注册接口：按场景回答 poll ──
 let script = []; // poll 依次的响应（用完后重复最后一条）
@@ -269,7 +270,7 @@ test("扫回同一应用：原地更新密钥，不新增 profile（ACC-v3-feish
 test("扫回同一应用：校验失败时页面显示原因，重试后重新配对并发测试卡片（ACC-v3-feishu-12）", async (t) => {
   // 独占 HOME、仅监听环回地址，注册和 lark-cli 都是替身。
   const home = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "vk-fr-"));
-  const env = { ...process.env, VK_HOME: home, HIFABU_HOME: home, HIFABU_LARK_BIN: FAKE_LARK, FAKE_LARK_DIR: home };
+  const env = { ...process.env, VK_HOME: home, HIFABU_HOME: home, HIFABU_LARK_BIN: FAKE_LARK, FAKE_LARK_DIR: home, HIFABU_NO_BROWSER: "1" };
   let daemon;
   let closed;
   t.after(async () => {
@@ -279,10 +280,10 @@ test("扫回同一应用：校验失败时页面显示原因，重试后重新�
   });
   execFileSync(process.execPath, [VK, "init"], { env });
   let log = "";
-  daemon = spawn(process.execPath, [VK, "serve", "--offline", "--port", "0"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  daemon = spawn(process.execPath, ["--import", FIXTURE_NETWORK, VK, "serve", "--port", "0"], { env, stdio: ["ignore", "ignore", "pipe"] });
   closed = once(daemon, "close");
   daemon.stderr.on("data", (chunk) => (log += chunk));
-  await waitFor(() => log.includes("守护进程已启动"), "离线守护进程启动");
+  await waitFor(() => log.includes("守护进程已启动"), "守护进程启动");
   const base = log.match(/守护进程已启动：(http:\/\/127\.0\.0\.1:\d+)/)[1];
   const page = await (await fetch(`${base}/system`)).text();
   const renderNotify = page.match(/function tabNotify\(\) \{[\s\S]*?\n  \}/)[0];

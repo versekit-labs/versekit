@@ -910,6 +910,7 @@
   function tabNotify() {
     const head = `<h2 class="sec">飞书 · 要你确认的发到手机上，在卡片上就能确认</h2>`;
     const f = ui.fs;
+    if (f?.offline) return `<h2 class="sec">飞书</h2><div class="tblwrap"><table><tbody><tr><td>${esc(f.ready)}</td></tr></tbody></table></div>`;
     if (!f) return head + `<div class="panel empty">${ui.fsErr ? `读不到飞书的状态：${esc(ui.fsErr)}。后台服务可能没在运行。` : "先建一个账号组。"}</div>`;
     // 在扫码那一步点了「取消」：页面先回到「还没接」，不再自己往下走，直到再点「接飞书」。
     const s = ui.fsPaused && f.state === "qr" && !f.create?.running ? "none" : f.state;
