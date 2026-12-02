@@ -22,14 +22,46 @@ function button(label, cmd, args, eventId, now, style = "default") {
 
 const line = (...parts) => parts.filter(Boolean).join("\n");
 
+export function accountReauthGuide(platform) {
+  return `回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录${platform ? platformLabel(platform) : "这个账号"}。`;
+}
+
+// 事件和命令可能带给排障用的原话，卡片只显示可以直接照做的指引。
+const CARD_COMMAND = /\b(?:vk|hifabu|biliup|lark-cli)\s+[a-z][a-z-]*\b/i;
+export function cardGuidance(message, fallback = "") {
+  if (typeof message !== "string" || !message || CARD_COMMAND.test(message)) return fallback;
+  return message.replaceAll("控制台", "Hifabu").replace(PLATFORM_CODE, (code) => platformLabel(code));
+}
+
+function eventGuidance(handles, name) {
+  const tokens = [...new Set(handles.filter((handle) => typeof handle === "string").map((handle) => handle.replace(/^@/, "")).filter(Boolean))]
+    .sort((a, b) => b.length - a.length)
+    .map((handle) => handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!tokens.length) return cardGuidance;
+  const handle = new RegExp(`(?<!\\w)@?(?:${tokens.join("|")})(?!\\w)`, "g");
+  return (message, fallback = "") => {
+    if (typeof message !== "string" || CARD_COMMAND.test(message)) return fallback;
+    return cardGuidance(message.replace(handle, () => name || "这个账号"), fallback);
+  };
+}
+
 /** 事件 → 卡片。返回 null 表示这类事件不发卡片（内部 trace 或还没有对应动作）。 */
-export function buildEventCard(event, { publish = null, account = null, now = Date.now(), approvalUrl = null } = {}) {
+export function buildEventCard(event, { publish = null, account = null, now = Date.now(), approvalUrl = null, note = null, actionKey = event.id } = {}) {
   const payload = event.payload ?? {};
   const platform = account?.platform ?? publish?.platform ?? payload.platform;
-  const publishName = publish?.account_name !== publish?.handle ? publish?.account_name : null;
-  const who = [platformLabel(platform), account ? account.display_name : publishName].filter(Boolean).join(" ");
+  // 旧发布查询的 account_name 在空名字时会回退到 handle，卡片不能沿用这个后备值。
+  const publishName = publish?.account_name === publish?.handle ? null : publish?.account_name;
+  const name = (account ? account.display_name : publishName)?.trim();
+  const who = [platform && platformLabel(platform), name].filter(Boolean).join(" ");
   const what = publish?.title ? `「${publish.title}」` : "";
-  const reason = payload.code ? ERROR_CODES[payload.code]?.human ?? payload.message ?? "" : payload.message ?? payload.reason ?? "";
+  const guidance = eventGuidance([account?.handle, publish?.handle, payload.handle], name);
+  const code = payload.code ?? payload.error_code;
+  let reason;
+  if (code === "account_paused" || payload.reason === "account_paused") {
+    // 历史事件的正文内嵌了当时的 handle，只取平台提供的暂停原因。
+    const detail = guidance(/^账号 .+? 已被暂停自动发布（(.+)）：这条没有发；/.exec(payload.message)?.[1]);
+    reason = `账号已暂停自动发布${detail ? `（${detail}）` : ""}。确认没问题后到「系统」页恢复自动发布，再重新确认。`;
+  } else reason = ERROR_CODES[code]?.human ?? guidance(payload.message ?? payload.reason);
 
   let title = null;
   let template = TEMPLATE[event.severity] ?? "blue";
@@ -41,7 +73,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       title = "发布失败";
       template = "red";
       body = line(`${who} ${what}没有发出去。`, reason && `原因：${reason}`, "可以在手机上重试，或到电脑上看现场。");
-      if (publish) buttons.push(button("重试", "publish.retry", { publishId: publish.id }, event.id, now, "primary"));
+      if (publish) buttons.push(button("重试", "publish.retry", { publishId: publish.id }, actionKey, now, "primary"));
       if (approvalUrl) buttons.push({ tag: "button", text: { tag: "plain_text", content: "手机打开" }, type: "default", url: approvalUrl });
       break;
 
@@ -52,10 +84,10 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
         template = "orange";
         const where = publish.platform === "douyin" ? "抖音「内容管理 → 作品」" : `${platformLabel(publish.platform)} 的作品管理`;
         const caution = `先到${where}核对，确认没发出去再重试，否则可能发两次。`;
-        body = line(`${who} ${what}的发布结果待确认。`, payload.message ?? publish.error_message ?? caution);
-        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, event.id, now, "primary"));
+        body = line(`${who} ${what}的发布结果待确认。`, guidance(payload.message ?? publish.error_message, caution));
+        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
         buttons.push({
-          ...button("重试", "publish.retry", { publishId: publish.id }, event.id, now),
+          ...button("重试", "publish.retry", { publishId: publish.id }, actionKey, now),
           confirm: { title: { tag: "plain_text", content: "重试发布" }, text: { tag: "plain_text", content: caution } },
         });
         break;
@@ -64,16 +96,16 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
         if (publish.state !== "draft_pending") return null;
         title = "抖音旧草稿";
         body = line(`${who} ${what}`, "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。");
-        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, event.id, now, "primary"));
-        buttons.push(button("取消", "publish.drop", { publishId: publish.id }, event.id, now));
+        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
+        buttons.push(button("取消", "publish.drop", { publishId: publish.id }, actionKey, now));
         break;
       }
       title = "需要你处理";
       template = "orange";
       body = line(`${who} ${what}自动发布没走通。`, reason && `原因：${reason}`, "发完回来点「我已发布」，或者让系统再试一次。");
       if (publish) {
-        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, event.id, now, "primary"));
-        buttons.push(button("重试", "publish.retry", { publishId: publish.id }, event.id, now));
+        buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
+        buttons.push(button("重试", "publish.retry", { publishId: publish.id }, actionKey, now));
         if (approvalUrl) buttons.push({ tag: "button", text: { tag: "plain_text", content: "手机打开" }, type: "default", url: approvalUrl });
       }
       break;
@@ -81,7 +113,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     case "publish.needs_followup": {
       title = "还差一步";
       template = "orange";
-      const hint = payload.hint ?? "平台侧还有一处要补。";
+      const hint = guidance(payload.hint, "平台侧还有一处要补。");
       body = line(`${who} ${what}已经上线，但平台还要求补一件事：`, hint, "这一步需要你到平台后台完成。");
       break;
     }
@@ -91,11 +123,9 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     case "account.banned": {
       title = event.type === "account.expiring" ? "登录快过期了" : "登录失效";
       template = event.type === "account.expiring" ? "orange" : "red";
-      body = line(`${who || "账号"} 的登录态${event.type === "account.expiring" ? "即将过期" : "已经失效"}。`, payload.detail ?? "", "点下面重新授权，会在这台电脑上打开登录页。");
-      if (payload.accountId) {
-        buttons.push(button("重新授权", "account.reauth", { accountId: payload.accountId }, event.id, now, "primary"));
-        buttons.push(button("转手动", "account.mode", { accountId: payload.accountId, mode: "manual" }, event.id, now));
-      }
+      const status = event.type === "account.expiring" ? "登录快过期了" : "登录已失效";
+      body = line(`${who ? `${who} ` : ""}${status}。`, guidance(payload.detail), accountReauthGuide(platform));
+      if (payload.accountId) buttons.push(button("转手动", "account.mode", { accountId: payload.accountId, mode: "manual" }, actionKey, now));
       break;
     }
 
@@ -103,20 +133,20 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       title = "数据没抓到";
       template = "orange";
       body = line(`${who} 的一次采集失败了。`, reason && `原因：${reason}`, "可以现在重抓一次。");
-      if (publish) buttons.push(button("立即重抓", "collect.now", { publishId: publish.id }, event.id, now));
+      if (publish) buttons.push(button("立即重抓", "collect.now", { publishId: publish.id }, actionKey, now));
       break;
 
     case "digest.daily": {
       title = "昨日数据";
       template = "blue";
-      body = payload.summary ?? "打开控制台看完整数据。";
+      body = cardGuidance(payload.summary, "在 Hifabu 的「数据」页看完整数据。");
       break;
     }
 
     case "system.dead":
-      title = "守护进程停了";
+      title = "发布机没响应";
       template = "red";
-      body = line("Hifabu 没有心跳了。", "回到电脑上运行 vk serve --open，队列不会丢。");
+      body = "发布机那台电脑可能关机或睡眠了。开机后 Hifabu 会自己恢复，排好的不会丢。";
       break;
 
     default:
@@ -127,6 +157,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     config: { wide_screen_mode: true },
     header: { template, title: { tag: "plain_text", content: `Hifabu · ${title}` } },
     elements: [
+      ...(note ? [{ tag: "div", text: { tag: "lark_md", content: note } }] : []),
       { tag: "div", text: { tag: "lark_md", content: body } },
       ...(buttons.length ? [{ tag: "action", actions: buttons }] : []),
       {
@@ -179,6 +210,7 @@ export const PLATFORM_LABEL = {
   "tiktok-api": "TikTok",
 };
 export const platformLabel = (platform) => PLATFORM_LABEL[platform] ?? platform;
+const PLATFORM_CODE = new RegExp(`\\b(?:${Object.keys(PLATFORM_LABEL).sort((a, b) => b.length - a.length).join("|")})\\b`, "g");
 
 /** 平台标题长度上限（设计稿里只有抖音与 B 站写了）。 */
 const TITLE_MAX = { douyin: 55, bilibili: 80 };
@@ -456,7 +488,7 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
 }
 
 /** 小红书单独确认：三个按钮，各对应一条真命令（按建议时间发 / 现在发 / 我自己发）。 */
-export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}`, blockers = [] }) {
+export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}`, blockers = [], note = null }) {
   const when = formatWhen(at, now);
   const facts = [assetNote, Number.isFinite(at) ? `建议 ${when} 发` : "还没定时间", Number.isInteger(quotaLeft) ? `今天还能发 ${quotaLeft} 条` : null].filter(Boolean);
   const half = (label, cmd) => ({
@@ -469,6 +501,7 @@ export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "",
     title: withGroup("小红书，要你单独确认", groupName),
     subtitle: `${workTitle} · ${cutTitle}`,
     elements: [
+      ...noteLine(note),
       md(`**${title}**\n${grey(facts.join(" · "))}\n${copyLines({ body, tags })}`),
       ...(blockers.length
         ? [md(`<font color='red'>${blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}。处理好之前不能确认。</font>`)]

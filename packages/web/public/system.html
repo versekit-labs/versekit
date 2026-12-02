@@ -110,8 +110,11 @@
   const TIKTOK_FAMILY = ["tiktok", "tiktok-api"];
   const TABS = [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]];
   const OFFLINE_SAY = "发布机不在线，登录要它在线";
+  const WINDOW_DONE = "我登录好了";
+  const WINDOW_HINT = `登好后这里会自己变；没变再点「${WINDOW_DONE}」。`;
   const HASH0 = new URLSearchParams(location.hash.slice(1));
   const POLL_MS = Math.max(100, Number(HASH0.get("pollms")) || 2000); // 轮询间隔；验收脚本可以用 #pollms= 调快
+  const PLATFORM_RETRY_DELAYS = [1000, 2000, 4000];
 
   const HASH = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
   const LEGACY_TAB = { plan: "plan", groups: "accounts", add: "accounts" };
@@ -155,27 +158,68 @@
   const credsMissing = (a) => Boolean(OFFICIAL[a.platform]) && (ui.credsMissingIds.has(a.id) || platformInfo(a.platform)?.credentials?.configured === false);
   // 官方接口账号的应用凭证状态没读到（平台清单整份读失败、清单里没有这个平台、或没带凭证状态）：
   // 这时不能猜「已配置」去显示 Connect——点了只会走到「没有应用凭证」的死路。
-  const credsUnknown = (a) => Boolean(OFFICIAL[a.platform]) && !credsMissing(a) && !platformInfo(a.platform)?.credentials;
+  const credsUnknown = (a) => Boolean(OFFICIAL[a.platform]) && !credsMissing(a) && typeof platformInfo(a.platform)?.credentials?.configured !== "boolean";
   const connected = (a) => Boolean(a.credential_ref && a.state === "ok");
   const machineName = () => ui.machine?.name || "发布机";
   const publisherOffline = () => Boolean(ui.machine) && !ui.machine.online;
 
   // ── 读数据 ─────────────────────────────────────────────────────────────
+  let platformRead = null, platformRetryTimer = null, platformRetries = 0;
+  const unknownPlatforms = () => [...new Set(ui.accounts.filter(credsUnknown).map((a) => a.platform))];
+
+  function readPlatforms() {
+    platformRead ??= VK.request("/api/platforms").then((data) => {
+      if (!Array.isArray(data.platforms)) throw new Error("发布机没有返回平台清单");
+      ui.platforms = data.platforms;
+      ui.platformsErr = null;
+    }).catch((err) => {
+      ui.platforms = [];
+      ui.platformsErr = err.message || "未知错误";
+    }).finally(() => { platformRead = null; });
+    return platformRead;
+  }
+
+  function updatePlatformOptions() {
+    if (ui.platformsErr) return;
+    const taken = (p) => ui.accounts.some((a) => a.platform === p || (TIKTOK_FAMILY.includes(p) && TIKTOK_FAMILY.includes(a.platform)));
+    if (!ui.addPlatform || !ui.platforms.some((p) => p.platform === ui.addPlatform) || taken(ui.addPlatform)) ui.addPlatform = (ui.platforms.find((p) => !taken(p.platform)) ?? ui.platforms[0])?.platform ?? "";
+  }
+
+  function schedulePlatformRetry() {
+    if (!ui.platformsErr && !unknownPlatforms().length) {
+      clearTimeout(platformRetryTimer);
+      platformRetryTimer = null;
+      platformRetries = 0;
+    } else if (platformRetryTimer === null && platformRetries < PLATFORM_RETRY_DELAYS.length) {
+      platformRetryTimer = setTimeout(() => {
+        platformRetryTimer = null;
+        platformRetries++;
+        void retryPlatforms();
+      }, PLATFORM_RETRY_DELAYS[platformRetries]);
+    }
+  }
+
+  async function retryPlatforms() {
+    const read = readPlatforms();
+    if (ui.tab === "accounts") draw();
+    await read;
+    updatePlatformOptions();
+    schedulePlatformRetry();
+    if (ui.tab === "accounts") draw();
+  }
+
   async function load() {
     const group = VK.current();
-    const [accounts, platforms, today] = await Promise.all([
+    const [accounts, today] = await Promise.all([
       group ? VK.groupAccounts(group.id) : [],
-      // 读失败不能当成空列表：空列表会让官方接口账号被当成「已配置」而显示 Connect，点了就是死路（静默失败是 P0）。
-      VK.request("/api/platforms").then((d) => ({ list: d.platforms ?? [], error: null })).catch((err) => ({ list: [], error: err })),
       group ? VK.today().catch(() => null) : null,
+      readPlatforms(),
     ]);
     ui.accounts = accounts;
-    ui.platforms = platforms.list;
-    ui.platformsErr = platforms.error ? (platforms.error.message || "未知错误") : null;
     ui.today = today;
+    updatePlatformOptions();
+    schedulePlatformRetry();
     await loadSections(group);
-    const taken = (p) => accounts.some((a) => a.platform === p || (TIKTOK_FAMILY.includes(p) && TIKTOK_FAMILY.includes(a.platform)));
-    if (!ui.addPlatform || !ui.platforms.some((p) => p.platform === ui.addPlatform) || taken(ui.addPlatform)) ui.addPlatform = (ui.platforms.find((p) => !taken(p.platform)) ?? ui.platforms[0])?.platform ?? "";
   }
 
   /** 发布方案、发布机、更新、中转：都来自 /api。一块读不到不拖垮别的块。 */
@@ -183,6 +227,7 @@
     ui.sectionErr = null;
     const components = loadComponents();
     if (!group) { await Promise.all([loadFeishu(), components]); ui.egress = null; ui.plan = null; ui.machine = null; ui.update = null; ui.relay = null; ui.checktime = null; return; }
+    const previousEgress = ui.egress;
     const q = `group=${encodeURIComponent(group.id)}`;
     const [plan, machine, update, relay, ct, egress] = await Promise.all([
       VK.request(`/api/plan?${q}`).catch((e) => { ui.sectionErr = e.message; return null; }),
@@ -192,7 +237,7 @@
       VK.request("/api/login-check/time").catch(() => null),
       VK.request(`/api/egress?${q}`).catch(() => null),
     ]);
-    ui.egress = egress;
+    if (ui.egress === previousEgress) ui.egress = egress;
     await Promise.all([loadFeishu(), components]);
     if (ct) ui.checktime = { ...(ui.checktime ?? {}), time: ct.time, value: ui.checktime?.dirty ? ui.checktime.value : ct.time, busy: false, note: ui.checktime?.note ?? "" };
     ui.plan = plan;
@@ -250,7 +295,7 @@
   function cloudContent() {
     const s = ui.cloud;
     const busy = ui.cloudAction ? ' aria-disabled="true"' : "";
-    const platformAction = ui.addComponent || ui.credOpen || Object.values(ui.login).some(({ step }) => ["sms1", "sms2", "win"].includes(step));
+    const platformAction = ui.addComponent || ui.credOpen || Object.values(ui.login).some(({ step }) => ["sms1", "sms2", "win", "auth"].includes(step));
     const action = (key, label, cls) => B(`data-cloud-action="${key}"`, label, platformAction && cls === "btn pri" ? "btn" : cls, busy);
     const unreadable = ui.cloudError?.code === "cloud_credential_unreadable";
     const note = ui.cloudNote || (unreadable ? ui.cloudError.message : ui.cloudError && "读不到 Hifabu 账号状态，稍后会再试。") || s?.message;
@@ -410,9 +455,12 @@
       case "sms2":
         return subRow(6, `<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
       case "win":
-        return subRow(6, `<div class="how"><b>到「${m}」前面，在打开的窗口里登录${esc(pf)}</b><span class="sub">${esc(lg.text || "登录窗口已经在那台电脑上打开。登录完回到这里点一下。")}</span>${reconnecting}${alt(qr)}</div>${B(`data-done="${id}"`, "我登录好了", "btn pri")}`);
-      case "auth":
-        return subRow(6, `<div class="how"><b>在新打开的标签页里同意授权</b><span class="sub">${esc(pf)} 的授权页已经在新标签页打开。同意之后这里会自己变成正常。${lg.url ? ` 没弹出就 <a href="${esc(lg.url)}" target="_blank" rel="noopener">点这里打开授权页</a>。` : ""}</span>${alt()}</div>`);
+        return subRow(6, `<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+      case "auth": {
+        const platform = OFFICIAL[a.platform].name;
+        const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
+        return subRow(6, `<div class="how"><b>${lg.url ? "在平台授权页同意授权" : "正在取授权地址…"}</b>${lg.url ? '<span class="sub">同意之后这里会自己变成正常。</span>' : ""}${alt()}</div>${link}`);
+      }
       case "fail":
         return subRow(6, `<p>${esc(lg.text)}</p><span class="acts">${cancel}</span>`, "bad");
       default:
@@ -495,7 +543,7 @@
     const none = !ui.platforms.length;
     const allTaken = !none && ui.platforms.every((p) => taken(p.platform));
     // 「读失败」和「真的一个平台都没装」不是一回事：前者要说出来，不能显示成后者（静默失败是 P0）。
-    if (ui.platformsErr) return '<tr><td colspan="6" class="sub">读不到平台信息，先刷新页面再接入账号。</td></tr>';
+    if (ui.platformsErr) return "";
     if (none) return '<tr><td colspan="6" class="sub">没有已安装的平台。</td></tr>';
     if (allTaken) return '<tr><td colspan="6" class="sub">这个组能接的平台都接上了。一个组里每个平台接一个号；要接第二个号，新建一个账号组。</td></tr>';
     const opts = ui.platforms.map((p) => `<option value="${esc(p.platform)}"${p.platform === ui.addPlatform && !taken(p.platform) ? " selected" : ""}${taken(p.platform) ? " disabled" : ""}>${esc(labelOf(p.platform))}${taken(p.platform) ? "（已接入）" : ""}</option>`).join("");
@@ -509,12 +557,12 @@
 
   /** 平台清单读不到时，账号表上方说清楚：不能把「读失败」显示成「都正常」或「没装平台」。 */
   function platformsNote() {
-    const unknown = [...new Set(ui.accounts.filter((a) => OFFICIAL[a.platform] && !credsMissing(a) && !platformInfo(a.platform)?.credentials).map((a) => a.platform))];
+    const unknown = unknownPlatforms();
     if (!ui.platformsErr && !unknown.length) return "";
     const why = ui.platformsErr
       ? `读平台清单失败：${esc(ui.platformsErr)}`
       : `平台清单里没有 ${unknown.map((p) => esc(labelOf(p))).join("、")} 的应用凭证状态`;
-    return `<div class="note bad" role="status" id="platforms-err">读不到平台信息：${why}。这几行的登录操作先不显示；刷新页面再试。</div>`;
+    return `<div class="note bad" id="platforms-err"><span role="status">读不到平台信息：${why}。${platformRead || platformRetryTimer !== null ? " 正在重读…" : ""}</span> ${B("data-platforms-retry", "再读一次", "btn", platformRead ? " disabled" : "")}</div>`;
   }
 
   /** 视频号每天检查登录的钟点：现有的设置行样式（sysrow）。只有接了视频号账号才出现。 */
@@ -623,10 +671,10 @@
 
   function versionCell() {
     const u = ui.update;
-    const failure = ui.updError && !updateBusy() ? `<div class="say bad sub" role="alert">没更新成功：${esc(ui.updError.message)}</div>` : "";
-    if (!u) return '<span class="sub">读不到版本</span>' + failure;
-    const ver = `<span class="mono">${esc(u.display ?? `${u.version}+${u.short ?? "未知提交"}`)}</span>`;
-    if (updateBusy()) return ui.update.waiting ? ver : `${ver}<div class="sub">服务会短暂重启，几十秒后回来</div>`;
+    const ver = u ? `<span class="mono">${esc(u.display ?? `${u.version}+${u.short ?? "未知提交"}`)}</span>` : "";
+    if (updateBusy()) return `${ver}<div class="sub" role="status">还在更新，好了这里会自己变</div>`;
+    const result = ui.updNote ? `<div class="sub" role="status">${esc(ui.updNote)}</div>` : "";
+    if (!u) return '<span class="sub">读不到版本</span>' + result;
     const behind = updateAvailable(u);
     const state = behind ? `<span class="sub">${esc(u.lastCheck.message || "有新版本")}</span>`
       : releaseCheck(u) ? '<span class="sub">已是最新</span>'
@@ -634,7 +682,7 @@
     const notes = releaseNotes(u) ? ` <button class="link" data-notes aria-expanded="${ui.notesOpen}">${ui.notesOpen ? "收起" : "看更新了什么"}</button>` : "";
     const checked = releaseCheck(u) && u.lastCheckAt ? `<div class="sub">上次检查 ${esc(ago(Date.now() - u.lastCheckAt))}</div>` : "";
     const auto = `<div class="sub">自动更新${u.auto ? "开着" : "关着"} <button class="link" data-autoupd="${u.auto ? "off" : "on"}"${ui.updBusy ? " disabled" : ""}>${u.auto ? "关掉" : "打开"}</button>${u.auto ? `　每 ${esc(u.intervalHours)} 小时检查，只在空闲时更新，失败自动退回` : ""}</div>`;
-    return `${ver} ${state}${notes}${failure}${checked}${auto}`;
+    return `${ver} ${state}${notes}${result}${checked}${auto}`;
   }
 
   // ── 出口位置：平台看到的你在哪（ACC-v3-egress-01/04/06）─────────────────────
@@ -687,6 +735,7 @@
   }
 
   async function ipAction(x) {
+    if (ui.ipBusy) return;
     if (x === "back") { ui.ipStep = null; return draw(); }
     if (x === "stay") { ui.ipStep = "stay"; return draw(); }
     ui.ipBusy = true; draw();
@@ -701,8 +750,19 @@
         const r = await post("/api/egress/geodb", { group: VK.current()?.id });
         toast(r.started ? "开始下载位置库了，进度在「出口位置」里" : "位置库已经在下载了，不用重复点");
       } else if (x === "recheck") {
-        await post("/api/egress/recheck", { group: VK.current()?.id });
-        toast(ui.egress?.pausedCount ? "还没回到平时的位置，继续暂停" : "位置回到平时的国家了，已恢复发布");
+        const paused = egressPaused();
+        const result = await post("/api/egress/recheck", { group: VK.current()?.id });
+        const affected = result.accounts.filter((a) => paused.some((p) => p.accountId === a.accountId));
+        const places = [...new Set(affected.map((a) => placeOf(a.baseline)).filter(Boolean))];
+        ui.egress = result;
+        ui.ipBusy = false;
+        ui.ipStep = null;
+        draw();
+        window.VKShell?.refreshHealth();
+        if (result.pausedCount) toast("还没回到平时的位置，继续暂停");
+        else if (!places.length || affected.some((a) => a.status === "unknown")) toast("没查到出口位置，发布不再因位置暂停");
+        else toast(`位置回到${places.join("、")}了，已恢复发布`);
+        return;
       }
       ui.ipStep = null;
     } catch (err) { toast(`没成功：${err.message}`); }
@@ -721,20 +781,20 @@
       : `<span class="st bad">不在线</span><div class="sub">${m.heartbeatAgeMs == null ? "还没有收到心跳" : `${esc(ago(m.heartbeatAgeMs))}有心跳`}</div>`;
     const accountsN = (VK.snapshot()?.accounts ?? []).length;
     const behind = updateAvailable(u);
-    let act = "";
-    if (!updateBusy() && (u || ui.updError)) {
-      const dis = !online ? ` disabled title="${esc(machineName())}不在线，上线后才能更新"` : "";
-      act = `<span class="acts">${B("data-updnow", ui.updError ? "再试一次" : "现在更新", behind || ui.updError ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}`;
-    }
+    const failure = updFailure();
+    // 下载失败只更新本次原因，后台仍会跳过已记住的失败版本。
+    const rememberedFailure = u?.lastFailure;
+    const checkedVersion = u?.lastCheckAt >= rememberedFailure?.at ? u.lastCheck?.latest : null;
+    const autoRetryStopped = failure?.to || (rememberedFailure?.to && (!checkedVersion || checkedVersion === rememberedFailure.to));
+    const dis = !online ? ` disabled title="${esc(machineName())}不在线，上线后才能更新"` : "";
+    const act = !updateBusy() && u && !failure
+      ? `<span class="acts">${B("data-updnow", "现在更新", behind ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}` : "";
     const release = releaseNotes(u);
     const notes = ui.notesOpen && release
       ? subRow(6, `<div class="how"><b>${esc(release.version)} · 更新内容</b><div class="release-notes">${esc(release.text)}</div></div>`)
       : "";
-    const updMsg = u?.waiting ? subRow(6, `<p role="status">${esc(u.waiting.message)}</p>`)
-      : updateBusy() ? subRow(6, `<p role="status">正在更新到最新版本，更新时${esc(machineName())}的服务会短暂重启；失败会自动回到现在的版本。</p>`, "wait")
-      : ui.updNote ? subRow(6, `<p role="status">${esc(ui.updNote)}</p><span class="acts">${B("data-updnoteok", "知道了", "link")}</span>`, "bad") : "";
-    const failure = updFailure();
-    const failed = failure ? subRow(6, `<p><b>自动更新</b> <span class="sub">${esc(whenText(failure.at))}</span><br><span class="st bad">没更新成功，已回到原版本</span> ${esc(failure.message)}</p>`, "bad") : "";
+    const updMsg = u?.waiting ? subRow(6, `<p role="status">${esc(u.waiting.message)}</p>`) : "";
+    const failed = failure ? subRow(6, `<div class="how"><b>更新没成功</b> <span class="sub">${esc(whenText(failure.at))}</span><div class="say bad sub" role="alert">没更新成功：${esc(failure.message)}</div>${autoRetryStopped ? '<span class="sub">这个版本不会再自动重试</span>' : ""}</div><span class="acts">${B("data-updnow", "再试一次", "btn", dis)}</span>`, "bad") : "";
     const ip = ipRow();
     const sub = failed + ip + updMsg + (ip || updMsg ? "" : notes);
     return `<tr${sub ? ' class="has-sub"' : ""}><td><b class="nm">${esc(machineName())}</b><span class="sub">发布机</span></td>` +
@@ -786,9 +846,10 @@
 
   // 最近 7 天的更新失败显示在发布机行下，并计入设备分段。
   const updFailure = () => {
+    if (updateBusy()) return null;
+    if (ui.updError) return ui.updError;
     const uf = ui.update?.lastFailure;
-    const manualSince = ui.upd?.since ?? ui.updError?.since;
-    return uf && !(uf.at >= manualSince) && Date.now() - uf.at < 7 * 864e5 ? uf : null;
+    return uf && Date.now() - uf.at < 7 * 864e5 ? { ...uf, message: uf.reason || uf.message } : null;
   };
 
   async function savePlanRow() {
@@ -814,7 +875,7 @@
     const pending = {};
     for (const o of ui.today?.others ?? []) pending[o.group.id] = o.total;
     const behind = updateAvailable(ui.update);
-    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (ui.updError || updFailure() ? 1 : 0) + relayFailures().length;
+    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (updFailure() ? 1 : 0) + relayFailures().length;
     const counts = { accounts: group ? ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length : 0, plan: 0, devices: devN, notify: fsTodo() };
     const needs = Object.values(counts).reduce((sum, count) => sum + count, 0);
     const sub = needs ? `有 ${needs} 件事要处理` : group ? "一切正常" : "还没有账号组";
@@ -1044,22 +1105,24 @@
   }
 
   async function connectOfficial(id) {
-    ui.login[id] = { step: "auth", url: null };
+    const attempt = { step: "auth", url: null };
+    ui.login[id] = attempt;
     draw();
     try {
       let r = await post(accPath(id, "connect"), { accountId: id });
+      if (ui.login[id] !== attempt) return;
       if (r.state === "waiting") {
-        ui.login[id] = { step: "auth", url: r.url };
+        attempt.url = r.url;
         draw();
-        window.open(r.url, "_blank", "noopener");
         for (let i = 0; i < 30 && r.state === "waiting"; i++) {
-          if (ui.login[id]?.step !== "auth") return; // 被取消
           r = await post(accPath(id, "connect"), { accountId: id, timeoutMs: 20000 });
+          if (ui.login[id] !== attempt) return;
         }
       }
       if (r.state !== "connected") throw new Error("等了很久还没有授权完成");
       await succeed(id);
     } catch (err) {
+      if (ui.login[id] !== attempt) return;
       // 后端说「没有应用凭证」不是授权失败，是还没填：直接摆出填写表单，不再给一个点不动的死路。
       if (/应用凭证/.test(String(err.message))) {
         ui.credsMissingIds.add(id);
@@ -1096,20 +1159,22 @@
     startPoll(id);
   }
 
-  /** 在发布机上打开登录窗口：第三种方式，只有这种方式要人回来点一下。 */
+  /** 在发布机上打开登录窗口，自动确认，也提供手动检查。 */
   async function startWindow(id) {
     const a = acc(id);
     stopPoll(id);
-    ui.login[id] = { step: "win", text: "正在打开登录窗口…" };
+    const pending = { step: "win", text: "正在打开登录窗口…", opening: true };
+    ui.login[id] = pending;
     draw();
     try {
       const r = await post(accPath(id, "login/open"), { accountId: id });
-      const hint = r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认，登录后这里会自动识别。" : a?.platform === "xiaohongshu" ? QR_HINT : "登录完这里会自动认出来；认不出来就点右边的按钮。";
-      ui.login[id] = { step: "win", text: `登录窗口已经在发布机「${machineName()}」上打开。${hint}` };
+      if (ui.login[id] !== pending) return;
+      const hint = r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
+      ui.login[id] = { step: "win", text: hint };
       draw();
       startPoll(id);
     } catch (err) {
-      fail(id, `打不开登录窗口：${err.message}`);
+      if (ui.login[id] === pending) fail(id, `打不开登录窗口：${err.message}`);
     }
   }
 
@@ -1127,7 +1192,10 @@
       return;
     }
     // 平台信息没读到：不猜、也不发起一次必然会失败的授权。
-    if (credsUnknown(a)) return toast("读不到平台信息，刷新页面再试");
+    if (ui.platformsErr || credsUnknown(a)) {
+      document.getElementById("platforms-err")?.querySelector("button")?.focus();
+      return;
+    }
     if (OFFICIAL[a.platform]) return connectOfficial(id);
     if (!platformInfo(a.platform)) return fail(id, `${machineName()}上没有装 ${labelOf(a.platform)} 的组件，账号已登记但没法登录。`);
     const how = method ?? (QR_OK(a.platform) ? "qr" : "win");
@@ -1260,64 +1328,67 @@
   }
 
   // ── 现在更新 / 自动更新 ──────────────────────────────────────────────────
+  function rememberUpdate() {
+    // 外壳发现新版本时会重载页面，继续跟踪重载前发起的更新。
+    history.replaceState({ ...history.state, systemUpdate: { running: ui.upd, result: ui.updNote } }, "");
+  }
+
   async function updateNow() {
     if (updateBusy()) return;
-    const u = ui.update;
     ui.updNote = "";
     ui.updError = null;
-    ui.upd = { from: u?.commit ?? u?.display ?? null, since: Date.now() };
+    ui.upd = { since: Date.now() };
+    rememberUpdate();
     draw();
     try {
       const result = await post("/api/update", {});
-      if (result.queued) ui.update = { ...u, waiting: result };
+      if (result.queued) ui.update = { ...ui.update, waiting: result };
+      ui.upd.requestId = result.requestId;
     } catch (err) {
-      ui.updError = { since: ui.upd.since, message: err.message || "发布机没有返回结果，请再试一次。" };
+      ui.updError = { at: Date.now(), message: err.message || "发布机没有返回结果。" };
       ui.upd = null;
+      rememberUpdate();
       return draw();
     }
+    rememberUpdate();
     draw();
     watchUpdate();
   }
 
   /** 等待时继续跟踪同一次更新。重启期间接口短暂断开，回来后再看结果。 */
   function watchUpdate() {
-    let reads = 0;
-    let deadline = (ui.update?.waiting?.waitUntil ?? Date.now()) + 270e3;
     const delay = POLL_MS * 1.5;
-    const done = ({ note = "", error = "" } = {}) => {
-      if (error) ui.updError = { since: ui.upd.since, message: error };
+    const { requestId, since } = ui.upd;
+    const done = ({ note = "", failure = null }) => {
+      ui.updError = failure;
       ui.upd = null; ui.updNote = note;
+      rememberUpdate();
       draw();
-      void refresh().catch(() => {});
     };
     async function tick() {
       let s = null;
       try { s = await VK.request("/api/update"); } catch { /* 服务正在重启 */ }
       if (s) {
-        const changed = (s.commit ?? s.display) !== ui.upd.from;
-        const since = ui.upd.since;
         const phaseChanged = ui.update?.waiting?.message !== s.waiting?.message;
         ui.update = s;
-        if (changed) { toast(`已更新到 ${s.display}`); return done(); }
+        const manual = s.lastManualResult;
+        const applied = s.lastUpdate?.at >= since ? s.lastUpdate : null;
+        const failed = s.lastFailure?.at >= since ? s.lastFailure : null;
+        const checkError = s.lastCheckError?.at >= since ? s.lastCheckError : null;
         if (!s.waiting && !s.inProgress) {
-          if (s.lastManualResult?.at >= since) {
-            const { result } = s.lastManualResult;
-            if (result.ok) { toast(result.message); return done(); }
-            return done({ error: result.error?.message || result.message ||
-              (s.lastFailure?.at >= since && s.lastFailure.message) ||
-              (s.lastCheckError?.at >= since && s.lastCheckError.message) || "发布机没有给出原因。" });
+          if (manual && (requestId ? manual.id === requestId : manual.at >= since)) {
+            const { result } = manual;
+            if (result.ok) return done({ note: result.updated ? `已更新到 ${result.display ?? result.version}` : "已经是最新版本" });
+            return done({ failure: { at: manual.at, to: failed?.to, message: result.reason || result.error?.message || failed?.reason || result.message || "发布机没有给出原因。" } });
           }
-          if (s.lastFailure?.at >= since || s.lastCheckError?.at >= since) {
-            const failure = s.lastFailure?.at >= since ? s.lastFailure : s.lastCheckError;
-            return done({ error: failure.message || "发布机没有给出原因。" });
+          if (!requestId) {
+            if (applied) return done({ note: `已更新到 ${applied.display ?? applied.version}` });
+            const failure = failed ?? checkError;
+            if (failure) return done({ failure: { ...failure, message: failure.reason || failure.message || "发布机没有给出原因。" } });
           }
         }
-        if (s.waiting) deadline = s.waiting.waitUntil + 270e3;
-        reads = s.waiting || s.inProgress ? 0 : reads + 1;
-        if (reads >= 4) return done({ note: "没收到更新结果，过一会儿在这一行查看版本。" });
         if (phaseChanged) draw();
       }
-      if (Date.now() > deadline) return done({ note: "更新还没完成，过一会儿回来看版本有没有变。" });
       setTimeout(tick, delay);
     }
     setTimeout(tick, delay);
@@ -1372,15 +1443,19 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-sw],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-newg],[data-ngsave],[data-ngcancel],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-rename],[data-renamesave],[data-renamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-updnoteok],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logout],[data-logoutyes],[data-logoutno],[data-switch],[data-switchyes],[data-switchno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel]";
+  const CLICKABLE = "[data-tab],[data-sw],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-newg],[data-ngsave],[data-ngcancel],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-rename],[data-renamesave],[data-renamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logout],[data-logoutyes],[data-logoutno],[data-switch],[data-switchyes],[data-switchno],[data-ctsave],[data-ipx],[data-fs],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
     const d = b.dataset;
     if (d.tab) {
       ui.tab = d.tab;
-      history.replaceState(null, "", `#tab=${ui.tab}`);
+      history.replaceState(history.state, "", `#tab=${ui.tab}`);
       draw();
+    } else if ("platformsRetry" in d) {
+      clearTimeout(platformRetryTimer);
+      platformRetryTimer = null;
+      await retryPlatforms();
     } else if (d.cloudAction) {
       await changeCloud(d.cloudAction);
     } else if (d.component) {
@@ -1470,7 +1545,6 @@
       ui.updBusy = false;
       await refresh();
     } else if ("updnow" in d) updateNow();
-    else if ("updnoteok" in d) { ui.updNote = ""; draw(); }
     else if ("notes" in d) { ui.notesOpen = !ui.notesOpen; draw(); }
     else if ("relayadd" in d) { ui.relayForm = { url: "", token: "", busy: false, note: "" }; draw(); document.getElementById("relay-url")?.focus(); }
     else if ("relaycancel" in d) { ui.relayForm = null; draw(); }
@@ -1537,21 +1611,22 @@
   }
 
   // ── 启动 ────────────────────────────────────────────────────────────────
-  VK.ready()
-    .then(load)
+  window.VKShell.retryRead(
+    async () => { await VK.ready(); await load(); },
+    (waitingLong) => window.VKShell.showReconnect(main, "系统", waitingLong),
+  )
     .then(() => {
-      if (ui.update?.waiting || ui.update?.inProgress) {
-        ui.upd = { from: ui.update.commit ?? ui.update.display, since: Date.now() };
-        watchUpdate();
-      }
+      const savedUpdate = history.state?.systemUpdate;
+      ui.upd = savedUpdate?.running ?? (updateBusy() ? { since: Date.now() } : null);
+      ui.updNote = ui.upd ? "" : (savedUpdate?.result ?? "");
+      if (ui.upd) watchUpdate();
       draw();
       void cloudTick();
       const params = new URLSearchParams(location.search);
       if (params.get("platform") && ui.platforms.some((p) => p.platform === params.get("platform"))) { ui.addPlatform = params.get("platform"); draw(); }
       const hash = location.hash.slice(1);
       if (hash === "add") { document.getElementById("addrow")?.scrollIntoView({ block: "center" }); document.getElementById("add-name")?.focus(); }
-    })
-    .catch((err) => { main.innerHTML = `<div class="hd"><h1>系统</h1></div><div class="note bad">读不到数据：${esc(err.message)}。后台服务可能没在运行。</div>`; });
+    });
 })();
 </script>
 </body>

@@ -178,6 +178,26 @@ test("ACC-v3-edit-06：已确认、还没发的（按时间发的）也能改，
   assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.bilibili]: { title: "晚了" } } }), /已经发出去了/);
 });
 
+test("ACC-flowfix-02：已确认的时间改动写进队列，仍然无需确认", () => {
+  const f = fixture();
+  const publishId = f.pub.bilibili;
+  h["publish.approve"]({ publishId });
+  const before = store.getPublish(publishId);
+  const at = before.scheduled_at + HOUR;
+  const moved = h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [publishId]: { at } } });
+  assert.equal(moved.note, `B站改到${store.whenLabel(at)}，不用再确认`);
+  assert.deepEqual(moved.publishes[0].changes.at, { from: before.scheduled_at, to: at });
+  assert.equal(store.getPublish(publishId).state, "queued");
+  assert.equal(store.getPublish(publishId).scheduled_at, at);
+  const run = core.open().prepare("SELECT state, run_after FROM run WHERE kind = 'publish' AND target_id = ?").get(publishId);
+  assert.equal(run.state, "queued");
+  assert.equal(run.run_after, at);
+
+  const unchanged = h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [publishId]: { at, title: "只改标题" } } });
+  assert.equal(unchanged.note, "已确认的仍按原来的时间发");
+  assert.equal(unchanged.publishes[0].changes.at, undefined);
+});
+
 test("ACC-v3-edit-07：Claude 再次入库同一个作品，不覆盖人改过的字段，没改过的照常更新", () => {
   const f = fixture();
   h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, generic: { title: "人改的标题" } });

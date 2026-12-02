@@ -194,11 +194,13 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   assert.doesNotMatch(panel, /预约发<\/button>|data-ed="mode"/, "底栏不再有预约发 | 现在发开关（ACC-confirm-fb-07）");
   assert.match(panel, /按时间发<\/button>/);
   assert.match(panel, /data-ed="save"/);
-  // 系统页：墨色只出现在「这一步要你做的事」上（短信的发验证码和登录、窗口登录的我登录好了、填凭证、接中转），
+  // 系统页：墨色只出现在「这一步要你做的事」上（短信的发验证码和登录、窗口登录的我登录好了、官方授权、填凭证、接中转），
   // 而且这些都在各自的行内展开里，同一行同时只有一步；Connect TikTok、现在更新都是描边。
   const sysInk = [...system.matchAll(/"([^"]{1,12})", "btn pri"/g)].map((m) => m[1]).sort();
   // 通知分段的每个步骤和「登录 Hifabu」各有自己的主按钮。平台登录需要操作时，Hifabu 登录按钮改用描边。
-  assert.deepEqual(sysInk, ["保存", "发验证码", "安装并继续", "我登录好了", "登录", "接入", "接飞书", "去飞书里开通", "登录 Hifabu"].sort());
+  assert.deepEqual(sysInk, ["保存", "发验证码", "安装并继续", "登录", "接入", "接飞书", "去飞书里开通", "登录 Hifabu"].sort());
+  assert.match(system, /B\(`data-done="\$\{id\}"`, WINDOW_DONE, "btn pri"/);
+  assert.deepEqual(inkOn(system).sort(), ["去飞书里开通", "打开 ${esc(platform)} 授权页"].sort());
   assert.match(system, /connected\(a\) \? "link" : "btn"/);
   assert.doesNotMatch(system, /data-retry=/, "平台稿重试在今天和作品详情");
   // 已发布的行，时间列是发布时间；竖版成片视频框 360px

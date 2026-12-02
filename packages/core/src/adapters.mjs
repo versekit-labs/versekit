@@ -344,7 +344,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         resumeLapsedPauses(adapter);
         const acc = getAccount(row.account_id, { includeRemoved: true });
         if (acc?.is_manual) {
-          const name = acc.display_name || platformLabel(row.platform);
+          const name = acc.display_name?.trim() || platformLabel(row.platform);
           const message = `账号 ${name} 已被暂停自动发布（${adapter.adapter.pausedWhy ?? "TikTok 风控或用户上限"}）：这条没有发；确认没问题后到系统页恢复自动发布，再重新确认`;
           transitionPublish(publishId, "notify_pending", { reason: "account_paused", patch: { fallback_reason: "risk_control", error_message: message.slice(0, 500) } });
           emit({

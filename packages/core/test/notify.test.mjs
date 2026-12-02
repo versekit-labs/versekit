@@ -9,17 +9,17 @@ import { join } from "node:path";
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 
 const core = await import("../src/index.mjs");
-const { buildEventCard, resultCard, cardButtonCount } = await import("../src/cards.mjs");
-const { deliverPending, executeAction } = await import("../src/notify.mjs");
+const { buildHandlers, checkAccount } = await import("../src/adapters.mjs");
+const { buildEventCard, resultCard, cardActions, cardButtonCount } = await import("../src/cards.mjs");
+const { deliverPending, executeAction, handleCardEvent } = await import("../src/notify.mjs");
 const { addAccount, addGroup, getAccount, renameAccount } = await import("../src/store.mjs");
-const { checkAccount } = await import("../src/adapters.mjs");
 
 const db = () => core.open();
 let n = 0;
 
-function seed() {
+function seed(platform = "tiktok") {
   const k = ++n;
-  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, "tiktok", `@h${k}`, Date.now());
+  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, platform, `@h${k}`, Date.now());
   db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,?,?)").run(`w${k}`, `第 ${k} 条`, "/tmp/a.mp4", Date.now());
   db()
     .prepare("INSERT INTO publish (id, work_id, account_id, state, created_at, updated_at) VALUES (?,?,?,'failed',?,?)")
@@ -36,14 +36,19 @@ function seed() {
 
 const fakeChannel = (failTimes = 0) => {
   const sent = [];
+  const updates = [];
   let failures = failTimes;
   return {
     channel: "feishu",
     sent,
+    updates,
     async send(payload) {
       if (failures-- > 0) throw new Error("网络抖动");
       sent.push(payload);
       return { messageId: `om_${sent.length}` };
+    },
+    async updateCard(payload) {
+      updates.push(payload);
     },
   };
 };
@@ -73,18 +78,34 @@ test("发布失败卡片：一句话结论 + 最多三个按钮，按钮带 24h 
   assert.doesNotMatch(JSON.stringify(card), /ou_|\/Users\/|cookie|token/i);
 });
 
-test("登录失效卡片带重新授权与转手动，且需要 accountId 才给按钮", () => {
+test("ACC-card-06 登录失效卡指向发布机系统页，只保留转手动", () => {
   const event = {
     id: "evt_2",
     type: "account.expired",
     severity: "critical",
-    payload: { accountId: "a1", platform: "tiktok", handle: "@me", detail: "cookie 过期" },
+    payload: { accountId: "a1", platform: "douyin", handle: "@me", detail: "登录已过期，请运行 vk account reauth a1" },
   };
-  const card = buildEventCard(event, {});
+  const card = buildEventCard(event, { account: { platform: "douyin", display_name: "抖音主号" } });
   assert.equal(card.header.template, "red");
-  assert.equal(cardButtonCount(card), 2);
-  assert.match(JSON.stringify(card), /TikTok 的登录态已经失效/);
-  assert.doesNotMatch(JSON.stringify(card), /@me/);
+  assert.deepEqual(cardActions(card).map((action) => action.cmd), ["account.mode"]);
+  assert.equal(cardButtonCount(buildEventCard({ ...event, payload: { platform: "douyin" } })), 0);
+  const shown = card.elements[0].text.content;
+  assert.match(shown, /抖音 抖音主号 登录已失效/);
+  assert.match(shown, /回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录抖音/);
+  assert.doesNotMatch(shown, /这台电脑|弹出|打开登录页|douyin|@me|\bvk\s/);
+});
+
+test("ACC-card-02 发布机离线和日报卡片使用界面指引", () => {
+  const offline = buildEventCard({ type: "system.dead" });
+  assert.equal(offline.elements[0].text.content, "发布机那台电脑可能关机或睡眠了。开机后 Hifabu 会自己恢复，排好的不会丢。");
+  const digest = buildEventCard({ type: "digest.daily" });
+  assert.match(digest.elements[0].text.content, /「数据」页/);
+  const event = buildEventCard({ type: "publish.failed", payload: { platform: "bilibili", handle: "@internal", message: "去控制台运行 hifabu publish retry 1" } });
+  for (const card of [offline, digest, event]) {
+    assert.doesNotMatch(card.elements[0].text.content, /控制台|\b(?:vk|hifabu)\s+[a-z]/i);
+  }
+  assert.match(event.elements[0].text.content, /B站/);
+  assert.doesNotMatch(event.elements[0].text.content, /bilibili|@internal/);
 });
 
 test("内部 trace 不生成卡片，避免半夜吵醒人", () => {
@@ -116,10 +137,21 @@ test("ACC-acctname-06：登录失效事件投递时用当前账号名，旧事�
   assert.equal(delivery.sent, 1);
   const card = channel.sent[0].card;
   const rendered = JSON.stringify(card);
-  assert.match(rendered, /小红书 主号 的登录态已经失效/);
+  assert.match(rendered, /小红书 主号 登录已失效/);
   assert.ok(!rendered.includes(handle));
   assert.ok(!rendered.includes("旧名"));
   assert.equal(card.elements.find((element) => element.tag === "action").actions[0].value.args.accountId, id);
+});
+
+test("TikTok 待核对卡的重试提示指向 TikTok，刷新后两个按钮都使用新幂等键", () => {
+  const event = { id: "evt_tiktok", type: "publish.needs_human", payload: { reason: "result_unconfirmed" } };
+  const publish = { id: "p_tiktok", platform: "tiktok", state: "notify_pending", error_code: "result_unconfirmed" };
+  const actionKey = "evt_tiktok:refreshed";
+  const card = buildEventCard(event, { publish, actionKey });
+  const actions = card.elements.find((element) => element.tag === "action").actions;
+  assert.deepEqual(actions.map((action) => action.value.cmd), ["publish.confirm", "publish.retry"]);
+  assert.ok(actions.every((action) => action.value.key.startsWith(actionKey)));
+  assert.match(actions[1].confirm.text.content, /TikTok 的作品管理/);
 });
 
 test("同一事件只投递一次；再跑一遍不会重复发", async () => {
@@ -136,6 +168,69 @@ test("同一事件只投递一次；再跑一遍不会重复发", async () => {
   assert.equal(second.sent, 0);
   assert.equal(channel.sent.length, 1);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM delivery WHERE event_id=?").get(eventId).n, 1);
+});
+
+test("ACC-card-08 发布事件和登录失效事件都读取最新账号名，官方接口使用品牌名", async () => {
+  const { accountId } = seed("tiktok-api");
+  db().prepare("UPDATE account SET display_name='新名字', state='expired' WHERE id=?").run(accountId);
+  core.emit({ type: "account.expired", payload: {
+    accountId, platform: "tiktok-api", handle: "@历史账号", detail: "@历史账号 需要重新登录。",
+  } });
+  const channel = fakeChannel();
+  const { sent } = await deliverPending({ channel, binding: { external_user_id: "ou_1" } });
+  assert.equal(sent, 2);
+  for (const { card } of channel.sent) {
+    assert.match(card.elements[0].text.content, /TikTok 新名字/);
+    assert.doesNotMatch(card.elements[0].text.content, /tiktok-api|@历史账号|@h\d+/);
+  }
+});
+
+test("ACC-card-08 暂停发布的事件在投递和过期重画时均显示当前账号名", async () => {
+  const { publishId, accountId } = seed("douyin");
+  db().exec("DELETE FROM event");
+  db().prepare("UPDATE publish SET state='queued' WHERE id=?").run(publishId);
+  db().prepare("UPDATE account SET handle='raw.handle_x9', display_name='我的抖音号', is_manual=1 WHERE id=?").run(accountId);
+  const { publish } = buildHandlers([{ platform: "douyin", publish: "auto", adapter: {
+    respectsPause: true,
+    pausedWhy: "抖音要你在发布机的窗口里手动过一下验证",
+    publish: () => assert.fail("暂停中的账号不能执行发布"),
+  } }]);
+  assert.deepEqual(await publish({ target_id: publishId }), { state: "notify_pending", error: "account_paused" });
+  const detailEvent = db().prepare("SELECT id, payload_json FROM event WHERE json_extract(payload_json, '$.error_code') = 'account_paused'").get();
+  const detailPayload = JSON.parse(detailEvent.payload_json);
+  assert.match(detailPayload.message, /账号 我的抖音号 已被暂停自动发布/);
+  assert.doesNotMatch(detailPayload.message, /raw\.handle_x9/);
+
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_1" };
+  assert.equal((await deliverPending({ channel, binding })).sent, 2);
+  for (const { card } of channel.sent) {
+    assert.match(card.elements[0].text.content, /抖音 我的抖音号/);
+    assert.match(card.elements[0].text.content, /暂停自动发布/);
+    assert.doesNotMatch(card.elements[0].text.content, /raw\.handle_x9|account_paused/);
+  }
+  const detailed = channel.sent.find(({ card }) => card.elements[0].text.content.includes("手动过一下验证"));
+  assert.ok(detailed, "保留平台给出的处理指引");
+  const action = cardActions(detailed.card).find((a) => a.cmd === "publish.retry");
+  const messageId = `om_${channel.sent.indexOf(detailed) + 1}`;
+  db().prepare("UPDATE account SET display_name='新抖音号' WHERE id=?").run(accountId);
+  detailPayload.message = detailPayload.message.replace("我的抖音号", "previous.handle_x9");
+  db().prepare("UPDATE event SET payload_json=? WHERE id=?").run(JSON.stringify(detailPayload), detailEvent.id);
+  const eventRows = db().prepare("SELECT * FROM event ORDER BY id").all();
+  const res = await handleCardEvent({
+    evt: { action_value: action, operator_id: binding.external_user_id, message_id: messageId },
+    channel, binding, now: action.exp + 1,
+    handlers: { "publish.retry": () => assert.fail("过期点击不能执行重试") },
+  });
+  assert.equal(res.message, "卡片已刷新，再点一次");
+  assert.equal(channel.updates.length, 1);
+  assert.equal(channel.updates[0].messageId, messageId);
+  const shown = channel.updates[0].card.elements[1].text.content;
+  assert.match(shown, /抖音 新抖音号/);
+  assert.match(shown, /手动过一下验证/);
+  assert.doesNotMatch(shown, /raw\.handle_x9|previous\.handle_x9|我的抖音号|account_paused/);
+  assert.deepEqual(db().prepare("SELECT * FROM event ORDER BY id").all(), eventRows);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM command_audit").get().n, 0);
 });
 
 test("发送失败会记 failed，并在冷却后重试，不会静默丢掉", async () => {
@@ -199,7 +294,7 @@ test("过期按钮、别人的按钮、非远程命令一律拒绝", async () =>
     handlers,
   });
   assert.equal(expired.ok, false);
-  assert.match(expired.message, /过期/);
+  assert.equal(expired.code, "expired");
 
   const wrongUser = await executeAction({
     action: { ...base, cmd: "publish.retry", exp: Date.now() + 60e3 },
@@ -217,6 +312,46 @@ test("过期按钮、别人的按钮、非远程命令一律拒绝", async () =>
   });
   assert.equal(local.ok, false);
   assert.match(local.message, /只能在电脑上执行/);
+});
+
+test("ACC-card-01 过期重试按钮只更新原事件卡，已经发布的稿不给重试入口", async () => {
+  const { publishId, accountId } = seed("bilibili");
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_1" };
+  await deliverPending({ channel, binding });
+  const action = cardActions(channel.sent[0].card)[0];
+  const evt = { action_value: action, operator_id: "ou_1", message_id: "om_1" };
+  const handlers = { "publish.retry": () => assert.fail("过期点击不能执行重试") };
+  const now = action.exp + 1;
+  db().prepare("UPDATE account SET display_name='新名字' WHERE id=?").run(accountId);
+  const res = await handleCardEvent({ evt, channel, binding, handlers, now });
+  assert.equal(res.message, "卡片已刷新，再点一次");
+  const update = channel.updates[0];
+  assert.equal(update.messageId, evt.message_id);
+  assert.match(JSON.stringify(update.card), /B站 新名字/);
+  assert.ok(cardActions(update.card)[0].exp > now);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit").get().n, 0);
+
+  db().prepare("UPDATE publish SET state='published' WHERE id=?").run(publishId);
+  await handleCardEvent({ evt, channel, binding, handlers, now });
+  assert.deepEqual(cardActions(channel.updates[1].card), []);
+  assert.match(JSON.stringify(channel.updates[1].card), /这张卡片太旧了，到发布机的「今天」页处理/);
+  assert.equal(channel.sent.length, 1);
+});
+
+test("ACC-card-02 旧版重新授权按钮的回执显示系统页指引，隐藏原命令提示", async () => {
+  const { accountId } = seed("youtube");
+  const channel = fakeChannel();
+  const now = Date.now();
+  const action = { cmd: "account.reauth", args: { accountId }, exp: now + 1 };
+  await handleCardEvent({
+    evt: { action_value: action, operator_id: "ou_1", message_id: "om_login" },
+    channel, binding: { external_user_id: "ou_1" }, now,
+    handlers: { "account.reauth": () => ({ started: false, next: `vk account reauth ${accountId}` }) },
+  });
+  const shown = channel.updates[0].card.elements[0].text.content;
+  assert.match(shown, /回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录YouTube/);
+  assert.doesNotMatch(shown, /\bvk\s/);
 });
 
 test("命令报错时返回原因，并留一条 error 审计", async () => {

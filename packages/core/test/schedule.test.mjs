@@ -4,7 +4,7 @@
 // 取消留现场且不叫醒人。这些一旦漂了，日历页面就会和 CLI 数字对不上。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -140,10 +140,18 @@ test("ACC-calendar-03：改期移动整个作品的所有 publish，同时挪队
   assert.equal(JSON.parse(ev.payload_json).workId, workId);
 });
 
-test("改期拦截过去时间", () => {
+test("ACC-flowfix-03：改期拦截过去时间，用本地时分报错", () => {
   const day = nextDay();
   const { workId } = schedule("过去", day + 8 * H, [bili]);
-  assert.throws(() => sched.moveSchedule({ workId, at: Date.now() - 1000 }), (e) => e.code === "E_SCHEDULE_PAST");
+  const at = new Date(2026, 11, 2, 3).getTime();
+  const now = at + H;
+  assert.throws(() => sched.moveSchedule({ workId, at, now }), {
+    code: "E_SCHEDULE_PAST", message: "不能改到过去的时间：今天 03:00",
+  });
+  for (const name of ["store.mjs", "schedule.mjs"]) {
+    const source = readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /不能改到过去的时间[^\n]*toISOString\(/);
+  }
 });
 
 test("改期撞车：保存前提示，不落盘；--force 才保存", () => {

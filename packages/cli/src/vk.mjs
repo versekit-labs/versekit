@@ -41,6 +41,7 @@ import * as updates from "../../core/src/update.mjs";
 
 // 发布结果确认只在完整版提供，制作机继续使用共用的参数表。
 VALUE_FLAGS.add("--url");
+VALUE_FLAGS.add("--when");
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -172,6 +173,8 @@ const LOGIN_URL = {
   douyin: "https://creator.douyin.com/",
   youtube: "https://studio.youtube.com/",
 };
+const windowLoginNext = (platform, mode) =>
+  `已在 ${platform} 的浏览器窗口打开登录页。${mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : ""}登好后这里会自己变；没变再点「我登录好了」。`;
 const LOGIN_SITE = {
   tiktok: "tiktok.com",
   xiaohongshu: "xiaohongshu.com",
@@ -525,7 +528,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
           opened: true,
           url: result?.url ?? null,
           mode: result?.mode ?? "browser",
-          next: result?.next ?? `已在 ${account.platform} 的浏览器窗口打开登录页，登录完不用回来点任何按钮，页面会自动识别`,
+          next: windowLoginNext(account.platform, result?.mode),
         };
       }
       const url = LOGIN_URL[account.platform];
@@ -537,7 +540,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       return {
         opened: true,
         url,
-        next: `已在 ${account.platform} 的浏览器窗口打开登录页，登录完不用回来点任何按钮，页面会自动识别`,
+        next: windowLoginNext(account.platform),
       };
     },
 
@@ -898,7 +901,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
           accountId,
           started: true,
           mode: result?.mode ?? "browser",
-          next: result?.next ?? `已在 ${account.platform} 的浏览器窗口打开登录窗口，完成后页面会自动确认`,
+          next: windowLoginNext(account.platform, result?.mode),
         };
       }
       const url = LOGIN_URL[account.platform];
@@ -909,7 +912,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       return {
         accountId,
         started: true,
-        next: `已在 ${account.platform} 的浏览器里打开登录页，扫码/登录完成后回来点刷新`,
+        next: windowLoginNext(account.platform),
       };
     },
   };
@@ -1903,7 +1906,10 @@ async function cmdPublish() {
     const cutId = val("--cut");
     const publishId = val("--publish") ?? (!cutId ? pos[2] : undefined);
     if (!cutId && !publishId) throw new Error("用法：hifabu publish approve --cut <cutId> | --publish <publishId> [--now]");
-    const data = await send("publish.approve", { cutId, publishId, ...(has("--now") ? { when: "now" } : {}) }, { log });
+    const when = val("--when");
+    if (Object.hasOwn(flags, "--when") && !when) throw new Error("--when 要给发布方式，例如 next_available");
+    if (when && has("--now")) throw new Error("--now 和 --when 只能选一个");
+    const data = await send("publish.approve", { cutId, publishId, when: has("--now") ? "now" : when }, { log });
     if (human) {
       if (data.blocked?.length) console.log(data.message ?? [`已确认 ${data.approved.length} 条`,
         ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
@@ -2379,6 +2385,7 @@ function usage() {
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
       ...["retry", "approve", "skip", "unskip", "drop", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
+      "      单条确认可用 --when next_available，按当前能发的最近时间排上",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
       "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>]  确认前改标题或时间",

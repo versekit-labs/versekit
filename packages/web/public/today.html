@@ -48,10 +48,12 @@
 <script>
 (async function () {
   const VK = window.VK;
+  const shell = window.VKShell;
   const main = document.getElementById("main");
-  const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map() };
+  const state = { covers: new Map(), data: null, focusId: null, cutId: null, cache: new Map(), opened: new Set(), ver: new Map(), privateDone: new Map() };
   const panel = window.VKPanel(state);
   const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps, canDrop, forcedPrivate, dropMessage, openPublished } = panel;
+  const { studioLabel, studioHome, studioVideo, markPublic } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
@@ -62,6 +64,21 @@
     if (!id) return null;
     if (!state.cache.has(id)) state.cache.set(id, (await VK.work(id)).work);
     return state.cache.get(id);
+  }
+
+  async function openPrivateVideo(p) {
+    const tab = window.open("about:blank", "_blank");
+    if (tab) tab.opener = null;
+    try {
+      const work = await loadWork(p.workId);
+      const draft = work?.cuts.flatMap((cut) => cut.publishes).find((row) => row.id === p.publishId);
+      const url = studioVideo(draft?.url) ?? studioHome;
+      if (tab) tab.location.replace(url);
+      else location.assign(url);
+    } catch (error) {
+      tab?.close();
+      shell.toast(error.message || "没能打开这条视频，请再试一次");
+    }
   }
 
   function pickCut(work, prefer = null) {
@@ -81,22 +98,29 @@
     return [...works.values()];
   }
 
-  async function refresh({ advance = false, keepCut = false } = {}) {
-    state.data = await VK.today();
-    panel.refreshPaused?.();
+  async function refresh({ advance = false, keepCut = false, canDraw } = {}) {
+    const data = await VK.today();
     // 今天的待办、结果里没有成片，封面从作品列表（coverVersionId）按作品对上；读不到就退回占位。
-    try {
-      state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
-    } catch {
-      state.covers = new Map();
+    const works = (await VK.works().catch(() => null))?.works ?? [];
+    const awaiting = attentionWorks(data);
+    let focusId = state.focusId;
+    if (!keepCut && !awaiting.some((w) => w.workId === focusId)) {
+      // 后台更新时，如果没有下一项待办，留在当前作品，让人看到这一条的结果。
+      focusId = awaiting[0]?.workId ?? (canDraw ? focusId : null);
     }
+    const work = focusId ? (await VK.work(focusId)).work : null;
+    if (canDraw && !canDraw()) return false;
+    state.data = data;
+    state.covers = new Map(works.map((w) => [w.id, w.coverVersionId]));
     state.cache.clear();
-    const awaiting = attentionWorks(state.data);
-    if (!keepCut && !awaiting.some((w) => w.workId === state.focusId)) state.focusId = awaiting[0]?.workId ?? null;
-    const work = await loadWork(state.focusId);
+    if (work) state.cache.set(focusId, work);
+    state.focusId = focusId;
     // 单条不发后留在当前成片，便于看完成状态和恢复。
-    if (!keepCut) state.cutId = pickCut(work, advance ? null : state.cutId);
+    if (!keepCut && !(canDraw && work?.cuts.some((cut) => cut.id === state.cutId))) {
+      state.cutId = pickCut(work, advance ? null : state.cutId);
+    }
     render();
+    if (!canDraw) panel.refreshPaused?.();
   }
 
 
@@ -116,7 +140,9 @@
     const thumb = cover(state.covers.get(p.workId), 52, 39);
     const workUrl = `/work?id=${encodeURIComponent(p.workId)}${p.cutId ? "&cut=" + encodeURIComponent(p.cutId) : "&publish=" + encodeURIComponent(p.publishId)}`;
     const history = `<a class="btn" href="${esc(workUrl)}#history">看经过</a>`;
-    const privateAck = forcedPrivate(p) ? `<button class="btn" type="button" data-ack="${esc(p.publishId)}">知道了</button>` : "";
+    const privateDone = state.privateDone.has(p.publishId);
+    const privateAction = forcedPrivate(p) && !privateDone
+      ? `<button class="btn" type="button" data-open-studio="${esc(p.publishId)}">${studioLabel}</button>${markPublic(p.publishId)}` : "";
     if (resultUnconfirmed(p)) {
       return `<div class="oth edit-todo"><span class="st wait"></span>${thumb}` +
         `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(pfName(p.platform))}：${reviewMessage}</div></div>` +
@@ -134,16 +160,19 @@
         if (!Object.hasOwn(editCommands, command) || args?.publishId !== p.publishId) return "";
         return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
       }).join("");
-      const tone = links.length || privateAck ? "bad" : "wait";
+      const tone = links.length || privateAction ? "bad" : "wait";
       return `<div class="oth edit-todo ${tone}" data-published-todo="${esc(p.publishId)}"><span class="st ${tone}"></span>${thumb}` +
         `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub">${esc(account)}</div>` +
         messages.map((message) => `<div class="sub${links.length ? " why" : ""}">${esc(message)}</div>`).join("") +
-        (privateAck ? `<div class="sub why">${esc(p.error.message)} ${history}</div>` : "") +
-        `</div><div class="a">${actions}</div></div>`;
+        (privateAction ? `<div class="sub why">${esc(p.error.message)} ${history}</div>` : "") +
+        (privateDone ? '<div class="sub" role="status">已标为改好</div>' : "") +
+        `</div><div class="a">${privateAction}${actions}</div></div>`;
     }
+    if (privateDone) return `<div class="oth"><span class="st done"></span>${thumb}` +
+      `<div class="bd"><div class="t"><a href="${esc(workUrl)}">${esc(p.workTitle)}</a></div><div class="sub" role="status">YouTube：已标为改好</div></div></div>`;
     return `<div class="oth bad"><span class="st bad"></span>${thumb}` +
       `<div class="bd"><div class="t">${esc(p.workTitle)}</div><div class="sub why">${esc(pfName(p.platform))}：${p.state === "published_limited" ? "已发出，但" : ""}${esc(p.error?.message ?? "没有发出去，原因还没记下来")}</div></div>` +
-      `<div class="a">${history}${privateAck}${canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : ""}</div></div>`;
+      `<div class="a">${privateAction}${history}${canDrop(p) ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button><button class="btn" type="button" data-drop="${esc(p.publishId)}">不发了</button>` : ""}</div></div>`;
   }
 
   function render() {
@@ -163,7 +192,7 @@
     if (work && cut) {
       focus = `<div class="panel focus"><div class="fh"><span class="st ${awaitingMe ? "wait" : "done"}"></span>` +
         `<a class="t" href="/work?id=${encodeURIComponent(work.id)}">${esc(work.title)}</a>` +
-        `<span class="sub">${esc(when(work.createdAt).day)} 入库</span>` +
+        `<span class="sub">${esc(when(work.createdAt).day)} 送到</span>` +
         `<span class="prog">${progressText(work)}</span></div>` +
         confirmPanel(work, cut) +
         `<div>${cutSteps(work, cut.id)}${upcomingBox(scheduled)}</div></div>`;
@@ -173,7 +202,7 @@
       focus = `<div class="panel calm"><h3>今天没有要你处理的</h3><div class="sub">${
         scheduled.length
           ? `接下来 ${scheduled.length} 条已经确认过，会按时间发。最近一条：${esc(when(scheduled[0].scheduledAt).text)}，${esc(pfName(scheduled[0].platform))}。`
-          : "没有等确认的，也没有排着要发的。新作品入库后会出现在这里。"
+          : "没有等确认的，也没有排着要发的。新作品送到后会出现在这里。"
       }</div></div>`;
     }
 
@@ -193,6 +222,7 @@
         `<div class="a"><a class="btn" href="${esc(href)}">${action}</a></div></div>`;
     }).join("");
     const badOnes = problems.filter((p) => !resultUnconfirmed(p) || !p.cutId).map(problemRow).join("");
+    const doneOnes = [...state.privateDone.values()].filter((p) => !problems.some((row) => row.publishId === p.publishId)).map(problemRow).join("");
     // 要重新扫码的账号（视频号）：登录过期了，提前放进「要处理」，不等到发布失败才知道。
     const relogin = (data.relogin ?? []).map((r) => `<div class="oth bad"><span class="st bad"></span>` +
       `<div class="bd"><div class="t">${esc(r.text)}</div><div class="sub why">登录过期了：用开通视频号的微信扫一下码。扫完之前，排着要发的视频号内容发不出去。</div></div>` +
@@ -243,7 +273,7 @@
       arrivals +
       focus +
       (badOnes || relogin ? '<h2 class="sec">要处理</h2>' : "") +
-      `<div class="others" ${more || badOnes || relogin ? "" : "hidden"}>${relogin}${more}${badOnes}</div>` +
+      `<div class="others" ${more || badOnes || relogin || doneOnes ? "" : "hidden"}>${relogin}${more}${badOnes}${doneOnes}</div>` +
       groupRows +
       `<h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>` +
       (results
@@ -275,7 +305,7 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-ver],[data-group],[data-edit-command]");
+    const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-ver],[data-group],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
 
@@ -296,7 +326,19 @@
       if (p && !resultUnconfirmed(p)) act(() => VK.retryPublish(d.retry), "正在重试");
       return;
     }
-    if (d.ack) { act(() => VK.ackPublish(d.ack), "已记下"); return; }
+    if (d.openStudio) {
+      const p = state.data.problems.find((p) => p.publishId === d.openStudio);
+      if (p) openPrivateVideo(p);
+      return;
+    }
+    if (d.ack) {
+      const p = state.data.problems.find((p) => p.publishId === d.ack);
+      if (p) act(async () => {
+        await VK.ackPublish(d.ack);
+        state.privateDone.set(d.ack, p);
+      }, "已标为改好");
+      return;
+    }
     if (Object.hasOwn(editCommands, d.editCommand)) {
       if (panel.guard()) return;
       act(async () => {
@@ -336,13 +378,24 @@
       return { work, cut: work?.cuts.find((c) => c.id === state.cutId) ?? work?.cuts[0] ?? null };
     },
   });
-  try {
+  const reconnect = (waitingLong) => shell.showReconnect(main, "今天", waitingLong);
+  await shell.retryRead(async () => {
     await VK.ready();
     await refresh();
-  } catch (err) {
-    main.innerHTML = `<div class="hd"><h1>今天</h1></div><div class="panel empty">读不到今天的待办：${esc(err.message)}</div>` +
-      `<div class="cmd">后台服务没在运行？重新打开 Hifabu 应用，或到「系统」里看发布机的状态。</div>`;
-  }
+  }, reconnect);
+
+  shell.watchPublishes({
+    displayed: () => [
+      ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
+      ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.results ?? []),
+      ...[...state.cache.values()].flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
+    ],
+    editing: () => Boolean(state.ed || main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    refresh: (canDraw) => shell.retryRead(async () => {
+      if (!canDraw() || await refresh({ canDraw }) === false) return false;
+      await shell.refreshTodo(state.data);
+    }, (waitingLong) => { if (canDraw()) reconnect(waitingLong); }),
+  });
 })();
 </script>
 </body>
