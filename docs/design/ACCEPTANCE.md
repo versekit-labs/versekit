@@ -992,6 +992,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-flowops-01] `bin/orca-flow.mjs` 改派（Neon 或 Codex 额度用完，在原 worktree 改派 Sonnet）时，`task-create` 的 `--deps` 只在依赖是非空数组时才传；Orca 返回的依赖是字符串 `'[]'`、`'["task_x"]'` 时先解析，解析失败按空处理。测试覆盖 `'[]'`、`'["task_x"]'`、`[]`、`["task_x"]`、`undefined`、坏值六种输入，以及依赖为字符串 `'[]'` 时改派能成功起新 worker。
 - [ACC-offline-01] `hifabu serve --offline` 不发任何外网请求：飞书订阅探测、测试卡片、通道测试、中转拉取、更新检查、云端登录状态一律跳过，返回值带离线标记，页面写「离线模式，不连飞书」之类的实话，不伪造「已连通」。测试用替身断言离线时飞书 SDK 和 `fetch` 调用次数为 0；非离线行为不变。PR 列出检查过的外呼清单。
 - [ACC-testenv-01] `packages/cli/test/hifabu-plugin-offline.test.mjs` 启动 `claude` 时用隔离环境：PATH 只含测试自己的小程序目录、系统基本目录和 node 所在目录，不继承外层会话的插件目录和用户 bin。测试：外层 PATH 放一个假的 `hifabu`（版本 0.0.1）时，第 9 项仍用测试版本并通过；GitHub CI 上照旧跳过。
+- [ACC-flowops-02] Neon（antigravity）额度用完的另外两种表现也要认出来并改派 Sonnet：(a) 终端末尾是 `NOT_FOUND (code 404)` 加 `Error ID`、后面停在输入提示符；(b) worker 拿到任务书后停在输入提示符，worktree 里超过 15 分钟没有任何改动或提交、也没发过 heartbeat。认出后的处置和「Individual quota reached」一样：在原 worktree 改派 Sonnet；(a) 没有恢复时间时，冷却按 1 小时算。不能误判正在跑命令或在思考的 worker。测试用三段终端文本（404 停住、刚拿到任务书就停住、正在跑 npm run ci）断言前两段改派、第三段不动。
 
 ### 插件：实测反馈修订（2026-11-29）
 
