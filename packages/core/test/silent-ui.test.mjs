@@ -692,7 +692,7 @@ test("ACC-silent-03 登录连接失败三次才提示，恢复后继续，持续
   assert.doesNotMatch(ui.main.innerHTML, /没有检测到登录完成/);
 });
 
-for (const page of ["today", "work"]) {
+for (const page of ["work"]) {
   test(`ACC-live-01 ${page} 编辑面板打开时不重画，关闭后显示已发布`, async () => {
     const { routes, cut } = workFixture();
     const running = { ...cut.publishes[0], id: "running", platform: "youtube", state: "auto_running" };
@@ -718,13 +718,27 @@ for (const page of ["today", "work"]) {
     await settle();
     await push();
     assert.equal(reads(), before + 1);
-    assert.match(ui.main.innerHTML, page === "work" ? /class="say">已发布<\/span>/ : /class="st pub">已发布<\/span>/);
+    assert.match(ui.main.innerHTML, /class="say">已发布<\/span>/);
     assert.doesNotMatch(ui.main.innerHTML, /data-ed-root|正在发，停不下来了/);
     assert.equal(ui.reloads(), 0);
     await ui.frame(cut.publishes, "release");
     assert.equal(ui.reloads(), 1, "网页版本监听使用同一条流");
   });
 }
+
+test("ACC-live-01 today 发布状态变了就按服务端重画", async () => {
+  const { routes, cut } = workFixture();
+  const upcoming = { publishId: "q", workId: "w1", workTitle: "一支成片", platform: "youtube", state: "queued", scheduledAt: clock() + 3600e3 };
+  routes["/api/today"] = () => ({ awaiting: [], problems: [], scheduled: upcoming.state === "queued" ? [upcoming] : [] });
+  const ui = await openPage("today", routes);
+  ui.domReady();
+  await ui.frame([{ ...cut.publishes[0], id: "q", state: "queued" }]);
+  assert.match(ui.main.innerHTML, /接下来要发/);
+  upcoming.state = "published";
+  await ui.frame([{ id: "q", state: "published" }]);
+  assert.doesNotMatch(ui.main.innerHTML, /接下来要发/);
+  assert.equal(ui.reloads(), 0);
+});
 
 test("ACC-live-01 空的作品列表自动显示新作品和后续发布状态", async () => {
   const works = [];
@@ -856,14 +870,15 @@ for (const page of ["today", "work"]) {
     const pending = Promise.withResolvers();
     routes["/api/cuts/c1/skip"] = () => pending.promise;
     const ui = await openPage(page, routes);
-    assert.match(ui.main.innerHTML, /<button[^>]*data-ed="confirm"/);
+    assert.match(ui.main.innerHTML, page === "today" ? /<button[^>]*data-confirm="w1"/ : /<button[^>]*data-ed="confirm"/);
     assert.equal(ui.element("[data-action-controls]").disabled, false);
     assert.equal(ui.element("[data-action-status]").hidden, true);
-    ui.click({ skip: "c1" });
+    const skip = page === "today" ? { skipWork: "w1" } : { skip: "c1" };
+    ui.click(skip);
     assert.equal(ui.element("[data-action-controls]").disabled, true);
     assert.equal(ui.element("[data-action-status]").hidden, false);
     assert.match(ui.main.innerHTML, /role="status"[^>]*>等上一个操作完成/);
-    ui.click({ skip: "c1" });
+    ui.click(skip);
     assert.equal(ui.requests.filter(({ method }) => method === "POST").length, 1);
 
     pending.resolve({});

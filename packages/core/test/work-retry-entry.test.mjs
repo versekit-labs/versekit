@@ -115,7 +115,7 @@ test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个�
   assert.doesNotMatch(main.innerHTML, /条要你核对/);
 });
 
-test("ACC-unconfirmed-01/04 今天页展开要核对的作品，其他作品只写去核对", async () => {
+test("ACC-unconfirmed-01/04 今天页要核对的作品各占一块，写要你核对几条，带三个出口", async () => {
   const work = { id: "w", title: "焦点作品", createdAt: Date.now(), cuts: [
     { id: "c", title: "成片", publishes: ["xiaohongshu", "youtube", "douyin"].map(reviewDraft) },
   ] };
@@ -124,9 +124,11 @@ test("ACC-unconfirmed-01/04 今天页展开要核对的作品，其他作品只�
   const { main } = await renderWork(work, {
     works: async () => ({ works: [] }), today: async () => ({ awaiting: [], problems: [...problems, others] }),
   }, "today");
-  assert.match(main.innerHTML, /焦点作品[^]*class="prog">3 条要你核对/);
-  assert.match(main.innerHTML, /其他作品[^]*1 条要你核对[^]*\/work\?id=w_other&amp;cut=c_other">去核对/);
-  assert.equal((main.innerHTML.match(/可能已经发出去了，结果没确认到/g) ?? []).length, 3);
+  assert.match(main.innerHTML, /焦点作品<\/a><div class="chips sub"><span>3 条要你核对/);
+  assert.match(main.innerHTML, /其他作品<\/a><div class="chips sub"><span>1 条要你核对/);
+  assert.match(main.innerHTML, /href="\/work\?id=w_other&amp;cut=c_other">看内容、改标题或时间/);
+  assert.equal((main.innerHTML.match(/data-review-action="confirm"/g) ?? []).length, 4);
+  assert.equal((main.innerHTML.match(/可能已经发出去了，结果没确认到/g) ?? []).length, 4);
   assert.doesNotMatch(main.innerHTML, /都处理完了|0 条等你确认|去确认|没有发出去|再试一次/);
   for (const file of readdirSync(web).filter((name) => /\.(js|html)$/.test(name))) {
     assert.doesNotMatch(source(file), /window\.confirm/);
