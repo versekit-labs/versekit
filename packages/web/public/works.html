@@ -57,12 +57,13 @@
 .wcard.bad{border-color:var(--bad-line);background:var(--bad-bg)}
 .wcard .e1{display:flex;align-items:center;flex-wrap:wrap;gap:3px 4px;font-size:12px;color:var(--ink2)}
 .wcard .pfs{display:inline-flex;gap:2px;flex-wrap:wrap;margin-left:auto}
-.wcard .pf{width:16px;height:16px;border-radius:4px}
-.wcard .pf::before{width:10px;height:10px}
-.wcard .pf.xhs::before{width:13px;height:13px}
-.wcard .pf.yt::before{width:11px;height:11px}
-.wcard .sdot,.qover .sdot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:var(--mark);box-shadow:inset 0 0 0 1px #b99700}
-.wcard .sdot.bad{background:var(--bad);box-shadow:none}
+.mcard .pfs{display:flex;gap:3px;flex-wrap:wrap;margin-top:5px}
+.wcard .pf,.mcard .pf{width:16px;height:16px;border-radius:4px}
+.wcard .pf::before,.mcard .pf::before{width:10px;height:10px}
+.wcard .pf.xhs::before,.mcard .pf.xhs::before{width:13px;height:13px}
+.wcard .pf.yt::before,.mcard .pf.yt::before{width:11px;height:11px}
+.wcard .sdot,.mcard .sdot,.qover .sdot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:var(--mark);box-shadow:inset 0 0 0 1px #b99700}
+.wcard .sdot.bad,.mcard .sdot.bad{background:var(--bad);box-shadow:none}
 .wcard .tt{display:block;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
 .wcard .pz{display:block;font-size:12px;color:var(--ink2)}
 .qover{display:flex;align-items:center;min-height:32px;max-width:100%;padding:0;border:0;background:none;font:inherit;font-size:12px;font-weight:600;color:var(--bad);text-align:left;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
@@ -73,9 +74,35 @@
 .agenda{display:none}
 .agenda .ad{display:flex;align-items:center;flex-wrap:wrap;gap:0 8px;margin:14px 0 6px;font-size:12px;color:var(--ink2)}
 .agenda .wcard{margin-bottom:6px;padding:8px 10px}
+/* 月视图（ACC-layout-06）：七列月历，卡片放在发布那一天。窄屏卡片只留标志。 */
+.mo{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--line);border-radius:var(--r-lg);background:var(--paper);overflow:hidden}
+.mo .mh{padding:6px 8px;font-size:12px;color:var(--ink2)}
+.mo .mc{display:flex;flex-direction:column;gap:4px;min-width:0;min-height:104px;padding:4px;border-top:1px solid var(--line2);border-left:1px solid var(--line2)}
+.mo .mc:nth-child(7n+1){border-left:0}
+.mo .mc.today{background:var(--hover)}
+.mn,.mmore{display:flex;align-items:center;min-height:32px;padding:0 4px;border-radius:6px;font-size:12px;color:var(--ink2);text-decoration:none}
+.mn{width:max-content;min-width:32px}
+.mn:hover,.mmore:hover{background:var(--hover)}
+.mo .out .mn{color:var(--ink3)}
+.mo .today .mn span{background:var(--ink);color:#fffffe;border-radius:6px;padding:0 6px;font-weight:600}
+.mcard{display:block;min-width:0;min-height:36px;padding:5px 6px;border:1px solid var(--line);border-radius:8px;background:var(--paper);text-decoration:none;color:var(--ink)}
+.mcard:hover{background:var(--hover)}
+.mcard.wait{border-color:var(--mark-line);background:var(--mark-bg)}
+.mcard.bad{border-color:var(--bad-line);background:var(--bad-bg)}
+.mcard .e1{display:flex;align-items:center;gap:4px;min-width:0}
+.mcard .tt{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.mcard .pz{display:block;font-size:12px;color:var(--ink2)}
 @media (max-width:860px){
   .wk{display:none}
   .agenda{display:block}
+  .mo .mh{padding:6px 0;text-align:center}
+  .mo .mc{min-height:72px;padding:2px}
+  .mn{width:auto;justify-content:center;padding:0}
+  .mcard{position:relative;padding:3px 1px}
+  .mcard .e1{justify-content:center}
+  .mcard .tt,.mcard .pz{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .mcard .pfs{justify-content:center;gap:2px;margin-top:2px}
+  .mmore{justify-content:center;padding:0;text-align:center}
   .app .calnav{flex-wrap:wrap}
   .app .works-hd .r{margin-left:auto}
   .app .works-bar input[type=search]{margin-left:0;width:100%}
@@ -250,7 +277,6 @@
 
   const evHref = (r) => `/work?id=${encodeURIComponent(r.workId)}${r.cutId ? `&cut=${encodeURIComponent(r.cutId)}` : ""}`;
   const weekOff = (d) => Math.round((mondayOf(d) - mondayOf(today0())) / 6048e5);
-  const calNote = () => '<div class="calnote"><span class="st wait">等你确认</span><span class="st sched">已确认，到时间发</span><span class="st pub">已发布</span><span class="st bad">出了问题</span><span>想确认或改时间，点进去在成片里做。现在发的、你自己发的不在日历上。</span></div>';
 
   /** 超了当天上限才提示（平时不显示计数）；数字来自后端（同一条排期规则）。 */
   const overOf = (day) => state.overQuota.filter((q) => q.day === day);
@@ -273,26 +299,48 @@
     return "";
   }
 
-  /** 一张卡：这个视频在这个钟点要发的平台。等人处理的黄底，出了问题的红底，其余白底。 */
-  function weekCard(rs) {
+  /** 一张卡的底色、读屏说明和平台标志。等人处理的黄底，出了问题的红底，其余白底。 */
+  function cardParts(rs) {
     const bad = rs.some((r) => r.cal === "bad");
     const paused = rs.some((r) => r.paused);
     const wait = paused || rs.some((r) => r.cal === "wait");
     const cls = bad ? "bad" : wait ? "wait" : "";
     const tips = rs.map((r) => `${when(r.at).t} ${r.calLabel}${r.cutCount > 1 && r.cutTitle ? `（${r.cutTitle}）` : ""}`);
     const cut = rs.every((r) => r.cutId === rs[0].cutId) ? rs[0].cutId : null;
-    const logos = rs.map((r, i) => pfBadge(r.platform, r.cal === "bad" ? "err" : "", tips[i])).join("");
-    return `<a class="wcard${cls ? " " + cls : ""}" href="${evHref({ workId: rs[0].workId, cutId: cut })}" title="${esc(rs[0].title)}&#10;${esc(rs.map((r, i) => `${pfName(r.platform)} ${tips[i]}`).join("；"))}">` +
-      `<span class="e1">${cls ? `<i class="sdot${bad ? " bad" : ""}" aria-hidden="true"></i>` : ""}<span class="tm">${when(rs[0].at).t}</span><span class="pfs">${logos}</span></span>` +
-      `<span class="tt">${esc(rs[0].title)}</span>${paused ? '<span class="pz">暂停中</span>' : ""}</a>`;
+    return {
+      cls: cls ? " " + cls : "",
+      paused,
+      dot: cls ? `<i class="sdot${bad ? " bad" : ""}" aria-hidden="true"></i>` : "",
+      logos: rs.map((r, i) => pfBadge(r.platform, r.cal === "bad" ? "err" : "", tips[i])).join(""),
+      href: evHref({ workId: rs[0].workId, cutId: cut }),
+      title: `${esc(rs[0].title)}&#10;${esc(rs.map((r, i) => `${pfName(r.platform)} ${tips[i]}`).join("；"))}`,
+    };
   }
 
-  /** 同一个钟点里同一个作品收成一张卡。 */
-  function hourCards(rows) {
+  /** 周视图的一张卡：这个视频在这个钟点要发的平台。 */
+  function weekCard(rs) {
+    const c = cardParts(rs);
+    return `<a class="wcard${c.cls}" href="${c.href}" title="${c.title}">` +
+      `<span class="e1">${c.dot}<span class="tm">${when(rs[0].at).t}</span><span class="pfs">${c.logos}</span></span>` +
+      `<span class="tt">${esc(rs[0].title)}</span>${c.paused ? '<span class="pz">暂停中</span>' : ""}</a>`;
+  }
+
+  /** 月视图的一张卡：这个视频当天发的平台。 */
+  function monthCard(rs) {
+    const c = cardParts(rs);
+    return `<a class="mcard${c.cls}" href="${c.href}" title="${c.title}">` +
+      `<span class="e1">${c.dot}<span class="tt">${esc(rs[0].title)}</span></span>` +
+      `<span class="pfs">${c.logos}</span>${c.paused ? '<span class="pz">暂停中</span>' : ""}</a>`;
+  }
+
+  const byWork = (rows) => {
     const by = new Map();
     for (const r of rows) (by.get(r.workId) ?? by.set(r.workId, []).get(r.workId)).push(r);
-    return [...by.values()].map(weekCard).join("");
-  }
+    return [...by.values()];
+  };
+
+  /** 同一个钟点里同一个作品收成一张卡。 */
+  const hourCards = (rows) => byWork(rows).map(weekCard).join("");
 
   const DEFAULT_HOURS = [8, 22];
 
@@ -333,25 +381,25 @@
     document.getElementById("list").innerHTML = `${overList(days.filter((d) => dayOf(d) >= tk), byDay)}<div class="wk">${grid}</div><div class="agenda">${agenda}</div>`;
   }
 
+  const MONTH_CARDS = 3;
+
   function drawMonth({ first, days }, byDay) {
-    const t = today0(), tk = dayOf(t), mon = dayOf(first).slice(0, 7);
-    const inMonth = days.filter((d) => dayOf(d).startsWith(mon));
-    const total = inMonth.reduce((n, d) => n + (byDay[dayOf(d)]?.length ?? 0), 0);
+    const tk = dayOf(today0()), mon = dayOf(first).slice(0, 7);
+    const total = days.filter((d) => dayOf(d).startsWith(mon)).reduce((n, d) => n + (byDay[dayOf(d)]?.length ?? 0), 0);
     document.getElementById("count").textContent = `这个月 ${total} 条`;
-    document.getElementById("calnav").innerHTML = `<button class="btn" type="button" data-go="-1" aria-label="上个月">‹</button><b>${first.getFullYear()} 年 ${first.getMonth() + 1} 月</b><button class="btn" type="button" data-go="1" aria-label="下个月">›</button>${state.off ? '<button class="link" type="button" data-go="0">回到这个月</button>' : ""}${total ? "" : '<span class="sub">这个月没有安排</span>'}`;
+    document.getElementById("calnav").innerHTML = `<button class="btn" type="button" data-go="-1" aria-label="上个月">‹</button><b>${first.getFullYear()} 年 ${first.getMonth() + 1} 月</b><button class="btn" type="button" data-go="1" aria-label="下个月">›</button><button class="btn" type="button" data-go="0"${state.off ? "" : " disabled"}>今天</button>${total ? "" : '<span class="sub">这个月没有安排</span>'}`;
+    // 同一天里要处理的排前面，超出三张的收进「还有 N 个」。
+    const rank = (rs) => Math.min(...rs.map((r) => (r.paused ? RANK.wait : RANK[r.cal])));
     const cells = days.map((d) => {
-      const k = dayOf(d), rs = byDay[k] ?? [], ws = [];
-      for (const r of rs) {
-        let b = ws.find((x) => x.workId === r.workId);
-        if (!b) ws.push(b = { workId: r.workId, title: r.title, rs: [] });
-        b.rs.push(r);
-      }
-      for (const b of ws) b.top = b.rs.reduce((a, c) => (RANK[c.cal] < RANK[a.cal] ? c : a));
-      ws.sort((a, c) => RANK[a.top.cal] - RANK[c.top.cal]);
-      const wk = weekOff(d);
-      return `<div class="dc ${k.startsWith(mon) ? "" : "out"}"><a class="dn ${k === tk ? "now" : ""}" href="#view=week&off=${wk}" data-week="${wk}" title="看这一周"><span>${d.getDate() === 1 ? `${d.getMonth() + 1} 月 1 日` : d.getDate()}</span></a>${ws.slice(0, 3).map((b) => `<a class="ev ${b.top.cal}" href="${evHref(b.rs[0])}" title="${esc(b.title)}：${b.rs.length} 条，${esc(b.top.calLabel)}"><span class="st ${b.top.cal}"></span><span class="ti">${esc(b.title)}</span><span class="sub cnt">${b.rs.length} 条</span></a>`).join("")}${ws.length > 3 ? `<a class="more" href="#view=week&off=${wk}" data-week="${wk}">还有 ${ws.length - 3} 个</a>` : ""}</div>`;
+      const k = dayOf(d), wk = weekOff(d);
+      const works = byWork(byDay[k] ?? []).sort((a, b) => rank(a) - rank(b));
+      const week = `href="#view=week&off=${wk}" data-week="${wk}"`;
+      return `<div class="mc${k.startsWith(mon) ? "" : " out"}${k === tk ? " today" : ""}" data-date="${k}">` +
+        `<a class="mn" ${week} title="看这一周" aria-label="${md(d)}${k === tk ? "，今天" : ""}，看这一周"><span>${d.getDate()}</span></a>` +
+        works.slice(0, MONTH_CARDS).map(monthCard).join("") +
+        (works.length > MONTH_CARDS ? `<a class="mmore" ${week}>还有 ${works.length - MONTH_CARDS} 个</a>` : "") + "</div>";
     }).join("");
-    document.getElementById("list").innerHTML = `<div class="cal month">${WDS.map((n) => `<div class="dh">${n}</div>`).join("")}${cells}</div>${calNote()}`;
+    document.getElementById("list").innerHTML = `<div class="mo">${WDS.map((n) => `<div class="mh">${n}</div>`).join("")}${cells}</div>`;
   }
 
   /** 一次只取当前可见的范围：publish.list 加起止时间。 */
