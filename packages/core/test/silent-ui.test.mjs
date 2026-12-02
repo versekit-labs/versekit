@@ -9,8 +9,9 @@ const clock = () => Date.now();
 const reject = (message, code) => ({ ok: false, error: { message, code } });
 const conflict = () => reject("这支成片刚在别处改过", "E_REV_CONFLICT");
 
-async function openPage(page, routes, hash = "") {
+async function openPage(page, routes, hash = "", history = { state: null, replaceState(state) { this.state = state; } }) {
   const requests = [];
+  const toasts = [];
   const observers = [];
   const pageEvents = {};
   const documentEvents = {};
@@ -45,9 +46,9 @@ async function openPage(page, routes, hash = "") {
     querySelector: (selector) => selector === "[data-ed-root]" && html.includes("data-ed-root") ? element(selector) : null,
     documentElement: {},
   };
-  const window = { addEventListener() {}, VKShell: { toast() {}, refreshHealth() {} } };
+  const window = { addEventListener() {}, VKShell: { toast(message) { toasts.push(message); }, refreshHealth() {} } };
   const context = vm.createContext({
-    window, document, URLSearchParams, location: { search: "?id=w1", hash },
+    window, document, history, URLSearchParams, location: { search: "?id=w1", hash },
     CSS: { escape: (value) => value },
     Date, setInterval, clearInterval, setTimeout, clearTimeout,
     MutationObserver: class { constructor(notify) { observers.push(notify); } observe() {} },
@@ -74,7 +75,7 @@ async function openPage(page, routes, hash = "") {
   const input = (dataset, value) => {
     for (const listen of documentEvents.input) listen({ target: { dataset, value } });
   };
-  return { main, click, edit, input, element, requests };
+  return { main, click, edit, input, element, requests, toasts, history };
 }
 
 function workFixture() {
@@ -190,6 +191,157 @@ function systemRoutes() {
       "/api/components": () => ({ components: [] }),
     },
   };
+}
+
+for (const [status, message] of [
+  ["ok", "位置回到英国 伦敦了，已恢复发布"],
+  ["paused", "还没回到平时的位置，继续暂停"],
+  ["unknown", "没查到出口位置，发布不再因位置暂停"],
+]) {
+  test(`ACC-sysfix-01 用本次复查更新出口状态和提示 (${status})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { routes } = systemRoutes();
+    const baseline = { countryName: "英国", city: "伦敦" };
+    const old = { accountId: "a1", platform: "xiaohongshu", status: "paused", baseline, now: { countryName: "美国" }, waiting: true };
+    const view = (row, place) => ({ accounts: [row], paused: row.status === "paused" ? [row] : [],
+      pausedCount: Number(row.status === "paused"), lines: [{ place }], notes: [] });
+    routes["/api/egress?group=g1"] = () => view(old, "美国");
+    routes["POST /api/egress/recheck"] = () => view({ ...old, status }, status === "ok" ? "英国 伦敦" : status === "paused" ? "美国" : "出口位置暂不可用");
+    const ui = await openPage("system", routes, "#tab=devices");
+    assert.match(ui.main.innerHTML, /出口位置变了.*美国/);
+    assert.match(ui.main.innerHTML, /现在再查一次/);
+    await ui.click({ ipx: "recheck" });
+    assert.equal(ui.toasts.at(-1), message);
+    assert.equal(ui.main.innerHTML.includes("出口位置变了"), status === "paused");
+    if (status === "ok") assert.match(ui.main.innerHTML, /英国 伦敦/);
+    if (status === "unknown") assert.match(ui.main.innerHTML, /出口位置暂不可用/);
+  });
+}
+
+test("ACC-sysfix-02 读不到更新状态、过了旧超时或页面重载，仍等同一次更新的结果", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const { routes } = systemRoutes();
+  let status = { display: "0.9.1+aaa", commit: "old" };
+  routes["GET /api/update"] = () => status;
+  routes["POST /api/update"] = () => ({ started: true, requestId: "update-a" });
+  const ui = await openPage("system", routes, "#tab=devices");
+  await ui.click({ updnow: "" });
+  for (let i = 0; i < 6; i++) {
+    t.mock.timers.tick(3_000);
+    await settle();
+  }
+  status = reject("服务正在重启");
+  t.mock.timers.tick(300_000);
+  await settle();
+  assert.match(ui.main.innerHTML, /还在更新，好了这里会自己变/);
+
+  status = { display: "0.9.2+bbb", commit: "new", lastManualResult: { id: "另一次", at: clock(), result: { ok: true, updated: false } } };
+  const reloaded = await openPage("system", routes, "#tab=devices", ui.history);
+  t.mock.timers.tick(3_000);
+  await settle();
+  assert.match(reloaded.main.innerHTML, /还在更新，好了这里会自己变/);
+  assert.doesNotMatch(reloaded.main.innerHTML, /已更新到|已经是最新版本/);
+
+  status.lastManualResult = { id: "update-a", at: clock(), result: { ok: true, updated: true, version: "0.9.2", display: "0.9.2+bbb" } };
+  t.mock.timers.tick(3_000);
+  await settle();
+  assert.match(reloaded.main.innerHTML, /已更新到 0\.9\.2\+bbb/);
+  assert.doesNotMatch(reloaded.main.innerHTML, /还在更新|data-updnow>再试一次/);
+});
+
+test("ACC-sysfix-02 查完已经是最新时用固定结果文案", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const { routes } = systemRoutes();
+  const status = { display: "0.9.1+aaa" };
+  routes["GET /api/update"] = () => status;
+  routes["POST /api/update"] = () => ({ started: true, requestId: "up-to-date" });
+  const ui = await openPage("system", routes, "#tab=devices");
+  await ui.click({ updnow: "" });
+  await settle();
+  status.lastManualResult = { id: "up-to-date", at: clock(), result: { ok: true, updated: false, message: "已是最新" } };
+  t.mock.timers.tick(3_000);
+  await settle();
+  assert.match(ui.main.innerHTML, /role="status">已经是最新版本/);
+});
+
+test("ACC-sysfix-03 失败行按失败结果命名，记住失败版本时说明不会自动重试", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { routes } = systemRoutes();
+  const status = { display: "0.9.1+aaa", lastCheck: { latest: "latest", latestVersion: "0.9.2" },
+    lastFailure: { at: clock(), to: "latest", reason: "自检没通过", message: "自动更新失败，已回到 0.9.1：自检没通过" } };
+  routes["GET /api/update"] = () => status;
+  const ui = await openPage("system", routes, "#tab=devices");
+  assert.match(ui.main.innerHTML, /<b>更新没成功<\/b>.*没更新成功：自检没通过.*这个版本不会再自动重试.*data-updnow>再试一次/);
+  assert.doesNotMatch(ui.main.innerHTML, /自动更新失败/);
+});
+
+test("ACC-sysfix-04 平台清单最多自动重读三次，间隔逐次拉长，也能就地手动重读", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const { account, routes } = systemRoutes();
+  account.platform = "youtube";
+  let ready = false;
+  const reads = [];
+  routes["/api/platforms"] = () => {
+    reads.push(clock());
+    if (reads.length === 1) return reject("发布机没返回清单");
+    return { platforms: [{ platform: account.platform, ...(ready ? { credentials: { configured: true } } : {}) }] };
+  };
+  const ui = await openPage("system", routes);
+  assert.match(ui.main.innerHTML, /读不到平台信息.*再读一次/);
+  for (const delay of [1_000, 2_000, 4_000, 60_000]) {
+    t.mock.timers.tick(delay);
+    await settle();
+  }
+  assert.deepEqual(reads, [1_000_000, 1_001_000, 1_003_000, 1_007_000]);
+  assert.match(ui.main.innerHTML, /应用凭证状态.*再读一次/);
+  assert.doesNotMatch(ui.main.innerHTML, /正在重读|Connect YouTube/);
+  ready = true;
+  await ui.click({ platformsRetry: "" });
+  assert.equal(reads.length, 5);
+  assert.match(ui.main.innerHTML, /Connect YouTube/);
+  assert.doesNotMatch(ui.main.innerHTML, /读不到平台信息/);
+});
+
+test("ACC-sysfix-04 平台清单自动读通后，登录入口原地恢复并停止重读", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const { account, routes } = systemRoutes();
+  account.platform = "youtube";
+  let reads = 0;
+  routes["/api/platforms"] = () => ++reads === 1 ? reject("连接关闭") : { platforms: [{ platform: "youtube", credentials: { configured: true } }] };
+  const ui = await openPage("system", routes);
+  assert.doesNotMatch(ui.main.innerHTML, /Connect YouTube/);
+  t.mock.timers.tick(1_000);
+  await settle();
+  assert.match(ui.main.innerHTML, /Connect YouTube/);
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(reads, 2);
+});
+
+for (const [platform, name] of [["youtube", "YouTube"], ["tiktok-api", "TikTok"]]) {
+  test(`ACC-sysfix-04 ${name} 的主操作是用户点击的授权链接，授权结果自动显示`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { account, routes } = systemRoutes();
+    account.platform = platform;
+    routes["/api/cloud/status"] = () => ({ loggedIn: false, state: "off" });
+    routes["/api/platforms"] = () => ({ platforms: [{ platform, credentials: { configured: true } }] });
+    let complete;
+    const wait = new Promise((resolve) => { complete = resolve; });
+    routes["POST /api/accounts/a1/connect"] = ({ timeoutMs }) => timeoutMs ? wait : { state: "waiting", url: "http://127.0.0.1/authorize" };
+    const ui = await openPage("system", routes);
+    assert.match(ui.main.innerHTML, new RegExp(`Connect ${name}`));
+    await ui.click({ login: "a1" });
+    await settle();
+    assert.match(ui.main.innerHTML, new RegExp(`<a class="btn pri" href="http://127\\.0\\.0\\.1/authorize" target="_blank" rel="noopener">打开 ${name} 授权页</a>`));
+    assert.equal([...ui.main.innerHTML.matchAll(/class="btn pri"/g)].length, 1);
+    assert.doesNotMatch(ui.main.innerHTML, /已经在新标签页打开/);
+    account.state = "ok";
+    account.credential_ref = "fixture";
+    complete({ state: "connected" });
+    await settle();
+    assert.match(ui.main.innerHTML, /正常/);
+    assert.doesNotMatch(ui.main.innerHTML, /授权页<\/a>/);
+  });
 }
 
 for (const result of ["lastCheckError", "lastFailure", "lastManualResult", "request"]) {
