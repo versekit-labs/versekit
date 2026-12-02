@@ -16,7 +16,7 @@ function button(label, cmd, args, eventId, now, style = "default") {
     tag: "button",
     text: { tag: "plain_text", content: label },
     type: style,
-    value: { cmd, args, exp: now + CARD_TTL_MS, key: `${eventId}:${cmd}` },
+    value: cardCallbackValue(cmd, args, { now, ttlMs: CARD_TTL_MS, key: `${eventId}:${cmd}` }),
   };
 }
 
@@ -296,9 +296,8 @@ const v2Card = ({ template = "yellow", title, subtitle = null, elements }) => ({
 
 const noteLine = (note) => (note ? [md(note.error ? `<font color='red'>${note.text}</font>` : grey(note.text))] : []);
 
-/** 「新作品，等你确认」：只有一个入口——开始确认。数量是投递那一刻的真实状态。 */
+/** 旧版入口留给兼容性测试，投递直接用 buildConfirmCard。 */
 export function buildNewWorkCard({ workId, workTitle, cutCount, publishCount, groupName = null, eventId, now = Date.now(), note = null, fromRelay = false, blockedLines = [], readyCount = publishCount }) {
-  // 带问题的稿不算「等你确认」的条数；问题按平台合并成一两句写在条数下面（ACC-confirm-fb-09/13）。
   return v2Card({
     title: withGroup(fromRelay ? relayArrivalMessage(workTitle, readyCount) : "新作品，等你确认", groupName),
     subtitle: fromRelay ? null : workTitle,
@@ -306,13 +305,8 @@ export function buildNewWorkCard({ workId, workTitle, cutCount, publishCount, gr
       md(`**${cutCount} 支成片 · ${readyCount} 条平台稿**等你确认\n${grey("确认之后才会排进发布；没确认的到时间也不会发。")}`),
       ...(blockedLines.length ? [md(`<font color='red'>${blockedLines.join("；")}</font>`)] : []),
       ...noteLine(note),
-      {
-        tag: "button",
-        type: "primary",
-        width: "fill",
-        text: { tag: "plain_text", content: "开始确认" },
-        behaviors: viewButton("card.review", { workId }, { key: `${eventId}:card.review`, now }),
-      },
+      { tag: "button", type: "primary", width: "fill", text: { tag: "plain_text", content: "开始确认" },
+        behaviors: viewButton("card.review", { workId }, { key: `${eventId}:card.review`, now }) },
     ],
   });
 }
@@ -339,12 +333,27 @@ const copyLines = (r) => {
   return `${dim(c.bodyEmpty, c.bodyText)}\n${dim(c.tagsEmpty, c.tagText)}`;
 };
 
-/**
- * 一支成片的确认卡片。rows 是这支成片实际的平台稿（不含小红书）：
- * [{ publishId, platform, title, at }]，所以有几条平台稿就有几行，不是固定 6 行。
- */
-export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [] }) {
-  // 现在发还是按时间发：在改单卡片里选，带到这里的确认按钮（ACC-v3-time-05/06）。现在发的行不写时间。
+const cardButton = (label, behaviors, type = "default") => ({
+  tag: "button", type, width: "fill", text: { tag: "plain_text", content: label }, behaviors,
+});
+const buttonRow = (...buttons) => ({
+  tag: "column_set",
+  columns: buttons.map((el) => ({ tag: "column", width: "weighted", weight: 1, elements: [el] })),
+});
+
+export const WORK_PAGE_GUIDE = "这一项要在发布机的作品页处理。";
+export const TIKTOK_REVIEW_GUIDE = "TikTok 官方接口要先选谁能看到，这一项在发布机的作品页上选。";
+
+function blockerGuidance(blocker, platform) {
+  if (blocker.code === "copy_has_link" && ["title", "body", "tags"].includes(blocker.field)) return "删掉链接";
+  if (["copy_too_long", "preflight_failed"].includes(blocker.code) && ["title", "body"].includes(blocker.field)) return "改标题、正文或时间";
+  if (["account_logged_out", "account_expired"].includes(blocker.code)) return accountReauthGuide(platform);
+  if (blocker.code === "account_banned") return "到平台申诉，或到发布机的系统页换号。";
+  return WORK_PAGE_GUIDE;
+}
+
+/** 一支成片的确认卡。需要逐条确认的 TikTok 官方接口平台稿单独说明。 */
+export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null }) {
   const immediate = when === "now";
   const lines = [];
   // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
@@ -352,67 +361,51 @@ export function buildConfirmCard({ cut, index, total, workTitle, rows, groupName
   rows.forEach((r, i) => {
     if (i) lines.push({ tag: "hr" });
     const timeLine = r.blockers?.length
-      ? `<font color='red'>${r.blockers.map((b) => `${b.message}（${b.nextStep}）`).join("；")}</font>`
-      : grey(immediate ? "现在发" : formatWhen(r.at, now));
+      ? `<font color='red'>${r.blockers.map((b) => `${cardGuidance(b.message, "这条稿要先处理")}（${blockerGuidance(b, r.platform)}）`).join("；")}</font>`
+      : grey(formatWhen(r.at, now));
     const visibility = r.platform === "douyin" ? `\n${grey("公开发布")}` : "";
     lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${visibility}\n${copyLines(r)}`));
+    if (r.blockers?.some((b) => b.code === "copy_has_link" && ["title", "body", "tags"].includes(b.field))) {
+      lines.push(cardButton("删掉链接", commandButton("publish.edit", { publishId: r.publishId, stripLinks: true, when }, { key: `${cardKey}:strip:${r.publishId}`, now })));
+    }
   });
   if (missing.length) {
     lines.push({ tag: "hr" });
-    lines.push(md(grey(missing.map((m) => `${m.reason}${m.canApply ? "（到电脑上点「补上」）" : ""}`).join("\n"))));
+    lines.push(md(grey(missing.map((m) => `${cardGuidance(m.reason, "缺少平台稿")}。${WORK_PAGE_GUIDE}`).join("\n"))));
   }
+  if (perItem.length) lines.push(md(grey(TIKTOK_REVIEW_GUIDE)));
+  const cutHeading = `${cut.title} · 第 ${index} 支，共 ${total} 支`;
+  const approve = (mode, label) => cardButton(label, commandButton(
+    "publish.approve", { cutId: cut.id, ...(mode === "now" ? { when: "now" } : {}) },
+    { key: `${cardKey}:publish.approve`, now },
+  ), mode === when ? "primary" : "default");
+  const edit = cardButton("改标题、正文或时间", viewButton("card.edit", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { now }));
+  const skip = cardButton("这支先不发", commandButton("publish.skip", { cutId: cut.id }, { key: `${cardKey}:publish.skip`, now }));
   return v2Card({
-    title: withGroup(`${cut.title} · 第 ${index} 支，共 ${total} 支`, groupName),
-    subtitle: workTitle,
+    title: withGroup(arrival ? `新到 ${workTitle}，${arrival.readyCount} 条等你确认` : cutHeading, groupName),
+    subtitle: arrival ? cutHeading : workTitle,
     elements: [
       ...noteLine(note),
       ...lines,
+      ...(arrival?.relaySummary ? [md(grey(arrival.relaySummary))] : []),
+      ...(arrival?.blockedLines?.length ? [md(grey(`后续成片：${arrival.blockedLines.join("；")}。${WORK_PAGE_GUIDE}`))] : []),
       md(grey("AI 生成的内容，每个平台都会按要求标注。确认之后才会排进发布；没确认的到时间也不会发。")),
       ...(ready.length
-        ? [{
-            tag: "button",
-            type: "primary",
-            width: "fill",
-            text: { tag: "plain_text", content: `确认这 ${ready.length} 条，${immediate ? "现在发" : "按时间发"}` },
-            behaviors: commandButton("publish.approve", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.approve`, now }),
-          }]
-        : [md(`<font color='red'>这支成片的平台稿都有问题，先处理再确认。</font>`)]),
-      {
-        tag: "column_set",
-        columns: [
-          {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [{ tag: "button", width: "fill", text: { tag: "plain_text", content: "改标题或时间" }, behaviors: viewButton("card.edit", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { now }) }],
-          },
-          {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [
-              {
-                tag: "button",
-                width: "fill",
-                text: { tag: "plain_text", content: "这支先不发" },
-                behaviors: commandButton("publish.skip", { cutId: cut.id }, { key: `${cardKey}:publish.skip`, now }),
-              },
-            ],
-          },
-        ],
-      },
+        ? [md(grey(`这支有 ${ready.length} 条可以确认。`)), buttonRow(approve("scheduled", "按时间发"), approve("now", "现在发"))]
+        : rows.length ? [md(`<font color='red'>这支成片的平台稿都有问题，先处理再确认。</font>`)] : []),
+      rows.length ? buttonRow(edit, skip) : skip,
     ],
   });
 }
 
-/** 表单控件的 name：`title_<platform>` / `at_<platform>`，与设计稿一致；平台重复时加序号避免串值。 */
+/** 表单控件按平台命名；平台重复时加序号避免串值。 */
 export function editFieldNames(rows) {
   const seen = new Map();
   return rows.map((r) => {
     const n = (seen.get(r.platform) ?? 0) + 1;
     seen.set(r.platform, n);
     const suffix = n > 1 ? `_${n}` : "";
-    return { publishId: r.publishId, platform: r.platform, title: `title_${r.platform}${suffix}`, at: `at_${r.platform}${suffix}` };
+    return { publishId: r.publishId, platform: r.platform, title: `title_${r.platform}${suffix}`, body: `body_${r.platform}${suffix}`, at: `at_${r.platform}${suffix}` };
   });
 }
 
@@ -428,6 +421,13 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
       name: names[i].title,
       default_value: r.title,
       ...(TITLE_MAX[r.platform] ? { max_length: TITLE_MAX[r.platform] } : {}),
+    },
+    {
+      tag: "input",
+      name: names[i].body,
+      input_type: "multiline_text",
+      default_value: r.body ?? "",
+      placeholder: { tag: "plain_text", content: "正文" },
     },
     ...(immediate
       ? []
@@ -455,7 +455,7 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
     ],
   });
   return v2Card({
-    title: withGroup(`${cut.title} · 改标题或时间`, groupName),
+    title: withGroup(`${cut.title} · 改标题、正文或时间`, groupName),
     elements: [
       ...noteLine(note),
       md(`**什么时候发**\n${grey(immediate ? "现在发：不用选时间，确认后马上开始发。" : "按时间发：下面每个平台选一个时间。先选这个，再改下面的内容。")}`),
@@ -472,7 +472,7 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
             name: "save",
             text: { tag: "plain_text", content: "改好了" },
             form_action_type: "submit",
-            behaviors: commandButton("publish.edit", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.edit`, now }),
+            behaviors: commandButton("publish.edit", { cutId: cut.id, publishIds: rows.map((r) => r.publishId), ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.edit`, now }),
           },
         ],
       },
@@ -519,12 +519,34 @@ export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "",
 }
 
 /** 点完后原地换成的结果：标题变灰、按钮消失（出错时标红，让人看得出没执行）。 */
-export function buildCardResult({ title, lines, groupName = null, ok = true }) {
+export function buildCardResult({ title, lines, groupName = null, ok = true, undo = null, now = Date.now() }) {
   return v2Card({
     template: ok ? "grey" : "red",
     title: withGroup(title, groupName),
-    elements: [md((Array.isArray(lines) ? lines : [lines]).join("\n"))],
+    elements: [
+      md((Array.isArray(lines) ? lines : [lines]).join("\n")),
+      ...(undo ? [cardButton("撤销", commandButton("publish.unskip", undo.args, { key: undo.key, now }))] : []),
+    ],
   });
+}
+
+export function buildCollectionResult({ platform, snapshot, error = null, retry = null, now = Date.now() }) {
+  const metrics = snapshot?.metrics ?? {};
+  const counts = [
+    ["播放", metrics.play ?? metrics.views], ["点赞", metrics.like ?? metrics.likes],
+    ["评论", metrics.comment ?? metrics.comments], ["收藏", metrics.fav ?? metrics.favorite ?? metrics.favorites],
+    ["分享", metrics.share ?? metrics.shares],
+  ].filter(([, value]) => Number.isFinite(value));
+  const updated = Boolean(counts.length && snapshot.status !== "failed");
+  const title = updated ? "数据已更新" : "没有抓到新数据";
+  const body = updated
+    ? line(`${platformLabel(platform)}${snapshot.status === "partial" ? " · 部分数据" : ""}`, counts.map(([label, value]) => `${label} ${value.toLocaleString("zh-CN")}`).join(" · "))
+    : error || "这次没有返回新的指标，可以再试一次。";
+  const card = resultCard(title, body, { ok: updated });
+  if (!updated && retry) {
+    card.elements.push({ tag: "action", actions: [button("立即重抓", "collect.now", { publishId: retry.publishId }, retry.key, now)] });
+  }
+  return card;
 }
 
 /** 卡片上还能点的回调按钮（v2 结构：递归找 behaviors）。 */
@@ -560,7 +582,7 @@ export function cardActions(card) {
 export function sampleCards(now = 1_800_000_000_000) {
   const cut = { id: "cut_sample", title: "样例成片" };
   const rows = [
-    { publishId: "pub_a", platform: "douyin", title: "抖音标题", at: now + 3600e3 },
+    { publishId: "pub_a", platform: "douyin", title: "抖音标题", at: now + 3600e3, blockers: [{ code: "copy_has_link", field: "body", message: "抖音不能放链接" }] },
     { publishId: "pub_b", platform: "bilibili", title: "B站标题", at: now + 7200e3 },
   ];
   const ev = (type, payload = {}) => ({ id: `evt_${type}`, type, severity: "warn", payload });
@@ -571,11 +593,14 @@ export function sampleCards(now = 1_800_000_000_000) {
     "event:publish.needs_human": eventCard("publish.needs_human"),
     "event:account.expired": eventCard("account.expired", { platform: "douyin", handle: "sample", accountId: "acc_a" }),
     "event:collect.degraded": eventCard("collect.degraded"),
-    "new-work": buildNewWorkCard({ workId: "work_sample", workTitle: "样例作品", cutCount: 1, publishCount: 2, eventId: "evt_new", now }),
+    "collect-result": buildCollectionResult({ retry: { publishId: "pub_a", key: "collect-retry" }, now }),
+    "new-work": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now, arrival: { readyCount: 1 } }),
+    "legacy-review": buildNewWorkCard({ workId: "work_sample", workTitle: "样例作品", cutCount: 1, publishCount: 2, eventId: "evt_new", now }),
     "confirm:scheduled": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now }),
     "confirm:now": buildConfirmCard({ cut, index: 1, total: 1, workTitle: "样例作品", rows, now, when: "now" }),
     "edit:scheduled": buildEditCard({ cut, rows, now }),
     "edit:now": buildEditCard({ cut, rows, now, when: "now" }),
+    "skip-result": buildCardResult({ title: "样例成片 · 先不发", lines: ["这支先不发。"], undo: { args: { publishId: "pub_a" }, key: "skip:undo" }, now }),
     xhs: buildXhsCard({ publishId: "pub_x", workTitle: "样例作品", cutTitle: "样例成片", title: "标题", at: now + 3600e3, now }),
   };
 }

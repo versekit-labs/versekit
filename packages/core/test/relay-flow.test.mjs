@@ -205,15 +205,16 @@ test("ACC-deliver-04 制作机读到入库摘要与来取时间，同一待确�
   const work = store.listWorks()[0];
   const expected = `新到 1 期：${work.title}，2 条等你确认`;
   assert.deepEqual(publisher.today({}).arrivals, [{ workId: work.id, count: 2, message: expected }]);
-  const cardTitles = [];
+  const cards = [];
   const channel = { channel: "feishu", async send({ card }) {
-    cardTitles.push(card.header.title.content);
+    cards.push(card);
     return { messageId: "om_local" };
   } };
   const notification = { channel, binding: { external_user_id: "fake-owner" }, now: Date.now() + NEW_WORK_DELAY_MS + 1 };
   assert.equal((await deliverPending(notification)).sent, 1);
   assert.equal((await deliverPending(notification)).sent, 0);
-  assert.deepEqual(cardTitles, [`主号组 · ${expected}`]);
+  assert.deepEqual(cards.map((card) => card.header.title.content), [`主号组 · 新到 ${work.title}，2 条等你确认`]);
+  assert.ok(cards[0].body.elements.some((element) => element.content?.includes(expected)), "飞书仍展示中转到达摘要");
 
   as(MAKER);
   const row = await maker["delivery.show"]({ id: deliveryId });

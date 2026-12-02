@@ -6,17 +6,17 @@
 //   · 动作幂等：同一张卡点两次只会执行一次（command_audit.idempotency_key 唯一）
 
 import { open, newId, emit } from "./index.mjs";
-import { EVENTS } from "./events.mjs";
+import { EVENTS, relayArrivalMessage } from "./events.mjs";
 import { findCommand, findCardView, parseArgs } from "./commands.mjs";
 import {
   accountReauthGuide,
   cardGuidance,
   buildEventCard,
-  buildNewWorkCard,
   buildConfirmCard,
   buildEditCard,
   buildXhsCard,
   buildCardResult,
+  buildCollectionResult,
   editFieldNames,
   parsePickerTime,
   formatWhen,
@@ -24,6 +24,8 @@ import {
   platformLabel,
   resultCard,
   CARD_TTL_MS,
+  TIKTOK_REVIEW_GUIDE,
+  WORK_PAGE_GUIDE,
   cardKindOf,
 } from "./cards.mjs";
 import { getPublishRow } from "./publish-flow.mjs";
@@ -68,6 +70,7 @@ export async function deliverPending({ channel, binding, log = () => {}, now = D
   const settings = getFeishuSettings();
   if (settings.off) return { sent: 0, skipped: "off" };
   const conn = open();
+  await refreshCollectedCards({ conn, channel, binding, log, now });
   const rows = conn
     .prepare(
       `SELECT e.* FROM event e
@@ -86,13 +89,12 @@ export async function deliverPending({ channel, binding, log = () => {}, now = D
     if (event.type === "work.awaiting_confirm") {
       // 为了等一批平台稿建完，晚一点再发（仍在 ACC-v2-card-01 的 1 分钟内）。
       if (now - event.created_at < NEW_WORK_DELAY_MS) continue;
-      const summary = newWorkSummary(event.payload?.workId);
-      if (!summary.publishCount) {
+      card = renderArrival(event.payload?.workId, { now, fromRelay: event.payload?.fromRelay });
+      if (!card) {
         // 投递时已经没有等确认的了（在别处确认或取消）：不打扰，也别每 5 秒重判一次。
         markDelivery(conn, event.id, channel.channel, "skipped", null, now);
         continue;
       }
-      card = buildNewWorkCard({ ...summary, eventId: event.id, now, fromRelay: event.payload?.fromRelay });
     } else {
       card = renderEventCard(event, eventCardContext(event), { now });
     }
@@ -211,7 +213,7 @@ const RESULT_TEXT = {
   "publish.release": () => "已放行公开。",
   "account.reauth": (r, { accountId }) => r?.started ? "已发起重新授权。" : accountReauthGuide(getAccount(accountId)?.platform),
   "account.mode": (r) => `已切换为${r?.mode === "manual" ? "手动" : "自动"}。`,
-  "collect.now": (r) => `已排 ${r?.queued ?? 1} 个采集任务，稍后刷新看数据。`,
+  "collect.now": () => "已排队重抓，完成后这张卡会自动更新。",
 };
 
 const describe = (command, result, args) => (RESULT_TEXT[command]?.(result, args) ?? "已完成。");
@@ -273,7 +275,9 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
   const id = newId("cmd");
   let result;
   try {
-    result = await handler(args);
+    result = handler(args);
+    // 同步命令在让出事件循环前记完审计，连着收到两个确认按钮时只执行第一次。
+    if (typeof result?.then === "function") result = await result;
   } catch (err) {
     conn
       .prepare("INSERT OR IGNORE INTO command_audit (id, name, actor, origin, args_json, result, reason, idempotency_key, created_at) VALUES (?,?,?,?,?,'error',?,?,?)")
@@ -291,7 +295,7 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
 // ---------------------------------------------------------------------------------------------
 // 新作品确认流程（#150，ACC-v2-card-*）。
 //
-//   新作品卡片 ──「开始确认」──▶ 第 1 支成片确认卡片 ──确认 / 先不发──▶ （小红书单独卡片）──▶ 第 2 支 …
+//   新作品直接发第 1 支成片确认卡片 ──确认 / 先不发──▶ 第 2 支 …
 //
 // 没有会话状态：「下一张发什么」每次都从数据库当前状态推出（作品里按成片顺序第一支还有待确认
 // 平台稿的成片），所以守护进程重启、在电脑上改过、两处同时点，都不会发错或发重。
@@ -302,6 +306,7 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
 // publishId）；card.save_edit 是改造前发出去的旧卡片上的提交按钮，24 小时内仍要能点。
 const LEGACY_SAVE = "card.save_edit";
 const isFormSubmit = (cmd, args) => cmd === LEGACY_SAVE || (cmd === "publish.edit" && args?.cutId != null && args?.publishId == null);
+const isStripLinks = (cmd, args) => cmd === "publish.edit" && args?.stripLinks === true && typeof args.publishId === "string";
 const isNav = (cmd) => Boolean(findCardView(cmd));
 const STATE_COMMANDS = new Set(["publish.approve", "publish.skip", "publish.now", "publish.manual"]);
 
@@ -320,31 +325,6 @@ const jsonOr = (text, fallback = {}) => {
     return fallback;
   }
 };
-
-/** 「几支成片、几条平台稿」按投递那一刻的真实状态算。 */
-function newWorkSummary(workId) {
-  const conn = open();
-  const work = workId ? conn.prepare("SELECT id, title FROM work WHERE id = ?").get(workId) : null;
-  if (!work) return { workId, workTitle: "", cutCount: 0, publishCount: 0, groupName: null };
-  const rows = conn
-    .prepare(
-      `SELECT p.id, p.cut_id, a.group_id, a.platform FROM publish p JOIN account a ON a.id = p.account_id
-        WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL`,
-    )
-    .all(workId);
-  // 带问题的稿不算「等你确认」，问题按平台合并成一两句（和投递回报同一份句子，ACC-confirm-fb-13）。
-  const found = publishBlockers(rows.map((r) => r.id));
-  const blocked = rows.filter((r) => found[r.id]?.length).map((r) => ({ platform: r.platform, blockers: found[r.id] }));
-  return {
-    workId,
-    workTitle: work.title,
-    cutCount: new Set(rows.map((r) => r.cut_id)).size,
-    publishCount: rows.length,
-    readyCount: rows.length - blocked.length,
-    blockedLines: blockedSentences(blocked),
-    groupName: groupNameOf(rows[0]?.group_id),
-  };
-}
 
 /** 账号组多于一个时标题带组名；只有一个时不带（ACC-v2-card-03）。 */
 function groupNameOf(groupId) {
@@ -370,20 +350,22 @@ function loadCut(cutId) {
         ORDER BY p.rowid`, // 按建稿顺序：同一毫秒建的不能靠随机 id 排，卡片上的行序会飘
     )
     .all(cutId);
+  const confirmable = rows.filter((r) => isCutConfirmable(r) && !r.removed_at);
   return {
     rows,
-    batch: rows.filter((r) => isCutConfirmable(r) && !r.removed_at && !PER_ITEM_PLATFORMS.includes(r.platform)),
+    batch: confirmable.filter((r) => !PER_ITEM_PLATFORMS.includes(r.platform)),
+    perItem: confirmable.filter((r) => PER_ITEM_PLATFORMS.includes(r.platform)),
     first: rows[0] ?? null,
   };
 }
 
-const toRow = (r, found = {}) => ({ publishId: r.publish_id, platform: r.platform, title: effectiveTitle(r), body: rowCopy(r).body, tags: rowCopy(r).tags, at: r.scheduled_at, blockers: found[r.publish_id] ?? [] });
+const toRow = (r, found = {}) => ({ ...rowCopy(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [] });
 
 /** 缺稿（面板上「补上」的那几行）：core 现算，卡片只展示；handlers 由 handleCardEvent 登记。 */
 let cardHandlers = {};
-const missingOf = (cutId, workId) => {
+const missingOf = (cutId, { work_id: workId, group_id: group }) => {
   try {
-    return cardHandlers["work.show"]?.({ workId }).work.cuts.find((c) => c.id === cutId)?.missing ?? [];
+    return cardHandlers["work.show"]?.({ workId, group }).work.cuts.find((c) => c.id === cutId)?.missing ?? [];
   } catch {
     return [];
   }
@@ -404,9 +386,10 @@ function cutPosition(workId, cutId) {
 
 const whenOf = (args) => (args?.when === "now" ? "now" : "scheduled");
 
-function renderConfirm(cutId, { now, note = null, when = "scheduled" } = {}) {
-  const { batch, first } = loadCut(cutId);
-  if (!batch.length) return null;
+function renderConfirm(cutId, { now, note = null, when = "scheduled", arrival = null } = {}) {
+  const { batch, perItem, first } = loadCut(cutId);
+  const target = batch[0] ?? perItem[0];
+  if (!target) return null;
   const { index, total } = cutPosition(first.work_id, cutId);
   const found = publishBlockers(batch.map((r) => r.publish_id));
   return buildConfirmCard({
@@ -415,8 +398,10 @@ function renderConfirm(cutId, { now, note = null, when = "scheduled" } = {}) {
     total,
     workTitle: first.work_title,
     rows: batch.map((r) => toRow(r, found)),
-    missing: missingOf(cutId, first.work_id),
-    groupName: groupNameOf(batch[0].group_id),
+    missing: missingOf(cutId, target),
+    groupName: groupNameOf(target.group_id),
+    perItem,
+    arrival,
     now,
     note,
     when,
@@ -437,7 +422,7 @@ function renderEdit(cutId, { now, note = null, when = "scheduled" } = {}) {
 }
 
 /** 下一张是按成片顺序第一支还有待确认平台稿的成片。 */
-function nextCut(workId, excludeCutId) {
+function nextCut(workId, excludeCutId = null) {
   return open()
     .prepare(
       `SELECT p.cut_id FROM publish p
@@ -445,10 +430,23 @@ function nextCut(workId, excludeCutId) {
          JOIN cut c ON c.id = p.cut_id
         WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL
           AND (? IS NULL OR p.cut_id != ?)
-          AND a.platform NOT IN (${PER_ITEM_PLATFORMS.map(() => "?").join(",")})
         ORDER BY c.position, c.created_at, p.rowid LIMIT 1`,
     )
-    .get(workId, excludeCutId, excludeCutId, ...PER_ITEM_PLATFORMS)?.cut_id;
+    .get(workId, excludeCutId, excludeCutId)?.cut_id;
+}
+
+function renderArrival(workId, { now, note = null, fromRelay = false } = {}) {
+  const cutId = workId && nextCut(workId);
+  if (!cutId) return null;
+  const rows = open().prepare(
+    `SELECT p.id, p.cut_id, a.platform, w.title FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
+      WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL`,
+  ).all(workId);
+  const found = publishBlockers(rows.map((r) => r.id));
+  const readyCount = rows.filter((r) => !found[r.id]?.length).length;
+  const relaySummary = fromRelay ? relayArrivalMessage(rows[0].title, readyCount) : null;
+  const blockedLines = blockedSentences(rows.filter((r) => r.cut_id !== cutId).map((r) => ({ platform: r.platform, blockers: found[r.id] })));
+  return renderConfirm(cutId, { now, note, arrival: { readyCount, relaySummary, blockedLines } });
 }
 
 async function sendNext({ workId, channel, binding, now, log, excludeCutId = null }) {
@@ -459,7 +457,7 @@ async function sendNext({ workId, channel, binding, now, log, excludeCutId = nul
   await channel.send({
     openId: binding.external_user_id,
     card,
-    idempotencyKey: `card:cut:${cutId}:${now}`.slice(0, 50),
+    idempotencyKey: `card:cut:${cutId}`,
   });
   log(`[card] 发出下一张：成片 ${cutId}`);
   return true;
@@ -500,10 +498,20 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, now }) {
   if (!findCommand(cmd)?.remote && !isNav(cmd) && cmd !== LEGACY_SAVE) return null;
   const note = { text: REFRESHED_CARD_GUIDE };
   if (cmd === "card.review" && typeof args?.workId === "string") {
-    const summary = newWorkSummary(args.workId);
-    if (!summary.publishCount) return null;
     const event = deliveredEvent(channel.channel, evt.message_id);
-    return buildNewWorkCard({ ...summary, eventId: `${event?.id ?? args.workId}:${now}`, fromRelay: event?.payload?.fromRelay, now, note });
+    return renderArrival(args.workId, { now, note, fromRelay: event?.payload?.fromRelay });
+  }
+  if (cmd === "publish.unskip" && Array.isArray(args.publishIds)) {
+    const { first, rows } = undoRows(args);
+    if (!rows.length) return null;
+    return buildCardResult({
+      title: `${first.cut_title} · 先不发`, lines: [REFRESHED_CARD_GUIDE], groupName: groupNameOf(first.group_id),
+      undo: undoAction(rows.map((r) => r.publish_id), `${args.publishId}:${now}`), now,
+    });
+  }
+  if (isStripLinks(cmd, args)) {
+    const cut = cutOfPublish(args.publishId);
+    return cut?.cut_id ? renderConfirm(cut.cut_id, { now, note }) : null;
   }
   const inFlow = isNav(cmd) || isFormSubmit(cmd, args) || STATE_COMMANDS.has(cmd);
   if (inFlow && typeof args?.cutId === "string") {
@@ -527,10 +535,11 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, now }) {
   return event ? refreshEventCard(event, now) : null;
 }
 
-function resultFor(cmd, res, args, cutTitle, now, cutRows) {
+function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   const r = res.result ?? {};
   if (cmd === "publish.skip") {
-    return { title: `${cutTitle} · 先不发`, lines: [args.publishId ? "这条先不发。" : "这支先不发。", "以后想发，到作品页再确认。"] };
+    const publishIds = r.skipped?.map((item) => item.publishId) ?? (args.publishId ? [args.publishId] : []);
+    return { title: `${cutTitle} · 先不发`, lines: [args.publishId ? "这条先不发。" : "这支先不发。"], undo: undoAction(publishIds, key), now };
   }
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
@@ -540,9 +549,9 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows) {
       const name = cutRows.find((row) => row.publish_id === x.publishId)?.display_name?.trim() || "账号";
       lines.push(`没带上：${platformLabel(x.platform)} ${name} 已从账号组移除`);
     }
-    for (const x of r.blocked ?? []) lines.push(`没带上：${platformLabel(x.platform)} ${cardGuidance(x.reason, "这条稿还需要处理")}（${cardGuidance(x.nextStep, "到作品页查看")}）`);
-    for (const x of r.held ?? []) lines.push(`等确认：${cardGuidance(x.reason, "到作品页查看原因")}`);
-    if (r.perItem?.length) lines.push("TikTok 官方接口请到作品页填写设置并确认。");
+    for (const x of r.blocked ?? []) lines.push(`没带上：${platformLabel(x.platform)} ${cardGuidance(x.reason, "这条稿还需要处理")}。${WORK_PAGE_GUIDE}`);
+    for (const x of r.held ?? []) lines.push(`等确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
+    if (r.perItem?.length || r.incomplete?.length) lines.push(TIKTOK_REVIEW_GUIDE);
     return { title: `${cutTitle} · 已确认`, lines };
   }
   const who = platformLabel(r.platform ?? "xiaohongshu");
@@ -574,6 +583,14 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     const message = card && updated ? REFRESHED_CARD_GUIDE : OLD_CARD_GUIDE;
     log(`[channel] ${message}`);
     return { ok: false, code: gate.code, message };
+  }
+
+  if (gate.ok) {
+    const parsed = gate.parsed;
+    const context = { parsed, evt, channel, binding, handlers, log, now };
+    if (isStripLinks(cmd, parsed.args)) return stripDraftLinks(context);
+    if (cmd === "publish.unskip" && Array.isArray(parsed.args?.publishIds)) return undoSkip(context);
+    if (cmd === "collect.now" && typeof parsed.args?.publishId === "string" && evt.message_id) return collectForCard(context);
   }
 
   if (!gate.ok || !inFlow) {
@@ -616,7 +633,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     return res;
   }
 
-  const shown = resultFor(cmd, res, args, cutTitle, now, rows);
+  const shown = resultFor(cmd, res, args, cutTitle, now, rows, parsed.key);
   await updateCard(channel, evt, buildCardResult({ ...shown, groupName }), log);
   if (workId) {
     try {
@@ -630,7 +647,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
 }
 
 async function updateCard(channel, evt, card, log) {
-  if (!evt.message_id) return false;
+  if (!evt.message_id || !card) return false;
   try {
     await channel.updateCard({ messageId: evt.message_id, card });
     return true;
@@ -638,6 +655,133 @@ async function updateCard(channel, evt, card, log) {
     log(`[channel] 更新卡片失败：${err.message}`);
     return false;
   }
+}
+
+const collectCardPrefix = (channel) => `collect.card:${channel}:`;
+const pendingCollectClicks = new Set();
+const refreshingCollectCards = new Set();
+
+async function collectForCard({ parsed, evt, channel, binding, handlers, log, now }) {
+  const conn = open();
+  const publishId = parsed.args.publishId;
+  const key = `${collectCardPrefix(channel.channel)}${evt.message_id}`;
+  if (pendingCollectClicks.has(key) || conn.prepare("SELECT 1 FROM meta WHERE key = ?").get(key)) {
+    return { ok: true, duplicate: true, message: "这张卡正在重抓数据。" };
+  }
+  pendingCollectClicks.add(key);
+  try {
+    const lastSnapshot = conn.prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM snapshot WHERE publish_id = ?").get(publishId).seq;
+    const res = await executeAction({ action: parsed, operator: evt.operator_id, binding, handlers, now });
+    if (res.duplicate) return res;
+    const runId = res.result?.targets?.find((target) => target.publishId === publishId)?.runId;
+    if (res.ok && runId) {
+      // 与这一次采集任务绑定，进程重启后也会更新点按钮的那张卡。
+      const record = { publishId, runId, lastSnapshot, messageId: evt.message_id, operator: evt.operator_id, requestedAt: now };
+      conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?)").run(key, JSON.stringify(record));
+      return res;
+    }
+    const message = res.ok ? "没有排到重抓任务。" : cardGuidance(res.message, "发布机没能安排重抓。");
+    await updateCard(channel, evt, buildCollectionResult({ error: message, retry: { publishId, key: `${parsed.key}:${now}` }, now }), log);
+    log(`[card] 重抓没有排队：${message}`);
+    return { ok: false, message };
+  } finally {
+    pendingCollectClicks.delete(key);
+  }
+}
+
+async function refreshCollectedCards({ conn, channel, binding, log, now }) {
+  const prefix = collectCardPrefix(channel.channel);
+  const rows = conn.prepare("SELECT key, value FROM meta WHERE key GLOB ?").all(`${prefix}*`);
+  for (const { key, value } of rows) {
+    const record = JSON.parse(value);
+    const { publishId, runId, lastSnapshot, messageId, operator, requestedAt, retryAt = 0 } = record;
+    if (operator !== binding.external_user_id || now - requestedAt > 7 * CARD_TTL_MS) {
+      conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
+      continue;
+    }
+    if (now < retryAt || refreshingCollectCards.has(key)) continue;
+    const run = conn.prepare("SELECT state FROM run WHERE id = ? AND target_id = ? AND kind = 'collect'").get(runId, publishId);
+    if (run && ["queued", "running"].includes(run.state)) continue;
+    const publish = getPublishRow(publishId);
+    const snapshot = run?.state === "done" && conn.prepare(
+      "SELECT status, metrics_json FROM snapshot WHERE publish_id = ? AND rowid > ? ORDER BY captured_at DESC, rowid DESC LIMIT 1",
+    ).get(publishId, lastSnapshot);
+    const error = run?.state === "failed" ? "这次重抓失败了，可以再试一次。" : null;
+    const card = buildCollectionResult({
+      platform: publish?.platform, snapshot: snapshot && { status: snapshot.status, metrics: jsonOr(snapshot.metrics_json) },
+      error, retry: publish && { publishId, key: `collect:${runId}:retry` }, now,
+    });
+    refreshingCollectCards.add(key);
+    try {
+      await channel.updateCard({ messageId, card });
+      conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
+      reportCardSent(now);
+    } catch (err) {
+      reportCardFailed(err, { eventType: "collect.degraded", now });
+      conn.prepare("UPDATE meta SET value = ? WHERE key = ? AND value = ?").run(JSON.stringify({ ...record, retryAt: now + RETRY_AFTER_MS }), key, value);
+      log(`[channel] 更新采集结果失败：${err.message}`);
+    } finally {
+      refreshingCollectCards.delete(key);
+    }
+  }
+}
+
+function undoAction(publishIds, key) {
+  if (!publishIds.length) return null;
+  return { args: { publishId: publishIds[0], publishIds }, key: `${key}:undo:${publishIds[0]}` };
+}
+
+function undoRows({ publishId, publishIds }) {
+  const cutId = typeof publishId === "string" ? cutOfPublish(publishId)?.cut_id : null;
+  if (!cutId || !publishIds.includes(publishId)) return { rows: [], first: null, cutId };
+  const { rows, first } = loadCut(cutId);
+  return { rows: rows.filter((r) => r.state === "skipped" && publishIds.includes(r.publish_id)), first, cutId };
+}
+
+async function undoSkip({ parsed, evt, channel, binding, handlers, log, now }) {
+  const { cutId, rows, first } = undoRows(parsed.args);
+  const failures = [];
+  for (const row of rows) {
+    const publishId = row.publish_id;
+    const res = await executeAction({ action: { ...parsed, args: { publishId }, key: `${parsed.key}:${publishId}` },
+      operator: evt.operator_id, binding, handlers, now });
+    if (!res.ok) failures.push(`${platformLabel(row.platform)}：${cardGuidance(res.message, WORK_PAGE_GUIDE)}`);
+  }
+  if (failures.length) {
+    const remaining = undoRows(parsed.args).rows;
+    await updateCard(channel, evt, buildCardResult({ title: "有平台稿没能撤销", lines: failures, ok: false,
+      groupName: groupNameOf(first?.group_id), undo: undoAction(remaining.map((r) => r.publish_id), `${parsed.key}:${now}`), now }), log);
+    return { ok: false, message: failures.join("；") };
+  }
+  const message = rows.length ? "已撤销，回到待确认。" : "已经处理过。";
+  const card = cutId && renderConfirm(cutId, { now, note: { text: message } });
+  await updateCard(channel, evt, card || buildCardResult({ title: "没有等确认的平台稿", lines: [message] }), log);
+  return { ok: true, message, ...(rows.length ? {} : { duplicate: true }) };
+}
+
+async function stripDraftLinks({ parsed, evt, channel, binding, handlers, log, now }) {
+  const { publishId } = parsed.args;
+  const cutId = cutOfPublish(publishId)?.cut_id;
+  const row = cutId && loadCut(cutId).batch.find((r) => r.publish_id === publishId);
+  if (!row) return { ok: false, message: "这条平台稿已经不能修改。" };
+  const copy = rowCopy(row);
+  const links = publishBlockers([publishId])[publishId]?.filter((b) => b.code === "copy_has_link") ?? [];
+  const changes = { publishId };
+  for (const { field, matches } of links) {
+    if (!["title", "body", "tags"].includes(field)) continue;
+    const ordered = [...matches].sort((a, b) => b.length - a.length);
+    const strip = (value) => ordered.reduce((text, match) => text.replaceAll(match, ""), value).trim();
+    changes[field] = field === "tags" ? copy.tags.map(strip).filter(Boolean) : strip(copy[field]);
+  }
+  const when = whenOf(parsed.args);
+  const hasLinks = Object.keys(changes).length > 1;
+  const res = hasLinks
+    ? await executeAction({ action: { ...parsed, args: changes }, operator: evt.operator_id, binding, handlers, now })
+    : { ok: true, message: "这条平台稿已经没有链接。" };
+  if (res.duplicate) return res;
+  const note = res.ok ? { text: hasLinks ? "已删掉链接。" : res.message } : { error: true, text: cardGuidance(res.message, WORK_PAGE_GUIDE) };
+  await updateCard(channel, evt, res.ok ? renderConfirm(cutId, { now, when, note }) : renderEdit(cutId, { now, when, note }), log);
+  return res;
 }
 
 function recordNav({ cmd, parsed, args, operator, now, text }) {
@@ -664,26 +808,10 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   return submitForm();
 
   async function reviewView() {
-    const eventId = String(parsed.key ?? "").replace(/:card\.review$/, "");
-    const summary = newWorkSummary(args.workId);
-    try {
-      const sent = await sendNext({ workId: args.workId, channel, binding, now, log });
-      if (!sent) {
-        await updateCard(channel, evt, buildCardResult({ title: "新作品", lines: ["没有等确认的平台稿了。"], groupName: summary.groupName }), log);
-      } else {
-        await updateCard(
-          channel,
-          evt,
-          buildCardResult({ title: "开始确认", lines: [`「${summary.workTitle}」一支一支发给你，上一支处理完才发下一支。`], groupName: summary.groupName }),
-          log,
-        );
-      }
-      recordNav({ cmd, parsed, args, operator: evt.operator_id, now, text: "started" });
-    } catch (err) {
-      log(`[card] 开始确认失败：${err.message}`);
-      await updateCard(channel, evt, buildNewWorkCard({ ...summary, eventId, now, note: { error: true, text: "没发出来，再点一次。" } }), log);
-      return { ok: false, message: err.message };
-    }
+    const event = deliveredEvent(channel.channel, evt.message_id);
+    const card = renderArrival(args.workId, { now, fromRelay: event?.payload?.fromRelay });
+    const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "新作品", lines: ["没有等确认的平台稿了。"] }), log);
+    if (updated) recordNav({ cmd, parsed, args, operator: evt.operator_id, now, text: "started" });
     return done;
   }
 
@@ -697,57 +825,68 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   }
 
   async function submitForm() {
-  const cutId = args.cutId;
-  // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
-  const { batch } = loadCut(cutId);
-  if (!batch.length) return gone(cutId);
-  const form = evt.form_value ?? {};
-  const when = whenOf(args);
-  const names = editFieldNames(batch.map((r) => toRow(r)));
-  const edits = [];
-  const problems = [];
-  batch.forEach((r, i) => {
-    const label = platformLabel(r.platform);
-    const rawTitle = form[names[i].title];
-    const rawAt = form[names[i].at];
-    const change = { publishId: r.publish_id, label };
-    if (typeof rawTitle === "string" && rawTitle.trim() !== effectiveTitle(r)) {
-      if (!rawTitle.trim()) problems.push(`${label}：标题不能为空`);
-      else change.title = rawTitle.trim();
+    const cutId = args.cutId;
+    // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
+    const { rows, batch } = loadCut(cutId);
+    if (!batch.length) return gone(cutId);
+    const form = evt.form_value ?? {};
+    const when = whenOf(args);
+    const rendered = Array.isArray(args.publishIds)
+      ? args.publishIds.map((id) => rows.find((r) => r.publish_id === id)).filter(Boolean)
+      : batch;
+    if (Array.isArray(args.publishIds) && rendered.length !== args.publishIds.length) {
+      const message = "平台稿已经变了，请在刷新后的表单里重新修改。";
+      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: message } }), log);
+      return { ok: false, message };
     }
-    // 现在发：卡片上没有时间输入，也就不处理时间（ACC-v3-time-06）。
-    if (when !== "now" && typeof rawAt === "string" && rawAt.trim()) {
-      const at = parsePickerTime(rawAt);
-      if (at == null) problems.push(`${label}：时间「${rawAt}」格式不对，应是 2026-11-15 20:00`);
-      // 选择器只到分钟：没动它回来的值和库里（带秒）的时间差不到一分钟，不算改动，别凭空触发一次 publish.edit。
-      else if (!Number.isFinite(r.scheduled_at) || formatPickerTime(at) !== formatPickerTime(r.scheduled_at)) change.at = at;
+    const names = new Map(editFieldNames(rendered.map((r) => ({ publishId: r.publish_id, platform: r.platform }))).map((field) => [field.publishId, field]));
+    const edits = [];
+    const problems = [];
+    for (const r of batch) {
+      const fields = names.get(r.publish_id);
+      if (!fields) continue;
+      const label = platformLabel(r.platform);
+      const rawTitle = form[fields.title];
+      const rawBody = form[fields.body];
+      const rawAt = form[fields.at];
+      const change = { publishId: r.publish_id, label };
+      if (typeof rawTitle === "string" && rawTitle.trim() !== effectiveTitle(r)) {
+        if (!rawTitle.trim()) problems.push(`${label}：标题不能为空`);
+        else change.title = rawTitle.trim();
+      }
+      if (typeof rawBody === "string" && rawBody.trim() !== rowCopy(r).body) change.body = rawBody.trim();
+      // 现在发：卡片上没有时间输入，也就不处理时间（ACC-v3-time-06）。
+      if (when !== "now" && typeof rawAt === "string" && rawAt.trim()) {
+        const at = parsePickerTime(rawAt);
+        if (at == null) problems.push(`${label}：时间「${rawAt}」格式不对，应是 2026-11-15 20:00`);
+        // 选择器只到分钟：没动它回来的值和库里（带秒）的时间差不到一分钟，不算改动，别凭空触发一次 publish.edit。
+        else if (!Number.isFinite(r.scheduled_at) || formatPickerTime(at) !== formatPickerTime(r.scheduled_at)) change.at = at;
+      }
+      if (Object.keys(change).length > 2) edits.push(change);
     }
-    if (change.title !== undefined || change.at !== undefined) edits.push(change);
-  });
-  if (problems.length) {
-    await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: problems.join("\n") } }), log);
-    return { ok: false, message: problems.join("；") };
-  }
-  const failures = [];
-  for (const e of edits) {
-    const value = { publishId: e.publishId, ...(e.title !== undefined ? { title: e.title } : {}), ...(e.at !== undefined ? { at: e.at } : {}) };
-    const res = await executeAction({
-      action: { cmd: "publish.edit", args: value, exp: parsed.exp, key: `${parsed.key}:${e.publishId}` },
-      operator: evt.operator_id,
-      binding,
-      handlers,
-      now,
-    });
-    if (!res.ok && !res.duplicate) failures.push(`${e.label}：${cardGuidance(res.message, "没能改好，到作品页查看原因。")}`);
-  }
-  if (failures.length) {
-    await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: failures.join("\n") } }), log);
-    return { ok: false, message: failures.join("；") };
-  }
-  recordNav({ cmd: "publish.edit", parsed, args, operator: evt.operator_id, now, text: `edited ${edits.length}` });
-  const card = renderConfirm(cutId, { now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });
-  if (!card) return gone(cutId);
-  await updateCard(channel, evt, card, log);
-  return done;
+    if (problems.length) {
+      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: problems.join("\n") } }), log);
+      return { ok: false, message: problems.join("；") };
+    }
+    const failures = [];
+    for (const { label, ...value } of edits) {
+      const res = await executeAction({
+        action: { cmd: "publish.edit", args: value, exp: parsed.exp, key: `${parsed.key}:${value.publishId}` },
+        operator: evt.operator_id,
+        binding,
+        handlers,
+        now,
+      });
+      if (!res.ok) failures.push(`${label}：${cardGuidance(res.message, WORK_PAGE_GUIDE)}`);
+    }
+    if (failures.length) {
+      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: failures.join("\n") } }), log);
+      return { ok: false, message: failures.join("；") };
+    }
+    recordNav({ cmd: "publish.edit", parsed, args, operator: evt.operator_id, now, text: `edited ${edits.length}` });
+    const card = renderConfirm(cutId, { now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });
+    if (!card) return gone(cutId);
+    await updateCard(channel, evt, card, log);
+    return done;
   }
 }

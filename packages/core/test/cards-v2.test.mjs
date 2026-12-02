@@ -110,7 +110,7 @@ test("ACC-v2-card-01 第一条待确认平台稿发 work.awaiting_confirm，一�
   assert.equal(events[0].dedupe_key, `work:${f.workId}:awaiting_confirm`);
 });
 
-test("ACC-v2-card-01 新作品卡片：满 30 秒才发，1 分钟内必发；数量按投递那一刻的状态算", async () => {
+test("ACC-card-03 新作品第一张就是确认卡，数量按投递那一刻的状态算", async () => {
   const f = fixture();
   const ch = fakeChannel();
   assert.equal((await deliverPending({ channel: ch, binding, now: f.T0 + NEW_WORK_DELAY_MS - 1 })).sent, 0, "不满 30 秒先等一批平台稿建完");
@@ -123,11 +123,11 @@ test("ACC-v2-card-01 新作品卡片：满 30 秒才发，1 分钟内必发；�
   const res = await deliverPending({ channel: ch, binding, now: sentAt });
   assert.equal(res.sent, 1);
   const card = ch.sent()[0].card;
-  assert.equal(card.header.title.content, "新作品，等你确认");
-  assert.equal(card.header.subtitle.content, f.title);
-  assert.match(text(card), /2 支成片 · 5 条平台稿/);
-  assert.ok(cb(card, "card.review"), "只有一个入口：开始确认");
-  assert.equal(cards.callbackValues(card).length, 1);
+  assert.equal(card.header.title.content, `新到 ${f.title}，5 条等你确认`);
+  assert.equal(card.header.subtitle.content, "长片 · 第 1 支，共 2 支");
+  assert.equal(cb(card, "publish.approve").args.cutId, f.cutIds[0]);
+  assert.doesNotMatch(text(card), /开始确认/);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind = 'publish'").get().n, 0);
 
   assert.equal((await deliverPending({ channel: ch, binding, now: sentAt + 5e3 })).sent, 0, "同一个事件不会发两次");
 });
@@ -141,46 +141,45 @@ test("ACC-v2-card-01 投递时已经没有待确认的：不发、不重试", as
   assert.equal((await deliverPending({ channel: ch, binding, now: f.T0 + 90e3 })).considered, 0, "已记为 skipped，不再每 5 秒重判");
 });
 
-test("ACC-xhs-confirm-04 开始确认：小红书随成片确认，处理完才发下一支", async () => {
+test("ACC-xhs-confirm-04 小红书随成片确认，处理完才发下一支", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  const newWork = await deliverNewWork(f, ch);
+  const first = await deliverNewWork(f, ch);
   assert.equal(ch.sent().length, 1);
-
-  await click(ch, newWork, "card.review", { messageId: "om_new" });
-  assert.equal(ch.sent().length, 2, "开始确认后只发了第 1 支");
-  const first = ch.sent()[1].card;
-  assert.equal(first.header.title.content, "长片 · 第 1 支，共 2 支");
-
-  // 第 1 支还没处理，再过多久也不会有第 2 支。
-  assert.equal(ch.sent().length, 2);
-  await click(ch, first, "publish.approve", { messageId: "om_first" });
-
-  // 顺序：新作品卡片 → 第 1 支 → 新作品卡片收起 → 第 1 支更新成结果 → 第 2 支。
+  assert.equal(first.header.subtitle.content, "长片 · 第 1 支，共 2 支");
+  await click(ch, first, "publish.approve", { messageId: "om_1" });
   const order = ch.log.map((e) => `${e.op}:${e.messageId}`);
-  assert.deepEqual(order.slice(0, 5), ["send:om_1", "send:om_2", "update:om_new", "update:om_first", "send:om_3"]);
+  assert.deepEqual(order, ["send:om_1", "update:om_1", "send:om_2"]);
   assert.match(text(first), /\*\*小红书\*\*/);
   assert.equal(stateOf(f.pubs["0:douyin"]), "queued");
   assert.equal(stateOf(f.pubs["0:xiaohongshu"]), "queued");
-  const second = ch.sent()[2].card;
+  const second = ch.sent()[1].card;
   assert.equal(second.header.title.content, "短片一 · 第 2 支，共 2 支");
-  assert.equal(ch.sent().length, 3);
+  assert.equal(ch.sent().length, 2);
 
   await click(ch, second, "publish.skip", { messageId: "om_second" });
   assert.ok(PLATFORMS.every((p) => stateOf(f.pubs[`1:${p}`]) === "skipped"), "先不发：整支（含小红书）都跳过");
-  assert.equal(ch.sent().length, 3, "没有更多了，不再发卡片");
+  assert.equal(ch.sent().length, 2, "没有更多了，不再发卡片");
 });
 
 test("ACC-v2-card-01 守护进程重启后点旧卡片：下一张从数据库推，不会重发已处理的", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  const newWork = await deliverNewWork(f, ch);
-  await click(ch, newWork, "card.review");
-  const first = ch.sent()[1].card;
+  const first = await deliverNewWork(f, ch);
   store.skipCut({ cutId: f.cutIds[0] }); // 在电脑上先处理了
   await click(ch, first, "publish.skip", { messageId: "om_stale" });
-  assert.equal(ch.sent().length, 3);
-  assert.equal(ch.sent()[2].card.header.title.content, "短片一 · 第 2 支，共 2 支", "这支已经处理完了：不重发它，直接是下一支");
+  assert.equal(ch.sent().length, 2);
+  assert.equal(ch.sent()[1].card.header.title.content, "短片一 · 第 2 支，共 2 支", "这支已经处理完了：不重发它，直接是下一支");
+});
+
+test("ACC-card-03 已投递的旧入口可以在原消息打开确认卡", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  const legacy = cards.buildNewWorkCard({ workId: f.workId, workTitle: f.title, cutCount: 2, publishCount: 6, eventId: f.eventId });
+  await click(ch, legacy, "card.review", { messageId: "om_legacy" });
+  assert.equal(ch.sent().length, 0);
+  assert.equal(ch.updates()[0].messageId, "om_legacy");
+  assert.equal(cb(ch.updates()[0].card, "publish.approve").args.cutId, f.cutIds[0]);
 });
 
 // ---------------------------------------------------------------- ACC-v2-card-02
@@ -210,15 +209,17 @@ test("ACC-v2-card-02 确认卡片结构：schema 2.0、原地更新、每个平�
   assert.match(rows[1].content, /\*\*B站\*\*　B站标题/);
   assert.equal(card.body.elements.filter((e) => e.tag === "hr").length, 1);
 
-  const approve = card.body.elements.find((e) => e.tag === "button");
+  const [approvalRow, actionsRow] = card.body.elements.filter((e) => e.tag === "column_set");
+  const [approve, immediate] = approvalRow.columns.map((column) => column.elements[0]);
   assert.equal(approve.type, "primary");
-  assert.equal(approve.text.content, "确认这 2 条，按时间发");
+  assert.equal(approve.text.content, "按时间发");
+  assert.equal(immediate.text.content, "现在发");
   assert.deepEqual(approve.behaviors[0].value.args, { cutId: f.cutIds[0] });
   assert.equal(approve.behaviors[0].value.cmd, "publish.approve");
   assert.equal(approve.behaviors[0].value.exp, now + cards.CARD_TTL_MS);
   assert.ok(approve.behaviors[0].value.key);
-  const cols = card.body.elements.find((e) => e.tag === "column_set").columns;
-  assert.deepEqual(cols.map((c) => c.elements[0].text.content), ["改标题或时间", "这支先不发"]);
+  const cols = actionsRow.columns;
+  assert.deepEqual(cols.map((c) => c.elements[0].text.content), ["改标题、正文或时间", "这支先不发"]);
   assert.deepEqual(cols.map((c) => c.elements[0].behaviors[0].value.cmd), ["card.edit", "publish.skip"]);
 });
 
@@ -227,33 +228,31 @@ test("ACC-v2-card-02 实际发出的确认卡片：每条待确认平台稿一�
   store.editPublish({ publishId: f.pubs["0:douyin"], title: "抖音专属标题" });
   db().prepare("UPDATE publish SET state='canceled' WHERE id = ?").run(f.pubs["0:bilibili"]);
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const card = ch.sent()[1].card;
+  const card = await deliverNewWork(f, ch);
   const rows = card.body.elements.filter((e) => e.tag === "markdown" && /^\*\*/.test(e.content));
   assert.equal(rows.length, 2);
   assert.match(rows[0].content, /\*\*抖音\*\*　抖音专属标题/);
   assert.match(rows[1].content, /\*\*小红书\*\*/);
-  assert.equal(card.body.elements.find((e) => e.tag === "button").text.content, "确认这 2 条，按时间发");
+  assert.match(text(card), /这支有 2 条可以确认/);
 });
 
 test("ACC-v2-card-02 改标题或时间：上一张卡片原地换成表单；取消在表单外面，表单里没有带回调的重置", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const confirm = ch.sent()[1].card;
+  const confirm = await deliverNewWork(f, ch);
   await click(ch, confirm, "card.edit", { messageId: "om_edit" });
   const edit = ch.updates().at(-1);
   assert.equal(edit.messageId, "om_edit", "原地更新同一条消息，不是新发");
-  assert.equal(ch.sent().length, 2);
+  assert.equal(ch.sent().length, 1);
 
   const card = edit.card;
   assert.equal(card.schema, "2.0");
-  assert.equal(card.header.title.content, "长片 · 改标题或时间");
+  assert.equal(card.header.title.content, "长片 · 改标题、正文或时间");
   const form = card.body.elements.find((e) => e.tag === "form");
   assert.equal(form.name, `edit_${f.cutIds[0]}`);
   assert.deepEqual(
     form.elements.filter((e) => e.tag === "input" || e.tag === "picker_datetime").map((e) => e.name),
-    ["title_douyin", "at_douyin", "title_bilibili", "at_bilibili", "title_xiaohongshu", "at_xiaohongshu"],
+    ["title_douyin", "body_douyin", "at_douyin", "title_bilibili", "body_bilibili", "at_bilibili", "title_xiaohongshu", "body_xiaohongshu", "at_xiaohongshu"],
     "表单包含小红书，控件名按平台派生",
   );
   const input = form.elements.find((e) => e.name === "title_douyin");
@@ -275,8 +274,8 @@ test("ACC-v2-card-02 改标题或时间：上一张卡片原地换成表单；�
 test("ACC-v2-card-02 提交表单：改动逐条走 publish.edit；改后回到确认卡片，显示新标题和新时间", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  await click(ch, ch.sent()[1].card, "card.edit", { messageId: "om_edit" });
+  const first = await deliverNewWork(f, ch);
+  await click(ch, first, "card.edit", { messageId: "om_edit" });
   const edit = ch.updates().at(-1).card;
   const newAt = Date.now() + 30 * H;
   const d = new Date(newAt);
@@ -298,8 +297,8 @@ test("ACC-v2-card-02 提交表单：改动逐条走 publish.edit；改后回到�
 test("ACC-v2-card-02 表单只校验格式：时间格式不对 / 标题清空，什么都不改，表单留着并说明", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  await click(ch, ch.sent()[1].card, "card.edit", { messageId: "om_edit" });
+  const first = await deliverNewWork(f, ch);
+  await click(ch, first, "card.edit", { messageId: "om_edit" });
   const edit = ch.updates().at(-1).card;
   const before = store.getPublish(f.pubs["0:douyin"]);
   await click(ch, edit, "publish.edit", { messageId: "om_edit", form: { title_douyin: "要改的标题", at_douyin: "明天晚上八点", title_bilibili: "", at_bilibili: "" } });
@@ -315,8 +314,8 @@ test("ACC-v2-card-02 表单只校验格式：时间格式不对 / 标题清空�
 test("ACC-v2-card-02 平台规则（#151）拒绝的改动：留在表单里，把命令的原话给人看", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  await click(ch, ch.sent()[1].card, "card.edit", { messageId: "om_edit" });
+  const first = await deliverNewWork(f, ch);
+  await click(ch, first, "card.edit", { messageId: "om_edit" });
   const edit = ch.updates().at(-1).card;
   const bili = store.getPublish(f.pubs["0:bilibili"]);
   // 把抖音挪到和 B 站同一分钟没问题（不同账号）；挪到过去必被拒。
@@ -328,18 +327,50 @@ test("ACC-v2-card-02 平台规则（#151）拒绝的改动：留在表单里，�
   assert.ok(ch.updates().at(-1).card.body.elements.some((e) => e.tag === "form"));
 });
 
+test("ACC-card-05 删除文案里的链接并原地重画，正文可以改或清空", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  const publishId = f.pubs["0:douyin"];
+  const copy = { title: "看这里 www.example.com", body: "开头\nhttps://example.org/guide\n结尾", tags: ["露营", "example.net"] };
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(copy), publishId);
+  const first = await deliverNewWork(f, ch);
+  assert.match(text(first), /抖音不能放链接/);
+  const remove = first.body.elements.find((el) => el.text?.content === "删掉链接");
+  assert.ok(remove);
+  assert.equal(remove.behaviors[0].value.cmd, "publish.edit");
+  assert.equal((await click(ch, first, "publish.edit", { messageId: "om_1" })).ok, true);
+  assert.deepEqual(JSON.parse(store.getPublish(publishId).overrides_json), { title: "看这里", body: "开头\n\n结尾", tags: ["露营"] });
+  const confirm = ch.updates().at(-1).card;
+  assert.equal(ch.updates().at(-1).messageId, "om_1");
+  assert.doesNotMatch(text(confirm), /example\./);
+  assert.ok(!cb(confirm, "publish.edit"), "没有链接时不再显示删链接按钮");
+
+  await click(ch, confirm, "card.edit", { messageId: "om_1" });
+  const edit = ch.updates().at(-1).card;
+  const form = edit.body.elements.find((el) => el.tag === "form");
+  const body = form.elements.find((el) => el.name === "body_douyin");
+  assert.equal(body.default_value, "开头\n\n结尾");
+  assert.equal(body.input_type, "multiline_text");
+  await click(ch, edit, "publish.edit", { messageId: "om_1", form: { body_douyin: "改过的正文\n还有第二行" } });
+  assert.match(text(ch.updates().at(-1).card), /改过的正文/);
+  assert.equal(store.resolvePublishCopy(publishId).body, "改过的正文\n还有第二行");
+  await click(ch, ch.updates().at(-1).card, "card.edit", { messageId: "om_1" });
+  await click(ch, ch.updates().at(-1).card, "publish.edit", { messageId: "om_1", now: Date.now() + 1e3, form: { body_douyin: "" } });
+  assert.equal(store.resolvePublishCopy(publishId).body, "");
+  assert.equal(stateOf(publishId), "pending_confirm");
+});
+
 test("ACC-xhs-confirm-04 只有小红书待确认时也用成片卡，点完原地更新且没有额外的卡片", async () => {
   const f = fixture();
   const ch = fakeChannel();
   store.skipCut({ cutId: f.cutIds[0] });
   for (const p of ["douyin", "bilibili"]) store.skipPublish({ publishId: f.pubs[`1:${p}`] });
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const second = ch.sent()[1].card;
-  assert.equal(second.header.title.content, "短片一 · 第 2 支，共 2 支");
-  assert.match(text(second), /确认这 1 条，按时间发/);
+  const second = await deliverNewWork(f, ch);
+  assert.equal(second.header.subtitle.content, "短片一 · 第 2 支，共 2 支");
+  assert.match(text(second), /这支有 1 条可以确认/);
   assert.match(text(second), /\*\*小红书\*\*/);
   await click(ch, second, "publish.approve", { messageId: "om_c2" });
-  assert.equal(ch.sent().length, 2);
+  assert.equal(ch.sent().length, 1);
   const done = ch.updates().at(-1);
   assert.equal(done.messageId, "om_c2");
   assert.equal(done.card.header.template, "grey");
@@ -349,11 +380,11 @@ test("ACC-xhs-confirm-04 只有小红书待确认时也用成片卡，点完原�
   assert.equal(stateOf(f.pubs["1:xiaohongshu"]), "queued");
 });
 
-test("ACC-v2-card-02 点完原地更新成结果：确认 / 先不发都是灰色标题、无按钮，内容带真实结果", async () => {
+test("ACC-v2-card-02 确认原地更新成灰色结果，内容带真实结果", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  await click(ch, ch.sent()[1].card, "publish.approve", { messageId: "om_c1" });
+  const first = await deliverNewWork(f, ch);
+  await click(ch, first, "publish.approve", { messageId: "om_c1" });
   const done = ch.updates().find((u) => u.messageId === "om_c1").card;
   assert.equal(done.header.template, "grey");
   assert.equal(done.header.title.content, "长片 · 已确认");
@@ -364,17 +395,58 @@ test("ACC-v2-card-02 点完原地更新成结果：确认 / 先不发都是灰�
   assert.match(text(done), /小红书/);
 });
 
+test("ACC-card-07 撤销整支跳过只恢复这次跳过的稿，原地回到确认卡", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  const prior = f.pubs["0:bilibili"];
+  store.skipPublish({ publishId: prior });
+  const first = await deliverNewWork(f, ch);
+  await click(ch, first, "publish.skip", { messageId: "om_1" });
+  const skipped = ch.updates().at(-1).card;
+  assert.match(text(skipped), /撤销/);
+  const undo = cb(skipped, "publish.unskip");
+  const expired = await click(ch, skipped, "publish.unskip", { messageId: "om_1", now: undo.exp + 1 });
+  assert.equal(expired.code, "expired");
+  assert.equal(stateOf(f.pubs["0:douyin"]), "skipped");
+  const refreshed = ch.updates().at(-1).card;
+  await click(ch, refreshed, "publish.unskip", { messageId: "om_1", now: undo.exp + 1 });
+  for (const platform of ["douyin", "xiaohongshu"]) assert.equal(stateOf(f.pubs[`0:${platform}`]), "pending_confirm");
+  assert.equal(stateOf(prior), "skipped");
+  assert.equal(ch.updates().at(-1).messageId, "om_1");
+  assert.ok(cb(ch.updates().at(-1).card, "publish.approve"));
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE name = 'publish.unskip' AND result = 'ok'").get().n, 2);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind = 'publish'").get().n, 0);
+  assert.equal(ch.sent().length, 2, "撤销只更新原消息");
+});
+
+test("ACC-card-09 TikTok 官方接口在确认卡和回执中引导到发布机作品页", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  const account = store.addAccount({ platform: "tiktok-api", handle: "@official", groupId: f.groupId });
+  const publishId = store.createPublish({ workId: f.workId, cutId: f.cutIds[0], accountId: account.id, scheduledAt: Date.now() + 5 * H }).id;
+  const first = await deliverNewWork(f, ch);
+  const guidance = /TikTok 官方接口要先选谁能看到，这一项在发布机的作品页上选/;
+  assert.match(text(first), guidance);
+  await click(ch, first, "publish.approve", { messageId: "om_1" });
+  const result = ch.updates().at(-1).card;
+  assert.match(text(result), guidance);
+  assert.doesNotMatch(text(result), /手机打开|127\.0\.0\.1/);
+  assert.equal(stateOf(publishId), "pending_confirm");
+});
+
 test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一次，不重复更新、不重复发下一张", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  const newWork = await deliverNewWork(f, ch);
-  await click(ch, newWork, "card.review");
-  await click(ch, newWork, "card.review"); // 开始确认连点两次
-  assert.equal(ch.sent().length, 2, "第 1 支只发了一次");
-
-  const first = ch.sent()[1].card;
+  const first = await deliverNewWork(f, ch);
   const value = cb(first, "publish.approve");
-  await click(ch, first, "publish.approve", { messageId: "om_c1", value });
+  const immediate = cards.callbackValues(first).find((v) => v.cmd === "publish.approve" && v.args.when === "now");
+  const [confirmed, concurrent] = await Promise.all([
+    click(ch, first, "publish.approve", { messageId: "om_c1", value }),
+    click(ch, first, "publish.approve", { messageId: "om_c1", value: immediate }),
+  ]);
+  assert.equal(confirmed.ok, true);
+  assert.equal(concurrent.duplicate, true);
+  assert.equal(ch.updates().length, 1);
   const sentAfter = ch.sent().length;
   const updatesAfter = ch.updates().length;
   const second = await click(ch, first, "publish.approve", { messageId: "om_c1", value });
@@ -388,8 +460,8 @@ test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一�
 test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按钮才确认", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review", { now: f.T0 + 32e3 });
-  const { card: first, messageId } = ch.sent()[1];
+  await deliverNewWork(f, ch);
+  const { card: first, messageId } = ch.sent()[0];
   const action = cb(first, "publish.approve");
   const now = action.exp + 1;
   store.editPublish({ publishId: f.pubs["0:douyin"], title: "发布机刚改过的标题" });
@@ -421,8 +493,8 @@ test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按�
 test("ACC-card-01 旧翻页和改单提交先重画确认卡，过期的表单内容不会保存", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review", { now: f.T0 + 32e3 });
-  const { card: first, messageId } = ch.sent()[1];
+  await deliverNewWork(f, ch);
+  const { card: first, messageId } = ch.sent()[0];
   const now = cb(first, "card.edit").exp + 1;
   await click(ch, first, "card.edit", { messageId, now });
   const refreshed = ch.updates().at(-1).card;
@@ -462,8 +534,7 @@ test("ACC-card-01 对象已不存在时原地给出今天页指引", async () =>
 test("ACC-v2-card-02 命令执行失败（账号已移除）：确认卡片留着并带原因，不假装成功", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const first = ch.sent()[1].card;
+  const first = await deliverNewWork(f, ch);
   db().prepare("UPDATE publish SET state='failed' WHERE id = ?").run(f.pubs["0:douyin"]); // 在别处被改了状态
   db().prepare("UPDATE publish SET state='failed' WHERE id = ?").run(f.pubs["0:bilibili"]);
   db().prepare("UPDATE publish SET state='failed' WHERE id = ?").run(f.pubs["0:xiaohongshu"]);
@@ -479,13 +550,11 @@ test("ACC-v2-card-02 命令执行失败（账号已移除）：确认卡片留�
 test("ACC-v2-card-03 账号组多于一个：每种卡片标题都带组名；只有一个组不带", async () => {
   const many = fixture({ groupName: "美食号", twoGroups: true });
   const ch = fakeChannel();
-  const newWork = await deliverNewWork(many, ch);
-  assert.equal(newWork.header.title.content, "美食号 · 新作品，等你确认");
-  await click(ch, newWork, "card.review");
-  const confirm = ch.sent()[1].card;
-  assert.equal(confirm.header.title.content, "美食号 · 长片 · 第 1 支，共 2 支");
+  const confirm = await deliverNewWork(many, ch);
+  assert.equal(confirm.header.title.content, `美食号 · 新到 ${many.title}，6 条等你确认`);
+  assert.equal(confirm.header.subtitle.content, "长片 · 第 1 支，共 2 支");
   await click(ch, confirm, "card.edit", { messageId: "om_e" });
-  assert.equal(ch.updates().at(-1).card.header.title.content, "美食号 · 长片 · 改标题或时间");
+  assert.equal(ch.updates().at(-1).card.header.title.content, "美食号 · 长片 · 改标题、正文或时间");
   await click(ch, ch.updates().at(-1).card, "card.show", { messageId: "om_e" });
   await click(ch, ch.updates().at(-1).card, "publish.approve", { messageId: "om_e" });
   assert.equal(ch.sent().at(-1).card.header.title.content, "美食号 · 短片一 · 第 2 支，共 2 支");
@@ -567,8 +636,7 @@ test("ACC-v2-copy-04：确认卡片显示正文前几行与话题；为空时写
 test("ACC-v3-time-06 飞书改单里有「什么时候发」：选现在发时没有时间输入，确认按钮是「现在发」", async () => {
   const f = fixture();
   const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const confirm = ch.sent()[1].card;
+  const confirm = await deliverNewWork(f, ch);
   await click(ch, confirm, "card.edit", { messageId: "om_edit" });
   const edit = ch.updates().at(-1).card;
   const inForm = (card) => card.body.elements.find((e) => e.tag === "form").elements;
@@ -587,28 +655,42 @@ test("ACC-v3-time-06 飞书改单里有「什么时候发」：选现在发时�
   assert.equal(cb(now, "publish.edit").args.when, "now");
   assert.equal(cb(now, "card.show").args.when, "now", "取消回到确认卡片，仍是现在发");
 
-  // 现在发下提交表单：只改标题，不碰时间；回到确认卡片，按钮写「现在发」，行上不写时间。
+  // 现在发下提交表单：只改标题，不碰时间；回到确认卡片，「现在发」是主按钮，仍可按排期确认。
   const before = store.getPublish(f.pubs["0:douyin"]).scheduled_at;
   await click(ch, now, "publish.edit", { messageId: "om_edit", form: { title_douyin: "现在发的新标题", title_bilibili: store.resolvePublishCopy(f.pubs["0:bilibili"]).title } });
   assert.equal(store.getPublish(f.pubs["0:douyin"]).scheduled_at, before);
   assert.equal(JSON.parse(store.getPublish(f.pubs["0:douyin"]).overrides_json).title, "现在发的新标题");
   const back = ch.updates().at(-1).card;
-  assert.match(text(back), /确认这 3 条，现在发/);
-  assert.equal(cb(back, "publish.approve").args.when, "now");
-  assert.doesNotMatch(text(back), /今天 \d\d:\d\d|明天 \d\d:\d\d/);
+  const approve = back.body.elements.find((e) => e.tag === "column_set").columns.map((c) => c.elements[0]);
+  assert.deepEqual(approve.map((b) => [b.text.content, b.type]), [["按时间发", "default"], ["现在发", "primary"]]);
+  assert.equal(approve[1].behaviors[0].value.args.when, "now");
+  assert.match(text(back), /今天 \d\d:\d\d|明天 \d\d:\d\d/);
 
   // 按钮仍要人点才发：这时平台稿还没确认。
   assert.equal(stateOf(f.pubs["0:douyin"]), "pending_confirm");
 });
 
-test("ACC-v3-time-05 确认卡片默认还是「按时间发」，approve 不带 when", async () => {
-  const f = fixture();
-  const ch = fakeChannel();
-  await click(ch, await deliverNewWork(f, ch), "card.review");
-  const confirm = ch.sent()[1].card;
-  assert.match(text(confirm), /确认这 3 条，按时间发/);
-  assert.equal(cb(confirm, "publish.approve").args.when, undefined);
-});
+for (const mode of ["scheduled", "now"]) {
+  test(`ACC-card-04 ${mode === "now" ? "现在发" : "按时间发"}经一次人点确认`, async () => {
+    const f = fixture();
+    const ch = fakeChannel();
+    const confirm = await deliverNewWork(f, ch);
+    const publishId = f.pubs["0:douyin"];
+    const scheduledAt = store.getPublish(publishId).scheduled_at;
+    assert.equal(stateOf(publishId), "pending_confirm");
+    const action = cards.callbackValues(confirm).find((v) => v.cmd === "publish.approve" && (v.args.when ?? "scheduled") === mode);
+    const started = Date.now();
+    const result = await click(ch, confirm, "publish.approve", { messageId: "om_1", value: action });
+    assert.equal(result.ok, true);
+    const row = store.getPublish(publishId);
+    assert.equal(row.state, "queued");
+    if (mode === "now") assert.ok(row.scheduled_at >= started && row.scheduled_at < scheduledAt);
+    else assert.equal(row.scheduled_at, scheduledAt);
+    const audit = db().prepare("SELECT name, origin, actor FROM command_audit WHERE idempotency_key = ?").get(action.key);
+    assert.deepEqual({ ...audit }, { name: "publish.approve", origin: "feishu", actor: `feishu:${OPERATOR}` });
+    assert.equal(ch.updates()[0].messageId, "om_1");
+  });
+}
 
 test("ACC-v3-fid-07 没有建议时间：写「还没定时间」", () => {
   assert.equal(cards.formatWhen(null), "还没定时间");
