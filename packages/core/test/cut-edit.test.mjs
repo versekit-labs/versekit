@@ -173,9 +173,9 @@ test("ACC-v3-edit-06：已确认、还没发的（按时间发的）也能改，
   // 正在发（现在发）和已发出去的不能改。
   const now = h["publish.approve"]({ publishId: f.pub.xiaohongshu, when: "now" });
   assert.equal(now.approved[0].state, "queued");
-  assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.xiaohongshu]: { title: "晚了" } } }), /不能改/);
+  assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.xiaohongshu]: { title: "晚了" } } }), { message: "小红书这条已经确认过了，不能改" });
   core.open().prepare("UPDATE publish SET state = 'published' WHERE id = ?").run(f.pub.bilibili);
-  assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.bilibili]: { title: "晚了" } } }), /已经发出去了/);
+  assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.bilibili]: { title: "晚了" } } }), { message: "B站这条已经发出去了，不能改" });
 });
 
 test("ACC-flowfix-02：已确认的时间改动写进队列，仍然无需确认", () => {

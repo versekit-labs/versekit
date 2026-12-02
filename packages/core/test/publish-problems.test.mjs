@@ -101,7 +101,8 @@ test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原�
 
   for (const { state, publishId, runId } of drafts) {
     if (!["failed", "blocked", "expired", "queued"].includes(state)) {
-      assert.throws(() => handlers["publish.drop"]({ publishId }), { code: "not_droppable", message: new RegExp(state) });
+      assert.throws(() => handlers["publish.drop"]({ publishId }), (err) => err.code === "not_droppable"
+        && err.message.startsWith("抖音这条") && !err.message.includes(state));
       assert.equal(store.getPublish(publishId).state, state);
       continue;
     }
@@ -110,7 +111,7 @@ test("ACC-problems-05/10 不发了保留所有稿、运行记录、事件和原�
     assert.equal(db().prepare("SELECT state FROM run WHERE id = ?").get(runId).state, "canceled");
     const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").get(publishId);
     assert.deepEqual(JSON.parse(event.payload_json), { from: state, to: "canceled", reason: "你选了不发了" });
-    assert.throws(() => handlers["publish.retry"]({ publishId, again: true }), /canceled/);
+    assert.throws(() => handlers["publish.retry"]({ publishId, again: true }), /已经取消了，不能重试/);
   }
   assert.equal(count("publish"), before.publish);
   assert.equal(count("run"), before.run);
@@ -163,6 +164,8 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
   const skip = f.publish(f.account("douyin"));
   const queued = f.publish(f.account("tiktok"));
   setState(queued, "queued");
+  const running = f.publish(f.otherAccount("douyin"));
+  setState(running, "auto_running");
   const uncertain = f.publish(f.otherAccount("youtube"));
   const manual = f.publish(f.otherAccount("youtube"));
   setState(uncertain, "notify_pending", "result_unconfirmed");
@@ -198,12 +201,23 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
     assert.equal((await command("ack", limited)).state, "published_limited");
     assert.equal((await post(`publishes/${limited}/ack`)).data.ackedAt, store.getPublish(limited).acked_at);
     await cliError("not_skippable", "skip", "--publish", queued);
-    assert.equal((await post(`publishes/${queued}/skip`)).data.error.code, "not_skippable");
+    const refusedSkip = await post(`publishes/${running}/skip`);
+    assert.equal(refusedSkip.status, 400);
+    assert.deepEqual(refusedSkip.data.error, { code: "not_skippable", message: "抖音这条已经开始发了，改不了" });
+    assert.equal(store.getPublish(running).state, "auto_running");
+    assert.equal((await post(`publishes/${running}/unskip`)).data.error.code, "not_unskippable");
+    assert.equal((await post(`publishes/${running}/release`)).data.error.message, "抖音这条已经开始发了，只有待放行的私享稿可以放行公开");
+    assert.throws(() => handlers["collect.now"]({ publishId: running }), { message: "抖音这条已经开始发了，没有指标可采" });
     assert.equal((await command("skip", "--publish", skip)).state, "skipped");
+    const repeatedSkip = await post(`publishes/${skip}/skip`);
+    assert.equal(repeatedSkip.status, 200);
+    assert.equal(repeatedSkip.data.message, "这条已经先不发了");
     assert.equal((await post(`publishes/${skip}/unskip`)).data.state, "pending_confirm");
     assert.equal((await post(`publishes/${skip}/skip`)).data.state, "skipped");
     assert.equal((await command("unskip", skip)).state, "pending_confirm");
-    assert.equal((await post(`publishes/${skip}/unskip`)).data.error.code, "not_unskippable");
+    const repeatedUnskip = await post(`publishes/${skip}/unskip`);
+    assert.equal(repeatedUnskip.status, 200);
+    assert.equal(repeatedUnskip.data.message, "这条已经恢复为待确认了");
     assert.equal((await post(`cuts/${f.cutIds[0]}/skip`, { publishId: skip })).data.error.code, "invalid_skip_target");
     await cliError("invalid_skip_target", "skip", "--cut", f.cutIds[0], "--publish", skip);
     await assert.rejects(() => runCli("publish", "skip"), /Command failed/);

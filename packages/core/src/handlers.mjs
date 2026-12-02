@@ -258,7 +258,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (!row) fail(`没有这条发布：${publishId}`);
     if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
-    if (!RETRYABLE_STATES.has(row.state)) fail(`当前状态 ${row.state} 不能重试`);
+    if (!RETRYABLE_STATES.has(row.state)) fail(`${store.publishStateMessage(row)}，不能重试`);
     const unconfirmed = store.resultUnconfirmed(row);
     if (unconfirmed && (!again || retryReady.get(publishId) !== row.updated_at)) {
       if (!checking.has(publishId)) {
@@ -1613,7 +1613,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.release": ({ publishId }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
-      if (row.state !== "published_limited") fail(`只有 published_limited 可以放行，当前是 ${row.state}`);
+      if (row.state !== "published_limited") fail(`${store.publishStateMessage(row)}，只有待放行的私享稿可以放行公开`);
       transitionPublish(publishId, "published", { reason: "released_by_operator", patch: { visibility: "public" } });
       open().prepare("UPDATE followup SET state='waived', done_at=? WHERE publish_id=? AND kind='set_visibility_public' AND state='open'").run(Date.now(), publishId);
       return { publishId, state: "published", note: "本地状态已放行；平台侧可见性核实待 followup 核实器" };
@@ -1622,14 +1622,18 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.confirm": ({ publishId, url }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
-      if (!["notify_pending", "draft_pending"].includes(row.state)) fail(`当前状态 ${row.state} 不需要确认`);
+      if (["published", "published_limited"].includes(row.state)) {
+        publishLink(url);
+        return { publishId, state: row.state, already: true, message: "这条已经确认发出过了" };
+      }
+      if (!["notify_pending", "draft_pending"].includes(row.state)) fail(`${store.publishStateMessage(row)}，不需要确认发出`);
       return recordConfirmed(row, { url: publishLink(url) });
     },
 
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。
     "publish.approve": ({ cutId = null, publishId = null, when = "scheduled" }) => {
       const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when }, preflightDraft));
-      checkLoginOnConfirm(result);
+      if (!result.already) checkLoginOnConfirm(result);
       return result;
     },
 
@@ -1673,7 +1677,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!target.length) fail(publishId ? `没有这条发布：${publishId}` : "没有已发布的作品可以采集");
 
       const targets = target.map((r) => {
-        if (!["published", "published_limited"].includes(r.state)) fail(`这条发布还没成功（${r.state}），没有指标可采`);
+        if (!["published", "published_limited"].includes(r.state)) fail(`${store.publishStateMessage(r)}，没有指标可采`);
         return { publishId: r.id, runId: queueCollect(r.id, r.account_id) };
       });
       return { queued: targets.length, targets };

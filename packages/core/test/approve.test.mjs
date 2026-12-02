@@ -5,7 +5,7 @@
 // 状态的平台稿时，publish 处理器（白名单）不调用适配器，并留下 publish.not_runnable 事件。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -156,12 +156,15 @@ test("ACC-v2-confirm-02：按成片确认，小红书和其他平台稿一起进
     assert.equal(run.state, "queued");
     assert.equal(run.run_after, store.getPublish(f.pub[p]).scheduled_at, "按建议时间发");
   }
-  assert.throws(() => h["publish.approve"]({ cutId: f.cutId }), /没有等确认的平台稿/);
+  const repeat = h["publish.approve"]({ cutId: f.cutId });
+  assert.equal(repeat.already, true);
+  assert.equal(repeat.message, "这支已经确认过了");
+  assert.deepEqual(repeat.approved, []);
+  for (const p of PLATFORMS) assert.equal(runsOf(f.pub[p]).length, 1);
 
   assert.throws(() => h["publish.approve"]({}), /二选一/);
   assert.throws(() => h["publish.approve"]({ cutId: f.cutId, publishId: f.pub.tiktok }), /二选一/);
   assert.throws(() => h["publish.approve"]({ cutId: "cut_nope" }), /没有这支成片/);
-  assert.throws(() => h["publish.approve"]({ publishId: f.pub.tiktok }), /不在等确认/, "已确认的不能再确认");
 });
 
 test("ACC-v2-confirm-02：被移除账号的平台稿不会被确认进队列", () => {
@@ -185,6 +188,19 @@ test("ACC-v2-confirm-03：小红书单条确认仍可按建议时间排队", () 
   assert.equal(stateOf(f.pub.xiaohongshu), "queued");
   assert.equal(runsOf(f.pub.xiaohongshu)[0].run_after, at);
   assert.equal(stateOf(f.pub.tiktok), "pending_confirm", "逐条确认只动这一条");
+});
+
+test("ACC-words-03 重复确认同一条稿，只回报已确认", () => {
+  const f = fixture();
+  const publishId = f.pub.xiaohongshu;
+  const first = h["publish.approve"]({ publishId });
+  const runs = runsOf(publishId);
+  const repeated = h["publish.approve"]({ publishId });
+  assert.equal(repeated.already, true);
+  assert.equal(repeated.message, "这条已经确认过了");
+  assert.equal(repeated.approved[0].scheduledAt, first.approved[0].scheduledAt);
+  assert.deepEqual(runsOf(publishId), runs);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").get(publishId).n, 1);
 });
 
 test("ACC-v2-confirm-03：小红书「现在发」——确认并把时间改成现在，立刻可领", async () => {
@@ -211,8 +227,16 @@ test("ACC-v2-confirm-03：小红书「我自己发」——不进队列，转等
   assert.equal(callsFor(f.pub.xiaohongshu), 0);
 
   // 现有 publish.confirm：确认已在 App 里发完 → published，并排采集。
-  assert.equal(h["publish.confirm"]({ publishId: f.pub.xiaohongshu }).state, "published");
-  assert.ok(db().prepare("SELECT 1 FROM run WHERE kind='collect' AND target_id=?").get(f.pub.xiaohongshu));
+  const publishId = f.pub.xiaohongshu;
+  assert.equal(h["publish.confirm"]({ publishId, url: "https://stub.test/first" }).state, "published");
+  const collectRuns = () => db().prepare("SELECT id FROM run WHERE kind='collect' AND target_id=?").all(publishId);
+  const collect = collectRuns();
+  assert.equal(collect.length, 1);
+  assert.deepEqual(h["publish.confirm"]({ publishId, url: "https://stub.test/repeat" }), {
+    publishId, state: "published", already: true, message: "这条已经确认发出过了",
+  });
+  assert.equal(store.getPublish(publishId).external_url, "https://stub.test/first");
+  assert.deepEqual(collectRuns(), collect);
   // publish.confirm 不能当成「确认发布」用在待确认的平台稿上。
   assert.throws(() => h["publish.confirm"]({ publishId: f.pub.tiktok }), /不需要确认/);
   assert.equal(stateOf(f.pub.tiktok), "pending_confirm");
@@ -226,7 +250,10 @@ test("ACC-v2-confirm-03：这支先不发——整支跳过（含小红书）；
     assert.equal(stateOf(f.pub[p]), "skipped");
     assert.equal(runsOf(f.pub[p]).length, 0);
   }
-  assert.equal(h["publish.skip"]({ cutId: f.cutId }).already, true, "重复点是幂等的");
+  const skippedAgain = h["publish.skip"]({ cutId: f.cutId });
+  assert.equal(skippedAgain.already, true);
+  assert.equal(skippedAgain.message, "这支已经先不发了");
+  assert.deepEqual(skippedAgain.skipped, []);
   assert.equal(store.showWork(f.work.id).status.key, "skipped", "作品状态：先不发（不算等确认）");
   await runner().tick();
   assert.equal(PLATFORMS.reduce((n, p) => n + callsFor(f.pub[p]), 0), 0);
@@ -236,6 +263,13 @@ test("ACC-v2-confirm-03：这支先不发——整支跳过（含小红书）；
   assert.deepEqual(again.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok", "xiaohongshu"]);
   assert.equal(stateOf(f.pub.xiaohongshu), "queued");
   assert.throws(() => h["publish.skip"]({ cutId: f.cutId }), /没有等确认的平台稿可以跳过/);
+});
+
+test("ACC-words-03 用户错误文案不插入平台稿状态码", () => {
+  for (const file of ["store.mjs", "handlers.mjs"]) {
+    const source = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\b(?:fail|coded)\([^\n]*\$\{(?:row|r)\.state\}/u, file);
+  }
 });
 
 // ---------------------------------------------------------------- ACC-v2-confirm-04（前半）
