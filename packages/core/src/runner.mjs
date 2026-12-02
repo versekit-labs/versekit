@@ -26,6 +26,7 @@ export function createRunner({
   maxAttempts = MAX_ATTEMPTS,
   // 出口位置变了的账号（#310）：它们的发布留在队列里不领取，位置处理完再发；不烧重试次数，也不丢。
   heldLanes = pausedAccountIds,
+  canClaimPublish = () => true,
   onRunFailed = null,
   log = () => {},
 } = {}) {
@@ -70,6 +71,7 @@ export function createRunner({
            SELECT r.id FROM run r
            WHERE r.state='queued'
              AND (r.run_after IS NULL OR r.run_after <= ?)
+             AND (r.kind <> 'publish' OR ?)
              AND (r.lane IS NULL OR r.lane NOT IN (SELECT lane FROM run WHERE state='running' AND lane IS NOT NULL))
              AND NOT (r.kind='publish' AND r.lane IN (SELECT value FROM json_each(?)))
            ORDER BY r.priority ASC, r.created_at ASC
@@ -77,7 +79,7 @@ export function createRunner({
            AND state='queued'
          RETURNING *`,
       )
-      .get(now() + leaseMs, now(), now(), held);
+      .get(now() + leaseMs, now(), now(), Number(canClaimPublish()), held);
   }
 
   function beat(runId) {

@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { fakeRelease } from "./install-fixtures.mjs";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-update-"));
@@ -17,6 +18,7 @@ const store = await import("../src/store.mjs");
 const updates = await import("../src/update.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand } = await import("../src/commands.mjs");
+const { createRunner, queuePublish } = await import("../src/runner.mjs");
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
@@ -58,9 +60,9 @@ after(() => {
 
 const cur = (commit, version = CURRENT) => ({ version, commit, short: updates.shortCommit(commit) });
 const setState = (id, state) => core.open().prepare("UPDATE publish SET state=? WHERE id=?").run(state, id);
-function pub(state, scheduledAt = null) {
+function pub(state, scheduledAt = null, account = {}) {
   const g = store.addGroup({ name: `组 ${Math.random()}` });
-  const a = store.addAccount({ platform: "bilibili", handle: `@u${Math.random()}`, groupId: g.id });
+  const a = store.addAccount({ platform: "bilibili", handle: `@u${Math.random()}`, groupId: g.id, ...account });
   const w = store.createWork({ title: "作品", assetPath: "/tmp/a.mp4" });
   const p = store.createPublish({ workId: w.id, accountId: a.id, scheduledAt });
   setState(p.id, state);
@@ -255,6 +257,16 @@ test("ACC-update-03 定时检查：不空闲就推迟不打断；空闲才更新
   assert.ok(logs.some((l) => /不空闲.*登录窗口.*推迟到下一次检查/.test(l)), logs.join("\n"));
   assert.ok(updates.readState().last_check_at, "照样记下检查时间");
 
+  const soon = pub("queued", Date.now() + 10 * 60e3);
+  await run();
+  assert.match(logs.at(-1), /15 分钟内.*推迟/);
+  setState(soon, "canceled");
+  const publishing = pub("auto_running");
+  await run();
+  assert.match(logs.at(-1), /正在发布.*推迟/);
+  assert.equal(applied.length, 0);
+  setState(publishing, "published");
+
   // 2) 空闲：更新，目标是最新正式版本
   await run({ waitForApply: true });
   assert.deepEqual(applied, [{ latest: B }]);
@@ -320,18 +332,98 @@ test("ACC-update-05 状态里有上次更新（最多 5 条标题）与上次失
   core.emit({ type: "update.failed", severity: "warn", payload: { message: "x" } });
 });
 
-test("红线：手动更新也不打断正在发的发布和登录；--now 才强制；没有 updater 的进程不能自己更新", async () => {
+test("ACC-update-08 手动更新忽略登录会话和 15 分钟内的排期，已安装才可更新", async () => {
   clearPublishes();
-  pub("auto_running");
   const calls = [];
+  const soon = pub("queued", Date.now() + 10 * 60e3);
+  const { account_id: accountId } = store.getPublish(soon);
+  store.setAccountState(accountId, "expired");
+  const sessions = new Map([[accountId, { activityAt: Date.now() }]]);
+  const loginsOpen = updates.countActiveLogins(sessions, store.getAccount);
+  assert.equal(loginsOpen, 1);
+  assert.deepEqual(updates.idleState({ loginsOpen }).reasons, ["有 1 个登录窗口开着", "接下来 15 分钟内有 1 条要发"]);
   const h = createCoreHandlers({ updater: { apply: async (a) => (calls.push(a), { started: true }) } });
-  await assert.rejects(() => h.update({}), /现在不适合更新：有 1 条正在发布/);
-  assert.equal(calls.length, 0);
-  assert.deepEqual(await h.update({ now: true }), { started: true });
-  clearPublishes();
-
-  const withLogin = createCoreHandlers({ updater: { apply: async () => ({ started: true }) }, loginsOpen: () => 1 });
-  await assert.rejects(() => withLogin.update({}), /登录窗口/);
-  assert.deepEqual(await h.update({}), { started: true }, "空闲时直接更新");
+  assert.deepEqual(await h.update({}), { started: true });
+  assert.deepEqual(calls, [{ now: false }]);
   await assert.rejects(() => createCoreHandlers({}).update({}), /不能自己更新/);
+  clearPublishes();
+});
+
+test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新", { timeout: 2000 }, async (t) => {
+  clearPublishes();
+  t.after(() => core.open().exec("DELETE FROM run; DELETE FROM publish"));
+  const first = pub("auto_running", null, { platform: "douyin", displayName: "演示账号" });
+  const second = pub("draft_running");
+  core.open().prepare("UPDATE publish SET updated_at=0 WHERE id=?").run(first);
+  const queued = pub("queued");
+  const job = queuePublish(store.getPublish(queued));
+  const launched = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const h = createCoreHandlers({ updater: {
+    pollMs: 5,
+    apply: ({ now }) => { launched.resolve(now); return { started: true, finished: finished.promise }; },
+  } });
+  const runner = createRunner({ canClaimPublish: h.canClaimPublish });
+  const waiting = await h.update({});
+  assert.equal(waiting.queued, true);
+  assert.equal(waiting.message, "等抖音「演示账号」这条发完就更新");
+  assert.deepEqual((await h.update({})), waiting, "重复请求沿用原来的等待截止时间");
+  assert.deepEqual(h["update.status"]().waiting, waiting);
+  assert.equal(runner.claim(), undefined);
+  assert.equal(core.open().prepare("SELECT state FROM run WHERE target_id=?").get(queued).state, "queued");
+  const collect = core.enqueue({ kind: "collect", targetType: "publish", targetId: first });
+  assert.equal(runner.claim().id, collect, "排队更新只暂停新的发布");
+  setState(first, "published");
+  await wait(15);
+  assert.equal(h["update.status"]().waiting.queued, true);
+  assert.equal(runner.claim(), undefined);
+  setState(second, "failed");
+  assert.equal(await launched.promise, false);
+  assert.equal(h["update.status"]().inProgress, true);
+  assert.equal(runner.claim(), undefined);
+  finished.resolve(); // 模拟安装器发现已经是最新版本，服务无需重启
+  await wait(0);
+  assert.equal(runner.claim().id, job);
+});
+
+test("ACC-update-09 领取中的发布也要等；30 分钟到期照常更新，--now 不等", { timeout: 2000 }, async (t) => {
+  clearPublishes();
+  t.after(() => core.open().exec("DELETE FROM run; DELETE FROM publish"));
+  const publish = pub("queued");
+  queuePublish(store.getPublish(publish));
+  assert.equal(createRunner().claim().target_id, publish);
+  let clock = Date.now();
+  const launched = Promise.withResolvers();
+  const h = createCoreHandlers({ updater: { now: () => clock, pollMs: 5, apply: (args) => { launched.resolve(args); return { started: true }; } } });
+  const queued = await h.update({});
+  assert.equal(queued.waitUntil - clock, 30 * 60e3);
+  clock = queued.waitUntil;
+  assert.deepEqual(await launched.promise, { now: false });
+  assert.equal(store.getPublish(publish).state, "queued");
+
+  const forced = [];
+  const forceHandlers = createCoreHandlers({ updater: { apply: (args) => { forced.push(args); return { started: true }; } } });
+  assert.equal((await forceHandlers.update({})).queued, true);
+  assert.deepEqual(await forceHandlers.update({ now: true }), { started: true });
+  assert.deepEqual(forced, [{ now: true }]);
+});
+
+test("ACC-update-10 登录会话按最近打开或轮询计数，账号变正常马上移出", () => {
+  const account = { state: "expired" };
+  const getAccount = () => account;
+  const opened = Date.now();
+  const session = { activityAt: opened, wasOk: false, lastOkAt: null };
+  const sessions = new Map([["account", session]]);
+  const active = (now) => updates.countActiveLogins(sessions, getAccount, now);
+  assert.equal(updates.LOGIN_STALE_MS, 5 * 60e3);
+  assert.equal(active(opened), 1);
+  account.state = "ok";
+  assert.equal(active(opened + 500), 0);
+  account.state = "expired";
+  assert.equal(active(opened + 6 * 60e3), 0);
+  for (let elapsed = 30e3; elapsed <= 20 * 60e3; elapsed += 30e3) {
+    assert.equal(active(opened + elapsed), 1);
+    session.activityAt = opened + elapsed;
+  }
+  assert.equal(active(opened + 20 * 60e3), 1);
 });

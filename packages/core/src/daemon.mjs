@@ -867,6 +867,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   const runner = createRunner({
     handlers,
     log,
+    canClaimPublish: handlers.canClaimPublish,
     // When the queue gives up on a publish, the row has to end somewhere a person can see.
     onRunFailed: (run, err) => {
       if (run.kind === "publish") applyTerminalFailure(run.target_id, err);

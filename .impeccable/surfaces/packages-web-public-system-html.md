@@ -17,3 +17,11 @@ related_targets: ["packages/web/public/panel.js","packages/web/public/app.css"]
 - **明确不做**：不预选任何隐私级别；不在代码里写死隐私选项（只来自 creator_info）；不加水印；不做数据采集；不改浏览器自动化后端；不改 API 形状。
 - **数据从哪来**：`/api/accounts`（头像、昵称）、`/api/accounts/:id/connect`、`/api/accounts/:id/creator`（creator_info）、`/api/publishes/:id/edit`、`/api/publishes/:id/now`、`/api/works/:id`（轮询状态）。对应命令：`hifabu account connect` / `hifabu account creator` / `hifabu publish edit` / `hifabu publish now`。
 - **Finish**：`npm run ci` 全绿；用本地 mock 的 TikTok 服务端把审核视频四段走一遍并截图（`docs/screenshots/issue-173/`）；不碰真实账号。
+
+## 发布机更新（#648）
+
+- **为谁、解决什么**：在系统页设备分段管理发布机的创作者。点「现在更新」后，这一行说明程序准备什么时候重启。
+- **对象与状态**：一次更新对应发布机的这一行。可更新 → 更新已排上（行下显示「等<平台>「<账号名>」这条发完就更新」）→ 正在更新 → 显示版本或失败原因。等待期间继续显示当前版本。
+- **成功标准**：登录窗口和接近的排期不耽误手动更新。正在发的都结束后自动更新，等待上限为 30 分钟。刷新系统页后仍能看见排上的更新。
+- **明确不做**：网页强制重启按钮、登录窗口提示、更新完成后的重新登录提示。
+- **数据来源**：`POST /api/update` 接收更新请求，`GET /api/update` 提供等待状态、当前版本和更新结果。设备在线状态由 `machine.status` 提供。

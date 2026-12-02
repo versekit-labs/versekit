@@ -605,6 +605,7 @@
     if (updateAvailable(u) && u.lastCheck.notes) return { version: u.lastCheck.latestVersion, text: u.lastCheck.notes };
     return u?.notes ? { version: u.version, text: u.notes } : null;
   };
+  const updateBusy = () => Boolean(ui.upd || ui.update?.waiting || ui.update?.inProgress);
 
   /** 中转：连接状态、上次拉取、正在下载的投递和进度。没配中转就不画。 */
   function relayRows() {
@@ -623,7 +624,7 @@
     const u = ui.update;
     if (!u) return '<span class="sub">读不到版本</span>';
     const ver = `<span class="mono">${esc(u.display ?? `${u.version}+${u.short ?? "未知提交"}`)}</span>`;
-    if (ui.upd) return `${ver}<div class="sub">服务会短暂重启，几十秒后回来</div>`;
+    if (updateBusy()) return ui.update.waiting ? ver : `${ver}<div class="sub">服务会短暂重启，几十秒后回来</div>`;
     const behind = updateAvailable(u);
     const state = behind ? `<span class="sub">${esc(u.lastCheck.message || "有新版本")}</span>`
       : releaseCheck(u) ? '<span class="sub">已是最新</span>'
@@ -711,14 +712,15 @@
     const m = ui.machine;
     const u = ui.update;
     const online = m?.online;
-    const status = ui.upd ? '<span class="st">正在更新…</span>'
+    const status = u?.waiting ? '<span class="st sched">更新已排上</span>'
+      : updateBusy() ? '<span class="st">正在更新…</span>'
       : !m ? '<span class="st bad">读不到</span>'
       : online ? `<span class="st done">在线</span><div class="sub">${esc(ago(m.heartbeatAgeMs ?? 0))}还连着</div>`
       : `<span class="st bad">不在线</span><div class="sub">${m.heartbeatAgeMs == null ? "还没有收到心跳" : `${esc(ago(m.heartbeatAgeMs))}有心跳`}</div>`;
     const accountsN = (VK.snapshot()?.accounts ?? []).length;
     const behind = updateAvailable(u);
     let act = "";
-    if (!ui.upd && u) {
+    if (!updateBusy() && u) {
       const dis = !online ? ` disabled title="${esc(machineName())}不在线，上线后才能更新"` : "";
       act = `<span class="acts">${B("data-updnow", "现在更新", behind ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}`;
     }
@@ -726,11 +728,13 @@
     const notes = ui.notesOpen && release
       ? subRow(6, `<div class="how"><b>${esc(release.version)} · 更新内容</b><div class="release-notes">${esc(release.text)}</div></div>`)
       : "";
-    const updMsg = ui.upd ? subRow(6, `<p role="status">正在更新到最新版本，更新时${esc(machineName())}的服务会短暂重启；失败会自动回到现在的版本。</p>`, "wait")
+    const updMsg = u?.waiting ? subRow(6, `<p role="status">${esc(u.waiting.message)}</p>`)
+      : updateBusy() ? subRow(6, `<p role="status">正在更新到最新版本，更新时${esc(machineName())}的服务会短暂重启；失败会自动回到现在的版本。</p>`, "wait")
       : ui.updNote ? subRow(6, `<p role="status">${esc(ui.updNote)}</p><span class="acts">${B("data-updnoteok", "知道了", "link")}</span>`, "bad") : "";
     const failure = updFailure();
     const failed = failure ? subRow(6, `<p><b>自动更新</b> <span class="sub">${esc(whenText(failure.at))}</span><br><span class="st bad">没更新成功，已回到原版本</span> ${esc(failure.message)}</p>`, "bad") : "";
-    const sub = failed + (ipRow() || updMsg || notes);
+    const ip = ipRow();
+    const sub = failed + ip + updMsg + (ip || updMsg ? "" : notes);
     return `<tr${sub ? ' class="has-sub"' : ""}><td><b class="nm">${esc(machineName())}</b><span class="sub">发布机</span></td>` +
       `<td>${status}${relayRows()}</td><td>${egressCell(online)}</td><td>${accountsN ? `${accountsN} 个` : '<span class="sub">没有</span>'}</td><td>${versionCell()}</td><td class="n">${act}</td></tr>${sub}`;
   }
@@ -1240,32 +1244,58 @@
   }
 
   // ── 现在更新 / 自动更新 ──────────────────────────────────────────────────
-  /** 点了之后这一行显示「正在更新…」；服务会重启，所以轮询时读不到是正常的，回来后看版本变没变。 */
   async function updateNow() {
     const u = ui.update;
     ui.updNote = "";
     ui.upd = { from: u?.commit ?? u?.display ?? null, since: Date.now() };
     draw();
     try {
-      await post("/api/update", {});
+      const result = await post("/api/update", {});
+      if (result.queued) ui.update = { ...u, waiting: result };
     } catch (err) {
       ui.upd = null; ui.updNote = err.message; return draw();
     }
-    let ticks = 0, reads = 0;
-    const timer = setInterval(async () => {
-      ticks++;
+    draw();
+    watchUpdate();
+  }
+
+  /** 等待时继续跟踪同一次更新。重启期间接口短暂断开，回来后再看结果。 */
+  function watchUpdate() {
+    let reads = 0;
+    let deadline = (ui.update?.waiting?.waitUntil ?? Date.now()) + 270e3;
+    const delay = POLL_MS * 1.5;
+    const done = (note = "") => {
+      ui.upd = null; ui.updNote = note;
+      draw();
+      void refresh().catch(() => {});
+    };
+    async function tick() {
       let s = null;
-      try { s = await VK.request("/api/update"); reads++; } catch { /* 服务正在重启 */ }
-      const done = (fn) => { clearInterval(timer); ui.upd = null; fn?.(); refresh(); };
+      try { s = await VK.request("/api/update"); } catch { /* 服务正在重启 */ }
       if (s) {
-        const changed = (s.commit ?? s.display) !== ui.upd?.from;
-        if (changed) return done(() => toast(`已更新到 ${s.display}`));
-        if (s.lastFailure && s.lastFailure.at >= (ui.upd?.since ?? 0)) return done(() => toast(s.lastFailure.message));
-        if (s.lastCheckError && s.lastCheckError.at >= (ui.upd?.since ?? 0)) return done();
-        if (!s.inProgress && reads >= 4) return done(() => { ui.updNote = "没有更新：已经是最新版本，或者现在不能更新。"; });
+        const changed = (s.commit ?? s.display) !== ui.upd.from;
+        const since = ui.upd.since;
+        const phaseChanged = ui.update?.waiting?.message !== s.waiting?.message;
+        ui.update = s;
+        if (changed) { toast(`已更新到 ${s.display}`); return done(); }
+        if (!s.waiting && !s.inProgress) {
+          if (s.lastManualResult?.at >= since) {
+            const { result } = s.lastManualResult;
+            if (result.ok) { toast(result.message); return done(); }
+            return done(s.lastFailure?.at >= since ? "" : result.error?.message ?? result.message);
+          }
+          if (s.lastFailure?.at >= since) return done();
+          if (s.lastCheckError?.at >= since) return done(s.lastCheckError.message);
+        }
+        if (s.waiting) deadline = s.waiting.waitUntil + 270e3;
+        reads = s.waiting || s.inProgress ? 0 : reads + 1;
+        if (reads >= 4) return done("没收到更新结果，过一会儿在这一行查看版本。");
+        if (phaseChanged) draw();
       }
-      if (ticks > Math.round(270e3 / (POLL_MS * 1.5))) done(() => { ui.updNote = "更新还没完成，过一会儿回来看版本有没有变。"; });
-    }, POLL_MS * 1.5);
+      if (Date.now() > deadline) return done("更新还没完成，过一会儿回来看版本有没有变。");
+      setTimeout(tick, delay);
+    }
+    setTimeout(tick, delay);
   }
 
   // ── 事件 ────────────────────────────────────────────────────────────────
@@ -1485,6 +1515,10 @@
   VK.ready()
     .then(load)
     .then(() => {
+      if (ui.update?.waiting || ui.update?.inProgress) {
+        ui.upd = { from: ui.update.commit ?? ui.update.display, since: Date.now() };
+        watchUpdate();
+      }
       draw();
       void cloudTick();
       const params = new URLSearchParams(location.search);

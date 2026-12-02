@@ -189,13 +189,13 @@ test("断开中转：清掉地址和令牌，没连过就说人话；已经入�
   assert.deepEqual(leaks(r.message), []);
 });
 
-test("现在更新：HTTP 上 update 不带参数就是更新；空闲检查在先，不空闲时说人话原因", async () => {
+test("现在更新：HTTP 上 update 不带参数就是手动更新，返回给页面的文案不含命令", async () => {
   let applied = 0;
-  const h = createCoreHandlers({ adapters: [], log: () => {}, updater: { apply: async () => { applied++; return { started: true, message: "已开始更新" }; } }, loginsOpen: () => 0 });
-  assert.equal((await h.update({})).started, true);
+  const h = createCoreHandlers({ updater: { apply: async () => { applied++; return { started: true, message: "已开始更新" }; } } });
+  const result = await h.update({});
+  assert.equal(result.started, true);
+  assert.deepEqual(leaks(result.message), []);
   assert.equal(applied, 1);
-  const busy = createCoreHandlers({ adapters: [], log: () => {}, updater: { apply: async () => ({ started: true }) }, loginsOpen: () => 2 });
-  await assert.rejects(busy.update({}), (e) => /现在不适合更新：有 2 个登录窗口开着/.test(e.message) && leaks(e.message).length === 0);
   const none = createCoreHandlers({ adapters: [], log: () => {} });
   await assert.rejects(none.update({}), (e) => leaks(e.message).length === 0);
 });
