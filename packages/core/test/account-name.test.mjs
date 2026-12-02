@@ -118,10 +118,38 @@ test("账号名规则只在 core：网页不再另加「不许同组名 / 不许
 const missing = driver.browserReady();
 const skipBrowser = missing ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
 
+test("ACC-acctname-06：系统页在两个账号组里都显示小红书账号名「主号」", { skip: skipBrowser, timeout: 60e3 }, async () => {
+  const handlers = createCoreHandlers({ offline: true });
+  const daemon = await startDaemon({ handlers, offline: true, port: 0, socketPath: join(HOME, "names.sock") });
+  const base = `http://127.0.0.1:${daemon.port}`;
+  let tab = null;
+  try {
+    for (const name of ["系统页 A 组", "系统页 B 组"]) {
+      const group = handlers["group.add"]({ name });
+      const { id } = handlers["account.add"]({ platform: "xiaohongshu", group: group.id, name: "主号" });
+      const { handle } = store.getAccount(id);
+      handlers["group.use"]({ group: group.id });
+      const url = `${base}/system?group=${group.id}`;
+      if (tab) await tab.goto(url);
+      else tab = await driver.openAccount({ accountId: `acc-display-${process.pid}`, url, headless: true });
+
+      const cell = `document.querySelector('tr[data-acc="${id}"] .acct')`;
+      await tab.waitFor(cell, [], { timeout: 15e3, what: name });
+      const shown = await tab.eval(`${cell}.innerText`);
+      assert.match(shown, /主号/);
+      assert.ok(!shown.includes(handle));
+    }
+  } finally {
+    await tab?.close?.().catch(() => {});
+    await daemon.close();
+  }
+});
+
 test("系统页（真浏览器）：组字中的回车不提交；改名就地保存、不刷新页面", { skip: skipBrowser, timeout: 90e3 }, async () => {
-  const g = store.addGroup({ name: "AssureLane" });
+  const groupName = "AssureLane Browser";
+  const g = store.addGroup({ name: groupName });
   store.useGroup(g.id);
-  const keep = h["account.add"]({ platform: "bilibili", name: "AssureLane", group: g.id });
+  const keep = h["account.add"]({ platform: "bilibili", name: groupName, group: g.id });
   store.recordHeartbeat();
   const adapters = ["xiaohongshu", "douyin", "bilibili"].map((platform) => ({ platform, adapter: { ready: () => null } }));
   const seen = [];
@@ -142,7 +170,7 @@ test("系统页（真浏览器）：组字中的回车不提交；改名就地�
 
     // 组字中的回车（isComposing、以及 keyCode 229 两种）：不提交。
     await tab.eval(`(() => { const s = document.getElementById("add-platform"); s.value = "douyin"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
-    await typeInto("add-name", "AssureLane");
+    await typeInto("add-name", groupName);
     await press("add-name", { isComposing: true });
     await press("add-name", { keyCode: 229 });
     await new Promise((r) => setTimeout(r, 400));
@@ -153,7 +181,7 @@ test("系统页（真浏览器）：组字中的回车不提交；改名就地�
     await tab.waitFor(`true`, [], { timeout: 100 });
     for (let i = 0; i < 40 && !seen.length; i++) await new Promise((r) => setTimeout(r, 150));
     assert.equal(seen.length, 1, "正常回车提交了一次");
-    assert.equal(seen[0].name, "AssureLane");
+    assert.equal(seen[0].name, groupName);
 
     // 改名：就地编辑；组字回车不保存，正常回车保存，页面没刷新。
     await tab.waitFor(`document.querySelector('tr[data-acc="${keep.id}"] [data-accrename]')`, [], { timeout: 15e3, what: "改名按钮" });
@@ -162,7 +190,7 @@ test("系统页（真浏览器）：组字中的回车不提交；改名就地�
     await typeInto("acc-rename-input", "主号");
     await press("acc-rename-input", { isComposing: true });
     await new Promise((r) => setTimeout(r, 400));
-    assert.equal(core.open().prepare("SELECT display_name FROM account WHERE id = ?").get(keep.id).display_name, "AssureLane", "组字回车没有保存改名");
+    assert.equal(core.open().prepare("SELECT display_name FROM account WHERE id = ?").get(keep.id).display_name, groupName, "组字回车没有保存改名");
     await press("acc-rename-input", {});
     await tab.waitFor(`/主号/.test(document.querySelector('tr[data-acc="${keep.id}"]')?.innerText ?? "")`, [], { timeout: 15e3, what: "新名字显示" });
     assert.equal(await tab.eval(`window.__marker`), "same-document", "没有刷新页面");

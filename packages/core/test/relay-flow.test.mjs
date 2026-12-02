@@ -1627,3 +1627,18 @@ test("ACC-acctname-01/02：授权后的账号组快照和交付回报使用人�
   assert.deepEqual(summary.rejected.map(identity), [{ ...renamed, accountId: rejected.id }]);
   assert.doesNotMatch(summary.message, /\bAI\b/);
 });
+
+test("ACC-acctname-06：交付回报为不同组的同名小红书账号各报「主号」", async () => {
+  for (const letter of ["A", "B"]) {
+    as(PUBLISHER);
+    const group = store.addGroup({ name: `同名回报 ${letter} 组` });
+    const { id } = publisher["account.add"]({ platform: "xiaohongshu", name: "主号", group: group.id });
+    const { handle } = store.getAccount(id);
+
+    const receipt = await deliver(multiCutDelivery(`test/shared-account-${letter}`, group.name, ["平台稿"]));
+    assert.deepEqual(receipt.summary.drafts.map(({ account, accountId }) => ({ account, accountId })), [{ account: "主号", accountId: id }]);
+    const output = formatDelivery(receipt).join("\n");
+    assert.match(output, /小红书 主号/);
+    assert.ok(!output.includes(handle));
+  }
+});
