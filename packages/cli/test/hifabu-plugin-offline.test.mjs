@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ const plugin = join(root, "plugins/hifabu");
 const maker = join(plugin, "bin/hifabu");
 const refs = join("skills", "handoff", "references");
 const version = JSON.parse(readFileSync(join(plugin, ".claude-plugin/plugin.json"))).version;
-const canUseClaude = spawnSync("claude", ["--version"], { stdio: "ignore" }).status === 0;
+const realClaude = spawnSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).stdout?.trim();
 const exec = promisify(execFile);
 
 function temp(t) {
@@ -294,7 +294,7 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
 });
 
 test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
-  skip: !canUseClaude, timeout: 180_000,
+  skip: process.env.GITHUB_ACTIONS === "true" || !realClaude, timeout: 180_000,
 }, async (t) => {
   const dir = temp(t);
   const project = join(dir, "project");
@@ -304,8 +304,25 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   mkdirSync(join(market, ".claude-plugin"), { recursive: true });
   mkdirSync(marketPlugin);
   mkdirSync(join(project, ".hifabu"), { recursive: true });
-  execFileSync(process.execPath, [join(root, "deploy/hifabu/publish-plugin.mjs"), "--dry-run", "--output-dir", output]);
-  execFileSync("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", marketPlugin]);
+  const bin = join(dir, "bin");
+  const updateLog = join(dir, "updates-run");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "claude"), `#!/bin/sh
+case "$*" in
+  'plugin marketplace update hifabu'|'plugin update hifabu@hifabu') printf '%s\\n' "$*" >> ${quote(updateLog)};;
+  *) exec ${quote(realClaude)} "$@";;
+esac
+`, { mode: 0o700 });
+  const fixtureEnv = {
+    PATH: [bin, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter),
+    SHELL: "/bin/bash",
+    TMPDIR: dir,
+  };
+  // A dry run can build the archive without querying the release tag on origin.
+  await exec(process.execPath, [join(root, "deploy/hifabu/publish-plugin.mjs"), "--dry-run", "--output-dir", output], {
+    env: { ...fixtureEnv, HOME: dir, GIT_ALLOW_PROTOCOL: "" },
+  });
+  execFileSync("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", marketPlugin], { env: fixtureEnv });
   writeFileSync(join(market, ".claude-plugin/marketplace.json"), pretty({
     name: "hifabu", owner: { name: "Hifabu" }, plugins: [{ name: "hifabu", source: "./hifabu" }],
   }));
@@ -316,7 +333,7 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     const home = join(dir, name);
     const config = join(home, ".claude");
     mkdirSync(home);
-    const env = isolatedClaudeEnv(process.env, home, config, model.origin);
+    const env = isolatedClaudeEnv(fixtureEnv, home, config, model.origin);
     const { ANTHROPIC_API_KEY: _unused, ...adminEnv } = env;
     const run = (...args) => execFileSync("claude", ["plugin", ...args], { cwd: project, env: adminEnv, encoding: "utf8", timeout: 10_000 });
     const added = run("marketplace", "add", market);
@@ -336,7 +353,12 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   const transport = await localFixture(dir, { dataDir: data, maker: join(installedRoot, "bin/hifabu") });
   t.after(() => transport.close());
   const keychain = transport.useFakeKeychain();
-  Object.assign(main.env, keychain.env);
+  const { PATH: keychainPath, ...keychainEnv } = keychain.env;
+  // The Keychain fixture prepends its stub directory to the caller's PATH.
+  const [keychainBin] = keychainPath.split(delimiter, 1);
+  Object.assign(main.env, keychainEnv, {
+    PATH: [join(installedRoot, "bin"), keychainBin, fixtureEnv.PATH].join(delimiter),
+  });
   transport.groupSnapshot = { device: { id: "local-publisher", name: "测试发布机" }, reportedAt: Date.now(),
     groups: [{ name: "常用组", accounts: [{ platform: "bilibili", name: "Fixture A" }] },
       { name: "短片组", accounts: [{ platform: "douyin", name: "Fixture B" }] }] };
@@ -545,17 +567,6 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   }
   t.diagnostic("ACC-plugin-flow-02/04: remembered group needs zero answers when unavailable, unknown group needs one answer, resumed multi-cut delivery preserves routes.");
 
-  const updateLog = join(dir, "updates-run");
-  const realClaude = execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim();
-  const updateBin = join(dir, "update-bin");
-  mkdirSync(updateBin);
-  writeFileSync(join(updateBin, "claude"), `#!/bin/sh
-case "$*" in
-  'plugin marketplace update hifabu'|'plugin update hifabu@hifabu') printf '%s\\n' "$*" >> ${quote(updateLog)};;
-  *) exec ${quote(realClaude)} "$@";;
-esac
-`, { mode: 0o700 });
-  main.env.PATH = updateBin + ":" + main.env.PATH;
   const updateMarket = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
     .end(pretty({ name: "hifabu", plugins: [{ name: "hifabu", version: "99.0.0" }] })));
   updateMarket.listen(0, "127.0.0.1");
@@ -584,6 +595,6 @@ esac
   assert.equal(transport.credentialPresentAtRevoke, true);
   assert.equal(existsSync(transport.credentialPath), false);
   assert.equal(keychain.exists(), false);
-  assert.equal((await transport.run("cloud", "status")).state, "logged_out");
+  assert.equal((await fromPlugin("cloud", "status")).state, "logged_out");
   t.diagnostic("cloud logout revoked the device before deleting metadata and removed the stub Keychain item");
 });
