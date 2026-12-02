@@ -147,7 +147,7 @@ export function formatWorkPush(data) {
     lines.push(`  ${cut ? cut + "：" : ""}${reason}。${blocksConfirm === false ? "" : `${nextStep}后才能确认。`}`);
   }
   for (const warning of data.warnings ?? []) {
-    if (warning.blocksConfirm) continue; // Account warnings also appear in problems.
+    if (warning.blocksConfirm) continue; // Older daemons duplicate login notices in problems.
     lines.push(warning.cut ? `  ${warning.cut}：${warning.message}` : warning.message);
   }
   for (const { cut, platform, fields, basis } of data.publishedChangedPreview ?? []) {
@@ -374,10 +374,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       for (const { platform, name, state } of copyTarget?.accounts ?? []) {
         const targets = previewCuts.some((cut) => (cut.platforms ?? copyPlatforms)?.includes(platform));
         if (state !== "needs_login" || !targets) continue;
-        const reason = `${copyLabel(platform)}「${name}」需要重新登录`;
-        const problem = { code: "account_needs_login", platform, account: name, blocksConfirm: true, reason, nextStep: "在发布机重新登录" };
-        problems.push(problem);
-        if (dryRun) warnings.push({ ...problem, message: `${reason}。稿子会照常生成，发布前请先在发布机重新登录。` });
+        const reason = `${copyLabel(platform)}「${name}」需要重新登录。稿子会照常生成，发布前请先在发布机重新登录`;
+        problems.push({ code: "account_needs_login", platform, account: name, blocksConfirm: true, reason, nextStep: "在发布机重新登录" });
       }
       const confirmBlocked = problems.filter(({ blocksConfirm }) => blocksConfirm).length;
       const advisory = confirmBlockMessage(confirmBlocked);

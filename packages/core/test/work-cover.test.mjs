@@ -8,6 +8,7 @@ import { join } from "node:path";
 import fs from "node:fs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { selectCovers } from "../src/cover-selection.mjs";
 
 process.env.HIFABU_OFFLINE = "1";
 const ROOT = mkdtempSync(join(tmpdir(), "vk-work-cover-"));
@@ -160,6 +161,19 @@ test("ACC-v3-fid-03 图片目录图文：/media 与 ?cover=1 都给目录里排�
   } finally {
     await d.close();
   }
+});
+
+test("ACC-covers-09: a later selected cover supplies the reason for an earlier missing slot", () => {
+  const path = src("cover.png");
+  const { choices, problems } = selectCovers({ platform: "shipinhao", meta: { covers: { "4:3": path } } });
+  const reason = "视频号用 4:3 那张，3:4 那张暂时用不上";
+  assert.deepEqual(choices, [
+    { slot: "3:4", source: "platform_default", reason },
+    { slot: "4:3", source: "version", path },
+  ]);
+  assert.deepEqual(problems, [{
+    slot: "3:4", code: "cover_missing_ratio", message: `视频号要 3:4 封面，这支没给，${reason}`, blocksConfirm: false,
+  }]);
 });
 
 test("ACC-cover-05 work.show uses adapter capabilities offline and serves each selected cover", async (t) => {
