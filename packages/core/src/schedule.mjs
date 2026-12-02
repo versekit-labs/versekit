@@ -5,6 +5,7 @@
 // Web 和 CLI 都只读这里的结果——同一个数字只算一遍，才不会「页面 ≠ CLI --json ≠ /api」。
 
 import { open, transitionPublish, emit } from "./index.mjs";
+import { whenLabel } from "./store.mjs";
 
 /** 同一账号前后两条排期相隔不超过这个分钟数就算撞车：一个号不可能同时发两条。 */
 export const CONFLICT_WINDOW_MIN = 30;
@@ -234,7 +235,7 @@ function conflictsIfMoved(conn, work, movable, at) {
  */
 export function moveSchedule({ workId, at, force = false, now = Date.now() }) {
   if (!Number.isInteger(at) || at < 0) throw coded("E_BAD_TIME", "改到的时间必须是毫秒时间戳");
-  if (at <= now) throw coded("E_SCHEDULE_PAST", `不能改到过去的时间：${new Date(at).toISOString()}`);
+  if (at <= now) throw coded("E_SCHEDULE_PAST", `不能改到过去的时间：${whenLabel(at, now)}`);
 
   const conn = open();
   const { work, rows } = workPublishes(conn, workId);

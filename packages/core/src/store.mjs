@@ -1608,9 +1608,15 @@ export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false
 const coded = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
 
 /** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
-function approvalSlot(row, now, immediate) {
+function approvalSlot(row, now, immediate, { nextAvailable = false } = {}) {
   if (immediate && UNUSABLE_ACCOUNT_STATES.includes(row.account_state)) {
     return { block: { code: "account_unusable", reason: accountUnusableReason({ platform: row.platform, display_name: row.display_name, handle: row.handle, state: row.account_state }), nextAt: null } };
+  }
+  if (nextAvailable) {
+    const taken = takenTimes(row.account_id, row.id, { confirmedOnly: true });
+    const at = nearestAvailable(now + 60e3, taken, planRules(row.platform), now);
+    if (at == null) return { block: { code: "plan_slot_unavailable", reason: `这个${platformName(row.platform)}账号近期没有可用时间`, nextAt: null } };
+    return { schedule: { at, shifted: at !== row.scheduled_at, originalAt: row.scheduled_at ?? null } };
   }
   const schedule = immediate ? { at: now } : effectiveSchedule(row, now, { confirmedOnly: true });
   if (schedule.at == null || schedule.shifted) return { schedule };
@@ -1942,9 +1948,10 @@ export function discardPublishEdit({ publishId }) {
   });
 }
 
-function admitOne(publishId, now, immediate, preflightDraft) {
+function admitOne(publishId, now, when, preflightDraft) {
+  const immediate = when === "now";
   try {
-    return admitOneIn(publishId, now, immediate, preflightDraft);
+    return admitOneIn(publishId, now, { immediate, nextAvailable: when === "next_available" }, preflightDraft);
   } catch (err) {
     // 被时段挡住：事务已回滚，另记一笔让原因留在行上（ACC-confirm-fb-08）。
     if (err.slotBlock) recordSlotBlock(err.slotBlock, { reason: err.reason, suggestedAt: err.suggestedAt, immediate });
@@ -1952,14 +1959,14 @@ function admitOne(publishId, now, immediate, preflightDraft) {
   }
 }
 
-function admitOneIn(publishId, now, immediate, preflightDraft) {
+function admitOneIn(publishId, now, { immediate, nextAvailable }, preflightDraft) {
   return inTransaction(() => {
     const row = requireConfirmable(publishId);
     const blockers = publishBlockers([row.id], preflightDraft)[row.id] ?? [];
     if (blockers.length) {
       throw coded("publish_blocked", `${label(row)} 还不能确认：${blockedText(blockers)}`, { ...blockedItem(row, blockers) });
     }
-    const { schedule, block } = approvalSlot(row, now, immediate);
+    const { schedule, block } = approvalSlot(row, now, immediate, { nextAvailable });
     if (block) {
       const action = immediate ? "这条现在发不了" : "这条不能按时间发";
       throw coded(block.code, `${label(row)} ${action}：${block.reason}`, {
@@ -1974,14 +1981,17 @@ function admitOneIn(publishId, now, immediate, preflightDraft) {
 /**
  * publish.approve。
  *  · 给 cutId：确认这支成片下的待确认平台稿（含整支先不发的稿）。TikTok 官方接口由人单独决定。
- *  · 给 publishId：只确认这一条。
+ *  · 给 publishId：只确认这一条。next_available 在确认事务里从当前时间重算时段。
  */
 export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", now = Date.now() } = {}, preflightDraft) {
   if (Boolean(cutId) === Boolean(publishId)) fail("确认要指定一支成片或一条平台稿，二选一");
-  if (!["scheduled", "now"].includes(when)) fail(`发布方式只能是 scheduled（预约发）或 now（现在发），收到：${when}`);
+  if (!["scheduled", "now", "next_available"].includes(when)) {
+    fail(`发布方式只能是 scheduled（预约发）或 now（现在发），单条也可以选 next_available（按最近时间发），收到：${when}`);
+  }
+  if (when === "next_available" && !publishId) fail("按最近时间发要指定一条平台稿");
   const immediate = when === "now";
   if (publishId) {
-    const approved = admitOne(publishId, now, immediate, preflightDraft);
+    const approved = admitOne(publishId, now, when, preflightDraft);
     return { approved: [approved], perItem: [], ...(immediate ? { when } : {}) };
   }
   const cut = requireCut(cutId);
@@ -2038,7 +2048,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
 
 /** publish.now：这一条现在就发（建议时间改成现在）。 */
 export function publishNow({ publishId, now = Date.now() }, preflightDraft) {
-  return admitOne(publishId, now, true, preflightDraft);
+  return admitOne(publishId, now, "now", preflightDraft);
 }
 
 /**
@@ -2179,7 +2189,7 @@ export function editPublish({
   }
   if (at != null) {
     if (!Number.isInteger(at) || at < 0) fail("时间必须是毫秒时间戳");
-    if (at <= now) fail(`不能改到过去的时间：${new Date(at).toISOString()}`);
+    if (at <= now) fail(`不能改到过去的时间：${whenLabel(at, now)}`);
     changes.at = { from: row.scheduled_at ?? null, to: at };
   }
   return inTransaction(() => {
@@ -2335,7 +2345,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
       }
     }
     let scheduledAt = row.scheduled_at;
-    if ("at" in spec && spec.at !== null) {
+    if ("at" in spec && spec.at !== null && spec.at !== row.scheduled_at) {
       assertEditTime(row, spec.at, now);
       changes.at = { from: row.scheduled_at ?? null, to: spec.at };
       scheduledAt = spec.at;
@@ -2398,13 +2408,18 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
         changes,
       });
     }
+    const confirmed = out.filter((p) => p.state === "queued");
+    const moved = confirmed.filter((p) => p.changes.at);
+    const note = moved.length
+      ? moved.map((p) => `${platformName(p.platform)}改到${whenLabel(p.scheduledAt, now)}，不用再确认`).join("；")
+      : confirmed.length ? "已确认的仍按原来的时间发" : null;
     return {
       cutId: cut.id,
       title: cut.title,
       rev: rev + 1,
       ...(version ? { language: version.language, generic: nextMeta.copy.default, editedFields: nextEdited, genericChanges } : {}),
       publishes: out,
-      ...(out.some((p) => p.state === "queued") ? { note: "已确认的仍按原来的时间发" } : {}),
+      ...(note ? { note } : {}),
     };
   });
 }
