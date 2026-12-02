@@ -6,6 +6,7 @@
 <title>作品详情 · Hifabu</title>
 <link rel="stylesheet" href="/app.css">
 <style>
+[data-action-controls]:disabled button:not(.btn){opacity:.45;cursor:default}
 .wh{display:flex;gap:12px;align-items:center;margin:2px 0 20px;flex-wrap:wrap}
 .wh h1{min-width:0;overflow-wrap:anywhere}
 .wh .st{margin-left:auto}
@@ -215,12 +216,16 @@
   }
 
   async function copyNewText(p) {
+    if (panel.actionBlocked()) return;
+    panel.setActionBusy(true);
     const { title, body, tags } = { ...p, ...p.pendingEdit };
     try {
       await navigator.clipboard.writeText([title, body, tagText(tags)].filter(Boolean).join("\n\n"));
       window.VKShell?.toast("已复制新文案");
     } catch {
       window.VKShell?.toast("复制失败，请检查浏览器的剪贴板权限");
+    } finally {
+      panel.setActionBusy(false);
     }
   }
 
@@ -238,7 +243,7 @@
     const issues = cut.publishes.filter((p) => canDrop(p) || (p.state === "notify_pending" && !resultUnconfirmed(p)) || forcedPrivate(p));
     const current = VK.current();
 
-    main.innerHTML =
+    main.innerHTML = panel.actionContent(
       `<a class="crumb" href="/works">← 作品</a>` +
       `<div class="wh"><h1>${esc(work.title)}</h1><span class="sub">${esc(when(work.createdAt).text)} 入库${multi ? ` · ${work.cuts.length} 支成片` : ""}${current ? " · " + esc(current.name) : ""}</span>` +
       `<span class="st ${cls}">${esc(txt)}</span></div>` +
@@ -248,8 +253,7 @@
       `<div class="below">` +
       issues.map(problemNote).join("") +
       cut.publishes.filter(hasEdit).map(editNote).join("") +
-      resultsTable(cut, multi) + `</div>` +
-      ``;
+      resultsTable(cut, multi) + `</div>`);
 
     for (const video of main.querySelectorAll("video[data-media]")) {
       video.addEventListener("error", () => {
@@ -258,10 +262,9 @@
     }
   }
 
-  let busy = false;
   async function act(fn, okMessage, opts) {
-    if (busy) return;
-    busy = true;
+    if (panel.actionBlocked()) return;
+    panel.setActionBusy(true);
     try {
       await fn();
       if (okMessage) window.VKShell?.toast(okMessage);
@@ -272,13 +275,13 @@
       // 被平台规则挡住的原因已经记在这一行上：重新读一次，让它马上显示出来（ACC-confirm-fb-08）。
       await load().catch(() => {});
     } finally {
-      busy = false;
+      panel.setActionBusy(false);
     }
   }
 
   main.addEventListener("click", (event) => {
     const el = event.target.closest("[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit]");
-    if (!el) return;
+    if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     if (d.cut && !d.miss) { if (d.cut !== state.cutId && panel.guard()) return; state.cutId = d.cut; state.retryId = null; render(); return; }
     if (d.more) { state.opened.has(d.more) ? state.opened.delete(d.more) : state.opened.add(d.more); render(); return; }
@@ -301,7 +304,7 @@
     if (p && hasEdit(p)) {
       if (d.copyPublishedEdit) { copyNewText(p); return; }
       if (d.markPublishedEdit) {
-        if (!busy && !panel.guard()) act(async () => {
+        if (!panel.guard()) act(async () => {
           const result = await VK.markPublishEdited(p.id);
           window.VKShell?.toast(result.message);
         });
@@ -318,8 +321,10 @@
   });
 
   panel.bind({
+    main,
     render: () => render(),
     reload: () => load(),
+    acceptLatest: (work) => { state.work = work; },
     act: (fn, msg, opts) => act(fn, msg, opts),
     current: () => ({ work: state.work, cut: state.work?.cuts.find((c) => c.id === state.cutId) ?? state.work?.cuts[0] ?? null }),
   });

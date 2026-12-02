@@ -478,6 +478,28 @@ window.VKPanel = function createPanel(state) {
       if (review) review.url = event.target.value;
     });
   }
+
+  let actionBusy = false;
+  const actionWait = "等上一个操作完成";
+
+  function actionContent(html) {
+    return `<div class="sub" data-action-status role="status" style="position:sticky;top:0;z-index:2;background:var(--bg)"${actionBusy ? "" : " hidden"}>${actionWait}</div>` +
+      `<fieldset data-action-controls style="min-inline-size:0;border:0"${actionBusy ? " disabled" : ""}>${html}</fieldset>`;
+  }
+
+  function setActionBusy(busy) {
+    actionBusy = busy;
+    const controls = ctx?.main?.querySelector("[data-action-controls]");
+    const status = ctx?.main?.querySelector("[data-action-status]");
+    if (controls) controls.disabled = busy;
+    if (status) status.hidden = !busy;
+  }
+
+  function actionBlocked() {
+    if (!actionBusy) return false;
+    window.VKShell?.toast(actionWait);
+    return true;
+  }
   // 出口位置变了、暂停发布的平台（ACC-v3-egress-05）：来自 /api/egress，读不到就当没有暂停（页面上系统页会说明）。
   let pausedPf = new Set();
   const pausedOf = (list) => list.filter((p) => pausedPf.has(p.platform));
@@ -512,7 +534,7 @@ window.VKPanel = function createPanel(state) {
     return out;
   }
 
-  function startEdit(work, cut, focusId, fixLink = false) {
+  function makeEdit(work, cut, focusId, fixLink = false) {
     const rows = cut.publishes.filter((p) => isEditable(p) || (fixLink && p.id === focusId && p.state === "pending_confirm"));
     if (!rows.length) return;
     const versions = cut.versions ?? [];
@@ -530,31 +552,32 @@ window.VKPanel = function createPanel(state) {
       for (const f of p.ownFields ?? []) own[f] = f === "tags" ? tagStr(p.tags) : p[f] ?? "";
       return [p.id, { p, own, ownWas: new Set(p.ownFields ?? []), at: p.scheduledAt ?? null, atText: p.scheduledAt == null ? "" : VK.toLocalStamp(p.scheduledAt) }];
     }));
-    state.ed = {
-      cutId: cut.id, workId: work.id, rev: cut.rev ?? 0, vid, open: new Set(focus ? [focus.id] : []), ask: false, busy: false,
-      common, base: JSON.parse(JSON.stringify(common)), versions, pubs, srv: new Map(), timeErr: new Map(), note: null,
+    return {
+      cutId: cut.id, workId: work.id, rev: cut.rev ?? 0, vid, open: new Set(focus ? [focus.id] : []), ask: false,
+      common, base: JSON.parse(JSON.stringify(common)), versions, pubs, srv: new Map(), timeErr: new Map(),
+      conflicts: new Map(), error: "", fixId: fixLink ? focusId : null,
     };
+  }
+
+  function startEdit(work, cut, focusId, fixLink = false) {
+    const ed = makeEdit(work, cut, focusId, fixLink);
+    if (ed) state.ed = ed;
   }
 
   const edOf = (cutId) => (state.ed && state.ed.cutId === cutId ? state.ed : null);
   const val = (ed, id, f) => ed.pubs.get(id).own[f] ?? ed.common[ed.pubs.get(id).p.versionId]?.[f] ?? "";
   const verOf = (ed, vid) => ed.versions.find((v) => v.id === vid);
   const langOf = (ed, vid) => verOf(ed, vid)?.language ?? "";
+  const ownBase = (d, f) => d.ownWas.has(f) ? (f === "tags" ? tagStr(d.p.tags) : d.p[f] ?? "") : undefined;
+  const sameOwn = (f, a, b) => (a == null) === (b == null) && sameField(f, a, b);
+  const conflictKey = (vid, id, f) => JSON.stringify([vid, id, f]);
 
   /** 这次动了几处：通用文案的字段、各平台单独写的字段（含改回跟通用）、时间。 */
   function dirtyCount(ed) {
     let n = 0;
     for (const [vid, c] of Object.entries(ed.common)) for (const [f] of FIELDS) if (!sameField(f, c[f], ed.base[vid][f])) n++;
     for (const d of ed.pubs.values()) {
-      for (const [f] of FIELDS) {
-        const was = d.ownWas.has(f);
-        const now = d.own[f] != null;
-        if (was !== now) n++;
-        else if (now) {
-          const orig = f === "tags" ? tagStr(d.p.tags) : d.p[f] ?? "";
-          if (!sameField(f, d.own[f], orig)) n++;
-        }
-      }
+      for (const [f] of FIELDS) if (!sameOwn(f, d.own[f], ownBase(d, f))) n++;
       if (d.at !== (d.p.scheduledAt ?? null)) n++;
     }
     return n;
@@ -565,7 +588,7 @@ window.VKPanel = function createPanel(state) {
    * 平台规则（每日上限、最小间隔、时间已过）只有后端知道：保存被拒时写进 srv / timeErr，在原地显示。
    */
   function errorsOf(ed) {
-    const out = [];
+    const out = [...ed.conflicts.values()];
     for (const [vid, c] of Object.entries(ed.common)) if (!c.title.trim()) out.push({ kind: "empty", vid });
     for (const [id, d] of ed.pubs) {
       const p = d.p;
@@ -629,6 +652,15 @@ window.VKPanel = function createPanel(state) {
       `<div class="cfoot" data-efoot></div></section>`;
   }
 
+  function conflictHtml(ed, id, field) {
+    const key = conflictKey(ed.vid, id, field);
+    const conflict = ed.conflicts.get(key);
+    if (!conflict) return "";
+    const choice = (action, label) => `<button class="link" type="button" data-ed="${action}" data-arg="${esc(key)}">${label}</button>`;
+    return `<div class="err" style="white-space:pre-wrap;overflow-wrap:anywhere">这里刚在别处改成了「${esc(conflict.shown || "空白")}」 ` +
+      choice("keep-mine", "用我的") + " " + choice("use-theirs", "用它的") + "</div>";
+  }
+
   /** 打字时只更新会变的地方，不重画。 */
   function sync() {
     const ed = state.ed;
@@ -647,7 +679,7 @@ window.VKPanel = function createPanel(state) {
       const mine = errs.filter((e) => e.vid === ed.vid && ((e.kind === "empty" && f === "title") || (e.kind === "generic" && e.field === f)));
       box.innerHTML = mine.map((e) => e.kind === "empty"
         ? '<div class="err">通用标题不能是空的。</div>'
-        : `<div class="err">${esc(e.text)}<button class="link" type="button" data-ed="own" data-arg="${esc(e.id)}:${f}">给${esc(pfName(ed.pubs.get(e.id).p.platform))}单独写一个</button></div>`).join("");
+        : `<div class="err">${esc(e.text)}<button class="link" type="button" data-ed="own" data-arg="${esc(e.id)}:${f}">给${esc(pfName(ed.pubs.get(e.id).p.platform))}单独写一个</button></div>`).join("") + conflictHtml(ed, null, f);
     }
     for (const id of ids) {
       const d = ed.pubs.get(id);
@@ -669,13 +701,13 @@ window.VKPanel = function createPanel(state) {
         const inp = q(`[data-edf="p"][data-id="${CSS.escape(id)}"][data-f="${f}"]`);
         inp.classList.toggle("fol", !own);
         if (!own && document.activeElement !== inp) inp.value = val(ed, id, f);
-        q(`[data-perr="${CSS.escape(id)}:${f}"]`).innerHTML = mine.filter((e) => (e.kind === "own" && e.field === f)).map((e) => `<div class="err">${esc(e.text)}</div>`).join("");
+        q(`[data-perr="${CSS.escape(id)}:${f}"]`).innerHTML = mine.filter((e) => (e.kind === "own" && e.field === f)).map((e) => `<div class="err">${esc(e.text)}</div>`).join("") + conflictHtml(ed, id, f);
       }
       const rel = q(`[data-trel="${CSS.escape(id)}"]`);
       if (rel) rel.textContent = d.at != null ? when(d.at).text : "";
       q(`[data-terr="${CSS.escape(id)}"]`).innerHTML = mine.filter((e) => e.kind === "time" || e.kind === "srv").map((e) => e.kind === "time"
         ? `<div class="err">${esc(e.text)}${e.use != null ? `<button class="link" type="button" data-ed="use" data-arg="${esc(id)}">用这个时间</button>` : ""}</div>`
-        : `<div class="err">${esc(e.text)}</div>`).join("");
+        : `<div class="err">${esc(e.text)}</div>`).join("") + conflictHtml(ed, id, "at");
     }
     for (const b of root.querySelectorAll('[data-ed="lang"]')) {
       const k = errs.filter((e) => e.vid === b.dataset.arg).length;
@@ -685,16 +717,17 @@ window.VKPanel = function createPanel(state) {
     const n = dirtyCount(ed);
     const conf = [...ed.pubs.values()].some((d) => d.p.state === "queued");
     const foot = q("[data-efoot]");
-    foot.innerHTML = ed.ask
+    const error = ed.error ? `<p class="err" data-edit-error role="status" style="flex:1 1 100%;overflow-wrap:anywhere">${esc(ed.error)}</p>` : "";
+    foot.innerHTML = error + (ed.ask
       ? `<span class="ask">放弃这 ${n} 处改动？</span><button class="btn" type="button" data-ed="keep">接着改</button><button class="btn" type="button" data-ed="drop">放弃改动</button>`
       : `<span class="hint">${errs.length ? `<span class="err">还有 ${errs.length} 处要先处理。<button class="link" type="button" data-ed="goerr">带我去</button></span>` : n ? `改了 ${n} 处。${conf ? "已确认的仍按原来的时间发。" : "保存后还要你确认才会发。"}` : "还没有改动。"}</span>` +
-        `<button class="link" type="button" data-ed="cancel">取消</button><button class="btn pri lg" type="button" data-ed="save" ${!n || errs.length || ed.busy ? "disabled" : ""}>${ed.busy ? "正在保存…" : "保存改动"}</button>`;
+        `<button class="link" type="button" data-ed="cancel">取消</button><button class="btn pri lg" type="button" data-ed="save" ${!n || errs.length || ed.saving ? "disabled" : ""}>${ed.saving ? "正在保存…" : "保存改动"}</button>`);
   }
 
   /** 要退出编辑：没改过直接退；改过了在底栏就地问（接着改 / 放弃改动）。 */
   function cancelEdit() {
     const ed = state.ed;
-    if (!ed || ed.busy) return;
+    if (!ed || actionBlocked()) return;
     if (dirtyCount(ed)) { ed.ask = true; sync(); root()?.querySelector("[data-efoot]")?.scrollIntoView({ block: "nearest" }); }
     else { state.ed = null; ctx?.render(); }
   }
@@ -702,6 +735,7 @@ window.VKPanel = function createPanel(state) {
 
   /** 改到一半要去别处（点别的成片）：先问，不静默丢。返回 true 表示已拦下。 */
   function guard() {
+    if (actionBlocked()) return true;
     const ed = state.ed;
     if (!ed || !dirtyCount(ed)) { state.ed = null; return false; }
     ed.ask = true;
@@ -715,12 +749,8 @@ window.VKPanel = function createPanel(state) {
     const platforms = {};
     for (const [id, d] of ed.pubs) {
       const spec = {};
-      for (const [f] of FIELDS) {
-        const was = d.ownWas.has(f);
-        const own = d.own[f] != null;
-        const orig = f === "tags" ? tagStr(d.p.tags) : d.p[f] ?? "";
-        if (own && (!was || !sameField(f, d.own[f], orig))) spec[f] = f === "tags" ? tagList(d.own[f]) : d.own[f];
-        else if (!own && was) spec[f] = null;
+      for (const [f] of FIELDS) if (!sameOwn(f, d.own[f], ownBase(d, f))) {
+        spec[f] = d.own[f] == null ? null : f === "tags" ? tagList(d.own[f]) : d.own[f];
       }
       if (d.at !== (d.p.scheduledAt ?? null) && d.at != null) spec.at = d.at;
       if (Object.keys(spec).length) platforms[id] = spec;
@@ -734,40 +764,126 @@ window.VKPanel = function createPanel(state) {
     return { platforms, generics };
   }
 
-  async function saveEdit() {
-    const ed = state.ed;
-    if (!ed || ed.busy || errorsOf(ed).length || !dirtyCount(ed)) return;
-    const n = dirtyCount(ed);
+  async function rebaseEdit(ed) {
+    const { work } = await VK.work(ed.workId);
+    const cut = work.cuts.find((c) => c.id === ed.cutId);
+    const latest = cut && makeEdit(work, cut, ed.fixId, Boolean(ed.fixId));
+    if (!latest) throw new Error("这支成片的状态已变，暂时不能再改。");
+    if (latest.common[ed.vid]) latest.vid = ed.vid;
+    latest.open = new Set([...ed.open].filter((id) => latest.pubs.has(id)));
+    const addConflict = (vid, id, field, shown, useTheirs) => {
+      latest.conflicts.set(conflictKey(vid, id, field), { kind: "conflict", vid, id, field, shown, useTheirs });
+      if (id) latest.open.add(id);
+    };
     const { platforms, generics } = payloadOf(ed);
-    ed.busy = true; ed.srv.clear(); sync();
-    let rev = ed.rev;
-    let saved = 0;
-    try {
-      // 第一次带平台稿的改动和第一个语言版本的通用文案；还有别的语言版本的通用文案就接着按新的 rev 再提交。
-      const first = generics[0] ?? null;
-      let res = await VK.editCut(ed.cutId, { rev, language: first?.language ?? null, generic: first?.generic ?? null, platforms });
-      saved++; rev = res.rev;
-      for (const g of generics.slice(1)) {
-        res = await VK.editCut(ed.cutId, { rev, language: g.language, generic: g.generic });
-        saved++; rev = res.rev;
+    for (const { vid, generic } of generics) {
+      const draft = latest.common[vid];
+      if (!draft) throw new Error("要改的语言版本已变，请核对最新的成片。");
+      for (const f of Object.keys(generic)) {
+        const mine = ed.common[vid][f];
+        const theirs = draft[f];
+        if (!sameField(f, theirs, ed.base[vid][f]) && !sameField(f, theirs, mine)) {
+          addConflict(vid, null, f, theirs, () => { draft[f] = theirs; });
+        }
+        draft[f] = mine;
       }
-      const kept = generics.length
-        ? [...ed.pubs.values()].filter((d) => generics.some((g) => g.vid === d.p.versionId) && (d.ownWas.size || FIELDS.some(([f]) => d.own[f] != null))).map((d) => pfName(d.p.platform))
-        : [];
+    }
+    for (const [id, spec] of Object.entries(platforms)) {
+      const draft = latest.pubs.get(id);
+      const prev = ed.pubs.get(id);
+      if (!draft) throw new Error(`${pfName(prev.p.platform)}这条的状态已变，暂时不能再改。`);
+      for (const f of Object.keys(spec)) {
+        if (f === "at") {
+          const theirs = draft.at;
+          const theirText = draft.atText;
+          if (theirs !== (prev.p.scheduledAt ?? null) && theirs !== prev.at) {
+            addConflict(draft.p.versionId, id, f, theirText || "还没定时间", () => { draft.at = theirs; draft.atText = theirText; });
+          }
+          draft.at = prev.at; draft.atText = prev.atText;
+          continue;
+        }
+        const mine = prev.own[f];
+        const theirs = draft.own[f];
+        if (!sameOwn(f, theirs, ownBase(prev, f)) && !sameOwn(f, theirs, mine)) {
+          const shown = theirs ?? `跟通用：${latest.base[draft.p.versionId]?.[f] || "空白"}`;
+          addConflict(draft.p.versionId, id, f, shown, () => {
+            if (theirs == null) delete draft.own[f];
+            else draft.own[f] = theirs;
+          });
+        }
+        if (mine == null) delete draft.own[f];
+        else draft.own[f] = mine;
+      }
+    }
+    ctx?.acceptLatest?.(work);
+    return latest;
+  }
+
+  async function saveEdit() {
+    let ed = state.ed;
+    if (!ed || actionBlocked() || errorsOf(ed).length || !dirtyCount(ed)) return;
+    const n = dirtyCount(ed);
+    let pending = payloadOf(ed);
+    const initialGenerics = pending.generics;
+    setActionBusy(true);
+    ed.error = ""; ed.saving = true; sync();
+    let saved = 0;
+    let rebased = false;
+    try {
+      while (true) {
+        // 一次写一个语言版本。平台稿的改动与当前语言一起提交，已存的部分更新编辑基线。
+        const { platforms, generics } = pending;
+        const first = generics[0];
+        if (!first && !Object.keys(platforms).length) {
+          if (!saved && !rebased) throw new Error("请填写要保存的发布时间。");
+          break;
+        }
+        let res;
+        try {
+          res = await VK.editCut(ed.cutId, { rev: ed.rev, language: first?.language, generic: first?.generic, platforms });
+        } catch (err) {
+          if (err.code !== "E_REV_CONFLICT" || rebased) throw err;
+          rebased = true;
+          ed = state.ed = await rebaseEdit(ed);
+          ed.saving = true;
+          if (ed.conflicts.size) {
+            ed.vid = ed.conflicts.values().next().value.vid;
+            ed.error = `${saved ? "前面的改动已保存，还有改动没保存" : "还没保存"}：请为有冲突的字段选择要用的内容。`;
+            return;
+          }
+          if (errorsOf(ed).length) throw new Error("最新内容与这次的改动合在一起后有问题，请检查标出的字段。");
+          pending = payloadOf(ed);
+          continue;
+        }
+        saved++;
+        ed.rev = res.rev;
+        pending = { platforms: {}, generics: generics.slice(1) };
+        if (first) for (const f of Object.keys(first.generic)) ed.base[first.vid][f] = ed.common[first.vid][f];
+        for (const p of res.publishes ?? []) {
+          const d = ed.pubs.get(p.publishId);
+          if (!d) continue;
+          d.p = { ...d.p, ...p };
+          d.ownWas = new Set(p.ownFields ?? []);
+          if (Object.hasOwn(platforms, p.publishId)) {
+            d.own = Object.fromEntries([...d.ownWas].map((f) => [f, ownBase(d, f)]));
+            d.at = p.scheduledAt;
+            d.atText = d.at == null ? "" : VK.toLocalStamp(d.at);
+          }
+        }
+      }
+      const kept = [...ed.pubs.values()].filter((d) => initialGenerics.some((g) => g.vid === d.p.versionId) && d.ownWas.size).map((d) => pfName(d.p.platform));
       state.ed = null;
       window.VKShell?.toast(kept.length ? `改好了。${[...new Set(kept)].join("、")}有单独写的，那部分没变` : `改好了 ${n} 处`);
-      await ctx?.reload();
-    } catch (err) {
-      ed.busy = false;
-      if (saved) {
-        // 前面已经存上的不回滚：重新读一遍，让页面显示真实状态，并把没存上的原因说清楚。
-        state.ed = null;
-        window.VKShell?.toast(`只存上了一部分：${err.message}`);
-        try { await ctx?.reload(); } catch { /* 页面上已有提示 */ }
-        return;
+      try {
+        await ctx?.reload();
+      } catch (err) {
+        state.ed = ed;
+        ed.error = `改动已保存，但没能刷新：${err.message || "请刷新页面再看。"}`;
       }
-      if (err.code === "E_REV_CONFLICT") ed.note = { text: err.message, reopen: true };
-      else if ((err.code === "E_TIME_PAST" || err.code === "plan_daily_cap" || err.code === "plan_min_gap") && err.publishId && ed.pubs.has(err.publishId)) {
+    } catch (err) {
+      const reason = err.code === "E_REV_CONFLICT" ? "这支成片又在别处改了，请再点一次「保存改动」。" : err.message || "请再试一次。";
+      ed.error = `${saved ? "只存上了一部分" : "没保存成功"}：${reason}`;
+      if ((err.code === "E_TIME_PAST" || err.code === "plan_daily_cap" || err.code === "plan_min_gap") && err.publishId && ed.pubs.has(err.publishId)) {
         ed.timeErr.set(err.publishId, { text: err.message, use: err.suggestedAt ?? null });
         ed.open.add(err.publishId);
         ed.vid = ed.pubs.get(err.publishId).p.versionId;
@@ -778,12 +894,18 @@ window.VKPanel = function createPanel(state) {
           ed.open.add(pr.publishId);
         }
         ed.vid = ed.pubs.get(err.problems[0].publishId)?.p.versionId ?? ed.vid;
-      } else window.VKShell?.toast(err.message || "没保存成功");
-      ctx?.render();
+      }
+    } finally {
+      setActionBusy(false);
+      if (state.ed) {
+        ed.saving = false;
+        ctx?.render();
+      }
     }
   }
 
   function editClick(el) {
+    if (actionBlocked()) return;
     const ed = state.ed;
     const d = el.dataset;
     const redraw = () => ctx?.render();
@@ -855,22 +977,31 @@ window.VKPanel = function createPanel(state) {
         return;
       }
       case "use": { const e = ed.timeErr.get(d.arg); if (e?.use != null) { const x = ed.pubs.get(d.arg); x.at = e.use; x.atText = VK.toLocalStamp(e.use); ed.timeErr.delete(d.arg); } break; }
+      case "keep-mine":
+      case "use-theirs": {
+        const conflict = ed.conflicts.get(d.arg);
+        if (d.ed === "use-theirs") conflict?.useTheirs();
+        ed.conflicts.delete(d.arg);
+        if (!ed.conflicts.size) ed.error = "";
+        break;
+      }
       case "goerr": {
         const e = errorsOf(ed)[0];
         if (!e) return;
         ed.vid = e.vid;
         if (e.id) ed.open.add(e.id);
         redraw();
-        const target = e.kind === "empty" || e.kind === "generic" ? document.querySelector(`[data-edf="c"][data-f="${e.field ?? "title"}"]`) : document.querySelector(`[data-ed="open"][data-arg="${CSS.escape(e.id)}"]`);
+        const target = e.id == null || e.kind === "generic"
+          ? document.querySelector(`[data-edf="c"][data-f="${e.field ?? "title"}"]`)
+          : document.querySelector(`[data-ed="open"][data-arg="${CSS.escape(e.id)}"]`);
         target?.scrollIntoView({ block: "center" });
         target?.focus();
         return;
       }
       case "cancel": return void cancelEdit();
       case "keep": ed.ask = false; break;
-      case "drop": state.ed = null; window.VKShell?.toast("没有保存，内容没变"); break;
+      case "drop": state.ed = null; window.VKShell?.toast("已放弃未保存的改动"); break;
       case "save": return void saveEdit();
-      case "reopen": state.ed = null; return void ctx?.reload();
       default: return;
     }
     redraw();
@@ -891,7 +1022,6 @@ window.VKPanel = function createPanel(state) {
       if (slot && ctx) {
         const at = Number(slot.dataset.slotAt);
         const id = slot.dataset.pub;
-        slot.disabled = true;
         ctx.act(async () => {
           await VK.editPublish(id, { at });
           await VK.approvePublish(id);
@@ -902,7 +1032,6 @@ window.VKPanel = function createPanel(state) {
       const miss = e.target.closest?.("[data-miss]");
       if (miss && ctx) {
         const { miss: accountId, cut } = miss.dataset;
-        miss.disabled = true;
         ctx.act(async () => {
           const r = await VK.applyPlan(cut, [accountId]);
           if (!r.created?.length) throw new Error(r.rejected?.[0]?.reason ?? "没有补上");
@@ -913,7 +1042,7 @@ window.VKPanel = function createPanel(state) {
       const ed = state.ed;
       const t = e.target;
       const kind = t?.dataset?.edf;
-      if (!ed || !kind) return;
+      if (!ed || !kind || actionBusy) return;
       if (kind === "c") ed.common[ed.vid][t.dataset.f] = t.value;
       else if (kind === "p") { ed.pubs.get(t.dataset.id).own[t.dataset.f] = t.value; ed.srv.delete(t.dataset.id); }
       else if (kind === "at") {
@@ -1179,10 +1308,11 @@ window.VKPanel = function createPanel(state) {
   async function tkSubmit(id, { draft }) {
     const box = document.querySelector(`[data-tk="${CSS.escape(id)}"]`);
     const t = tkOf(id);
-    if (!box || t.busy) return;
+    if (!box || t.busy || actionBlocked()) return;
     const msg = box.querySelector("[data-tk-msg]");
     const say = (text) => { t.msg = text; if (msg) msg.textContent = text; };
     if (!draft && !t.privacy) { say("先选隐私级别，没选不能 Post。"); return; }
+    setActionBusy(true);
     t.busy = true; tkSync(box); say(draft ? "正在送到 TikTok 草稿箱…" : "正在提交…");
     try {
       const body = { publishId: id, comment: t.comment, duet: t.duet, stitch: t.stitch, caption: t.caption, draft };
@@ -1196,6 +1326,7 @@ window.VKPanel = function createPanel(state) {
       say(`没成功：${err.message}`);
     } finally {
       t.busy = false;
+      setActionBusy(false);
       const b = document.querySelector(`[data-tk="${CSS.escape(id)}"]`);
       if (b) tkSync(b);
     }
@@ -1256,6 +1387,7 @@ window.VKPanel = function createPanel(state) {
 
   return {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), guard, startEdit,
+    actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, pfOf, ORDER, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmPanel, cutSteps,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, coverRatioNote, coverRow, detHtml,

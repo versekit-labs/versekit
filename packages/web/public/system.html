@@ -136,7 +136,7 @@
     cloud: null, cloudError: null, cloudAction: null, cloudNote: "", cloudRecent: null,
     egress: null, ipStep: null, ipBusy: false, // 出口位置：/api/egress；ipStep = null | stay（继续用新位置，行内再确认）
     plan: null, machine: null, update: null, relay: null, planEdit: null, planNote: "", planBusy: false, sectionErr: null,
-    notesOpen: false, upd: null, updNote: "", updBusy: false,
+    notesOpen: false, upd: null, updNote: "", updError: null, updBusy: false,
     relayForm: null,      // { url, token, busy, note }：接入中转
     relayAsk: false,      // 正在二次确认「断开中转」
     fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsNote: "", fsTried: false, fsPaused: false, // 飞书通知：/api/channels/feishu/status
@@ -395,13 +395,14 @@
     const sms = HEADLESS.has(a.platform) ? B(`data-loginmode="sms" data-id="${id}"`, "改用短信验证码", "link") : "";
     const qr = QR_OK(a.platform) ? B(`data-loginmode="qr" data-id="${id}"`, "改用扫码", "link") : "";
     const win = B(`data-loginmode="win" data-id="${id}"`, "在发布机上打开登录窗口", "link");
+    const reconnecting = polls.get(a.id)?.failures >= 3 ? '<span class="say bad" role="status">连不上发布机，正在重试</span>' : "";
     const alt = (...xs) => `<span class="alt">${xs.filter(Boolean).join("")}${cancel}</span>`;
     const box = (inner, cls = "") => `<div class="qr${cls ? ` ${cls}` : ""}">${inner}</div>`;
     switch (lg.step) {
       case "qr":
-        return subRow(6, `${box(lg.qr ? `<img src="${esc(lg.qr)}" alt="登录二维码">` : esc(lg.text || "正在取二维码…"))}<div class="how"><b>用${esc(pf)} App 扫这个码</b><span class="sub">二维码是发布机「${m}」取回来的，几分钟内有效。登录数据只存在那台电脑上，这个服务拿不到。${esc(qrHint(a.platform))}${ui.switched[a.id] ? " 换号：先在 App 里切到要接的号再扫。" : ""}${lg.note ? ` ${esc(lg.note)}` : ""}</span>${alt(sms, win)}</div>`);
+        return subRow(6, `${box(lg.qr ? `<img src="${esc(lg.qr)}" alt="登录二维码">` : esc(lg.text || "正在取二维码…"))}<div class="how"><b>用${esc(pf)} App 扫这个码</b><span class="sub">二维码是发布机「${m}」取回来的，几分钟内有效。登录数据只存在那台电脑上，这个服务拿不到。${esc(qrHint(a.platform))}${ui.switched[a.id] ? " 换号：先在 App 里切到要接的号再扫。" : ""}${lg.note ? ` ${esc(lg.note)}` : ""}</span>${reconnecting}${alt(sms, win)}</div>`);
       case "scanned":
-        return subRow(6, `${box("已扫码")}<div class="how"><b>在手机上点「确认登录」</b><span class="sub">点完这里会自己变成正常，不用回来按什么。</span>${alt()}</div>`);
+        return subRow(6, `${box("已扫码")}<div class="how"><b>在手机上点「确认登录」</b><span class="sub">点完这里会自己变成正常，不用回来按什么。</span>${reconnecting}${alt()}</div>`);
       case "qrold":
         return subRow(6, `${box("二维码<br>过期了", "old")}<div class="how"><b>二维码过期了</b><span class="sub">超过几分钟没有扫。</span><span class="alt">${B(`data-loginmode="qr" data-id="${id}"`, "换一个")}${sms}${cancel}</span></div>`);
       case "sms1":
@@ -409,7 +410,7 @@
       case "sms2":
         return subRow(6, `<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
       case "win":
-        return subRow(6, `<div class="how"><b>到「${m}」前面，在打开的窗口里登录${esc(pf)}</b><span class="sub">${esc(lg.text || "登录窗口已经在那台电脑上打开。登录完回到这里点一下。")}</span>${alt(qr)}</div>${B(`data-done="${id}"`, "我登录好了", "btn pri")}`);
+        return subRow(6, `<div class="how"><b>到「${m}」前面，在打开的窗口里登录${esc(pf)}</b><span class="sub">${esc(lg.text || "登录窗口已经在那台电脑上打开。登录完回到这里点一下。")}</span>${reconnecting}${alt(qr)}</div>${B(`data-done="${id}"`, "我登录好了", "btn pri")}`);
       case "auth":
         return subRow(6, `<div class="how"><b>在新打开的标签页里同意授权</b><span class="sub">${esc(pf)} 的授权页已经在新标签页打开。同意之后这里会自己变成正常。${lg.url ? ` 没弹出就 <a href="${esc(lg.url)}" target="_blank" rel="noopener">点这里打开授权页</a>。` : ""}</span>${alt()}</div>`);
       case "fail":
@@ -622,7 +623,8 @@
 
   function versionCell() {
     const u = ui.update;
-    if (!u) return '<span class="sub">读不到版本</span>';
+    const failure = ui.updError && !updateBusy() ? `<div class="say bad sub" role="alert">没更新成功：${esc(ui.updError.message)}</div>` : "";
+    if (!u) return '<span class="sub">读不到版本</span>' + failure;
     const ver = `<span class="mono">${esc(u.display ?? `${u.version}+${u.short ?? "未知提交"}`)}</span>`;
     if (updateBusy()) return ui.update.waiting ? ver : `${ver}<div class="sub">服务会短暂重启，几十秒后回来</div>`;
     const behind = updateAvailable(u);
@@ -632,7 +634,7 @@
     const notes = releaseNotes(u) ? ` <button class="link" data-notes aria-expanded="${ui.notesOpen}">${ui.notesOpen ? "收起" : "看更新了什么"}</button>` : "";
     const checked = releaseCheck(u) && u.lastCheckAt ? `<div class="sub">上次检查 ${esc(ago(Date.now() - u.lastCheckAt))}</div>` : "";
     const auto = `<div class="sub">自动更新${u.auto ? "开着" : "关着"} <button class="link" data-autoupd="${u.auto ? "off" : "on"}"${ui.updBusy ? " disabled" : ""}>${u.auto ? "关掉" : "打开"}</button>${u.auto ? `　每 ${esc(u.intervalHours)} 小时检查，只在空闲时更新，失败自动退回` : ""}</div>`;
-    return `${ver} ${state}${notes}${checked}${auto}`;
+    return `${ver} ${state}${notes}${failure}${checked}${auto}`;
   }
 
   // ── 出口位置：平台看到的你在哪（ACC-v3-egress-01/04/06）─────────────────────
@@ -720,9 +722,9 @@
     const accountsN = (VK.snapshot()?.accounts ?? []).length;
     const behind = updateAvailable(u);
     let act = "";
-    if (!updateBusy() && u) {
+    if (!updateBusy() && (u || ui.updError)) {
       const dis = !online ? ` disabled title="${esc(machineName())}不在线，上线后才能更新"` : "";
-      act = `<span class="acts">${B("data-updnow", "现在更新", behind ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}`;
+      act = `<span class="acts">${B("data-updnow", ui.updError ? "再试一次" : "现在更新", behind || ui.updError ? "btn" : "link", dis)}</span>${!online ? `<div class="sub">${esc(machineName())}不在线，上线后才能更新</div>` : ""}`;
     }
     const release = releaseNotes(u);
     const notes = ui.notesOpen && release
@@ -785,7 +787,8 @@
   // 最近 7 天的更新失败显示在发布机行下，并计入设备分段。
   const updFailure = () => {
     const uf = ui.update?.lastFailure;
-    return uf && Date.now() - uf.at < 7 * 864e5 ? uf : null;
+    const manualSince = ui.upd?.since ?? ui.updError?.since;
+    return uf && !(uf.at >= manualSince) && Date.now() - uf.at < 7 * 864e5 ? uf : null;
   };
 
   async function savePlanRow() {
@@ -811,7 +814,7 @@
     const pending = {};
     for (const o of ui.today?.others ?? []) pending[o.group.id] = o.total;
     const behind = updateAvailable(ui.update);
-    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (updFailure() ? 1 : 0) + relayFailures().length;
+    const devN = (publisherOffline() ? 1 : 0) + (behind ? 1 : 0) + (egressPaused().length ? 1 : 0) + (ui.updError || updFailure() ? 1 : 0) + relayFailures().length;
     const counts = { accounts: group ? ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length : 0, plan: 0, devices: devN, notify: fsTodo() };
     const needs = Object.values(counts).reduce((sum, count) => sum + count, 0);
     const sub = needs ? `有 ${needs} 件事要处理` : group ? "一切正常" : "还没有账号组";
@@ -946,8 +949,8 @@
   const accPath = (id, what) => `/api/accounts/${encodeURIComponent(id)}/${what}`;
 
   function stopPoll(id) {
-    const t = polls.get(id);
-    if (t) clearInterval(t);
+    const poll = polls.get(id);
+    if (poll) clearInterval(poll.timer);
     polls.delete(id);
   }
   const fail = (id, text) => { stopPoll(id); ui.login[id] = { step: "fail", text }; draw(); };
@@ -958,7 +961,7 @@
     const swapped = ui.switched[id];
     delete ui.switched[id];
     toast("登录正常");
-    await refresh();
+    await refresh().catch((err) => { draw(); toast(`登录正常，但没能刷新账号状态：${err.message}`); });
     if (swapped) {
       const a = acc(id);
       ui.switchedTo[id] = `已换成 ${a?.display_name || "新号"}`;
@@ -984,36 +987,43 @@
     return false;
   }
 
-  let confirming = new Set();
   /** 扫码和窗口登录共用的轮询：状态自己从「等你扫码」走到「已扫码」再到正常，不需要人点按钮。 */
   async function pollOnce(id) {
+    const poll = polls.get(id);
+    if (!poll || poll.pending) return;
+    poll.pending = true;
     try {
-      const r = await post(accPath(id, "login/status"), { accountId: id });
-      const cur = ui.login[id];
-      if (!cur) return;
-      if (r.state === "ok") {
-        if (confirming.has(id)) return;
-        confirming.add(id);
-        try {
-          // 拿到 cookie 不等于能用：B站再过一遍检查，通过才显示正常。
-          if (acc(id)?.platform === "bilibili" || TRACKED.has(acc(id)?.platform)) await confirm(id); else await succeed(id);
-        } finally { confirming.delete(id); }
+      let r;
+      try {
+        r = await post(accPath(id, "login/status"), { accountId: id });
+      } catch {
+        if (polls.get(id) === poll && ++poll.failures === 3) draw();
         return;
       }
+      if (polls.get(id) !== poll) return;
+      const cur = ui.login[id];
+      if (!cur) return;
+      const reconnecting = poll.failures >= 3;
+      poll.failures = 0;
+      poll.lastConnected = Date.now();
+      if (r.state === "ok") {
+        // 拿到 cookie 不等于能用：B站再过一遍检查，通过才显示正常。
+        if (reconnecting) draw();
+        if (acc(id)?.platform === "bilibili" || TRACKED.has(acc(id)?.platform)) await confirm(id); else await succeed(id);
+        return;
+      }
+      if (r.state === "idle" || r.state === "failed") return fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
       if (cur.step === "qr" || cur.step === "scanned" || cur.step === "qrold") {
-        if (r.state === "scanned") { if (cur.step !== "scanned") { ui.login[id] = { step: "scanned" }; draw(); } return; }
+        if (r.state === "scanned" && cur.step !== "scanned") { ui.login[id] = { step: "scanned" }; draw(); return; }
         if (r.state === "expired") { stopPoll(id); ui.login[id] = { step: "qrold" }; draw(); return; }
         if (r.state === "waiting") {
           const qr = r.qr ?? cur.qr;
-          if (qr !== cur.qr || cur.step !== "qr" || r.refreshed) { ui.login[id] = { step: "qr", qr, note: r.refreshed ? "二维码过期了，已自动换成新的，请重新扫码。" : "" }; draw(); }
-          return;
+          if (qr !== cur.qr || cur.step !== "qr" || r.refreshed) { ui.login[id] = { step: "qr", qr, note: r.refreshed ? "二维码过期了，已自动换成新的，请重新扫码。" : "" }; draw(); return; }
         }
-        if (r.state === "failed" || r.state === "idle") return fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
-        return;
       }
-      if (r.state === "idle" || r.state === "failed") fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
-    } catch {
-      /* 轮询里的瞬时错误不打断；超时由 startPoll 兜底 */
+      if (reconnecting) draw();
+    } finally {
+      poll.pending = false;
     }
   }
 
@@ -1021,10 +1031,16 @@
     stopPoll(id);
     let ticks = 0; // 默认 2 秒一次，最多认 10 分钟
     const maxTicks = Math.round(600e3 / POLL_MS);
-    polls.set(id, setInterval(() => {
-      if (++ticks > maxTicks) return fail(id, "10 分钟内没有检测到登录完成：点「重新登录」再试。");
-      pollOnce(id);
-    }, POLL_MS));
+    const poll = { failures: 0, pending: false, lastConnected: Date.now() };
+    poll.timer = setInterval(() => {
+      if (++ticks > maxTicks) {
+        const disconnected = poll.failures > 0 || (poll.pending && Date.now() - poll.lastConnected > 3 * POLL_MS);
+        return fail(id, disconnected ? "连不上发布机：连接恢复后，点「重新登录」再试。"
+          : "10 分钟内没有检测到登录完成：点「重新登录」再试。");
+      }
+      void pollOnce(id);
+    }, POLL_MS);
+    polls.set(id, poll);
   }
 
   async function connectOfficial(id) {
@@ -1245,15 +1261,19 @@
 
   // ── 现在更新 / 自动更新 ──────────────────────────────────────────────────
   async function updateNow() {
+    if (updateBusy()) return;
     const u = ui.update;
     ui.updNote = "";
+    ui.updError = null;
     ui.upd = { from: u?.commit ?? u?.display ?? null, since: Date.now() };
     draw();
     try {
       const result = await post("/api/update", {});
       if (result.queued) ui.update = { ...u, waiting: result };
     } catch (err) {
-      ui.upd = null; ui.updNote = err.message; return draw();
+      ui.updError = { since: ui.upd.since, message: err.message || "发布机没有返回结果，请再试一次。" };
+      ui.upd = null;
+      return draw();
     }
     draw();
     watchUpdate();
@@ -1264,7 +1284,8 @@
     let reads = 0;
     let deadline = (ui.update?.waiting?.waitUntil ?? Date.now()) + 270e3;
     const delay = POLL_MS * 1.5;
-    const done = (note = "") => {
+    const done = ({ note = "", error = "" } = {}) => {
+      if (error) ui.updError = { since: ui.upd.since, message: error };
       ui.upd = null; ui.updNote = note;
       draw();
       void refresh().catch(() => {});
@@ -1282,17 +1303,21 @@
           if (s.lastManualResult?.at >= since) {
             const { result } = s.lastManualResult;
             if (result.ok) { toast(result.message); return done(); }
-            return done(s.lastFailure?.at >= since ? "" : result.error?.message ?? result.message);
+            return done({ error: result.error?.message || result.message ||
+              (s.lastFailure?.at >= since && s.lastFailure.message) ||
+              (s.lastCheckError?.at >= since && s.lastCheckError.message) || "发布机没有给出原因。" });
           }
-          if (s.lastFailure?.at >= since) return done();
-          if (s.lastCheckError?.at >= since) return done(s.lastCheckError.message);
+          if (s.lastFailure?.at >= since || s.lastCheckError?.at >= since) {
+            const failure = s.lastFailure?.at >= since ? s.lastFailure : s.lastCheckError;
+            return done({ error: failure.message || "发布机没有给出原因。" });
+          }
         }
         if (s.waiting) deadline = s.waiting.waitUntil + 270e3;
         reads = s.waiting || s.inProgress ? 0 : reads + 1;
-        if (reads >= 4) return done("没收到更新结果，过一会儿在这一行查看版本。");
+        if (reads >= 4) return done({ note: "没收到更新结果，过一会儿在这一行查看版本。" });
         if (phaseChanged) draw();
       }
-      if (Date.now() > deadline) return done("更新还没完成，过一会儿回来看版本有没有变。");
+      if (Date.now() > deadline) return done({ note: "更新还没完成，过一会儿回来看版本有没有变。" });
       setTimeout(tick, delay);
     }
     setTimeout(tick, delay);
