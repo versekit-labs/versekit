@@ -16,9 +16,9 @@ import { setTimeout as wait } from "node:timers/promises";
 import { paths, migrate, open, getMeta, isInitialised, emit } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
-import { createCoreHandlers } from "../../core/src/handlers.mjs";
+import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
-import { startDaemon } from "../../core/src/daemon.mjs";
+import { offlineError, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
@@ -184,6 +184,7 @@ const LOGIN_SITE = {
 
 let subscriptionCache = null;
 let probing = false;
+const FEISHU_OFFLINE = "离线模式，不连飞书";
 
 /** 后台探一次事件订阅；探到「已订阅」且还没发过测试卡片，就自动发一张（接好后自己往下走）。 */
 function refreshSubscription({ maxAge = 120e3 } = {}) {
@@ -498,6 +499,13 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
     ...buildHandlers(adapters, { log }),
     ...core,
     ...cloud,
+    ...(offline ? {
+      "cloud.status": async () => ({
+        ...await cloud["cloud.status"](),
+        offline: true,
+        message: "离线模式，跳过云端登录状态检查。",
+      }),
+    } : {}),
     // 只读：控制台自检页看后台服务的状态；启停卸载只在本机 CLI 做。
     service: async () => service.status(),
     "account.check": async ({ accountId }) => {
@@ -764,6 +772,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
      * 卡片按钮能不能点，全看这一项——它必须是可见的，不能假装通了。
      */
     "channel.subscription": async () => {
+      if (offline) return { offline: true, subscribed: false, detail: FEISHU_OFFLINE, url: null, checkedAt: null };
       const now = Date.now();
       if (subscriptionCache && now - subscriptionCache.at < 120e3) return subscriptionCache.value;
       const probe = await channelFeishu.probeEvents();
@@ -775,26 +784,28 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
     },
 
     "channel.status": () => {
-      const ready = channelFeishu.ready();
+      const ready = offline ? FEISHU_OFFLINE : channelFeishu.ready();
       const cfg = readConfig().channel?.feishu ?? {};
       const settings = getFeishuSettings();
       const delivery = getFeishuDelivery();
-      const create = channelFeishu.createAppStatus();
+      const create = offline
+        ? { running: false, url: null, qr: null, qrError: null, configured: Boolean(cfg.app_id), appId: cfg.app_id ?? null, error: null }
+        : channelFeishu.createAppStatus();
       const binding = getBinding("feishu");
-      const installed = channelFeishu.installed();
+      const installed = !offline && channelFeishu.installed();
       const configured = Boolean(cfg.app_id) || create.configured;
       const bound = Boolean(binding);
       // 绑定后订阅状态不明或过期：后台悄悄探一次（要等约 10 秒），页面轮询时自然看到结果。
       if (bound && installed && !settings.off) refreshSubscription({ maxAge: subscriptionCache?.value?.subscribed ? 120e3 : 10e3 });
-      const subscription = subscriptionCache?.value ?? null;
+      const subscription = offline ? null : subscriptionCache?.value ?? null;
       const skipped = Boolean(cfg.skipped) || settings.off;
       // 应用建好了但还没配对（老版本留下的状态）：不算「等你扫码」，回到「还没接」，页面给「重新接」。
-      const state = feishuState({
+      const state = offline ? "offline" : feishuState({
         installed, skipped, creating: create.running, configured: false, authorized: ready === null, bound,
         subscribed: subscription ? Boolean(subscription.subscribed) : null, failure: delivery.failure,
       });
       return {
-        // state：none 没接 / qr 等你扫码 / sub 差一步 / ok 接好了 / bad 卡片发不出去 / off 不用飞书 / missing 发布机上没有飞书组件
+        ...(offline ? { offline: true } : {}),
         state,
         installed,
         create,
@@ -817,7 +828,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
     "channel.skip": () => {
       updateConfig({ channel: { feishu: { skipped: true } } });
       patchFeishuSettings({ off: true });
-      channelFeishu.createAppCancel();
+      if (!offline) channelFeishu.createAppCancel();
       return { skipped: true, next: "已选不用飞书；要你确认的只出现在网页的「今天」里" };
     },
     "channel.unskip": () => {
@@ -826,17 +837,28 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       return { skipped: false };
     },
 
-    "channel.app.create.start": () => channelFeishu.createAppStart({ onDone: connectAfterRegistration }),
-    "channel.app.create.status": () => channelFeishu.createAppStatus(),
-    "channel.app.create.cancel": () => channelFeishu.createAppCancel(),
+    "channel.app.create.start": () => {
+      if (offline) throw offlineError("channel.app.create.start");
+      return channelFeishu.createAppStart({ onDone: connectAfterRegistration });
+    },
+    "channel.app.create.status": () => {
+      if (offline) throw offlineError("channel.app.create.status");
+      return channelFeishu.createAppStatus();
+    },
+    "channel.app.create.cancel": () => {
+      if (offline) return { running: false, offline: true };
+      return channelFeishu.createAppCancel();
+    },
 
     "channel.app.set": async ({ appId, appSecret }) => {
+      if (offline) throw offlineError("channel.app.set");
       const r = await channelFeishu.configure({ appId, appSecret });
       updateConfig({ channel: { feishu: { profile: r.profile, app_id: r.appId, configured_at: Date.now() } } });
       return { ...r, next: "应用已保存。要让卡片发给你，请在「通知」里点「接飞书」扫码，或 hifabu channel bind feishu --open-id <你的 open_id>" };
     },
 
     "channel.diagnose": async () => {
+      if (offline) return { ok: true, offline: true, healthy: false, checks: [{ id: "offline", ok: false, detail: FEISHU_OFFLINE }], subscribeUrl: null };
       const checks = [];
       const add = (id, ok, detail, extra = {}) => checks.push({ id, ok, detail, ...extra });
 
@@ -867,6 +889,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
     },
 
     "channel.bind": async ({ openId }) => {
+      if (offline) throw offlineError("channel.bind");
       const who = openId ? { openId, name: null } : await channelFeishu.whoami();
       const bound = bindChannel("feishu", who.openId);
       patchFeishuSettings({ off: false });
@@ -874,6 +897,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
       return { ...bound, who: who.name ?? null };
     },
     "channel.test": async () => {
+      if (offline) throw offlineError("channel.test");
       const binding = getBinding("feishu");
       if (!binding) throw new Error("还没有接飞书：先在系统页「通知」里接上");
       return sendTestCard(binding);
@@ -955,6 +979,14 @@ async function cmdServe() {
   }
 
   const offline = has("--offline");
+  if (offline) {
+    // 环回测试服务也不能把请求重定向到外网。
+    const fetch = globalThis.fetch;
+    globalThis.fetch = async (input, options) => {
+      if (!isLocalRelay(input instanceof Request ? input.url : input)) throw offlineError("fetch");
+      return fetch(input, { ...options, redirect: "error" });
+    };
+  }
   // 离线模式连适配器都不加载：不会有任何东西能走到真实平台。
   const { adapters, errors } = offline ? { adapters: [], errors: [] } : await loadAdapters();
   const log = (m) => (human ? console.log(m) : console.error(m));
@@ -967,9 +999,10 @@ async function cmdServe() {
     state: uploadState,
     connection() {
       const machine = machineRelay();
-      if (machine) return machine.role === "maker" && machine.url ? machine : null;
+      if (machine) return machine.role === "maker" && machine.url && (!offline || isLocalRelay(machine.url)) ? machine : null;
       const relay = readConfig().relay;
       if (typeof relay?.url === "string" && relay.url && typeof relay.push_token === "string" && relay.push_token) {
+        if (offline && !isLocalRelay(relay.url)) return null;
         return { url: relay.url.replace(/\/+$/, ""), token: relay.push_token };
       }
       return null;
@@ -1090,7 +1123,8 @@ function startManualUpdate(log) {
 }
 
 async function cmdUpdate() {
-  const core = createCoreHandlers({});
+  const offline = readDaemonReady()?.offline;
+  const core = createCoreHandlers({ offline });
   // --auto 不在 argv.mjs 的带值参数表里，on|off 就是紧跟在 update 后面的位置参数。
   const auto = has("--auto") ? pos[1] : undefined;
   if (has("--auto") && !["on", "off"].includes(auto)) throw new Error("用法：hifabu update --auto on|off");
@@ -1105,6 +1139,7 @@ async function cmdUpdate() {
   if (has("--now")) {
     const id = has("--detached-update") ? pos[1] : null;
     try {
+      if (offline && !updates.hasLocalUpdateSource()) throw offlineError("update");
       r = await apply();
       if (id) updates.recordManualResult(id, r);
     } catch (err) {
@@ -1571,6 +1606,7 @@ async function cmdCloud() {
     }
   }
   if (!human) out(data);
+  else if (data.offline) console.log(data.message);
   else if (data.loggedIn) console.log(`${data.email} · ${data.role === "maker" ? "制作机" : "发布机"} · 传片${data.relayEnabled ? "已开通" : "未开通"}`);
   else if (data.state === "waiting") console.log(`等待在浏览器里允许。核对码 ${data.code}：${data.url}`);
   else console.log(data.message ?? "这台机器未登录 Hifabu。");
@@ -1643,7 +1679,7 @@ async function cmdRelay() {
   if (sub === "status") {
     const data = await send("relay.status", {}, { log });
     if (human) {
-      const label = { not_configured: "没配置", never: "已配置，还没拉取过", ok: "正常", error: "连不上" }[data.connection];
+      const label = { offline: "离线模式，跳过拉取", not_configured: "没配置", never: "已配置，还没拉取过", ok: "正常", error: "连不上" }[data.connection];
       console.log(`中转：${label}${data.url ? `（${data.url}）` : ""}`);
       if (data.lastPullAt) console.log(`上次拉取：${new Date(data.lastPullAt).toLocaleString()}`);
       if (data.lastError) console.log(`上次出错：${data.lastError.message}`);
@@ -2209,10 +2245,12 @@ async function cmdChannel() {
     return data;
   }
 
-  const missing = sub === "diagnose" ? null : channelFeishu.ready();
+  const offline = readDaemonReady()?.offline;
+  const missing = sub === "diagnose" || offline ? null : channelFeishu.ready();
   if (missing) throw new Error(missing);
 
   if (sub === "bind") {
+    if (offline) throw offlineError("channel.bind");
     const who = val("--open-id") ? { openId: val("--open-id"), name: null } : await channelFeishu.whoami();
     const bound = await send("channel.bind", { openId: who.openId });
     const test = await send("channel.test", {});

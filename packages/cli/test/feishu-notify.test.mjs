@@ -5,13 +5,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { createServer as createHttp } from "node:http";
 import { fileURLToPath } from "node:url";
 
 const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const FAKE = fileURLToPath(new URL("./fixtures/fake-lark.mjs", import.meta.url));
+const FIXTURE_NETWORK = new URL("./fixtures/feishu-test-network.mjs", import.meta.url).href;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cleanups = [];
 after(() => { for (const fn of cleanups) fn(); });
@@ -48,19 +49,21 @@ async function fakeRegistration() {
   return st;
 }
 
-/** 起一个真实 vk 守护进程；larkBin = null 表示发布机上没有飞书组件。 */
-async function boot({ larkBin = FAKE, registration = null } = {}) {
+/** 在线通道行为用假 lark-cli、回环注册服务和出口探测替身验证。 */
+async function boot({ larkBin = FAKE, registration = null, offline = false, seed = "" } = {}) {
   const home = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "vkf-"));
   const lark = mkdtempSync(join(tmpdir(), "vk-fakelark-"));
   const port = await freePort();
-  const env = { ...process.env, HIFABU_HOME: home, HIFABU_NO_BROWSER: "1", FAKE_LARK_DIR: lark, HIFABU_LARK_BIN: larkBin ?? join(lark, "没有这个文件"), ...(registration ? { HIFABU_FEISHU_ACCOUNTS_URL: registration.url, HIFABU_FEISHU_POLL_SCALE: "0.01" } : {}) };
-  const init = spawn(process.execPath, [VK, "init"], { env });
-  await new Promise((r) => init.on("close", r));
-  const child = spawn(process.execPath, [VK, "serve", "--offline", "--port", String(port)], { env, stdio: "ignore" });
+  const env = { ...process.env, HIFABU_HOME: home, HIFABU_NO_BROWSER: "1", FAKE_LARK_DIR: lark, HIFABU_LARK_BIN: larkBin ?? join(lark, "没有这个文件"),
+    HIFABU_FEISHU_ACCOUNTS_URL: registration?.url ?? "https://feishu.invalid",
+    HIFABU_FEISHU_POLL_SCALE: "0.01", HIFABU_RELAY_START_DELAY_MS: "5", HIFABU_UPDATE_API: "" };
+  execFileSync(process.execPath, [VK, "init"], { env });
+  if (seed) execFileSync(process.execPath, ["--input-type=module", "-e", seed], { env });
+  const child = spawn(process.execPath, ["--import", FIXTURE_NETWORK, VK, "serve", ...(offline ? ["--offline"] : []), "--port", String(port)], { env, stdio: "ignore" });
   cleanups.push(() => { child.kill("SIGTERM"); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); rmSync(lark, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 100; i++) {
-    try { if ((await fetch(`${base}/api/channels/feishu/status`)).ok) break; } catch { /* 还没起来 */ }
+    try { if ((await fetch(`${base}/api/bootstrap`)).ok) break; } catch { /* 还没起来 */ }
     await sleep(100);
   }
   const call = async (method, path, body) => {
@@ -75,8 +78,69 @@ async function boot({ larkBin = FAKE, registration = null } = {}) {
     assert.fail(`等不到「${what}」，现在是 ${JSON.stringify(last)}`);
   };
   const go = (name, text = "1") => writeFileSync(join(lark, name), text);
-  return { call, status, until, go, lark, home };
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, ["--import", FIXTURE_NETWORK, VK, ...args], { env, encoding: "utf8" }));
+  return { call, status, until, go, lark, home, cli, base };
 }
+
+test("ACC-offline-01：已绑定的离线服务打开通知和测试卡片时，飞书组件与 fetch 均为零次", async () => {
+  const k = await boot({ offline: true, seed: `
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { paths } from ${JSON.stringify(new URL("../../core/src/index.mjs", import.meta.url).href)};
+    import { updateConfig } from ${JSON.stringify(new URL("../../core/src/config.mjs", import.meta.url).href)};
+    import { bindChannel } from ${JSON.stringify(new URL("../../core/src/store.mjs", import.meta.url).href)};
+    bindChannel("feishu", "ou_fixture");
+    updateConfig({ channel: { feishu: { app_id: "cli_fixture" } } });
+    writeFileSync(join(process.env.FAKE_LARK_DIR, "profile"), "cli_fixture");
+    writeFileSync(join(process.env.FAKE_LARK_DIR, "subscribed"), "1");
+    writeFileSync(join(paths().credentials, "hifabu-machine.json"), JSON.stringify({
+      origin: "https://cloud.invalid", relayUrl: "https://relay.invalid", email: "fixture@example.test",
+      role: "executor", relayEnabled: true, machineToken: "test." + Buffer.from(JSON.stringify({ sub: "0".repeat(26) })).toString("base64url"),
+      refreshToken: "a".repeat(43), checkedAt: 1, expiresAt: 1,
+    }), { mode: 0o600 });
+  ` });
+  const status = await k.status();
+  assert.equal(status.bound, true);
+  assert.equal(status.configured, true);
+  assert.equal(status.offline, true);
+  assert.equal(status.state, "offline");
+  assert.equal(status.ready, "离线模式，不连飞书");
+  assert.equal(status.authorized, false);
+  assert.equal(status.subscription, null);
+  assert.equal(status.testSentAt, null);
+
+  const system = await fetch(k.base + "/system");
+  const html = await system.text();
+  assert.match(system.headers.get("content-security-policy"), /img-src 'self' data: blob:/);
+  const [source] = html.match(/function tabNotify\(\) \{[\s\S]*?\n  \}/);
+  const render = new Function("ui", "esc", `${source}; return tabNotify();`);
+  const row = render({ fs: status }, String);
+  assert.match(row, /<tr><td>离线模式，不连飞书<\/td><\/tr>/);
+  assert.doesNotMatch(row, /接好了|发一张测试卡片/);
+
+  const channel = "/api/channels/feishu";
+  assert.equal((await k.call("GET", channel + "/subscription")).data.offline, true);
+  assert.equal((await k.call("GET", channel + "/diagnose")).data.healthy, false);
+  for (const [path, body] of [
+    [channel + "/test"], [channel + "/bind"], [channel + "/app/create"],
+    [channel + "/app", { appId: "cli_fixture", appSecret: SECRET }],
+    ["/api/relay/pull"], ["/api/relay/connect", { url: "https://relay.invalid", token: "fixture" }],
+    ["/api/update", { check: true }], ["/api/egress/geodb"],
+  ]) {
+    assert.equal((await k.call("POST", path, body)).json.error?.code, "offline_mode", path);
+  }
+  assert.equal((await k.call("GET", "/api/relay")).data.connection, "offline");
+  assert.equal((await k.call("GET", "/api/update")).data.offline, true);
+  const cloud = (await k.call("GET", "/api/cloud/status")).data;
+  assert.equal(cloud.offline, true);
+  assert.equal(cloud.reachable, false);
+  for (const args of [["channel", "test"], ["update", "--check"]]) {
+    assert.throws(() => k.cli(...args), (err) => JSON.parse(err.stdout).error.code === "offline_mode");
+  }
+  assert.equal((await k.status()).testSentAt, null);
+  assert.equal(existsSync(join(k.lark, "calls.log")), false, "飞书组件调用次数为 0");
+  assert.equal(existsSync(join(k.lark, "fetch.log")), false, "fetch 调用次数为 0");
+});
 
 test("发布机上没有飞书组件：写明状态，不出现命令，接不了也不静默（ACC-v3-feishu-01）", async () => {
   const k = await boot({ larkBin: null });

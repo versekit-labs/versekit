@@ -36,6 +36,14 @@ export function apiBase(env = process.env) {
   return base.href.replace(/\/+$/, "");
 }
 
+export function hasLocalUpdateSource() {
+  try {
+    return apiBase() !== DEFAULT_API;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------- 我是哪个提交
 
 const APP_ROOT = fileURLToPath(new URL("../../../", import.meta.url));

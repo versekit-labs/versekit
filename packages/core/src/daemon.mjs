@@ -28,7 +28,7 @@ import { deliverPending, handleCardEvent } from "./notify.mjs";
 import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
-import { startAutoUpdate, buildInfo, displayVersion } from "./update.mjs";
+import { startAutoUpdate, buildInfo, displayVersion, hasLocalUpdateSource } from "./update.mjs";
 import { verifyApproval, applyApproval } from "./approval.mjs";
 import { adoptOrphanAccounts } from "../../driver-browser/src/index.mjs";
 
@@ -543,7 +543,7 @@ function pathExists(pathname) {
   return ROUTES.some((route) => route.regex.test(pathname));
 }
 
-export function createDispatcher({ handlers, log = () => {}, doctor = null, webRoot = WEB_ROOT, assetsDir = join(paths().state, "assets") }) {
+export function createDispatcher({ handlers, log = () => {}, doctor = null, webRoot = WEB_ROOT, assetsDir = join(paths().state, "assets"), offline = false }) {
   return async function dispatch(req, res) {
     const started = Date.now();
     const url = new URL(req.url, "http://127.0.0.1");
@@ -583,7 +583,11 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
         return res.end();
       }
       const file = staticFile(webRoot, pathname);
-      if (file) return serveStatic(res, file);
+      if (file) {
+        // 已保存的账号头像可能指向平台域名，离线页面也不能加载它们。
+        if (offline) res.setHeader("Content-Security-Policy", "img-src 'self' data: blob:");
+        return serveStatic(res, file);
+      }
       return send(res, 404, { ok: false, error: { code: "not_found", message: `没有这个文件：${pathname}` } });
     }
     if (req.method === "POST" && pathname === "/api/assets") {
@@ -779,7 +783,8 @@ async function claimDaemon(socketPath) {
  */
 export const OFFLINE_BLOCKED = new Set([
   "publish", "check", "collect", // runner 的 kind
-  "account.check", "account.connect", "egress.recheck", "account.creator", "account.logout", "account.switch", "collect.now",
+  "account.check", "account.connect", "account.reauth", "account.creator", "account.logout", "account.switch", "collect.now",
+  "egress.recheck", "egress.geodb",
 ]);
 const OFFLINE_BLOCKED_PREFIXES = ["account.login."];
 
@@ -879,7 +884,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     },
   });
 
-  const dispatch = createDispatcher({ handlers, log, doctor, ...(webRoot ? { webRoot } : {}) });
+  const dispatch = createDispatcher({ handlers, log, doctor, offline, ...(webRoot ? { webRoot } : {}) });
   const httpServer = createServer(dispatch);
   const socketServer = createServer(dispatch);
 
@@ -952,7 +957,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   // 后台自动更新（#217）：启动后不久查一次，之后每 update.interval_hours 小时一次，只在空闲时更新。
   // 离线模式不联网，除非明确指了 HIFABU_UPDATE_API（开发机上对着本地假服务器验证）。
   let stopAutoUpdate = () => {};
-  if (autoUpdate && (!offline || readEnv("HIFABU_UPDATE_API"))) {
+  if (autoUpdate && (!offline || hasLocalUpdateSource())) {
     stopAutoUpdate = startAutoUpdate({
       log,
       apply: autoUpdate.apply,
@@ -961,12 +966,15 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     });
   }
 
-  // 发布机后台拉取中转的投递（#226）。拉的是自己的中转，不是平台，离线模式也照常。
+  // 离线时只有本机测试中转可以拉取。
   let stopRelayPull = () => {};
   if (typeof handlers["relay.pull"] === "function") {
     stopRelayPull = startRelayPuller({
       log, pull: () => handlers["relay.pull"](),
-      configured: handlers["relay.status"] && (() => handlers["relay.status"]().configured),
+      configured: handlers["relay.status"] && (() => {
+        const status = handlers["relay.status"]();
+        return status.configured && !status.offline;
+      }),
       startDelayMs: Number(readEnv("HIFABU_RELAY_START_DELAY_MS")) || 5e3,
     });
   }
@@ -1063,7 +1071,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   };
   try {
     // Publish one marker only after both listeners and background setup are ready.
-    writeDaemonFile(infoFile, { pid: process.pid, port: boundPort, socket: socketPath, started_at: Date.now() });
+    writeDaemonFile(infoFile, { pid: process.pid, port: boundPort, socket: socketPath, started_at: Date.now(), ...(offline ? { offline: true } : {}) });
   } catch (err) {
     await daemon.close();
     throw err;

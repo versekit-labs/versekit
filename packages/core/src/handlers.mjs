@@ -10,6 +10,7 @@ import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
 import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from "./index.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
+import { offlineError } from "./daemon.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
@@ -42,6 +43,11 @@ const deviceName = () => {
 const fail = (message, hint) => {
   throw Object.assign(new Error(message), hint ? { hint } : {});
 };
+
+export function isLocalRelay(url) {
+  const parsed = URL.parse(url ?? "");
+  return Boolean(parsed && (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopback(parsed));
+}
 
 const requireGroup = (ref) => store.findGroup(ref) ?? fail(`没有这个账号组：${ref}（在系统页的账号组里看有哪些）`, "vk group list");
 
@@ -615,6 +621,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   let relayRoundAccount;
   const makerConnection = () => {
     const cfg = relayConfig();
+    if (offline && !isLocalRelay(cfg.url)) throw offlineError("relay");
     if (!cfg.url || !cfg.pushToken) {
       if (cfg.accountId) fail("这台电脑还不能传片。请在制作机的 Hifabu 插件里登录。");
       fail("这台电脑还没接入 Hifabu。请在系统页的「设备」里接入，或在 Hifabu 插件里登录。", "vk relay connect <地址> --token <推送 token> --push");
@@ -846,7 +853,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   async function reportPublisherGroups() {
     try {
       const { url, pullToken: token, defaultGroup } = relayConfig();
-      if (!url || !token || (offline && !isLoopback(new URL(url)))) return;
+      if (!url || !token || (offline && !isLocalRelay(url))) return;
       // Reuse the snapshot report from a pull, with no deliveries requested.
       await listDeliveries({
         url, token, states: [], accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES,
@@ -886,6 +893,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   async function pullRound() {
     const cfg = relayConfig();
+    if (offline && !isLocalRelay(cfg.url)) throw offlineError("relay.pull");
     const { accountId } = cfg;
     if (!cfg.url || !cfg.pullToken) {
       if (accountId) fail("这台机器没有发布机的传片连接。请核对 Hifabu 机器角色和中转地址。");
@@ -964,11 +972,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const cfg = relayConfig();
     const st = pullState(cfg.accountId);
     const configured = Boolean(cfg.url && cfg.pullToken);
+    const skipped = offline && !isLocalRelay(cfg.url);
     const errAt = st.last_error?.at ?? 0;
-    const connection = !configured ? "not_configured" : st.last_error && errAt >= (st.last_ok_at ?? 0) ? "error" : st.last_ok_at ? "ok" : "never";
+    const connection = skipped ? "offline" : !configured ? "not_configured" : st.last_error && errAt >= (st.last_ok_at ?? 0) ? "error" : st.last_ok_at ? "ok" : "never";
     const ownRound = cfg.accountId === relayRoundAccount;
     const d = ownRound ? relayDownloading : null;
     return {
+      ...(skipped ? { offline: true } : {}),
       configured,
       pushConfigured: Boolean(cfg.url && cfg.pushToken),
       url: cfg.url,
@@ -999,6 +1009,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "relay.connect": async ({ url, token, push = false, group }) => {
       const clean = String(url ?? "").trim().replace(/\/+$/, "");
+      if (offline && !isLocalRelay(clean)) throw offlineError("relay.connect");
       if (!/^https?:\/\/[^\s/]+/.test(clean)) fail("中转地址要以 https:// 开头（本机测试可以用 http://127.0.0.1:端口）");
       const t = String(token ?? "").trim();
       if (!t) fail("缺令牌：把中转给你的令牌填上", "--token <token>");
@@ -1038,6 +1049,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "update.status": () => {
       const status = updates.statusView();
+      if (offline && !updates.hasLocalUpdateSource()) return { ...status, offline: true };
       const waiting = manualUpdate?.waiting();
       if (waiting) return { ...status, waiting };
       return manualUpdate?.inProgress() ? { ...status, inProgress: true } : status;
@@ -1055,6 +1067,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         log(`[update] 后台自动更新已${cfg.auto ? "打开" : "关闭"}`);
         return { auto: cfg.auto, intervalHours: cfg.intervalHours, message: cfg.auto ? "后台自动更新：开（空闲时更新，失败自动退回）" : "后台自动更新：关（想更新时在系统页点「现在更新」）" };
       }
+      if (offline && !updates.hasLocalUpdateSource()) throw offlineError("update");
       if (check) {
         try {
           return await updates.recordCheck();
