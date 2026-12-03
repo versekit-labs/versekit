@@ -143,6 +143,20 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
   };
   const row = (id) => `[data-acc="${id}"]`;
   const rowText = (id) => tab.eval(`document.querySelector(${JSON.stringify(row(id))})?.innerText || ""`);
+  const addYouTube = async (name) => {
+    await click("[data-addopen]");
+    await tab.waitFor(`document.getElementById("add-platform")`, [], { timeout: 15e3, what: "接入账号表单" });
+    assert.match(await text(), /接入后当场登录/);
+    await tab.eval(`(() => {
+      const s = document.getElementById("add-platform");
+      s.value = "youtube";
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+      const i = document.getElementById("add-name");
+      i.value = ${JSON.stringify(name)};
+      i.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector("[data-add]").click();
+    })()`);
+  };
   const waitNormal = (id, what) => tab.waitFor(`(() => {
     const r = document.querySelector(${JSON.stringify(row(id))});
     return !!r && !r.querySelector("[data-login], .st, .say.bad, .acc-sub") && !/要重新登录|等你扫码|没连上|正常/.test(r.innerText);
@@ -308,17 +322,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await tab.goto(`${base}/system?r=yt1#pollms=200`);
     await tab.waitFor(`document.querySelector("[data-addopen]")`, [], { timeout: 15e3, what: "接入账号按钮" });
     await watch();
-    await click("[data-addopen]");
-    await tab.waitFor(`document.getElementById("add-platform")`, [], { timeout: 15e3, what: "接入账号表单" });
-    await tab.eval(`(() => {
-      const s = document.getElementById("add-platform");
-      s.value = "youtube";
-      s.dispatchEvent(new Event("change", { bubbles: true }));
-      const i = document.getElementById("add-name");
-      i.value = "AssureLane";
-      i.dispatchEvent(new Event("input", { bubbles: true }));
-      document.querySelector("[data-add]").click();
-    })()`);
+    await addYouTube("AssureLane");
     await tab.waitFor(`[...document.querySelectorAll("[data-acc]")].some((r) => /YouTube/.test(r.innerText))`, [], { timeout: 15e3, every: 150, what: "YouTube 账号行" });
     const ytId = db.prepare("SELECT id FROM account WHERE platform = 'youtube'").get().id;
     await waitText(/填你自己在 Google Cloud 控制台里建的 OAuth 客户端的凭证/, "缺凭证时直接给表单");
@@ -419,6 +423,25 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await click("[data-removeyes]");
     await tab.waitFor(`!document.querySelector(${JSON.stringify(row(ytId))})`, [], { timeout: 15e3, every: 150, what: "移除后从列表消失" });
     assert.ok(db.prepare("SELECT removed_at FROM account WHERE id=?").get(ytId).removed_at > 0, "数据库已标记移除");
+
+    // ACC-ytapp-07：接入后直接展开带未验证提示的授权框，授权完成后账号行自动收起。
+    youtube.authorize = true;
+    youtube.unverified = true;
+    const pageTargets = async () => (await tab.send("Target.getTargets")).targetInfos.filter((target) => target.type === "page").map((target) => target.targetId).sort();
+    const beforeAdd = await pageTargets();
+    await addYouTube("BuiltinChannel");
+    await waitText(/打开 YouTube 授权页/, "新接入 YouTube 后直接展开授权框");
+    const builtinId = db.prepare("SELECT id FROM account WHERE platform='youtube' AND removed_at IS NULL").get().id;
+    const link = await tab.eval(`(() => {
+      const a = document.querySelector(${JSON.stringify(`${row(builtinId)} .acc-sub a.btn.pri`)});
+      return a && { text: a.innerText, href: a.href, target: a.target };
+    })()`);
+    assert.deepEqual(link, { text: "打开 YouTube 授权页", href: `${base}/mock-youtube-consent`, target: "_blank" });
+    assert.match(await rowText(builtinId), /点「高级」再点「继续前往 Hifabu」/);
+    assert.deepEqual(await pageTargets(), beforeAdd, "接入后等用户点授权链接，不自行打开窗口");
+    youtube.authorize();
+    await waitNormal(builtinId, "新接入的 YouTube 授权后账号行自动变正常");
+    assert.ok(db.prepare("SELECT last_ok_at FROM account WHERE id=?").get(builtinId).last_ok_at > 0);
 
     // ── 发布机不在线：登录按钮不可用并说明原因 ──
     db.prepare("UPDATE account SET state='expired' WHERE id='a_dy'").run();
