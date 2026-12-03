@@ -243,22 +243,21 @@ test("ACC-layout-15：断开与重新接在「⋯」里，断开前有行内二�
   assert.match(ui.html, /已选不用飞书/);
 });
 
-test("ACC-layout-15：卡片发不出去（bad）按原因给提示和按钮，下方保留三类开关和「⋯」", async () => {
-  // 非网络原因（如授权失效）：主按钮「再发一次试试」+ 次按钮「重新接」
+test("ACC-layout-15 / ACC-sysfix-07：卡片发不出去时重发测试卡，发成功后清除失败提示", async () => {
+  let state = { ...OK_FS(), state: "bad", failure: { at: Date.now() - 60e3, reason: "飞书授权失效了" } };
   const auth = await openNotify({
-    fs: {
-      ...OK_FS(),
-      state: "bad",
-      failure: { at: Date.now() - 60e3, reason: "飞书授权失效了" },
-    },
+    fs: () => state,
     onPost(path) {
-      if (path === "/api/channels/feishu/test") return { ok: true };
+      if (path === "/api/channels/feishu/test") {
+        state = { ...OK_FS(), lastOkAt: Date.now() };
+        return { ok: true };
+      }
       return null;
     },
   });
   assert.doesNotMatch(auth.html, /<table\b/);
   assert.match(auth.html, /class="note pub-note bad"[\s\S]*卡片发不出去：飞书授权失效了/);
-  assert.match(auth.html, /class="btn pri" data-fs="test"[^>]*>再发一次试试<\/button>/);
+  assert.match(auth.html, /class="btn pri" data-fs="test"[^>]*>再发一张试试<\/button>/);
   assert.match(auth.html, /class="btn" data-fs="connect"[^>]*>重新接<\/button>/);
   assert.doesNotMatch(auth.html, /class="st bad">发不出去/);
   // 下方保留三类开关
@@ -267,8 +266,10 @@ test("ACC-layout-15：卡片发不出去（bad）按原因给提示和按钮，�
   assert.match(auth.html, /data-fson="daily"/);
   await auth.click({ fs: "test" });
   assert.ok(auth.requests.some((r) => r.method === "POST" && r.path === "/api/channels/feishu/test"));
+  assert.doesNotMatch(auth.html, /卡片发不出去|飞书授权失效了/);
+  assert.match(auth.html, /data-fs="test"[^>]*>发一张测试卡片/);
 
-  // 网络原因：只给「再发一次试试」并写「网络恢复后会自动重发，不用重新接」，默认不露 data-fs="connect"
+  // 网络原因：只给「再发一张试试」并保留自动重发说明。
   const net = await openNotify({
     fs: {
       ...OK_FS(),
@@ -278,7 +279,7 @@ test("ACC-layout-15：卡片发不出去（bad）按原因给提示和按钮，�
   });
   assert.match(net.html, /卡片发不出去：发布机连不上飞书，可能是网络断了/);
   assert.match(net.html, /网络恢复后会自动重发，不用重新接/);
-  assert.match(net.html, /class="btn pri" data-fs="test"[^>]*>再发一次试试<\/button>/);
+  assert.match(net.html, /class="btn pri" data-fs="test"[^>]*>再发一张试试<\/button>/);
   assert.doesNotMatch(net.html, /data-fs="connect"/);
 });
 
@@ -309,10 +310,12 @@ test("ACC-layout-15：没接好各态（还差一次扫码 / 首次没接 / 不�
   assert.match(fresh.html, /class="btn pri" data-fs="connect"[^>]*>接飞书<\/button>/);
 
   // 3) 缺飞书组件（已绑定与未绑定）
-  const missBound = await openNotify({ fs: { ...OK_FS(), state: "missing", installed: false, bound: true } });
+  const missBound = await openNotify({ fs: { ...OK_FS(), state: "missing", installed: false, bound: true,
+    failure: { at: Date.now(), reason: "发布机上还没有飞书组件" } } });
   assert.doesNotMatch(missBound.html, /<table\b/);
   assert.match(missBound.html, /发布机上还没有飞书组件/);
   assert.match(missBound.html, /class="btn pri" data-fs="connect"[^>]*>恢复飞书<\/button>/);
+  assert.doesNotMatch(missBound.html, /到「这台发布机」里点「安装」|data-component=/);
 
   // 4) 差一步：去飞书里开通
   const sub = await openNotify({ fs: { ...OK_FS(), state: "sub", subscription: { subscribed: false, url: "https://open.feishu.cn/sub" } } });

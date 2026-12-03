@@ -492,12 +492,13 @@ test("ACC-layout-02 点「新建账号组」「改名」「取消」后事件冒
   assert.equal(box.open, false);
 });
 
-test("ACC-layout-09 待确认、没连上、被平台限制的账号不算「要重新登录」", async () => {
+test("ACC-layout-09 / ACC-sysfix-06 待确认、从未登录、没连上、被平台限制的账号不算「要重新登录」", async () => {
   const gA = { id: "g_a", name: "AssureLane" };
   const quiet = [
     { id: "a1", platform: "bilibili", state: "ok", displayState: "unconfirmed" },
     { id: "a2", platform: "youtube", displayState: "unknown" },
     { id: "a3", platform: "tiktok", displayState: "banned" },
+    { id: "a_new", platform: "shipinhao", displayState: "expired", last_ok_at: null, credential_ref: null },
   ];
   const none = createShellHarness({ groups: [gA], current: gA, groupAccounts: async () => quiet });
   await none.shell.render();

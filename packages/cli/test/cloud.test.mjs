@@ -19,9 +19,24 @@ import { callCloud } from "../../cloud/src/transport.mjs";
 import { close, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
 import { ping } from "../../relay/src/index.mjs";
 import { call, ensureDaemon } from "../src/client.mjs";
+import { createCloudHandlers } from "../src/cloud.mjs";
 
 const vk = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const exec = promisify(execFile);
+
+test("ACC-sysfix-10 登录资料损坏时提示重新登录，退出能清理损坏的资料", async (t) => {
+  const credentialsDir = mkdtempSync(join(tmpdir(), "vk-cloud-unreadable-"));
+  t.after(() => rmSync(credentialsDir, { recursive: true, force: true }));
+  const path = join(credentialsDir, "hifabu-machine.json");
+  writeFileSync(path, "{broken json", { mode: 0o600 });
+  const cloud = createCloudHandlers({ credentialsDir, offline: true, openBrowser: assert.fail, log() {} });
+  await assert.rejects(cloud["cloud.status"](), {
+    code: "cloud_credential_unreadable",
+    message: "这台电脑上的 Hifabu 登录资料读不到了，重新登录一次就好",
+  });
+  assert.equal((await cloud["cloud.logout"]()).state, "logged_out");
+  assert.equal(existsSync(path), false);
+});
 
 async function freePort() {
   const socket = createServer();
