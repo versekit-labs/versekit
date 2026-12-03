@@ -72,12 +72,21 @@ async function reuseFile(dest, sha, size, candidates) {
  */
 export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, localFiles = () => [], onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
   const out = { seen: 0, ingested: [], failed: [], skipped: [], pending: [] };
-  const deliveries = await listDeliveries({ url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES, groupSnapshot });
+  const { deliveries, waitingForPublisherUpdateCount, waitingForPublisherUpdateBatch } = await listDeliveries(
+    { url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES, groupSnapshot },
+    { includeMetadata: true },
+  );
   out.seen = deliveries.length;
 
   const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
   const todo = deliveries.filter((d) => wellFormed(d) && !["ingested", "failed"].includes(getRecord(d.id)?.state));
-  onEvent({ type: "round", total: todo.length });
+  const waiting = Number.isSafeInteger(waitingForPublisherUpdateCount) && waitingForPublisherUpdateCount > 0;
+  const batch = waiting && typeof waitingForPublisherUpdateBatch === "string" && /^[0-9a-f]{64}$/.test(waitingForPublisherUpdateBatch)
+    ? waitingForPublisherUpdateBatch : null;
+  onEvent({
+    type: "round", total: todo.length,
+    ...(waiting ? { waitingForPublisherUpdateCount, waitingForPublisherUpdateBatch: batch } : {}),
+  });
 
   for (const d of deliveries) {
     // 中转是外部输入：id 和 sha 要长得对，才拿来拼本地路径。

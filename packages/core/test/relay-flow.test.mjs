@@ -200,6 +200,57 @@ test("ACC-relay-04 新作品出现在「今天」等确认；vk relay status 给
   assert.ok(!JSON.stringify(s).includes(PULL), "状态里没有 token");
 });
 
+test("ACC-outdated-04 发布机显示被挡期数，同一批只通知一次，更新后清零", async () => {
+  let reply = { deliveries: [], waitingForPublisherUpdateCount: 2, waitingForPublisherUpdateBatch: sha("first batch") };
+  const server = createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(reply));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    as(join(ROOT, "waiting-publisher"));
+    core.migrate();
+    updateConfig({ relay: { url: `http://127.0.0.1:${server.address().port}`, pull_token: PULL } });
+    const publisher = createCoreHandlers({ offline: true });
+    const count = (machine = publisher) => machine["relay.status"]().waitingForPublisherUpdateCount;
+    const cards = [];
+    const notification = {
+      channel: { channel: "feishu", async send({ card }) { cards.push(card); return { messageId: "om_local" }; } },
+      binding: { external_user_id: "fake-owner" },
+    };
+    assert.equal(count(), 0);
+    await publisher["relay.pull"]();
+    assert.equal(count(), 2);
+    assert.equal((await deliverPending(notification)).sent, 1);
+
+    const restarted = createCoreHandlers({ offline: true });
+    assert.equal(count(restarted), 2);
+    await restarted["relay.pull"]();
+    assert.equal((await deliverPending(notification)).sent, 0);
+
+    reply.waitingForPublisherUpdateBatch = sha("different IDs, same count");
+    await restarted["relay.pull"]();
+    assert.equal(count(restarted), 2);
+    assert.equal((await deliverPending(notification)).sent, 1);
+    assert.deepEqual(cards.map((card) => card.elements[0].text.content), Array(2).fill(
+      "有 2 期新内容要更新后才能收\n在发布机的「系统」页点「现在更新」，更新后会自动收下。",
+    ));
+
+    reply = { deliveries: [], waitingForPublisherUpdateCount: 0 };
+    await restarted["relay.pull"]();
+    assert.equal(count(restarted), 0);
+    assert.equal((await deliverPending(notification)).sent, 0);
+    reply = { deliveries: [] }; // A relay that predates the extra fields.
+    await restarted["relay.pull"]();
+    assert.equal(count(restarted), 0);
+    assert.equal((await deliverPending(notification)).sent, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    as(PUBLISHER);
+  }
+});
+
 test("ACC-deliver-04 制作机读到入库摘要与来取时间，同一待确认事件供今天和飞书复用", async () => {
   as(PUBLISHER);
   const work = store.listWorks()[0];
@@ -1332,13 +1383,22 @@ test("ACC-covers-03/04/05/06、ACC-outdated-01/02/03: 多封面原样交，发�
   const oldPull = await listDeliveries(publisherConn);
   assert.ok(oldPull.some(({ id }) => id === legacyPush.id));
   assert.ok(!oldPull.some(({ id }) => id === delivery.id));
+  const pullReply = (cfg) => listDeliveries(cfg, { includeMetadata: true });
+  const oldReply = await pullReply(publisherConn);
+  assert.deepEqual(oldReply.deliveries, oldPull);
+  assert.equal(oldReply.waitingForPublisherUpdateCount, 1);
+  assert.match(oldReply.waitingForPublisherUpdateBatch, /^[0-9a-f]{64}$/);
+  assert.equal((await pullReply(publisherConn)).waitingForPublisherUpdateBatch, oldReply.waitingForPublisherUpdateBatch);
   assert.equal((await maker["delivery.show"]({ id: legacyPush.id })).state, "waiting");
   const features = ["cut-targets", "cut-covers"];
-  const wrongVersion = await listDeliveries({ ...publisherConn, accepts: ["hifabu.delivery/2"], features });
-  assert.ok(!wrongVersion.some(({ id }) => id === delivery.id));
+  const wrongVersion = await pullReply({ ...publisherConn, accepts: ["hifabu.delivery/2"], features });
+  assert.ok(!wrongVersion.deliveries.some(({ id }) => id === delivery.id));
+  assert.equal(wrongVersion.waitingForPublisherUpdateCount, 2);
   assert.equal((await maker["delivery.show"]({ id: delivery.id })).state, "waiting_for_publisher_update");
-  const upgradedPull = await listDeliveries({ ...publisherConn, features });
-  assert.deepEqual(upgradedPull.find(({ id }) => id === delivery.id).manifest, doc);
+  const upgradedPull = await pullReply({ ...publisherConn, features });
+  assert.equal(upgradedPull.waitingForPublisherUpdateCount, 0);
+  assert.equal(upgradedPull.waitingForPublisherUpdateBatch, undefined);
+  assert.deepEqual(upgradedPull.deliveries.find(({ id }) => id === delivery.id).manifest, doc);
   assert.equal((await maker["delivery.show"]({ id: delivery.id })).state, "waiting");
 
   const expected = [

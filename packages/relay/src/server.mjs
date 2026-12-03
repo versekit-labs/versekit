@@ -13,7 +13,7 @@
 //   GET  /v1/blobs/:sha                   拉取：支持 Range: bytes=N-（断点续传）
 //   POST /v1/deliveries                   推送：{ id, group, manifest, blobs:[{sha256,size,name}] }，幂等
 //   GET  /v1/deliveries?state=a,b         拉取：默认 pending,downloaded
-//   POST /v1/deliveries/pull              拉取：声明版本和账号组快照，返回同一待投递列表
+//   POST /v1/deliveries/pull              拉取：声明版本和账号组快照，返回可领取的投递和因能力不足留在中转的期数
 //   GET  /v1/deliveries?view=maker        推送：查看投递（不领取）
 //   GET  /v1/group-snapshot              推送：读取同账号最后一份账号组快照
 //   GET  /v1/deliveries/:id               任一 token
@@ -535,10 +535,20 @@ export function createRelayServer({
       const snapshotOnly = state === "" && patch?.groupSnapshot;
       saveActivity(snapshotOnly ? patch : { features: [], ...patch, lastPullAt: now() });
       const want = (state ?? "pending,downloaded").split(",").filter((s) => STATES.includes(s));
-      if (!want.length) return send(res, 200, { deliveries: [] });
-      const rows = allDeliveries().filter((d) => want.includes(d.state) && publisherCanReceive(d.manifest, patch))
-        .sort((a, b) => a.created_at - b.created_at);
-      return send(res, 200, { deliveries: rows.map(view) });
+      if (!want.length) return send(res, 200, { deliveries: [], waitingForPublisherUpdateCount: 0 });
+      const rows = [];
+      const blocked = [];
+      for (const d of allDeliveries()) {
+        if (!want.includes(d.state)) continue;
+        if (publisherCanReceive(d.manifest, patch)) rows.push(d);
+        else if (d.state === "pending" || d.state === "downloaded") blocked.push(d.id);
+      }
+      rows.sort((a, b) => a.created_at - b.created_at);
+      return send(res, 200, {
+        deliveries: rows.map(view),
+        waitingForPublisherUpdateCount: blocked.length,
+        ...(blocked.length ? { waitingForPublisherUpdateBatch: digest(blocked.sort().join(",")).toString("hex") } : {}),
+      });
     };
 
     if (kind === "ping" && m === "GET") {
