@@ -89,6 +89,27 @@ test("ACC-plugin-v2-01: runtime surface and on-demand skill references", () => {
   }
 });
 
+test("ACC-plugin-flow-10/11: skill and site describe queued transfer and cross-chat status", () => {
+  const skill = readFileSync(join(plugin, "skills/handoff/SKILL.md"), "utf8");
+  const trigger = skill.match(/^when_to_use: (.+)$/m)[1];
+  const setup = readFileSync(join(plugin, refs, "setup.md"), "utf8");
+  const status = readFileSync(join(plugin, refs, "status.md"), "utf8");
+  const site = readFileSync(join(root, "site/plugin/index.html"), "utf8");
+  for (const wording of [setup, site]) {
+    assert.match(wording, /照常[^。\n]*排队/);
+    assert.match(wording, /点「申请开通」，通常一个工作日。开通后会自动接着传，不用再说/);
+    assert.doesNotMatch(wording, /重新交付|再说一声|when you ask again/);
+  }
+  for (const question of ["Hifabu 到了吗", "发布机收到了吗", "上次交的到了吗"]) {
+    assert.ok(trigger.includes(question), question);
+    assert.ok(site.includes(question), question);
+  }
+  assert.match(skill, /单说「到了吗」且本会话没有交过作品时不触发/);
+  assert.match(site, /最近 7 天的交付时间和状态，无需投递号/);
+  assert.match(status, /没有投递号时用 `delivery list`.*`createdAt`.*不超过 7 天/);
+  assert.match(status, /按交付时间从新到旧列出选题、交付时间、投递号和状态/);
+});
+
 test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references", () => {
   const directory = join(plugin, "skills");
   for (const file of readdirSync(directory, { recursive: true, withFileTypes: true })) {
@@ -527,6 +548,29 @@ esac
   const overridden = await until(() => [...transport.deliveries.values()].find((row) => row.group === "短片组"));
   assert.equal(overridden.manifest.work.key, delivery.manifest.work.key);
 
+  const archived = { ...delivery, id: "dl_0000000000000070", created_at: Date.now() - 8 * 864e5 };
+  transport.deliveries.set(archived.id, archived);
+  const crossChatStatus = await conversation("发布机收到了吗？", [
+    skill, readRef("status"), bash("delivery", "list"),
+    (input) => {
+      const messages = JSON.stringify(input.messages);
+      assert.match(messages, /createdAt.*不超过 7 天/);
+      assert.ok(messages.includes(delivery.id));
+      assert.ok(messages.includes(overridden.id));
+      assert.ok(messages.includes(archived.id), "the shared list still includes older account deliveries");
+      return [overridden, delivery].map((row) =>
+        `${new Date(row.created_at).toISOString()}，纸飞机，${row.id}，等发布机来取。`).join("\n");
+    },
+  ]);
+  assert.ok(observed(crossChatStatus, /delivery list/));
+  assert.equal(observed(crossChatStatus, /delivery show|work push/), false);
+  assert.ok(crossChatStatus.turns[0].includes(delivery.id));
+  assert.ok(crossChatStatus.turns[0].includes(overridden.id));
+  assert.ok(!crossChatStatus.turns[0].includes(archived.id));
+  transport.deliveries.delete(archived.id);
+  const bareStatus = await conversation("到了吗？", ["你指的是哪件事？"]);
+  assert.deepEqual(bareStatus.tools, []);
+
   const snapshot = transport.groupSnapshot;
   snapshot.reportedAt = Date.now() - 25 * 60 * 60 * 1000;
   const fromPlugin = async (...args) => JSON.parse((await exec(join(installedRoot, "bin/hifabu"), [...transport.args, ...args],
@@ -596,7 +640,7 @@ esac
   await once(updateMarket, "listening");
   t.after(() => new Promise((resolve) => updateMarket.close(resolve)));
   main.env.HIFABU_PLUGIN_MARKETPLACE_URL = `http://127.0.0.1:${updateMarket.address().port}/marketplace.json`;
-  const approvedUpdate = await conversation("上一条投递到了吗？", [
+  const approvedUpdate = await conversation(`投递 ${secondMulti.id} 到了吗？`, [
     skill, readRef("status"), bash("delivery", "show", secondMulti.id),
     (input) => {
       assert.match(JSON.stringify(input.messages), /99\.0\.0/);

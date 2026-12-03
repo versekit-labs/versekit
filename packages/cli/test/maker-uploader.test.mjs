@@ -285,21 +285,38 @@ if (process.argv[2] === "--interactive-fixture") {
     }
   });
 
-  test("ACC-plugin-flow-03: capacity and a disabled upload stay queued with a longer delay", { timeout: 15_000 }, async (t) => {
-    for (const [code, status] of [["disk_low", 507], ["relay_disabled", 403]]) {
+  test("ACC-plugin-flow-03/10: capacity and a disabled upload stay queued with a longer delay", { timeout: 15_000 }, async (t) => {
+    for (const [code, status, message] of [
+      ["disk_low", 507, "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。"],
+      ["relay_disabled", 403, "传片还没开通：到 hifabu.com 的「我的 Hifabu」点「申请开通」，通常一个工作日。开通后会自动接着传，不用再说"],
+    ]) {
       await t.test(code, async (t) => {
         const { directory, fixture } = await setup(t);
         const { manifest } = await versionedAsset(directory, "已有组");
         fixture.response = (url, req) => {
-          if (url.pathname.startsWith("/v1/blobs/") && req.method === "PUT") return { status, body: { error: code } };
+          const blocked = code === "relay_disabled" ? url.pathname.startsWith("/v1/")
+            : url.pathname.startsWith("/v1/blobs/") && req.method === "PUT";
+          if (blocked) return { status, body: { error: code } };
         };
-        const { id } = await fixture.run("work", "push", manifest);
+        if (code === "relay_disabled") {
+          const preview = await fixture.run("work", "push", manifest, "--dry-run");
+          assert.equal(preview.dryRun, true);
+          assert.deepEqual(preview.warnings.find((warning) => warning.code === code), { code, message });
+        }
+        const submission = await fixture.run("work", "push", manifest);
+        const { id } = submission;
+        assert.equal(submission.state, "pending");
+        if (code === "relay_disabled") assert.ok(submission.message.includes(message));
         const { job, event } = await queuedWith(fixture, id, code);
         assert.equal(job.retryAt - job.updatedAt, 30_000);
         assert.equal(event.error_code, code);
         const view = await fixture.run("delivery", "show", id);
         assert.equal(view.state, "queued");
-        assert.equal(view.message, "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。");
+        assert.equal(view.message, message);
+        assert.equal(view.reason, message);
+        if (code === "relay_disabled") {
+          assert.equal((await fixture.run("delivery", "list")).deliveries.find((row) => row.id === id)?.message, message);
+        }
         assert.equal(fixture.deliveries.size, 0);
         // Simulate the retry deadline passing while this computer was off.
         const pid = pidOf(fixture.lock);

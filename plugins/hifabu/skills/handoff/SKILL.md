@@ -1,7 +1,7 @@
 ---
 name: handoff
-description: Hifabu video handoff (交给发布机) and sign out of Hifabu. Never use for a bare “到了吗” without a prior delivery.
-when_to_use: Explicit Hifabu/发布机, 退出 Hifabu, or follow-up after a Hifabu delivery in this chat.
+description: Hifabu video handoff (交给发布机), delivery status in any chat, and sign-out. A bare “到了吗” requires a Hifabu delivery earlier in this chat.
+when_to_use: 交给发布机、退出 Hifabu、有明确指向的进度查询（「Hifabu 到了吗」「发布机收到了吗」「上次交的到了吗」），或本会话交付后的追问。
 argument-hint: "[期号或选题 | status [投递号]]"
 allowed-tools: Bash(hifabu *) Read Glob Grep
 ---
@@ -16,8 +16,8 @@ allowed-tools: Bash(hifabu *) Read Glob Grep
 
 以下参考文件都在 `${CLAUDE_PLUGIN_ROOT}/skills/handoff/references/`。用这个绝对目录读取链接指向的文件。参考里写的插件数据目录沿用此处的实际路径。
 
-1. **分流。** 在本会话交过作品后追问进度，或明确查询 Hifabu 投递时，读 [status.md](references/status.md)，只查进度。退出 Hifabu 时按 [setup.md](references/setup.md) 登出。普通会话里只有「到了吗」不触发。
+1. **分流。** 任何会话里问「Hifabu 到了吗」「发布机收到了吗」「上次交的到了吗」等明确指向交付的进度，或本会话交过作品后追问「到了吗」，读 [status.md](references/status.md)，只查进度。没有投递号也能查最近 7 天。单说「到了吗」且本会话没有交过作品时不触发。退出 Hifabu 时按 [setup.md](references/setup.md) 登出。
 2. **检查这台电脑。** 用 `cloud status`。运行时缺失或没登录时读 [setup.md](references/setup.md)，恢复后接着做。自动更新留到交付完成后再提。
 3. **定素材和账号组。** 读 [project-setup.md](references/project-setup.md)，按需要跑 `scan` 和 `group list`，把素材、各版去向和组放进同一次首次确认：「这样找素材、交到「<账号组>」，对吗？」。多个候选时同一个问题列出选项，收到选择就接着交。已有项目约定、账号组和明确素材时直接交。发布机账号组暂时读不到时，照用记住的组或用户指定的组。两者都没有时在同一次确认里问交到哪一组。缺文案时按 [copy.md](references/copy.md) 拟好直接交。
-4. **暂存、预览再交。** 用 `project prepare '<JSON>'` 暂存、算哈希、生成清单，按已确认的约定和选择保存项目资料。用返回的清单路径跑 `work push <清单> --dry-run`，按 [errors.md](references/errors.md) 处理拒绝。网络、账号组和发布机版本警告允许登记。预览允许时用同一份清单执行 `work push <清单>`。需要说明已发稿改动时，按 `publishedChangedPreview` 与非空的 `publishedChangedPreviewNote` 转述，以正式回报为准。
+4. **暂存、预览再交。** 用 `project prepare '<JSON>'` 暂存、算哈希、生成清单，按已确认的约定和选择保存项目资料。用返回的清单路径跑 `work push <清单> --dry-run`，按 [errors.md](references/errors.md) 处理拒绝。网络、账号组、传片未开通和发布机版本警告允许登记。预览允许时用同一份清单执行 `work push <清单>`。需要说明已发稿改动时，按 `publishedChangedPreview` 与非空的 `publishedChangedPreviewNote` 转述，以正式回报为准。
 5. **报告。** 按 [status.md](references/status.md) 报告投递号、状态、所用素材、封面、文案来源、账号组和已知平台。有组变动警告时查这次投递，照回报说明或续传。有逐支去向时列出对应关系。附上刚拟的全文和「这是我拟的，在发布机确认时可以改」。到发布机的「今天」页或飞书确认后才发布。首次交付完成后可顺带说明能在 `/plugin` 管理自动更新。

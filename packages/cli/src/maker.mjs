@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, SPACE_QUEUE_MESSAGE, waitingForSpace, relayInterrupted } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted } from "../../core/src/maker-handlers.mjs";
 import { getGroupSnapshot, hashFile, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
@@ -295,7 +295,7 @@ async function makerGroupList(connection) {
     return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
   } catch (err) {
     if (err.status === 404) return empty("service_outdated");
-    if (err.retryable || waitingForSpace(err.code) || err.code === "unauthorized") {
+    if (err.retryable || relayQueueBlockMessage(err.code) || err.code === "unauthorized") {
       return { ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" };
     }
     throw err;
@@ -460,12 +460,12 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
       state.putJob({ ...row, hold: "login", reason: "请重新登录 Hifabu，已排队的投递会接着传。" });
       return;
     }
-    if (err.retryable || waitingForSpace(errorCode)) {
+    const blockedMessage = relayQueueBlockMessage(errorCode);
+    if (err.retryable || blockedMessage) {
       const attempts = job.attempts + 1;
-      const space = waitingForSpace(errorCode);
-      const retryAt = updatedAt + (space ? 30_000 * 2 ** Math.min(attempts - 1, 5) : Math.min(30_000, 1000 * 2 ** Math.min(attempts - 1, 5)));
-      const reason = space ? SPACE_QUEUE_MESSAGE : relayInterrupted(errorCode) ? OFFLINE_QUEUE_MESSAGE
-        : errorCode === "publisher_unavailable" ? err.message : "暂时连不上 Hifabu，已排队，会自动接着传。";
+      const retryAt = updatedAt + (blockedMessage ? 30_000 * 2 ** Math.min(attempts - 1, 5) : Math.min(30_000, 1000 * 2 ** Math.min(attempts - 1, 5)));
+      const reason = blockedMessage ?? (relayInterrupted(errorCode) ? OFFLINE_QUEUE_MESSAGE
+        : errorCode === "publisher_unavailable" ? err.message : "暂时连不上 Hifabu，已排队，会自动接着传。");
       state.putJob({ ...row, attempts, retryAt, reason });
       return;
     }
