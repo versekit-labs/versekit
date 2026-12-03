@@ -5,11 +5,16 @@
 // 没有 Chrome 时自动跳过；CI 不跑真浏览器用例（实例竞态），由设计闸门和下面的静态用例兜底。
 //
 // 设置 HIFABU_SHOT_DIR 会顺带把每个状态截图（视口高度等于页面高度）放到那个目录，作为实现证据。
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { chromeUnder } from "../../../scripts/ci/test-cleanup.mjs";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-sys-login-"));
 process.env.HIFABU_HOME = HOME;
@@ -18,6 +23,7 @@ const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { browserPageText, setPageText } = await import("../src/egress.mjs");
 const driver = await import("../../driver-browser/src/index.mjs");
 
 const missing = driver.browserReady();
@@ -28,6 +34,76 @@ const PHONE = "13812345678";
 const CODE = "246810";
 const BILI_RETRY = "B 站没给续期凭据，请在登录窗口里重新扫码";
 const QR = "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="#fff"/><path d="M10 10h30v30H10zM80 10h30v30H80zM10 80h30v30H10zM50 50h20v20H50zM80 80h10v30H80z" fill="#111"/></svg>');
+
+async function checkTestChrome(home) {
+  const end = Date.now() + 2000;
+  let leftover = chromeUnder([home]);
+  while (leftover.length && Date.now() < end) {
+    await delay(100);
+    leftover = chromeUnder([home]);
+  }
+  try {
+    for (const { pid } of leftover) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (err) {
+        if (err.code !== "ESRCH") throw err;
+      }
+    }
+    assert.deepEqual(leftover, [], `测试退出后仍有 Chrome 使用 ${home} 下的 profile`);
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}
+
+after(() => checkTestChrome(HOME));
+
+const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const fakeChrome = fileURLToPath(new URL("../../driver-browser/test/fixtures/fake-chrome.mjs", import.meta.url));
+const startProbe = "data:text/javascript," + encodeURIComponent(`
+  import { migrate } from ${JSON.stringify(new URL("../src/index.mjs", import.meta.url).href)};
+  import { fetchPageText } from ${JSON.stringify(new URL("../../driver-browser/src/index.mjs", import.meta.url).href)};
+  migrate();
+  const probe = () => fetchPageText("http://echo.invalid/"); // 假 Chrome 直接返回 DNS 错误，不发请求。
+  await probe().catch((err) => {
+    if (!err.message.includes("ERR_NAME_NOT_RESOLVED")) throw err;
+  });
+  for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => {
+    // 模拟第一条线路结束，服务收到信号后又轮到下一条线路。
+    setImmediate(() => probe().catch((err) => console.error("收尾期间的探测：" + err.message)));
+  });
+`);
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  test(`ACC-testenv-06：${signal} 关闭探测 Chrome，阻止后续探测重启`, { timeout: 30e3 }, async (t) => {
+    const home = mkdtempSync(join(tmpdir(), "vk-sys-login-"));
+    const service = spawn(process.execPath, ["--import", startProbe, cli, "serve", "--offline", "--port", "0"], {
+      env: { ...process.env, VK_HOME: home, HIFABU_HOME: home, HIFABU_CHROME_BIN: fakeChrome, HIFABU_NO_BROWSER: "", HIFABU_BROWSER_IDLE_MS: "60000" },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const exited = once(service, "close");
+    t.after(async () => {
+      try {
+        if (service.exitCode === null && service.signalCode === null) service.kill("SIGKILL");
+        await exited;
+      } finally {
+        await checkTestChrome(home);
+      }
+    });
+    let log = "";
+    service.stderr.setEncoding("utf8").on("data", (s) => { log += s; });
+    const deadline = Date.now() + 15e3;
+    while (!log.includes("守护进程已启动") && service.exitCode === null && Date.now() < deadline) {
+      await delay(50, undefined, { signal: t.signal });
+    }
+    assert.match(log, /守护进程已启动/, log);
+    assert.equal(chromeUnder([home]).length, 1, "探测 Chrome 在服务退出前还活着");
+
+    service.kill(signal);
+    assert.deepEqual(await once(service, "close", { signal: t.signal }), [0, null], log);
+    assert.match(log, /收尾期间的探测：服务正在关闭/, log);
+  });
+}
 
 test("系统页：扫码自己走到正常、短信转给发布机且不落痕迹、窗口登录才有「我登录好了」、发布机不在线时登录按钮不可用、现在更新", { skip: skipBrowser, timeout: 120e3 }, async (t) => {
   core.migrate();
@@ -83,7 +159,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       return core_["platform.list"]();
     },
     "component.list": () => ({ components: [{ name: "biliup", installed: true }] }),
-    "machine.status": (args) => ({ ...core_["machine.status"](args), name: "书房的 Mac" }), // 截图里不放真实主机名
+    "machine.status": (args) => ({ echo: "203.0.113.42", ...core_["machine.status"](args), name: "书房的 Mac" }), // 本地 IP 回显，截图里不放真实主机名
     "account.login.qr": async ({ accountId }) => { script.qrCalls++; script.qr = "waiting"; script.polls = 0; script.seen.push({ cmd: "qr", accountId }); return { mode: "qr", state: "waiting", qr: QR }; },
     "account.login.status": async ({ accountId }) => {
       script.polls++;
@@ -123,6 +199,14 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
 
   const daemon = await startDaemon({ handlers, runQueue: false, port: 0, socketPath: join(HOME, "sys.sock"), log: (l) => logs.push(String(l)) });
   const base = `http://127.0.0.1:${daemon.port}`;
+  setPageText(() => browserPageText(`${base}/api/machine`));
+  t.after(async () => {
+    try {
+      await Promise.all([driver.closeAllAccounts({ shutdown: true }), daemon.close()]);
+    } finally {
+      setPageText(null);
+    }
+  });
   let tab = null;
   const text = () => tab.eval(`document.querySelector("main").innerText`);
   const click = (sel) => tab.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) throw new Error("找不到 ${sel.replace(/"/g, "'")}"); e.click(); return true; })()`);
@@ -410,6 +494,8 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     assert.doesNotMatch(await rowText(ytId), /Google 还在审核/);
     youtube.authorize();
     await waitNormal(ytId, "改用内置应用授权完成");
+    assert.ok(chromeUnder([driver.accountProfile("egress-probe")]).length, "授权成功时启动了探测 Chrome");
+    assert.deepEqual(store.getEgress()?.lines.map(({ ip }) => ip), ["203.0.113.42", "203.0.113.42"], "两条线路都通过 Chrome 读取本地回显");
 
     // ── ACC-layout-07（走查 A2）：网页上移除账号，行内确认一次后移除 ──
     await click(`${row(ytId)} [data-accmenu]`);
@@ -497,8 +583,6 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     assert.deepEqual(errors, [], "不应有未捕获的 JS 错误");
   } finally {
     if (tab) await tab.close().catch(() => {});
-    await driver.closeAccount(`sys-login-ui-${process.pid}`).catch(() => {});
-    await daemon.close();
   }
 });
 
