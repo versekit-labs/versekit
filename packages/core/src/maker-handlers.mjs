@@ -175,9 +175,14 @@ function alignDeliveryCovers(cuts, pathOf) {
 }
 
 export const OFFLINE_QUEUE_MESSAGE = "已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。";
-export const SPACE_QUEUE_MESSAGE = "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。";
+const SPACE_QUEUE_MESSAGE = "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。";
+const RELAY_DISABLED_MESSAGE = "传片还没开通：到 hifabu.com 的「我的 Hifabu」点「申请开通」，通常一个工作日。";
+export const RELAY_DISABLED_QUEUE_MESSAGE = RELAY_DISABLED_MESSAGE + "开通后会自动接着传，不用再说";
 const PUBLISHER_UPDATE_MESSAGE = "发布机上的 Hifabu 版本旧，暂时收不了这一期：在那台电脑的「系统」页点「现在更新」，更新后会自动收下，不用重新交。";
-export const waitingForSpace = (code) => ["disk_low", "quota_exceeded", "relay_disabled"].includes(code);
+export function relayQueueBlockMessage(code) {
+  if (code === "relay_disabled") return RELAY_DISABLED_QUEUE_MESSAGE;
+  if (code === "disk_low" || code === "quota_exceeded") return SPACE_QUEUE_MESSAGE;
+}
 export const relayInterrupted = (code) => code === "unreachable" || code === "interrupted";
 
 const describeOverage = ({ platform, label, actual, limit, unit }) => `${copyLabel(platform)}${label}超了 ${actual - limit} ${unit}`;
@@ -200,7 +205,7 @@ export function formatWorkPush(data) {
     }
     for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在 Hifabu" : "需上传"}`);
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
-  } else if (data.warning) lines.push(data.warning.message);
+  } else if (data.warning && !data.message.includes(data.warning.message)) lines.push(data.warning.message);
   for (const { cut, account, code, reason, nextStep, blocksConfirm } of data.problems ?? []) {
     const subject = cut ?? (code === "account_needs_login" ? account : null);
     lines.push(`  ${subject ? subject + "：" : ""}${reason}。${blocksConfirm === false ? "" : `${nextStep}后才能确认。`}`);
@@ -279,7 +284,10 @@ async function estimateTransfer(cfg, files, details) {
     return { file: { name, size, upload }, bytes: upload ? size - partial : 0, error };
   }));
   const error = estimates.find((estimate) => estimate.error)?.error;
-  const warning = error && { code: error.code, message: "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。" };
+  const warning = error && {
+    code: error.code,
+    message: error.code === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。",
+  };
   const totalBytes = files.reduce((n, { size }) => n + size, 0);
   const bytes = estimates.reduce((n, estimate) => n + estimate.bytes, 0);
   const speeds = { ...BASELINE_TRANSFER };
@@ -313,9 +321,11 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
     const { id, title, group, totalBytes, createdAt, updatedAt } = row;
     const view = { id, title, group, totalBytes, createdAt, updatedAt, lastPullAt, state, progress };
     if (state === "queued") {
-      const { errorCode, reason, retryAt } = row;
+      const { errorCode, retryAt } = row;
+      const reason = errorCode === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : row.reason;
       let message = "已登记，等后台上传。";
-      if (uploadQueue?.background && (row.hold || waitingForSpace(errorCode) || relayInterrupted(errorCode) ||
+      if (errorCode === "relay_disabled") message = reason;
+      else if (uploadQueue?.background && (row.hold || relayQueueBlockMessage(errorCode) || relayInterrupted(errorCode) ||
           ["group_not_found", "publisher_unavailable"].includes(errorCode))) {
         message = reason ?? message;
       } else if (uploadQueue?.flush) message = "已排队，下次交付时会接着传。";
@@ -396,15 +406,16 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const warnings = [];
       const explicit = usesCutTargets(raw);
       const multiCover = usesCutCovers(raw);
-      const canDefer = (err) => uploadQueue?.background && (err.retryable || waitingForSpace(err.code) ||
-        err.code === "group_not_found" || err.code === "unauthorized");
+      const canDefer = (err) => !!uploadQueue && (err.code === "relay_disabled" ||
+        (uploadQueue.background && (err.retryable || relayQueueBlockMessage(err.code) ||
+          err.code === "group_not_found" || err.code === "unauthorized")));
       const probe = { ...cfg, signal: !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
       const defer = (err) => {
         if (!canDefer(err)) throw err;
         const groups = err.data?.groups ?? [];
-        const message = waitingForSpace(err.code) ? SPACE_QUEUE_MESSAGE
-          : err.code === "group_not_found" && groups.length === 1 ? `发布机上只有「${groups[0]}」，Hifabu 会改交到这个组。`
-          : err.code === "group_not_found" ? "Hifabu 会核对账号组并接着传。" : "发布机连上后会自动收下。";
+        const message = relayQueueBlockMessage(err.code) ??
+          (err.code === "group_not_found" && groups.length === 1 ? `发布机上只有「${groups[0]}」，Hifabu 会改交到这个组。`
+            : err.code === "group_not_found" ? "Hifabu 会核对账号组并接着传。" : "发布机连上后会自动收下。");
         warnings.push({ code: err.code, message });
         return null;
       };
@@ -432,7 +443,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         }
       }
       const acceptsOverlimit = Array.isArray(details?.features) && details.features.includes(COPY_OVERLIMIT);
-      const deferredCopyCheck = (!details && uploadQueue?.background) || waitingForPublisher;
+      const deferredCopyCheck = (!details && (uploadQueue?.background || warnings.some(({ code }) => code === "relay_disabled"))) || waitingForPublisher;
       let copyRefusal;
       if (!acceptsOverlimit && !deferredCopyCheck && explicitOverages.length) {
         const notes = explicitOverages.map(({ cut, overages }) => `「${cut}」${overages.map(describeOverage).join("、")}`);
@@ -539,16 +550,22 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           ...(deferredCopyCheck && explicitOverages.length ? { copyOverlimit: true } : {}) });
         const sent = await uploadQueue.flush?.(cfg, job.id);
         if (sent?.delivery) return submitted(sent.delivery);
-        if (sent?.failure && !sent.failure.retryable) throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
-        const message = warnings.some(({ code }) => relayInterrupted(code)) && uploadQueue.background
+        if (sent?.failure && !sent.failure.retryable && sent.failure.code !== "relay_disabled") {
+          throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
+        }
+        const relayDisabled = sent?.failure?.code === "relay_disabled" || warnings.some(({ code }) => code === "relay_disabled");
+        const message = relayDisabled
+          ? `已排队，投递 ${job.id}。${RELAY_DISABLED_QUEUE_MESSAGE}`
+          : warnings.some(({ code }) => relayInterrupted(code)) && uploadQueue.background
           ? `${OFFLINE_QUEUE_MESSAGE}发布机连上后会自动收下。投递 ${job.id}。`
-          : warnings.some(({ code }) => waitingForSpace(code)) && uploadQueue.background
+          : warnings.some(({ code }) => relayQueueBlockMessage(code)) && uploadQueue.background
           ? `${SPACE_QUEUE_MESSAGE}投递 ${job.id}。`
           : uploadQueue.flush
           ? `已排队，投递 ${job.id}。下次交付会继续${needsUpload ? "上传" : "提交清单"}。`
           : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。` +
             (warnings.some(({ code }) => code === "group_snapshot_unavailable") ? "发布机连上后会自动收下。" : "");
-        const warning = warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
+        const warning = relayDisabled ? { code: "relay_disabled", message: RELAY_DISABLED_QUEUE_MESSAGE }
+          : warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
         return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes(), message: advisory + message, ...(warning ? { warning } : {}) };
       }
       log(needsUpload ? `[relay] 上传文件并提交清单到中转…` : `[relay] 提交清单到中转…`);
@@ -562,7 +579,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       } catch (err) {
         const errorCode = err.code ?? "upload_failed";
         const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "等 Hifabu 有足够的传片空间后再试。"
-          : errorCode === "relay_disabled" ? "请到「我的 Hifabu」申请开通传片。"
+          : errorCode === "relay_disabled" ? RELAY_DISABLED_MESSAGE
           : "请在 Hifabu 查看这条投递的失败原因。");
         const failed = { ...upload, updatedAt: Date.now(), errorCode, reason: err.message, nextStep };
         state.finishJob(id, failed, Date.now() - RETENTION_MS);
@@ -578,7 +595,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const active = uploadQueue ? uploadQueue.list(cfg) : [...uploading.values()].filter((row) => sameMaker(row, cfg));
       const local = active.concat(makerFailures(cfg));
       const result = await listDeliveryStatus(cfg).catch((err) => {
-        if (!local.length || (!err.retryable && !waitingForSpace(err.code) && err.code !== "unauthorized")) throw err;
+        if (!local.length || (!err.retryable && !relayQueueBlockMessage(err.code) && err.code !== "unauthorized")) throw err;
         return { deliveries: [], warning: local.some((row) => row.hold === "login") ? undefined : "暂时无法查询 Hifabu 上的其他投递。" };
       });
       const { lastPullAt = null, downloadBytesPerSecond, warning } = result;
