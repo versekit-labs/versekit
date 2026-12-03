@@ -881,6 +881,21 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     return store.patchRelayState({ pull_accounts: { ...accounts, [accountId]: { ...accounts[accountId], ...patch } } });
   };
 
+  function recordPublisherUpdate(accountId, url, count, batch) {
+    const previous = pullState(accountId).waiting_for_update;
+    if ((previous?.count ?? 0) === count && (previous?.batch ?? null) === batch && (!count || previous.url === url)) return;
+    const revision = (previous?.revision ?? 0) + 1;
+    if (batch) {
+      // Write the event first. A retry before the state is saved uses the same dedupe key.
+      emit({
+        type: "relay.publisher_update_required", severity: "warn",
+        payload: { count, error_code: "publisher_outdated", message: `有 ${count} 期新内容要更新后才能收` },
+        dedupeKey: `relay:publisher-update:${accountId ?? "local"}:${revision}:${batch}`,
+      });
+    }
+    patchPullState(accountId, { waiting_for_update: { count, batch, revision, url } });
+  }
+
   function recordRelay(id, rec, accountId) {
     const key = deliveryKey(accountId, id);
     store.setRelayDelivery(key, rec);
@@ -936,8 +951,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           onEvent: (e) => {
             const rd = relayRound;
             if (!rd) return;
-            if (e.type === "round") rd.total = e.total;
-            else {
+            if (e.type === "round") {
+              rd.total = e.total;
+              recordPublisherUpdate(accountId, cfg.url, e.waitingForPublisherUpdateCount ?? 0, e.waitingForPublisherUpdateBatch ?? null);
+            } else {
               const prev = rd.items.find((i) => i.id === e.id);
               const item = prev ?? { id: e.id, index: e.index, title: e.title ?? null, size: e.size ?? null };
               if (!prev) rd.items.push(item);
@@ -991,6 +1008,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       round: ownRound ? relayRound : null,
       downloading: d ? [{ id: d.id, name: d.name, title: d.title ?? null, received: d.received, total: d.total, percent: d.total ? Math.floor((d.received / d.total) * 100) : 0 }] : [],
       pending: st.pending ?? 0,
+      waitingForPublisherUpdateCount: configured && st.waiting_for_update?.url === cfg.url ? st.waiting_for_update.count : 0,
       recent: st.recent ?? [],
       failures: (st.failures ?? []).filter((f) => now - f.at < RELAY_WEEK_MS),
     };

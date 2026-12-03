@@ -382,11 +382,11 @@
 
   async function cloudTick() {
     const revision = cloudRevision;
-    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent]);
+    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent, waitingForPublisherUpdate()]);
     const before = seen();
     try {
       const status = await VK.request("/api/cloud/status");
-      const relay = status.relayEnabled && status.reachable && status.role === "executor"
+      const relay = ui.relay?.configured || (status.relayEnabled && status.reachable && status.role === "executor")
         ? await VK.request("/api/relay").catch(() => null) : null;
       if (relay && revision === cloudRevision) ui.relay = relay;
       if (revision !== cloudRevision) return;
@@ -691,11 +691,13 @@
     return u?.notes ? { version: versionOf(u), text: u.notes } : null;
   };
   const updateBusy = () => Boolean(ui.upd || ui.update?.waiting || ui.update?.inProgress);
+  const waitingForPublisherUpdate = () => ui.relay?.waitingForPublisherUpdateCount ?? 0;
 
   const notice = (tone, html, acts = "", extra = "") =>
     `<div class="note pub-note${tone ? ` ${tone}` : ""}"><div class="grow">${html}</div>${acts ? `<span class="acts">${acts}</span>` : ""}${extra}</div>`;
   const offlineAttr = () => ui.machine?.online ? "" : ` disabled title="${esc(machineName())}不在线，上线后才能更新"`;
   const offlineWhy = () => ui.machine?.online ? "" : `<p class="sub">${esc(machineName())}不在线，上线后才能更新</p>`;
+  const updateButton = () => B("data-updnow", "现在更新", "btn pri", offlineAttr());
 
   function notesButton() {
     return releaseNotes(ui.update) ? `<button class="link" data-notes aria-expanded="${ui.notesOpen}">${ui.notesOpen ? "收起" : "看更新了什么"}</button>` : "";
@@ -719,11 +721,11 @@
       const checkedVersion = u?.lastCheckAt >= remembered?.at ? u.lastCheck?.latest : null;
       const stopped = failure.to || (remembered?.to && (!checkedVersion || checkedVersion === remembered.to));
       return notice("bad", `<b>更新没成功</b> <span class="sub">${esc(whenText(failure.at))}</span><div class="say sub" role="alert">没更新成功：${esc(plainVersion(failure.message))}</div>${stopped ? '<span class="sub">这个版本不会再自动重试</span>' : ""}${offlineWhy()}`,
-        B("data-updnow", "再试一次", "btn pri", offlineAttr()));
+        waitingForPublisherUpdate() ? "" : B("data-updnow", "再试一次", "btn pri", offlineAttr()));
     }
-    if (!updateAvailable(u)) return "";
+    if (waitingForPublisherUpdate() || !updateAvailable(u)) return "";
     return notice("wait", `<b>有新版本 ${esc(u.lastCheck.latestVersion)}</b><p class="sub">更新要一两分钟，排好的发布不受影响。</p>${offlineWhy()}`,
-      notesButton() + B("data-updnow", "现在更新", "btn pri", offlineAttr()), notesBody());
+      notesButton() + updateButton(), notesBody());
   }
 
   // ── 网络位置：平台看到的你在哪（ACC-v3-egress-01/06）────────────────────────
@@ -909,15 +911,20 @@
 
   function versionRow() {
     const u = ui.update;
-    if (!u) return pubRow("版本", `<div class="say">读不到版本</div>${ui.updNote ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : ""}`);
+    const waiting = waitingForPublisherUpdate();
+    if (!u && !waiting) return pubRow("版本", `<div class="say">读不到版本</div>${ui.updNote ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : ""}`);
     const behind = updateAvailable(u);
-    const state = u.waiting ? "更新已排上" : updateBusy() ? "正在更新…" : behind ? `有新版本 ${esc(u.lastCheck.latestVersion)}` : releaseCheck(u) ? "已是最新" : "还没检查过";
-    const result = ui.updNote && !updateBusy() ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : "";
+    const busy = updateBusy();
+    const state = u?.waiting ? "更新已排上" : busy ? "正在更新…" : behind ? `有新版本 ${esc(u.lastCheck.latestVersion)}` : waiting ? "" : releaseCheck(u) ? "已是最新" : "还没检查过";
+    const status = state ? `<div class="say">${state}</div>` : "";
+    const pending = waiting ? `<div class="say">有 ${esc(waiting)} 期新内容要更新后才能收</div>${offlineWhy()}` : "";
+    const result = ui.updNote && !busy ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : "";
     const error = ui.checkError ? `<div class="say bad" role="alert">没查到有没有新版本：${esc(ui.checkError)}</div>` : "";
-    const idle = !behind && !updateBusy() && !updFailure();
-    const side = idle ? notesButton() + B("data-updcheck", ui.checking ? "正在检查…" : "检查更新", "btn", ` id="upd-check"${ui.checking ? " disabled" : ""}`) : "";
-    const notes = !behind && notesBody() ? `<div class="pub-row"><div class="grow">${notesBody()}</div></div>` : "";
-    return pubRow(`版本 ${esc(versionOf(u))}`, `<div class="say">${state}</div>${result}${error}`, side) + notes;
+    const idle = !behind && !busy && !updFailure();
+    const side = waiting && !busy ? notesButton() + updateButton()
+      : idle ? notesButton() + B("data-updcheck", ui.checking ? "正在检查…" : "检查更新", "btn", ` id="upd-check"${ui.checking ? " disabled" : ""}`) : "";
+    const notes = (!behind || waiting) && notesBody() ? `<div class="pub-row"><div class="grow">${notesBody()}</div></div>` : "";
+    return pubRow(u ? `版本 ${esc(versionOf(u))}` : "版本", status + pending + result + error, side) + notes;
   }
 
   function autoRow() {
@@ -945,7 +952,7 @@
   }
 
   /** 「这台发布机」分段计入页头的件数：不在线，加上每条等人处理的提示。 */
-  const deviceTodo = () => (publisherOffline() ? 1 : 0) + (!updateBusy() && (updFailure() || updateAvailable(ui.update)) ? 1 : 0) +
+  const deviceTodo = () => (publisherOffline() ? 1 : 0) + (!updateBusy() && (updFailure() || updateAvailable(ui.update) || waitingForPublisherUpdate()) ? 1 : 0) +
     (egressPaused().length ? 1 : 0) + (ui.egress?.geoDb && !ui.egress.geoDb.hasCity && ui.egress.geoDb.error ? 1 : 0) +
     missingComponents().length + (receiveBroken() ? 1 : 0) + relayFailures().length;
 

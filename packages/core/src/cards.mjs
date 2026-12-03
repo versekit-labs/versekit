@@ -147,6 +147,11 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       break;
     }
 
+    case "relay.publisher_update_required":
+      title = "发布机需要更新";
+      body = line(guidance(payload.message), "在发布机的「系统」页点「现在更新」，更新后会自动收下。");
+      break;
+
     case "system.dead":
       title = "发布机没响应";
       template = "red";

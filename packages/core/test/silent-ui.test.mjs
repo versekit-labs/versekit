@@ -337,6 +337,26 @@ test("ACC-layout-08 有新版本：一条提示，「看更新了什么」「现
   assert.match(ui.main.innerHTML, /0\.9\.2 · 更新内容<\/b><div class="release-notes">新内容/);
 });
 
+test("ACC-outdated-04 版本行显示被挡期数和现在更新，拉取归零后提示消失", async (t) => {
+  const { state, routes, open } = publisherRoutes();
+  state.relay.waitingForPublisherUpdateCount = 2;
+  routes["POST /api/update"] = () => ({ queued: true, message: "等这条发完就更新" });
+  const ui = await open(t);
+  const version = () => ui.main.innerHTML.split("版本 0.9.1</div>")[1].split("自动更新</div>")[0];
+  assert.match(version(), /有 2 期新内容要更新后才能收.*data-updnow[^>]*>现在更新/s);
+  assert.equal(noticesOf(ui.main.innerHTML).length, 0);
+  await ui.click({ updnow: "" });
+  await settle();
+  assert.ok(ui.requests.some(({ method, path }) => method === "POST" && path === "/api/update"));
+  assert.match(version(), /更新已排上/);
+  assert.doesNotMatch(version(), /data-updnow/);
+
+  state.relay.waitingForPublisherUpdateCount = 0;
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.doesNotMatch(ui.main.innerHTML, /期新内容要更新后才能收/);
+});
+
 test("ACC-layout-08 更新在排队：只说等哪一条发完，没有按钮", async (t) => {
   const { state, open } = publisherRoutes();
   state.update.waiting = { message: "等抖音「演示号」这条发完就更新" };
