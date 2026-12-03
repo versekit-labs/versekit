@@ -301,6 +301,11 @@ const closing = new Map();
 
 let activeInstances = 0;
 const slotWaiters = [];
+let shuttingDown = false;
+
+function checkNotShuttingDown() {
+  if (shuttingDown) throw new Error("服务正在关闭，不能启动 Chrome");
+}
 
 /** 池满时在这里排号；接到下一个空位才继续，不抛「池满」错误。 */
 function acquireSlot() {
@@ -308,14 +313,14 @@ function acquireSlot() {
     activeInstances += 1;
     return Promise.resolve();
   }
-  return new Promise((resolve) => slotWaiters.push(resolve));
+  return new Promise((resolve, reject) => slotWaiters.push({ resolve, reject }));
 }
 
 function releaseSlot() {
   const next = slotWaiters.shift();
   if (next) {
     // 空位直接交给排队者，activeInstances 保持不变（名额已转移）。
-    next();
+    next.resolve();
     return;
   }
   activeInstances = Math.max(0, activeInstances - 1);
@@ -387,6 +392,7 @@ async function pickPort(accountId, profile, rejectedPorts) {
 }
 
 async function startChrome({ accountId, port, profile, headless, deadline }) {
+  checkNotShuttingDown();
   const configured = readEnv("HIFABU_CHROME_BIN");
   const chrome = configured ?? findChrome();
   if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
@@ -419,6 +425,7 @@ async function startChrome({ accountId, port, profile, headless, deadline }) {
   let ready = false;
   try {
     do {
+      checkNotShuttingDown();
       if (spawnError) throw new Error(`Chrome 启动失败：${spawnError.message}`);
       const expectedSocket = listeningSocket;
       if (bindFailed) return null;
@@ -467,6 +474,7 @@ async function startInstance(accountId, { headless = false } = {}) {
   const instance = { accountId, profile, port: null, pid: null, tabs: new Set(), slotHeld: true, headless };
 
   try {
+    checkNotShuttingDown();
     const deadline = Date.now() + 30e3;
     const rejectedPorts = new Set();
     let adopted;
@@ -524,6 +532,7 @@ async function startInstance(accountId, { headless = false } = {}) {
 }
 
 async function ensureInstance(accountId, opts = {}) {
+  checkNotShuttingDown();
   const shutdown = closing.get(accountId);
   if (shutdown) await shutdown;
   const live = instances.get(accountId);
@@ -535,6 +544,7 @@ async function ensureInstance(accountId, opts = {}) {
       await closeAccount(accountId);
     } else {
       const ready = await up(live.port);
+      checkNotShuttingDown();
       if (closing.has(accountId) || instances.get(accountId) !== live) return ensureInstance(accountId, opts);
       // 短暂探测超时不能当作退出，否则会主动断开这个 profile 仍在用的 tab。
       if (ready || (live.child ? live.child.exitCode === null && live.child.signalCode === null : portBelongsToProfile(live.port, live.profile))) {
@@ -543,6 +553,7 @@ async function ensureInstance(accountId, opts = {}) {
       forget(accountId);
     }
   }
+  checkNotShuttingDown();
   const pending = starting.get(accountId);
   if (pending) return pending;
   const task = startInstance(accountId, opts).finally(() => starting.delete(accountId));
@@ -1326,8 +1337,15 @@ export async function logoutAccount(accountId) {
 /**
  * 守护进程退出时调用：关掉本进程管着的所有账号 Chrome（含接管来的）。
  * Chrome 是 detached 起的，守护进程一退它们就成孤儿，空闲定时器也随进程消失。
+ * shutdown 为 true 时永久停止该进程的驱动，默认只关闭当前实例以便之后复用。
  */
-export async function closeAllAccounts() {
+export async function closeAllAccounts({ shutdown = false } = {}) {
+  if (shutdown) {
+    // 关完当前实例后，正在进行的出口探测还可能开始探测下一条线路。先停止接受新请求。
+    shuttingDown = true;
+    // 等空位的启动任务要先退出，否则下面会一直等它们，而它们又在等实例关闭。
+    for (const { reject } of slotWaiters.splice(0)) reject(new Error("服务正在关闭，不能启动 Chrome"));
+  }
   await Promise.allSettled([...starting.values()]);
   const ids = [...instances.keys()];
   const results = await Promise.allSettled(ids.map((id) => closeAccount(id)));
