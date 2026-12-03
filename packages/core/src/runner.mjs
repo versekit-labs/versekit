@@ -8,7 +8,7 @@
 //   · a lane (usually account_id) runs only one job at a time — two publishes on one account is
 //     the fastest way to get rate-limited or flagged
 
-import { enqueue, emit, open, newId } from "./index.mjs";
+import { enqueue, emit, open, newId, transitionPublish, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { ERROR_CODES } from "./errors.mjs";
 import { pausedAccountIds } from "./egress.mjs";
 
@@ -131,6 +131,23 @@ export function createRunner({
     // Quota is not the publish's fault: wait it out without spending the retry budget, otherwise
     // three rate limits in one evening would silently turn a publish into a failure.
     if (policy && policy.countsAttempt === false) {
+      // A quota reset has a known deadline. Return the publish and its existing run to the queue
+      // together so a restart can pick it up without an account check or a new publish request.
+      if (run.kind === "publish" && Number.isSafeInteger(error.retryAt)) {
+        const conn = db();
+        conn.exec("BEGIN IMMEDIATE");
+        try {
+          transitionPublish(run.target_id, "queued", { reason: WAITING_FOR_QUOTA_RESET });
+          conn.prepare("UPDATE run SET state='queued', lease_until=NULL, last_error=?, run_after=? WHERE id=?")
+            .run(message.slice(0, 500), error.retryAt, run.id);
+          conn.exec("COMMIT");
+        } catch (err) {
+          conn.exec("ROLLBACK");
+          throw err;
+        }
+        log(`[runner] ⏸ ${run.kind} ${run.target_id} 等配额重置：${message}`);
+        return;
+      }
       const delay = policy.delayMs ?? BACKOFF_MS[0];
       db()
         .prepare("UPDATE run SET state='queued', lease_until=NULL, last_error=?, run_after=? WHERE id=?")
