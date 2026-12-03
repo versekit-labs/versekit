@@ -199,6 +199,10 @@ async function runtimeChecks() {
     { name: 'default', run: '' },
     { name: 'edit', run: "document.querySelector('[data-edit],[data-m=edit]')?.click()" },
     { name: 'seg2', run: "document.querySelectorAll('.seg button')[1]?.click()" },
+    ...(URL_ARG ? [
+      { name: 'seg3', run: "document.querySelectorAll('.seg button')[2]?.click()" },
+      { name: 'seg4', run: "document.querySelectorAll('.seg button')[3]?.click()" }
+    ] : []),
     { name: 'cut2', run: "document.querySelectorAll('.step')[1]?.click()" }
   ];
 
@@ -212,7 +216,7 @@ async function runtimeChecks() {
           add('page-missing', `${page} 无法访问 ${URL_ARG}：${e.message}`); continue;
         }
       }
-      for (const width of [1440, 390]) {
+      for (const width of [1360, 390]) {
         const seenErrors = new Set();
         const reportConsoleErrors = tag => {
           const batch = consoleErrors.splice(0);
@@ -224,11 +228,21 @@ async function runtimeChecks() {
         };
         consoleErrors.length = 0; // 上一页/上一视口的迟到事件不归到这一页
         await send('Emulation.setDeviceMetricsOverride', {
-          width, height: width === 1440 ? 900 : 844,
+          width, height: width === 1360 ? 900 : 844,
           deviceScaleFactor: 1, mobile: width === 390
         });
         await send('Page.navigate', { url });
         await sleep(650);
+        if (URL_ARG) {
+          for (let w = 0; w < 25; w++) {
+            const ready = await send('Runtime.evaluate', {
+              returnByValue: true,
+              expression: "!/正在读/.test(document.querySelector('main')?.textContent || '')"
+            });
+            if (ready.result?.result?.value) break;
+            await sleep(120);
+          }
+        }
         for (const st of STATES) {
           if (st.run) {
             await send('Runtime.evaluate', { expression: st.run });
@@ -239,10 +253,12 @@ async function runtimeChecks() {
           expression: `(() => {
             const vw = ${width};
             const out = { docW: document.documentElement.scrollWidth, small: [], hiddenShown: [], overflow: [] };
-            document.querySelectorAll('button,a,select,input,textarea').forEach(e => {
+            const checkWidth = ${Boolean(URL_ARG)};
+            document.querySelectorAll('button,a,select,input,textarea,[role="switch"]').forEach(e => {
+              if (e.tagName === 'INPUT' && (e.type === 'checkbox' || e.type === 'radio')) return;
               const b = e.getBoundingClientRect();
-              if (b.height > 0 && b.height < 32 && b.width > 0) {
-                out.small.push((e.className || e.tagName) + ' ' + Math.round(b.height));
+              if (b.height > 0 && b.width > 0 && (b.height < 32 || (checkWidth && b.width < 32))) {
+                out.small.push((e.className || e.tagName) + ' ' + Math.round(b.width) + 'x' + Math.round(b.height));
               }
             });
             document.querySelectorAll('[hidden]').forEach(e => {
