@@ -7,7 +7,7 @@
 //     thumbnails.set / playlistItems.insert / playlists.insert = 50，captions.insert = 400。
 //   https://developers.google.com/youtube/v3/determine_quota_cost
 //   https://developers.google.com/youtube/v3/getting-started
-// 项目过审后额度可以申请调高：数字写进 config.json（youtube.daily_inserts / youtube.daily_units）
+// 向 YouTube 申请调高额度后：数字写进 config.json（youtube.daily_inserts / youtube.daily_units）
 // 或环境变量（HIFABU_YOUTUBE_DAILY_INSERTS / HIFABU_YOUTUBE_DAILY_UNITS），不要改这里的默认值。
 //
 // 记账文件放在本机凭证目录里（youtube/_quota.json，权限 600），适配器不碰数据库。
@@ -114,7 +114,7 @@ export function shortfall(clientId, need, now = Date.now()) {
   const u = usage(clientId, now);
   const reset = nextPtMidnight(now);
   if (u.inserts + need.inserts > lim.inserts) {
-    return `今天 YouTube 的上传配额不够：本机记账已上传 ${u.inserts}/${lim.inserts} 次，再传一条会超；没有开始上传。${ptLabel(reset)}重置后再发（项目过审后可以申请调高每日额度）`;
+    return `今天 YouTube 的上传配额不够：本机记账已上传 ${u.inserts}/${lim.inserts} 次，再传一条会超；没有开始上传。${ptLabel(reset)}重置后再发（可以向 YouTube 申请调高每日额度）`;
   }
   if (u.units + need.units > lim.units) {
     return `今天 YouTube 的接口配额不够：本机记账已用 ${u.units}/${lim.units} 单位，这条发布预计还要 ${need.units}；没有开始上传。${ptLabel(reset)}重置后再发`;
