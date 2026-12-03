@@ -33,7 +33,12 @@ ZSHRC="$HOME/.zshrc"
 mkdir -p "$STATE_DIR"
 
 # bash 3.2 的 -nt 只比较到秒，同一秒内改 key 也要使旧状态失效。
-file_stamp() { stat -c '%Y %y' "$1" 2>/dev/null || stat -f '%Fm' "$1" 2>/dev/null; }
+file_stamp() {
+  local stamp epoch
+  stamp=$(stat -L -c '%Y %y' "$1" 2>/dev/null || stat -L -f '%Fm' "$1" 2>/dev/null) || return 1
+  epoch=${stamp%%[ .]*}
+  printf '%020d%s\n' "$epoch" "${stamp#"$epoch"}"
+}
 
 # 从 ~/.zshrc 的 export 行取密钥。
 # 为什么要读它：automation / launchd 不经登录 shell，环境里没有用户交互终端 export 的
@@ -110,7 +115,7 @@ if [ "${ARKCLI_CODING_PLAN_API_KEY-unset}" = "" ] || [ "${QWEN_TOKEN_PLAN_CN_API
 if [ "$use_cache" = 1 ] && [ "$VOLC_SKIP" = 0 ] && [ "${1:-}" != "--force" ] && [ -f "$CACHE" ]; then
   cache_stamp=$(file_stamp "$CACHE")
   if [ -n "$cache_stamp" ] && ! [[ "$fresh_after" > "$cache_stamp" ]]; then
-    age=$(( $(date +%s) - ${cache_stamp%%[ .]*} ))
+    age=$(( $(date +%s) - 10#${cache_stamp%%[ .]*} ))
     if [ "$age" -lt "$TTL" ]; then cat "$CACHE"; exit 0; fi
   fi
 fi
