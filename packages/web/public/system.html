@@ -1553,7 +1553,6 @@
       ui.addOpen = false; ui.addName = ""; ui.addBusy = false; ui.addNote = ""; ui.addBad = false;
       await refresh();
       if (r.existed) return toast("这个账号已经在组里了");
-      if (builtinYouTube(body)) return;
       await startLogin(r.id, undefined, { componentReady });
     } catch (err) {
       ui.addBusy = false;
