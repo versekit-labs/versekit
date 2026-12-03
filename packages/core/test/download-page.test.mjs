@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync,
@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { formatBytes, renderDownloadPage, renderUnavailablePage } from "../../../site/download/render.mjs";
-import { fakeRelease, NODE_VERSION } from "./install-fixtures.mjs";
+import { fakeRelease, installTestScope, NODE_VERSION } from "./install-fixtures.mjs";
 
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
 const PUBLISH_SCRIPT = join(REPO, "deploy/hifabu/publish-release.mjs");
@@ -314,9 +314,11 @@ copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--
   assert.deepEqual(readFileSync(latestPath), replacementPointer);
 });
 
-test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下载源上原样跑通", async (t) => {
+test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下载源上原样跑通", { timeout: 120000 }, async (t) => {
   const work = mkdtempSync(join(platform() === "darwin" ? "/tmp" : tmpdir(), "hifabu-dl-e2e-"));
   const home = join(work, "home");
+  const scope = installTestScope(home, { dir: work });
+  t.after(scope.close);
   const cwd = join(work, "run");
   mkdirSync(home, { recursive: true });
   mkdirSync(cwd, { recursive: true });
@@ -357,12 +359,17 @@ test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下�
     if (body === undefined) return res.writeHead(404).end("not found");
     res.end(body);
   });
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}/download`;
 
   const env = {
     ...process.env,
     HOME: home,
+    TMPDIR: home,
     HIFABU_HOME: home,
     HIFABU_PREFIX: join(home, ".versekit"),
     HIFABU_PORT: String(port),
@@ -373,13 +380,6 @@ test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下�
     HIFABU_SERVICE_LABEL: `com.hifabu.test.dl.${process.pid}`,
     SHELL: "/bin/zsh",
   };
-  t.after(async () => {
-    const cli = join(home, ".versekit", "bin", "hifabu");
-    if (existsSync(cli)) spawnSync(cli, ["service", "uninstall", "--service-only"], { env, stdio: "ignore" });
-    await new Promise((r) => server.close(r));
-    rmSync(work, { recursive: true, force: true });
-  });
-
   const rel = fakeRelease(base, {
     version: "0.3.0",
     commit: "a".repeat(40),
@@ -406,17 +406,8 @@ test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下�
   assert.equal(lines[1], `echo "${installSha}  install.sh" | shasum -a 256 -c`);
   assert.equal(lines[2], "bash install.sh");
 
-  const run = await new Promise((resolve) => {
-    const child = spawn("bash", ["-euo", "pipefail", "-c", lines.join("\n")], {
-      cwd, env, stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => { stdout += d; });
-    child.stderr.on("data", (d) => { stderr += d; });
-    child.on("close", (status) => resolve({ status, stdout, stderr }));
-  });
-  assert.equal(run.status, 0, `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+  const run = await scope.run("bash", ["-euo", "pipefail", "-c", lines.join("\n")], { cwd, env });
+  assert.equal(run.code, 0, `stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
   assert.match(run.stdout, /install\.sh: OK/);
   assert.match(run.stdout, /装好了/);
   assert.ok(existsSync(join(home, ".versekit", "node", "bin", "node")));

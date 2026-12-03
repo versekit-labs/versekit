@@ -6,14 +6,14 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { createServer as netServer } from "node:net";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync, renameSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir, platform, arch } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fakeRelease, NODE_VERSION } from "../../core/test/install-fixtures.mjs";
+import { fakeRelease, installTestScope, NODE_VERSION } from "../../core/test/install-fixtures.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const INSTALL_SH = join(ROOT, "install.sh");
@@ -27,7 +27,7 @@ const B = "b".repeat(40);
 const C = "c".repeat(40);
 const OLD_SERVICE = "com.versekit.daemon";
 const NEW_SERVICE = "com.hifabu.daemon";
-const homes = [];
+let homeCount = 0;
 let server;
 let base;
 let servedRelease = "app-1";
@@ -124,25 +124,29 @@ before(async () => {
   ]));
 });
 
-after(() => {
-  for (const h of homes) {
-    const vk = join(h.home, ".versekit", "bin", "vk");
-    if (existsSync(vk)) spawnSync(vk, ["service", "uninstall", "--service-only"], { env: h.env, stdio: "ignore" });
+after(async () => {
+  try {
+    await main?.scope.close();
+  } finally {
+    server?.close();
+    server?.closeAllConnections();
+    rmSync(WORK, { recursive: true, force: true });
   }
-  server?.close();
-  server?.closeAllConnections?.();
-  rmSync(WORK, { recursive: true, force: true });
 });
 
-async function newHome(extra = {}) {
+async function newHome(t, extra = {}) {
   const home = mkdtempSync(join(WORK, "home-"));
+  const label = `com.versekit.test.${process.pid}.${homeCount++}`;
+  const scope = installTestScope(home);
+  t?.after(scope.close);
   const port = await freePort();
   const env = {
     ...process.env,
     HOME: home,
+    TMPDIR: home,
     SHELL: "/bin/zsh",
     HIFABU_PORT: String(port),
-    HIFABU_SERVICE_LABEL: `com.versekit.test.upd.${process.pid}.${homes.length}`,
+    HIFABU_SERVICE_LABEL: label,
     HIFABU_SERVICE_MANAGER: "detach",
     HIFABU_OFFLINE: "1",
     HIFABU_NO_OPEN: "1",
@@ -156,21 +160,14 @@ async function newHome(extra = {}) {
     ...extra,
   };
   delete env.HIFABU_HOME;
+  delete env.VK_HOME;
   delete env.HIFABU_PREFIX;
-  const h = { home, port, env, prefix: join(home, ".versekit") };
-  homes.push(h);
-  return h;
+  delete env.VERSEKIT_PREFIX;
+  return { home, port, env, scope, prefix: join(home, ".versekit") };
 }
 
 const sh = (h, cmd, args, opts = {}) =>
-  new Promise((resolve) => {
-    const child = spawn(cmd, args, { env: { ...h.env, ...opts.env }, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => (stdout += d));
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
-  });
+  h.scope.run(cmd, args, { cwd: opts.cwd, env: { ...h.env, ...opts.env } });
 const vkOf = (h) => join(h.prefix, "bin", "vk");
 const vk = (h, ...args) => sh(h, vkOf(h), args);
 const hifabuOf = (h) => join(h.prefix, "bin", "hifabu");
@@ -298,7 +295,7 @@ async function installV1(h) {
 
 for (const manager of ["launchd", "systemd"]) {
   test(`ACC-brand-06 ${manager}：自检失败恢复旧服务，通过后只保留新服务和原数据`, { timeout: 120000 }, async (t) => {
-    const h = await newHome({ HIFABU_SERVICE_LABEL: OLD_SERVICE });
+    const h = await newHome(t, { HIFABU_SERVICE_LABEL: OLD_SERVICE });
     fakeServiceManager(h, manager);
     h.env.HIFABU_HOME = h.home;
     await installV1(h);
@@ -402,10 +399,11 @@ for (const manager of ["launchd", "systemd"]) {
   });
 }
 
+// These cases exercise successive operations on the same installation.
 let main;
 
 test("ACC-update-01 装好的程序知道自己是哪个提交：app/.versekit-build.json 与 vk version（版本 + 短提交号 + 安装时间）", { timeout: 120000 }, async () => {
-  main = await newHome();
+  main = await newHome(null);
   await installV1(main);
   const stamp = JSON.parse(readFileSync(join(main.prefix, "app/.versekit-build.json"), "utf8"));
   assert.equal(stamp.commit, A);
@@ -474,8 +472,8 @@ test("ACC-update-02 已是最新时 vk update 什么都不动", { timeout: 60000
   assert.equal(appVersion(main), "0.1.0");
 });
 
-test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，发完自动启动更新", { timeout: 60000 }, async () => {
-  const fixture = await newHome();
+test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，发完自动启动更新", { timeout: 60000 }, async (t) => {
+  const fixture = await newHome(t);
   await installV1(fixture);
   const seeded = await sh(fixture, vkOf(fixture), ["demo", "seed"], { env: { VK_HOME: fixture.home } });
   assert.equal(seeded.code, 0, seeded.stdout + seeded.stderr);
@@ -655,6 +653,7 @@ test("ACC-release-03 校验不通过时拒绝执行安装脚本", { timeout: 120
 });
 
 test("ACC-release-03 下载断线只记日志，不产生更新失败事件或提醒", { timeout: 120000 }, async (t) => {
+  t.after(() => main?.scope.close());
   servedRelease = "app-bad";
   const before = json(await vk(main, "events"));
   const state = json(await vk(main, "version", "--json"));
@@ -676,8 +675,8 @@ test("ACC-release-03 下载断线只记日志，不产生更新失败事件或�
   }
 });
 
-test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新（脱离守护进程跑完，服务换成新版本）", { timeout: 180000 }, async () => {
-  const h = await newHome({ HIFABU_UPDATE_START_DELAY_MS: "1500" });
+test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新（脱离守护进程跑完，服务换成新版本）", { timeout: 180000 }, async (t) => {
+  const h = await newHome(t, { HIFABU_UPDATE_START_DELAY_MS: "1500" });
   // 装 v1 后再发布新版，避免安装过程中触发自动更新。
   await installV1(h);
   assert.equal(appVersion(h), "0.1.0");
@@ -725,7 +724,7 @@ test("ACC-update-03 自动更新关掉：服务启动后不检查、不更新", 
   });
   await new Promise((resolve) => updateServer.listen(0, "127.0.0.1", resolve));
 
-  const h = await newHome({
+  const h = await newHome(t, {
     HIFABU_UPDATE_API: `http://127.0.0.1:${updateServer.address().port}`,
     HIFABU_UPDATE_START_DELAY_MS: "500",
   });

@@ -7,12 +7,12 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { createServer as netServer } from "node:net";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync } from "node:fs";
 import { tmpdir, platform, arch } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fakeRelease, NODE_VERSION } from "./install-fixtures.mjs";
+import { fakeRelease, installTestScope, NODE_VERSION } from "./install-fixtures.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const INSTALL_SH = join(ROOT, "install.sh");
@@ -25,7 +25,7 @@ const A = "a".repeat(40);
 const B = "b".repeat(40);
 const FIRST = "0.1.0";
 const SECOND = "9.9.9";
-const homes = [];
+let homeCount = 0;
 const hits = [];
 let server;
 let base;
@@ -116,24 +116,30 @@ before(async () => {
 });
 
 after(async () => {
-  // 兜底：把每个临时 HOME 里还活着的测试服务拆掉。
-  for (const h of homes) {
-    const vk = join(h.home, ".versekit", "bin", "vk");
-    if (existsSync(vk)) spawnSync(vk, ["service", "uninstall", "--service-only"], { env: h.env, stdio: "ignore" });
+  try {
+    await main?.scope.close();
+  } finally {
+    server?.close();
+    server?.closeAllConnections();
+    rmSync(WORK, { recursive: true, force: true });
   }
-  server?.close();
-  rmSync(WORK, { recursive: true, force: true });
 });
 
-async function newHome(extra = {}) {
+async function newHome(t, extra = {}) {
   const home = mkdtempSync(join(WORK, "home-"));
+  const label = `com.versekit.test.${process.pid}.${homeCount++}`;
+  const scope = installTestScope(home, {
+    launchdLabel: extra.HIFABU_SERVICE_MANAGER === "" ? label : undefined,
+  });
+  t?.after(scope.close);
   const port = await freePort();
   const env = {
     ...process.env,
     HOME: home,
+    TMPDIR: home,
     SHELL: "/bin/zsh",
     HIFABU_PORT: String(port),
-    HIFABU_SERVICE_LABEL: `com.versekit.test.${process.pid}.${homes.length}`,
+    HIFABU_SERVICE_LABEL: label,
     HIFABU_SERVICE_MANAGER: "detach",
     HIFABU_OFFLINE: "1",
     HIFABU_NO_OPEN: "1",
@@ -142,21 +148,14 @@ async function newHome(extra = {}) {
     ...extra,
   };
   delete env.HIFABU_HOME;
+  delete env.VK_HOME;
   delete env.HIFABU_PREFIX;
-  const h = { home, port, env };
-  homes.push(h);
-  return h;
+  delete env.VERSEKIT_PREFIX;
+  return { home, port, env, scope };
 }
 
 const sh = (h, cmd, args, opts = {}) =>
-  new Promise((resolve) => {
-    const child = spawn(cmd, args, { env: { ...h.env, ...opts.env }, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => (stdout += d));
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
-  });
+  h.scope.run(cmd, args, { cwd: opts.cwd, env: { ...h.env, ...opts.env } });
 const install = (h, opts) => sh(h, "bash", [INSTALL_SH], opts);
 const vkOf = (h) => join(h.home, ".versekit", "bin", "vk");
 
@@ -173,8 +172,8 @@ const status = (port, path = "/today") =>
 
 const markerCount = (file) => (readFileSync(file, "utf8").match(/# >>> versekit >>>/g) ?? []).length;
 
-test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优先", { timeout: 120000 }, async () => {
-  const h = await newHome();
+test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优先", { timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
   const data = join(h.home, "data");
   delete h.env.HIFABU_PORT;
   Object.assign(h.env, {
@@ -184,24 +183,20 @@ test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优�
     VERSEKIT_APP_SHA256: "invalid",
     HIFABU_APP_SHA256: "",
   });
-  try {
-    const r = await install(h);
-    assert.equal(r.code, 0, r.stdout + r.stderr);
-    assert.equal(await status(h.port), 200);
-    assert.ok(existsSync(join(data, ".local/state/versekit/vk.db")));
-    assert.equal(r.stderr.match(/VK_HOME 已改名为 HIFABU_HOME/g)?.length, 1, r.stderr);
-    assert.equal(r.stderr.match(/VERSEKIT_PORT 已改名为 HIFABU_PORT/g)?.length, 1, r.stderr);
-    assert.doesNotMatch(r.stderr, /(?:VERSEKIT_SERVICE_MANAGER|VERSEKIT_APP_SHA256) 已改名/);
-  } finally {
-    if (existsSync(vkOf(h))) await sh(h, vkOf(h), ["service", "uninstall", "--service-only"]);
-  }
+  const r = await install(h);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(await status(h.port), 200);
+  assert.ok(existsSync(join(data, ".local/state/versekit/vk.db")));
+  assert.equal(r.stderr.match(/VK_HOME 已改名为 HIFABU_HOME/g)?.length, 1, r.stderr);
+  assert.equal(r.stderr.match(/VERSEKIT_PORT 已改名为 HIFABU_PORT/g)?.length, 1, r.stderr);
+  assert.doesNotMatch(r.stderr, /(?:VERSEKIT_SERVICE_MANAGER|VERSEKIT_APP_SHA256) 已改名/);
 });
 
 // 这几条按顺序依赖同一个临时 HOME：装 → 升级 → 卸载。
 let main;
 
 test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node 和程序，先预告服务", { timeout: 120000 }, async (t) => {
-  main = await newHome();
+  main = await newHome(null);
   const start = hits.length;
   const r = await sh(main, "bash", [join(WORK, "release-install.sh")], {
     env: { HIFABU_APP_URL: "file:///not-the-release", HIFABU_APP_SHA256: "invalid" },
@@ -295,7 +290,8 @@ test("ACC-install-04：vk service stop / start / restart 管得住后台服务",
   assert.equal(restarted.reachable, true);
 });
 
-test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务、程序文件和 PATH 那段", { timeout: 60000 }, async () => {
+test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务、程序文件和 PATH 那段", { timeout: 60000 }, async (t) => {
+  t.after(() => main?.scope.close());
   const r = await sh(main, vkOf(main), ["service", "uninstall"]);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.equal(await status(main.port), null, "服务应该停了");
@@ -323,7 +319,7 @@ test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示
 
   const refreshToken = "a".repeat(43);
   const linkDevice = async () => {
-    const h = await newHome();
+    const h = await newHome(t);
     const installed = await install(h);
     assert.equal(installed.code, 0, installed.stdout + installed.stderr);
     const credential = join(h.home, ".config/versekit/credentials/hifabu-machine.json");
@@ -360,8 +356,8 @@ test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示
   assert.equal(await status(offline.h.port), null);
 });
 
-test("ACC-install-04：--purge 先列出要删的目录，再删数据", { timeout: 120000 }, async () => {
-  const h = await newHome();
+test("ACC-install-04：--purge 先列出要删的目录，再删数据", { timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge"]);
   assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -373,7 +369,7 @@ test("ACC-install-04：--purge 先列出要删的目录，再删数据", { timeo
 
 test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残留", { timeout: 60000 }, async (t) => {
   for (const path of ["/deps/node.tar.gz", `/${FIRST}/app.tar.gz`, `/${FIRST}/install.sh`, `/${FIRST}/manifest.json`]) {
-    const h = await newHome();
+    const h = await newHome(t);
     breakPath = path;
     const r = await install(h);
     breakPath = undefined;
@@ -387,8 +383,8 @@ test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残
   }
 });
 
-test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒绝下载安装脚本", { timeout: 60000 }, async () => {
-  const h = await newHome();
+test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒绝下载安装脚本", { timeout: 60000 }, async (t) => {
+  const h = await newHome(t);
   const start = hits.length;
   breakPath = `/${FIRST}/SHA256SUMS`;
   const r = await install(h);
@@ -399,8 +395,8 @@ test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒
   assert.ok(!existsSync(join(h.home, ".versekit")));
 });
 
-test("ACC-release-02：测试下载源需要显式打开测试开关", async () => {
-  const h = await newHome();
+test("ACC-release-02：测试下载源需要显式打开测试开关", async (t) => {
+  const h = await newHome(t);
   const start = hits.length;
   const r = await install(h, { env: { HIFABU_INSTALL_TEST: "" } });
   assert.equal(r.code, 1, r.stdout + r.stderr);
@@ -408,8 +404,8 @@ test("ACC-release-02：测试下载源需要显式打开测试开关", async () 
   assert.deepEqual(hits.slice(start), []);
 });
 
-test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服务", { timeout: 120000 }, async () => {
-  const h = await newHome();
+test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服务", { timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const prefix = join(h.home, ".versekit");
   const lark = join(prefix, "bin/lark-cli");
@@ -429,8 +425,8 @@ test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服
   assert.match((await sh(h, vkOf(h), ["events"])).stdout, /install_update_failed/);
 });
 
-test("ACC-install-03：下载失败——退出码非 0 并指出文件", { timeout: 60000 }, async () => {
-  const h = await newHome();
+test("ACC-install-03：下载失败——退出码非 0 并指出文件", { timeout: 60000 }, async (t) => {
+  const h = await newHome(t);
   missingPath = `/${FIRST}/app.tar.gz`;
   const r = await install(h);
   missingPath = undefined;
@@ -446,7 +442,7 @@ test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重
     ["持续断线时报告下载失败并清理半截文件", false, false, false],
   ]) {
     await t.test(scenario, async (t) => {
-      const h = await newHome();
+      const h = await newHome(t);
       const downloads = join(h.home, "downloads");
       mkdirSync(downloads);
       const offsets = [];
@@ -491,7 +487,7 @@ test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重
 });
 
 test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且不改 PATH", { timeout: 120000 }, async (t) => {
-  const h = await newHome();
+  const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const previousPath = readFileSync(join(h.home, ".zshrc"), "utf8");
   const prefix = join(h.home, ".versekit");
@@ -511,8 +507,8 @@ test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且�
   t.diagnostic(`${r.stdout.trim()}\napp.prev/package.json version=${previous}；app/package.json version=${installed}；/api/now=200；PATH 未改`);
 });
 
-test("ACC-install-03：8787 被别的程序占用时自动换空闲端口，最后一行写明实际地址", { timeout: 120000 }, async () => {
-  const h = await newHome();
+test("ACC-install-03：8787 被别的程序占用时自动换空闲端口，最后一行写明实际地址", { timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
   const blocker = netServer();
   await new Promise((r) => blocker.listen(h.port, "127.0.0.1", r));
   try {
@@ -530,8 +526,8 @@ test("ACC-install-03：8787 被别的程序占用时自动换空闲端口，最�
 
 const darwinGui = platform() === "darwin" && spawnSync("launchctl", ["print", `gui/${process.getuid()}`], { stdio: "ignore" }).status === 0;
 
-test("ACC-install-02：macOS 用 LaunchAgent（RunAtLoad + KeepAlive），卸载后服务和 plist 都不在", { skip: !darwinGui && "仅 macOS 图形会话", timeout: 120000 }, async () => {
-  const h = await newHome({ HIFABU_SERVICE_MANAGER: "" });
+test("ACC-install-02：macOS 用 LaunchAgent（RunAtLoad + KeepAlive），卸载后服务和 plist 都不在", { skip: !darwinGui && "仅 macOS 图形会话", timeout: 120000 }, async (t) => {
+  const h = await newHome(t, { HIFABU_SERVICE_MANAGER: "" });
   delete h.env.HIFABU_SERVICE_MANAGER;
   const r = await install(h);
   assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -565,18 +561,17 @@ test("ACC-install-02：macOS 用 LaunchAgent（RunAtLoad + KeepAlive），卸载
   assert.equal(await status(h.port), null);
 });
 
-test("ACC-install-06：安装输出有「正在…」进度提示，非 tty 时不刷进度条", { timeout: 120000 }, async () => {
-  const h = await newHome();
+test("ACC-install-06：安装输出有「正在…」进度提示，非 tty 时不刷进度条", { timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
   const r = await install(h);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   for (const re of [/下载 Node v\S+……/, /校验通过，解压 Node……/, /准备 Hifabu 程序……/, /解压 Hifabu 程序……/, /初始化数据库.*……/, /等控制台起来.*……/]) {
     assert.match(r.stdout, re);
   }
   assert.doesNotMatch(r.stderr, /#{5,}/, "非 tty 不应输出 curl 进度条");
-  await sh(h, vkOf(h), ["service", "uninstall", "--service-only"]);
 });
 
-test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行需要的文件，且 vk init / doctor / 控制台照常", { timeout: 120000 }, async () => {
+test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行需要的文件，且 vk init / doctor / 控制台照常", { timeout: 120000 }, async (t) => {
   // 用临时 index 把工作区（含未提交的 .gitattributes）打成与 GitHub 源码包等价的归档。
   const idx = join(WORK, "slim.index");
   const env = { ...process.env, GIT_INDEX_FILE: idx };
@@ -608,28 +603,24 @@ test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行�
   const dir = join(WORK, "slim-x");
   mkdirSync(dir, { recursive: true });
   tar(["-xf", out, "-C", dir]);
-  const h = await newHome();
+  const h = await newHome(t);
   const vk = join(dir, "packages/cli/src/vk.mjs");
   const run = (args) => spawnSync(process.execPath, ["--no-warnings", vk, ...args], { env: h.env, encoding: "utf8", cwd: dir });
   const init = run(["init"]);
   assert.equal(init.status, 0, init.stdout + init.stderr);
   const doc = run(["doctor"]);
   assert.ok(doc.stdout.trim().startsWith("{") || doc.stdout.length > 0, doc.stderr);
-  const srv = spawn(process.execPath, ["--no-warnings", vk, "serve", "--offline", "--port", String(h.port)], { env: h.env, cwd: dir, stdio: "ignore" });
-  try {
-    let code = null;
-    for (let i = 0; i < 40 && code !== 200; i++) {
-      code = await status(h.port, "/today");
-      if (code !== 200) await new Promise((r) => setTimeout(r, 250));
-    }
-    assert.equal(code, 200, "瘦身包里的控制台 /today 应返回 200");
-  } finally {
-    srv.kill();
+  void sh(h, process.execPath, ["--no-warnings", vk, "serve", "--offline", "--port", String(h.port)], { cwd: dir });
+  let code = null;
+  for (let i = 0; i < 40 && code !== 200; i++) {
+    code = await status(h.port, "/today");
+    if (code !== 200) await new Promise((r) => setTimeout(r, 250));
   }
+  assert.equal(code, 200, "瘦身包里的控制台 /today 应返回 200");
 });
 
-test("ACC-release-02：重装同一锁定版本不会报告升级", { timeout: 120000 }, async () => {
-  const h = await newHome();
+test("ACC-release-02：重装同一锁定版本不会报告升级", { timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const again = await install(h);
   assert.equal(again.code, 0, again.stdout + again.stderr);
