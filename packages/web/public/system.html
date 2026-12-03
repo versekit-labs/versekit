@@ -83,6 +83,8 @@
 .app .pub-note.bad b,.app .pub-note.bad .say{color:var(--bad)}
 .app .pub-note .release-notes{flex:1 1 100%;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 .app .pub-note .acts{flex-wrap:wrap;gap:8px}
+.app .pub-note .acts:has([data-relayfix]){max-width:100%;min-width:0}
+.app .pub-note [data-relayfix]{height:auto;max-width:100%;padding-block:5px;white-space:normal;overflow-wrap:anywhere}
 .app .pub{margin-top:18px}
 .app .pub-row{display:flex;align-items:center;gap:10px 12px;flex-wrap:wrap;padding:12px 16px;min-height:60px;border-top:1px solid var(--line2)}
 .app .pub-row:first-child{border-top:0}
