@@ -125,6 +125,7 @@ test("验收任务书：在共用 worktree 里切到 PR head、验完恢复干�
   assert.match(s, /git switch --detach abcdef0123/);
   assert.match(s, /git status 为空/);
   assert.match(s, /round: 2/);
+  assert.match(s, /bin\/ghx pr view 4 --comments.*最近一条判定 YAML/);
   assert.match(s, /不另发 escalation \/ merge_ready/);
 });
 
@@ -176,7 +177,11 @@ test("flow.json：没有就是默认；钩子只收非空字符串；release:fal
 test("验收样例每条都带 evidence（有的项目闸门缺证据就拒绝合并）", () => {
   const spec = acceptSpec({ number: 1, title: "t", pull: 2, head: "abc1234", branch: "b", acc: ["ACC-a-01", "ACC-a-02"], round: 1 });
   assert.equal((spec.match(/^    evidence: /gm) ?? []).length, 4, "PASS、FAIL 两个样例各 2 条");
-  assert.match(spec, /本地跑 npm run ci/);
+  assert.match(spec, /bin\/ghx pr checks 2.*headRefOid.*abc1234.*全绿就是 CI 证据.*--watch.*不在本地补跑全套 npm run ci/);
+  assert.match(spec, /本地只跑本 PR 改到的文件对应的测试.*docs\/design\/、packages\/web\/public\/ 或 site\/.*npm run design:check/);
+  assert.match(spec, /只有待验口径要求看界面时才起服务、开浏览器，且只看本 PR 改到的页面/);
+  assert.match(spec, /只改文档、脚本或后端的 PR 不起服务、不开浏览器/);
+  assert.doesNotMatch(spec, /上一轮 FAIL/);
 });
 
 test("协调器裁定：只取上一轮验收之后、以协调器开头的评论，最多 3 条；返工任务书带上并提示先合 main", () => {
@@ -496,7 +501,7 @@ function fakeOrca() {
   process.stdout.write(JSON.stringify({ ok: true, result }));
 }
 
-async function offlineTick(t, { issues, pulls = [], tasks = [], workers = [], fail = {}, lanes = 2, acceptMax = 0 }) {
+async function offlineTick(t, { issues, pulls = [], prViews = {}, tasks = [], workers = [], fail = {}, lanes = 2, acceptMax = 0 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
   const flowLog = join(dir, "orca-flow.log");
@@ -517,7 +522,12 @@ PATH="$FIXTURE_PATH" exec git "$@"
   writeFileSync(join(dir, "gh"), `#!/bin/sh
 case "$1 $2" in
   "auth token") echo fixture ;;
-  "api --paginate") printf '%s\\n' "$FIXTURE_PULLS" ;;
+  "api --paginate")
+    case "$4" in
+      */files*) node -e 'const n = process.argv[1].split("/").at(-2); console.log(JSON.stringify([JSON.parse(process.env.FIXTURE_PR_VIEWS)[n].files.map(f => ({ filename: f.path }))]));' "$4" ;;
+      *) printf '%s\\n' "$FIXTURE_PULLS" ;;
+    esac ;;
+  "pr view") node -e 'console.log(JSON.stringify(JSON.parse(process.env.FIXTURE_PR_VIEWS)[process.argv[1]] ?? {}))' "$3" ;;
   *) exit 87 ;;
 esac
 `, { mode: 0o755 });
@@ -552,7 +562,7 @@ esac
 
   const env = {
     ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: join(dir, "home"), FAKE_ORCA_STATE: fixture,
-    FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]),
+    FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]), FIXTURE_PR_VIEWS: JSON.stringify(prViews),
     FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_LANES: String(lanes), FLOW_ACCEPT_MAX: String(acceptMax),
     FLOW_STATE_DIR: dir, FLOW_LOG: flowLog, STATE_DIR: dir, RUN_FILE: join(dir, "run"),
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.url", GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
@@ -576,6 +586,37 @@ esac
     },
   };
 }
+
+test("ACC-flowops-03：派发文档验收，按最近的判定 YAML 生成复验范围", async (t) => {
+  const issue = boardIssue(762, "review");
+  issue.body = "- [ACC-flowops-01]\n- [ACC-flowops-03]\n- [ACC-flowops-04]";
+  const head = "b".repeat(40);
+  const previousHead = "c".repeat(40);
+  const branch = "issue-762";
+  const pull = { number: 77, body: "Closes #762", head: { ref: branch, sha: head } };
+  const runner = await offlineTick(t, {
+    issues: [issue], pulls: [pull], acceptMax: 1,
+    prViews: {
+      77: {
+        headRefName: branch, headRefOid: head, changedFiles: 1, files: [{ path: "docs/design/ACCEPTANCE.md" }],
+        comments: [
+          { body: `verdict: FAIL\nround: 1\nhead_sha: ${testHead}\nfailed:\n  - id: ACC-flowops-01` },
+          { body: `证据包\n\`\`\`yaml\nhead_sha: ${previousHead}\n\`\`\`\n判定\n\`\`\`yaml\nverdict: FAIL\nround: 2\nhead_sha: ${previousHead}\nacceptance:\n  - id: ACC-flowops-01\n    status: pass\n  - id: ACC-flowops-03\n    status: fail\nfailed:\n  - item: ACC-flowops-04\n\`\`\`` },
+          { body: "重新提交后请验收。" },
+        ],
+      },
+    },
+  });
+  const { tasks } = await runner.tick();
+  const { spec } = tasks.find((row) => row.task_title === "vk#762 验收 bbbbbbb");
+  assert.match(spec, /round: 3/);
+  assert.match(spec, /上一轮 FAIL 条目：ACC-flowops-03、ACC-flowops-04。/);
+  assert.ok(spec.includes(`git diff --name-status ${previousHead} ${head}`));
+  assert.match(spec, /只复验上一轮 FAIL 的条目和上一轮判定 head 之后的改动影响到的条目/);
+  assert.match(spec, /沿用 round 2：相关文件未改/);
+  assert.match(spec, /只改 docs\/，只核对文字和口径，不跑测试、不起服务、不开浏览器/);
+  assert.doesNotMatch(spec, /npm run design:check|本地只跑本 PR/);
+});
 
 function neonWorker(dispatchId, taskId, issue, screen) {
   const running = worker(dispatchId, taskId);
