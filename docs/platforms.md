@@ -24,7 +24,7 @@
 |---|---|---|
 | 小红书 | 驱动 `creator.xiaohongshu.com` 的发布页；登录有两个入口：主站扫码（网页内展示二维码）或短信验证码；采集走数据看板接口 | **无**（账号需登录一次） |
 | B站 | `biliup` CLI + 你自己的 cookie（`~/.config/assurelane/bilibili-cookies.json`） | **无** |
-| YouTube | 官方 Data API v3（唯一走官方 API 的）；已移植为 `packages/adapter-youtube` | 无（未审核项目会被锁私享，适配器会明说） |
+| YouTube | 官方 Data API v3（唯一走官方 API 的）；已移植为 `packages/adapter-youtube` | 无（2026-11-02 起，YouTube 取消了未审核项目强制私享的规则，见[平台规则调研](research/platform-rules.md)；回读结果不符时仍如实提示） |
 | TikTok | ⚠️ 目前是 5 行 `manual()` 占位，**还没跑通自动** | — |
 
 > 所以：**自动化是主路，官方 API 是升级项。** 下面按这个前提重写矩阵。
@@ -64,7 +64,7 @@
 - **预约发**：私享上传 + `publishAt`，到点由 YouTube 公开；core 在确认时就让它开始上传（`nativeSchedule`），不等到预约时间。离现在不到 15 分钟的按现在发。**现在发**：按平台稿的可见性直接发。
 - 发布后一定 `videos.list` 回读核实 id、状态、`privacyStatus`，不信任上传返回。视频已在 YouTube 上之后，缩略图 / 字幕 / 播放列表失败只写进事件（`publish.needs_followup`，`kind: notes`），**不重传**；回读读不到则是「结果待确认」，同样不重传。
 
-**强制私享不静默**：未过 Google API 合规审核的项目，上传可能被锁成私享。回读的 `privacyStatus` 与请求不符时，平台稿记 `fallback_reason = visibility_forced_private`、状态 `published_limited`、一条 `set_visibility_public` 待办和一条事件，人话：「YouTube 把这条锁成了私享：接入用的 Google 项目还没过审，需要在 YouTube Studio 里手动改成公开」。预约发时 YouTube 丢了 `publishAt` 同理。
+**强制私享不静默**：2026-11-02 起，YouTube 取消了未审核项目强制私享的规则，见[平台规则调研](research/platform-rules.md)。回读发现被设成私享，或预约发时 YouTube 丢了 `publishAt`，平台稿仍记 `fallback_reason = visibility_forced_private`、状态 `published_limited`、一条 `set_visibility_public` 待办和一条事件。现在发时提示「YouTube 把这条设成了私享，没有公开。到 YouTube Studio 把它改成公开。」预约发时提示「YouTube 没有保留预约时间（<时间>），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新预约。」
 
 **配额**（2026-11-21 查阅官方文档）：
 - `videos.insert` 有**独立配额桶**，默认每天 100 次、每次计 1；其余接口共用每天 10,000 单位：`videos.list` / `channels.list` / `playlists.list` = 1，`thumbnails.set` / `playlistItems.insert` / `playlists.insert` = 50，`captions.insert` = 400。配额每天**太平洋时间零点**重置。

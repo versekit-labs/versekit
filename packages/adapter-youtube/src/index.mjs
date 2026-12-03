@@ -166,10 +166,10 @@ export function judgeReadback(item, { id, wantedPrivacy, scheduled, publishAt })
   // 预约发：请求的就是 private + publishAt；YouTube 把 publishAt 丢了，到点就不会公开。
   const lostSchedule = scheduled && !st.publishAt;
   if (forcedPrivate) {
-    return { actual, notice: { code: "visibility_forced_private", message: "YouTube 把这条锁成了私享：接入用的 Google 项目还没过审，需要在 YouTube Studio 里手动改成公开" } };
+    return { actual, notice: { code: "visibility_forced_private", message: "YouTube 把这条设成了私享，没有公开。到 YouTube Studio 把它改成公开。" } };
   }
   if (lostSchedule) {
-    return { actual, notice: { code: "visibility_forced_private", message: `YouTube 没有保留预约时间（${publishAt}）：这条现在是私享，到点不会自动公开；接入用的 Google 项目可能还没过审，需要在 YouTube Studio 里手动设置公开` } };
+    return { actual, notice: { code: "visibility_forced_private", message: `YouTube 没有保留预约时间（${publishAt}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新预约。` } };
   }
   return { actual, notice: null };
 }
@@ -544,7 +544,9 @@ export default {
     collect: "api",
     draft: false, // 没有「存草稿箱」：要么按平台稿的可见性发，要么私享 + publishAt
     visibility: ["public", "friends", "private"], // friends = 不公开列出（unlisted）
-    requiresQualification: true, // 过 Google API 合规审核前上传会被锁私享，见 ACC-youtube-04
+    // 接入仍需自建 Google 项目。2026-11-02 起，YouTube 取消了未审核项目强制私享的规则。
+    // 回读的可见性与请求不一致时仍按实际结果提示，见 ACC-youtube-audit-02。
+    requiresQualification: true,
     minScheduleLeadMs: MIN_SCHEDULE_LEAD_MS,
     assetTypes: ["video"],
   },

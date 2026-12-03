@@ -20,6 +20,7 @@ const store = await import("../../core/src/store.mjs");
 const { loadAdapters, buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
+const { buildEventCard } = await import("../../core/src/cards.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { publishInputFor } = await import("../../core/src/publish-flow.mjs");
 const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.mjs");
@@ -471,14 +472,17 @@ test("强制私享：回读的 privacyStatus 和请求的不一致 → published
   assert.equal(p.state, "published_limited");
   assert.equal(p.fallback_reason, "visibility_forced_private");
   assert.equal(p.error_code, "visibility_forced_private");
-  assert.equal(p.error_message, "YouTube 把这条锁成了私享：接入用的 Google 项目还没过审，需要在 YouTube Studio 里手动改成公开");
+  const message = "YouTube 把这条设成了私享，没有公开。到 YouTube Studio 把它改成公开。";
+  assert.equal(p.error_message, message);
   assert.ok(p.external_id && p.external_url, "视频确实在 YouTube 上");
   const fu = db().prepare("SELECT kind, state, verify_hint FROM followup WHERE publish_id = ?").all(id);
   assert.deepEqual(fu.map((f) => f.kind), ["set_visibility_public"]);
-  assert.match(fu[0].verify_hint, /手动改成公开/);
+  assert.equal(fu[0].verify_hint, message);
   const ev = events(id, "publish.needs_followup");
   assert.equal(ev.length, 1);
-  assert.match(ev[0].payload.hint, /锁成了私享/);
+  assert.equal(ev[0].payload.hint, message);
+  const card = buildEventCard(ev[0], { publish: p });
+  assert.ok(card.elements.some((element) => element.text?.content.includes(message)));
   assert.equal(inserts(), 1, "不重传");
   // 成片面板读得到：error 里带着码和人话
   const cut = store.workView?.(row(id).work_id)?.cuts?.[0]?.publishes?.find((x) => x.id === id);
@@ -488,13 +492,14 @@ test("强制私享：回读的 privacyStatus 和请求的不一致 → published
 test("强制私享（预约发）：YouTube 丢了 publishAt，到点不会公开 → 同样不静默", async () => {
   reset({ forcePrivate: true });
   const a = await connectedAccount();
-  const id = plan(a, { at: Date.now() + 2 * 3600e3, approve: false });
+  const at = Date.now() + 2 * 3600e3;
+  const id = plan(a, { at, approve: false });
   coreHandlers["publish.approve"]({ publishId: id });
   await drain();
   const p = row(id);
   assert.equal(p.state, "published_limited");
   assert.equal(p.fallback_reason, "visibility_forced_private");
-  assert.match(p.error_message, /没有保留预约时间/);
+  assert.equal(p.error_message, `YouTube 没有保留预约时间（${new Date(at).toISOString()}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新预约。`);
 });
 
 test("视频已在 YouTube 上后，缩略图、字幕、播放列表失败只写进 notes（事件），不重传、不翻成失败", async () => {
@@ -834,10 +839,11 @@ test("ACC-youtube-04 强制私享：今天页列出、作品状态算出了问�
   const hit = today.problems.find((p) => p.publishId === id);
   assert.ok(hit, "今天页的 problems 里有这条");
   assert.equal(hit.error.code, "visibility_forced_private");
-  assert.match(hit.error.message, /锁成了私享/);
+  assert.equal(hit.error.message, row(id).error_message);
   const work = overview.showWorkInScope(row(id).work_id, a.groupId);
   assert.equal(work.status.key, "problem");
   assert.equal(work.cuts[0].status.key, "problem");
+  assert.equal(work.cuts[0].publishes.find((p) => p.id === id)?.error?.message, hit.error.message);
   const html = readFileSync(join(ROOT, "../web/public/work.html"), "utf8");
   assert.match(html, /forcedPrivate/);
   assert.match(readFileSync(join(ROOT, "../web/public/today.html"), "utf8"), /published_limited/);
