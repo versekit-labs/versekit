@@ -1,9 +1,9 @@
-// 配置与本地凭证。client id / client secret 是**用户自己**的 Google OAuth 客户端（Cloud Console 里建），
-// 只从环境变量或本机配置读，不进仓库、不进库；token 只落发布机本地凭证目录（经 core 的 paths()），
+// 应用凭证可来自环境变量、本机配置或发版时生成的安装包文件。
+// token 只落发布机本地凭证目录（经 core 的 paths()），
 // 账号表只存 credential_ref（BLUEPRINT D6）。哪个 Google 号授权由用户在网页上点，适配器不写死。
 //
 // 配置来源（环境变量优先）：
-//   YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET   或  config.json 的 youtube.client_id / youtube.client_secret
+//   YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET → config.json 的 youtube.client_id / youtube.client_secret → builtin-app.json
 //   YOUTUBE_API_BASE（默认 https://www.googleapis.com）、GOOGLE_AUTH_BASE（默认 https://accounts.google.com）、
 //   GOOGLE_TOKEN_BASE（默认 https://oauth2.googleapis.com）、YOUTUBE_ANALYTICS_BASE
 //     —— 开发机测试时指向本地 mock，不连真实服务。
@@ -30,12 +30,44 @@ export const analyticsBase = () => trimSlash(process.env.YOUTUBE_ANALYTICS_BASE 
 /** 平台稿没指定类目时用的默认值（YouTube Studio 上传默认的 People & Blogs）；要改写进 config.json 的 youtube.default_category_id。 */
 export const defaultCategoryId = () => String(cfg().default_category_id || "22");
 
-export function clientCredentials() {
+function builtinClientCredentials() {
+  let contents;
+  try {
+    contents = readFileSync(new URL("./builtin-app.json", import.meta.url), "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error("无法读取 YouTube 内置应用凭证");
+  }
+  let credentials;
+  try {
+    credentials = JSON.parse(contents);
+  } catch {
+    // JSON.parse 的错误可能包含原文片段，其中可能有 secret。
+    throw new Error("YouTube 内置应用凭证格式不正确");
+  }
+  const { clientId, clientSecret } = credentials ?? {};
+  if ([clientId, clientSecret].some((value) => typeof value !== "string" || !value || /\s/.test(value))) {
+    throw new Error("YouTube 内置应用凭证格式不正确");
+  }
+  return { clientId, clientSecret, source: "builtin" };
+}
+
+function resolveClientCredentials() {
   const c = cfg();
-  return {
-    clientId: process.env.YOUTUBE_CLIENT_ID || c.client_id || null,
-    clientSecret: process.env.YOUTUBE_CLIENT_SECRET || c.client_secret || null,
-  };
+  const { YOUTUBE_CLIENT_ID: envId, YOUTUBE_CLIENT_SECRET: envSecret } = process.env;
+  const clientId = envId || c.client_id || null;
+  const clientSecret = envSecret || c.client_secret || null;
+  const idSource = envId ? "env" : c.client_id ? "config" : null;
+  const secretSource = envSecret ? "env" : c.client_secret ? "config" : null;
+  const user = { clientId, clientSecret, source: secretSource ?? idSource };
+  if (clientId && clientSecret) return user;
+  // 内置 OAuth 客户端的 id 和 secret 必须成对使用。
+  return builtinClientCredentials() ?? user;
+}
+
+export function clientCredentials() {
+  const { clientId, clientSecret } = resolveClientCredentials();
+  return { clientId, clientSecret };
 }
 
 /**
@@ -44,12 +76,8 @@ export function clientCredentials() {
  * 字段名沿用 clientKey（系统页与 TikTok 共用同一套展示）。
  */
 export function credentialStatus() {
-  const c = cfg();
-  const pick = (envName, field) => (process.env[envName] ? "env" : c[field] ? "config" : null);
-  const idSource = pick("YOUTUBE_CLIENT_ID", "client_id");
-  const secretSource = pick("YOUTUBE_CLIENT_SECRET", "client_secret");
-  const { clientId } = clientCredentials();
-  return { configured: Boolean(idSource && secretSource), clientKey: clientId ?? null, hasSecret: Boolean(secretSource), source: secretSource ?? idSource };
+  const { clientId, clientSecret, source } = resolveClientCredentials();
+  return { configured: Boolean(clientId && clientSecret), clientKey: clientId, hasSecret: Boolean(clientSecret), source };
 }
 
 /** 写进本机 config.json（文件 0600，writeConfig 保证）。环境变量仍然优先。返回 credentialStatus()，不含 secret。 */
@@ -64,10 +92,10 @@ export function saveClientCredentials({ clientKey, clientSecret } = {}) {
 
 export const MISSING_CLIENT_HINT = "没有 YouTube 应用凭证：到系统页的账号里点「填应用凭证」，填 Google OAuth 客户端的 client id 和 client secret";
 
-export function requireClientCredentials() {
-  const creds = clientCredentials();
-  if (!creds.clientId || !creds.clientSecret) throw new Error(MISSING_CLIENT_HINT);
-  return creds;
+export function requireClientCredentials({ includeSource = false } = {}) {
+  const { clientId, clientSecret, source } = resolveClientCredentials();
+  if (!clientId || !clientSecret) throw new Error(MISSING_CLIENT_HINT);
+  return includeSource ? { clientId, clientSecret, source } : { clientId, clientSecret };
 }
 
 // ------------------------------------------------------------------ 凭证文件

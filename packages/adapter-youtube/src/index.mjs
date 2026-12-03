@@ -512,7 +512,8 @@ async function collect({ publishId } = {}) {
   put("like", stats.likeCount);
   put("comment", stats.commentCount);
   put("fav", stats.favoriteCount);
-  // 观看时长要 Analytics 权限：授权里没有就不取，也不报错；取失败（权限被收回、接口没开）同样不影响播放等指标。
+  // 内置应用只申请 Data API 权限。根据令牌实际授予的权限判断能否查询观看时长。
+  // Analytics 查询失败（权限被收回、接口没开）也保留已取到的播放等指标。
   if (hasScope(record, SCOPE_ANALYTICS)) {
     try {
       const start = new Date(row.published_at ?? Date.now()).toISOString().slice(0, 10);

@@ -1,7 +1,7 @@
 // Google OAuth 2.0（Desktop 客户端）：本机 127.0.0.1 临时端口接回调 + PKCE(S256) + state 校验；
 // token 存本地凭证目录并在过期前用 refresh_token 续期。结构参照 adapter-tiktok-api/src/auth.mjs。
 //
-// 用的是**用户自己**的 OAuth 客户端（client id / secret 在系统页填）；授权时用哪个 Google 号由用户在浏览器里选。
+// OAuth 客户端来自用户配置或安装包；授权时用哪个 Google 号由用户在浏览器里选。
 
 import { createServer } from "node:http";
 import { AdapterError } from "../../core/src/errors.mjs";
@@ -12,12 +12,13 @@ import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, credentialRefFor, readTok
 export const CALLBACK_PATH = "/callback/youtube/";
 const REFRESH_MARGIN_MS = 5 * 60e3;
 
-export function authorizeUrl({ clientId, redirectUri, state, verifier }) {
+export function authorizeUrl({ clientId, redirectUri, state, verifier, source }) {
+  const scopes = source === "builtin" ? [SCOPE_UPLOAD, SCOPE_MANAGE] : SCOPES;
   const url = new URL(authBase() + "/o/oauth2/v2/auth");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("response_type", "code");
-  url.searchParams.set("scope", SCOPES.join(" "));
+  url.searchParams.set("scope", scopes.join(" "));
   url.searchParams.set("state", state);
   url.searchParams.set("code_challenge", codeChallenge(verifier));
   url.searchParams.set("code_challenge_method", "S256");
@@ -109,12 +110,12 @@ export const hasScope = (record, scope) => String(record?.scope ?? "").split(/[\
  * 不写数据库：返回值交给 core 的 store 落到账号行。
  */
 export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal } = {}) {
-  const { clientId, clientSecret } = requireClientCredentials();
+  const { clientId, clientSecret, source } = requireClientCredentials({ includeSource: true });
   const verifier = newCodeVerifier();
   const state = newState();
   const listener = await listenForCallback({ state, timeoutMs });
   try {
-    const url = authorizeUrl({ clientId, redirectUri: listener.redirectUri, state, verifier });
+    const url = authorizeUrl({ clientId, redirectUri: listener.redirectUri, state, verifier, source });
     await onUrl?.(url, { redirectUri: listener.redirectUri, state });
     const { code } = await listener.result;
     await listener.closed; // 拿到 code 后先确认端口已关，再去换 token

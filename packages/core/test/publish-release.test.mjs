@@ -16,6 +16,7 @@ const tag = "app-v" + version;
 const nodeFile = "node-v26.13.1-darwin-arm64.tar.gz";
 const biliupFile = "biliupR-v0.2.4-aarch64-macos.tar.xz";
 const archiveFile = `hifabu-app-${version}.tar.gz`;
+const builtinAppPath = "packages/adapter-youtube/src/builtin-app.json";
 
 function put(path, data, mode) {
   mkdirSync(dirname(path), { recursive: true });
@@ -37,6 +38,7 @@ function fixture(t, { full = false, tagged = true } = {}) {
   mkdirSync(repo);
   const env = {
     ...process.env,
+    HIFABU_YOUTUBE_CLIENT_ID: undefined, HIFABU_YOUTUBE_CLIENT_SECRET: undefined,
     GIT_AUTHOR_NAME: "Release test", GIT_AUTHOR_EMAIL: "release@example.test",
     GIT_COMMITTER_NAME: "Release test", GIT_COMMITTER_EMAIL: "release@example.test",
     GIT_AUTHOR_DATE: "2026-12-01T09:00:00Z", GIT_COMMITTER_DATE: "2026-12-01T09:00:00Z",
@@ -229,6 +231,48 @@ test("ACC-release-01 拒绝无对应 tag、HEAD 已移动，以及未提交的�
   f.git("commit", "-qm", "move HEAD beyond the tag");
   assert.match(dry().stderr, /release_tag.*HEAD/);
   assert.ok(!existsSync(f.calls));
+});
+
+test("ACC-ytapp-01 发版预览只在应用包内生成 YouTube 凭证文件", (t) => {
+  const f = fixture(t);
+  const credentials = { clientId: "release-test-id", clientSecret: "release-test-secret" };
+  const builtinEntry = `hifabu-app-${version}/${builtinAppPath}`;
+  const previews = [
+    ["plain", {}, false],
+    ["builtin", { HIFABU_YOUTUBE_CLIENT_ID: credentials.clientId, HIFABU_YOUTUBE_CLIENT_SECRET: credentials.clientSecret }, true],
+  ];
+  for (const [name, env, hasBuiltin] of previews) {
+    const output = join(f.root, name);
+    const result = f.invoke(["--dry-run", "--output-dir", output, ...f.inputs], env);
+    const stdout = success(result);
+    const archive = join(output, version, archiveFile);
+    const list = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).trimEnd().split("\n");
+    assert.equal(list.includes(builtinEntry), hasBuiltin);
+    assert.ok(!(stdout + result.stderr).includes(credentials.clientSecret));
+    for (const file of ["manifest.json", "install.sh", "CHANGELOG.md", "SHA256SUMS"]) {
+      assert.ok(!readFileSync(join(output, version, file), "utf8").includes(credentials.clientSecret), file);
+    }
+    if (hasBuiltin) {
+      const contents = execFileSync("tar", ["-xOzf", archive, builtinEntry], { encoding: "utf8" });
+      assert.deepEqual(JSON.parse(contents), credentials);
+    }
+  }
+  assert.ok(!existsSync(join(f.repo, builtinAppPath)));
+  assert.equal(f.git("status", "--porcelain", "--untracked-files=all"), "");
+  assert.ok(!existsSync(f.calls));
+});
+
+test("ACC-ytapp-01 发版凭证只给一项时报错且不回显值", (t) => {
+  const f = fixture(t);
+  const output = join(f.root, "output");
+  for (const name of ["HIFABU_YOUTUBE_CLIENT_ID", "HIFABU_YOUTUBE_CLIENT_SECRET"]) {
+    const value = "mock-incomplete-release-credential";
+    const result = f.invoke(["--dry-run", "--output-dir", output, ...f.inputs], { [name]: value });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /release_input.*HIFABU_YOUTUBE_CLIENT_ID.*HIFABU_YOUTUBE_CLIENT_SECRET/);
+    assert.ok(!(result.stdout + result.stderr).includes(value));
+    assert.ok(!existsSync(output));
+  }
 });
 
 test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板", (t) => {
