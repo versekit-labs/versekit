@@ -296,7 +296,11 @@
   async function loadSections(group) {
     ui.sectionErr = null;
     const components = loadComponents();
-    if (!group) { await Promise.all([loadFeishu(), components]); ui.egress = null; ui.plan = null; ui.machine = null; ui.update = null; ui.relay = null; ui.checktime = null; return; }
+    if (!group) {
+      const [relay] = await Promise.all([VK.request("/api/relay").catch(() => null), loadFeishu(), components]);
+      ui.egress = null; ui.plan = null; ui.machine = null; ui.update = null; ui.relay = relay; ui.checktime = null;
+      return;
+    }
     const previousEgress = ui.egress;
     const q = `group=${encodeURIComponent(group.id)}`;
     const [plan, machine, update, relay, ct, egress] = await Promise.all([
@@ -441,7 +445,7 @@
 
   async function cloudTick() {
     const revision = cloudRevision;
-    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent, waitingForPublisherUpdate()]);
+    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent, waitingForPublisherUpdate(), relayWaiting(), relayFailures()]);
     const before = seen();
     try {
       const status = await VK.request("/api/cloud/status");
@@ -698,10 +702,11 @@
 
   function planEditor(r) {
     const ed = ui.planEdit;
-    const opts = (list, cur, id, dis) => `<select id="${id}" aria-label="${id === "pe-kind" ? "成片类型" : "语言"}"${dis ? " disabled" : ""}>${list.map(([v, n]) => `<option value="${v}"${v === cur ? " selected" : ""}>${n}</option>`).join("")}</select>`;
+    const opts = (list, cur, id, dis) => `<select id="${id}" aria-label="${id === "pe-kind" ? "成片类型" : "语言"}"${dis ? " disabled" : ""}>${list.map(([v, n]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(n)}</option>`).join("")}</select>`;
+    const languages = LANG_OPTS.some(([value]) => value === ed.language) ? LANG_OPTS : [...LANG_OPTS, [ed.language, ed.language]];
     const picks = ui.plan.installedPlatforms.map((p) => `<label><input type="checkbox" data-pe-pf="${esc(p.platform)}"${ed.platforms.includes(p.platform) ? " checked" : ""}> ${esc(p.name)}</label>`).join("");
     const canRemove = !ed.isNew && ui.plan.rows.length > 1;
-    return `<div class="plan-edit"><div class="sysrow" style="margin-top:0">${ed.isNew ? `<b style="font-weight:600">加一行</b>${opts(KIND_OPTS, ed.kind, "pe-kind")}${opts(LANG_OPTS, ed.language, "pe-lang")}` : `<b style="font-weight:600">${esc(r.label)}</b>`}</div>` +
+    return `<div class="plan-edit"><div class="sysrow" style="margin-top:0">${ed.isNew ? `<b style="font-weight:600">加一行</b>${opts(KIND_OPTS, ed.kind, "pe-kind")}${opts(languages, ed.language, "pe-lang")}` : `<b style="font-weight:600">${esc(r.label)}</b>`}</div>` +
       `<div class="pickpf" role="group" aria-label="发到哪些平台">${picks}</div>` +
       `<div class="sysrow" style="margin-top:0"><label>节奏：送到后第 <input type="number" id="pe-days" min="0" max="60" value="${ed.delayDays}" aria-label="送到后第几天起排"> 天起排</label>` +
       `<button class="btn" data-plansave${ui.planBusy ? " disabled" : ""}>保存</button><button class="link" data-plancancel>取消</button>${canRemove ? '<button class="link" data-planremove>删掉这一行</button>' : ""}` +
@@ -911,11 +916,26 @@
 
   // ── 接收成片 ───────────────────────────────────────────────────────────────
   const relayFailures = () => ui.relay?.failures ?? [];
+  const relayWaiting = () => ui.relay?.waiting ?? [];
   const receiveBroken = () => Boolean((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error"));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
 
   function relayFailureRows() {
     return relayFailures().map((f) => notice("bad", `<b>${f.title ? `「${esc(f.title)}」` : "一个新作品"}没收下：${esc(String(f.message ?? "").replace(/中转/g, "传片服务").replace(/。$/, ""))}</b><p class="sub">在制作机上重新交一次，再点「现在再收一次」。</p><span class="sub">${esc(whenText(f.at))}</span>`, receiveButton())).join("");
+  }
+
+  function relayWaitingRows() {
+    return relayWaiting().map(({ id, title, reason, errorCode, action }) => {
+      const fix = {
+        delivery_group_missing: `建「${esc(action.group)}」组`,
+        delivery_group_empty: "去接入账号",
+        delivery_plan_row_missing: "到发布方案加上",
+      }[errorCode];
+      const disabled = ui.receiving ? " disabled" : "";
+      const actions = B(`data-relayfix="${esc(id)}"`, fix, "btn pri", disabled)
+        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled);
+      return notice("wait", `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b><p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
+    }).join("");
   }
 
   function receiveNotice() {
@@ -1041,10 +1061,10 @@
   /** 「这台发布机」分段计入页头的件数：不在线，加上每条等人处理的提示。 */
   const deviceTodo = () => (publisherOffline() ? 1 : 0) + (!updateBusy() && (updFailure() || updateAvailable(ui.update) || waitingForPublisherUpdate()) ? 1 : 0) +
     (egressPaused().length ? 1 : 0) + (ui.egress?.geoDb && !ui.egress.geoDb.hasCity && ui.egress.geoDb.error ? 1 : 0) +
-    missingComponents().length + (receiveBroken() ? 1 : 0) + relayFailures().length;
+    missingComponents().length + (receiveBroken() ? 1 : 0) + relayFailures().length + relayWaiting().length;
 
   function tabDevices() {
-    const notices = updateNotice() + egressNotice() + cityDataNotice() + componentNotices() + receiveNotice() + cloudNotice() + `${relayFailureRows()}`;
+    const notices = updateNotice() + egressNotice() + cityDataNotice() + componentNotices() + receiveNotice() + cloudNotice() + `${relayFailureRows()}${relayWaitingRows()}`;
     return (notices ? `<div class="pub-notes">${notices}</div>` : "") +
       `<div class="panel pub">${machineRow()}${versionRow()}${autoRow()}${detailsBlock()}</div>`;
   }
@@ -1669,6 +1689,66 @@
     toast(failed ? `没收成：${failed}` : receiveBroken() ? "还是连不上，稍后会再试" : "好，已经再收了一次");
   }
 
+  function selectSystemTab(tab) {
+    ui.tab = tab;
+    ui.menuAcc = null;
+    ui.fsMenu = false;
+    history.replaceState(history.state, "", `#tab=${tab}`);
+  }
+
+  function startPlanRow(kind = "video", language = "*") {
+    ui.planNote = "";
+    ui.planEdit = { isNew: true, kind, language, platforms: ui.plan.groupPlatforms.map((p) => p.platform), delayDays: 0 };
+  }
+
+  async function fixReceiving(id) {
+    const waiting = relayWaiting().find((row) => row.id === id);
+    if (!waiting || ui.receiving) return;
+    const { errorCode, action } = waiting;
+    ui.receiving = true;
+    draw();
+    try {
+      if (errorCode === "delivery_group_missing") {
+        const existing = VK.groups().find(({ name }) => name === action.group);
+        if (existing) await VK.useGroup(existing.id);
+        else await VK.addGroup(action.group);
+      } else if (VK.current()?.id !== action.groupId) {
+        await VK.useGroup(action.groupId);
+      }
+      await load();
+      if (errorCode === "delivery_plan_row_missing") {
+        selectSystemTab("plan");
+        if (ui.plan) startPlanRow(action.kind, action.language);
+      } else {
+        selectSystemTab("accounts");
+        ui.addOpen = true;
+      }
+    } catch (err) {
+      toast(`没打开接收设置：${err.message}`);
+    } finally {
+      ui.receiving = false;
+      draw();
+      document.getElementById(ui.tab === "plan" ? "pe-kind" : "add-name")?.focus();
+    }
+  }
+
+  async function retryReceiving(id) {
+    if (ui.receiving) return;
+    ui.receiving = true;
+    draw();
+    try {
+      const result = await post(`/api/relay/deliveries/${encodeURIComponent(id)}/retry`, {});
+      ui.relay = await VK.request("/api/relay");
+      window.VKShell?.refreshHealth();
+      toast(result.state === "ingested" ? "已收下，到「今天」确认平台稿" : result.reason);
+    } catch (err) {
+      toast(`没收成：${err.message}`);
+    } finally {
+      ui.receiving = false;
+      draw();
+    }
+  }
+
   // ── 事件 ────────────────────────────────────────────────────────────────
   document.addEventListener("click", (e) => {
     let redraw = false;
@@ -1726,7 +1806,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-component-reload]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -1745,6 +1825,8 @@
       draw();
     } else if ("updcheck" in d) await checkUpdate();
     else if ("receive" in d) await receiveNow();
+    else if (d.relayfix) await fixReceiving(d.relayfix);
+    else if (d.relayretry) await retryReceiving(d.relayretry);
     else if ("componentReload" in d) {
       clearTimeout(componentRetryTimer);
       componentRetryTimer = null;
@@ -1752,10 +1834,7 @@
       await reloadComponents();
     }
     else if (d.tab) {
-      ui.tab = d.tab;
-      ui.menuAcc = null;
-      ui.fsMenu = false;
-      history.replaceState(history.state, "", `#tab=${ui.tab}`);
+      selectSystemTab(d.tab);
       draw();
       checkStaleAccounts();
     } else if ("fsmenu" in d) {
@@ -1873,8 +1952,7 @@
       ui.planEdit = { i: Number(d.plan), kind: r.kind, language: r.language, platforms: r.platforms.map((p) => p.platform).filter((p) => ui.plan.installedPlatforms.some((x) => x.platform === p)), delayDays: r.delayDays };
       draw();
     } else if ("planadd" in d) {
-      ui.planNote = "";
-      ui.planEdit = { isNew: true, kind: "video", language: "*", platforms: ui.plan.groupPlatforms.map((p) => p.platform), delayDays: 0 };
+      startPlanRow();
       draw();
     } else if ("plancancel" in d) { ui.planEdit = null; ui.planNote = ""; draw(); }
     else if ("plansave" in d) savePlanRow();

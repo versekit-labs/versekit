@@ -615,6 +615,55 @@ test("ACC-layout-08 「现在再收一次」「检查更新」调用已有接口
   assert.ok(ui.requests.some((r) => r.path === "/api/relay/pull"));
 });
 
+test("ACC-sysfix-08 接收提醒的三个本机入口与单期重试", async (t) => {
+  const { state, routes, open } = publisherRoutes();
+  const groups = [{ id: "g1", name: "演示组" }, { id: "g2", name: "空账号组" }];
+  let current = groups[0];
+  state.relay.waiting = [
+    { id: "d1", title: "缺组的一期", reason: "没有同名组", errorCode: "delivery_group_missing", action: { group: "新<组>" } },
+    { id: "d2", title: "缺账号的一期", reason: "组里没有账号", errorCode: "delivery_group_empty", action: { groupId: "g2" } },
+    { id: "d3", title: "缺方案的一期", reason: "方案里缺一行", errorCode: "delivery_plan_row_missing", action: { groupId: "g1", kind: "video", language: "en" } },
+  ];
+  routes["/api/bootstrap"] = () => ({ current, groups });
+  routes["/api/accounts?group=g2"] = routes["/api/accounts?group=g3"] = () => ({ accounts: [] });
+  routes["POST /api/groups"] = ({ name }) => {
+    assert.equal(name, "新<组>");
+    current = { id: "g3", name };
+    groups.push(current);
+    return { group: current };
+  };
+  routes["POST /api/groups/current"] = ({ group }) => {
+    current = groups.find(({ id }) => id === group);
+    return { current };
+  };
+  routes["/api/plan?group=g1"] = () => ({ rows: [], groupPlatforms: [], installedPlatforms: [] });
+  routes["POST /api/relay/deliveries/d1/retry"] = () => {
+    state.relay.waiting.shift();
+    return { id: "d1", state: "ingested" };
+  };
+  const ui = await open(t);
+  assert.deepEqual(noticesOf(ui.main.innerHTML).map(buttonsOf), [
+    ["建「新&lt;组&gt;」组", "再收一次"], ["去接入账号", "再收一次"], ["到发布方案加上", "再收一次"],
+  ]);
+  assert.doesNotMatch(ui.main.innerHTML, /再让制作机重新送一次|重新 push|再从制作机重新交付/);
+  await ui.click({ relayfix: "d1" });
+  assert.equal(current.id, "g3");
+  assert.match(ui.main.innerHTML, /id="addrow"/);
+  await ui.click({ tab: "devices" });
+  await ui.click({ relayfix: "d2" });
+  assert.equal(current.id, "g2");
+  assert.match(ui.main.innerHTML, /id="addrow"/);
+  await ui.click({ tab: "devices" });
+  await ui.click({ relayfix: "d3" });
+  assert.equal(current.id, "g1");
+  assert.match(ui.main.innerHTML, /<option value="video" selected>视频.*<option value="en" selected>English/s);
+  await ui.click({ tab: "devices" });
+  await ui.click({ relayretry: "d1" });
+  assert.doesNotMatch(ui.main.innerHTML, /缺组的一期/);
+  assert.match(ui.main.innerHTML, /缺账号的一期|缺方案的一期/);
+  assert.ok(ui.requests.some(({ path, method }) => path === "/api/relay/deliveries/d1/retry" && method === "POST"));
+});
+
 test("ACC-layout-08 旧的接法只对配过的机器显示在「详情」里", async (t) => {
   const { state, open } = publisherRoutes();
   state.cloud = { state: "off", loggedIn: false };
