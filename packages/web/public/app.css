@@ -100,7 +100,7 @@ button,a{-webkit-tap-highlight-color:transparent}
 .app .btn.lg{height:42px;min-height:42px;padding:0 18px;font-size:14px}
 .app .btn[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fffffe}
 .app .btn:disabled{opacity:.45;cursor:default}
-.app .link{background:none;border:0;padding:0 2px;min-height:32px;display:inline-flex;align-items:center;color:var(--ink2);font-size:13px;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.app .link{background:none;border:0;padding:0 2px;min-width:32px;min-height:32px;display:inline-flex;align-items:center;justify-content:center;color:var(--ink2);font-size:13px;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
 .app .link:hover{color:var(--ink)}
 .app .seg{display:inline-flex;flex-wrap:wrap;max-width:100%;border:1px solid var(--ctl);border-radius:8px;background:var(--paper);padding:2px;gap:2px}
 .app .seg button{height:32px;padding:0 12px;border:0;border-radius:6px;background:none;font-size:13px;color:var(--ink2);white-space:nowrap;cursor:pointer}

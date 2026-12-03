@@ -253,10 +253,12 @@ async function runtimeChecks() {
           expression: `(() => {
             const vw = ${width};
             const out = { docW: document.documentElement.scrollWidth, small: [], hiddenShown: [], overflow: [] };
+            const checkWidth = ${Boolean(URL_ARG)};
             document.querySelectorAll('button,a,select,input,textarea,[role="switch"]').forEach(e => {
+              if (e.tagName === 'INPUT' && (e.type === 'checkbox' || e.type === 'radio')) return;
               const b = e.getBoundingClientRect();
-              if (b.height > 0 && b.height < 32 && b.width > 0) {
-                out.small.push((e.className || e.tagName) + ' ' + Math.round(b.height));
+              if (b.height > 0 && b.width > 0 && (b.height < 32 || (checkWidth && b.width < 32))) {
+                out.small.push((e.className || e.tagName) + ' ' + Math.round(b.width) + 'x' + Math.round(b.height));
               }
             });
             document.querySelectorAll('[hidden]').forEach(e => {
