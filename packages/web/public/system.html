@@ -166,7 +166,7 @@
   // 平台在「接入账号」里的叫法：tiktok-api 是官方接口，和网页登录的 tiktok 分开说。
   const LABEL = { xiaohongshu: "小红书", shipinhao: "视频号", douyin: "抖音", bilibili: "B站", youtube: "YouTube", tiktok: "TikTok（网页登录）", "tiktok-api": "TikTok（官方接口）" };
   const labelOf = (p) => LABEL[p] ?? p;
-  // 走官方接口的账号：先填应用凭证，再在新标签页授权；不靠发布机的浏览器资料（TikTok 官方接口、YouTube）。
+  // 走官方接口的账号在新标签页授权，缺应用凭证时先填写。
   const OFFICIAL = { "tiktok-api": { name: "TikTok", idName: "client key", where: "TikTok 开发者后台里这个应用的凭证" }, youtube: { name: "YouTube", idName: "client id", where: "你自己在 Google Cloud 控制台里建的 OAuth 客户端的凭证" } };
   // 发布机能在后台替你取二维码、发短信验证码的平台；其余平台只有「在发布机上打开登录窗口」。
   const HEADLESS = new Set(["xiaohongshu"]);   // 能取二维码也能发短信
@@ -196,6 +196,7 @@
     login: {},
     menuAcc: null,        // 正在展开「⋯」菜单的账号 id
     switchAsk: null,      // 正在二次确认「换号」的账号 id
+    builtinAsk: null,     // 正在确认改用 Hifabu 授权的 YouTube 账号 id
     removeAsk: null,      // 正在二次确认「移除」的账号 id
     removeBusy: false, removeErr: "",
     switched: {},         // 换号后正在登录的账号：{ [id]: true }；登录成功后行内显示「已换成 <新号>」
@@ -222,6 +223,7 @@
   const accountCheckAttempts = new Map();
 
   const platformInfo = (p) => ui.platforms.find((x) => x.platform === p) ?? null;
+  const builtinYouTube = (a) => a.platform === "youtube" && platformInfo(a.platform)?.credentials?.source === "builtin";
   const credsMissing = (a) => Boolean(OFFICIAL[a.platform]) && (ui.credsMissingIds.has(a.id) || platformInfo(a.platform)?.credentials?.configured === false);
   // 官方接口账号的应用凭证状态没读到（平台清单整份读失败、清单里没有这个平台、或没带凭证状态）：
   // 这时不能猜「已配置」去显示 Connect——点了只会走到「没有应用凭证」的死路。
@@ -522,7 +524,8 @@
   function accountActions(a, st, lg) {
     if (a.identityConflict) return "";
     // 缺凭证（或正开着填写表单）优先于任何登录进行态/失败态：这一行能做的只有填凭证。
-    if (credsMissing(a) || ui.credOpen === a.id) return `<span class="acts">${B(`data-credopen="${esc(a.id)}"`, "填应用凭证")}</span>`;
+    if (credsMissing(a)) return `<span class="acts">${B(`data-credopen="${esc(a.id)}"`, "填应用凭证")}</span>`;
+    if (ui.credOpen === a.id) return a.platform === "youtube" ? "" : `<span class="acts">${B(`data-credopen="${esc(a.id)}"`, "填应用凭证")}</span>`;
     if (credsUnknown(a)) return "";
     if (lg) return "";
     if (ui.platformsErr) return "";
@@ -531,7 +534,8 @@
     const off = publisherOffline();
     const dis = off ? ` disabled title="${OFFLINE_SAY}"` : "";
     let label;
-    if (firstLogin) label = "登录";
+    if (builtinYouTube(a)) label = firstLogin || st.key === "down" ? "授权 YouTube" : "重新登录";
+    else if (firstLogin) label = "登录";
     else if (OFFICIAL[a.platform]) label = connected(a) ? "重新授权" : `Connect ${OFFICIAL[a.platform].name}`;
     else label = st.key === "down" ? "登录" : "重新登录";
     return `<span class="acts">${B(`data-login="${esc(a.id)}"`, label, "btn pri", dis)}</span>`;
@@ -566,7 +570,8 @@
       case "auth": {
         const platform = OFFICIAL[a.platform].name;
         const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
-        return accSub(`<div class="how"><b>${lg.url ? "在平台授权页同意授权" : "正在取授权地址…"}</b>${lg.url ? '<span class="sub">同意之后这里会自己变成正常。</span>' : ""}${alt()}</div>${link}`);
+        const hint = lg.hint ? `<span class="sub">${esc(lg.hint)}</span>` : "";
+        return accSub(`<div class="how"><b>${lg.url ? "在平台授权页同意授权" : "正在取授权地址…"}</b>${hint}${lg.url ? '<span class="sub">同意之后这里会自己变成正常。</span>' : ""}${alt()}</div>${link}`);
       }
       case "fail":
         return accSub(`<p>${esc(lg.text)}</p><span class="acts">${cancel}</span>`, "bad");
@@ -592,11 +597,15 @@
     const menuOpen = ui.menuAcc === a.id;
     const off = publisherOffline();
     const more = `<div class="more-wrap" data-accmenu-wrap="${esc(a.id)}">` +
-      `<button class="more" type="button" data-accmenu="${esc(a.id)}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" aria-label="更多：改名、换号、移除">⋯</button>` +
+      `<button class="more" type="button" data-accmenu="${esc(a.id)}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" aria-label="${a.platform === "youtube" ? "更多 YouTube 账号操作" : "更多：改名、换号、移除"}">⋯</button>` +
       (menuOpen
         ? `<div class="more-menu" role="menu" aria-label="${esc(name)} 的操作">` +
           `<button type="button" role="menuitem" data-accrename="${esc(a.id)}">改名</button>` +
           `<button type="button" role="menuitem" data-switch="${esc(a.id)}"${off ? ` disabled title="${OFFLINE_SAY}"` : ""}>换号</button>` +
+          (a.platform === "youtube" && (builtinYouTube(a) || platformInfo(a.platform)?.builtinAvailable)
+            ? `<button type="button" role="menuitem" data-credopen="${esc(a.id)}">用我自己的 Google 项目</button>` : "") +
+          (a.platform === "youtube" && platformInfo(a.platform)?.canUseBuiltin
+            ? `<button type="button" role="menuitem" data-builtinask="${esc(a.id)}"${off ? ` disabled title="${OFFLINE_SAY}"` : ""}>改用 Hifabu 的授权</button>` : "") +
           `<button type="button" role="menuitem" class="bad" data-remove="${esc(a.id)}">移除</button>` +
           `</div>`
         : "") +
@@ -613,6 +622,8 @@
       );
     } else if (ui.switchAsk === a.id) {
       sub = accSub(`<p>会清掉这个号在发布机「${esc(machineName())}」上的登录数据（浏览器资料、平台凭据文件、官方接口授权令牌）；排着的内容留在这个账号位置上，换好后按新号发。</p><span class="acts">${B("data-switchno", "取消", "link")}${B(`data-switchyes="${esc(a.id)}"`, "换号并登录")}</span>`);
+    } else if (ui.builtinAsk === a.id) {
+      sub = accSub(`<p>这会清掉你填的应用凭证。这台发布机上用自己的 Google 项目接入的 YouTube 账号都会改用 Hifabu 的授权，每个账号都要重新授权一次。</p><span class="acts">${B("data-builtinno", "取消", "link")}${B(`data-builtinyes="${esc(a.id)}"`, "确认并重新授权")}</span>`);
     // 缺凭证时，就算上一次 Connect 已经失败（lg.step = fail），也直接给填写的表单，不留红框死路。
     } else if ((credsMissing(a) || ui.credOpen === a.id) && (ui.credOpen === a.id || lg?.step === "fail")) {
       const c = ui.cred;
@@ -1371,17 +1382,22 @@
     polls.set(id, poll);
   }
 
-  async function connectOfficial(id) {
+  async function connectOfficial(id, { useBuiltin = false } = {}) {
     const attempt = { step: "auth", url: null };
     ui.login[id] = attempt;
     draw();
     try {
-      let r = await post(accPath(id, "connect"), { accountId: id });
+      let r = useBuiltin
+        ? await post(accPath(id, "youtube/use-builtin"), { accountId: id, confirmed: true })
+        : await post(accPath(id, "connect"), { accountId: id });
       if (ui.login[id] !== attempt) return;
       if (r.state === "waiting") {
         attempt.url = r.url;
+        attempt.hint = r.authorizationHint;
         draw();
+        if (useBuiltin) await refresh().catch(() => draw());
         for (let i = 0; i < 30 && r.state === "waiting"; i++) {
+          if (ui.login[id] !== attempt) return;
           r = await post(accPath(id, "connect"), { accountId: id, timeoutMs: 20000 });
           if (ui.login[id] !== attempt) return;
         }
@@ -1391,7 +1407,7 @@
     } catch (err) {
       if (ui.login[id] !== attempt) return;
       // 后端说「没有应用凭证」不是授权失败，是还没填：直接摆出填写表单，不再给一个点不动的死路。
-      if (/应用凭证/.test(String(err.message))) {
+      if (/应用凭证/.test(String(err.message)) && !useBuiltin) {
         ui.credsMissingIds.add(id);
         delete ui.login[id];
         ui.credOpen = id;
@@ -1402,6 +1418,7 @@
       }
       // 只留后端给的原因；不在文案里教人点一个页面上并不存在的按钮。
       fail(id, `没连上：${err.message}`);
+      if (useBuiltin) await refresh().catch(() => draw());
     }
   }
 
@@ -1536,6 +1553,7 @@
       ui.addOpen = false; ui.addName = ""; ui.addBusy = false; ui.addNote = ""; ui.addBad = false;
       await refresh();
       if (r.existed) return toast("这个账号已经在组里了");
+      if (builtinYouTube(body)) return;
       await startLogin(r.id, undefined, { componentReady });
     } catch (err) {
       ui.addBusy = false;
@@ -1585,7 +1603,7 @@
       await post(path, { platform, clientKey: c.key.trim(), clientSecret: c.secret.trim() });
       ui.credsMissingIds.delete(savedId);
       c.key = ""; c.secret = ""; c.busy = false; c.note = ""; ui.credOpen = null;
-      toast("应用凭证已保存，可以 Connect 了");
+      toast(platform === "youtube" ? "应用凭证已保存，可以授权 YouTube 了" : "应用凭证已保存，可以 Connect 了");
       await refresh();
     } catch (err) {
       c.busy = false; c.bad = true; c.note = `没保存：${err.message}`; draw();
@@ -1808,7 +1826,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -1882,7 +1900,16 @@
       else if (d.componentCancel === "login") delete ui.login[d.id];
       else ui.fsComponent = false;
       draw();
+    } else if (d.builtinask) {
+      ui.menuAcc = null; ui.builtinAsk = d.builtinask; ui.switchAsk = null; ui.removeAsk = null; ui.credOpen = null;
+      draw();
+    } else if ("builtinno" in d) {
+      ui.builtinAsk = null; draw();
+    } else if (d.builtinyes) {
+      ui.builtinAsk = null;
+      await connectOfficial(d.builtinyes, { useBuiltin: true });
     } else if (d.switch) {
+      ui.builtinAsk = null;
       e.stopPropagation?.();
       ui.menuAcc = null; ui.switchAsk = d.switch; ui.removeAsk = null; ui.removeErr = ""; draw();
     } else if ("switchno" in d) { ui.switchAsk = null; draw(); }
@@ -1897,6 +1924,7 @@
         await startLogin(id);
       } catch (err) { toast(`没换成：${err.message}`); await refresh(); }
     } else if (d.remove) {
+      ui.builtinAsk = null;
       e.stopPropagation?.();
       ui.menuAcc = null; ui.removeAsk = d.remove; ui.removeErr = ""; ui.switchAsk = null; draw();
     } else if ("removeno" in d) { ui.removeAsk = null; ui.removeErr = ""; draw(); }
@@ -1945,7 +1973,7 @@
       post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
-    else if (d.credopen) { ui.menuAcc = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }
+    else if (d.credopen) { ui.menuAcc = null; if (acc(d.credopen)?.platform === "youtube") ui.builtinAsk = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }
     else if ("credcancel" in d) { ui.credOpen = null; draw(); }
     else if ("credsave" in d) saveCreds();
     else if (d.plan != null) {

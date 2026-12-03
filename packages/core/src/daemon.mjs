@@ -789,7 +789,7 @@ async function claimDaemon(socketPath) {
  */
 export const OFFLINE_BLOCKED = new Set([
   "publish", "check", "collect", // runner 的 kind
-  "account.check", "account.connect", "account.reauth", "account.creator", "account.logout", "account.switch", "collect.now",
+  "account.check", "account.connect", "account.youtube.use-builtin", "account.reauth", "account.creator", "account.logout", "account.switch", "collect.now",
   "egress.recheck", "egress.geodb",
 ]);
 const OFFLINE_BLOCKED_PREFIXES = ["account.login."];
@@ -814,7 +814,7 @@ export function offlineHandlers(handlers) {
       : fn;
   }
   // 命令层可能没有注册这些 handler（没装适配器）；仍要给出 offline_mode 而不是 not_implemented。
-  for (const name of ["account.check", "account.connect", "account.creator", "account.logout", "account.switch", "collect.now", "account.login.open", "account.login.start", "account.login.qr", "account.login.resend", "account.login.status", "account.login.verify", "account.login.cancel"]) {
+  for (const name of ["account.check", "account.connect", "account.youtube.use-builtin", "account.creator", "account.logout", "account.switch", "collect.now", "account.login.open", "account.login.start", "account.login.qr", "account.login.resend", "account.login.status", "account.login.verify", "account.login.cancel"]) {
     out[name] ??= () => {
       throw offlineError(name);
     };
