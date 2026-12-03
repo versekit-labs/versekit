@@ -22,7 +22,7 @@
 //         { "hooks": { "beforeTick": ["<命令>"…], "beforeMerge": ["<命令>"…] },
 //           "release": true,          // false = 不跑 agentctl release-queued（项目用自己的放行，放进 beforeTick）
 //           "inbox": "flow",          // "external" = 收件箱归别人（如 automation 里的协调器 agent），tick 不读不 ack
-//           "ci": "npm run ci",       // 实现自查与验收要跑的 CI 命令（ACC-harness-orca-10）
+//           "ci": "npm run ci",       // 实现自查的 CI 命令（ACC-harness-orca-10）
 //           "settle": true,           // false = 不做 retain / release（watch 不在 Run 所有者终端里跑的项目，ACC-harness-orca-11）
 //           "cleanup": true }         // false = 合并后不回收 issue 的 worktree（ACC-harness-orca-12）
 
@@ -32,6 +32,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { effectiveFailCount, latestVerdict } from "./agentctl.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
@@ -384,8 +385,28 @@ ${commonConstraints()}
 ${body}`;
 }
 
-export function acceptSpec({ number, title, pull, head, branch, acc, round }) {
+export function acceptSpec({ number, title, pull, head, branch, acc, round, files, previousVerdict }) {
   const ids = acc.length ? acc : ["ACC-example-01"];
+  const docsOnly = files?.length > 0 && files.every((path) => path.startsWith("docs/"));
+  const localChecks = docsOnly
+    ? "本 PR 只改 docs/，只核对文字和口径，不跑测试、不起服务、不开浏览器。"
+    : `本地只跑本 PR 改到的文件对应的测试。${round >= 2 ? "复验时挑本轮待验条目对应的用例。" : ""}改了 docs/design/、packages/web/public/ 或 site/ 时另跑 npm run design:check。
+   只有待验口径要求看界面时才起服务、开浏览器，且只看本 PR 改到的页面。只改文档、脚本或后端的 PR 不起服务、不开浏览器。${files?.length ? "" : "若 PR diff 确认只改 docs/，只核对文字和口径，不跑测试、不起服务、不开浏览器。"}`;
+  let recheck = "";
+  if (round >= 2) {
+    const previousRound = previousVerdict ? (previousVerdict.round ?? round - 1) : "N";
+    const failed = new Set([
+      ...(previousVerdict?.acceptance ?? []).filter((item) => item.status === "fail").map((item) => item.id),
+      ...(previousVerdict?.failed ?? []).map((item) => item.id),
+    ]);
+    const failedIds = ids.filter((id) => failed.has(id));
+    const previousHead = previousVerdict?.headSha;
+    const summary = previousHead && (failedIds.length || previousVerdict.verdict === "PASS")
+      ? `上一轮 FAIL 条目：${failedIds.join("、") || "无"}。用 git diff --name-status ${previousHead} ${head} 确认从上一轮判定到本 head 的改动。`
+      : `从 bin/ghx pr view ${pull} --comments 里的最近一条判定 YAML 取上一轮 FAIL 条目、round 和 head_sha，再对比它与本 head 的改动。`;
+    recheck = `\n   ${summary}
+   只复验上一轮 FAIL 的条目和上一轮判定 head 之后的改动影响到的条目。确认相关文件未改的上一轮 PASS 条目沿用证据，evidence 写「沿用 round ${previousRound}：相关文件未改」。缺少可沿用证据的条目按当前 head 核对。`;
+  }
   // evidence 每条都要：有的项目（market-research）闸门缺证据就拒绝合并；versekit 解析时忽略它。
   const rows = (status) => ids.map((id) => `  - id: ${id}\n    status: ${status}\n    evidence: "<一行可回查证据：测试名 / 命令及输出；没有证据不得写 pass>"`).join("\n");
   return `目标：验收 issue #${number} ${title} 的 PR #${pull}（head ${head}）。
@@ -402,8 +423,9 @@ ${projectRules("accept")}
 
 可观察验收（必须逐条做到）：
 1. 拉 PR diff 与 body 里的证据包 YAML
-2. 逐条比对：${ids.join(", ")}
-3. 本地跑 ${flowConfig().ci}
+2. 用 bin/ghx pr checks ${pull} 看 GitHub 检查，查询前后用 bin/ghx pr view ${pull} --json headRefOid 确认 PR head 仍是 ${head}。检查全绿就是 CI 证据，还没跑完就等（bin/ghx pr checks ${pull} --watch），不在本地补跑全套 ${flowConfig().ci}
+3. 逐条比对 ${ids.join(", ")}${recheck}
+   ${localChecks}
 4. 在 PR 留一条评论，按结论复制下面对应的一整块 YAML，acceptance 逐条填写 pass 或 fail；FAIL 时 failed 里为每条失败填写 id、expected、observed、repro
 
 PASS 样例
@@ -1292,15 +1314,29 @@ export async function tick({ dryRun = false } = {}) {
         continue;
       }
       try {
-        const pr = lastJson(run(join(ROOT, "bin/ghx"), ["pr", "view", String(q.pull), "--json", "headRefName,comments"]).stdout) ?? {};
+        const pr = lastJson(run(join(ROOT, "bin/ghx"), ["pr", "view", String(q.pull), "--json", "headRefName,headRefOid,changedFiles,files,comments"]).stdout) ?? {};
         const branch = pr.headRefName;
-        const round = 1 + (pr.comments ?? []).filter((c) => /^verdict:\s*FAIL/m.test(c.body ?? "")).length;
+        if (!branch) throw new Error(`读不到 PR #${q.pull} 的分支`);
+        let files = pr.headRefOid === q.head && pr.files?.length === pr.changedFiles
+          ? pr.files?.map((file) => file.path) : undefined;
+        if (files?.length && files.every((path) => path.startsWith("docs/"))) {
+          // GraphQL 只给改名后的路径，文档版还要确认改名前也在 docs/。
+          const pages = lastJson(run(join(ROOT, "bin/ghx"), ["api", "--paginate", "--slurp", `repos/{owner}/{repo}/pulls/${q.pull}/files?per_page=100`]).stdout);
+          const changes = Array.isArray(pages) ? pages.flat() : [];
+          files = changes.length === pr.changedFiles
+            ? changes.flatMap((file) => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename])
+            : undefined;
+        }
+        // gh pr view 给出从旧到新的评论和节点 ID，判定解析器用从新到旧的顺序和 REST 评论 ID。
+        const comments = (pr.comments ?? []).map((c) => ({ ...c, id: c.url?.match(/#issuecomment-(\d+)$/)?.[1] ?? c.id })).reverse();
+        const previousVerdict = latestVerdict(comments);
+        const round = Math.max(1 + effectiveFailCount(comments), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
         const channel = chooseChannel("acceptance", (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [], "", { dryRun });
         log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}）`);
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
           display: `#${q.number} 验收`,
-          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round }),
+          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict }),
           dryRun,
         });
         const wt = worktreeFor(q.number, branch);
