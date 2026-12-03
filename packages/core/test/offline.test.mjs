@@ -94,7 +94,7 @@ test("--offline：account.check / 发布 / 采集 / 登录 返回 offline_mode �
 test("offlineHandlers：队列 kind 和登录类 handler 被拦，只改库的动作原样保留", () => {
   const kept = () => "kept";
   const wrapped = offlineHandlers({ publish: record("publish"), check: record("check"), collect: record("collect"), "account.login.qr": record("qr"), "publish.confirm": kept, "schedule.move": kept });
-  for (const name of ["publish", "check", "collect", "account.login.qr", "account.check", "account.login.verify"]) {
+  for (const name of ["publish", "check", "collect", "account.login.qr", "account.check", "account.login.verify", "account.youtube.use-builtin"]) {
     assert.throws(() => wrapped[name]({}), (e) => e.code === "offline_mode", name);
   }
   assert.equal(wrapped["publish.confirm"](), "kept");

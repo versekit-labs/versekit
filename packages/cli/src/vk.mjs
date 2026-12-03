@@ -1344,14 +1344,21 @@ async function cmdAccount() {
     } else out(data);
     return data;
   }
-  // TikTok 官方接口授权：第一次调用拿到授权链接，之后轮询到完成（会话在守护进程里）。
-  if (sub === "connect") {
+  // 官方接口授权：第一次调用拿到授权链接，之后轮询到完成（会话在守护进程里）。
+  if (sub === "connect" || sub === "use-builtin-youtube") {
     const accountId = pos[2];
-    if (!accountId) throw new Error("用法：hifabu account connect <accountId>");
-    let data = await send("account.connect", { accountId }, { log });
+    const switching = sub === "use-builtin-youtube";
+    const command = switching ? "account.youtube.use-builtin" : "account.connect";
+    if (!accountId) throw new Error(`用法：${findCommand(command).cli.usage}`);
+    if (switching && !has("--yes")) {
+      throw new Error(`这会清掉你填的应用凭证。这台发布机上用自己的 Google 项目接入的 YouTube 账号都需要重新授权。确认请运行：${findCommand(command).cli.usage}`);
+    }
+    let data = await send(command, { accountId, ...(switching ? { confirmed: true } : {}) }, { log });
     if (data.state === "waiting") {
       // 链接走 stderr：stdout 留给 JSON，管道里的脚本不会被它污染。
-      console.error(`请在浏览器里打开下面的链接，用 TikTok 登录并同意授权：\n${data.url}`);
+      const identity = data.platform === "youtube" ? "你的 Google 账号" : "TikTok";
+      if (data.authorizationHint) console.error(data.authorizationHint);
+      console.error(`请在浏览器里打开下面的链接，用 ${identity} 登录并同意授权：\n${data.url}`);
       if (!readEnv("HIFABU_NO_BROWSER")) {
         const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
         try {
@@ -1366,7 +1373,7 @@ async function cmdAccount() {
       }
       if (data.state === "waiting") throw new Error("6 分钟内没有完成授权，已放弃：重新运行 hifabu account connect " + accountId);
     }
-    if (human) console.log(`已连接 TikTok：${data.displayName ?? "（没有昵称）"}${data.avatarUrl ? `\n头像：${data.avatarUrl}` : ""}`);
+    if (human) console.log(`已连接 ${data.platform === "youtube" ? "YouTube" : "TikTok"}：${data.displayName ?? "（没有昵称）"}${data.avatarUrl ? `\n头像：${data.avatarUrl}` : ""}`);
     else out(data);
     return data;
   }
@@ -2421,6 +2428,7 @@ function usage() {
       // account.add 的 --group 是 #21 起的必填项，account.remove 也在这里；publish/stats/runs 的
       // --group 是 #22 的组作用域，两者都是真实存在的参数，各留各的。
       "  hifabu account list [--group <组>] | add <platform> --group <组> --name <名字> | rename <accountId> --name <新名字> | remove <accountId> | mode <id> auto|manual | reauth <id>",
+      `  ${findCommand("account.youtube.use-builtin").cli.usage}`,
       "  hifabu today [--group <组>] [--human]   # 现在要我做什么：等确认 / 出问题 / 等时间 / 满 24 小时的结果",
       "  hifabu work list [--group <组>] | show <workId> [--group <组>] | add <视频文件或图片目录> [--title <标题>] | add <清单.json>",
       "  hifabu work push <清单.json> [--group <组名>] [--dry-run]   制作机：校验预览或把成片交给发布机",

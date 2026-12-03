@@ -79,15 +79,18 @@ const inserts = () => calls("/upload/youtube/v3/videos").length;
 function mockBuiltinApp(t, readCredentials) {
   const builtinPath = pathToFileURL(join(ROOT, "src/builtin-app.json")).href;
   const read = fs.readFileSync;
+  const exists = fs.existsSync;
   const mockRead = t.mock.method(fs, "readFileSync", (path, ...args) => {
     if (path?.href !== builtinPath) return read(path, ...args);
     const credentials = readCredentials();
     if (!credentials) throw Object.assign(new Error("mock missing builtin file"), { code: "ENOENT" });
     return JSON.stringify(credentials);
   });
+  const mockExists = t.mock.method(fs, "existsSync", (path) => path?.href === builtinPath ? Boolean(readCredentials()) : exists(path));
   syncBuiltinESMExports();
   t.after(() => {
     mockRead.mock.restore();
+    mockExists.mock.restore();
     syncBuiltinESMExports();
   });
 }
@@ -383,6 +386,84 @@ test("ACC-ytapp-01 应用凭证优先级为 env、config、builtin，状态和�
   builtin = undefined;
   assert.deepEqual(clientCredentials(), { clientId: mock.state.clientId, clientSecret: null });
   assert.deepEqual(status(), { configured: false, clientKey: mock.state.clientId, hasSecret: false, source: "env" });
+});
+
+test("ACC-ytapp-04 默认提示内置应用尚未验证，关闭开关或使用自填凭证时不提示", async (t) => {
+  removeClientEnv(t);
+  const builtin = { clientId: mock.state.clientId, clientSecret: mock.state.clientSecret };
+  mockBuiltinApp(t, () => builtin);
+  t.after(() => writeFileSync(core.paths().configFile, "{}"));
+  reset();
+  const cases = [
+    { config: {}, expected: "Google 还在审核 Hifabu，授权页会先提示未验证，点「高级」再点「继续前往 Hifabu」就行。" },
+    { config: { builtin_unverified: false }, expected: undefined },
+    { config: { client_id: builtin.clientId, client_secret: builtin.clientSecret }, expected: undefined },
+  ];
+  for (const { config, expected } of cases) {
+    writeFileSync(core.paths().configFile, JSON.stringify({ youtube: config }));
+    const group = store.addGroup({ name: `组 ${++n}` });
+    const { id } = store.addAccount({ platform: "youtube", handle: `@hint${n}`, groupId: group.id });
+    const first = await coreHandlers["account.connect"]({ accountId: id });
+    assert.equal(first.authorizationHint, expected);
+    await mock.approve(first.url, { code: `code_hint_${n}` });
+    assert.equal((await coreHandlers["account.connect"]({ accountId: id, timeoutMs: 5000 })).state, "connected");
+  }
+});
+
+test("ACC-ytapp-02 改用 Hifabu 授权立即让各组的自填项目账号重新授权", async (t) => {
+  removeClientEnv(t);
+  const configFile = core.paths().configFile;
+  t.after(() => writeFileSync(configFile, "{}"));
+  let builtin = { clientId: mock.state.clientId, clientSecret: mock.state.clientSecret };
+  mockBuiltinApp(t, () => builtin);
+  writeFileSync(configFile, "{}");
+  reset();
+  const { accountId: alreadyBuiltin } = await connectedAccount();
+  const youtube = { client_id: builtin.clientId, client_secret: builtin.clientSecret, builtin_unverified: false };
+  const config = { youtube, unrelated: { keep: true } };
+  writeFileSync(configFile, JSON.stringify(config));
+  const { accountId } = await connectedAccount();
+  const { accountId: legacy } = await connectedAccount();
+  const legacyFile = credentialPath(acct(legacy).credential_ref);
+  const record = JSON.parse(readFileSync(legacyFile, "utf8"));
+  delete record.client_source;
+  writeFileSync(legacyFile, JSON.stringify(record));
+
+  const platform = () => coreHandlers["platform.list"]().platforms.find((p) => p.platform === "youtube");
+  const useBuiltin = coreHandlers["account.youtube.use-builtin"];
+  assert.equal(platform().canUseBuiltin, true);
+  assert.throws(() => useBuiltin({ accountId, confirmed: false }), /请先确认/);
+  const installed = builtin;
+  builtin = null;
+  assert.throws(() => useBuiltin({ accountId, confirmed: true }), /安装包没有/);
+  builtin = installed;
+  process.env.YOUTUBE_CLIENT_ID = builtin.clientId;
+  process.env.YOUTUBE_CLIENT_SECRET = builtin.clientSecret;
+  assert.equal(platform().canUseBuiltin, false);
+  assert.throws(() => useBuiltin({ accountId, confirmed: true }), /环境变量/);
+  delete process.env.YOUTUBE_CLIENT_ID;
+  delete process.env.YOUTUBE_CLIENT_SECRET;
+  assert.deepEqual(JSON.parse(readFileSync(configFile, "utf8")), config);
+  assert.equal(acct(accountId).state, "ok");
+
+  const first = await useBuiltin({ accountId, confirmed: true });
+  assert.equal(first.state, "waiting");
+  assert.equal(first.authorizationHint, undefined);
+  assert.equal(platform().credentials.source, "builtin");
+  assert.equal(platform().canUseBuiltin, false);
+  assert.deepEqual(JSON.parse(readFileSync(configFile, "utf8")), { youtube: { builtin_unverified: false }, unrelated: config.unrelated });
+  assert.equal(acct(accountId).state, "expired");
+  assert.equal(acct(accountId).credential_ref, null);
+  assert.equal(acct(legacy).state, "expired");
+  assert.equal(acct(legacy).credential_ref, null);
+  assert.equal(acct(alreadyBuiltin).state, "ok");
+  const retry = await useBuiltin({ accountId, confirmed: true });
+  assert.equal(retry.url, first.url);
+  await mock.approve(first.url, { code: "code_switched" });
+  const done = await coreHandlers["account.connect"]({ accountId, timeoutMs: 5000 });
+  assert.equal(done.state, "connected");
+  assert.equal(acct(accountId).state, "ok");
+  assert.equal(acct(legacy).state, "expired");
 });
 
 // ------------------------------------------------------------------ ACC-youtube-03：发布

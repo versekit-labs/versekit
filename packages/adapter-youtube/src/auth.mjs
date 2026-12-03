@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, credentialRefFor, readTokens, requireClientCredentials, writeTokens } from "./settings.mjs";
+import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialRefFor, readTokens, requireClientCredentials, writeTokens } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/youtube/";
 const REFRESH_MARGIN_MS = 5 * 60e3;
@@ -89,7 +89,7 @@ export async function fetchChannel(accessToken, { signal } = {}) {
   return { channel_id: ch.id, title: ch.snippet?.title ?? null, avatar_url: ch.snippet?.thumbnails?.default?.url ?? null };
 }
 
-function tokenRecord(token, now, { profile, previous }) {
+function tokenRecord(token, now, { profile, previous, source = previous?.client_source }) {
   return {
     version: 1,
     scope: token.scope ?? previous?.scope ?? SCOPES.join(" "),
@@ -99,6 +99,7 @@ function tokenRecord(token, now, { profile, previous }) {
     refresh_token: token.refresh_token ?? previous?.refresh_token ?? null,
     profile: profile ?? previous?.profile ?? null,
     updated_at: now,
+    ...(source ? { client_source: source } : {}),
   };
 }
 
@@ -116,7 +117,7 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
   const listener = await listenForCallback({ state, timeoutMs });
   try {
     const url = authorizeUrl({ clientId, redirectUri: listener.redirectUri, state, verifier, source });
-    await onUrl?.(url, { redirectUri: listener.redirectUri, state });
+    await onUrl?.(url, { redirectUri: listener.redirectUri, state, builtinUnverified: source === "builtin" && builtinUnverified() });
     const { code } = await listener.result;
     await listener.closed; // 拿到 code 后先确认端口已关，再去换 token
     const token = await callToken(
@@ -128,7 +129,7 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     if (!hasScope(token, SCOPE_MANAGE)) throw new Error("授权时没有勾选「管理 YouTube 账号」权限，没法回读核实发布结果：回系统页重新连接，并勾选全部权限");
     const profile = await fetchChannel(token.access_token, { signal });
     const ref = credentialRefFor(accountId);
-    writeTokens(ref, tokenRecord(token, Date.now(), { profile, previous: null }));
+    writeTokens(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));
     return { accountId, credentialRef: ref, displayName: profile.title, avatarUrl: profile.avatar_url, openId: profile.channel_id, expiresAt: null };
   } finally {
     // 失败路径也要关端口（state 不符、超时都会走到这里）。

@@ -441,6 +441,17 @@ export const COMMANDS = [
     audit: "always",
   },
   {
+    name: "account.youtube.use-builtin",
+    summary: "改用 Hifabu 的 YouTube 授权并开始重新授权",
+    remote: false,
+    localOnly: true,
+    args: { accountId: "string", confirmed: "boolean" },
+    http: { method: "POST", path: "/api/accounts/:accountId/youtube/use-builtin" },
+    cli: { usage: "hifabu account use-builtin-youtube <accountId> --yes" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "account.credentials",
     summary: "保存某个平台的应用凭证（TikTok 官方接口：client key / client secret；YouTube：Google OAuth 客户端的 client id / client secret；写进本机 config.json，权限 600；环境变量仍优先）",
     remote: false,

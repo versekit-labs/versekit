@@ -11,7 +11,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
-import { readConfig, updateConfig } from "../../core/src/config.mjs";
+import { readConfig, updateConfig, writeConfig } from "../../core/src/config.mjs";
 
 export const PLATFORM = "youtube";
 export const SCOPE_UPLOAD = "https://www.googleapis.com/auth/youtube.upload";
@@ -22,6 +22,8 @@ export const SCOPES = [SCOPE_UPLOAD, SCOPE_MANAGE, SCOPE_ANALYTICS];
 const trimSlash = (s) => String(s).replace(/\/+$/, "");
 const cfg = () => readConfig().youtube ?? {};
 
+export const builtinUnverified = () => cfg().builtin_unverified !== false;
+
 export const apiBase = () => trimSlash(process.env.YOUTUBE_API_BASE || cfg().api_base || "https://www.googleapis.com");
 export const authBase = () => trimSlash(process.env.GOOGLE_AUTH_BASE || cfg().auth_base || "https://accounts.google.com");
 export const tokenBase = () => trimSlash(process.env.GOOGLE_TOKEN_BASE || cfg().token_base || "https://oauth2.googleapis.com");
@@ -30,10 +32,12 @@ export const analyticsBase = () => trimSlash(process.env.YOUTUBE_ANALYTICS_BASE 
 /** 平台稿没指定类目时用的默认值（YouTube Studio 上传默认的 People & Blogs）；要改写进 config.json 的 youtube.default_category_id。 */
 export const defaultCategoryId = () => String(cfg().default_category_id || "22");
 
+const BUILTIN_APP = new URL("./builtin-app.json", import.meta.url);
+
 function builtinClientCredentials() {
   let contents;
   try {
-    contents = readFileSync(new URL("./builtin-app.json", import.meta.url), "utf8");
+    contents = readFileSync(BUILTIN_APP, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw new Error("无法读取 YouTube 内置应用凭证");
@@ -78,6 +82,26 @@ export function clientCredentials() {
 export function credentialStatus() {
   const { clientId, clientSecret, source } = resolveClientCredentials();
   return { configured: Boolean(clientId && clientSecret), clientKey: clientId, hasSecret: Boolean(clientSecret), source };
+}
+
+const hasEnvironmentCredentials = () => Boolean(process.env.YOUTUBE_CLIENT_ID && process.env.YOUTUBE_CLIENT_SECRET);
+
+/** 供平台清单展示安装包内的选项，即使当前使用的是自己的项目。 */
+export function builtinOptions() {
+  const config = cfg();
+  const builtinAvailable = existsSync(BUILTIN_APP);
+  return { builtinAvailable, canUseBuiltin: builtinAvailable && Boolean(config.client_id || config.client_secret) && !hasEnvironmentCredentials() };
+}
+
+/** 只清这台发布机上自填的两项应用凭证。先确认安装包凭证可用、且不会被环境变量覆盖。 */
+export function useBuiltinClientCredentials() {
+  if (hasEnvironmentCredentials()) throw new Error("环境变量里的 YouTube 应用凭证优先。移除这两个环境变量并重启发布机服务后再改用 Hifabu 的授权。");
+  if (!builtinClientCredentials()) throw new Error("当前安装包没有 Hifabu 的 YouTube 授权。更新到包含内置授权的版本后再试。");
+  const config = readConfig();
+  const { client_id, client_secret, ...youtube } = config.youtube ?? {};
+  if (!client_id && !client_secret) return false;
+  writeConfig({ ...config, youtube });
+  return true;
 }
 
 /** 写进本机 config.json（文件 0600，writeConfig 保证）。环境变量仍然优先。返回 credentialStatus()，不含 secret。 */
@@ -131,6 +155,15 @@ export function writeJsonFile(ref, data) {
 
 export const readTokens = readJsonFile;
 export const writeTokens = writeJsonFile;
+
+export function usesBuiltinToken(ref) {
+  try {
+    return readTokens(ref)?.client_source === "builtin";
+  } catch {
+    // 旧记录可能引用了不合法的凭证路径，这个账号也要重新授权。
+    return false;
+  }
+}
 
 /** 退出登录 / 换号：删掉这个账号的授权令牌文件；引用不合法或文件本来就没有都算清干净。返回是否真删了文件。 */
 export function clearTokens(ref) {

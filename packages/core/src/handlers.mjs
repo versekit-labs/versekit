@@ -1338,6 +1338,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         ready: a.adapter.ready(),
         // 需要应用凭证的平台（TikTok 官方接口、YouTube）：页面据此决定先填凭证还是直接授权。不含 secret。
         credentials: a.adapter.credentials?.status?.() ?? null,
+        ...a.adapter.credentials?.builtinOptions?.(),
       })),
     }),
 
@@ -1414,7 +1415,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         session = { startedAt: Date.now(), url: null, result: null, error: null };
         const urlReady = new Promise((resolve) => (session.resolveUrl = resolve));
         session.done = Promise.resolve()
-          .then(() => adapter.connect({ accountId, onUrl: (url) => { session.url = url; session.resolveUrl(); } }))
+          .then(() => adapter.connect({ accountId, onUrl: (url, details) => {
+            session.url = url;
+            if (account.platform === "youtube" && details?.builtinUnverified) {
+              session.authorizationHint = "Google 还在审核 Hifabu，授权页会先提示未验证，点「高级」再点「继续前往 Hifabu」就行。";
+            }
+            session.resolveUrl();
+          } }))
           .then(
             (result) => { session.result = result; },
             (error) => { session.error = error; },
@@ -1425,6 +1432,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       } else if (timeoutMs !== 0) {
         await Promise.race([session.done, new Promise((r) => setTimeout(r, Math.min(Math.max(timeoutMs ?? 20000, 0), 60000)))]);
       }
+      if (session.superseded) fail("这次 YouTube 授权已被 Hifabu 的授权替换。请重新授权。");
       if (session.error) {
         connectSessions.delete(accountId);
         throw session.error;
@@ -1436,16 +1444,48 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         await notifyLogin(accountId);
         if (saved.displayName !== account.display_name || account.state === "expired") void reportPublisherGroups();
         log(`[connect] ${account.platform} ${accountId} 授权完成`);
-        return { accountId, state: "connected", displayName: r.displayName, avatarUrl: r.avatarUrl };
+        return { accountId, state: "connected", displayName: r.displayName, avatarUrl: r.avatarUrl, ...(account.platform === "youtube" ? { platform: "youtube" } : {}) };
       }
       return {
         accountId,
         state: "waiting",
         url: session.url,
+        ...(account.platform === "youtube" ? { platform: "youtube" } : {}),
+        ...(session.authorizationHint ? { authorizationHint: session.authorizationHint } : {}),
         next: account.platform === "youtube"
           ? "在浏览器里打开这个链接，用你的 Google 账号登录并同意；完成后这条命令会显示频道名"
           : "在浏览器里打开这个链接，用 TikTok 登录并同意；完成后这条命令会显示头像和昵称",
       };
+    },
+
+    "account.youtube.use-builtin": ({ accountId, confirmed }) => {
+      if (offline) throw offlineError("account.youtube.use-builtin");
+      if (confirmed !== true) fail("请先确认：这台发布机上用自己的 Google 项目接入的 YouTube 账号都需要重新授权。");
+      const account = store.getAccount(accountId);
+      if (account?.platform !== "youtube") fail("请选择一个 YouTube 账号");
+      const credentials = byPlatform.get("youtube")?.adapter.credentials;
+      if (!credentials?.useBuiltin) fail("这台发布机没有装好 YouTube 授权组件");
+      const accounts = store.listAccounts().filter((row) => row.platform === "youtube");
+      const sessions = accounts.map(({ id }) => [id, connectSessions.get(id)]).filter(([, session]) => session);
+      const changingSource = credentials.status().source !== "builtin";
+      if (changingSource && sessions.some(([, session]) => !session.error && !session.result)) {
+        fail("还有 YouTube 授权在进行。完成授权或等它超时后再切换。");
+      }
+      const affected = accounts.filter((row) => row.credential_ref && !credentials.usesBuiltinToken(row.credential_ref));
+      if (credentials.useBuiltin()) {
+        if (changingSource) {
+          for (const [id, session] of sessions) {
+            session.superseded = true;
+            connectSessions.delete(id);
+          }
+        }
+        for (const row of affected) {
+          // 旧令牌由原来的应用签发。先断开引用，避免账号检查继续使用它。
+          store.recordAccountHealth(row.id, { state: "expired", credential_ref: null });
+        }
+        void reportPublisherGroups();
+      }
+      return handlers["account.connect"]({ accountId });
     },
 
     /** creator_info：账号现在能选的隐私级别、三个开关是否允许、最长时长。选项只来自 TikTok，不在代码里写死。 */

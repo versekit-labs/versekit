@@ -47,14 +47,24 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
   // ── 脚本化的假发布机 ──────────────────────────────────────────────────
   const script = { qr: "waiting", polls: 0, qrCalls: 0, seen: [], opened: 0, updating: 0, updated: false };
   // YouTube 官方接口的假适配器：应用凭证齐全与否由测试拨，connect 一被调用就记下来（缺凭证时不该调用）。
-  const youtube = { configured: false, connectCalls: 0, platformsFail: false };
+  const youtube = { configured: false, connectCalls: 0, platformsFail: false, source: null };
   const ytAdapter = {
     platform: "youtube",
     adapter: {
       ready: () => (youtube.configured ? null : "YouTube 未配置：没有 YouTube 应用凭证"),
-      credentials: { status: () => ({ configured: youtube.configured, clientKey: null, hasSecret: false, source: null }) },
-      connect: async () => {
+      credentials: {
+        status: () => ({ configured: youtube.configured, clientKey: null, hasSecret: false, source: youtube.source }),
+        builtinOptions: () => ({ builtinAvailable: youtube.source != null, canUseBuiltin: youtube.source === "config" }),
+        useBuiltin: () => { youtube.source = "builtin"; return true; },
+        usesBuiltinToken: () => false,
+      },
+      connect: async ({ onUrl }) => {
         youtube.connectCalls++;
+        if (youtube.authorize) {
+          onUrl(`${base}/mock-youtube-consent`, { builtinUnverified: youtube.unverified });
+          await new Promise((resolve) => { youtube.authorize = resolve; });
+          return { credentialRef: "youtube/mock-channel.json", displayName: "演示频道" };
+        }
         throw new Error("没有 YouTube 应用凭证：到系统页的账号里点「填应用凭证」，填 Google OAuth 客户端的 client id 和 client secret");
       },
     },
@@ -355,6 +365,48 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await tab.waitFor(`document.querySelector(${JSON.stringify(row(ytId))})`, [], { timeout: 15e3, what: "恢复后的系统页" });
     await watch();
 
+    // ── ACC-ytapp-02 / 04：内置凭证走授权入口，自己的项目从账号菜单展开 ──
+    youtube.configured = true;
+    youtube.source = "builtin";
+    youtube.authorize = true;
+    youtube.unverified = true;
+    db.prepare("UPDATE account SET state='expired', last_ok_at=NULL, last_checked_at=NULL WHERE id=?").run(ytId);
+    await tab.goto(`${base}/system?r=ytbuiltin#pollms=200`);
+    await watch();
+    await waitText(/授权 YouTube/, "接入行展示授权 YouTube");
+    assert.doesNotMatch(await rowText(ytId), /填应用凭证|client id|secret|Google Cloud/);
+    await shot("system-youtube-builtin.png");
+    await click(`${row(ytId)} [data-accmenu]`);
+    assert.match(await rowText(ytId), /用我自己的 Google 项目/);
+    await click(`${row(ytId)} [data-credopen]`);
+    assert.equal(await tab.eval(`document.getElementById("cred-key")?.getAttribute("placeholder")`), "client id");
+    assert.equal(await tab.eval(`!!document.getElementById("cred-secret")`), true);
+    await click("[data-credcancel]");
+    await click(`${row(ytId)} [data-login]`);
+    await waitText(/点「高级」再点「继续前往 Hifabu」/, "打开授权页前说明未验证提示");
+    youtube.authorize();
+    await waitNormal(ytId, "授权后账号行自动变正常");
+
+    youtube.source = "config";
+    youtube.authorize = true;
+    youtube.unverified = false;
+    await tab.goto(`${base}/system?r=ytcustom#pollms=200`);
+    await watch();
+    await waitNormal(ytId, "自填项目已授权的账号行");
+    await click(`${row(ytId)} [data-accmenu]`);
+    await click(`${row(ytId)} [data-builtinask]`);
+    await waitText(/每个账号都要重新授权一次/, "确认时告知整台发布机上的影响");
+    await click("[data-builtinno]");
+    assert.equal(youtube.source, "config", "取消保留自填项目");
+    await click(`${row(ytId)} [data-accmenu]`);
+    await click(`${row(ytId)} [data-builtinask]`);
+    await click(`${row(ytId)} [data-builtinyes]`);
+    await waitText(/打开 YouTube 授权页/, "确认后直接开始使用内置应用授权");
+    assert.equal(youtube.source, "builtin");
+    assert.doesNotMatch(await rowText(ytId), /Google 还在审核/);
+    youtube.authorize();
+    await waitNormal(ytId, "改用内置应用授权完成");
+
     // ── ACC-layout-07（走查 A2）：网页上移除账号，行内确认一次后移除 ──
     await click(`${row(ytId)} [data-accmenu]`);
     await click(`${row(ytId)} [data-remove]`);
@@ -481,7 +533,7 @@ test("ACC-youtube-02（静态）：缺应用凭证优先于登录失败态；平
   // 新接入账号先填凭证，不跳过检查去发起授权。
   assert.match(page, /if \(credsMissing\(a\)\) \{\s*ui\.credOpen = id;/);
   // 后端说缺凭证时当场转成填表（平台清单可能晚一拍）。
-  assert.match(page, /if \(\/应用凭证\/\.test\(String\(err\.message\)\)\)/);
+  assert.match(page, /if \(\/应用凭证\/\.test\(String\(err\.message\)\) && !useBuiltin\)/);
 
   // 读失败不能 catch 成空列表。
   assert.doesNotMatch(page, /\/api\/platforms"\)\.then\(\(d\) => d\.platforms \?\? \[\]\)\.catch\(\(\) => \[\]\)/);
