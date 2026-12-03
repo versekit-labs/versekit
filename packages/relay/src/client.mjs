@@ -280,18 +280,22 @@ export async function pushDelivery({ url, token, group, manifest, files, onProgr
   return delivery;
 }
 
-export async function listDeliveries({ url, token, states = null, accepts, features, groupSnapshot }) {
+export async function listDeliveries({ url, token, states = null, accepts, features, groupSnapshot }, { includeMetadata = false } = {}) {
+  const read = async (res) => {
+    const reply = await res.json();
+    return includeMetadata ? reply : reply.deliveries;
+  };
   const query = states ? "?state=" + states.join(",") : "";
   if (accepts != null) {
     const reported = await request({ url, token, path: "/v1/deliveries/pull" + query, method: "POST",
       body: JSON.stringify({ accepts, features, groupSnapshot }), signal: AbortSignal.timeout(10_000) });
-    if (reported.ok) return (await reported.json()).deliveries;
+    if (reported.ok) return read(reported);
     if (![404, 405].includes(reported.status)) throw await failOf(reported, "报告发布机能力或读取待拉取的投递失败");
     await reported.body?.cancel();
   }
   const res = await request({ url, token, path: "/v1/deliveries" + query, signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw await failOf(res, "读取待拉取的投递失败");
-  return (await res.json()).deliveries;
+  return read(res);
 }
 
 export async function listDeliveryStatus({ url, token }) {
