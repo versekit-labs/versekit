@@ -33,7 +33,7 @@
   <p class="kicker">Hifabu {{VERSION}} · Released {{RELEASED_AT}}</p>
   <h1>Set up this computer as your Hifabu publishing computer.</h1>
   <p class="lead">A publishing computer is the computer where Hifabu is installed and that publishes your confirmed videos on schedule to the platform accounts you connect. No account is needed to download.</p>
-  <p class="zh" lang="zh-CN">把这台电脑设成 Hifabu 发布机。发布机是装了 Hifabu、负责到点发布你确认过的作品的那台电脑。下载不需要登录。</p>
+  <p class="zh" lang="zh-CN">把这台电脑设成 Hifabu 发布机。发布机是装了 Hifabu、负责到点发布你确认过的作品的那台电脑。下载不需要登录。</p>{{WITHDRAWAL_NOTICE}}
 </section>
 
 <section id="network" class="callout" aria-labelledby="network-heading">
@@ -173,15 +173,15 @@
 
 <section id="uninstall">
   <h2>How to uninstall</h2>
-  <p>Open the publishing computer console and go to <strong>System → Uninstall Hifabu</strong>. By default, Hifabu removes the background service and app files while keeping your data (platform logins, videos, and schedule). You can also choose to remove data together.</p>
+  <p>After installation, you can check status on the publishing computer's <strong>System</strong> page. To uninstall, open Terminal on that computer and run <code>hifabu service uninstall --human</code>. This removes the background service and app files and keeps your platform logins, videos, and schedule. Add <code>--purge</code> to remove your local data too.</p>
   <p>If you want to remove local files manually, Hifabu stores files in these folders (legacy folder names, will be renamed later):</p>
   <ul>
     <li>Program &amp; private runtime: <code>~/.versekit</code></li>
     <li>Config &amp; credentials: <code>~/.config/versekit</code></li>
     <li>Database, browser logins &amp; logs: <code>~/.local/state/versekit</code></li>
   </ul>
-  <p>After uninstalling, open <a href="../account">My Hifabu</a> and remove this computer from your connected devices.</p>
-  <p class="zh" lang="zh-CN">在发布机控制台打开「系统 → 卸载 Hifabu」，默认保留数据（账号登录、作品、排期），也可以选「连数据一起删」。手动清理可删除上面三个目录（旧名，之后会改）。卸载后别忘了到<a href="../account">「我的 Hifabu」</a>把这台机器移除。</p>
+  <p>Uninstalling also signs this device out of Hifabu if it can connect. If the uninstaller says the device is still listed, you can remove it from <a href="../account">My Hifabu</a>.</p>
+  <p class="zh" lang="zh-CN">装好后在发布机的「系统」页查看状态。要卸载，在这台电脑的终端运行 <code>hifabu service uninstall --human</code>。默认保留平台登录、作品和排期，加 <code>--purge</code> 可一起删除本机数据。手动清理可删除上面三个目录（旧名，之后会改）。卸载时会尝试注销这台设备，若提示设备还在列表里，可以到<a href="../account">「我的 Hifabu」</a>移除。</p>
 </section>
 
 <section id="versions">

@@ -319,8 +319,10 @@ test("ACC-release-01 撤回保留版本与引用文件，清理只删除确认�
   const base = ["--publish-dir", f.publishDir];
   success(f.invoke([...base, ...f.inputs]));
   success(f.invoke([...base, "--activate", ...f.inputs]));
+  const latest = join(f.publishDir, "latest.json");
+  const pointer = readFileSync(latest);
   success(f.invoke([...base, "--withdraw", version, "--reason", "校验 <failed>"]));
-  assert.ok(!existsSync(join(f.publishDir, "latest.json")));
+  assert.deepEqual(readFileSync(latest), pointer);
   assert.ok(existsSync(join(f.publishDir, version, archiveFile)));
   assert.match(readFileSync(join(f.publishDir, "versions/index.html"), "utf8"), /已撤回 · 校验 &lt;failed&gt;/);
   assert.match(f.invoke([...base, "--activate", ...f.inputs]).stderr, /release_withdrawn/);

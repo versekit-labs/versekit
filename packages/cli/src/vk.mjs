@@ -1084,6 +1084,7 @@ async function cmdService() {
       console.log(`后台服务已卸载（${data.label}）${data.removed.length ? "：\n  " + data.removed.join("\n  ") : ""}`);
       if (data.purged.length) console.log(`已删除数据：\n  ${data.purged.join("\n  ")}`);
       else if (data.kept_data.length) console.log(`数据已保留：\n  ${data.kept_data.join("\n  ")}\n（要连数据一起删：hifabu service uninstall --purge）`);
+      if (data.warning) console.log(data.warning.message);
     } else out(data);
     return data;
   } else throw new Error("用法：hifabu service status | start | stop | restart | uninstall [--purge]");
