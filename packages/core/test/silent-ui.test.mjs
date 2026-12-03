@@ -333,12 +333,19 @@ test("ACC-sysfix-06 进入账号分段后台检查，掉线才提示重登，失
   assert.deepEqual(checks(later).map(({ path }) => path), ["/api/accounts/network/check"]);
 });
 
-test("ACC-sysfix-09 手机确认后收起二维码，等待发布机保存", async (t) => {
+test("ACC-sysfix-09 / 06 手机确认后收起二维码，保存成功后账号无需再处理", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-  const { routes } = systemRoutes();
+  const { account, routes } = systemRoutes();
+  Object.assign(account, { state: "ok", displayState: "unconfirmed", lastCheckedAt: null, last_ok_at: null });
+  let confirmed = false;
   routes["POST /api/accounts/a1/login/qr"] = () => ({ mode: "qr", state: "waiting", qr: "data:image/png;base64,dGVzdA==" });
-  routes["POST /api/accounts/a1/login/status"] = () => ({ mode: "qr", state: "pending", note: "已在手机上确认，正在进入创作平台…" });
+  routes["POST /api/accounts/a1/login/status"] = () => {
+    if (!confirmed) return { mode: "qr", state: "pending", note: "已在手机上确认，正在进入创作平台…" };
+    account.last_ok_at = clock();
+    return { mode: "qr", state: "ok", persisted: true };
+  };
   const ui = await openPage("system", routes, "#pollms=100");
+  assert.match(ui.main.innerHTML, /还没登录/);
   await ui.click({ login: "a1" });
   await settle();
   assert.match(ui.main.innerHTML, /alt="登录二维码".*用小红书 App 扫这个码/s);
@@ -346,6 +353,11 @@ test("ACC-sysfix-09 手机确认后收起二维码，等待发布机保存", asy
   await settle();
   assert.match(ui.main.innerHTML, /已确认，正在保存登录…/);
   assert.doesNotMatch(ui.main.innerHTML, /登录二维码|用小红书 App 扫这个码/);
+  confirmed = true;
+  t.mock.timers.tick(100);
+  await settle();
+  assert.doesNotMatch(ui.main.innerHTML, /还没登录|待确认|正在保存登录|data-login="a1"/);
+  assert.equal(ui.requests.some(({ path }) => path === "/api/accounts/a1/check"), false);
 });
 
 // ── ACC-layout-08：系统 · 这台发布机 ─────────────────────────────────────

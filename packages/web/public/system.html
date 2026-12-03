@@ -364,6 +364,7 @@
     const now = Date.now();
     for (const a of ui.accounts) {
       if (a.displayState !== "unconfirmed" || neverLoggedIn(a) || a.identityConflict || ui.login[a.id] || !platformInfo(a.platform)) continue;
+      if (a.last_ok_at != null && now - a.last_ok_at <= (a.checkStaleAfterMs ?? 24 * 3600e3)) continue;
       const key = `vk:account-check:${a.id}`;
       let lastAttempt = accountCheckAttempts.get(a.id) ?? 0;
       try { lastAttempt = Math.max(lastAttempt, Number(localStorage.getItem(key)) || 0); } catch { /* 存储禁用时仍可在当前页面限频 */ }

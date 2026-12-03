@@ -72,6 +72,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       if (youtube.platformsFail) throw new Error("读平台清单时后台出错了（测试注入）");
       return core_["platform.list"]();
     },
+    "component.list": () => ({ components: [{ name: "biliup", installed: true }] }),
     "machine.status": (args) => ({ ...core_["machine.status"](args), name: "书房的 Mac" }), // 截图里不放真实主机名
     "account.login.qr": async ({ accountId }) => { script.qrCalls++; script.qr = "waiting"; script.polls = 0; script.seen.push({ cmd: "qr", accountId }); return { mode: "qr", state: "waiting", qr: QR }; },
     "account.login.status": async ({ accountId }) => {
@@ -80,6 +81,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       if (accountId === "a_bili") return { state: "failed", mode: "browser-qrcode", error_code: "bilibili_token_exchange_failed", note: BILI_RETRY };
       if (script.qr === "ok") { markOk(accountId); return { mode: "qr", state: "ok", persisted: true }; }
       if (script.qr === "scanned") return { mode: "qr", state: "scanned", note: "已扫码，请在手机上确认登录" };
+      if (script.qr === "pending") return { mode: "qr", state: "pending", note: "登录成功，正在确认登录态已保存…" };
       if (script.qr === "expired") return { mode: "qr", state: "expired", qr: null };
       return { mode: "qr", state: "waiting", qr: QR };
     },
@@ -142,7 +144,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
   })()`, [], { timeout: 15e3, every: 150, what });
 
   try {
-    tab = await driver.openAccount({ accountId: `sys-login-ui-${process.pid}`, url: `${base}/system#pollms=200`, headless: process.env.CI === "true" });
+    tab = await driver.openAccount({ accountId: `sys-login-ui-${process.pid}`, url: `${base}/system#pollms=200`, headless: true });
     await tab.waitFor(`document.querySelector("main [data-acc]")`, [], { timeout: 25e3, what: "系统页" });
     await watch();
 
@@ -174,6 +176,10 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await click(`${row("a_xhs")} [data-loginmode="qr"]`); // 换一个
     await waitQr("a_xhs", "换了新码");
     assert.equal(script.qrCalls, 2, "换一个 = 再取一次码");
+    script.qr = "pending";
+    await waitText(/已确认，正在保存登录…/, "手机确认后保存登录");
+    assert.doesNotMatch(await rowText("a_xhs"), /用小红书 App 扫这个码/);
+    assert.equal(await tab.eval(`!!document.querySelector(${JSON.stringify(`${row("a_xhs")} .qr img`)})`), false);
     script.qr = "ok";
     await waitNormal("a_xhs", "扫完自己变成正常（不标状态）");
     assert.equal(db.prepare("SELECT state FROM account WHERE id='a_xhs'").get().state, "ok");
@@ -452,7 +458,10 @@ test("ACC-v3-login-06：写「这台电脑」的地方换成发布机的名字�
 });
 
 test("ACC-v3-login-02：手机号和验证码不写进页面状态、不进浏览器存储", () => {
-  assert.doesNotMatch(page, /localStorage|sessionStorage/);
+  // 后台检查只存账号编号和检查时间，登录流程仍不碰浏览器存储。
+  assert.match(page, /const key = `vk:account-check:\$\{a\.id\}`/);
+  const withoutCheckCooldown = page.replace("localStorage.getItem(key)", "").replace("localStorage.setItem(key, String(now))", "");
+  assert.doesNotMatch(withoutCheckCooldown, /localStorage|sessionStorage/);
   // 手机号只在发送那一刻从输入框读出，页面状态里只留打了码的号
   assert.match(page, /masked: `\$\{phone\.slice\(0, 3\)\}\*\*\*\*\$\{phone\.slice\(-4\)\}`/);
 });
