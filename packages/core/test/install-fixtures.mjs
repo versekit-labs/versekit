@@ -1,10 +1,70 @@
 // Simulate the P1 download layout with the real P2 template and local artifacts.
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { signalTestProcess, stopTestServices } from "../../../scripts/ci/test-service-processes.mjs";
 
 const template = readFileSync(new URL("../../../deploy/hifabu/install-template.sh", import.meta.url), "utf8");
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const NODE_VERSION = "v26.99.0";
+
+export function installTestScope(home, { dir = home, launchdLabel } = {}) {
+  const commands = new Map();
+  let closing;
+  return {
+    run(command, args, options) {
+      if (closing) throw new Error(`Test HOME is already closing: ${home}`);
+      const child = spawn(command, args, { ...options, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", (error) => { stderr += error.message; });
+      const finished = new Promise((resolve) => {
+        child.once("close", (code) => {
+          commands.delete(child.pid);
+          resolve({ code, stdout, stderr });
+        });
+      });
+      if (child.pid) commands.set(child.pid, finished);
+      return finished;
+    },
+    close() {
+      closing ??= (async () => {
+        try {
+          // Stop any interrupted installer before it can register or restart a daemon.
+          for (const pid of commands.keys()) signalTestProcess(-pid, "SIGKILL");
+          await Promise.all(commands.values());
+          try {
+            if (launchdLabel) await unloadTestAgent(launchdLabel);
+          } finally {
+            await stopTestServices([home]);
+          }
+        } finally {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        }
+      })();
+      return closing;
+    },
+  };
+}
+
+async function unloadTestAgent(label) {
+  const target = `gui/${process.getuid()}/${label}`;
+  const launchctl = (action) => {
+    const result = spawnSync("launchctl", [action, target], { encoding: "utf8", timeout: 5000 });
+    if (result.error) throw result.error;
+    return result;
+  };
+  if (launchctl("print").status !== 0) return;
+  const bootout = launchctl("bootout");
+  const deadline = Date.now() + 15000;
+  while (launchctl("print").status === 0) {
+    if (Date.now() >= deadline) throw new Error(`launchctl bootout ${target}: ${bootout.stderr.trim() || "timed out"}`);
+    await sleep(100);
+  }
+}
 
 export function fakeRelease(base, { version, commit, platform, app, node, components = {} }) {
   const payload = (name, bytes) => ({ url: `${base}/${name}`, size: bytes.length, sha256: sha(bytes) });
