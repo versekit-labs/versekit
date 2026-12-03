@@ -1,6 +1,7 @@
 // 制作机投递队列。完整版由 hifabu serve 处理，小程序在交付命令里处理。
 import { pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
+import { RELAY_DISABLED_QUEUE_MESSAGE } from "../../core/src/maker-handlers.mjs";
 
 function forConnection(rows, cfg) {
   if (!cfg) return [];
@@ -64,12 +65,15 @@ export function createRelayUploadQueue({ log = () => {}, connection, state, onFa
       if (!shouldRecord()) return; // 正常停机和强杀一样，把登记留给下次启动。
 
       const updatedAt = Date.now();
-      if (failure?.retryable) {
+      const disabled = failure?.code === "relay_disabled";
+      if (failure?.retryable || disabled) {
         const attempts = job.attempts + 1;
-        const retryAt = updatedAt + Math.min(30_000, 1000 * 2 ** Math.min(attempts - 1, 5));
-        const retry = { ...job, attempts, retryAt, updatedAt, sent: progress.sent, errorCode: failure.code, reason: failure.message };
+        const backoff = 2 ** Math.min(attempts - 1, 5);
+        const retryAt = updatedAt + (disabled ? 30_000 * backoff : Math.min(30_000, 1000 * backoff));
+        const reason = disabled ? RELAY_DISABLED_QUEUE_MESSAGE : failure.message;
+        const retry = { ...job, attempts, retryAt, updatedAt, sent: progress.sent, errorCode: failure.code, reason };
         state.putJob(retry);
-        log(`[relay] 投递 ${job.id} 已排队重试（${failure.code}）：${failure.message}`);
+        log(`[relay] 投递 ${job.id} 已排队重试（${failure.code}）：${reason}`);
         return { failure };
       }
       if (failure) {
@@ -77,7 +81,6 @@ export function createRelayUploadQueue({ log = () => {}, connection, state, onFa
         const errorCode = failure.code ?? "upload_failed";
         const reason = failure.message;
         const nextStep = errorCode === "disk_low" || errorCode === "quota_exceeded" ? "等 Hifabu 有足够的传片空间后再试。"
-          : errorCode === "relay_disabled" ? "到我的 Hifabu 申请开通传片，再从制作机重新交付。"
           : errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
           : "请在 Hifabu 查看这条投递的失败原因。";
         const failed = { id, url, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond, sent: progress.sent, errorCode, reason, nextStep };

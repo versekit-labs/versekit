@@ -25,7 +25,7 @@ async function until(check, description) {
   assert.fail(`等不到${description}`);
 }
 
-test("ACC-deliver-03 CLI 退出、断网、服务重启后继续上传，丢回执也只建一次投递", { timeout: 30_000 }, async (t) => {
+test("ACC-deliver-03 / ACC-plugin-flow-10: CLI 断网或传片未开通仍保留原投递", { timeout: 30_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk402-"));
   const cleanup = [() => rmSync(home, { recursive: true, force: true })];
   t.after(async () => { for (const dispose of cleanup.reverse()) await dispose(); });
@@ -54,9 +54,15 @@ test("ACC-deliver-03 CLI 退出、断网、服务重启后继续上传，丢回�
   const postStatuses = [];
   const interrupted = Promise.withResolvers();
   let online = true;
+  let relayDisabled = false;
   let cutNextUpload = false;
   const proxy = createServer((req, res) => {
     if (!online) return req.socket.destroy();
+    if (relayDisabled) {
+      req.resume();
+      res.writeHead(403, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: "relay_disabled" }));
+    }
     const put = req.method === "PUT";
     const post = req.method === "POST" && req.url === "/v1/deliveries";
     if (put) putOffsets.push(Number(new URL(req.url, relayUrl).searchParams.get("offset")));
@@ -150,6 +156,36 @@ test("ACC-deliver-03 CLI 退出、断网、服务重启后继续上传，丢回�
   assert.deepEqual(postStatuses, [201, 200], "中转建投递后丢回执，重试取到原投递");
   assert.equal(await hashFile(join(dataDir, "blobs", sha)), sha);
   assert.deepEqual((await listDeliveryStatus({ url: relayUrl, token: PUSH })).deliveries.map(({ id }) => id), [submitted.id]);
+
+  relayDisabled = true;
+  const disabledPath = manifest("等待开通", "另一条作品");
+  const message = "传片还没开通：到 hifabu.com 的「我的 Hifabu」点「申请开通」，通常一个工作日。开通后会自动接着传，不用再说";
+  const preview = await cli("work", "push", disabledPath, "--dry-run");
+  assert.ok(preview.warnings.some((warning) => warning.code === "relay_disabled" && warning.message === message));
+  const disabled = await cli("work", "push", disabledPath);
+  assert.equal(disabled.state, "pending");
+  assert.ok(disabled.message.includes(message));
+  const queued = await until(async () => {
+    const row = await cli("delivery", "show", disabled.id);
+    return row.errorCode === "relay_disabled" && row;
+  }, "未开通传片的任务进入重试");
+  assert.equal(queued.state, "queued");
+  assert.equal(queued.message, message);
+  assert.equal(queued.retryAt - queued.updatedAt, 30_000);
+  assert.equal((await cli("events")).rows.some((row) => row.type === "delivery.failed"), false);
+  daemon.child.kill("SIGKILL");
+  await daemon.exited;
+  // Make the persisted retry due before restarting the service.
+  const storeUrl = new URL("../../core/src/store.mjs", import.meta.url).href;
+  await exec(process.execPath, ["--input-type=module", "-e", `
+    import { uploadState } from ${JSON.stringify(storeUrl)};
+    const job = uploadState.jobs().find(({ id }) => id === process.argv[1]);
+    uploadState.putJob({ ...job, retryAt: 0 });
+  `, disabled.id], { env });
+  relayDisabled = false;
+  daemon = await serve();
+  await until(async () => (await cli("delivery", "show", disabled.id)).state === "waiting", "开通后续传原投递");
+  assert.deepEqual((await listDeliveryStatus({ url: relayUrl, token: PUSH })).deliveries.map(({ id }) => id), [disabled.id, submitted.id]);
 
   // HTTP 使用同一登记逻辑，永久失败留投递状态和事件。
   freeBytes = 1024 ** 3;
