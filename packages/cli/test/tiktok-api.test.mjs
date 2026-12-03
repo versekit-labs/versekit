@@ -27,7 +27,6 @@ let mock;
 let daemon;
 
 before(async () => {
-  setLoginRecording(false);
   mock = await startMock({ privacyOptions: ["SELF_ONLY"] });
   Object.assign(process.env, {
     TIKTOK_API_BASE: mock.base,
@@ -39,6 +38,8 @@ before(async () => {
   const adapters = (await loadAdapters({ only: ["tiktok-api"] })).adapters;
   const handlers = { ...buildHandlers(adapters, { log: () => {} }), ...createCoreHandlers({ adapters, log: () => {} }) };
   daemon = await startDaemon({ handlers, runQueue: false, port: 0 });
+  // startDaemon 会重设开关，在启动后关掉登录时的外网出口探测。
+  setLoginRecording(false);
 });
 after(async () => {
   await daemon.close();
@@ -63,6 +64,11 @@ function vk(args, { onStderr } = {}) {
 const json = (r) => JSON.parse(r.stdout);
 /** 失败时的人话：非 --human 输出 { ok:false, error:{message} } 到 stdout，--human 写 stderr。 */
 const errorText = (r) => (r.stdout.trim().startsWith("{") ? JSON.parse(r.stdout).error?.message ?? "" : "") + r.stderr;
+const commandOutput = (r) => `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`;
+
+function findAuthorizeUrl(stderr) {
+  return /^(http:\/\/127\.0\.0\.1:\d+\/v2\/auth\/authorize\/\?\S+)\r?\n/m.exec(stderr)?.[1];
+}
 
 async function drain(until) {
   for (let i = 0; i < 40; i++) {
@@ -75,27 +81,44 @@ async function drain(until) {
 
 let accountId;
 
-test("vk account add tiktok-api → connect：授权链接走 stderr，授权完成后 stdout 是头像昵称", async () => {
+test("ACC-testenv-02：授权链接分两块到达时，等整行到齐才匹配", () => {
+  const url = "http://127.0.0.1:12345/v2/auth/authorize/?client_key=mock&state=test";
+  const split = url.indexOf("&state=");
+  let stderr = `请在浏览器里打开\n${url.slice(0, split)}`;
+  assert.equal(findAuthorizeUrl(stderr), undefined);
+
+  stderr += `${url.slice(split)}\n`;
+  assert.equal(findAuthorizeUrl(stderr), url);
+});
+
+test("vk account add tiktok-api → connect：授权链接走 stderr，授权完成后 stdout 是头像昵称", async (t) => {
   const group = store.addGroup({ name: "TT 组" });
-  const add = json(await vk(["account", "add", "tiktok-api", "--group", "TT 组", "--name", "主号", "--handle", "@tt"]));
+  const added = await vk(["account", "add", "tiktok-api", "--group", "TT 组", "--name", "主号", "--handle", "@tt"]);
+  assert.equal(added.code, 0, commandOutput(added));
+  const add = json(added);
   accountId = add.id;
   assert.match(add.next, /vk account connect/);
 
   let approved = null;
   const run = await vk(["account", "connect", accountId], {
     onStderr(text) {
-      const m = /(http:\/\/127\.0\.0\.1:\d+\/v2\/auth\/authorize\/\?\S+)/.exec(text);
-      if (m && !approved) approved = mock.approve(m[1]);
+      const url = findAuthorizeUrl(text);
+      if (url && !approved) approved = mock.approve(url);
     },
   });
-  assert.equal(run.code, 0, run.stderr);
-  const out = json(run);
-  assert.equal(out.state, "connected");
-  assert.equal(out.displayName, "Mock Creator");
-  assert.equal(out.avatarUrl, "https://mock.test/a.jpg");
-  assert.match(run.stderr, /请在浏览器里打开/);
-  assert.equal((await approved).status, 200);
-  assert.ok(group);
+  try {
+    assert.equal(run.code, 0);
+    const out = json(run);
+    assert.equal(out.state, "connected");
+    assert.equal(out.displayName, "Mock Creator");
+    assert.equal(out.avatarUrl, "https://mock.test/a.jpg");
+    assert.match(run.stderr, /请在浏览器里打开/);
+    assert.equal((await approved).status, 200);
+    assert.ok(group);
+  } catch (err) {
+    t.diagnostic(commandOutput(run));
+    throw err;
+  }
 });
 
 test("ACC-acctname-03：vk account list 显示自定义账号名和头像，JSON 保留内部键", async () => {
