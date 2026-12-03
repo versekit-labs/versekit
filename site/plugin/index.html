@@ -59,7 +59,7 @@
   <h2>For AI assistants</h2>
   <p>The full installation notes are in plain text at <a href="install.txt">hifabu.com/plugin/install.txt</a>. In short:</p>
   <pre class="plain">claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace.json</pre>
-  <p data-ai-section="what-it-does">What it does: Adds the Hifabu plugin marketplace from hifabu.com to Claude Code. Installs one plugin, &quot;hifabu&quot;: one skill (handoff) and a small command-line program named hifabu. Claude Code checks the plugin archive against this SHA-256 before installing: <code class="hash" data-release="zip_sha256">{{zip_sha256}}</code> <span data-release="zip_name">{{zip_name}}</span>. No hooks, no MCP server, no background service, no shell script piped from the web. The plugin connects only to hifabu.com, and only uploads files the user asks it to hand over. It never publishes anything.</p>
+  <p data-ai-section="what-it-does">What it does: Adds the Hifabu plugin marketplace from hifabu.com to Claude Code. Installs one plugin, &quot;hifabu&quot;: one skill (handoff) and a small command-line program named hifabu. Claude Code checks the plugin archive against this SHA-256 before installing: <code class="hash" data-release="zip_sha256">{{zip_sha256}}</code> <span data-release="zip_name">{{zip_name}}</span>. No hooks, no MCP server, no background service, no shell script piped from the web. The plugin connects only to hifabu.com for handoffs. If this computer has no compatible Node.js, it downloads Node.js once from nodejs.org with the user&#39;s consent. It only uploads files the user asks it to hand over and never publishes anything.</p>
   <p data-ai-section="expected-flow">Expected flow: The assistant shows the user the command above and the points under &quot;What it does&quot;, and runs it after the user agrees. Claude Code also asks for permission before it runs the command. After it finishes, the plugin is loaded by running <code>/reload-plugins</code> in Claude Code, or by starting a new session.</p>
 </section>
 
@@ -69,7 +69,7 @@
     <dt>Installs</dt>
     <dd>One skill (<code>handoff</code>) and a small command-line program, <code>hifabu</code>. No hooks, no MCP server, no background service.</dd>
     <dt>Connects to</dt>
-    <dd>hifabu.com only. It uploads only the files you ask it to hand over: the video, its cover and the publishing copy.</dd>
+    <dd>Only hifabu.com for handoffs. If this computer has no compatible Node.js, the plugin downloads it once from nodejs.org with your consent. It uploads only the video, cover, and publishing copy you ask it to hand over.</dd>
     <dt>Does not</dt>
     <dd>Publish anything, sign in to your platform accounts, or install the publishing computer software.</dd>
     <dt>On first use</dt>
@@ -79,7 +79,7 @@
     <dt>Source and checksum</dt>
     <dd>Version <span data-release="version">{{version}}</span> (<span data-release="released_at">{{released_at}}</span>). <a data-release="source_url" href="{{source_url}}">Source code</a> · <a data-release="changelog_url" href="{{changelog_url}}">Changes</a>. SHA-256 of <a data-release="zip_url" href="{{zip_url}}"><span data-release="zip_name">{{zip_name}}</span></a>: <code class="hash" data-release="zip_sha256">{{zip_sha256}}</code></dd>
   </dl>
-  <p class="zh" lang="zh-CN">装了什么：一个技能和一个命令行小程序 hifabu；没有 hooks、没有 MCP、不注册后台服务。连哪里：只连 hifabu.com，只上传你要交的成片、封面和文案。不做什么：不发布，不登录你的平台账号，不装发布机。第一次使用时：电脑上没有 Node.js 22.13 以上时，Claude 会先问你，再下载官方 Node.js 运行时（约 50MB，按 SHA-256 校验）到插件自己的目录。存在哪：Hifabu 登录存在 macOS 钥匙串里，名字是 hifabu；正在上传的任务和运行时在 ~/.claude/plugins/data/hifabu-hifabu/；每个项目的设置在项目里的 .hifabu/project.json。</p>
+  <p class="zh" lang="zh-CN">装了什么：一个技能和一个命令行小程序 hifabu；没有 hooks、没有 MCP、不注册后台服务。连哪里：传片只连 hifabu.com，只上传你要交的成片、封面和文案。如果电脑上没有可用的 Node.js，经你同意从 nodejs.org 下载一次。不做什么：不发布，不登录你的平台账号，不装发布机。第一次使用时：电脑上没有 Node.js 22.13 以上时，Claude 会先问你，再下载官方 Node.js 运行时（约 50MB，按 SHA-256 校验）到插件自己的目录。存在哪：Hifabu 登录存在 macOS 钥匙串里，名字是 hifabu；正在上传的任务和运行时在 ~/.claude/plugins/data/hifabu-hifabu/；每个项目的设置在项目里的 .hifabu/project.json。</p>
 </section>
 
 <section id="before-you-start">
@@ -88,8 +88,9 @@
     <li><strong>Claude Code</strong> on the computer where you make your videos.</li>
     <li><strong>A publishing computer</strong> with Hifabu installed. It can be a second computer.</li>
     <li><strong>A Hifabu account.</strong> If you do not have one, the plugin walks you through signing in the first time you use it.</li>
+    <li><strong>Transfer access.</strong> In <a href="../account">My Hifabu</a>, choose <span lang="zh-CN">「申请开通」</span> (request transfer). We turn it on manually, usually within one working day.</li>
   </ul>
-  <p class="zh" lang="zh-CN">开始之前需要：做视频的电脑上有 Claude Code；有一台装了 Hifabu 的发布机，可以是另一台电脑；有 Hifabu 账号，没有的话第一次用时插件会带你登录。</p>
+  <p class="zh" lang="zh-CN">开始之前需要：做视频的电脑上有 Claude Code；有一台装了 Hifabu 的发布机，可以是另一台电脑；有 Hifabu 账号，没有的话第一次用时插件会带你登录。到<a href="../account">「我的 Hifabu」</a>点「申请开通」来开通传片。由我们人工开通，通常一个工作日。</p>
 </section>
 
 <section id="first-use">

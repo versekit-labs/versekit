@@ -127,6 +127,48 @@ function refreshFixtureVersionLock(plugin, versionHelper) {
   writeFileSync(join(plugin, "version-lock.json"), contentLock);
 }
 
+test("ACC-sitefix-01：插件页双语说明传片开通，以及经同意下载 Node.js 的唯一额外域名", () => {
+  const html = renderPluginHtml({}, { allowPlaceholders: true });
+  const before = html.match(/<section id="before-you-start">([\s\S]*?)<\/section>/)[1];
+  assert.match(before, /href="\.\.\/account">My Hifabu.*turn it on manually.*one working day/i);
+  assert.match(before, /href="\.\.\/account">「我的 Hifabu」.*申请开通.*人工开通.*通常一个工作日/);
+  assert.match(html, /downloads it once from nodejs\.org with your consent/);
+  assert.match(html, /经你同意从 nodejs\.org 下载一次/);
+  assert.match(html, /your upload resumes automatically/);
+  assert.match(html, /开通后会自动接着传/);
+  assert.deepEqual(manifest.network.hosts, ["hifabu.com", "nodejs.org"]);
+
+  const notes = renderInstallTxt({}, { allowPlaceholders: true });
+  assert.match(notes, /nodejs\.org with the user's consent/);
+  assert.match(notes, /经用户同意从 nodejs\.org 下载一次/);
+});
+
+test("ACC-readme-01：发版前同步 README 标签和链接，并拒绝版本不一致", (t) => {
+  const { plugin, versionHelper, root, run } = fixture(t);
+  const readmePath = join(plugin, "README.md");
+  const readme = readFileSync(readmePath, "utf8");
+  const [forUsers, forDevelopers] = readme.split("\n## 给开发者\n");
+  assert.match(forUsers, /需要一台装了 Hifabu 的发布机/);
+  for (const term of ["v1 清单", "传片地址", "交付清单", "HIFABU_DEVICE_TOKEN", "cloud status"]) {
+    assert.ok(!forUsers.includes(term), `使用者说明出现 ${term}`);
+    assert.ok(forDevelopers.includes(term), `开发者说明缺少 ${term}`);
+  }
+  assert.match(forDevelopers, /build-maker-client\.mjs[\s\S]*shasum -a 256/);
+
+  const command = ["--dry-run", "--output-dir", join(root, "output")];
+  const version = "9.9.9";
+  writeFileSync(join(plugin, manifestPath), JSON.stringify({ ...manifest, version }));
+  const mismatch = run(command, { PUBLISH_NO_UPLOAD: "1" });
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /README 的源码标签必须与 plugin\.json 的版本/);
+
+  refreshFixtureVersionLock(plugin, versionHelper);
+  const nextTag = `hifabu--v${version}`;
+  assert.equal(readFileSync(readmePath, "utf8"), readme.replaceAll(tag, nextTag));
+  const rebuilt = run(command, { PUBLISH_NO_UPLOAD: "1" });
+  assert.equal(rebuilt.status, 0, rebuilt.stderr);
+});
+
 test("ACC-plugin-dist-05: dry-run 打包插件并打印四个 SHA-256，不运行 SSH 或 SCP", (t) => {
   const { root, calls, run } = fixture(t);
   const output = join(root, "output");

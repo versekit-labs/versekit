@@ -348,10 +348,10 @@ async function loadDownloadRenderer() {
   return import(new URL("../../site/download/render.mjs", import.meta.url));
 }
 
-function renderDownloadForVersion(root, version, renderer) {
+function renderDownloadForVersion(root, version, renderer, withdrawnVersion) {
   const manifest = JSON.parse(localFile(join(root, version, "manifest.json")));
   const installSha256 = digest(localFile(join(root, version, "install.sh")));
-  return renderer.renderDownloadPage({ manifest, installSha256, publicUrl });
+  return renderer.renderDownloadPage({ manifest, installSha256, publicUrl, withdrawnVersion });
 }
 
 function latestPointer(root, version) {
@@ -610,18 +610,23 @@ function withdraw(stage, destination, { withdraw: version, reason, replacement }
   if (replacement && (!isLatest || !alternatives.some((item) => item.version === replacement))) {
     fail("release_withdrawn", `无法把 latest.json 切换到 ${replacement}。`);
   }
-  if (isLatest && !replacement && alternatives.length > 0) {
-    fail("release_withdrawn", "撤回当前版本时，请指定已验证的 --replacement 版本。");
-  }
   withdrawals[version] = reason.trim();
+  let downloadPage;
+  if (replacement) {
+    downloadPage = renderDownloadForVersion(destination, replacement, renderer, version);
+  } else if (withdrawals[latest.version]) {
+    // A staged release newer than the withdrawn one is not a previous release.
+    const latestIndex = releases.findIndex((item) => item.version === latest.version);
+    const previous = releases.slice(latestIndex + 1).find((item) => !withdrawals[item.version]);
+    downloadPage = previous
+      ? renderDownloadForVersion(destination, previous.version, renderer, latest.version)
+      : renderer.renderUnavailablePage();
+  }
   replacePublicFile(stage, destination, "versions/withdrawn.json", json(withdrawals));
   replacePublicFile(stage, destination, "versions/index.html", versionsPage(releases, withdrawals));
+  if (downloadPage) replacePublicFile(stage, destination, "index.html", downloadPage);
   if (replacement) {
-    replacePublicFile(stage, destination, "index.html", renderDownloadForVersion(destination, replacement, renderer));
     replacePublicFile(stage, destination, "latest.json", json(latestPointer(destination, replacement)));
-  } else if (isLatest) {
-    replacePublicFile(stage, destination, "index.html", renderer.renderUnavailablePage());
-    renameSync(join(destination, "latest.json"), join(stage, "withdrawn-latest.json"));
   }
   console.log(`已撤回 ${version}，保留版本文件。`);
 }

@@ -307,6 +307,59 @@ test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务
   assert.ok(existsSync(join(main.home, ".config/versekit/credentials/keep.txt")));
 });
 
+test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示手动移除", { timeout: 60000 }, async (t) => {
+  const requests = [];
+  let disconnected = false;
+  const cloud = createServer((req, res) => {
+    requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization });
+    if (disconnected) {
+      req.socket.destroy();
+      return;
+    }
+    res.end(JSON.stringify({ revoked: true }));
+  });
+  await new Promise((resolve) => cloud.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => cloud.close(resolve)));
+
+  const refreshToken = "a".repeat(43);
+  const linkDevice = async () => {
+    const h = await newHome();
+    const installed = await install(h);
+    assert.equal(installed.code, 0, installed.stdout + installed.stderr);
+    const credential = join(h.home, ".config/versekit/credentials/hifabu-machine.json");
+    writeFileSync(credential, JSON.stringify({
+      origin: `http://127.0.0.1:${cloud.address().port}`,
+      refreshToken, checkedAt: Date.now(), expiresAt: Date.now() + 3600_000,
+      email: "publisher@example.test", role: "executor", relayEnabled: false, machineToken: "test-token",
+    }), { mode: 0o600 });
+    return { h, credential };
+  };
+  const revoke = { method: "POST", path: "/api/devices/self/revoke", authorization: `Bearer ${refreshToken}` };
+
+  const online = await linkDevice();
+  const rollback = await sh(online.h, vkOf(online.h), ["service", "uninstall", "--service-only"]);
+  assert.equal(rollback.code, 0, rollback.stdout + rollback.stderr);
+  assert.deepEqual(requests, []);
+  assert.ok(existsSync(online.credential));
+
+  const uninstalled = await sh(online.h, vkOf(online.h), ["service", "uninstall"]);
+  assert.equal(uninstalled.code, 0, uninstalled.stdout + uninstalled.stderr);
+  assert.equal(JSON.parse(uninstalled.stdout).warning, undefined);
+  assert.deepEqual(requests, [revoke]);
+  assert.ok(!existsSync(online.credential));
+  assert.ok(!existsSync(vkOf(online.h)));
+
+  disconnected = true;
+  const offline = await linkDevice();
+  const result = await sh(offline.h, vkOf(offline.h), ["service", "uninstall", "--human"]);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trimEnd().split("\n").at(-1), "这台电脑还留在「我的 Hifabu」里，有空去移除。");
+  assert.ok(requests.length > 1 && requests.slice(1).every((request) => request.path === revoke.path));
+  assert.ok(!existsSync(offline.credential));
+  assert.ok(!existsSync(vkOf(offline.h)));
+  assert.equal(await status(offline.h.port), null);
+});
+
 test("ACC-install-04：--purge 先列出要删的目录，再删数据", { timeout: 120000 }, async () => {
   const h = await newHome();
   assert.equal((await install(h)).code, 0);

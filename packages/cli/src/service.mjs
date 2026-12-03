@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { request } from "node:http";
 import { paths, emit } from "../../core/src/index.mjs";
 import * as updates from "../../core/src/update.mjs";
+import { createCloudHandlers } from "./cloud.mjs";
 
 export const DEFAULT_LABEL = "com.hifabu.daemon";
 const LEGACY_LABEL = "com.versekit.daemon";
@@ -489,8 +490,8 @@ export function dataDirs() {
 }
 
 /**
- * 卸载。默认只拆服务和程序文件，数据（库、配置、凭证、浏览器登录）原样保留；
- * `purge` 才删数据，且先把要删的目录列出来。`serviceOnly` 给安装脚本回滚用。
+ * 卸载服务和程序，并注销这台设备。库、配置和平台登录默认保留；`purge` 才删数据。
+ * `serviceOnly` 给安装脚本回滚用，保留设备登录。
  */
 export async function uninstall({ purge = false, serviceOnly = false, log = () => {}, env = process.env } = {}) {
   const meta = readMeta();
@@ -515,8 +516,24 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
   } else await detachStop();
   rmSync(metaFile(), { force: true });
 
+  let warning;
   const layout = installLayout(env);
   if (!serviceOnly) {
+    // Stop the daemon before logout so an in-flight token refresh cannot restore the login.
+    const cloud = createCloudHandlers({
+      offline: meta?.offline || readEnv("HIFABU_OFFLINE", env) === "1",
+      credentialsDir: paths().credentials,
+      log,
+    });
+    let logoutCode;
+    try {
+      logoutCode = (await cloud["cloud.logout"]()).warning?.code;
+    } catch (err) {
+      logoutCode = err.code ?? "cloud_revoke_failed";
+    }
+    if (logoutCode) {
+      warning = { code: logoutCode, message: "这台电脑还留在「我的 Hifabu」里，有空去移除。" };
+    }
     cleanRc(homedir());
     if (layout.installed) {
       for (const dir of [layout.app, layout.node, layout.bin]) {
@@ -545,7 +562,7 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
       }
     }
   }
-  return { ok: true, manager, label, removed, purged, kept_data: !purge && !serviceOnly ? dataDirs() : [] };
+  return { ok: true, manager, label, removed, purged, kept_data: !purge && !serviceOnly ? dataDirs() : [], ...(warning && { warning }) };
 }
 
 // ---------------------------------------------------------------- 后台自动更新（#217）

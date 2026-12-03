@@ -137,7 +137,7 @@ function validateInputs(manifest, installSha256) {
   }
 }
 
-export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAULT_PUBLIC_URL, template } = {}) {
+export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAULT_PUBLIC_URL, template, withdrawnVersion } = {}) {
   validateInputs(manifest, installSha256);
   const base = normalizeBaseUrl(publicUrl);
   const version = manifest.version;
@@ -165,6 +165,9 @@ export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAUL
   const tokens = {
     VERSION: escapeHtml(version),
     RELEASED_AT: escapeHtml(manifest.releasedAt),
+    WITHDRAWAL_NOTICE: withdrawnVersion ? `
+  <p>Hifabu ${escapeHtml(withdrawnVersion)} was withdrawn. Install ${escapeHtml(version)} using the instructions below.</p>
+  <p class="zh" lang="zh-CN">Hifabu ${escapeHtml(withdrawnVersion)} 已撤回。请按下方步骤安装 ${escapeHtml(version)}。</p>` : "",
     INSTALL_CMD: escapeHtml(installCmd),
     INSTALL_CMD_ATTR: escapeAttr(installCmd),
     TERMINAL_CMD: escapeHtml(installCmd),

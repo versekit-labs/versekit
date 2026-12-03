@@ -122,6 +122,12 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.match(sectionIds[6], /id="release"/);
   assert.match(sectionIds[7], /id="uninstall"/);
   assert.match(sectionIds[8], /id="versions"/);
+
+  const uninstall = htmlA.match(/<section id="uninstall">([\s\S]*?)<\/section>/)[1];
+  assert.match(uninstall, /hifabu service uninstall --human/);
+  assert.match(uninstall, /发布机的「系统」页查看状态/);
+  assert.match(uninstall, /若提示设备还在列表里，可以到<a href="\.\.\/account">「我的 Hifabu」/);
+  assert.doesNotMatch(uninstall, /发布机控制台|系统 → 卸载 Hifabu|卸载后别忘了/);
   assert.match(htmlA, /同一个网络/);
   assert.match(htmlA, /com\.hifabu\.daemon/);
   assert.match(htmlA, /<details class="verify">/);
@@ -183,7 +189,7 @@ test("ACC-cloud-10: 官网和两种下载页的最后一个导航项都链到 /l
   }
 });
 
-test("ACC-release-05: publish-release.mjs 从清单生成下载页，并在激活和撤回时原子更新", (t) => {
+test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展示上一可用版且更新指针需显式指定", (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-pub-dl-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
@@ -271,11 +277,41 @@ copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--
   assert.equal(invoke(["--publish-dir", publishDir, "--activate", ...inputs]).status, 0);
   assert.equal(readFileSync(join(publishDir, "index.html"), "utf8"), previewHtml);
 
-  // 撤回唯一版本后，下载页切换为已撤回提示（不再露出旧安装命令）
-  assert.equal(invoke(["--publish-dir", publishDir, "--withdraw", "0.3.0", "--reason", "发现问题"]).status, 0);
-  const withdrawnHtml = readFileSync(join(publishDir, "index.html"), "utf8");
-  assert.doesNotMatch(withdrawnHtml, /0\.3\.0\/install\.sh/);
+  for (const [version, releasedAt] of [
+    ["0.2.7", "2026-11-29"], ["0.2.8", "2026-11-30"], ["0.2.9", "2026-11-30"],
+    ["0.3.1", "2026-12-02"],
+  ]) {
+    put(join(publishDir, version, "manifest.json"), JSON.stringify(sampleManifest({ version, releasedAt })));
+    put(join(publishDir, version, "install.sh"), `installer for ${version}\n`);
+  }
+  const latestPath = join(publishDir, "latest.json");
+  const initialPointer = readFileSync(latestPath);
+  const withdraw = (version, ...args) => {
+    const result = invoke(["--publish-dir", publishDir, "--withdraw", version, "--reason", "发现问题", ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(join(publishDir, "index.html"), "utf8");
+  };
+  assert.equal(withdraw("0.2.9"), previewHtml, "撤回历史版本不应覆盖当前下载页");
+
+  const fallbackHtml = withdraw("0.3.0");
+  assert.match(fallbackHtml, /Hifabu 0\.3\.0 已撤回。请按下方步骤安装 0\.2\.8/);
+  assert.match(fallbackHtml, /curl -fsSL https:\/\/hifabu\.com\/download\/0\.2\.8\/install\.sh \| bash/);
+  assert.ok(fallbackHtml.includes(sha(readFileSync(join(publishDir, "0.2.8/install.sh")))));
+  assert.doesNotMatch(fallbackHtml, /(?:0\.2\.9|0\.3\.[01])\/install\.sh/);
+  assert.deepEqual(readFileSync(latestPath), initialPointer);
+
+  const nextFallbackHtml = withdraw("0.2.8");
+  assert.match(nextFallbackHtml, /0\.2\.7\/install\.sh/);
+  assert.doesNotMatch(nextFallbackHtml, /0\.2\.8\/install\.sh/);
+  assert.deepEqual(readFileSync(latestPath), initialPointer);
+
+  assert.match(withdraw("0.3.0", "--replacement", "0.2.7"), /0\.2\.7\/install\.sh/);
+  const replacementPointer = readFileSync(latestPath);
+  assert.equal(JSON.parse(replacementPointer).version, "0.2.7");
+  const withdrawnHtml = withdraw("0.2.7");
+  assert.doesNotMatch(withdrawnHtml, /install\.sh/);
   assert.match(withdrawnHtml, /已撤回/);
+  assert.deepEqual(readFileSync(latestPath), replacementPointer);
 });
 
 test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下载源上原样跑通", async (t) => {

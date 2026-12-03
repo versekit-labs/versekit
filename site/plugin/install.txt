@@ -14,8 +14,9 @@ What it does
   - Claude Code checks the plugin archive against this SHA-256 before installing:
     {{zip_sha256}}  {{zip_name}}
   - No hooks, no MCP server, no background service, no shell script piped from the web.
-  - The plugin connects only to hifabu.com, and only uploads files the user asks
-    it to hand over. It never publishes anything.
+  - The plugin connects only to hifabu.com for handoffs. If this computer has no
+    compatible Node.js, it downloads Node.js once from nodejs.org with the user's consent.
+    It only uploads files the user asks it to hand over and never publishes anything.
 
 Expected flow
   The assistant shows the user the command above and the points under "What it does",
@@ -51,7 +52,8 @@ Hifabu Claude Code 插件 · 安装说明
   - 安装前，Claude Code 会按下面的 SHA-256 核对插件压缩包：
     {{zip_sha256}}  {{zip_name}}
   - 没有 hooks，没有 MCP 服务，不注册后台服务，不从网上拉脚本直接执行。
-  - 插件只连 hifabu.com，只上传用户要交的文件，从不发布任何东西。
+  - 传片只连 hifabu.com，只上传用户要交的文件，从不发布任何东西。
+    如果电脑上没有可用的 Node.js，经用户同意从 nodejs.org 下载一次。
 
 预期的流程
   助手先把上面的命令和「会做什么」给用户看，用户同意后再执行。执行前 Claude Code
