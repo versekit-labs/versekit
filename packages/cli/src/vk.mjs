@@ -1709,6 +1709,14 @@ async function cmdRelay() {
     else out(data);
     return data;
   }
+  if (sub === "retry") {
+    const command = findCommand("relay.retry");
+    if (!pos[2] || pos.length !== 3) throw new Error(command.cli.usage);
+    const data = await send(command.name, { id: pos[2] }, { log, timeout: 3 * 3600e3 });
+    if (human) console.log(data.state === "ingested" ? "已收下，到「今天」确认平台稿" : data.reason);
+    else out(data);
+    return data;
+  }
   if (sub === "pull") {
     // 不沉默（ACC-relay-06）：先说有几个投递，每个开始/结束各一行，下载中每 10 秒报一次大小，最后汇总。
     // 进度行 human 时走 stdout，--json 时走 stderr，不污染 JSON。
@@ -2419,6 +2427,7 @@ function usage() {
       "  hifabu relay serve [--port 8790] [--data <目录>]            云端中转（只存文件和投递清单；只监听 127.0.0.1，HTTPS 由反代提供）",
       "  hifabu relay connect <地址> --token <token> [--push] [--group <默认组名>]   连接中转并记住默认账号组",
       "  hifabu relay status | pull | token push|pull                中转连接状态 / 立刻拉一轮 / 在云端取 token",
+      `  ${findCommand("relay.retry").cli.usage}`,
       ...COMMANDS.filter(({ name }) => name.startsWith("cloud.")).map(({ cli }) => `  ${cli.usage}`),
       "  hifabu plan show / set / reset                              看、改、恢复默认的发布方案（哪种成片发到哪些平台）",
       "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（待确认，建议时间守平台规则）",

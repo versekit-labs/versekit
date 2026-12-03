@@ -629,46 +629,21 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     return { ...cfg, token: cfg.pushToken };
   };
 
-  function groupPlanRow(group, kind, language) {
+  const waitForDeliverySetup = (code, reason, action) => {
+    throw Object.assign(new Error(reason), { code, action });
+  };
+
+  function groupPlanRow(group, kind, language, forDelivery = false) {
     const saved = group ? store.getGroupPlan(group.id) : null;
     if (!saved) return null;
-    return planModel.matchRow(planModel.normalizeRows(saved), { kind, language }) ??
-      fail(`发布方案里没有「${planModel.KIND_LABEL[kind] ?? "成片"} · ${planModel.languageLabel(language)}」这一行，不知道发到哪些平台：到系统页的发布方案里加上这一行，或恢复默认方案`);
+    const row = planModel.matchRow(planModel.normalizeRows(saved), { kind, language });
+    if (row) return row;
+    const reason = `发布方案里没有「${planModel.KIND_LABEL[kind] ?? "成片"} · ${planModel.languageLabel(language)}」这一行`;
+    if (forDelivery) waitForDeliverySetup("delivery_plan_row_missing", reason, { groupId: group.id, kind, language });
+    fail(`${reason}，不知道发到哪些平台：到系统页的发布方案里加上这一行，或恢复默认方案`);
   }
 
-  /** 把一个已下载好的投递入库：先验后写，不合格就一行都不写；平台稿一律待确认（plan.apply）。 */
-  function ingestDelivery(delivery, filePaths, inboxDir, accountId) {
-    const m = delivery.manifest ?? {};
-    const deliveryV1 = isVersionedDelivery(m);
-    const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
-    const g = group ?? fail("这台发布机上没有账号组「" + delivery.group + "」：先到系统页建同名的账号组并接入账号，再让制作机重新送一次", "vk group add " + delivery.group);
-    const accounts = store.listAccounts({ groupId: g.id });
-    if (!accounts.length) fail(`账号组「${g.name}」里还没有账号，平台稿没地方放：先接入账号，再让制作机重新 push`);
-    const relayDelivery = { id: delivery.id };
-    const relayTargetIds = (version, platforms) => {
-      const row = platforms ? null : groupPlanRow(g, assetSetOf(version.asset).kind, version.language);
-      return new Set(accounts.filter((account) => platforms
-        ? platforms.includes(store.copyPlatformOf(account.platform))
-        : !row || planModel.rowCovers(row, account)).map(({ id }) => id));
-    };
-    if (deliveryV1) {
-      const plan = deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE);
-      if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
-      const available = [...new Set(accounts.map(({ platform }) => store.copyPlatformOf(platform)))];
-      for (const cut of plan.cuts) assertCutPlatforms(cut.title, cut.versions[0].meta?.deliveryPlatforms, g.name, available);
-      let result;
-      let submitted;
-      const up = store.upsertWork(plan, {
-        relay: true, deliveryKey: m.work.key, relayScope: accountId, relayDelivery, relayTargetIds,
-        applyRelayDrafts: (workId, routes, changes) => {
-          submitted = routes;
-          if (usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
-            result = applyDeliveryDrafts(delivery.id, store.showWork(workId), g, changes, routes);
-          }
-        },
-      });
-      return result ?? applyDeliveryDrafts(delivery.id, store.showWork(up.id), g, up, submitted);
-    }
+  function legacyDeliveryPlan(delivery, m, filePaths, inboxDir) {
     const blobPath = (ref) => {
       const sha = /^blob:([0-9a-f]{64})$/.exec(String(ref ?? ""))?.[1];
       const local = sha ? filePaths[sha] : null;
@@ -681,10 +656,57 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...coverOf(c),
       versions: (Array.isArray(c?.versions) ? c.versions : []).map((v) => ({ ...v, ...coverOf(v), asset: blobPath(v?.asset) })),
     }));
-    const plan = { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts };
-    // 0.1.0 按制作机路径匹配；更早没有来源的清单沿用投递号。
-    const up = store.upsertWork(plan, { relay: true, relayDelivery, relayTargetIds: (version) => relayTargetIds(version) });
-    return applyDeliveryDrafts(delivery.id, store.showWork(up.id), g, up);
+    return { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts };
+  }
+
+  function planVersion(cutId) {
+    return open().prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY language = 'zh' DESC, rowid LIMIT 1").get(cutId);
+  }
+
+  /** 已下载的投递先校验；本机可修的设置问题留下这期，平台稿一律待确认。 */
+  function ingestDelivery(delivery, filePaths, inboxDir, accountId) {
+    const m = delivery.manifest ?? {};
+    const deliveryV1 = isVersionedDelivery(m);
+    const plan = deliveryV1 ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
+      : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+    if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
+    const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
+    const accounts = group ? store.listAccounts({ groupId: group.id }) : [];
+    if (!accounts.length) {
+      // The store also validates before writing. Validate here because settings can block that call.
+      checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
+      if (!group) waitForDeliverySetup("delivery_group_missing", `这台发布机上没有账号组「${delivery.group}」`, { group: delivery.group });
+      waitForDeliverySetup("delivery_group_empty", `账号组「${group.name}」里还没有账号`, { groupId: group.id });
+    }
+    if (deliveryV1) {
+      const available = [...new Set(accounts.map(({ platform }) => store.copyPlatformOf(platform)))];
+      for (const cut of plan.cuts) assertCutPlatforms(cut.title, cut.versions[0].meta?.deliveryPlatforms, group.name, available);
+    }
+    const relayTargetIds = (version, platforms) => {
+      const row = platforms ? null : groupPlanRow(group, assetSetOf(version.asset).kind, version.language, true);
+      return new Set(accounts.filter((account) => platforms
+        ? platforms.includes(store.copyPlatformOf(account.platform))
+        : !row || planModel.rowCovers(row, account)).map(({ id }) => id));
+    };
+    let result;
+    let submitted;
+    const up = store.upsertWork(plan, {
+      // 0.1.0 按制作机路径匹配；更早没有来源的清单沿用投递号。
+      relay: true, deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, relayDelivery: { id: delivery.id }, relayTargetIds,
+      applyRelayDrafts: (workId, routes, changes) => {
+        for (const { id, platforms } of routes) {
+          if (deliveryV1 && platforms) continue;
+          const version = planVersion(id);
+          groupPlanRow(group, assetSetOf(version.asset_path).kind, version.language, true);
+        }
+        if (!deliveryV1) return;
+        submitted = routes;
+        if (usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
+          result = applyDeliveryDrafts(delivery.id, store.showWork(workId), group, changes, routes);
+        }
+      },
+    });
+    return result ?? applyDeliveryDrafts(delivery.id, store.showWork(up.id), group, up, submitted);
   }
 
   function applyDeliveryDrafts(id, work, group, changes, submitted) {
@@ -896,17 +918,33 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     patchPullState(accountId, { waiting_for_update: { count, batch, revision, url } });
   }
 
-  function recordRelay(id, rec, accountId) {
+  function recordRelay(id, rec, { accountId, url }, delivery) {
     const key = deliveryKey(accountId, id);
-    store.setRelayDelivery(key, rec);
     if (rec.state === "failed") emitDeliveryFailure(id, rec, key);
+    if (rec.state === "waiting") emitDeliveryFailure(id, rec, `${key}:${rec.errorCode}:${rec.reason}`);
+    store.setRelayDelivery(key, rec);
     const st = pullState(accountId);
     const recent = [{ id, state: rec.state, title: rec.title ?? null, at: rec.at }, ...(st.recent ?? []).filter((r) => r.id !== id)].slice(0, 5);
-    const failures = rec.state === "failed" ? [{ id, at: rec.at, title: rec.title ?? null, message: rec.reason }, ...(st.failures ?? []).filter((f) => f.id !== id)].slice(0, 20) : st.failures ?? [];
-    patchPullState(accountId, { recent, failures });
+    const others = (st.failures ?? []).filter((f) => f.id !== id);
+    const failures = rec.state === "failed" ? [{ id, at: rec.at, title: rec.title ?? null, message: rec.reason, ...(rec.nextStep ? { nextStep: rec.nextStep } : {}) }, ...others].slice(0, 20) : others;
+    const retries = delivery ? { ...st.retries, [id]: { url, delivery, reported: false } } : st.retries;
+    patchPullState(accountId, { recent, failures, retries });
   }
 
-  async function pullRound() {
+  function markRetryReported(id, state, { accountId }) {
+    const retries = { ...pullState(accountId).retries };
+    if (!retries[id]) return;
+    if (state === "waiting") retries[id] = { ...retries[id], reported: true };
+    else delete retries[id];
+    patchPullState(accountId, { retries });
+  }
+
+  function localRelayRetries({ accountId, url }, retryId) {
+    return Object.values(pullState(accountId).retries ?? {}).filter((entry) =>
+      entry.url === url && (retryId == null || entry.delivery.id === retryId));
+  }
+
+  async function pullRound(retryId) {
     const cfg = relayConfig();
     if (offline && !isLocalRelay(cfg.url)) throw offlineError("relay.pull");
     const { accountId } = cfg;
@@ -915,8 +953,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       fail("还没有连中转：先到系统页的设备里接入", "vk relay connect <地址> --token <拉取 token>");
     }
     if (relayPulling) {
-      if (relayRoundAccount === accountId) return relayPulling;
-      fail("上一轮拉取正在结束，请稍后重试。");
+      if (relayRoundAccount !== accountId) fail("上一轮拉取正在结束，请稍后重试。");
+      if (retryId == null) return relayPulling;
+      await relayPulling.catch(() => {}); // 这一轮的错误已记录；指定投递仍可以用本机文件处理。
+      if (relayConfig().url !== cfg.url || relayConfig().accountId !== accountId) fail("传片连接已切换，请再试一次。");
+      if (!localRelayRetries(cfg, retryId).length) return;
+      return pullRound(retryId);
     }
     const inboxDir = joinPath(paths().state, "relay-inbox", accountId ?? "");
     const groupSnapshot = publisherGroupSnapshot(cfg.defaultGroup);
@@ -931,7 +973,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           groupSnapshot,
           log,
           getRecord: (id) => store.getRelayDelivery(deliveryKey(accountId, id)),
-          record: (id, rec) => recordRelay(id, rec, accountId),
+          record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
+          localRetries: localRelayRetries(cfg, retryId),
+          retryOnly: retryId != null,
+          onReported: (id, state) => markRetryReported(id, state, cfg),
           ingest: (d, filePaths) => ingestDelivery(d, filePaths, inboxDir, accountId),
           localFiles: ({ manifest }) => {
             if (!isVersionedDelivery(manifest)) return [];
@@ -953,12 +998,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
             if (!rd) return;
             if (e.type === "round") {
               rd.total = e.total;
-              recordPublisherUpdate(accountId, cfg.url, e.waitingForPublisherUpdateCount ?? 0, e.waitingForPublisherUpdateBatch ?? null);
+              if (!e.localOnly) recordPublisherUpdate(accountId, cfg.url, e.waitingForPublisherUpdateCount ?? 0, e.waitingForPublisherUpdateBatch ?? null);
             } else {
               const prev = rd.items.find((i) => i.id === e.id);
               const item = prev ?? { id: e.id, index: e.index, title: e.title ?? null, size: e.size ?? null };
               if (!prev) rd.items.push(item);
-              item.state = { begin: "downloading", ingested: "ingested", failed: "failed", pending: "pending" }[e.type];
+              item.state = { begin: "downloading", ingested: "ingested", failed: "failed", pending: "pending", waiting: "waiting" }[e.type];
               if (e.type === "ingested") item.drafts = e.drafts;
               if (e.reason) item.reason = e.reason;
             }
@@ -968,7 +1013,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           },
         });
         const at = Date.now();
-        patchPullState(accountId, { last_ok_at: at, last_error: null, pending: r.pending.length });
+        if (retryId == null) patchPullState(accountId, { last_ok_at: at, last_error: null, pending: r.pending.length });
         if (r.ingested.length || r.failed.length) log(`[relay] 本轮：入库 ${r.ingested.length}，失败 ${r.failed.length}，没下完 ${r.pending.length}`);
         return { ...r, at };
       } catch (err) {
@@ -983,6 +1028,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       }
     })();
     return relayPulling;
+  }
+
+  async function retryRelayDelivery({ id }) {
+    const cfg = relayConfig();
+    if (!localRelayRetries(cfg, id).length) fail("这台发布机没有这期待处理的成片。");
+    await pullRound(id);
+    const { state, reason, errorCode } = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
+    return { id, state, ...(reason ? { reason } : {}), ...(errorCode ? { errorCode } : {}) };
   }
 
   function relayStatusView({ now = Date.now() } = {}) {
@@ -1011,6 +1064,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       waitingForPublisherUpdateCount: configured && st.waiting_for_update?.url === cfg.url ? st.waiting_for_update.count : 0,
       recent: st.recent ?? [],
       failures: (st.failures ?? []).filter((f) => now - f.at < RELAY_WEEK_MS),
+      waiting: localRelayRetries(cfg).flatMap(({ delivery: { id } }) => {
+        const rec = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
+        if (rec?.state !== "waiting") return [];
+        const { at, title, reason, errorCode, action } = rec;
+        return [{ id, at, title, reason, errorCode, action }];
+      }),
     };
   }
 
@@ -1064,6 +1123,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     "relay.pull": () => pullRound(),
+    "relay.retry": retryRelayDelivery,
 
     "update.status": () => {
       const status = updates.statusView();
@@ -1439,9 +1499,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       const cut = conn.prepare("SELECT * FROM cut WHERE id = ?").get(cutId);
       if (!cut) fail(`没有这支成片：${cutId}（到作品页看有哪些成片）`);
-      const versions = conn.prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY rowid").all(cut.id);
-      if (!versions.length) fail(`成片「${cut.title}」没有语言版本，没有素材可发：先把素材补进作品`);
-      const version = versions.find((v) => v.language === "zh") ?? versions[0];
+      const version = planVersion(cut.id);
+      if (!version) fail(`成片「${cut.title}」没有语言版本，没有素材可发：先把素材补进作品`);
       const scope = group ? requireGroup(group) : store.currentGroup();
       const planKind = assetSetOf(version.asset_path).kind;
       const planRow = targetPlatforms ? null : groupPlanRow(scope, planKind, version.language);

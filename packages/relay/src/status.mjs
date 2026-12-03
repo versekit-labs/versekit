@@ -25,6 +25,11 @@ export function deliveryProgress(bytes, totalBytes, bytesPerSecond) {
   };
 }
 
+export const waitsForPublisherSetup = (code) =>
+  ["delivery_group_missing", "delivery_group_empty", "delivery_plan_row_missing"].includes(code);
+
+export const publisherSetupMessage = (reason) => `发布机上还差一步：${reason}，在发布机处理好后会自动收下`;
+
 export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSecond, now = Date.now() } = {}) {
   const title = deliveryTitle(row.manifest);
   const totalBytes = row.blobs.reduce((n, blob) => n + blob.size, 0);
@@ -37,8 +42,11 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
   }
   if (row.state === "failed") {
     const reason = row.reason ?? "发布机没说原因";
-    const nextStep = row.next_step ?? (row.error_code === "hash_mismatch" ? "请在制作机上重新交一次。"
-      : "在发布机处理上述原因，再从制作机重新交付。");
+    if (waitsForPublisherSetup(row.error_code)) {
+      return { ...meta, state: "waiting_for_publisher_setup", label: "等发布机处理", reason,
+        errorCode: row.error_code, message: publisherSetupMessage(reason) };
+    }
+    const nextStep = row.next_step ?? "请在制作机上重新交一次。";
     return { ...meta, state: "failed", label: "没交成", reason,
       errorCode: row.error_code ?? "ingest_failed", nextStep,
       message: `没交成：${reason}` };
