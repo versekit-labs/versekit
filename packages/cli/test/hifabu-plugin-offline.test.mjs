@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { claudeConversation, isolatedClaudeEnv, scriptedModel } from "../../../test/plugin/claude-driver.mjs";
+import { offlineCase } from "../../../test/plugin/offline-case.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -18,14 +14,9 @@ const plugin = join(root, "plugins/hifabu");
 const maker = join(plugin, "bin/hifabu");
 const refs = join("skills", "handoff", "references");
 const version = JSON.parse(readFileSync(join(plugin, ".claude-plugin/plugin.json"))).version;
-const realClaude = spawnSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).stdout?.trim();
-const exec = promisify(execFile);
-
-function temp(t) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "hf-plugin-")));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+const realClaude = process.env.GITHUB_ACTIONS !== "true" && process.env.PATH?.split(delimiter)
+  .map((entry) => join(entry, "claude"))
+  .find((path) => { try { accessSync(path, constants.X_OK); return true; } catch { return false; } });
 
 const pretty = (value) => JSON.stringify(value, null, 2) + "\n";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -35,17 +26,9 @@ const skill = tool("Skill", { skill: "hifabu:handoff" });
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const observed = (trace, regex) => trace.tools.some(({ input }) => regex.test(input.command ?? ""));
 
-async function until(probe) {
-  for (let index = 0; index < 300; index++) {
-    const result = probe();
-    if (result) return result;
-    await wait(50);
-  }
-  assert.fail("等待回环上传超时");
-}
-
-test("ACC-plugin-v2-03: scan bounds metadata by type and modification time", (t) => {
-  const folder = temp(t);
+test("ACC-plugin-v2-03: scan bounds metadata by type and modification time", { timeout: 30_000 }, async (t) => {
+  const { exec, temp } = offlineCase(t);
+  const folder = temp();
   for (const name of [".git", ".hidden", "node_modules", "media"]) {
     mkdirSync(join(folder, name));
     writeFileSync(join(folder, name, "bad.mp4"), "unread");
@@ -61,9 +44,8 @@ test("ACC-plugin-v2-03: scan bounds metadata by type and modification time", (t)
   writeFileSync(join(media, "copy.md"), "copy");
   writeFileSync(join(media, "secret.json"), "outside inventory");
   symlinkSync(join(media, "video-100.MP4"), join(folder, "linked.mp4"));
-  const run = (path) => spawnSync(maker, ["scan", path, "--json"], { encoding: "utf8" });
-  const scanned = run(folder);
-  assert.equal(scanned.status, 0, scanned.stderr);
+  const run = (path) => exec(maker, ["scan", path, "--json", "--offline", "--data", join(folder, "maker")]);
+  const scanned = await run(folder);
   const { root: found, files, truncated } = JSON.parse(scanned.stdout);
   assert.equal(found, folder);
   assert.equal(truncated, true);
@@ -72,12 +54,14 @@ test("ACC-plugin-v2-03: scan bounds metadata by type and modification time", (t)
   assert.equal(videos[0].path, "media/video-100.MP4");
   assert.equal(videos.at(-1).path, "media/video-1.MP4");
   assert.deepEqual(Object.keys(videos[0]).sort(), ["kind", "mtimeMs", "path"]);
-  const error = run(join(folder, "missing"));
-  assert.equal(error.status, 1);
-  assert.equal(JSON.parse(error.stdout).error.code, "scan_failed");
+  await assert.rejects(run(join(folder, "missing")), ({ code, stdout }) => {
+    assert.equal(code, 1);
+    assert.equal(JSON.parse(stdout).error.code, "scan_failed");
+    return true;
+  });
 });
 
-test("ACC-plugin-v2-01: runtime surface and on-demand skill references", () => {
+test("ACC-plugin-v2-01: runtime surface and on-demand skill references", { timeout: 30_000 }, () => {
   const contents = readFileSync(join(plugin, "skills/handoff/SKILL.md"), "utf8");
   assert.ok(contents.trimEnd().split("\n").length <= 120);
   const [description, trigger] = ["description", "when_to_use"].map((key) => contents.match(new RegExp("^" + key + ": (.+)$", "m"))[1]);
@@ -89,7 +73,7 @@ test("ACC-plugin-v2-01: runtime surface and on-demand skill references", () => {
   }
 });
 
-test("ACC-plugin-flow-10/11: skill and site describe queued transfer and cross-chat status", () => {
+test("ACC-plugin-flow-10/11: skill and site describe queued transfer and cross-chat status", { timeout: 30_000 }, () => {
   const skill = readFileSync(join(plugin, "skills/handoff/SKILL.md"), "utf8");
   const trigger = skill.match(/^when_to_use: (.+)$/m)[1];
   const setup = readFileSync(join(plugin, refs, "setup.md"), "utf8");
@@ -110,7 +94,7 @@ test("ACC-plugin-flow-10/11: skill and site describe queued transfer and cross-c
   assert.match(status, /按交付时间从新到旧列出选题、交付时间、投递号和状态/);
 });
 
-test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references", () => {
+test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references", { timeout: 30_000 }, () => {
   const directory = join(plugin, "skills");
   for (const file of readdirSync(directory, { recursive: true, withFileTypes: true })) {
     if (file.isFile()) {
@@ -120,11 +104,11 @@ test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references"
 });
 
 test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 404 snapshot", {
-  skip: process.platform === "win32",
+  skip: process.platform === "win32", timeout: 30_000,
 }, async (t) => {
-  const dir = temp(t);
-  const transport = await localFixture(dir, { maker });
-  t.after(() => transport.close());
+  const { exec, listen, temp } = offlineCase(t);
+  const dir = temp();
+  const transport = await localFixture(dir, { maker, runCommand: exec, listen });
   for (const [supported, status] of [[false, 200], [true, 404]]) {
     transport.groupSnapshotsSupported = supported;
     transport.groupSnapshotStatus = status;
@@ -140,11 +124,11 @@ test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 
 });
 
 test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fields", {
-  skip: process.platform === "win32",
+  skip: process.platform === "win32", timeout: 90_000,
 }, async (t) => {
-  const dir = temp(t);
-  const transport = await localFixture(dir, { maker });
-  t.after(() => transport.close());
+  const { exec, listen, temp, until } = offlineCase(t);
+  const dir = temp();
+  const transport = await localFixture(dir, { maker, runCommand: exec, listen });
   const bytes = Buffer.from("local only");
   writeFileSync(join(dir, "clip.mp4"), bytes);
   const path = join(dir, "cut.json");
@@ -182,12 +166,12 @@ test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fie
   assert.equal(transport.deliveries.size, 0);
   const { id, warnings } = await transport.run("work", "push", path);
   assert.deepEqual(warnings, [warning]);
-  const delivery = await until(() => transport.deliveries.get(id));
+  const delivery = await until(`receive delivery ${id}`, () => transport.deliveries.get(id));
   assert.deepEqual(delivery.manifest.cuts, JSON.parse(readFileSync(path, "utf8")).cuts);
   assert.equal(transport.blobs.get(sha(bytes)).complete, true);
 });
 
-test("ACC-outdated-05: plugin copy describes automatic receipt after updating", () => {
+test("ACC-outdated-05: plugin copy describes automatic receipt after updating", { timeout: 30_000 }, () => {
   const errors = readFileSync(join(plugin, refs, "errors.md"), "utf8");
   assert.match(errors, /^\| `publisher_outdated` .*照常交.*已经交到 Hifabu.*现在更新.*自动收下.*不用重新交/m);
   for (const path of ["skills", "bin", "lib"]) {
@@ -197,27 +181,31 @@ test("ACC-outdated-05: plugin copy describes automatic receipt after updating", 
   }
 });
 
-test("ACC-plugin-v2-03: committed project identity is carried by Git worktrees and renames", (t) => {
-  const work = temp(t);
+test("ACC-plugin-v2-03: committed project identity is carried by Git worktrees and renames", { timeout: 60_000 }, async (t) => {
+  const { exec, temp } = offlineCase(t);
+  const work = temp();
   const original = join(work, "original");
   const linked = join(work, "linked");
   const moved = join(work, "moved");
   mkdirSync(join(original, ".hifabu"), { recursive: true });
   const convention = ".hifabu/project.json";
   writeFileSync(join(original, convention), pretty({ id: "p_stable", episodes: {} }));
-  const git = (args, cwd = original) => execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
-  git(["init", "-q"]);
-  git(["add", convention]);
-  git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "confirmed convention"]);
-  git(["worktree", "add", "--detach", linked]);
-  git(["worktree", "move", linked, moved]);
+  const git = (args) => exec("git", args, { cwd: original, env: {
+    ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(work, "gitconfig"),
+  } });
+  await git(["init", "-q"]);
+  await git(["add", convention]);
+  await git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "confirmed convention"]);
+  await git(["worktree", "add", "--detach", linked]);
+  await git(["worktree", "move", linked, moved]);
   assert.deepEqual(readFileSync(join(original, convention)), readFileSync(join(moved, convention)));
   renameSync(original, join(work, "renamed-original"));
   assert.equal(JSON.parse(readFileSync(join(work, "renamed-original", convention))).id, "p_stable");
 });
 
-test("ACC-plugin-flow-01: preparing an existing project preserves its key and stages only project files", async (t) => {
-  const tempRoot = temp(t);
+test("ACC-plugin-flow-01: preparing an existing project preserves its key and stages only project files", { timeout: 60_000 }, async (t) => {
+  const { exec, temp } = offlineCase(t);
+  const tempRoot = temp();
   const project = join(tempRoot, "project");
   const data = join(tempRoot, "data");
   mkdirSync(join(project, ".hifabu"), { recursive: true });
@@ -251,7 +239,7 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
 });
 
 test("ACC-plugin-flow-07: only report newer versions when automatic updates are off", {
-  skip: process.platform === "win32", timeout: 30_000,
+  skip: process.platform === "win32", timeout: 120_000,
 }, async (t) => {
   const page = readFileSync(join(root, "site/plugin/index.html"), "utf8");
   const command = "claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu";
@@ -266,10 +254,10 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
     { label: "unreachable", failed: true },
   ];
   for (const { label, latest, notify, failed, automatic } of scenarios) {
-    await t.test(label, async (t) => {
-      const dir = temp(t);
-      const transport = await localFixture(dir, { maker });
-      t.after(() => transport.close());
+    await t.test(label, { timeout: 30_000 }, async (t) => {
+      const { exec, listen, temp, until } = offlineCase(t);
+      const dir = temp();
+      const transport = await localFixture(dir, { maker, runCommand: exec, listen });
       const requests = [];
       const market = createServer((req, res) => {
         requests.push({ method: req.method, url: req.url, headers: req.headers });
@@ -277,12 +265,7 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
         res.writeHead(200, { "content-type": "application/json" })
           .end(pretty({ name: "hifabu", plugins: [{ name: "hifabu", version: latest }] }));
       });
-      market.listen(0, "127.0.0.1");
-      await once(market, "listening");
-      t.after(() => {
-        market.closeAllConnections();
-        return new Promise((resolve) => market.close(resolve));
-      });
+      await listen(market, "marketplace");
       const config = join(dir, "claude-config");
       mkdirSync(config);
       writeFileSync(join(config, "settings.json"), pretty({ extraKnownMarketplaces: { hifabu: { autoUpdate: !!automatic } } }));
@@ -311,7 +294,7 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
         ? [submit, run("cloud", "status"), run("cloud", "status")]
         : [submit]);
       assert.equal(delivery.state, "pending");
-      assert.equal((await until(() => transport.deliveries.get(delivery.id))).state, "pending");
+      assert.equal((await until(`receive delivery ${delivery.id}`, () => transport.deliveries.get(delivery.id))).state, "pending");
       const notices = [delivery, ...other].flatMap(({ update }) => update ? [update] : []);
       assert.deepEqual(notices, notify ? [{ current: version, latest, command, message }] : []);
       assert.ok(!Object.hasOwn(await run("delivery", "list"), "update"));
@@ -338,9 +321,10 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
 });
 
 test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
-  skip: process.env.GITHUB_ACTIONS === "true" || !realClaude, timeout: 180_000,
+  skip: !realClaude, timeout: 120_000,
 }, async (t) => {
-  const dir = temp(t);
+  const { at, defer, exec, listen, spawn, temp, until } = offlineCase(t);
+  const dir = temp();
   const project = join(dir, "project");
   const market = join(dir, "market");
   const output = join(dir, "output");
@@ -366,36 +350,34 @@ esac
   await exec(process.execPath, [join(root, "deploy/hifabu/publish-plugin.mjs"), "--dry-run", "--output-dir", output], {
     env: { ...fixtureEnv, HOME: dir, GIT_ALLOW_PROTOCOL: "" },
   });
-  execFileSync("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", marketPlugin], { env: fixtureEnv });
+  await exec("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", marketPlugin], { env: fixtureEnv });
   writeFileSync(join(market, ".claude-plugin/marketplace.json"), pretty({
     name: "hifabu", owner: { name: "Hifabu" }, plugins: [{ name: "hifabu", source: "./hifabu" }],
   }));
-  const model = await scriptedModel();
-  t.after(() => model.close());
+  const model = await scriptedModel({ listen });
 
-  function install(name) {
+  async function install(name) {
     const home = join(dir, name);
     const config = join(home, ".claude");
     mkdirSync(home);
     const env = isolatedClaudeEnv(fixtureEnv, home, config, model.origin);
     const { ANTHROPIC_API_KEY: _unused, ...adminEnv } = env;
-    const run = (...args) => execFileSync("claude", ["plugin", ...args], { cwd: project, env: adminEnv, encoding: "utf8", timeout: 10_000 });
-    const added = run("marketplace", "add", market);
-    const installed = run("install", "hifabu@hifabu");
-    const details = run("details", "hifabu@hifabu");
+    const run = async (...args) => (await exec("claude", ["plugin", ...args], { cwd: project, env: adminEnv })).stdout;
+    const added = await run("marketplace", "add", market);
+    const installed = await run("install", "hifabu@hifabu");
+    const details = await run("details", "hifabu@hifabu");
     const tokens = Number(details.match(/Always-on:\s+~?(\d+)\s+tok/)?.[1]);
     assert.ok(tokens <= 60, details);
-    const selected = JSON.parse(run("list", "--json")).find(({ id }) => id === "hifabu@hifabu");
+    const selected = JSON.parse(await run("list", "--json")).find(({ id }) => id === "hifabu@hifabu");
     assert.equal(selected.version, version);
     assert.equal(selected.enabled, true);
     t.diagnostic(added.trim() + " " + installed.trim() + " Always-on: " + tokens + " tok");
     return { config, env, installedRoot: selected.installPath, data: join(config, "plugins/data/hifabu-hifabu") };
   }
 
-  const main = install("approve-home");
+  const main = await install("approve-home");
   const { config, installedRoot, data } = main;
-  const transport = await localFixture(dir, { dataDir: data, maker: join(installedRoot, "bin/hifabu") });
-  t.after(() => transport.close());
+  const transport = await localFixture(dir, { dataDir: data, maker: join(installedRoot, "bin/hifabu"), listen });
   const keychain = transport.useFakeKeychain();
   const { PATH: keychainPath, ...keychainEnv } = keychain.env;
   // The Keychain fixture prepends its stub directory to the caller's PATH.
@@ -433,7 +415,11 @@ esac
     let preview;
     let trace;
     try {
-      trace = await claudeConversation({ cwd: project, env,
+      trace = await claudeConversation({ cwd: project, env, start: (...args) => {
+        const child = spawn(...args);
+        at(`Claude conversation: ${prompt}`);
+        return child;
+      },
         args: ["--tools", "Skill,Read,Write,Edit,Bash", "--allowedTools", "Skill", "--max-turns", "32"],
         prompt, permission: ({ tool_name, input }) => {
           assert.ok(!["Edit", "Write"].includes(tool_name));
@@ -488,13 +474,12 @@ esac
     () => push(prepared),
   ];
 
-  const disconnected = Promise.withResolvers();
   const ended = Promise.withResolvers();
+  defer(ended.resolve);
   let dropAt = 0;
   transport.interrupt = async (digest, blob, req) => {
     if (digest !== hash || dropAt) return false;
     dropAt = blob.received;
-    disconnected.resolve();
     await ended.promise;
     req.destroy();
     return true;
@@ -515,10 +500,10 @@ esac
     // Force Bash to save the full result and omit dryRun from its inline preview.
     env: { ...main.env, BASH_MAX_OUTPUT_LENGTH: "5" },
   });
-  await disconnected.promise;
+  await until("first upload reaches the scripted disconnect", () => dropAt);
   assert.equal(transport.deliveries.size, 0, "Claude should exit before upload completes");
   ended.resolve();
-  const delivery = await until(() => [...transport.deliveries.values()][0]);
+  const delivery = await until("receive resumed delivery after disconnect", () => [...transport.deliveries.values()][0]);
   assert.ok(dropAt > 0);
   assert.deepEqual(transport.blobs.get(hash).offsets, [0, dropAt]);
   assert.equal(transport.blobs.get(hash).sha, hash);
@@ -545,7 +530,7 @@ esac
   ], { answers: ["到了吗？"] });
   assert.ok(observed(status, /delivery show dl_/));
   assert.deepEqual(JSON.parse(readFileSync(preferences)), { group: "常用组" });
-  const overridden = await until(() => [...transport.deliveries.values()].find((row) => row.group === "短片组"));
+  const overridden = await until("receive delivery for 短片组", () => [...transport.deliveries.values()].find((row) => row.group === "短片组"));
   assert.equal(overridden.manifest.work.key, delivery.manifest.work.key);
 
   const archived = { ...delivery, id: "dl_0000000000000070", created_at: Date.now() - 8 * 864e5 };
@@ -574,7 +559,7 @@ esac
   const snapshot = transport.groupSnapshot;
   snapshot.reportedAt = Date.now() - 25 * 60 * 60 * 1000;
   const fromPlugin = async (...args) => JSON.parse((await exec(join(installedRoot, "bin/hifabu"), [...transport.args, ...args],
-    { env: main.env, encoding: "utf8", timeout: 30_000 })).stdout);
+    { env: main.env })).stdout);
   assert.equal((await fromPlugin("group", "list")).reportedAt, snapshot.reportedAt);
   const source17 = "17_离线演示.mp4";
   writeFileSync(join(project, source17), "offline episode 17");
@@ -590,9 +575,9 @@ esac
   assert.equal(transport.deliveries.size, 2);
   transport.groupSnapshot = { ...snapshot, reportedAt: Date.now() };
   transport.accepts = ["hifabu.delivery/1"];
-  const delivered = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === id + "/17"));
+  const delivered = await until("receive queued episode 17", () => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === id + "/17"));
   assert.equal(delivered.group, "常用组");
-  await until(() => !existsSync(transport.lock));
+  await until("release uploader lock after episode 17", () => !existsSync(transport.lock));
 
   rmSync(convention);
   const source27 = "27_中文横屏.mp4";
@@ -621,13 +606,13 @@ esac
   ] }] };
   const { id: variantId, ...storedVariants } = JSON.parse(readFileSync(convention));
   assert.deepEqual(storedVariants, variantProject);
-  const firstMulti = await until(() => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === variantId + "/27"));
+  const firstMulti = await until("receive the first multi-cut delivery", () => [...transport.deliveries.values()].find(({ manifest }) => manifest.work.key === variantId + "/27"));
   const reply = await conversation("再把第 27 期两个版本交给发布机", [
     skill, read(convention), read(join(data, "projects", variantId + ".json")), bash("group", "list"),
     ...deliver(multi), "已登记两版。",
   ]);
   assert.equal(reply.turns.length, 1);
-  const secondMulti = await until(() => [...transport.deliveries.values()].find(({ manifest, id }) => id !== firstMulti.id && manifest.work.key === variantId + "/27"));
+  const secondMulti = await until("receive the second multi-cut delivery", () => [...transport.deliveries.values()].find(({ manifest, id }) => id !== firstMulti.id && manifest.work.key === variantId + "/27"));
   for (const { manifest } of [firstMulti, secondMulti]) {
     assert.deepEqual(manifest.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })),
       multi.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })));
@@ -636,9 +621,7 @@ esac
 
   const updateMarket = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
     .end(pretty({ name: "hifabu", plugins: [{ name: "hifabu", version: "99.0.0" }] })));
-  updateMarket.listen(0, "127.0.0.1");
-  await once(updateMarket, "listening");
-  t.after(() => new Promise((resolve) => updateMarket.close(resolve)));
+  await listen(updateMarket, "marketplace for Claude update");
   main.env.HIFABU_PLUGIN_MARKETPLACE_URL = `http://127.0.0.1:${updateMarket.address().port}/marketplace.json`;
   const approvedUpdate = await conversation(`投递 ${secondMulti.id} 到了吗？`, [
     skill, readRef("status"), bash("delivery", "show", secondMulti.id),
