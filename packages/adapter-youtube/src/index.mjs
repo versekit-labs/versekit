@@ -307,9 +307,20 @@ async function uploadChunks({ file, session, token, size, type, plan, signal, on
 
 // ------------------------------------------------------------------ 发布
 
-/** 把每日配额用完这类错误补上暂停信息：项目暂停到太平洋时间次日零点，记下是哪个账号撞上的。 */
-function withPause(err, { clientId, accountId }) {
+function deferredUpload(until) {
+  const error = new AdapterError("quota", `YouTube 今天给 Hifabu 的上传额度用完了，这条明天 ${quota.ptLabel(until)} 后自动接着发，不用你做什么`);
+  error.retryAt = until;
+  return error;
+}
+
+/** 项目暂停到太平洋时间次日零点。内置应用的发布任务直接按重置时间等待。 */
+function withPause(err, { clientId, accountId, builtin }, { canDeferUpload = false } = {}) {
   if (!(err instanceof QuotaExceededError)) return err;
+  if (builtin) {
+    const until = quota.pauseProject(clientId, null);
+    if (canDeferUpload) return deferredUpload(until);
+    return new QuotaExceededError(`YouTube 今天给 Hifabu 的共用额度用完了，${quota.ptLabel(until)} 重置`, null);
+  }
   const until = quota.pauseProject(clientId, accountId);
   const e = new QuotaExceededError(`YouTube 今天的接口配额用完了（quotaExceeded）：已停下，不会重试，这个账号暂停到 ${quota.ptLabel(until)}配额重置；到点后到今天页重试`, { code: "quotaExceeded", until, banned: false });
   return e;
@@ -351,13 +362,17 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   }
   if (!type) throw new AdapterError("asset_invalid", `YouTube 不收这种文件（${extname(asset) || "没有扩展名"}）：换成 mp4 / mov / webm 再发`);
 
-  const { clientId } = clientCredentials();
-  const guard = (err) => withPause(err, { clientId, accountId: row.account_id });
+  const { clientKey: clientId, source } = credentialStatus();
+  const builtin = source === "builtin";
+  const project = { clientId, accountId: row.account_id, builtin };
+  const guard = (err) => withPause(err, project);
   const pausedTo = quota.pausedUntil(clientId);
   if (pausedTo) {
+    if (builtin) throw deferredUpload(pausedTo);
     throw new AdapterError("platform_reject", `YouTube 今天的接口配额用完了：这个项目暂停到 ${quota.ptLabel(pausedTo)}配额重置，这条没有发；到点后到今天页重试`);
   }
-  const short = quota.shortfall(clientId, need);
+  // 内置项目跨安装共享额度，以 YouTube 返回的结果为准。
+  const short = builtin ? null : quota.shortfall(clientId, need);
   if (short) {
     const err = new AdapterError("platform_reject", short);
     err.platformCode = "quota_estimate_short";
@@ -369,13 +384,24 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   // 回读核实要读视频状态，没有这个权限就别上传：传完才发现读不了，只会留下一个没法核实的视频。
   if (!hasScope(record, SCOPE_MANAGE)) throw new AdapterError("auth", "YouTube 授权里没有「管理账号」权限，没法回读核实：到系统页重新授权，并勾选全部权限（没有上传）");
 
-  let video;
+  let session;
   try {
     onStep?.("向 YouTube 发起上传");
-    const session = await startSession({ token, resource: request.resource, size, type, signal });
-    quota.spend(clientId, "insert");
+    session = await startSession({ token, resource: request.resource, size, type, signal });
+  } catch (err) {
+    throw withPause(err, project, { canDeferUpload: true });
+  }
+  quota.spend(clientId, "insert");
+  let video;
+  try {
     video = await uploadChunks({ file: asset, session, token, size, type, plan, signal, onStep });
   } catch (err) {
+    if (builtin && err instanceof QuotaExceededError) {
+      const error = guard(err);
+      const out = new AdapterError("result_unconfirmed", `上传途中收到额度限制（${error.message}）：到 YouTube Studio 核对有没有这条视频；没有重传`);
+      out.platformCode = error.platformCode;
+      throw out;
+    }
     throw guard(err);
   }
   const id = video?.id;
@@ -495,13 +521,13 @@ async function check({ accountId } = {}) {
 async function collect({ publishId } = {}) {
   const row = loadRow(publishId);
   if (!row.external_id) throw new AdapterError("unknown", "这条还没有 YouTube 视频 id，没法采集");
-  const { clientId } = clientCredentials();
+  const { clientKey: clientId, source } = credentialStatus();
   const { token, record } = await ensureAccessToken(row.credential_ref);
   let data;
   try {
     data = await callApi("/videos", { token, query: { part: "statistics", id: row.external_id } });
   } catch (err) {
-    throw withPause(err, { clientId, accountId: row.account_id });
+    throw withPause(err, { clientId, accountId: row.account_id, builtin: source === "builtin" });
   }
   quota.spend(clientId, "list");
   const stats = data.items?.[0]?.statistics;

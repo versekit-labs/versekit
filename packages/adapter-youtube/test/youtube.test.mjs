@@ -621,6 +621,77 @@ test("回读读不到 / 被 YouTube 拒绝：视频已在，绝不重传——�
 
 // ------------------------------------------------------------------ ACC-youtube-05：错误与配额
 
+test("ACC-ytapp-05 内置应用的共用额度用完后，原稿和后续稿等到太平洋时间零点自动发布", async (t) => {
+  removeClientEnv(t);
+  mockBuiltinApp(t, () => ({ clientId: mock.state.clientId, clientSecret: mock.state.clientSecret }));
+  reset({ quotaExceeded: true });
+  const a = await connectedAccount();
+  const b = await connectedAccount();
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const until = quota.nextPtMidnight(start);
+  const message = `YouTube 今天给 Hifabu 的上传额度用完了，这条明天 ${quota.ptLabel(until)} 后自动接着发，不用你做什么`;
+  const run = (id) => db().prepare("SELECT * FROM run WHERE kind = 'publish' AND target_id = ?").get(id);
+  process.env.HIFABU_YOUTUBE_DAILY_INSERTS = "1";
+  t.after(() => { delete process.env.HIFABU_YOUTUBE_DAILY_INSERTS; });
+  quota.spend(mock.state.clientId, "insert");
+
+  const first = plan(a);
+  await drain();
+  assert.equal(inserts(), 1, "撞上每日额度立即停下");
+  const sameAccount = plan(a);
+  const sameProject = plan(b);
+  const pending = plan(b, { approve: false });
+  await drain();
+  assert.equal(inserts(), 1, "暂停中的同账号和同项目都不再次请求上传");
+
+  const deferred = [first, sameAccount, sameProject];
+  for (const id of deferred) {
+    assert.equal(row(id).state, "queued");
+    assert.equal(row(id).error_message, message);
+    assert.equal(run(id).state, "queued");
+    assert.equal(run(id).run_after, until);
+    assert.equal(run(id).attempts, 0);
+  }
+
+  mock.state.quotaExceeded = false;
+  t.mock.timers.setTime(until - 1);
+  await drain();
+  assert.equal(inserts(), 1, "零点前不再发起上传");
+  t.mock.timers.setTime(until);
+  await drain();
+  for (const id of deferred) {
+    assert.equal(row(id).state, "published", row(id).error_message);
+    assert.equal(row(id).error_message, null);
+    assert.equal(run(id).state, "done");
+  }
+  assert.equal(inserts(), 4, "零点各稿被领取一次，无须体检或人工重试");
+  assert.equal(row(pending).state, "pending_confirm");
+  assert.equal(run(pending), undefined);
+});
+
+test("内置应用上传后回读撞额度，需要核对结果且不会重传", async (t) => {
+  removeClientEnv(t);
+  mockBuiltinApp(t, () => ({ clientId: mock.state.clientId, clientSecret: mock.state.clientSecret }));
+  reset({ listStatuses: [403] });
+  const a = await connectedAccount();
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const videosBefore = mock.state.videos.size;
+  const id = plan(a);
+  await drain();
+  assert.equal(mock.state.videos.size, videosBefore + 1, "YouTube 已接收这条视频");
+  assert.equal(inserts(), 1);
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(row(id).error_code, "result_unconfirmed");
+  assert.match(row(id).error_message, /Hifabu 的共用额度用完了.*没有重传/);
+  assert.equal(db().prepare("SELECT state FROM run WHERE kind = 'publish' AND target_id = ?").get(id).state, "done");
+  t.mock.timers.setTime(quota.nextPtMidnight(start));
+  await drain();
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(inserts(), 1, "重置后也不会再上传");
+});
+
 test("429 / 5xx：指数退避重试后成功；一直 429 则退避用尽，转可稍后重试的 quota（不计次数）", async () => {
   reset({ insertStatuses: [429, 503, 500] });
   const a = await connectedAccount();
@@ -684,6 +755,7 @@ test("quotaExceeded：立即停下、不重试，暂停到太平洋时间次日�
   const retry = plan(a);
   await drain();
   assert.equal(row(retry).state, "published");
+  for (const original of [id, again, other]) assert.equal(row(original).state, "notify_pending", "自有项目保留手动重试路径");
 });
 
 test("uploadLimitExceeded：platform_reject + 人话 + 带原码的事件，不重试、不暂停账号", async () => {

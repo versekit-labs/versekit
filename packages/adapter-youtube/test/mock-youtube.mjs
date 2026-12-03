@@ -17,7 +17,7 @@ export async function startMock(opts = {}) {
     scope: ALL_SCOPES.join(" "), // 授权时用户实际勾选的权限
     channel: { id: "UC_mock_1", title: "Mock Channel", avatar: "https://mock.test/a.jpg" },
     codes: new Map(), // code → { challenge }
-    refreshToken: null,
+    refreshTokens: new Set(),
     accessToken: null,
     tokens: new Set(), // 发出去的 access_token 都有效（多个账号各持一个）
     expiresIn: 3600,
@@ -27,7 +27,7 @@ export async function startMock(opts = {}) {
     quotaExceeded: false, // videos.insert 起会话就回 403 quotaExceeded
     uploadLimit: false,
     insertStatuses: [], // 前几次起会话回这些 HTTP 状态（429 / 503）
-    listStatuses: [], // 前几次 videos.list 回这些状态
+    listStatuses: [], // 前几次 videos.list 回这些状态；403 模拟每日配额用完
     dropAfterChunk: null, // 第 N 块（从 1 数）服务端收下后掐断连接，不回响应
     sessionExpired: false,
     uploadStatus: "uploaded", // 回读里的 status.uploadStatus
@@ -66,21 +66,25 @@ export async function startMock(opts = {}) {
     if (url.pathname === "/token") {
       const form = Object.fromEntries(new URLSearchParams(raw.toString("utf8")));
       if (form.client_id !== state.clientId || form.client_secret !== state.clientSecret) return json(res, 401, { error: "invalid_client", error_description: "bad client" });
+      let refreshToken;
       if (form.grant_type === "authorization_code") {
         const issued = state.codes.get(form.code);
         if (!issued || issued.challenge !== b64sha(form.code_verifier ?? "")) return json(res, 400, { error: "invalid_grant", error_description: "code_verifier mismatch" });
         state.codes.delete(form.code);
         state.lastRedirectUri = form.redirect_uri;
         seq++;
-        state.refreshToken = `rt_${seq}`;
+        if (!state.noRefreshToken) {
+          refreshToken = `rt_${seq}`;
+          state.refreshTokens.add(refreshToken);
+        }
       } else if (form.grant_type === "refresh_token") {
-        if (state.tokenRefreshFails || form.refresh_token !== state.refreshToken) return json(res, 400, { error: "invalid_grant", error_description: "Token has been expired or revoked." });
+        if (state.tokenRefreshFails || !state.refreshTokens.has(form.refresh_token)) return json(res, 400, { error: "invalid_grant", error_description: "Token has been expired or revoked." });
         seq++;
       }
       state.accessToken = `at_${seq}`;
       state.tokens.add(state.accessToken);
       const body = { access_token: state.accessToken, expires_in: state.expiresIn, scope: state.scope, token_type: "Bearer" };
-      if (form.grant_type === "authorization_code" && !state.noRefreshToken) body.refresh_token = state.refreshToken;
+      if (refreshToken) body.refresh_token = refreshToken;
       return json(res, 200, body);
     }
 
@@ -144,7 +148,11 @@ export async function startMock(opts = {}) {
       return json(res, 200, { items: state.channel ? [{ id: state.channel.id, snippet: { title: state.channel.title, thumbnails: { default: { url: state.channel.avatar } } } }] : [] });
     }
     if (url.pathname === "/youtube/v3/videos" && req.method === "GET") {
-      if (state.listStatuses.length) return res.writeHead(state.listStatuses.shift()).end();
+      if (state.listStatuses.length) {
+        const status = state.listStatuses.shift();
+        if (status === 403) return gerr(res, status, "quotaExceeded", "The daily quota was exceeded.");
+        return res.writeHead(status).end();
+      }
       const id = url.searchParams.get("id");
       const v = state.videos.get(id);
       if (!v) return json(res, 200, { items: [] });

@@ -352,10 +352,11 @@ export function emit({ type, severity = "info", publishId = null, payload = null
  * code path fails loudly instead of writing a state nobody handles.
  */
 export const MISSED_WHILE_LOGGED_OUT = "missed_while_logged_out";
+export const WAITING_FOR_QUOTA_RESET = "waiting_for_quota_reset";
 
 export const PUBLISH_TRANSITIONS = {
   queued: ["auto_running", "draft_running", "notify_pending", "failed", "canceled", "blocked", "pending_confirm"],
-  auto_running: ["published", "published_limited", "draft_running", "notify_pending", "failed", "blocked", "canceled"],
+  auto_running: ["published", "published_limited", "draft_running", "notify_pending", "failed", "blocked", "canceled", "queued"],
   draft_running: ["draft_pending", "notify_pending", "failed", "blocked", "canceled"],
   draft_pending: ["published", "notify_pending", "failed", "canceled"],
   notify_pending: ["published", "failed", "canceled", "expired", "queued"],
@@ -377,12 +378,21 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   const row = conn.prepare("SELECT * FROM publish WHERE id = ?").get(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
   const transitions = PUBLISH_TRANSITIONS[row.state] ?? [];
-  const allowed = row.state === "queued" && reason !== MISSED_WHILE_LOGGED_OUT
-    ? transitions.filter((state) => state !== "pending_confirm") : transitions;
+  let allowed = transitions;
+  if (row.state === "queued" && reason !== MISSED_WHILE_LOGGED_OUT) {
+    allowed = transitions.filter((state) => state !== "pending_confirm");
+  }
+  if (row.state === "auto_running" && (reason !== WAITING_FOR_QUOTA_RESET || row.error_code !== "quota" || row.external_id != null || row.published_at != null)) {
+    allowed = transitions.filter((state) => state !== "queued");
+  }
   if (!allowed.includes(to)) {
     throw new Error(`非法状态迁移：${row.state} → ${to}（允许：${allowed.join(", ") || "无"}）`);
   }
   const fields = { ...patch, state: to, updated_at: Date.now() };
+  if (row.state === "queued" && to === "auto_running" && row.error_code === "quota") {
+    fields.error_code = null;
+    fields.error_message = null;
+  }
   if ((to === "published" || to === "published_limited") && row.state !== "published_limited") {
     const overrides = Object.hasOwn(fields, "overrides_json") ? fields.overrides_json : row.overrides_json;
     const frozen = frozenDeliveryOverrides(conn, row, overrides, input);
