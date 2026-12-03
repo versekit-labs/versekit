@@ -17,7 +17,7 @@ const error = (code, message) => Object.assign(new Error(message), { code });
 const accountIdPattern = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const machineClaims = (token) => JSON.parse(Buffer.from(token.split(".")[1], "base64url"));
 const machineAccountId = (token) => machineClaims(token).sub;
-const unreadableCredential = () => error("cloud_credential_unreadable", "无法读取这台机器的 Hifabu 登录资料。请检查凭据存储或退出后重新接入。");
+const unreadableCredential = () => error("cloud_credential_unreadable", "这台电脑上的 Hifabu 登录资料读不到了，重新登录一次就好");
 
 function removeFile(filename) {
   try {
@@ -60,7 +60,7 @@ function readCredential(filename) {
     const data = readCredentialFile(filename);
     return data === null ? null : credentialFrom(data, publicOrigin(data.origin), data.refreshToken, data.checkedAt);
   } catch {
-    throw error("cloud_credential_unreadable", "无法读取这台机器的 Hifabu 登录资料。请退出登录后重新接入。");
+    throw unreadableCredential();
   }
 }
 

@@ -31,6 +31,7 @@ test("ok 且最近检查过 → 仍是正常；超过 24 小时或从未检查 �
   const old = withCheckStatus({ id: "a", state: "ok", last_checked_at: now - CHECK_STALE_AFTER_MS - 1 }, now);
   assert.equal(old.displayState, "unconfirmed");
   assert.equal(old.displayStateLabel, "待确认");
+  assert.equal(old.checkHint, "超过 24 小时没有检查登录");
   assert.equal(withCheckStatus({ id: "a", state: "ok", last_checked_at: null }, now).displayState, "unconfirmed");
   // 明确的坏状态不被「待确认」盖住
   assert.equal(withCheckStatus({ id: "a", state: "expired", last_checked_at: null }, now).displayState, "expired");

@@ -71,7 +71,7 @@ test("③ ACC-problems-01/07 系统页计数只合计分段，平台稿不发后
     vm.runInNewContext(`${draw}; draw();`, {
       main, document: {}, VK: { current: () => group, loginState: () => ({ key: "bad" }) },
       ui: { tab: "devices", accounts: [{}], today }, TABS: [["accounts", "账号"], ["plan", "发布方案"], ["devices", "设备"], ["notify", "通知"]],
-      publisherOffline: () => false, deviceTodo: () => 2, fsTodo: () => 1,
+      publisherOffline: () => false, neverLoggedIn: () => false, deviceTodo: () => 2, fsTodo: () => 1,
       tabDevices: () => "", tabNotify: () => "", syncGeoPoll() {}, syncFsPoll() {},
     });
     return main.innerHTML;

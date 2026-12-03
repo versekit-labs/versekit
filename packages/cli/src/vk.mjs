@@ -19,7 +19,7 @@ import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../co
 import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { offlineError, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
-import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
+import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, qrProbe, switchToQr, readQr, refreshQr, qrStateOf, readCreatorId, QR_ACCOUNT_HINT } from "./login-xhs.mjs";
@@ -252,6 +252,13 @@ function rememberLogin(account, session = {}) {
   loginSessions.set(account.id, session);
 }
 
+function recordConfirmedLogin(accountId, previousState = "ok") {
+  const at = Date.now();
+  const health = previousState === "ok" ? { last_ok_at: at } : { state: "ok", last_ok_at: at };
+  recordAccountHealth(accountId, health, at);
+  return notifyLogin(accountId, at);
+}
+
 /** 还开着的登录窗口数（后台自动更新要等它们结束）；开了太久没动静的当作已被丢下。 */
 function activeLogins() {
   return updates.countActiveLogins(loginSessions, getAccount);
@@ -395,9 +402,8 @@ async function qrStatus(accountId, account, session, log = () => {}) {
         await endQrSession(accountId, session);
         return { mode: "qr", state: "failed", reason: "identity_conflict", note: identity.message, conflict: true };
       }
-      if (account.state !== "ok") setAccountState(accountId, "ok");
       // 登录成功的这一刻记出口国家作为这个账号平时的位置（#310，ACC-v3-egress-03）。
-      await notifyLogin(accountId);
+      await recordConfirmedLogin(accountId, account.state);
       await endQrSession(accountId, session);
       log(`[login.qr] ${accountId} 扫码登录成功，登录态已保存`);
       return { mode: "qr", state: "ok", persisted: true, next: "登录成功，登录态已保存到这个账号的浏览器资料里" };
@@ -678,7 +684,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
           deps: {
             clearSession: (id) => loginSessions.delete(id),
             setAccountState,
-            notifyLogin,
+            notifyLogin: recordConfirmedLogin,
             closeWindow: (id) => closeLoginWindow(id),
           },
         });
@@ -702,8 +708,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
         loginSessions.delete(accountId);
         const identity = await bindXhsIdentity(accountId, await openAccount({ accountId, headless: true, reuse: "creator.xiaohongshu.com" }), log).catch(() => ({ ok: true }));
         if (!identity.ok) return { state: "failed", mode: "manual", reason: "identity_conflict", note: identity.message, conflict: true };
-        if (account.state !== "ok") setAccountState(accountId, "ok");
-        await notifyLogin(accountId);
+        await recordConfirmedLogin(accountId, account.state);
         closeLoginWindow(accountId, { cookieUrl: "https://creator.xiaohongshu.com" }).catch(() => {});
         return { state: "ok", mode: "manual" };
       }
@@ -728,8 +733,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
           loginSessions.delete(accountId);
           const identity = await bindXhsIdentity(accountId, tab, log);
           if (!identity.ok) throw new Error(identity.message);
-          if (getAccount(accountId)?.state !== "ok") setAccountState(accountId, "ok");
-          await notifyLogin(accountId);
+          await recordConfirmedLogin(accountId, getAccount(accountId)?.state);
           // 会话 cookie 已持久化才收登录窗口；小红书若只有内存态会话，closeLoginWindow 会保留窗口。
           const closing = await closeLoginWindow(accountId, { cookieUrl: "https://creator.xiaohongshu.com" }).catch(() => false);
           return { ok: true, state: "ok", next: closing ? "登录成功（登录窗口几秒后自动关闭，登录态已保存）" : "登录成功（浏览器保持登录态，不用再点验证）" };

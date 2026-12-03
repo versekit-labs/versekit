@@ -182,14 +182,15 @@
   const WINDOW_HINT = `登好后这里会自己变；没变再点「${WINDOW_DONE}」。`;
   const HASH0 = new URLSearchParams(location.hash.slice(1));
   const POLL_MS = Math.max(100, Number(HASH0.get("pollms")) || 2000); // 轮询间隔；验收脚本可以用 #pollms= 调快
-  const PLATFORM_RETRY_DELAYS = [1000, 2000, 4000];
+  const READ_RETRY_DELAYS = [1000, 2000, 4000];
+  const ACCOUNT_CHECK_COOLDOWN = 3600e3;
 
   const HASH = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
   const LEGACY_TAB = { plan: "plan", groups: "accounts", add: "accounts" };
   const ui = {
     tab: TABS.some(([k]) => k === HASH.tab) ? HASH.tab : (LEGACY_TAB[location.hash.slice(1)] ?? "accounts"),
     accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
-    // accountId → { step: qr | scanned | qrold | sms1 | sms2 | win | auth | fail, qr, text, masked }
+    // accountId → { step, qr, text, masked }
     login: {},
     menuAcc: null,        // 正在展开「⋯」菜单的账号 id
     switchAsk: null,      // 正在二次确认「换号」的账号 id
@@ -216,6 +217,7 @@
     fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsBusyKind: null, fsNote: "", fsPaused: false, fsMenu: false, fsDetailsOpen: false, // 飞书通知：/api/channels/feishu/status
   };
   const polls = new Map();
+  const accountCheckAttempts = new Map();
 
   const platformInfo = (p) => ui.platforms.find((x) => x.platform === p) ?? null;
   const credsMissing = (a) => Boolean(OFFICIAL[a.platform]) && (ui.credsMissingIds.has(a.id) || platformInfo(a.platform)?.credentials?.configured === false);
@@ -223,6 +225,8 @@
   // 这时不能猜「已配置」去显示 Connect——点了只会走到「没有应用凭证」的死路。
   const credsUnknown = (a) => Boolean(OFFICIAL[a.platform]) && !credsMissing(a) && typeof platformInfo(a.platform)?.credentials?.configured !== "boolean";
   const connected = (a) => Boolean(a.credential_ref && a.state === "ok");
+  const neverLoggedIn = (a) => a.last_ok_at === null && !a.credential_ref &&
+    (a.state === "expired" || (a.state === "ok" && (a.lastCheckedAt ?? a.last_checked_at) == null));
   const machineName = () => ui.machine?.name || "发布机";
   const publisherOffline = () => Boolean(ui.machine) && !ui.machine.online;
 
@@ -253,12 +257,12 @@
       clearTimeout(platformRetryTimer);
       platformRetryTimer = null;
       platformRetries = 0;
-    } else if (platformRetryTimer === null && platformRetries < PLATFORM_RETRY_DELAYS.length) {
+    } else if (platformRetryTimer === null && platformRetries < READ_RETRY_DELAYS.length) {
       platformRetryTimer = setTimeout(() => {
         platformRetryTimer = null;
         platformRetries++;
         void retryPlatforms();
-      }, PLATFORM_RETRY_DELAYS[platformRetries]);
+      }, READ_RETRY_DELAYS[platformRetries]);
     }
   }
 
@@ -268,7 +272,10 @@
     await read;
     updatePlatformOptions();
     schedulePlatformRetry();
-    if (ui.tab === "accounts") draw();
+    if (ui.tab === "accounts") {
+      draw();
+      checkStaleAccounts();
+    }
   }
 
   async function load() {
@@ -315,20 +322,71 @@
     catch (err) { ui.fs = null; ui.fsErr = err.message || "读不到"; }
   }
 
-  async function loadComponents() {
-    try {
-      ui.components = (await VK.request("/api/components")).components;
+  let componentsRead = null, componentRetryTimer = null, componentRetries = 0;
+
+  function loadComponents() {
+    componentsRead ??= VK.request("/api/components").then(({ components }) => {
+      if (!Array.isArray(components)) throw new Error("发布机没有返回组件清单");
+      ui.components = components;
       ui.componentsError = "";
-    } catch (err) {
+      componentRetries = 0;
+      clearTimeout(componentRetryTimer);
+      componentRetryTimer = null;
+    }).catch((err) => {
       ui.componentsError = `读不到发布机的组件：${err.message}`;
-    }
+      if (componentRetryTimer !== null || componentRetries >= READ_RETRY_DELAYS.length) return;
+      componentRetryTimer = setTimeout(() => {
+        componentRetryTimer = null;
+        componentRetries++;
+        void reloadComponents();
+      }, READ_RETRY_DELAYS[componentRetries]);
+    }).finally(() => { componentsRead = null; });
+    return componentsRead;
+  }
+
+  async function reloadComponents() {
+    const read = loadComponents();
+    draw();
+    await read;
+    draw();
   }
 
   async function refresh() {
     await VK.bootstrap({ force: true });
     await load();
     draw();
+    checkStaleAccounts();
     window.VKShell?.refreshHealth();
+  }
+
+  function checkStaleAccounts() {
+    if (ui.tab !== "accounts" || publisherOffline()) return;
+    const now = Date.now();
+    for (const a of ui.accounts) {
+      if (a.displayState !== "unconfirmed" || neverLoggedIn(a) || a.identityConflict || ui.login[a.id] || !platformInfo(a.platform)) continue;
+      if (a.last_ok_at != null && now - a.last_ok_at <= (a.checkStaleAfterMs ?? 24 * 3600e3)) continue;
+      const key = `vk:account-check:${a.id}`;
+      let lastAttempt = accountCheckAttempts.get(a.id) ?? 0;
+      try { lastAttempt = Math.max(lastAttempt, Number(localStorage.getItem(key)) || 0); } catch { /* 存储禁用时仍可在当前页面限频 */ }
+      if (now - lastAttempt < ACCOUNT_CHECK_COOLDOWN) continue;
+      accountCheckAttempts.set(a.id, now);
+      try { localStorage.setItem(key, String(now)); } catch { /* 当前页面已记录 */ }
+      void checkStaleAccount(a);
+    }
+  }
+
+  async function checkStaleAccount(a) {
+    const path = `/api/accounts/${encodeURIComponent(a.id)}`;
+    try { await post(`${path}/check`, { accountId: a.id }); }
+    catch { /* 登录失效也可能以命令错误返回，查回账号的实际状态。 */ }
+    try {
+      const { account } = await VK.request(path);
+      const current = acc(a.id);
+      if (!account || !current || ui.login[a.id] || current.lastCheckedAt > account.lastCheckedAt) return;
+      ui.accounts = ui.accounts.map((row) => row.id === a.id ? { ...row, ...account } : row);
+      draw();
+      window.VKShell?.refreshHealth();
+    } catch { /* 留下本次限频记录，仍显示最近一次已知状态。 */ }
   }
 
   // ── 画页面：账号 ─────────────────────────────────────────────────────────
@@ -344,14 +402,15 @@
     item?.source,
   ].filter(Boolean).join(" · ");
 
-  function installStep(name, flow) {
+  function installStep(name, flow, login = null) {
     const item = component(name);
     const status = ui.componentActions[name];
     const error = status?.error || item?.installError || ui.componentsError;
-    const title = name === "biliup" ? "B 站上传要用开源组件 biliup" : "接飞书要用飞书官方组件 lark-cli";
+    const title = login?.title ?? (name === "biliup" ? "B 站上传要用开源组件 biliup" : "接飞书要用飞书官方组件 lark-cli");
+    const id = login ? ` data-id="${login.id}"` : "";
     const progress = '<span role="status">正在下载并校验… <progress aria-label="安装进度"></progress></span>';
-    return `<div class="how"><b>${title}</b><span class="sub">${esc(componentDetails(item))}</span>${error ? `<span class="say bad" role="alert">${esc(error)}</span>` : ""}</div>` +
-      `<span class="acts">${status?.busy ? progress : B(`data-component-cancel="${flow}"`, "取消", "link") + B(`data-component="${name}" data-component-flow="${flow}"`, status?.error ? "重试" : "安装并继续", "btn pri")}</span>`;
+    return `<div class="how"><b>${esc(title)}</b><span class="sub">${esc(componentDetails(item))}</span>${error ? `<span class="say bad" role="alert">${esc(error)}</span>` : ""}</div>` +
+      `<span class="acts">${status?.busy ? progress : B(`data-component-cancel="${flow}"${id}`, "取消", "link") + B(`data-component="${name}" data-component-flow="${flow}"${id}`, status?.error ? "重试" : (login?.label ?? "安装并继续"), "btn pri")}</span>`;
   }
 
   /** 「详情」里「登录的账号」一格。 */
@@ -397,6 +456,10 @@
     } catch (err) {
       if (revision !== cloudRevision) return;
       ui.cloudError = err;
+      if (err.code === "cloud_credential_unreadable") {
+        ui.cloud = null;
+        ui.cloudRecent = null;
+      }
     }
     if (before !== seen()) drawCloud();
     scheduleCloudTick();
@@ -411,10 +474,15 @@
     ui.cloudNoteAction = action;
     drawCloud();
     try {
-      const path = action === "login" ? "/api/cloud/login" : "/api/cloud/logout";
-      ui.cloud = await post(path, {});
+      if (action === "logout" || action === "relogin") {
+        ui.cloud = await post("/api/cloud/logout", {});
+      }
       ui.cloudRecent = null;
       ui.cloudError = null;
+      if (action === "login" || action === "relogin") {
+        ui.cloudNoteAction = "login";
+        ui.cloud = await post("/api/cloud/login", {});
+      }
     } catch (err) {
       ui.cloudNote = err.code === "cloud_unavailable" ? "连不上 hifabu.com，请检查网络后重试。" : err.message;
     } finally {
@@ -424,7 +492,7 @@
     }
   }
 
-  /** 这一行的登录状态词和颜色：正常不标（ACC-layout-07）；只标要重新登录、登录到了别的号、缺应用凭证、待确认、登录进行中。 */
+  /** 登录正常和后台检查中的账号不加状态标签。 */
   function statusCell(a, st, lg) {
     // 缺应用凭证比「账号上次没登上」更靠前：凭证没填时 Connect 一定失败，状态词要指向能做的事。
     if (credsMissing(a)) return '<span class="st wait">缺应用凭证</span>';
@@ -432,14 +500,15 @@
     if (credsUnknown(a)) return '<span class="st wait">读不到平台信息</span>';
     if (lg) {
       const w = {
-        qr: ["wait", "等你扫码"], scanned: ["wait", "已扫码，在手机上点确认"], qrold: ["bad", "二维码过期了"],
+        qr: ["wait", "等你扫码"], scanned: ["wait", "已扫码，在手机上点确认"], saving: ["wait", "正在保存登录"], qrold: ["bad", "二维码过期了"],
+        component: ["wait", "缺登录组件"],
         sms1: ["wait", "等你登录"], sms2: ["wait", "等你填验证码"], win: ["wait", "等你登录"], auth: ["wait", "等你登录"], fail: ["bad", "没登上"],
       }[lg.step] ?? ["wait", "等你登录"];
       return `<span class="st ${w[0]}">${w[1]}</span>`;
     }
     if (a.identityConflict) return '<span class="say bad"><i class="dot bad"></i>登录到了别的号</span>';
-    if (st.key === "ok") return "";
-    if (st.key === "unconfirmed") return '<span class="st wait">待确认</span>';
+    if (neverLoggedIn(a)) return '<span class="st">还没登录</span>';
+    if (st.key === "ok" || st.key === "unconfirmed") return "";
     if (TRACKED.has(a.platform) && st.key === "relogin") return `<span class="say bad"><i class="dot bad"></i>${esc(labelOf(a.platform))}要重新扫码</span>`;
     return `<span class="say bad"><i class="dot bad"></i>${esc(st.label)}</span>`;
   }
@@ -450,15 +519,16 @@
     if (credsMissing(a) || ui.credOpen === a.id) return `<span class="acts">${B(`data-credopen="${esc(a.id)}"`, "填应用凭证")}</span>`;
     if (credsUnknown(a)) return "";
     if (lg) return "";
-    if (!platformInfo(a.platform)) return ""; // 平台清单读不到：不给点了必然失败的登录入口
-    if (st.key === "ok") return "";
+    if (ui.platformsErr) return "";
+    const firstLogin = neverLoggedIn(a);
+    if (!firstLogin && (st.key === "ok" || st.key === "unconfirmed")) return "";
     const off = publisherOffline();
     const dis = off ? ` disabled title="${OFFLINE_SAY}"` : "";
-    const cls = st.key === "unconfirmed" ? "btn" : "btn pri";
     let label;
-    if (OFFICIAL[a.platform]) label = connected(a) ? "重新授权" : `Connect ${OFFICIAL[a.platform].name}`;
+    if (firstLogin) label = "登录";
+    else if (OFFICIAL[a.platform]) label = connected(a) ? "重新授权" : `Connect ${OFFICIAL[a.platform].name}`;
     else label = st.key === "down" ? "登录" : "重新登录";
-    return `<span class="acts">${B(`data-login="${esc(a.id)}"`, label, cls, dis)}</span>`;
+    return `<span class="acts">${B(`data-login="${esc(a.id)}"`, label, "btn pri", dis)}</span>`;
   }
 
   function loginSub(a, lg) {
@@ -475,6 +545,10 @@
         return accSub(`${box(lg.qr ? `<img src="${esc(lg.qr)}" alt="登录二维码">` : esc(lg.text || "正在取二维码…"))}<div class="how"><b>用${esc(pf)} App 扫这个码</b><span class="sub">二维码是发布机「${m}」取回来的，几分钟内有效。登录数据只存在那台电脑上，这个服务拿不到。${esc(qrHint(a.platform))}${ui.switched[a.id] ? " 换号：先在 App 里切到要接的号再扫。" : ""}${lg.note ? ` ${esc(lg.note)}` : ""}</span>${reconnecting}${alt(sms, win)}</div>`);
       case "scanned":
         return accSub(`${box("已扫码")}<div class="how"><b>在手机上点「确认登录」</b><span class="sub">点完这里会自己变成正常，不用回来按什么。</span>${reconnecting}${alt()}</div>`);
+      case "saving":
+        return accSub(`<div class="how"><b role="status">已确认，正在保存登录…</b>${reconnecting}</div><span class="acts">${cancel}</span>`);
+      case "component":
+        return accSub(installStep("biliup", "login", { id, title: `这台发布机还没装${pf}的登录组件`, label: "现在装上" }), "wait");
       case "qrold":
         return accSub(`${box("二维码<br>过期了", "old")}<div class="how"><b>二维码过期了</b><span class="sub">超过几分钟没有扫。</span><span class="alt">${B(`data-loginmode="qr" data-id="${id}"`, "换一个")}${sms}${cancel}</span></div>`);
       case "sms1":
@@ -566,7 +640,8 @@
       `<input type="text" id="add-name" placeholder="账号名（你自己认得出就行，不影响平台）" aria-label="账号名" autocomplete="off" maxlength="40" value="${esc(ui.addName)}"${installing ? " disabled" : ""}>` +
       `<span class="acts">${B("data-addcancel", "取消", "link")}${B("data-add", "接入账号", "btn pri", ui.addBusy || ui.addComponent || !group ? " disabled" : "")}</span></div>` +
       `<div class="sub"><span class="say${ui.addBad ? " bad" : ""}" role="status">${ui.addNote ? esc(ui.addNote) : `接入后当场登录，归到「${esc(group.name)}」。`}</span></div>` +
-      (ui.addComponent ? `<div class="subin wait">${installStep("biliup", "account")}</div>` : "");
+      (ui.addComponent ? `<div class="subin wait">${installStep("biliup", "account")}</div>` : "") +
+      (ui.addPlatform === "bilibili" && ui.componentsError ? componentReadNotice() : "");
   }
 
   /** 平台清单读不到时，账号表上方说清楚：不能把「读失败」显示成「都正常」或「没装平台」。 */
@@ -682,6 +757,7 @@
   const plainVersion = (text) => String(text ?? "").replace(/(\d+\.\d+\.\d+)\+(?:[0-9a-f]{3,40}(?![0-9a-z])|未知提交)/g, "$1");
   const versionOf = (u) => u?.version ?? plainVersion(u?.display);
   const releaseCheck = (u) => u?.lastCheck?.latestVersion ? u.lastCheck : null;
+  const latestCheckError = (u) => u?.lastCheckError?.at > (u?.lastCheckAt ?? 0) ? u.lastCheckError : null;
   const updateAvailable = (u) => {
     const check = releaseCheck(u);
     return Boolean(check && !check.up_to_date && check.latestVersion !== u.version);
@@ -813,11 +889,17 @@
   };
   const missingComponents = () => (ui.components ?? []).filter((item) => {
     const need = COMPONENT_NEED[item.name];
-    return need && (ui.componentActions[item.name] || (!item.installed && (item.installError || need.used())));
+    return need && !(item.name === "lark-cli" && ui.fs?.state === "missing") &&
+      (ui.componentActions[item.name] || (!item.installed && (item.installError || need.used())));
   });
 
+  function componentReadNotice() {
+    return notice("bad", `<b>查不到发布机装得全不全</b><p class="say sub" role="status">${esc(ui.componentsError.replace(/组件/g, "安装情况"))}${componentsRead || componentRetryTimer !== null ? "。正在重读…" : ""}</p>`,
+      B("data-component-reload", "再读一次", "btn", componentsRead ? " disabled" : ""));
+  }
+
   function componentNotices() {
-    if (ui.componentsError) return notice("bad", `<b>查不到发布机装得全不全</b><p class="say sub" role="alert">${esc(ui.componentsError.replace(/组件/g, "安装情况"))}</p>`, B("data-component-reload", "再读一次", "btn pri"));
+    if (ui.componentsError) return componentReadNotice();
     return missingComponents().map((item) => {
       const status = ui.componentActions[item.name];
       const error = status?.error || item.installError;
@@ -847,7 +929,7 @@
     const r = ui.relay;
     const s = ui.cloud;
     if (r?.offline) return "<span>离线模式，不接收</span>";
-    if (s?.loggedIn && s.reachable !== false && !s.relayEnabled) return '<span>没开通</span><span class="sub">要从另一台电脑送成片过来，到 hifabu.com 申请开通。</span>';
+    if (s?.loggedIn && s.reachable !== false && !s.relayEnabled) return '<span>没开通 <a class="btn" href="https://hifabu.com/account" target="_blank" rel="noopener noreferrer">申请开通</a></span><span class="sub">在打开的页面点「申请开通」，通常一个工作日，开通后这里会自己变。</span>';
     if (receiveBroken()) {
       const why = r?.lastError?.message;
       return `<span>连不上</span>${why ? `<span class="sub">${esc(why.replace(/中转/g, "传片服务"))}</span>` : ""}`;
@@ -884,7 +966,8 @@
         cloudButton("logout", ui.cloudAction ? "正在取消…" : "取消", "btn"));
     }
     if (ui.cloudError?.code === "cloud_credential_unreadable") {
-      return notice("bad", `<b role="alert">${esc(ui.cloudNote || ui.cloudError.message)}</b>`, cloudButton("logout", ui.cloudAction ? "正在退出…" : "退出这台", "btn pri"));
+      return notice("bad", `<b role="alert">${esc(ui.cloudError.message)}</b>${ui.cloudNote ? `<p class="say bad" role="status">${esc(ui.cloudNote)}</p>` : ""}`,
+        cloudButton("relogin", ui.cloudAction ? "正在打开登录页…" : "重新登录 Hifabu", "btn pri"));
     }
     if (ui.cloudNote) {
       return notice("bad", `<b role="alert">${esc(ui.cloudNote)}</b>`, cloudButton(ui.cloudNoteAction ?? "login", "再试一次", "btn pri"));
@@ -915,16 +998,16 @@
     if (!u && !waiting) return pubRow("版本", `<div class="say">读不到版本</div>${ui.updNote ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : ""}`);
     const behind = updateAvailable(u);
     const busy = updateBusy();
-    const state = u?.waiting ? "更新已排上" : busy ? "正在更新…" : behind ? `有新版本 ${esc(u.lastCheck.latestVersion)}` : waiting ? "" : releaseCheck(u) ? "已是最新" : "还没检查过";
+    const state = u?.waiting ? "更新已排上" : busy ? "正在更新…" : behind ? `有新版本 ${esc(u.lastCheck.latestVersion)}`
+      : waiting || latestCheckError(u) ? "" : releaseCheck(u) ? "已是最新" : "还没检查过";
     const status = state ? `<div class="say">${state}</div>` : "";
     const pending = waiting ? `<div class="say">有 ${esc(waiting)} 期新内容要更新后才能收</div>${offlineWhy()}` : "";
     const result = ui.updNote && !busy ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : "";
-    const error = ui.checkError ? `<div class="say bad" role="alert">没查到有没有新版本：${esc(ui.checkError)}</div>` : "";
     const idle = !behind && !busy && !updFailure();
     const side = waiting && !busy ? notesButton() + updateButton()
       : idle ? notesButton() + B("data-updcheck", ui.checking ? "正在检查…" : "检查更新", "btn", ` id="upd-check"${ui.checking ? " disabled" : ""}`) : "";
     const notes = (!behind || waiting) && notesBody() ? `<div class="pub-row"><div class="grow">${notesBody()}</div></div>` : "";
-    return pubRow(u ? `版本 ${esc(versionOf(u))}` : "版本", status + pending + result + error, side) + notes;
+    return pubRow(u ? `版本 ${esc(versionOf(u))}` : "版本", status + pending + result, side) + notes;
   }
 
   function autoRow() {
@@ -947,8 +1030,12 @@
   }
 
   function detailsBlock() {
+    const failedCheck = latestCheckError(ui.update);
+    const check = failedCheck ? `上次检查更新没连上（${esc(whenText(failedCheck.at))}），会自动再试`
+      : ui.checkError ? `没查到有没有新版本：${esc(ui.checkError)}` : "";
     return `<details class="pub-more"${ui.detailsOpen ? " open" : ""}><summary id="pub-details" data-details>详情</summary><dl class="pub-kv">` +
-      `<dt>网络位置</dt><dd>${placeRows()}</dd><dt>接收成片</dt><dd>${relayRows()}</dd><dt>登录的账号</dt><dd>${cloudContent()}</dd>${relayAction()}</dl></details>`;
+      `<dt>网络位置</dt><dd>${placeRows()}</dd><dt>接收成片</dt><dd>${relayRows()}</dd><dt>登录的账号</dt><dd>${cloudContent()}</dd>${relayAction()}` +
+      `${check ? `<dt>检查更新</dt><dd><span class="sub" role="status">${check}</span></dd>` : ""}</dl></details>`;
   }
 
   /** 「这台发布机」分段计入页头的件数：不在线，加上每条等人处理的提示。 */
@@ -991,7 +1078,8 @@
     syncGeoPoll();
     const group = VK.current();
     const devN = deviceTodo();
-    const counts = { accounts: group ? ui.accounts.filter((a) => VK.loginState(a).key !== "ok" || a.identityConflict).length : 0, plan: 0, devices: devN, notify: fsTodo() };
+    const accountTodo = (a) => a.identityConflict || (!neverLoggedIn(a) && !["ok", "unconfirmed"].includes(VK.loginState(a).key));
+    const counts = { accounts: group ? ui.accounts.filter(accountTodo).length : 0, plan: 0, devices: devN, notify: fsTodo() };
     const needs = Object.values(counts).reduce((sum, count) => sum + count, 0);
     const sub = needs ? `有 ${needs} 件事要处理` : group ? "一切正常" : "还没有账号组";
     const tabs = `<div class="seg tabs" role="group" aria-label="系统的哪一部分">${TABS.map(([k, n]) => `<button data-tab="${k}" aria-pressed="${k === ui.tab}">${n}${counts[k] ? ` ${counts[k]}` : ""}</button>`).join("")}</div>`;
@@ -1048,7 +1136,7 @@
     if (s === "missing") {
       const failure = f.bound ? f.failure : null;
       const failed = failure
-        ? noteBox("bad", `<b>卡片发不出去：${esc(failure.reason)}</b><p class="sub" role="alert">${esc(whenText(failure.at))} 那张没送到。到「这台发布机」里点「安装」，也可以在网页的「今天」里确认。</p>`)
+        ? noteBox("bad", `<b>卡片发不出去：${esc(failure.reason)}</b><p class="sub" role="alert">${esc(whenText(failure.at))} 那张没送到。要你确认的现在只出现在网页的「今天」里。</p>`)
         : "";
       const more = f.bound ? "" : menu("更多：不用飞书", `<button type="button" role="menuitem" data-fs="off"${busy}>不用飞书</button>`);
       const primary = f.bound ? B('data-fs="connect"', "恢复飞书", "btn pri", busy) : B('data-fs="connect"', "接飞书", "btn pri", busy);
@@ -1092,7 +1180,7 @@
     const badNote = bad
       ? noteBox("bad",
           `<b>卡片发不出去：${esc(f.failure.reason)}</b><p class="sub" role="alert">${esc(whenText(f.failure.at))} 那张没送到。${networkFailure ? "网络恢复后会自动重发，不用重新接。" : ""}要你确认的现在只出现在网页的「今天」里。</p>`,
-          `${networkFailure ? "" : B('data-fs="connect"', "重新接", "btn", busy)}${B('data-fs="test"', "再发一次试试", "btn pri", busy)}`)
+          `${networkFailure ? "" : B('data-fs="connect"', "重新接", "btn", busy)}${B('data-fs="test"', "再发一张试试", "btn pri", busy)}`)
       : "";
     const notices = note + badNote;
     const more = menu("更多：重新接、不用飞书",
@@ -1227,7 +1315,11 @@
         return;
       }
       if (r.state === "idle" || r.state === "failed") return fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
-      if (cur.step === "qr" || cur.step === "scanned" || cur.step === "qrold") {
+      if (cur.step === "qr" || cur.step === "scanned" || cur.step === "saving" || cur.step === "qrold") {
+        if (r.mode === "qr" && r.state === "pending") {
+          if (cur.step !== "saving" || reconnecting) { ui.login[id] = { step: "saving" }; draw(); }
+          return;
+        }
         if (r.state === "scanned" && cur.step !== "scanned") { ui.login[id] = { step: "scanned" }; draw(); return; }
         if (r.state === "expired") { stopPoll(id); ui.login[id] = { step: "qrold" }; draw(); return; }
         if (r.state === "waiting") {
@@ -1331,7 +1423,7 @@
     }
   }
 
-  async function startLogin(id, method) {
+  async function startLogin(id, method, { componentReady = false } = {}) {
     const a = acc(id);
     if (!a) return;
     if (publisherOffline()) return toast(OFFLINE_SAY);
@@ -1350,7 +1442,14 @@
       return;
     }
     if (OFFICIAL[a.platform]) return connectOfficial(id);
-    if (!platformInfo(a.platform)) return fail(id, `${machineName()}上没有装 ${labelOf(a.platform)} 的组件，账号已登记但没法登录。`);
+    const info = platformInfo(a.platform);
+    if (!componentReady && a.platform === "bilibili" &&
+        (!info || info.ready || (!ui.componentsError && component("biliup")?.installed === false))) {
+      stopPoll(id);
+      ui.login[id] = { step: "component", method };
+      return draw();
+    }
+    if (!info && !componentReady) return fail(id, `这台发布机还没装${labelOf(a.platform)}的登录组件`);
     const how = method ?? (QR_OK(a.platform) ? "qr" : "win");
     if (how === "qr") return startQr(id);
     if (how === "sms") { stopPoll(id); ui.login[id] = { step: "sms1" }; draw(); document.getElementById("sms-phone")?.focus(); return; }
@@ -1400,8 +1499,7 @@
     const say = (t, bad = true) => { ui.addNote = t; ui.addBad = bad; draw(); };
     if (!ui.addPlatform) return say("先选一个平台");
     if (!componentReady && ui.addPlatform === "bilibili") {
-      if (ui.componentsError) return say(ui.componentsError);
-      if (component("biliup")?.installed === false) {
+      if (!ui.componentsError && component("biliup")?.installed === false) {
         if (!name) return say("请填账号名");
         ui.addComponent = true;
         return draw();
@@ -1416,14 +1514,14 @@
       ui.addOpen = false; ui.addName = ""; ui.addBusy = false; ui.addNote = ""; ui.addBad = false;
       await refresh();
       if (r.existed) return toast("这个账号已经在组里了");
-      await startLogin(r.id);
+      await startLogin(r.id, undefined, { componentReady });
     } catch (err) {
       ui.addBusy = false;
       say(/占用|已经在账号组/.test(err.message) ? `${err.message}（可在行尾「⋯」里换号或移除旧账号）` : err.message);
     }
   }
 
-  async function changeComponent(name, operation, flow) {
+  async function changeComponent(name, operation, flow, id) {
     if (ui.componentActions[name]?.busy) return;
     ui.componentActions[name] = { busy: true };
     draw();
@@ -1435,6 +1533,11 @@
     }
     await loadComponents();
     delete ui.componentActions[name];
+    if (flow === "login") {
+      const login = ui.login[id];
+      if (login?.step !== "component") return draw();
+      return startLogin(id, login.method, { componentReady: true });
+    }
     if (flow === "account") {
       ui.addComponent = false;
       return addAccount({ componentReady: true });
@@ -1544,6 +1647,8 @@
       ui.update = await VK.request("/api/update");
     } catch (err) {
       ui.checkError = plainVersion(err.message || "发布机没有返回结果。");
+      ui.update = await VK.request("/api/update").catch(() => ui.update);
+      ui.detailsOpen = true;
     }
     ui.checking = false;
     draw();
@@ -1640,13 +1745,19 @@
       draw();
     } else if ("updcheck" in d) await checkUpdate();
     else if ("receive" in d) await receiveNow();
-    else if ("componentReload" in d) { await loadComponents(); draw(); }
+    else if ("componentReload" in d) {
+      clearTimeout(componentRetryTimer);
+      componentRetryTimer = null;
+      componentRetries = 0;
+      await reloadComponents();
+    }
     else if (d.tab) {
       ui.tab = d.tab;
       ui.menuAcc = null;
       ui.fsMenu = false;
       history.replaceState(history.state, "", `#tab=${ui.tab}`);
       draw();
+      checkStaleAccounts();
     } else if ("fsmenu" in d) {
       e.stopPropagation?.();
       ui.fsMenu = !ui.fsMenu;
@@ -1684,9 +1795,10 @@
     } else if (d.cloudAction) {
       await changeCloud(d.cloudAction);
     } else if (d.component) {
-      await changeComponent(d.component, d.componentOperation || "install", d.componentFlow);
+      await changeComponent(d.component, d.componentOperation || "install", d.componentFlow, d.id);
     } else if (d.componentCancel) {
       if (d.componentCancel === "account") ui.addComponent = false;
+      else if (d.componentCancel === "login") delete ui.login[d.id];
       else ui.fsComponent = false;
       draw();
     } else if (d.switch) {
@@ -1862,6 +1974,7 @@
       ui.updNote = ui.upd ? "" : (savedUpdate?.result ?? "");
       if (ui.upd) watchUpdate();
       draw();
+      checkStaleAccounts();
       void cloudTick();
       const params = new URLSearchParams(location.search);
       const hash = location.hash.slice(1);

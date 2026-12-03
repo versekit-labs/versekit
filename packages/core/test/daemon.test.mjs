@@ -198,11 +198,11 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   const sysInk = [...system.matchAll(/"([^"]{1,12})", "btn pri"/g)].map((m) => m[1]).sort();
   // 通知分段的每个步骤和「登录 Hifabu」各有自己的主按钮。平台登录需要操作时，Hifabu 登录按钮改用描边。
   // 「这台发布机」每条提示一个主按钮（ACC-layout-08）。
-  const publisherInk = ["现在更新", "现在再收一次", "退出这台", "再查一次", "再试一次", "再试一次", "再读一次", "安装", "重新下载"];
-  assert.deepEqual(sysInk, ["保存", "发验证码", "安装并继续", "登录", "接入", "接入账号", "接飞书", "接飞书", "恢复飞书", "扫码接上", "去飞书里开通", "再发一次试试", "登录 Hifabu", ...publisherInk].sort());
+  const publisherInk = ["现在更新", "现在再收一次", "重新登录 Hifabu", "再查一次", "再试一次", "再试一次", "安装", "重新下载"];
+  assert.deepEqual(sysInk, ["保存", "发验证码", "登录", "接入", "接入账号", "接飞书", "接飞书", "恢复飞书", "扫码接上", "去飞书里开通", "再发一张试试", "登录 Hifabu", ...publisherInk].sort());
   assert.match(system, /B\(`data-done="\$\{id\}"`, WINDOW_DONE, "btn pri"/);
   assert.deepEqual(inkOn(system).sort(), ["去飞书里开通", "打开 ${esc(platform)} 授权页"].sort());
-  assert.match(system, /st\.key === "unconfirmed" \? "btn" : "btn pri"/, "ACC-layout-07：要重新登录的主按钮用墨色");
+  assert.match(system, /B\(`data-login="\$\{esc\(a\.id\)\}"`, label, "btn pri"/, "ACC-layout-07：要重新登录的主按钮用墨色");
   assert.doesNotMatch(system, /data-retry=/, "平台稿重试在今天和作品详情");
   // 已发布的行，时间列是发布时间；竖版成片视频框 360px
   assert.match(panel, /isPub && p\.publishedAt != null \? p\.publishedAt : p\.scheduledAt/);
