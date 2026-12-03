@@ -1139,6 +1139,18 @@ export const COMMANDS = [
     card: null,
     audit: "never",
   },
+  {
+    name: "relay.retry",
+    summary: "发布机：用本机已下载的文件再收一次指定投递",
+    permission: "local",
+    remote: false,
+    localOnly: true,
+    args: { id: "string" },
+    http: { method: "POST", path: "/api/relay/deliveries/:id/retry" },
+    cli: { usage: "hifabu relay retry <投递号>" },
+    card: null,
+    audit: "always",
+  },
 ];
 
 export const findCommand = (name) => COMMANDS.find((c) => c.name === name) ?? null;
