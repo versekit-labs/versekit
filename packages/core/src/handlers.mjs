@@ -169,7 +169,7 @@ export function withCheckStatus(account, now = Date.now()) {
     checkStaleAfterMs: CHECK_STALE_AFTER_MS,
     displayState: stale ? "unconfirmed" : account.state,
     displayStateLabel: stale ? "待确认" : null,
-    ...(stale ? { checkHint: "超过 24 小时没有检查登录，在系统页重新检查一次" } : {}),
+    ...(stale ? { checkHint: "超过 24 小时没有检查登录" } : {}),
   };
 }
 

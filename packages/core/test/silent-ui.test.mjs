@@ -12,6 +12,7 @@ const conflict = () => reject("这支成片刚在别处改过", "E_REV_CONFLICT"
 async function openPage(page, routes, hash = "", {
   deferReady = false,
   tkBox,
+  localStorage,
   history = { state: null, replaceState(state) { this.state = state; } },
 } = {}) {
   const requests = [];
@@ -73,7 +74,7 @@ async function openPage(page, routes, hash = "", {
     window, document, history, URLSearchParams, location: { search: "?id=w1", hash, reload() { reloads++; } },
     EventSource: class { constructor(path) { this.path = path; streams.push(this); } },
     CSS: { escape: (value) => value },
-    Date, setInterval, clearInterval, setTimeout, clearTimeout,
+    Date, setInterval, clearInterval, setTimeout, clearTimeout, localStorage,
     MutationObserver: class { constructor(notify) { observers.push(notify); } observe() {} },
     async fetch(path, { method, body }) {
       const args = body ? JSON.parse(body) : undefined;
@@ -103,8 +104,10 @@ async function openPage(page, routes, hash = "", {
       listen({ target: { closest: (selector) => selector === "[data-slot-publish]" ? { dataset: { slotPublish: id } } : null } });
     }
   };
-  const input = (dataset, value) => {
-    for (const listen of documentEvents.input) listen({ target: { dataset, value } });
+  const input = (dataset, value, id) => {
+    const event = { target: { dataset, value, id } };
+    pageEvents.input?.(event);
+    for (const listen of documentEvents.input ?? []) listen(event);
   };
   const domReady = () => documentEvents.DOMContentLoaded.forEach((listener) => listener());
   const frame = async (publishes, commit = "initial", status) => {
@@ -278,6 +281,85 @@ function systemRoutes() {
   };
 }
 
+test("ACC-sysfix-06 进入账号分段后台检查，掉线才提示重登，失败一小时内不重试", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: new Date("2026-12-03T08:00:00Z") });
+  const { routes } = systemRoutes();
+  const old = clock() - 25 * 3600e3;
+  const stale = { state: "ok", displayState: "unconfirmed", lastCheckedAt: old, last_ok_at: old };
+  const rows = [
+    { ...stale, id: "healthy", platform: "xiaohongshu" },
+    { ...stale, id: "expired", platform: "douyin" },
+    { ...stale, id: "network", platform: "shipinhao" },
+    { ...stale, id: "new", platform: "bilibili", lastCheckedAt: null, last_ok_at: null },
+  ];
+  const data = new Map();
+  const localStorage = { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
+  routes["/api/accounts?group=g1"] = () => ({ accounts: rows });
+  routes["/api/platforms"] = () => ({ platforms: rows.map(({ platform }) => ({ platform })) });
+  let finishHealthy;
+  routes["POST /api/accounts/healthy/check"] = async () => {
+    await new Promise((resolve) => { finishHealthy = resolve; });
+    Object.assign(rows[0], { displayState: "ok", lastCheckedAt: clock() });
+    return { state: "ok" };
+  };
+  routes["POST /api/accounts/network/check"] = () => reject("连不上平台", "network");
+  routes["POST /api/accounts/expired/check"] = () => {
+    Object.assign(rows[1], { state: "expired", displayState: "expired", lastCheckedAt: clock() });
+    return reject("登录过期", "auth");
+  };
+  for (const account of rows) routes[`/api/accounts/${account.id}`] = () => ({ account });
+
+  const ui = await openPage("system", routes, "#tab=devices", { localStorage });
+  const checks = (view) => view.requests.filter(({ path }) => path.endsWith("/check"));
+  const row = (id) => ui.main.innerHTML.split('<div class="acc-item').find((part) => part.includes(`data-acc="${id}"`));
+  assert.deepEqual(checks(ui), []);
+  await ui.click({ tab: "accounts" });
+  await settle();
+  assert.doesNotMatch(row("healthy"), /待确认|要重新登录|data-login/);
+  assert.doesNotMatch(row("network"), /待确认|要重新登录|data-login|dot bad/);
+  assert.match(row("new"), /还没登录.*data-login="new">登录/s);
+  assert.match(row("expired"), /要重新登录.*data-login="expired">重新登录/s);
+  assert.match(ui.main.innerHTML, /有 1 件事要处理.*>账号 1</s);
+  finishHealthy();
+  await settle();
+  assert.doesNotMatch(row("healthy"), /待确认|要重新登录|data-login/);
+  assert.equal(checks(ui).length, 3);
+
+  const reload = await openPage("system", routes, "", { localStorage });
+  assert.deepEqual(checks(reload), []);
+  t.mock.timers.tick(3600e3);
+  await settle();
+  const later = await openPage("system", routes, "", { localStorage });
+  assert.deepEqual(checks(later).map(({ path }) => path), ["/api/accounts/network/check"]);
+});
+
+test("ACC-sysfix-09 / 06 手机确认后收起二维码，保存成功后账号无需再处理", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { account, routes } = systemRoutes();
+  Object.assign(account, { state: "ok", displayState: "unconfirmed", lastCheckedAt: null, last_ok_at: null });
+  let confirmed = false;
+  routes["POST /api/accounts/a1/login/qr"] = () => ({ mode: "qr", state: "waiting", qr: "data:image/png;base64,dGVzdA==" });
+  routes["POST /api/accounts/a1/login/status"] = () => {
+    if (!confirmed) return { mode: "qr", state: "pending", note: "已在手机上确认，正在进入创作平台…" };
+    account.last_ok_at = clock();
+    return { mode: "qr", state: "ok", persisted: true };
+  };
+  const ui = await openPage("system", routes, "#pollms=100");
+  assert.match(ui.main.innerHTML, /还没登录/);
+  await ui.click({ login: "a1" });
+  await settle();
+  assert.match(ui.main.innerHTML, /alt="登录二维码".*用小红书 App 扫这个码/s);
+  t.mock.timers.tick(100);
+  await settle();
+  assert.match(ui.main.innerHTML, /已确认，正在保存登录…/);
+  assert.doesNotMatch(ui.main.innerHTML, /登录二维码|用小红书 App 扫这个码/);
+  confirmed = true;
+  t.mock.timers.tick(100);
+  await settle();
+  assert.doesNotMatch(ui.main.innerHTML, /还没登录|待确认|正在保存登录|data-login="a1"/);
+  assert.equal(ui.requests.some(({ path }) => path === "/api/accounts/a1/check"), false);
+});
+
 // ── ACC-layout-08：系统 · 这台发布机 ─────────────────────────────────────
 const FORBIDDEN = /线路类型|机房|家庭或办公室线路|位置库|拉取|提交号|组件|biliup|lark-cli|\+aaaaaaa|\+bbbbbbb/;
 /** 看得见的字：属性里的内部名字不算。 */
@@ -306,6 +388,107 @@ function publisherRoutes() {
 }
 const noticesOf = (html) => html.split('<div class="panel pub">')[0].split('class="note pub-note').slice(1);
 const buttonsOf = (html) => [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+
+test("ACC-sysfix-10 ［协调器更正］去我的 Hifabu 申请传片，开通后自动更新", async (t) => {
+  const { state, open } = publisherRoutes();
+  state.cloud.relayEnabled = false;
+  const ui = await open(t);
+  assert.match(ui.main.innerHTML, /href="https:\/\/hifabu\.com\/account"[^>]*>申请开通<\/a>/);
+  assert.match(ui.main.innerHTML, /在打开的页面点「申请开通」，通常一个工作日，开通后这里会自己变/);
+  assert.equal(ui.requests.some(({ method }) => method === "POST"), false);
+  state.cloud.relayEnabled = true;
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.doesNotMatch(ui.main.innerHTML, /申请开通/);
+  assert.match(ui.main.innerHTML, /正常 · 上次收到/);
+});
+
+test("ACC-sysfix-10 登录资料读不到时一个按钮依次退出和登录", async (t) => {
+  const { routes, open } = publisherRoutes();
+  routes["/api/cloud/status"] = () => reject("这台电脑上的 Hifabu 登录资料读不到了，重新登录一次就好", "cloud_credential_unreadable");
+  routes["POST /api/cloud/logout"] = () => ({ state: "logged_out", loggedIn: false });
+  routes["POST /api/cloud/login"] = () => ({ state: "waiting", url: "http://127.0.0.1/allow", code: "9812" });
+  const ui = await open(t);
+  assert.match(ui.main.innerHTML, /这台电脑上的 Hifabu 登录资料读不到了，重新登录一次就好/);
+  assert.match(ui.main.innerHTML, /data-cloud-action="relogin"[^>]*>重新登录 Hifabu<\/button>/);
+  assert.doesNotMatch(ui.main.innerHTML, /退出这台|data-cloud-action="login"/);
+  await ui.click({ cloudAction: "relogin" });
+  assert.deepEqual(ui.requests.filter(({ method }) => method === "POST").map(({ path }) => path), ["/api/cloud/logout", "/api/cloud/login"]);
+  assert.match(ui.main.innerHTML, /核对码 <strong class="mono">9812<\/strong>/);
+});
+
+test("ACC-sysfix-11 最近一次检查更新失败只在详情显示时间，后续成功恢复最新", async (t) => {
+  const { routes, state, open } = publisherRoutes();
+  state.update.lastCheckAt -= 3600e3;
+  state.update.lastCheckError = { at: clock() - 60e3, message: "连不上" };
+  const ui = await open(t);
+  let [summary, details] = ui.main.innerHTML.split('<details class="pub-more"');
+  assert.doesNotMatch(summary, /已是最新|上次检查更新没连上/);
+  assert.match(details, /^><summary.*上次检查更新没连上（[^）]+），会自动再试/s);
+  await ui.click({ details: "" });
+  assert.match(ui.main.innerHTML, /<details class="pub-more" open>/);
+  routes["POST /api/update"] = () => { state.update.lastCheckAt = clock(); return {}; };
+  await ui.click({ updcheck: "" });
+  [summary, details] = ui.main.innerHTML.split('<details class="pub-more"');
+  assert.match(summary, /已是最新/);
+  assert.doesNotMatch(details, /上次检查更新没连上/);
+});
+
+test("ACC-sysfix-12 组件清单按 1、2、4 秒自动重读，仍失败可原位再读", async (t) => {
+  const { routes, open } = publisherRoutes();
+  let readable = false;
+  routes["/api/components"] = () => readable ? { components: [] } : reject("暂时读不到");
+  const ui = await open(t);
+  const reads = () => ui.requests.filter(({ path }) => path === "/api/components").length;
+  assert.equal(reads(), 1);
+  assert.match(ui.main.innerHTML, /data-component-reload[^>]*>再读一次/);
+  for (const [delay, count] of [[1000, 2], [2000, 3], [4000, 4]]) {
+    t.mock.timers.tick(delay - 1);
+    await settle();
+    assert.equal(reads(), count - 1);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(reads(), count);
+  }
+  t.mock.timers.tick(8000);
+  await settle();
+  assert.equal(reads(), 4);
+  assert.doesNotMatch(ui.main.innerHTML, /刷新页面|正在重读/);
+  readable = true;
+  await ui.click({ componentReload: "" });
+  assert.equal(reads(), 5);
+  assert.doesNotMatch(ui.main.innerHTML, /查不到发布机装得全不全/);
+});
+
+test("ACC-sysfix-12 组件清单读失败也能接入 B 站，安装后继续登录", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { routes } = systemRoutes();
+  const account = { id: "b1", platform: "bilibili", display_name: "演示号", state: "ok", displayState: "unconfirmed", last_ok_at: null };
+  let added = false;
+  let installed = false;
+  routes["/api/platforms"] = () => ({ platforms: [{ platform: "bilibili", ready: installed ? null : "B 站投稿组件未安装" }] });
+  routes["/api/components"] = () => installed ? { components: [{ name: "biliup", installed: true }] } : reject("暂时读不到");
+  routes["/api/accounts?group=g1"] = () => ({ accounts: added ? [account] : [] });
+  routes["POST /api/accounts"] = ({ name }) => {
+    assert.equal(name, "演示号");
+    added = true;
+    return { id: account.id };
+  };
+  routes["POST /api/components/biliup/install"] = () => { installed = true; return { installed }; };
+  routes["POST /api/accounts/b1/login/open"] = () => ({ mode: "browser-qrcode" });
+  const ui = await openPage("system", routes);
+  await ui.click({ addopen: "" });
+  assert.match(ui.main.innerHTML, /data-component-reload[^>]*>再读一次/);
+  ui.input({}, "演示号", "add-name");
+  await ui.click({ add: "" });
+  await settle();
+  assert.match(ui.main.innerHTML, /这台发布机还没装B站的登录组件.*>现在装上<\/button>/s);
+  assert.doesNotMatch(ui.main.innerHTML, /账号已登记但没法登录/);
+  await ui.click({ component: "biliup", componentFlow: "login", id: "b1" });
+  assert.deepEqual(ui.requests.filter(({ method }) => method === "POST").map(({ path }) => path),
+    ["/api/accounts", "/api/components/biliup/install", "/api/accounts/b1/login/open"]);
+  assert.match(ui.main.innerHTML, /用 B 站 App 扫码并确认/);
+});
 
 test("ACC-layout-08 平时只有三行和收起的「详情」，页面上没有内部信息", async (t) => {
   const { open } = publisherRoutes();
