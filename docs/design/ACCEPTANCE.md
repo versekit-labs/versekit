@@ -338,6 +338,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-ytapp-04] 未验证提示：配置开关 `youtube.builtin_unverified`（默认开）开着时，用内置凭证授权的登录框里写「Google 还在审核 Hifabu，授权页会先提示未验证，点「高级」再点「继续前往 Hifabu」就行。」；关掉后不出现；只对内置凭证生效。有测试。设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next a5654ba）。
 - [ACC-ytapp-05] YouTube 额度：用内置凭证时撞上 `quotaExceeded`，人话写「YouTube 今天给 Hifabu 的上传额度用完了，这条明天 <时间> 后自动接着发，不用你做什么」；用户自己的项目保持现有说法。到太平洋时间次日零点后这几条自动重新排上，不需要人点重试。先核实现在到点后是否已自动重排，PR 里写明核实结果；不是的话按这一条改。测试：模拟撞额度后过了重置时间，稿子回到队列并被领走。设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next a5654ba）。
 - [ACC-ytapp-06] 官网 YouTube 条款（site/ 以 origin/main 为底，中英文都改）：隐私政策在已有的 Google API Limited Use 声明旁补一段 YouTube：Hifabu 通过 YouTube API 服务上传视频、设置封面字幕和播放列表、读取视频的公开数字；授权令牌只存在用户自己的电脑上，hifabu.com 收不到；可以在 `https://myaccount.google.com/permissions` 撤销；附 YouTube 服务条款 `https://www.youtube.com/t/terms` 和 Google 隐私政策 `https://policies.google.com/privacy` 的链接。服务条款里加一句：使用 YouTube 功能即同意 YouTube 服务条款。设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next a5654ba）。
+- [ACC-ytapp-07] 用内置凭证时，从「接入账号」加 YouTube，加完当场开始授权，和别的平台「接入后当场登录」一致：这一行直接展开登录框，主按钮是「打开 YouTube 授权页」（ACC-sysfix-04：由人点的链接，不自动弹窗），未验证提示开着时同时显示那句说明（ACC-ytapp-04）。不再加完后停在一行没登录的账号上、要人再找「授权 YouTube」。面板上「接入后当场登录」这句不改。去掉系统页 `addAccount` 里对内置 YouTube 的提前返回，走和其他官方接口一样的 `startLogin`。测试：内置凭证下加一个 YouTube 账号，加完这一行有「打开 YouTube 授权页」；授权完成后这一行变成已接好。设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next 72b7d06）。
 
 ### 抖音（`packages/adapter-douyin`，第一版只存草稿，2026-11-21）
 
