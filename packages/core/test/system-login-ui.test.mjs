@@ -34,7 +34,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
   const group = store.addGroup({ name: "出海合规" });
   store.useGroup(group.id);
   const db = core.open();
-  const add = (id, platform, handle, state) => db.prepare("INSERT INTO account (id, platform, handle, state, created_at, group_id, last_checked_at) VALUES (?,?,?,?,?,?,?)").run(id, platform, handle, state, 1, group.id, Date.now() - 3600e3);
+  const add = (id, platform, handle, state) => db.prepare("INSERT INTO account (id, platform, handle, state, created_at, group_id, last_checked_at, last_ok_at) VALUES (?,?,?,?,?,?,?,?)").run(id, platform, handle, state, 1, group.id, Date.now() - 3600e3, Date.now() - 3600e3);
   add("a_xhs", "xiaohongshu", "@出海合规", "expired");
   add("a_dy", "douyin", "@出海合规", "expired");
   add("a_bili", "bilibili", "@出海合规", "ok");

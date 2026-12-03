@@ -284,7 +284,9 @@
 
   /** 只数确实要重新登录的号：登录过期、快过期，或登到了别的号。超过一天没检查（待确认）、没连上、被平台限制都不算。 */
   function needsRelogin(a) {
-    return Boolean(a.identityConflict) || ["expiring", "expired"].includes(a.displayState ?? a.state);
+    const state = a.displayState ?? a.state;
+    const expired = state === "expired" && (a.last_ok_at !== null || Boolean(a.credential_ref));
+    return Boolean(a.identityConflict) || state === "expiring" || expired;
   }
 
   /** 侧栏底部常驻一行灰色小字：城市和 IP（ACC-layout-09，所有者 12-02 定）。 */
