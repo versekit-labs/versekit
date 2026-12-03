@@ -347,7 +347,8 @@ test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉
     const configDir = join(home, name, ".config", "versekit");
     const configFile = join(configDir, "config.json");
     const config = JSON.parse(readFileSync(configFile, "utf8"));
-    config.relay = { url: relayUrl, default_group: "测试账号组", interval_minutes: 0.003,
+    // 首轮仍由 serve 的启动延迟触发，下一轮须排在测试超时之后，避免与手动拉取撞轮。
+    config.relay = { url: relayUrl, default_group: "测试账号组", interval_minutes: 5,
       [role === "maker" ? "push_token" : "pull_token"]: role === "maker" ? "legacy-push" : "legacy-pull" };
     writeFileSync(configFile, JSON.stringify(config));
     const credentials = join(configDir, "credentials", "hifabu-machine.json");
@@ -381,7 +382,7 @@ test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉
   assert.match(waiting.reason, /没有账号组「测试账号组」/);
   const status = await until(async () => {
     const state = await cli("e", "relay", "status");
-    return state.lastPullAt && state;
+    return state.lastPullAt && !state.pulling && state;
   });
   assert.equal(status.url, relayUrl);
   assert.equal(status.configured, true);
@@ -390,5 +391,5 @@ test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉
   assert.notEqual(JSON.parse(readFileSync(executor.credentials)).machineToken, executor.linked.machineToken);
   const { ingested, failed: failures, pending, waiting: stillWaiting } = await cli("e", "relay", "pull");
   assert.deepEqual({ ingested, failures, pending }, { ingested: [], failures: [], pending: [] });
-  assert.deepEqual(stillWaiting.map((delivery) => delivery.id), [id]);
+  assert.deepEqual(stillWaiting?.map((delivery) => delivery.id), [id], "独立的手动拉取应返回等待设置的投递");
 });
