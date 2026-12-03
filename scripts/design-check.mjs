@@ -253,13 +253,20 @@ async function runtimeChecks() {
           expression: `(() => {
             const vw = ${width};
             const out = { docW: document.documentElement.scrollWidth, small: [], hiddenShown: [], overflow: [] };
-            const checkWidth = ${Boolean(URL_ARG)};
-            document.querySelectorAll('button,a,select,input,textarea,[role="switch"]').forEach(e => {
-              if (e.tagName === 'INPUT' && (e.type === 'checkbox' || e.type === 'radio')) return;
+            document.querySelectorAll('button,a[href],[role="button"],[role="switch"],select,input,textarea').forEach(e => {
               const b = e.getBoundingClientRect();
-              if (b.height > 0 && b.width > 0 && (b.height < 32 || (checkWidth && b.width < 32))) {
-                out.small.push((e.className || e.tagName) + ' ' + Math.round(b.width) + 'x' + Math.round(b.height));
-              }
+              if (b.width <= 0 || b.height <= 0 || (b.width >= 32 && b.height >= 32)) return;
+
+              const style = getComputedStyle(e);
+              if (style.visibility !== 'visible') return;
+              // 行内文字链接随正文排版；独立链接和按钮仍要达到触控尺寸。
+              if (e.matches('a[href]:not([role="button"])') && style.display === 'inline' &&
+                  e.parentElement?.matches('p,li') && [...e.parentElement.childNodes].some(node =>
+                    node.nodeType === Node.TEXT_NODE && node.textContent.trim())) return;
+
+              const selector = e.id ? '#' + CSS.escape(e.id) :
+                e.localName + [...e.classList].map(name => '.' + CSS.escape(name)).join('');
+              out.small.push(selector + ' ' + b.width + '×' + b.height + 'px');
             });
             document.querySelectorAll('[hidden]').forEach(e => {
               if (getComputedStyle(e).display !== 'none') {
@@ -282,7 +289,7 @@ async function runtimeChecks() {
         const v = JSON.parse(r.result.result.value);
         const tag = `${page} @${width}${st.name === 'default' ? '' : ' · ' + st.name}`;
         if (v.docW > width + 1) add('h-overflow', `${tag} 横向溢出（docW=${v.docW}）`);
-        if (v.small.length) add('tap-target', `${tag} 触控过小：${[...new Set(v.small)].slice(0,3).join(', ')}`);
+        if (v.small.length) add('tap-target', `${tag} 触控过小：${[...new Set(v.small)].join(', ')}`);
         if (v.hiddenShown.length) add('hidden-shown', `${tag} hidden 元素仍然可见：${v.hiddenShown.slice(0,3).join(', ')}`);
         if (v.overflow.length) add('text-overflow', `${tag} 文字被截断：${v.overflow.slice(0,3).join(', ')}`);
         reportConsoleErrors(tag);
