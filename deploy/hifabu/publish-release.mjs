@@ -87,6 +87,7 @@ const runtimeFiles = [
   /^scripts\/demo-seed\.mjs$/,            // hifabu demo seed 的按需入口。
   /^(?:LICENSE|THIRD_PARTY_NOTICES\.md)$/,  // 随程序分发的许可声明。
 ];
+const builtinYouTubeAppPath = "packages/adapter-youtube/src/builtin-app.json";
 
 // USTAR headers preserve Git's executable bit and use fixed metadata on every host.
 function tarHeader(path, mode, size) {
@@ -120,6 +121,7 @@ function appArchive({ version, commit }) {
   for (const entry of entries) {
     const tab = entry.indexOf("\t");
     const path = entry.slice(tab + 1);
+    if (path === builtinYouTubeAppPath) fail("release_archive", "YouTube 内置应用凭证不能放在 Git tag 中。");
     if (!runtimeFiles.some((pattern) => pattern.test(path))) continue;
     const [mode, type, oid] = entry.slice(0, tab).split(" ");
     if (type !== "blob" || !["100644", "100755"].includes(mode) || path.includes("\ufffd") || /[\x00-\x1f\\]/.test(path)) {
@@ -145,6 +147,17 @@ function appArchive({ version, commit }) {
     chunks.push(tarHeader(`hifabu-app-${version}/${path}`, mode === "100755" ? 0o755 : 0o644, size));
     chunks.push(blobs.subarray(offset, offset + size), Buffer.alloc((512 - size % 512) % 512));
     offset += size + 1;
+  }
+  const clientId = process.env.HIFABU_YOUTUBE_CLIENT_ID;
+  const clientSecret = process.env.HIFABU_YOUTUBE_CLIENT_SECRET;
+  if (clientId || clientSecret) {
+    if (!clientId || !clientSecret || /\s/.test(clientId) || /\s/.test(clientSecret)) {
+      fail("release_input", "HIFABU_YOUTUBE_CLIENT_ID 与 HIFABU_YOUTUBE_CLIENT_SECRET 必须同时提供，且不能包含空白。");
+    }
+    // 直接生成 tar 条目，发版工作区和清单里都不落凭证。
+    const contents = Buffer.from(json({ clientId, clientSecret }));
+    chunks.push(tarHeader(`hifabu-app-${version}/${builtinYouTubeAppPath}`, 0o644, contents.length));
+    chunks.push(contents, Buffer.alloc((512 - contents.length % 512) % 512));
   }
   chunks.push(Buffer.alloc(1024));
   const archive = gzipSync(Buffer.concat(chunks), { level: 9 });

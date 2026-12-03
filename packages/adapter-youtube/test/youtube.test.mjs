@@ -3,10 +3,12 @@
 // 全程只连 127.0.0.1 的 mock，不连 googleapis.com / accounts.google.com，不用真实 OAuth 客户端。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdtempSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-yt-"));
@@ -27,7 +29,7 @@ const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.m
 const { startMock, ALL_SCOPES } = await import("./mock-youtube.mjs");
 const adapterModule = await import("../src/index.mjs");
 const quota = await import("../src/quota.mjs");
-const { credentialPath } = await import("../src/settings.mjs");
+const { clientCredentials, credentialPath } = await import("../src/settings.mjs");
 const { mp4Info, shortsVerdict } = await import("../src/mp4.mjs");
 const { findCommand } = await import("../../core/src/commands.mjs");
 
@@ -74,6 +76,33 @@ const reset = (patch = {}) => {
 const calls = (path, method = null) => mock.state.requests.filter((r) => r.path === path && (!method || r.method === method));
 const inserts = () => calls("/upload/youtube/v3/videos").length;
 
+function mockBuiltinApp(t, readCredentials) {
+  const builtinPath = pathToFileURL(join(ROOT, "src/builtin-app.json")).href;
+  const read = fs.readFileSync;
+  const mockRead = t.mock.method(fs, "readFileSync", (path, ...args) => {
+    if (path?.href !== builtinPath) return read(path, ...args);
+    const credentials = readCredentials();
+    if (!credentials) throw Object.assign(new Error("mock missing builtin file"), { code: "ENOENT" });
+    return JSON.stringify(credentials);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mockRead.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+function removeClientEnv(t) {
+  for (const name of ["YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET"]) {
+    const value = process.env[name];
+    delete process.env[name];
+    t.after(() => {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    });
+  }
+}
+
 const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(v >>> 0); return b; };
 const box = (type, ...parts) => { const body = Buffer.concat(parts); return Buffer.concat([u32(8 + body.length), Buffer.from(type), body]); };
 /** 最小的 mp4：ftyp + moov{mvhd, trak{tkhd}}，时长与画面宽高可指定；尾部补到 size 字节（内容是伪随机，好对哈希）。 */
@@ -91,11 +120,12 @@ function fakeMp4(seconds, { size = 600 * 1024, width = 1920, height = 1080, rota
 const sha = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
 
 /** 授权一个新账号：走真实的 account.connect 两段式流程。 */
-async function connectedAccount(handle = null) {
+async function connectedAccount(handle = null, expectedScopes = null) {
   const group = store.addGroup({ name: `组 ${++n}` });
   const { id } = store.addAccount({ platform: "youtube", handle: handle ?? `@yt${n}`, displayName: `号${n}`, groupId: group.id });
   const first = await coreHandlers["account.connect"]({ accountId: id });
   assert.equal(first.state, "waiting");
+  if (expectedScopes) assert.deepEqual(new URL(first.url).searchParams.get("scope").split(" "), expectedScopes);
   await mock.approve(first.url, { code: `code_${n}` });
   const done = await coreHandlers["account.connect"]({ accountId: id, timeoutMs: 5000 });
   assert.equal(done.state, "connected");
@@ -213,8 +243,7 @@ test("授权：回调在 127.0.0.1 临时端口的 /callback/youtube/，链接�
   assert.equal(url.searchParams.get("access_type"), "offline");
   assert.ok(url.searchParams.get("state"));
   const scopes = url.searchParams.get("scope").split(" ");
-  assert.ok(scopes.includes("https://www.googleapis.com/auth/youtube.upload"));
-  assert.ok(scopes.includes("https://www.googleapis.com/auth/yt-analytics.readonly"));
+  assert.deepEqual(scopes, ALL_SCOPES);
   const redirect = new URL(url.searchParams.get("redirect_uri"));
   assert.equal(redirect.hostname, "127.0.0.1");
   assert.equal(redirect.pathname, "/callback/youtube/");
@@ -316,30 +345,44 @@ test("没授权过的账号：check 报需要重新登录，不联网；探测�
   assert.equal(acct(accountId).state, "expired");
 });
 
-test("应用凭证：只从环境变量或本机配置读；ready() 说清楚；platform.list / account.credentials 不返回 secret，保存只留不含凭证的事件", () => {
-  const saved = { id: process.env.YOUTUBE_CLIENT_ID, s: process.env.YOUTUBE_CLIENT_SECRET };
-  delete process.env.YOUTUBE_CLIENT_ID;
+test("ACC-ytapp-01 应用凭证优先级为 env、config、builtin，状态和事件不返回 secret", (t) => {
+  removeClientEnv(t);
+  let builtin;
+  mockBuiltinApp(t, () => builtin);
+  t.after(() => writeFileSync(core.paths().configFile, "{}"));
+  const status = () => coreHandlers["platform.list"]().platforms.find((p) => p.platform === "youtube").credentials;
+  assert.match(adapterModule.default.ready(), /应用凭证/);
+  assert.deepEqual(status(), { configured: false, clientKey: null, hasSecret: false, source: null });
+
+  builtin = { clientId: "builtin-test-id", clientSecret: "builtin-test-secret" };
+  assert.deepEqual(clientCredentials(), builtin);
+  assert.deepEqual(status(), { configured: true, clientKey: builtin.clientId, hasSecret: true, source: "builtin" });
+  assert.equal(adapterModule.default.ready(), null);
+
+  const config = { clientId: "my-id.apps.example", clientSecret: "SECRET-VALUE-XYZ" };
+  assert.equal(findCommand("account.credentials").audit, "never", "凭证命令不进审计");
+  const out = coreHandlers["account.credentials"]({ platform: "youtube", clientKey: config.clientId, clientSecret: config.clientSecret });
+  assert.deepEqual(clientCredentials(), config);
+  const expected = { configured: true, clientKey: config.clientId, hasSecret: true, source: "config" };
+  assert.deepEqual(out, { platform: "youtube", ...expected });
+  assert.deepEqual(status(), expected);
+  const evs = db().prepare("SELECT payload_json FROM event WHERE type='account.credentials_saved'").all();
+  assert.ok(evs.length >= 1 && evs.every((e) => !e.payload_json.includes(config.clientSecret)));
+  assert.throws(() => coreHandlers["account.credentials"]({ platform: "youtube", clientKey: "a b", clientSecret: "s" }), /空格/);
+
+  process.env.YOUTUBE_CLIENT_ID = mock.state.clientId;
+  process.env.YOUTUBE_CLIENT_SECRET = mock.state.clientSecret;
+  assert.deepEqual(clientCredentials(), { clientId: mock.state.clientId, clientSecret: mock.state.clientSecret });
+  assert.deepEqual(status(), { configured: true, clientKey: mock.state.clientId, hasSecret: true, source: "env" });
+
   delete process.env.YOUTUBE_CLIENT_SECRET;
-  try {
-    assert.match(adapterModule.default.ready(), /应用凭证/);
-    const before = coreHandlers["platform.list"]().platforms.find((p) => p.platform === "youtube");
-    assert.equal(before.credentials.configured, false);
-    const cmd = findCommand("account.credentials");
-    assert.equal(cmd.audit, "never", "凭证命令不进审计");
-    const out = coreHandlers["account.credentials"]({ platform: "youtube", clientKey: "my-id.apps.example", clientSecret: "SECRET-VALUE-XYZ" });
-    assert.equal(out.configured, true);
-    assert.equal(out.clientKey, "my-id.apps.example");
-    assert.ok(!JSON.stringify(out).includes("SECRET-VALUE-XYZ"));
-    assert.equal(adapterModule.default.ready(), null);
-    assert.ok(!JSON.stringify(coreHandlers["platform.list"]()).includes("SECRET-VALUE-XYZ"));
-    const evs = db().prepare("SELECT payload_json FROM event WHERE type='account.credentials_saved'").all();
-    assert.ok(evs.length >= 1 && evs.every((e) => !e.payload_json.includes("SECRET-VALUE-XYZ")));
-    assert.throws(() => coreHandlers["account.credentials"]({ platform: "youtube", clientKey: "a b", clientSecret: "s" }), /空格/);
-    writeFileSync(core.paths().configFile, "{}");
-  } finally {
-    process.env.YOUTUBE_CLIENT_ID = saved.id;
-    process.env.YOUTUBE_CLIENT_SECRET = saved.s;
-  }
+  assert.deepEqual(clientCredentials(), { clientId: mock.state.clientId, clientSecret: config.clientSecret });
+  writeFileSync(core.paths().configFile, "{}");
+  assert.deepEqual(clientCredentials(), builtin, "用户只给了 id 时，安装包提供完整的一对");
+  assert.equal(status().source, "builtin");
+  builtin = undefined;
+  assert.deepEqual(clientCredentials(), { clientId: mock.state.clientId, clientSecret: null });
+  assert.deepEqual(status(), { configured: false, clientKey: mock.state.clientId, hasSecret: false, source: "env" });
 });
 
 // ------------------------------------------------------------------ ACC-youtube-03：发布
@@ -760,17 +803,21 @@ test("collect：videos.list(statistics) 回填播放、点赞、评论；授权�
   assert.equal(calls("/youtube/v3/videos", "GET").at(-1).query.part, "statistics");
 });
 
-test("collect：授权里没有 Analytics 权限、或 Analytics 接口出错时不报错，只是没有观看时长", async () => {
-  reset({ scope: ALL_SCOPES.slice(0, 2).join(" ") });
-  const a = await connectedAccount();
+test("ACC-ytapp-03 内置应用只请求两项权限，播放、点赞、评论照常采集", async (t) => {
+  removeClientEnv(t);
+  mockBuiltinApp(t, () => ({ clientId: mock.state.clientId, clientSecret: mock.state.clientSecret }));
+  const scopes = ALL_SCOPES.slice(0, 2);
+  reset({ scope: scopes.join(" ") });
+  const a = await connectedAccount(null, scopes);
   const id = plan(a);
   await drain();
   const res = await adapterModule.default.collect({ publishId: id });
   assert.equal(res.status, "ok");
-  assert.equal(res.metrics.play, 1234);
-  assert.ok(!("watch_minutes" in res.metrics));
+  assert.deepEqual(res.metrics, { play: 1234, like: 56, comment: 7, fav: 0 });
   assert.equal(calls("/v2/reports").length, 0, "没有权限就不请求");
+});
 
+test("collect：Analytics 接口出错时保留已采集的数据", async () => {
   reset({ analyticsFails: true });
   const b = await connectedAccount();
   const id2 = plan(b);
