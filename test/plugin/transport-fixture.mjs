@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
 import { cloudRoute } from "../../packages/cloud/src/transport.mjs";
+import { closeLoopback, listenLoopback } from "./offline-case.mjs";
 
 const exec = promisify(execFile);
 const refreshPath = cloudRoute("device.refresh", {}).path;
@@ -20,7 +20,9 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-export async function localFixture(directory, { maker, interactive = false, dataDir = join(directory, "maker") } = {}) {
+export async function localFixture(directory, {
+  maker, interactive = false, dataDir = join(directory, "maker"), runCommand = exec, listen = (server) => listenLoopback(server),
+} = {}) {
   const lock = join(dataDir, "uploader.lock");
   const blobs = new Map();
   const deliveries = new Map();
@@ -98,8 +100,7 @@ export async function localFixture(directory, { maker, interactive = false, data
       if (!req.destroyed) send(res, 500, { message: err.message });
     }
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  await listen(server, "loopback transport");
   const origin = `http://127.0.0.1:${server.address().port}`;
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   writeFileSync(credentialPath, JSON.stringify({ origin, refreshToken, checkedAt: Date.now(),
@@ -131,11 +132,10 @@ esac
       };
     },
     async run(...words) {
-      return JSON.parse((await exec(maker, [...args, ...words], { timeout: 15_000 })).stdout);
+      return JSON.parse((await runCommand(maker, [...args, ...words], { timeout: 15_000 })).stdout);
     },
     close() {
-      server.closeAllConnections();
-      return new Promise((resolve) => server.close(resolve));
+      return closeLoopback(server);
     },
   };
   return fixture;

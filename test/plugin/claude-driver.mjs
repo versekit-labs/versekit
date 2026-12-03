@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
+import { closeLoopback, listenLoopback } from "./offline-case.mjs";
 
 export const quietClaude = {
   DISABLE_AUTOUPDATER: "1",
@@ -19,7 +20,7 @@ export function isolatedClaudeEnv(base, home, config, origin) {
     ANTHROPIC_API_KEY: "offline-fixture", NO_PROXY: "127.0.0.1,localhost" };
 }
 
-export async function scriptedModel() {
+export async function scriptedModel({ listen = (server) => listenLoopback(server) } = {}) {
   const fixture = { calls: 0, steps: [], failure: null };
   const server = createServer(async (req, res) => {
     if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) {
@@ -60,20 +61,21 @@ export async function scriptedModel() {
       res.writeHead(400, { "content-type": "application/json" }).end('{"type":"error","error":{"type":"invalid_request_error","message":"fixture assertion failed"}}');
     }
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  await listen(server, "scripted model");
   return Object.assign(fixture, {
     origin: "http://127.0.0.1:" + server.address().port,
-    close: () => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); },
+    close: () => closeLoopback(server),
   });
 }
 
-export async function claudeConversation({ cwd, env, args, prompt, permission, answer = () => null, observe = () => {} }) {
-  const child = spawn("claude", [
+export async function claudeConversation({ cwd, env, args, prompt, permission, answer = () => null, observe = () => {}, start = spawn }) {
+  const child = start("claude", [
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     "--permission-prompt-tool", "stdio", "--permission-mode", "manual", "--no-session-persistence", ...args,
   ], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-  const exit = once(child, "exit");
+  const exit = once(child, "close");
+  // The stream reader can fail before awaiting the exit status.
+  exit.catch(() => {});
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -83,10 +85,11 @@ export async function claudeConversation({ cwd, env, args, prompt, permission, a
   const prompts = [];
   const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
   const user = (content) => send({ type: "user", message: { role: "user", content } });
-  send({ type: "control_request", request_id: "init", request: { subtype: "initialize" } });
-  user(prompt);
+  const lines = createInterface({ input: child.stdout });
   try {
-    for await (const line of createInterface({ input: child.stdout })) {
+    send({ type: "control_request", request_id: "init", request: { subtype: "initialize" } });
+    user(prompt);
+    for await (const line of lines) {
       const item = JSON.parse(line);
       observe(item);
       if (item.type === "assistant") {
@@ -112,6 +115,7 @@ export async function claudeConversation({ cwd, env, args, prompt, permission, a
     assert.ok(turns.length, stderr || "No result from Claude");
     return { turns, tools, prompts, calls: calls.size };
   } finally {
-    if (child.exitCode === null) child.kill("SIGKILL");
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   }
 }
