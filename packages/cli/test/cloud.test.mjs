@@ -373,20 +373,22 @@ test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉
   assert.notEqual(JSON.parse(readFileSync(maker.credentials)).machineToken, maker.linked.machineToken);
 
   await serve("e", ["serve", "--offline", "--port", "0"], "守护进程已启动");
-  // 此处故意未建组，验证发布机确实下载并回报了入库错误。
-  const failed = await until(async () => {
+  // 此处故意未建组，验证发布机确实下载并回报在等本机设置。
+  const waiting = await until(async () => {
     const row = await cli("m", "delivery", "show", id);
-    return row.state === "failed" && row;
+    return row.state === "waiting_for_publisher_setup" && row;
   });
-  assert.match(failed.reason, /没有账号组「测试账号组」/);
+  assert.match(waiting.reason, /没有账号组「测试账号组」/);
   const status = await until(async () => {
     const state = await cli("e", "relay", "status");
     return state.lastPullAt && state;
   });
   assert.equal(status.url, relayUrl);
   assert.equal(status.configured, true);
-  assert.equal(status.failures[0].id, id);
+  assert.equal(status.waiting[0].id, id);
+  assert.deepEqual(status.failures, []);
   assert.notEqual(JSON.parse(readFileSync(executor.credentials)).machineToken, executor.linked.machineToken);
-  const { ingested, failed: failures, pending } = await cli("e", "relay", "pull");
+  const { ingested, failed: failures, pending, waiting: stillWaiting } = await cli("e", "relay", "pull");
   assert.deepEqual({ ingested, failures, pending }, { ingested: [], failures: [], pending: [] });
+  assert.deepEqual(stillWaiting.map((delivery) => delivery.id), [id]);
 });

@@ -28,7 +28,7 @@ const { setLoginRecording } = await import("../src/adapters.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { updateConfig, readConfig } = await import("../src/config.mjs");
-const { createRelayServer, getDeliveryStatus, getGroupSnapshot, listDeliveries, ping, pushDelivery } = await import("../../relay/src/index.mjs");
+const { createRelayServer, getDeliveryStatus, getGroupSnapshot, listDeliveries, ping, pushBlob, pushDelivery } = await import("../../relay/src/index.mjs");
 const { deliveryFiles } = await import("../../relay/src/delivery-v1.mjs");
 const { applyPublishResult, publishInputFor, resolvePublishAsset, resolvePublishCopy } = await import("../src/publish-flow.mjs");
 const { deliverPending, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
@@ -103,7 +103,7 @@ after(async () => {
 const works = (home) => { as(home); return store.listWorks(); };
 
 test("ACC-relay-02 / ACC-deliver-02 work.push / relay.* / delivery.* 都在命令表里", () => {
-  for (const name of ["work.push", "relay.status", "relay.connect", "relay.pull", "delivery.list", "delivery.show"]) assert.ok(findCommand(name), name);
+  for (const name of ["work.push", "relay.status", "relay.connect", "relay.pull", "relay.retry", "delivery.list", "delivery.show"]) assert.ok(findCommand(name), name);
   assert.equal(findCommand("work.push").http.method, "POST");
 });
 
@@ -297,53 +297,131 @@ test("ACC-relay-03 同一投递 id 只入库一次：重复拉取、中转状态
   assert.deepEqual(JSON.parse(readFileSync(f)).summary, d.summary, "补报也带原有摘要");
 });
 
-test("ACC-relay-03 组不存在：不入库，系统页中转下方有人话原因，回报中转「失败」", async () => {
+test("ACC-sysfix-08 缺组、缺账号时等本机修好，重启后用已下载的文件收下并补报制作机", async () => {
   as(MAKER);
   video("g.mp4", Buffer.from("gggg"));
-  const r = await maker["work.push"]({ manifest: manifestFile("g.json", { ...goodDoc("g.mp4"), title: "没有这个组" }), group: "不存在的组" });
-  as(PUBLISHER);
-  const before = store.listWorks().length;
-  const out = await publisher["relay.pull"]();
-  assert.equal(out.failed.length, 1);
-  assert.equal(store.listWorks().length, before, "不入库");
-  const s = publisher["relay.status"]();
-  assert.match(s.failures[0].message, /没有账号组「不存在的组」/);
-  assert.equal(s.failures[0].id, r.id);
-  assert.equal(JSON.parse(readFileSync(join(CLOUD, "deliveries", `${r.id}.json`))).state, "failed");
-  assert.match(JSON.parse(readFileSync(join(CLOUD, "deliveries", `${r.id}.json`))).reason, /没有账号组/);
-  // 再拉一轮不会反复失败、反复入库
-  await publisher["relay.pull"]();
-  assert.equal(publisher["relay.status"]().failures.length, 1);
-  assert.equal(core.open().prepare("SELECT COUNT(*) n FROM event WHERE dedupe_key = ?").get(`delivery:${r.id}:failed`).n, 1);
+  const group = "不存在的组";
+  const { id } = await maker["work.push"]({ manifest: manifestFile("g.json", { ...goodDoc("g.mp4"), title: "没有这个组" }), group });
+  const home = join(ROOT, "recover");
+  as(home);
+  core.migrate();
+  const receiver = mk();
+  await receiver["relay.connect"]({ url, token: PULL });
+  assert.deepEqual((await receiver["relay.pull"]()).waiting.map((w) => w.id), [id]);
+  assert.equal(store.listWorks().length, 0);
+  const waiting = receiver["relay.status"]();
+  assert.deepEqual(waiting.failures, []);
+  assert.deepEqual(waiting.waiting[0].action, { group });
+  assert.equal(waiting.waiting[0].errorCode, "delivery_group_missing");
+  const receipt = () => getDeliveryStatus({ url, token: PUSH, id });
+  assert.equal((await receipt()).state, "failed", "旧协议用 failed 带回原因");
   as(MAKER);
-  const failed = await maker["delivery.show"]({ id: r.id });
-  assert.equal(failed.state, "failed");
-  assert.equal(failed.errorCode, "ingest_failed");
-  assert.match(failed.reason, /没有账号组「不存在的组」/);
-  assert.match(failed.nextStep, /group add/);
+  const status = await maker["delivery.show"]({ id });
+  assert.equal(status.state, "waiting_for_publisher_setup");
+  assert.equal(status.message, "发布机上还差一步：这台发布机上没有账号组「不存在的组」，在发布机处理好后会自动收下");
+
+  as(home);
+  await receiver["relay.pull"]();
+  assert.equal(receiver["relay.status"]().waiting[0].at, waiting.waiting[0].at);
+  assert.equal(core.open().prepare("SELECT COUNT(*) n FROM event WHERE type = 'delivery.failed'").get().n, 1);
+  const { id: groupId } = store.addGroup({ name: group });
+  const restarted = mk();
+  const fetchNormally = globalThis.fetch;
+  const downloads = [];
+  let loseReport = true;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(input).pathname;
+    if (path.startsWith("/v1/blobs/")) downloads.push(path);
+    if (path === `/v1/deliveries/${id}/state` && JSON.parse(init.body).state === "ingested" && loseReport) {
+      loseReport = false;
+      return new Response("暂时不可用", { status: 503 });
+    }
+    return fetchNormally(input, init);
+  };
+  try {
+    assert.equal((await restarted["relay.pull"]()).waiting[0].errorCode, "delivery_group_empty");
+    assert.deepEqual(restarted["relay.status"]().waiting[0].action, { groupId });
+    assert.equal(store.listWorks().length, 0);
+    store.addAccount({ platform: "bilibili", handle: "@recovery", groupId });
+    assert.deepEqual((await restarted["relay.pull"]()).ingested, [id]);
+    assert.equal((await receipt()).state, "failed", "回报失败只留待补报，作品已在本机收下");
+    const { workId } = store.getRelayDelivery(id);
+    const work = store.showWork(workId);
+    assert.deepEqual(work.cuts[0].publishes.map((p) => p.state), ["pending_confirm"]);
+    assert.deepEqual(restarted["relay.status"]().waiting, []);
+    assert.deepEqual((await mk()["relay.pull"]()).skipped, [id]);
+    assert.equal(store.showWork(workId).cuts[0].rev, work.cuts[0].rev);
+    assert.deepEqual(downloads, []);
+  } finally {
+    globalThis.fetch = fetchNormally;
+  }
+  assert.equal((await receipt()).state, "ingested");
+  as(MAKER);
+  const arrived = await maker["delivery.show"]({ id });
+  assert.equal(arrived.state, "awaiting_confirmation");
+  assert.match(arrived.message, /^到了。/);
 });
 
-test("ACC-relay-03 空账号组 / 清单不合法：同样不入库并回报失败", async () => {
+test("ACC-sysfix-08 清单不合法仍然失败并提示重新交付，即使本机没有同名组", async () => {
   as(MAKER);
-  video("e.mp4", Buffer.from("eeee"));
-  const empty = await maker["work.push"]({ manifest: manifestFile("e.json", { ...goodDoc("e.mp4"), title: "空组作品" }), group: "空组" });
-  // 清单不合法：绕过制作机的校验，直接往中转投一条坏清单
   const blob = sha(Buffer.from("eeee"));
+  await pushBlob({ url, token: PUSH, file: video("e.mp4", Buffer.from("eeee")), sha256: blob, size: 4 });
+  // 绕过制作机的校验，直接往中转投一条坏清单。
   const badId = "dl_" + "b".repeat(16);
   const res = await fetch(`${url}/v1/deliveries`, {
     method: "POST",
     headers: { authorization: `Bearer ${PUSH}`, "content-type": "application/json" },
-    body: JSON.stringify({ id: badId, group: "主号组", manifest: { title: "坏清单", cuts: [{ title: "长片", copy: { 微博: { title: "x" } }, versions: [{ language: "zh", asset: `blob:${blob}` }] }] }, blobs: [{ sha256: blob, size: 4, name: "e.mp4" }] }),
+    body: JSON.stringify({ id: badId, group: "不存在的组", manifest: { title: "坏清单", cuts: [{ title: "长片", copy: { 微博: { title: "x" } }, versions: [{ language: "zh", asset: `blob:${blob}` }] }] }, blobs: [{ sha256: blob, size: 4, name: "e.mp4" }] }),
   });
   assert.equal(res.status, 201);
   as(PUBLISHER);
-  const before = store.listWorks().length;
   const out = await publisher["relay.pull"]();
-  assert.equal(out.failed.length, 2);
-  assert.equal(store.listWorks().length, before);
+  assert.deepEqual(out.failed.map(({ id }) => id), [badId]);
+  assert.ok(!store.listWorks().some(({ title }) => title === "坏清单"));
   const f = publisher["relay.status"]().failures;
-  assert.ok(f.some((x) => x.id === empty.id && /还没有账号/.test(x.message)));
   assert.ok(f.some((x) => x.id === badId && /不认识的平台/.test(x.message)));
+  as(MAKER);
+  const failed = await maker["delivery.show"]({ id: badId });
+  assert.equal(failed.state, "failed");
+  assert.match(failed.nextStep, /在制作机上重新交一次/);
+});
+
+test("ACC-sysfix-08 方案缺行，整期等在本机；CLI 和 HTTP 都能再收同一投递", async () => {
+  as(MAKER);
+  const group = "方案组";
+  video("plan-retry.mp4", Buffer.from("plan retry"));
+  const doc = { ...goodDoc("plan-retry.mp4"), title: "等补一个方案行" };
+  doc.cuts.push({ title: "English", versions: [{ language: "en", asset: "plan-retry.mp4" }] });
+  const { id } = await maker["work.push"]({ manifest: manifestFile("plan-retry.json", doc), group });
+  as(join(ROOT, "plan-retry"));
+  core.migrate();
+  const receiver = mk();
+  await receiver["relay.connect"]({ url, token: PULL });
+  const { id: groupId } = store.addGroup({ name: group });
+  store.addAccount({ platform: "bilibili", handle: "@plan-retry", groupId });
+  const row = { group: groupId, kind: "video", platforms: ["bilibili"] };
+  receiver["plan.set"]({ ...row, language: "zh" });
+  receiver["plan.set"]({ group: groupId, remove: true });
+  await receiver["relay.pull"]();
+  const [waiting] = receiver["relay.status"]().waiting;
+  assert.equal(waiting.errorCode, "delivery_plan_row_missing");
+  assert.deepEqual(waiting.action, { groupId, kind: "video", language: "en" });
+  assert.deepEqual(store.listWorks(), []);
+  const daemon = await startDaemon({ handlers: receiver, port: 0, runQueue: false, offline: true });
+  try {
+    const cliResult = JSON.parse(await cli("relay", "retry", id, "--json"));
+    assert.equal(cliResult.state, "waiting");
+    assert.equal(cliResult.reason, waiting.reason);
+    receiver["plan.set"]({ ...row, language: "en" });
+    const request = await fetch(`http://127.0.0.1:${daemon.port}${findCommand("relay.retry").http.path.replace(":id", id)}`, { method: "POST" });
+    assert.equal(request.status, 200);
+    assert.deepEqual(await request.json(), { ok: true, id, state: "ingested" });
+    const work = store.showWork(store.getRelayDelivery(id).workId);
+    assert.deepEqual(work.cuts.map((cut) => cut.publishes.map((p) => p.state)), [["pending_confirm"], ["pending_confirm"]]);
+    assert.deepEqual(receiver["relay.status"]().waiting, []);
+  } finally {
+    await daemon.close();
+  }
 });
 
 /** 一个假中转：列表里的文件内容和声明的 sha256 对不上；或者慢速下载，给进度用。 */
@@ -940,7 +1018,7 @@ test("ACC-iface-03 / ACC-iface-04 中转和发布机拒绝本机路径，制作�
     assert.equal(receipt.title, manifest.work.title);
     assert.equal(receipt.errorCode, code);
     assert.match(receipt.reason, code === "schema_unsupported" ? /不支持.*版本/ : /本机路径/);
-    assert.match(receipt.nextStep, code === "schema_unsupported" ? /更新发布机.*重新交付/ : /重新交付/);
+    assert.match(receipt.nextStep, code === "schema_unsupported" ? /更新发布机.*重新交付/ : /重新交一次/);
   }
 });
 
