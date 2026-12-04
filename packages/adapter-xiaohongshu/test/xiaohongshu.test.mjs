@@ -427,6 +427,73 @@ for (const retry of ["ok", "first-frame"]) {
     }
   });
 }
+
+for (const retry of [false, true]) {
+  test(`ACC-cover-08 ${retry ? "封面失败后重试通过" : "首次封面核对通过"}，发布结果待确认也保留成功经过`, async () => {
+    const dir = imageDir(`video-cover-ok-unconfirmed-${retry}`, ["clip.mp4", "version.jpg"]);
+    const cover = join(dir, "version.jpg");
+    const publishId = fixture(join(dir, "clip.mp4"), { covers: { "3:4": cover } });
+    const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
+    const coverEvents = db().prepare(`SELECT type, payload_json FROM event
+      WHERE publish_id = ? AND type IN ('publish.cover_not_set', 'publish.cover_set') ORDER BY created_at, rowid`);
+    let tab;
+    let eventsBeforeTitle;
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none", cover: adapter.capabilities.cover,
+      adapter: {
+        publish: (input) => adapter.publish({
+          ...input,
+          tab,
+          onStep(step) {
+            input.onStep(step);
+            if (step === "填写标题") eventsBeforeTitle = coverEvents.all(publishId);
+          },
+        }),
+      },
+    }]);
+    const run = { id: `attempt_${publishId}`, target_id: publishId };
+    if (retry) {
+      tab = simulatedVideoPage("first-frame").tab;
+      const waitFor = tab.waitFor;
+      tab.waitFor = async (expr, args, options) => {
+        if (options.what === "发布按钮可用") throw new Error("等不到发布按钮");
+        return waitFor(expr, args, options);
+      };
+      await assert.rejects(handlers.publish(run), { code: "flaky_ui" });
+      assert.match(showWork(workId).cuts[0].publishes[0].coverWarning.message, /^封面没设上：/);
+    }
+
+    const verified = simulatedVideoPage("ok");
+    tab = verified.tab;
+    tab.collectJson = async (_match, run) => {
+      await run();
+      return [];
+    };
+    assert.deepEqual(await handlers.publish(run), { state: "notify_pending", error: "result_unconfirmed" });
+    assert.equal(verified.clicks.filter((label) => label === "发布").length, 1);
+
+    const work = showWork(workId);
+    const [publish] = work.cuts[0].publishes;
+    assert.equal(publish.state, "notify_pending");
+    assert.equal(publish.error.code, "result_unconfirmed");
+    assert.deepEqual(eventsBeforeTitle.map(({ type }) => type), retry
+      ? ["publish.cover_not_set", "publish.cover_set"]
+      : ["publish.cover_set"]);
+    assert.deepEqual(JSON.parse(eventsBeforeTitle.at(-1).payload_json), { filename: "version.jpg" });
+    assert.deepEqual(coverEvents.all(publishId), eventsBeforeTitle);
+    assert.equal(publish.coverWarning, undefined);
+    assert.equal(publish.coverSet.filename, "version.jpg");
+    const html = await renderWork(work);
+    assert.doesNotMatch(html, /class="cvbad" role="alert"/);
+    if (retry) {
+      assert.equal(publish.coverHistory.length, 2);
+      assert.match(html, /<summary>看经过<\/summary>[\s\S]*第 1 次核对，封面没设上[\s\S]*第 2 次核对，封面已设为 version\.jpg/);
+    } else {
+      assert.equal(publish.coverHistory, undefined);
+      assert.match(html, /<summary>看经过<\/summary>[\s\S]*<span class="">小红书 封面已设为 version\.jpg<\/span>/);
+    }
+  });
+}
 // ---- ACC-publish-08 / 09：以发布接口响应为准；点击后判不出不可重试
 import { noteIdFromPublishResponse, findPostedNote } from "../src/index.mjs";
 import { ERROR_CODES, isRetryable } from "../../core/src/errors.mjs";

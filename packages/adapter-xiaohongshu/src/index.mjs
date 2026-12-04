@@ -544,10 +544,10 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
     await uploadVideo(tab, set.files[0], step);
 
-    let coverSet = false;
     if (cover) {
       step("设置封面");
       let dialogDom = "";
+      let coverSet = false;
       try {
         await setVideoCover(tab, cover, (dom) => {
           if (dom) dialogDom = dom;
@@ -573,6 +573,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
           }
         }
       }
+      // 预览核对通过即记下，之后发布结果待确认时也要保留这次成功经过。
+      if (coverSet) recordCoverOutcome(publishId, "cover_set", { filename: basename(cover) });
     }
 
     step("填写标题");
@@ -638,8 +640,6 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         { cause: err },
       );
     }
-
-    if (coverSet) recordCoverOutcome(publishId, "cover_set", { filename: basename(cover) });
 
     // 视频路径行为不变（流程与超时都和以前一样）；只把返回的 visibility/state 修正成契约值：
     // 旧值是 "公开" 且没有 state，applyPublishResult 会直接打回，等于平台发完了、库里却记失败。
