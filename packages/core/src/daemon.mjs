@@ -25,7 +25,7 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile } from "./store.mjs";
+import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
 import { startAutoUpdate, buildInfo, displayVersion, hasLocalUpdateSource } from "./update.mjs";
@@ -242,6 +242,24 @@ function serveMedia(req, res, { versionId, cover = false, publishId = null, slot
   res.writeHead(200, { ...base, "content-length": size });
   if (req.method === "HEAD") return res.end();
   return createReadStream(asset).pipe(res);
+}
+
+function servePublishEvidence(req, res, eventId, kind) {
+  const file = publishAttemptEvidenceFile(eventId, kind);
+  let bytes;
+  try {
+    if (file) bytes = readFileSync(file);
+  } catch {
+    // 文件可能在事件产生后被移走。
+  }
+  if (!bytes) return send(res, 404, { ok: false, error: { code: "not_found", message: "发布现场不在这台电脑上" } });
+  res.writeHead(200, {
+    "content-type": kind === "screenshot" ? "image/png" : "text/plain; charset=utf-8",
+    "content-length": bytes.length,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  return res.end(req.method === "HEAD" ? undefined : bytes);
 }
 
 /**
@@ -568,6 +586,8 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
 
     // 素材文件（今天页看片）。只在这里按 id 查库，URL 里的任何路径片段都不会被当成路径用。
     if ((req.method === "GET" || req.method === "HEAD") && pathname.startsWith("/media/")) {
+      const publishEvidence = /^\/media\/publish-attempt\/([a-zA-Z0-9_-]+)\/(screenshot|description)$/.exec(pathname);
+      if (publishEvidence) return servePublishEvidence(req, res, publishEvidence[1], publishEvidence[2]);
       const publishCover = /^\/media\/publish\/([a-zA-Z0-9_-]+)\/cover$/.exec(pathname);
       if (publishCover) return serveMedia(req, res, { publishId: publishCover[1], slot: url.searchParams.get("slot") });
       let versionId = "";

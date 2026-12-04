@@ -65,6 +65,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
   };
 
   const uploadDone = () => site.uploadedAt != null && clock.t >= site.uploadedAt + (site.faults.uploadMs ?? 30e3);
+  const hasDescriptionEditor = () => site.path === PATH.publish && !site.faults.noDescriptionEditor;
 
   // 每个页面函数一个模拟实现；键 = 函数名。
   const evalTable = {
@@ -77,9 +78,19 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     titleInputReady: () => site.path === PATH.publish && site.faults.noTitleInput !== true,
     titleValue: () => (site.path === PATH.publish ? site.form.title : null),
     titleEmpty: () => site.form.title === "",
-    descEditorReady: () => site.path === PATH.publish,
-    descText: () => site.form.desc,
-    descEmpty: () => site.form.desc.trim() === "",
+    descriptionEditor: (action) => {
+      const present = hasDescriptionEditor();
+      if (action === "evidence") {
+        return {
+          editorCount: present ? 1 : 0,
+          editors: present ? [{ visible: true, description: true }] : [],
+          outerHTML: present ? '<div class="zone-container" contenteditable="true"></div>' : null,
+          truncated: false,
+        };
+      }
+      if (!present) return null;
+      return action === "ready" ? true : site.form.desc;
+    },
     removeOverlays: () => 0,
     coverImageSrc: () => site.form.coverSrc,
     coverModalOpen: () => Boolean(site.modal),
@@ -103,7 +114,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     },
     findWorksTab: () => site.path === PATH.manage && !site.faults.noWorksTab ? "worksTab" : null,
     findTitleInput: () => (site.path === PATH.publish ? "title" : null),
-    findDescEditor: () => (site.path === PATH.publish ? "desc" : null),
+    descriptionEditor: () => (hasDescriptionEditor() ? "desc" : null),
     findCoverArea: () => (site.path === PATH.publish && site.faults.noCoverEntry !== true ? "coverArea" : null),
     findCoverDone: () => (site.modal ? "coverDone" : null),
     findModalButton: () => (site.modal ? "confirm" : null),
@@ -216,10 +227,12 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
       selectAll: async () => {
         site.form.selected = true;
       },
-      clear: async (assertEmpty) => {
+      clear: async (assertEmpty, { args = [] } = {}) => {
         await tab.selectAll();
         await tab.key("Backspace");
-        if (assertEmpty && !(await tab.eval(assertEmpty))) throw new Error("清空失败");
+        if (!assertEmpty) return;
+        const remaining = await tab.eval(assertEmpty, ...args);
+        if (remaining !== true && remaining !== "") throw new Error("清空失败");
       },
       upload: async (expr, files) => {
         if (expr === page.UPLOAD_INPUT_EXPR) {
