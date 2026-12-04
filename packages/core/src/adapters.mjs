@@ -450,6 +450,15 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
           recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
         }
         const disposition = applyPublishError(publishId, err);
+        if (err?.evidence?.kind === "douyin_description") {
+          const { screenshot, description } = err.evidence;
+          emit({
+            type: "publish.attempt_failed",
+            severity: "warn",
+            publishId,
+            payload: { error_code: disposition.code, message: String(err.message).slice(0, 500), evidence: { screenshot, description } },
+          });
+        }
         // 适配器给了平台自己的错误码（uploadLimitExceeded、视频被拒、预估配额不够……）：留一条带原码的事件，
         // 光有 error_code=platform_reject 分不清是哪一种。暂停类已在上面单独发过事件。
         if (err?.platformCode && !err.pause?.until && ["platform_reject", "result_unconfirmed"].includes(err.code)) {

@@ -959,22 +959,27 @@ async function newTab(instance) {
 
     /**
      * 清空富文本编辑器并断言（规则 7）。assertEmptyFn 返回 true 或空字符串表示已清空，
-     * false / 非空字符串表示还留着内容；断言在短轮询里重试，给 React 一点提交时间。
+     * 非空字符串是残留文案，null / undefined 表示找不到编辑器，false 表示未清空但没有文案。
+     * 断言在短轮询里重试，给 React 一点提交时间。
      */
-    async clear(assertEmptyFn, { timeout = 2000, every = 100 } = {}) {
+    async clear(assertEmptyFn, { timeout = 2000, every = 100, args = [], what = "编辑器" } = {}) {
       if (assertEmptyFn !== undefined && typeof assertEmptyFn !== "function") throw new TypeError("clear 的断言必须是一个返回布尔值或文本的函数");
       await tab.selectAll();
       await tab.key("Backspace", "Backspace", 8);
       await sleep(120);
       if (!assertEmptyFn) return;
       const end = Date.now() + timeout;
-      let last;
       for (;;) {
-        last = await tab.eval(assertEmptyFn);
+        const last = await tab.eval(assertEmptyFn, ...args);
         if (last === true || last === "") return;
         if (Date.now() > end) {
-          const shown = typeof last === "string" ? last.slice(0, 120) : String(last);
-          throw new Error(`清空失败：编辑器里还有内容「${shown}」`);
+          if (last == null) throw new Error(`找不到${what}`);
+          if (typeof last !== "string") throw new Error(`清空失败：${what}未清空`);
+          const shown = last.slice(0, 120).replace(/\p{Cf}/gu, (char) => {
+            const hex = char.codePointAt(0).toString(16);
+            return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
+          });
+          throw new Error(`清空失败：${what}里还有内容「${shown}」`);
         }
         await sleep(every);
       }

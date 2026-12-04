@@ -23,6 +23,7 @@ export const EVENTS = {
 
   "publish.published": { severity: "info", required: false, card: null },
   "publish.failed": { severity: "warn", required: true, card: "publish" },
+  "publish.attempt_failed": { severity: "warn", required: false, internal: true },
   "publish.degraded": { severity: "warn", required: false, card: "publish" },
   "publish.needs_human": { severity: "warn", required: true, card: "publish" },
   "publish.needs_followup": { severity: "warn", required: true, card: "publish" },

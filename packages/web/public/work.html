@@ -128,6 +128,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 .tl b{font-weight:600;white-space:nowrap}
 .tl span{overflow-wrap:anywhere}
 .tl .bad{color:var(--bad)}
+.tl .evidence-links{display:flex;flex-wrap:wrap;gap:4px 8px;margin:4px 0}
 
 @media (max-width:860px){
   .wh{gap:12px;margin-bottom:14px}
@@ -676,8 +677,15 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
       if (p.coverWarning) ev.push([p.coverWarning.at, `${name} ${p.coverWarning.message}`, false]);
+      for (const failure of p.failureEvidence ?? []) ev.push([failure.at, `${name} ${failure.message}`, true, failure]);
     }
     return ev.sort((a, b) => a[0] - b[0]);
+  }
+
+  function historyEvidence(failure) {
+    if (!failure?.screenshot && !failure?.description) return "";
+    const link = (url, label) => url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">${label}</a>` : "";
+    return `<span class="evidence-links">${link(failure.screenshot, "查看截图")}${link(failure.description, "查看编辑器现场")}</span>`;
   }
 
   function resultsTable(work) {
@@ -825,7 +833,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const edits = ps.filter(hasEdit);
     const historyHtml = `<details class="panel hist" id="history"${state.historyOpen ? " open" : ""}>` +
       `<summary>看经过</summary><div class="hist-body"><div class="tl">` +
-      `${events(work).map(([at, t, bad]) => `<b>${esc(when(at).text)}</b><span class="${bad ? "bad" : ""}">${esc(t)}</span>`).join("")}` +
+      `${events(work).map(([at, t, bad, failure]) => `<b>${esc(when(at).text)}</b><span class="${bad ? "bad" : ""}">${esc(t)}${historyEvidence(failure)}</span>`).join("")}` +
       `</div></div></details>`;
 
     main.innerHTML = panel.actionContent(

@@ -148,13 +148,39 @@ export function titleValue(hints) {
   return input ? input.value : null;
 }
 
-export function findDescEditor() {
-  return [...document.querySelectorAll('div.zone-container[contenteditable="true"]')].find((e) => e.offsetParent);
-}
+/** 定位、清空断言和回读必须使用同一个可见的作品描述框。 */
+export function descriptionEditor(action = "element") {
+  const visible = (el) => el.getClientRects().length > 0 &&
+    el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  const selector = "div.zone-container[contenteditable]";
+  const candidates = [...document.querySelectorAll(selector)].filter((el) => el.isContentEditable);
+  const editor = candidates.find(visible);
 
-export function descText() {
-  const el = [...document.querySelectorAll('div.zone-container[contenteditable="true"]')][0];
-  return el ? el.innerText : "";
+  if (action === "evidence") {
+    const editors = [...document.querySelectorAll("[contenteditable]")]
+      .filter((el) => el.isContentEditable)
+      .map((el) => ({ visible: visible(el), description: el.matches(selector) }));
+    const candidate = editor ?? candidates[0];
+    const html = (candidate?.parentElement ?? candidate)?.outerHTML;
+    const limit = 12_000;
+    return { editorCount: editors.length, editors, outerHTML: html?.slice(0, limit) ?? null, truncated: (html?.length ?? 0) > limit };
+  }
+
+  if (!editor) return null;
+  if (action === "element") return editor;
+  if (action === "ready") return true;
+
+  let text = editor.innerText;
+  // CSS 占位符不会出现在 innerText。页面用子元素渲染时，只去掉带占位标记的文案。
+  for (const el of editor.querySelectorAll('[data-placeholder], [class*="placeholder" i]')) {
+    if (!visible(el)) continue;
+    const hint = el.innerText;
+    if (hint && (el.matches('[class*="placeholder" i]') || (!el.isContentEditable && el.getAttribute("data-placeholder") === hint.trim()))) {
+      text = text.replace(hint, "");
+    }
+  }
+  if (action === "remaining" && text.replace(/\p{Cf}/gu, "").trim() === "") return "";
+  return text;
 }
 
 /** 清掉会拦截点击的新手引导和话题下拉浮层（SAU 的做法）。 */
@@ -227,11 +253,6 @@ export function titleEmpty(hints) {
   return Boolean(input) && input.value === "";
 }
 
-export function descEmpty() {
-  const el = [...document.querySelectorAll('div.zone-container[contenteditable="true"]')][0];
-  return Boolean(el) && (el.innerText || "").trim() === "";
-}
-
 export function coverDoneReady(texts) {
   const modal = document.querySelector("div.dy-creator-content-modal");
   if (!modal) return false;
@@ -297,8 +318,4 @@ export function homeState(loginTexts, limitedPatterns, riskPatterns) {
   for (const p of limitedPatterns) if (new RegExp(p, "i").test(text)) return "limited";
   for (const p of riskPatterns) if (new RegExp(p, "i").test(text)) return "risk";
   return /\/creator-micro\//.test(location.pathname) && text.trim().length > 20 ? "ready" : "";
-}
-
-export function descEditorReady() {
-  return [...document.querySelectorAll('div.zone-container[contenteditable="true"]')].some((e) => e.offsetParent);
 }
