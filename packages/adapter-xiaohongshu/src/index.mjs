@@ -10,9 +10,9 @@
 //   2. 话题必须从编辑器的「话题面板」选，纯文本 #tag 不会变成可点话题；
 //   3. 发布按钮是 <xhs-publish-btn> 的 closed shadow root，页面 JS 看不见，要走 CDP 穿透点击。
 
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { open } from "../../core/src/index.mjs";
+import { emit, open } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
@@ -148,9 +148,9 @@ const coverDialog = `(R) => {
   const isEditor = (e) => e.getClientRects().length && /封面|cover/i.test(e.innerText ?? '') && e.querySelector('button, input[type=file]');
   return [...R.querySelectorAll('[role=dialog]')].find(isEditor) ?? [...R.querySelectorAll('[class*=modal], [class*=dialog]')].find(isEditor);
 }`;
-const coverControl = (labels, root = "(R) => R") => `(R) => [...((${root})(R)?.querySelectorAll('button, label, [role=button], div, span') ?? [])].reverse()
+const coverControl = (labels, root = "(R) => R", selector = "button, label, [role=button], div, span") => `(R) => [...((${root})(R)?.querySelectorAll(${JSON.stringify(selector)}) ?? [])].reverse()
   .find((e) => e.getClientRects().length && !e.disabled && e.getAttribute('aria-disabled') !== 'true' &&
-    ${JSON.stringify(labels)}.includes((e.innerText || e.getAttribute('aria-label') || '').trim()))`;
+    ${JSON.stringify(labels)}.includes((e.innerText || e.getAttribute('aria-label') || e.value || '').trim()))`;
 const COVER_INPUT = `(() => {
   const dialog = (${coverDialog})(document);
   return [...(dialog?.querySelectorAll('input[type=file]') ?? [])].find((e) => /image|\\.(png|jpe?g|webp)/i.test(e.accept));
@@ -160,25 +160,95 @@ const COVER_PREVIEW = `(() => {
   for (let area = edit; area && area !== document.body; area = area.parentElement) {
     if (!/cover/i.test(String(area.className))) continue;
     const image = area.querySelector('img');
-    const source = image?.currentSrc || image?.src || area.querySelector('video[poster]')?.poster || area.querySelector('[style*=background-image]')?.style.backgroundImage;
-    if (source) return source;
+    const background = area.querySelector('[style*=background-image]')?.style.backgroundImage;
+    const source = image?.currentSrc || image?.src || area.querySelector('video[poster]')?.poster ||
+      background?.replace(/^url\\(["']?|["']?\\)$/g, '');
+    if (source) return { source, image };
   }
-  return '';
+  return null;
 })()`;
 const COVER_CLOSED = `!(${coverDialog})(document)`;
+const COVER_DOM_LIMIT = 8192;
+const COVER_DOM = `(${coverDialog})(document)?.outerHTML.slice(0, ${COVER_DOM_LIMIT}) ?? ''`;
+const coverDialogDom = (tab) => tab.eval(COVER_DOM).catch(() => "");
 
-async function setVideoCover(tab, cover) {
-  const before = await tab.eval(COVER_PREVIEW);
+// Compare decoded pixels so a resized or re-encoded upload can still match. The
+// aspect ratio alone can't distinguish the upload from a portrait video frame.
+function coverSample(image) {
+  const width = image?.naturalWidth ?? image?.width;
+  const height = image?.naturalHeight ?? image?.height;
+  if (!width || !height) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 16;
+  const context = canvas.getContext("2d");
+  try {
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return { ratio: width / height, pixels: [...context.getImageData(0, 0, canvas.width, canvas.height).data] };
+  } catch {
+    return null; // An unfinished or cross-origin preview may not expose its pixels.
+  }
+}
+
+function sameCover(actual, expected) {
+  if (!actual || Math.abs(actual.ratio / expected.ratio - 1) > 0.02) return false;
+  let total = 0;
+  for (const [index, pixel] of actual.pixels.entries()) {
+    const difference = Math.abs(pixel - expected.pixels[index]);
+    if (difference > 32) return false;
+    total += difference;
+  }
+  return total <= 4 * actual.pixels.length;
+}
+
+async function setVideoCover(tab, cover, rememberDialog) {
+  const before = await tab.eval(`(${COVER_PREVIEW})?.source ?? ''`);
+  const expected = await tab.eval(`async (encoded) => {
+    const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes]));
+    try { return (${coverSample})(bitmap); }
+    finally { bitmap.close(); }
+  }`, readFileSync(cover).toString("base64"));
+  if (!expected) throw new AdapterError("asset_invalid", "无法读取要上传的封面图片");
+
   await clickOn(tab, coverControl(COVER_EDIT), "设置封面");
+  rememberDialog(await coverDialogDom(tab));
   const upload = coverControl(COVER_UPLOAD, coverDialog);
   const mode = await tab.waitFor(`(${upload})(document) ? 'upload' : (${COVER_INPUT}) ? 'input' : ''`, [], { timeout: 15e3, what: "封面上传入口" });
   if (mode === "upload") await clickOn(tab, upload, "上传封面");
   await tab.upload(COVER_INPUT, [cover]);
-  const save = coverControl(COVER_SAVE, coverDialog);
+  const save = coverControl(COVER_SAVE, coverDialog, "button, [role=button], input[type=button], input[type=submit]");
   await tab.waitFor(`!!(${save})(document)`, [], { timeout: 15e3, what: "封面确认按钮可用" });
+  const sampleMatch = `(image) => (${sameCover})((${coverSample})(image), ${JSON.stringify(expected)})`;
+  // Keep a verified source for previews that reuse the dialog URL but cannot be read as pixels.
+  const uploadedSource = await tab.eval(`(() => {
+    const dialog = (${coverDialog})(document);
+    const image = [...(dialog?.querySelectorAll('img') ?? [])].find(${sampleMatch});
+    return image?.currentSrc || image?.src || '';
+  })()`);
+  rememberDialog(await coverDialogDom(tab));
   await clickOn(tab, save, "确认封面");
   await tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "封面编辑框关闭" });
-  await tab.waitFor(`(() => { const src = ${COVER_PREVIEW}; return src && src !== ${JSON.stringify(before)}; })()`, [], { timeout: 10e3, what: "发布页显示新封面" });
+  await tab.waitFor(`(() => {
+    const preview = ${COVER_PREVIEW};
+    return !!preview && preview.source !== ${JSON.stringify(before)} &&
+      (preview.source === ${JSON.stringify(uploadedSource)} || (${sampleMatch})(preview.image));
+  })()`, [], { timeout: 10e3, what: "发布页预览与上传的封面一致" });
+}
+
+async function captureCoverFailure(tab, accountId, previousDom) {
+  const screenshot = await capture(tab, accountId, "cover-failed");
+  const dom = await coverDialogDom(tab) || previousDom;
+  let dialog = null;
+  if (dom) {
+    try {
+      const path = evidencePath(accountId, "xiaohongshu-cover-dialog").replace(/\.png$/, ".txt");
+      writeFileSync(path, dom, { mode: 0o600 });
+      dialog = path;
+    } catch {
+      // The event still records the cover failure if the evidence directory is unavailable.
+    }
+  }
+  return { screenshot, dialog };
 }
 
 /** 通过编辑器的话题面板加一个真话题；面板里没有就跳过并记录。 */
@@ -440,14 +510,21 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
     await uploadVideo(tab, set.files[0], step);
 
+    let coverFailure = null;
     if (cover) {
       step("设置封面");
+      let dialogDom = "";
       try {
-        await setVideoCover(tab, cover);
+        await setVideoCover(tab, cover, (dom) => {
+          if (dom) dialogDom = dom;
+        });
       } catch (err) {
         signal?.throwIfAborted();
         if (await tab.eval("location.pathname.includes('/login')")) throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
-        notes.push(`封面没设上：${err.message}`);
+        const message = `封面没设上：${err.message}`.slice(0, 500);
+        const evidence = await captureCoverFailure(tab, accountId, dialogDom);
+        coverFailure = { code: "cover_not_set", platform: "xiaohongshu", message, evidence };
+        notes.push(message);
         if (!(await tab.eval(COVER_CLOSED))) {
           const cancel = await at(tab, coverControl(COVER_CANCEL, coverDialog));
           if (cancel) await tab.click(cancel);
@@ -524,6 +601,23 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         `已点击发布、未确认结果，请到笔记管理核对（${NOTE_MANAGER}）：${err.message}`,
         { cause: err },
       );
+    }
+
+    if (coverFailure) {
+      emit({
+        type: "publish.cover_not_set",
+        severity: "warn",
+        publishId,
+        payload: coverFailure,
+        dedupeKey: `publish:${publishId}:cover_not_set`,
+      });
+    } else if (cover) {
+      emit({
+        type: "publish.cover_set",
+        publishId,
+        payload: { filename: basename(cover) },
+        dedupeKey: `publish:${publishId}:cover_set`,
+      });
     }
 
     // 视频路径行为不变（流程与超时都和以前一样）；只把返回的 visibility/state 修正成契约值：

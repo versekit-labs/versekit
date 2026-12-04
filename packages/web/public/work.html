@@ -677,6 +677,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
       if (p.coverWarning) ev.push([p.coverWarning.at, `${name} ${p.coverWarning.message}`, false]);
+      if (p.coverSet) ev.push([p.coverSet.at, `${name} 封面已设为 ${p.coverSet.filename}`, false]);
       for (const failure of p.failureEvidence ?? []) ev.push([failure.at, `${name} ${failure.message}`, true, failure]);
     }
     return ev.sort((a, b) => a[0] - b[0]);

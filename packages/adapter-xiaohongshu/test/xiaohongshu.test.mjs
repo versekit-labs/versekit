@@ -5,14 +5,17 @@
 // dry-run 也在对外动作之前返回。真机路径由 ACC-publish-07 的「测试探针」账号验收。
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createContext, runInContext } from "node:vm";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-xhs-"));
 
 const core = await import("../../core/src/index.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
+const { applyPublishResult } = await import("../../core/src/publish-flow.mjs");
+const { showWork } = await import("../../core/src/store.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 const { planImageNote, rejectionSentenceOf, submitAndWait, submitVerdict, NET_HOOK } = await import("../src/image-note.mjs");
 
@@ -140,59 +143,183 @@ test("ACC-cover-01 小红书计划使用版本封面，平台专属值优先", a
   assert.equal((await preview()).target.cover, platformCover);
 });
 
-test("ACC-cover-01 小红书上传并核对视频封面，缺失或没设上时仍只发布一次", async () => {
+// Simulate the publishing DOM and run the adapter's actual cover expressions.
+// The first frame is also 3:4, so changing URL and matching the ratio are insufficient.
+function simulatedVideoPage(scenario) {
+  const uploads = [];
+  const clicks = [];
+  let opened = false;
+  let previewSrc = "blob:default";
+  let previewPixels = 25;
+  let uploaded = false;
+  let title = "";
+  const control = (innerText, x) => ({
+    innerText, getAttribute: () => null, getClientRects: () => [1], scrollIntoView() {},
+    getBoundingClientRect: () => ({ x, y: 0, width: 0, height: 0 }),
+  });
+  const edit = control("设置封面", 1);
+  const save = control("确定", 2);
+  const unrelatedSave = control("完成", 3);
+  const decorativeLabel = control("完成", 4);
+  const file = { accept: "image/*" };
+  const image = (currentSrc, pixels) => ({ currentSrc, pixels, naturalWidth: 300, naturalHeight: 400 });
+  const dialog = {
+    innerText: "自定义封面",
+    getClientRects: () => [1],
+    outerHTML: '<div role="dialog">自定义封面' + "x".repeat(9000),
+    querySelector: () => save,
+    querySelectorAll(selector) {
+      if (selector === "input[type=file]") return [file];
+      if (selector === "img") return uploaded ? [image("blob:uploaded", 170)] : [];
+      return selector.startsWith("button") && !selector.includes("div") ? [save] : [save, decorativeLabel];
+    },
+  };
+  const area = {
+    className: "video-cover",
+    querySelector: (selector) => selector === "img" ? image(previewSrc, previewPixels) : null,
+  };
+  edit.parentElement = area;
+  const document = {
+    body: {},
+    querySelectorAll(selector) {
+      if (selector === "[role=dialog]") return opened ? [dialog] : [];
+      if (selector.includes("modal")) return [];
+      return [edit, unrelatedSave];
+    },
+    createElement() {
+      let pixels;
+      return {
+        getContext: () => ({
+          drawImage: (source) => { pixels = source.pixels; },
+          getImageData: () => ({ data: new Uint8Array(16 * 16 * 4).fill(pixels) }),
+        }),
+      };
+    },
+  };
+  const context = createContext({
+    document, atob, Blob,
+    createImageBitmap: async (blob) => {
+      assert.equal(await blob.text(), "fake image");
+      return { width: 300, height: 400, pixels: 170, close() {} };
+    },
+  });
+  const run = (expr, args = []) => runInContext(args.length ? `(${expr})(...${JSON.stringify(args)})` : expr, context);
+  const tab = {
+    async goto() {},
+    async eval(expr, ...args) {
+      if (expr.includes("?.value")) return title;
+      if (expr.includes("publish/success") || expr.includes("upload-input") || expr.includes("activeElement")) return true;
+      if (expr.includes("includes('/login')")) return false;
+      if (expr.includes("scrollIntoView") && expr.includes("placeholder")) return [5, 0];
+      return run(expr, args);
+    },
+    async waitFor(expr, args, { what }) {
+      if (!/封面/.test(what) && what !== "取消封面编辑") return true;
+      const result = await run(expr, args);
+      if (!result) throw new Error(`等不到${what}`);
+      return result;
+    },
+    async upload(expr, files) {
+      uploads.push(...files);
+      if (expr.includes("upload-input")) return;
+      assert.equal(run(expr), file);
+      uploaded = true;
+      if (scenario === "first-frame") {
+        previewSrc = "blob:refreshed-first-frame";
+        previewPixels = 80;
+      }
+    },
+    async click([x]) {
+      clicks.push(x);
+      if (x === 1) opened = true;
+      if (x === 2) {
+        opened = false;
+        if (scenario === "ok") {
+          previewSrc = "blob:reencoded-cover";
+          previewPixels = 172;
+        }
+      }
+    },
+    async type(value) { if (clicks.at(-1) === 5) title = value; },
+    async clickInShadow(host, label) { clicks.push(label); },
+    async collectJson(match, run) {
+      await run();
+      return [{ body: { success: true, data: { id: "xhs_cover" } } }];
+    },
+    async screenshot() { return Buffer.from("offline screenshot"); },
+  };
+  return { tab, uploads, clicks };
+}
+
+async function renderWork(work) {
+  let click;
+  const main = {
+    innerHTML: "",
+    addEventListener(type, listener) { if (type === "click") click = listener; },
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const window = {
+    VK: {
+      work: async () => ({ work }), ready: async () => {}, request: async () => ({}),
+      current: () => null, media: (id) => `/media/${id}`,
+    },
+    addEventListener() {},
+  };
+  const document = { readyState: "loading", getElementById: () => main, querySelector: () => null, documentElement: {}, addEventListener() {} };
+  const context = createContext({
+    window, document, location: { search: `?id=${work.id}` }, URL, URLSearchParams,
+    CSS: { escape: (value) => value }, MutationObserver: class { observe() {} },
+  });
+  const source = (file) => readFileSync(new URL(`../../web/public/${file}`, import.meta.url), "utf8");
+  for (const file of ["shell.js", "panel.js"]) runInContext(source(file), context);
+  await runInContext(source("work.html").match(/<script>\s*([\s\S]+?)<\/script>/)[1], context);
+  click({ target: { closest: () => ({ dataset: { see: work.cuts[0].id } }) } });
+  return main.innerHTML;
+}
+
+test("ACC-cover-08 同为 3:4 的首帧刷新不算设上，内容一致时才算设上，且只点弹窗内确认按钮", async () => {
   const dir = imageDir("video-cover-form", ["clip.mp4", "version.jpg"]);
   const video = join(dir, "clip.mp4");
   const cover = join(dir, "version.jpg");
-  for (const scenario of ["ok", "missing", "rejected"]) {
+  for (const scenario of ["ok", "missing", "first-frame"]) {
     const wanted = scenario === "missing" ? join(dir, "missing.jpg") : cover;
     const publishId = fixture(video, { cover: wanted });
-    const uploads = [];
-    const clicks = [];
-    const waits = [];
-    let title = "";
-    let field = "";
-    const tab = {
-      async goto() {},
-      async eval(expr) {
-        if (expr.includes("scrollIntoView")) {
-          if (expr.includes('"设置封面"')) field = "设置封面";
-          else if (expr.includes('"上传封面"')) field = "上传封面";
-          else if (expr.includes('"确定"')) field = "确认封面";
-          else if (expr.includes("placeholder")) field = "标题";
-          else field = "正文";
-          return [1, 1];
-        }
-        if (expr.includes("const image = area")) return "default.png";
-        if (expr.includes("?.value")) return title;
-        if (expr.includes("publish/success") || expr.includes("upload-input") || expr.includes("activeElement")) return true;
-        if (expr.includes("includes('/login')")) return false;
-        return true;
-      },
-      async waitFor(expr, args, { what }) {
-        waits.push(what);
-        if (what === "发布页显示新封面" && scenario === "rejected") throw new Error("等不到发布页显示新封面");
-        return what === "封面上传入口" ? "upload" : true;
-      },
-      async upload(expr, files) { uploads.push(...files); },
-      async click() { clicks.push(field); },
-      async type(value) { if (field === "标题") title = value; },
-      async clickInShadow(host, label) { clicks.push(label); },
-      async collectJson(match, run) {
-        await run();
-        return [{ body: { success: true, data: { id: "xhs_cover" } } }];
-      },
-    };
-    const result = await adapter.publish({ publishId, tab });
+    const { tab, uploads, clicks } = simulatedVideoPage(scenario);
+    const covers = { "3:4": wanted };
+    const result = await adapter.publish({ publishId, tab, covers });
     assert.equal(result.state, "published");
+    applyPublishResult(publishId, result, { covers }, { collect: false });
+    const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
+    const work = showWork(workId);
+    const published = work.cuts[0].publishes[0];
     assert.deepEqual(uploads, scenario === "missing" ? [video] : [video, cover]);
     assert.equal(clicks.filter((label) => label === "发布").length, 1);
+    const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_not_set'").get(publishId);
     if (scenario === "ok") {
-      assert.deepEqual(clicks.slice(0, 3), ["设置封面", "上传封面", "确认封面"]);
-      assert.ok(waits.includes("发布页显示新封面"));
+      assert.deepEqual(clicks.slice(0, 2), [1, 2]);
       assert.equal(result.notes, null);
+      assert.equal(event, undefined);
+      assert.equal(published.coverSet.filename, "version.jpg");
+      const html = await renderWork(work);
+      assert.match(html, /<summary>看经过<\/summary>[\s\S]*<span class="">小红书 封面已设为 version\.jpg<\/span>/);
+      assert.doesNotMatch(html, /封面没设上/);
+    } else if (scenario === "missing") {
+      assert.match(result.notes[0], /封面没设上.*文件不存在/);
+      assert.equal(published.coverSet, undefined);
     } else {
-      assert.match(result.notes[0], scenario === "missing" ? /封面没设上.*文件不存在/ : /封面没设上.*显示新封面/);
+      assert.deepEqual(clicks.slice(0, 2), [1, 2]);
+      assert.match(result.notes[0], /封面没设上.*预览与上传的封面一致/);
+      const { message, evidence } = JSON.parse(event.payload_json);
+      assert.equal(message, result.notes[0]);
+      assert.equal(published.coverWarning.message, message);
+      const html = await renderWork(work);
+      assert.match(html, /class="cvbad" role="alert"[^>]*>小红书 封面没设上/);
+      assert.match(html, /<summary>看经过<\/summary>[\s\S]*小红书 封面没设上/);
+      assert.doesNotMatch(html, /封面已设为/);
+      assert.equal(readFileSync(evidence.screenshot, "utf8"), "offline screenshot");
+      const dom = readFileSync(evidence.dialog, "utf8");
+      assert.match(dom, /^<div role="dialog">自定义封面/);
+      assert.equal(dom.length, 8192);
     }
   }
 });

@@ -1052,6 +1052,7 @@ function workView(work, coverAdapters, preflightDraft) {
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
                 cover_event.created_at AS cover_warning_at, cover_event.payload_json AS cover_warning_payload,
+                cover_set.created_at AS cover_set_at, cover_set.payload_json AS cover_set_payload,
                 CASE WHEN p.state = 'canceled' THEN (
                   SELECT e.created_at FROM event e
                    WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
@@ -1063,6 +1064,7 @@ function workView(work, coverAdapters, preflightDraft) {
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
            LEFT JOIN event cover_event ON cover_event.publish_id = p.id AND cover_event.dedupe_key = 'publish:' || p.id || ':cover_not_set'
+           LEFT JOIN event cover_set ON cover_set.publish_id = p.id AND cover_set.dedupe_key = 'publish:' || p.id || ':cover_set'
           WHERE p.cut_id = ? OR (? = 1 AND p.cut_id IS NULL AND p.work_id = ?)
           ORDER BY p.created_at, p.id`,
       )
@@ -1074,6 +1076,7 @@ function workView(work, coverAdapters, preflightDraft) {
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
         const coverWarning = asObject(p.cover_warning_payload).message;
+        const coverFilename = asObject(p.cover_set_payload).filename;
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
         return {
         id: p.id,
@@ -1106,6 +1109,7 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(p.state === "skipped" && p.skipped_individually ? { skippedIndividually: true } : {}),
         ...(notes.has(p.id) ? { notes: notes.get(p.id) } : {}),
         ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),
+        ...(coverFilename ? { coverSet: { at: p.cover_set_at, filename: coverFilename } } : {}),
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
         // 现算：文案、账号与适配器预检的阻断和提醒。
