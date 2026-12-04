@@ -19,6 +19,7 @@ export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, ef
 
 export const PUBLISH_MODES = ["auto", "draft", "notify", "manual"];
 export const PUBLISH_VISIBILITIES = ["public", "private", "friends", "private_then_public"];
+export const BILIBILI_MANUAL_FOLLOWUP_KINDS = ["declare_ai_generated", "add_to_collection"];
 
 /**
  * 已失效 = 这个账号现在发不出去，不是「快过期了提醒一下」。expired 需要重登，banned 需要换号/申诉；
@@ -1177,9 +1178,24 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
   const work = getWork(workId);
   if (!work) fail(`没有这个作品：${workId}（到作品页看有哪些）`, "vk work list");
   const view = workView(work, coverAdapters, preflightDraft);
-  const attempts = open({ readonly: true }).prepare(`SELECT id, created_at, payload_json FROM event
+  const conn = open({ readonly: true });
+  const followups = conn.prepare(
+    `SELECT f.publish_id, f.kind, f.verify_hint AS hint
+       FROM followup f JOIN publish p ON p.id = f.publish_id JOIN account a ON a.id = p.account_id
+      WHERE p.work_id = ? AND a.platform = 'bilibili' AND f.state = 'open' AND f.kind IN (?, ?)
+      ORDER BY f.rowid`,
+  ).all(workId, ...BILIBILI_MANUAL_FOLLOWUP_KINDS);
+  const byPublish = new Map();
+  for (const { publish_id, kind, hint } of followups) {
+    const kinds = byPublish.get(publish_id) ?? new Map();
+    if (!kinds.has(kind)) kinds.set(kind, { kind, hint });
+    byPublish.set(publish_id, kinds);
+  }
+  const attempts = conn.prepare(`SELECT id, created_at, payload_json FROM event
     WHERE publish_id = ? AND type = 'publish.attempt_failed' ORDER BY created_at, rowid`);
   for (const publish of view.cuts.flatMap((cut) => cut.publishes)) {
+    const kinds = byPublish.get(publish.id);
+    if (kinds) publish.followups = [...kinds.values()];
     const failures = attempts.all(publish.id).map((row) => {
       const { message, evidence } = asObject(row.payload_json);
       const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
@@ -2026,10 +2042,36 @@ export function dropPublish({ publishId }) {
   });
 }
 
-export function ackPublish({ publishId }) {
+function ackBilibiliFollowup(row, followupKind) {
+  if (row.platform !== "bilibili" || !PUBLISHED_STATES.has(row.state) || !BILIBILI_MANUAL_FOLLOWUP_KINDS.includes(followupKind)) {
+    throw coded("not_acknowledgeable", "这里可以关闭 B 站已发稿的 AI 声明或合集提醒");
+  }
+  const conn = open();
+  const now = Date.now();
+  const { changes } = conn.prepare(
+    "UPDATE followup SET state = 'done', done_at = ? WHERE publish_id = ? AND kind = ? AND state = 'open'",
+  ).run(now, row.id, followupKind);
+  const ackedAt = changes ? now : conn.prepare(
+    "SELECT MIN(done_at) AS done_at FROM followup WHERE publish_id = ? AND kind = ? AND state = 'done'",
+  ).get(row.id, followupKind).done_at;
+  if (ackedAt == null) throw coded("followup_not_found", "这条稿没有这个提醒");
+  const message = followupKind === "declare_ai_generated" ? "已记下：这条稿已勾选 AI 生成声明。" : "已记下：这条稿已加入合集。";
+  if (changes) {
+    emit({
+      type: "publish.acked",
+      publishId: row.id,
+      payload: { followupKind, ackedAt, message },
+      dedupeKey: `publish:${row.id}:followup:${followupKind}:acked`,
+    });
+  }
+  return { publishId: row.id, state: row.state, ackedAt, followupKind, message };
+}
+
+export function ackPublish({ publishId, followupKind }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
+    if (followupKind !== undefined) return ackBilibiliFollowup(row, followupKind);
     if (!isForcedPrivate(row)) throw coded("not_acknowledgeable", "只有已发出但被平台锁成私享的稿可以标为「知道了」");
     const ackedAt = row.acked_at ?? Date.now();
     if (row.acked_at == null) {
