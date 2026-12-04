@@ -512,10 +512,11 @@ test("发布：连接断了从服务端报告的偏移续传，已经收下的�
   assert.equal(vid(id).sha, sha(file));
 });
 
-test("发布：标题、描述、标签来自平台稿，语言来自成片的语言版本；类目 / AI 声明 / 播放列表是平台稿参数，默认都不加", async () => {
+test("发布：标题、描述、标签来自平台稿，语言来自成片版本，AI 声明只读作品", async () => {
   reset();
   const a = await connectedAccount();
-  const id = plan(a, { language: "zh", meta: { body: "这是正文", tags: ["#合规", "出海"] }, title: "出海合规第一讲" });
+  const id = plan(a, { language: "zh", meta: { body: "这是正文", tags: ["#合规", "出海"] },
+    versionMeta: { ai_generated: false }, title: "出海合规第一讲" });
   await drain();
   const { resource } = mock.state.lastInsert;
   assert.equal(resource.snippet.title, "出海合规第一讲");
@@ -524,7 +525,7 @@ test("发布：标题、描述、标签来自平台稿，语言来自成片的�
   assert.equal(resource.snippet.defaultLanguage, "zh");
   assert.equal(resource.snippet.defaultAudioLanguage, "zh");
   assert.equal(resource.snippet.categoryId, "22", "没指定类目用默认值，不是某个频道写死的");
-  assert.ok(!("containsSyntheticMedia" in resource.status), "没声明就不替人声明 AI 合成");
+  assert.equal(resource.status.containsSyntheticMedia, true, "作品缺省按 AI 生成，成片版本不能覆盖");
   assert.equal(resource.status.selfDeclaredMadeForKids, false);
   assert.equal(resource.status.privacyStatus, "public");
   assert.equal(calls("/youtube/v3/playlists").length + calls("/youtube/v3/playlistItems").length, 0, "默认不加播放列表");
@@ -534,9 +535,19 @@ test("发布：标题、描述、标签来自平台稿，语言来自成片的�
   await drain();
   const second = mock.state.lastInsert.resource;
   assert.equal(second.snippet.categoryId, "27");
-  assert.equal(second.status.containsSyntheticMedia, true);
+  assert.equal(second.status.containsSyntheticMedia, false, "平台稿参数不能覆盖作品");
   assert.ok(!("defaultLanguage" in second.snippet), "语言版本是 default 时不传语言");
   assert.equal(row(other).state, "published");
+
+  const workId = row(id).work_id;
+  store.setWorkAiGenerated(workId, false);
+  const anotherAccount = await connectedAccount();
+  const another = store.createPublish({ workId, accountId: anotherAccount.accountId });
+  store.approvePublishes({ publishId: another.id });
+  await drain();
+  assert.equal(row(another.id).state, "published");
+  assert.equal(mock.state.lastInsert.resource.status.containsSyntheticMedia, false);
+  assert.equal(vid(id).status.containsSyntheticMedia, true, "改作品不会更新已发稿");
 });
 
 test("发布：竖版且在 Shorts 时长内的按 Shorts 处理（看比例与时长，不靠话题）；横版、过长的不算", async () => {

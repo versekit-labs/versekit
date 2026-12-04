@@ -36,6 +36,7 @@ import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
 import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings } from "./store.mjs";
+import { aiGeneratedOfWork } from "./plan-rules.mjs";
 
 const RETRY_AFTER_MS = 60e3;
 const MAX_ATTEMPTS = 3;
@@ -437,6 +438,7 @@ function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", 
     index,
     total,
     workTitle: first.work_title,
+    aiGenerated: aiGeneratedOfWork(first.work_meta_json),
     rows: batch.map((r) => toRow(r, found)),
     missing: missingOf(handlers, cutId, target),
     groupId: target.group_id,

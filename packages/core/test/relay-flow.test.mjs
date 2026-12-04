@@ -658,6 +658,7 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   assert.deepEqual((await ping({ url, token: PUSH })).accepts, ["hifabu.delivery/1"]);
   const first = await send(deliveryV1(1));
   const original = store.showWork(first.workId);
+  assert.equal(original.ai_generated, true, "ACC-aigc-01：清单缺省时按是");
   const [cut] = original.cuts;
   const draft = cut.publishes.find((p) => p.platform === "bilibili");
   const sent = cut.publishes.find((p) => p.platform === "xiaohongshu");
@@ -677,6 +678,17 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
     return saved;
   }
   const before = published();
+  const daemon = await startDaemon({ handlers: publisher, port: 0, runQueue: false, offline: true });
+  try {
+    const response = await fetch(`http://127.0.0.1:${daemon.port}/api/works/${first.workId}/ai-generated`, {
+      method: "POST", headers: { "content-type": "application/json", "x-vk-origin": "web" },
+      body: JSON.stringify({ ai_generated: false }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).ai_generated, false);
+  } finally {
+    await daemon.close();
+  }
   assert.equal(draft.state, "pending_confirm");
   core.transitionPublish(draft.id, "queued");
   core.transitionPublish(draft.id, "auto_running");
@@ -687,11 +699,13 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   assert.equal(second.workId, first.workId);
   assert.equal(store.listWorks().length, total + 1);
   assert.equal(store.showWork(second.workId).title, "交付接口第2版");
+  assert.equal(store.showWork(second.workId).ai_generated, false, "省略标记的重交保留作品页的选择");
   assert.deepEqual(published(), before, "已发稿的文案、文件、语言和状态都原样保留");
   const afterDraft = resolvePublishCopy(draft.id);
   assert.equal(afterDraft.body, "第2版正文");
   assert.equal(afterDraft.title, "B站第2版");
   assert.equal(afterDraft.language, "zh");
+  assert.equal(JSON.parse(afterDraft.metaJson).ai_generated, false);
   assert.equal(readFileSync(resolvePublishAsset(draft.id).asset, "utf8"), "video v2");
   assert.equal(readFileSync(JSON.parse(afterDraft.metaJson).cover, "utf8"), "cover v2");
   const finalCut = store.showWork(second.workId).cuts[0];
@@ -708,6 +722,74 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   applyPublishResult(draft.id, { state: "published", id: "local-deferred", url: "https://example.invalid/local", visibility: "public" }, originalDraft);
   assert.equal(resolvePublishAsset(draft.id).asset, originalDraft.asset);
   assert.equal(resolvePublishCopy(draft.id).body, originalDraft.copy.body);
+
+  const explicit = deliveryV1(2);
+  explicit.work.ai_generated = true;
+  await send(explicit);
+  assert.equal(store.showWork(first.workId).ai_generated, true, "明确为是的重交更新作品");
+  assert.equal(JSON.parse(resolvePublishCopy(draft.id).metaJson).ai_generated, false, "已发稿保留发布时的值");
+  explicit.work = { ...explicit.work, key: "p_7Q3M9X2K/459-no-ai", ai_generated: false };
+  const withoutAi = await send(explicit);
+  assert.equal(store.showWork(withoutAi.workId).ai_generated, false, "首次交付明确为否");
+});
+
+test("ACC-aigc-01/02 按平台重交后待发稿跟作品更新标记，已发稿保留本次请求的值", async (t) => {
+  const { buildRequest } = await import("../../adapter-youtube/src/index.mjs");
+  const { postSettings } = await import("../../adapter-tiktok-api/src/index.mjs");
+  const priorHome = process.env.HIFABU_HOME;
+  as(join(ROOT, "aigc"));
+  t.after(() => {
+    core.close();
+    as(priorHome);
+  });
+  core.migrate();
+  const group = store.addGroup({ name: "AI 声明回归组" });
+  const { id: accountId } = store.addAccount({ platform: "youtube", handle: "@aigc", groupId: group.id });
+  const oldAsset = video("aigc-first.mp4", "original video");
+  const makePlan = (asset) => ({
+    title: "平台稿 AI 声明",
+    cuts: ["排队稿", "失败待重试稿", "已发稿"].map((title) => ({
+      title, versions: [{ language: "zh", asset, meta: { deliveryPlatforms: ["youtube"] } }],
+    })),
+  });
+  const relay = { relay: true, deliveryKey: "test/aigc-retry", relayScope: "test", relayTargetIds: () => new Set([accountId]) };
+  const work = store.upsertWork({ ...makePlan(oldAsset), ai_generated: true }, relay);
+  const [queued, failed, published] = work.cutIds.map((cutId) => store.createPublish({ workId: work.id, accountId, cutId }).id);
+  core.transitionPublish(queued, "queued");
+  core.transitionPublish(failed, "queued");
+  core.transitionPublish(failed, "failed");
+  core.transitionPublish(published, "notify_pending");
+  core.transitionPublish(published, "published");
+
+  store.upsertWork(makePlan(video("aigc-repeat.mp4", "replacement video")), relay);
+  const queuedOverrides = JSON.parse(store.getPublish(queued).overrides_json);
+  assert.equal(queuedOverrides.relayPublishedV1.asset, oldAsset, "重交仍保留已确认的素材");
+  assert.ok(!Object.hasOwn(queuedOverrides.relayPublishedV1, "ai_generated"), "待发稿的快照不冻结 AI 标记");
+  const stale = JSON.parse(store.getPublish(failed).overrides_json);
+  stale.relayPublishedV1.ai_generated = true;
+  core.open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(stale), failed);
+
+  const check = (id, state, expected) => {
+    assert.equal(store.getPublish(id).state, state);
+    const copy = resolvePublishCopy(id);
+    const meta = JSON.parse(copy.metaJson);
+    assert.equal(meta.ai_generated, expected, state);
+    assert.equal(buildRequest({ copy, meta }).resource.status.containsSyntheticMedia, expected, state);
+    assert.equal(postSettings({ work_meta: copy.metaJson, overrides_json: copy.overridesJson }).aigc, expected, state);
+  };
+  for (const aiGenerated of [false, true, false]) {
+    store.setWorkAiGenerated(work.id, aiGenerated);
+    check(queued, "queued", aiGenerated);
+    check(failed, "failed", aiGenerated);
+    check(published, "published", true);
+  }
+  core.transitionPublish(failed, "queued");
+  core.transitionPublish(failed, "auto_running");
+  const input = publishInputFor(failed);
+  store.setWorkAiGenerated(work.id, true);
+  applyPublishResult(failed, { id: "aigc-retry", url: "https://example.invalid/aigc-retry", state: "published", visibility: "public" }, input, { collect: false });
+  check(queued, "queued", true);
+  check(failed, "published", false);
 });
 
 test("ACC-edit-05/07/08 已发稿再交按字段和封面内容比较，CLI 与 HTTP 确认或放弃修改", async () => {

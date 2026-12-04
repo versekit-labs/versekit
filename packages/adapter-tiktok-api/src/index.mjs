@@ -16,7 +16,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
-import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { callApi, fetchWithBackoff, classifyError, PauseError, PAUSE_CODES } from "./api.mjs";
@@ -71,7 +71,7 @@ export function postSettings(row) {
     allowStitch: t.allow_stitch === true,
     caption: String(caption ?? "").trim().slice(0, MAX_CAPTION_CHARS),
     draft: overrides.draft === true || row.mode === "draft",
-    aigc: meta.ai_generated === true || overrides.ai_generated === true,
+    aigc: aiGeneratedOfWork(row.work_meta),
   };
 }
 

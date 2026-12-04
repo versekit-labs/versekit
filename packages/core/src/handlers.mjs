@@ -656,7 +656,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...coverOf(c),
       versions: (Array.isArray(c?.versions) ? c.versions : []).map((v) => ({ ...v, ...coverOf(v), asset: blobPath(v?.asset) })),
     }));
-    return { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts };
+    return { title: m.title, source: m.source ?? joinPath(inboxDir, delivery.id), cuts, ai_generated: m.work?.ai_generated };
   }
 
   function planVersion(cutId) {
@@ -1235,6 +1235,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         work: decorateWork(overview.showWorkInScope(workId, scope?.id ?? null, options), scope?.id ?? null),
       }));
     },
+
+    "work.aiGenerated": ({ workId, ai_generated }) => store.setWorkAiGenerated(workId, ai_generated),
 
     "today": ({ group = null } = {}) => {
       const groupId = overview.resolveScope(group)?.id ?? null;

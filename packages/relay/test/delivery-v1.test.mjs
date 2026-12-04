@@ -22,6 +22,16 @@ test("ACC-covers-01: v1 accepts an optional map of known cover ratios", () => {
 });
 const examples = [...docs.matchAll(/```json\n([\s\S]+?)\n```/g)].map((match) => JSON.parse(match[1])).filter((example) => Object.hasOwn(example, "schema"));
 
+test("ACC-aigc-01: AI 声明可省略，填写时只接受布尔值", () => {
+  for (const ai_generated of [true, false]) {
+    assert.doesNotThrow(() => validateDeliveryV1({ ...examples[0], work: { ...examples[0].work, ai_generated } }));
+  }
+  for (const ai_generated of ["false", null, 0]) {
+    assert.throws(() => validateDeliveryV1({ ...examples[0], work: { ...examples[0].work, ai_generated } }),
+      { code: "invalid_manifest", message: /work\.ai_generated/ });
+  }
+});
+
 test("ACC-iface-01 JSON Schema 接受文档里的全部清单示例，拒绝缺目标组、坏哈希和未知主版本", () => {
   assert.deepEqual(deliverySchema, publicSchema, "发布机和中转部署使用与公开文件相同的规则");
   assert.equal(examples.length, 2);

@@ -12,7 +12,8 @@
       "properties": {
         "key": { "type": "string", "pattern": "^[^/\\\\]+/[^/\\\\]+$", "maxLength": 512 },
         "title": { "type": "string", "pattern": "\\S", "maxLength": 200 },
-        "language": { "type": "string", "pattern": "\\S", "maxLength": 32 }
+        "language": { "type": "string", "pattern": "\\S", "maxLength": 32 },
+        "ai_generated": { "type": "boolean" }
       }
     },
     "cuts": {

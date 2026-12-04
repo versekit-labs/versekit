@@ -242,6 +242,17 @@ export const COMMANDS = [
     audit: "never",
   },
   {
+    name: "work.aiGenerated",
+    summary: "修改作品的 AI 生成标记，用于还没发出的平台稿",
+    remote: false,
+    localOnly: true,
+    args: { workId: "string", ai_generated: "boolean" },
+    http: { method: "POST", path: "/api/works/:workId/ai-generated" },
+    cli: { usage: "hifabu work ai-generated <workId> <true|false>" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "today",
     summary: "现在要我做什么：等确认的作品（按成片）、出了问题的、已确认等时间的队列、满 24 小时的结果（含和平时比的倍数）；默认只看当前账号组，并列出其他组各有几件事",
     remote: false,

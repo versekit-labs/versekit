@@ -204,8 +204,11 @@ async function stageProject(dataDir, input, root, projectFile, invalid) {
   const preferenceFile = projectPreference(dataDir, id);
   const preference = readJson(preferenceFile);
   const group = input.group ?? preference?.group;
+  const aiGenerated = Object.hasOwn(project ?? {}, "ai_generated") ? project.ai_generated : saved?.ai_generated;
+  if (aiGenerated !== undefined && typeof aiGenerated !== "boolean") throw invalid("项目约定的 ai_generated 必须是 true 或 false。");
   const work = { key: `${id}/${input.work.episode}`, title: input.work.title,
-    ...(input.work.language != null ? { language: input.work.language } : {}) };
+    ...(input.work.language != null ? { language: input.work.language } : {}),
+    ...(aiGenerated !== undefined ? { ai_generated: aiGenerated } : {}) };
   if (typeof input.work.episode !== "string" || !input.work.episode.trim()) throw invalid("请给出稳定的期标识。");
 
   const staging = join(dataDir, "staging");
@@ -255,7 +258,7 @@ async function stageProject(dataDir, input, root, projectFile, invalid) {
     const path = join(directory, "manifest.json");
     saveJson(path, manifest);
     if (project) {
-      saveJson(projectFile, { ...project, id });
+      saveJson(projectFile, { ...project, id, ...(aiGenerated !== undefined ? { ai_generated: aiGenerated } : {}) });
     }
     if (input.rememberGroup === true) {
       mkdirSync(dirname(preferenceFile), { recursive: true, mode: 0o700 });
