@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import { paths, migrate, open, getMeta, isInitialised, emit } from "../../core/src/index.mjs";
+import { paths, migrate, open, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
@@ -982,6 +982,7 @@ async function cmdServe() {
     return data;
   }
 
+  retireBilibiliCaptionFollowups();
   const offline = has("--offline");
   if (offline) {
     // 环回测试服务也不能把请求重定向到外网。
@@ -2042,13 +2043,17 @@ async function cmdPublish() {
     const publishId = pos[2];
     const wantsUrl = sub === "confirm" && Object.hasOwn(flags, "--url");
     const url = val("--url");
-    if (!publishId || (wantsUrl && !url)) throw new Error(`用法：${command.cli.usage}`);
+    const wantsFollowup = sub === "ack" && Object.hasOwn(flags, "--followup-kind");
+    const followupKind = val("--followup-kind");
+    if (!publishId || (wantsUrl && !url) || (wantsFollowup && !followupKind)) throw new Error(`用法：${command.cli.usage}`);
     const data = await send(command.name, {
       publishId,
       ...(sub === "retry" && has("--again") ? { again: true } : {}),
       ...(wantsUrl ? { url } : {}),
+      ...(wantsFollowup ? { followupKind } : {}),
     }, { log, ...(sub === "retry" ? { timeout: 120_000 } : {}) });
-    if (human) console.log([`${publishId} → ${sub === "ack" ? "知道了" : data.state}`, data.message, data.next].filter(Boolean).join("\n"));
+    if (human && wantsFollowup) console.log(`${publishId}：${data.message}`);
+    else if (human) console.log([`${publishId} → ${sub === "ack" ? "知道了" : data.state}`, data.message, data.next].filter(Boolean).join("\n"));
     else out(data);
     return data;
   }

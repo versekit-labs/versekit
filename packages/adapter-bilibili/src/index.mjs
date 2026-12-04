@@ -5,8 +5,7 @@
 //
 // 移植自 trustbridge/videos/factory/publishers/bilibili.mjs，但改了两件事：
 //   · 账号、分区、素材都从内存数据来，不再写死在代码里
-//   · 工厂用一句 `notes` 字符串告诉人"还要去勾 AI 声明 / 传字幕 / 进合集"，
-//     这里改成三条 followup：可追踪、可核实、可关闭
+//   · 待手动勾选的 AI 声明和指定的合集用 followup 追踪
 
 import { execFile } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
@@ -129,12 +128,14 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     if (!bvid) throw new AdapterError("unknown", `biliup 投稿完成但没有拿到 BV 号，请在创作中心核对：\n${out.slice(-800)}`);
 
     const url = `https://www.bilibili.com/video/${bvid}/`;
-    // 平台要求人做的事是 followup，不是一句备注：可追踪、可核实、可关闭。
-    const followups = [
-      { kind: "declare_ai_generated", hint: "创作中心：勾选「AI 生成内容」声明" },
-      { kind: "upload_captions", hint: "创作中心：上传字幕文件", verify: "captions" },
-      ...(overrides.collection ? [{ kind: "add_to_collection", hint: `创作中心：加入合集「${overrides.collection}」`, verify: "collection" }] : []),
-    ];
+    const followups = [];
+    // biliup 没有可核实的 AI 声明参数。旧作品未提供字段时按 AI 生成处理。
+    if ((meta.ai_generated ?? true) === true) {
+      followups.push({ kind: "declare_ai_generated", hint: "创作中心：勾选「AI 生成内容」声明" });
+    }
+    if (overrides.collection) {
+      followups.push({ kind: "add_to_collection", hint: `创作中心：加入合集「${overrides.collection}」`, verify: "collection" });
+    }
 
     return { id: bvid, url, visibility: "public", state: "published", followups, ...(notes.length ? { notes } : {}) };
   } catch (err) {

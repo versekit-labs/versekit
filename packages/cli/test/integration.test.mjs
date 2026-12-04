@@ -81,7 +81,7 @@ test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + �
     assert.match(row.external_url, /bilibili\.com\/video\/BV1yy411c7mF/);
 
     const followups = db().prepare("SELECT kind FROM followup WHERE publish_id=? ORDER BY kind").all(publishId).map((r) => r.kind);
-    assert.deepEqual(followups, ["declare_ai_generated", "upload_captions"]);
+    assert.deepEqual(followups, ["declare_ai_generated"]);
 
     const collect = db().prepare("SELECT run_after, lane FROM run WHERE target_id=? AND kind='collect'").get(publishId);
     assert.ok(collect, "发布成功必须自动排采集");

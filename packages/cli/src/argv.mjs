@@ -16,6 +16,7 @@ export const VALUE_FLAGS = new Set([
   "--privacy", "--caption",
   // 确认时改正文和话题（#175）：都带值。
   "--body", "--tags",
+  "--followup-kind",
   // --data 只由 relay serve 用作中转目录；制作机命令接受它但使用完整版自己的数据目录。
   "--token", "--data", "--role",
 ]);

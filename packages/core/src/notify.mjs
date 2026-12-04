@@ -30,11 +30,11 @@ import {
   WORK_PAGE_GUIDE,
   cardKindOf,
 } from "./cards.mjs";
-import { getPublishRow } from "./publish-flow.mjs";
+import { getPublishRow, resolvePublishCopy } from "./publish-flow.mjs";
 import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
-import { getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
+import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
 import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings } from "./store.mjs";
 
 const RETRY_AFTER_MS = 60e3;
@@ -74,6 +74,13 @@ function mobileApprovalUrl(publishId) {
 
 function renderEventCard(event, context, options) {
   const { publish } = context;
+  if (event.type === "publish.needs_followup" && publish) {
+    const { kind } = event.payload ?? {};
+    if (publish.platform === "bilibili" && BILIBILI_MANUAL_FOLLOWUP_KINDS.includes(kind) && !open().prepare(
+      "SELECT 1 FROM followup WHERE publish_id = ? AND kind = ? AND state = 'open' LIMIT 1",
+    ).get(publish.id, kind)) return null;
+    context = { ...context, publish: { ...publish, title: resolvePublishCopy(publish.id).title } };
+  }
   const approvalUrl = publish && ["publish.failed", "publish.needs_human"].includes(event.type) ? mobileApprovalUrl(publish.id) : null;
   return buildEventCard(event, { ...context, ...options, approvalUrl });
 }
@@ -114,7 +121,11 @@ export async function deliverPending({ channel, binding, handlers = {}, log = ()
         continue;
       }
     } else {
-      card = renderEventCard(event, eventCardContext(event, { includeRemoved: true }), { now });
+      const context = eventCardContext(event, { includeRemoved: true });
+      card = renderEventCard(event, context, { now });
+      if (!card && event.type === "publish.needs_followup") {
+        markDelivery(conn, event.id, channel.channel, "skipped", null, now);
+      }
     }
     if (!card) continue; // 内部 trace，不该打扰人
     // 这一类在系统页「通知」里关了：记成已跳过（重新打开后不会把旧的一股脑补发），不发卡片。
@@ -233,7 +244,7 @@ const RESULT_TEXT = {
   "plan.apply": describePlanApply,
   "publish.retry": () => "已重新排队，马上会再试一次。",
   "publish.drop": () => "你选了不发了。记录留在作品页。",
-  "publish.ack": () => "已记下：你知道这条发布被锁成了私享。",
+  "publish.ack": (r) => r?.message ?? "已记下：你知道这条发布被锁成了私享。",
   "publish.unskip": () => "已恢复为待确认。",
   "publish.confirm": () => "已记下：这条由你确认发布。",
   "publish.release": () => "已放行公开。",

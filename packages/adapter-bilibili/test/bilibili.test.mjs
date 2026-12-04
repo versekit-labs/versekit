@@ -44,7 +44,7 @@ console.log(JSON.stringify({ argv: args, id: "BV1yy411c7mF" }));
   return bin;
 }
 
-function seed({ state = "queued", credential = true, scheduledAt = null, title = null } = {}) {
+function seed({ state = "queued", credential = true, scheduledAt = null, title = null, aiGenerated } = {}) {
   const n = ++seq;
   const credPath = `${process.env.HIFABU_HOME}/cookies-${n}.json`;
   if (credential) {
@@ -56,7 +56,7 @@ function seed({ state = "queued", credential = true, scheduledAt = null, title =
     `w${n}`,
     `第 ${n} 期`,
     asset,
-    JSON.stringify({ title: title ?? `测试标题 ${n}`, description: "描述", tags: ["AI", "效率"] }),
+    JSON.stringify({ title: title ?? `测试标题 ${n}`, description: "描述", tags: ["AI", "效率"], ai_generated: aiGenerated }),
     Date.now(),
   );
   db().prepare("INSERT INTO account (id, platform, handle, credential_ref, created_at) VALUES (?,?,?,?,?)").run(`a${n}`, "bilibili", `@bili${n}`, credential ? credPath : null, Date.now());
@@ -92,12 +92,13 @@ test("publish 返回 BV 号与 published，但自己不落库", async () => {
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id=?").get(publishId).n, 0, "排采集也是 core 的事");
 });
 
-test("publish 把平台要求补做的事作为 followup 返回，而不是写库", async () => {
-  const { publishId } = seed();
-  const res = await adapter.publish({ publishId });
-  const kinds = res.followups.map((f) => f.kind).sort();
-  assert.deepEqual(kinds, ["declare_ai_generated", "upload_captions"]);
-  assert.equal(res.followups.find((f) => f.kind === "upload_captions").verify, "captions");
+test("ACC-aigc-03 AI 作品和旧作品提醒勾声明，非 AI 作品无提醒", async () => {
+  for (const [aiGenerated, expected] of [[true, ["declare_ai_generated"]], [undefined, ["declare_ai_generated"]], [false, []]]) {
+    const { publishId } = seed({ aiGenerated });
+    const res = await adapter.publish({ publishId });
+    assert.equal(res.state, "published");
+    assert.deepEqual(res.followups.map((f) => f.kind), expected);
+  }
   assert.equal(db().prepare("SELECT COUNT(*) n FROM followup").get().n, 0);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM event").get().n, 0);
 });
