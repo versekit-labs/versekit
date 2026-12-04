@@ -90,11 +90,15 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
   assert.equal((await adapter.publish({ publishId, dryRun: true })).cover, cover);
   for (const scenario of ["ok", "missing", "rejected", "unknown-owner"]) {
     setCover(scenario === "missing" ? `${cover}.missing` : cover);
+    const aiGenerated = scenario !== "missing" && scenario !== "rejected";
+    core.open().prepare("UPDATE work SET meta_json = ? WHERE id = (SELECT work_id FROM publish WHERE id = ?)")
+      .run(JSON.stringify({ ai_generated: aiGenerated }), publishId);
     const uploads = [];
     const clicks = [];
     const destinations = [];
     let modalOpen = false;
     let caption = "";
+    let aiChecked = scenario === "rejected" || scenario === "unknown-owner";
     const tab = {
       async goto(url) { destinations.push(url); },
       async send() {},
@@ -128,7 +132,11 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
         clicks.push(label);
         if (label === "编辑封面") modalOpen = true;
         if (label === "保存" || label === "取消") modalOpen = false;
-        if (label === "发布") assert.equal(modalOpen, false);
+        if (label === "AI 生成的内容") aiChecked = !aiChecked;
+        if (label === "发布") {
+          assert.equal(modalOpen, false);
+          assert.equal(aiChecked, aiGenerated);
+        }
       },
       async clear() { caption = ""; },
       async type(value) { caption += value; },
@@ -139,6 +147,7 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
         if (fn.name === "coverPreview") return "default.jpg";
         if (fn.name === "coverSaveGone") return !modalOpen;
         if (fn.name === "uploadFormState") return "form";
+        if (fn.name === "findAiChecked") return aiChecked;
         return true;
       },
     };
@@ -162,6 +171,7 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
     assert.equal(destinations.at(-1), "https://www.tiktok.com/@cover");
     assert.deepEqual(uploads, scenario === "missing" ? [asset] : [asset, cover]);
     assert.equal(clicks.filter((label) => label === "发布").length, 1);
+    assert.equal(clicks.includes("AI 生成的内容"), scenario === "ok" || scenario === "rejected");
     if (scenario === "ok") assert.equal(result.notes, undefined);
     else assert.match(result.notes[0], scenario === "missing" ? /封面没设上.*文件不存在/ : /封面没设上.*图片上传被拒/);
     if (scenario === "rejected") assert.ok(clicks.includes("取消"));

@@ -486,6 +486,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const lead = batch.length ? `${batch.length} 条等你确认` : `${blockedBatch.length} 条需要先改再确认`;
       return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><b>${lead}</b>` +
         `<div class="cbar-note">${esc(stopNote || `${platNames} · 「现在发」立刻开始，「按时间发」到时间自动发`)}</div>` +
+        (work.ai_generated === false ? "" : '<div class="cbar-note">AI 生成的内容，每个平台都会按要求标注。</div>') +
         `${heldNote}${repeats}</div>` +
         `<div class="cbar-acts">${confirmButtons({ count: batch.length, disabled: !batch.length, skipAttrs, scheduledClass: "btn lg" })}</div></div>`;
     }
@@ -668,7 +669,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       `<div class="acts">${m.canApply ? `<button class="btn sm" type="button" data-miss="${esc(m.accountId)}" data-cut="${esc(cut.id)}">补上</button>` : ""}</div></div>`
     ).join("");
 
-    const soloBlocks = soloEntries.map(({ p }) => tkHtml(p, work.id)).join("");
+    const soloBlocks = soloEntries.map(({ p }) => tkHtml(p, work)).join("");
     const panelHtml = (rows || missRows) ? `<div class="plat-list" data-platform-list>${rows}${missRows}</div>` : "";
     return panelHtml + soloBlocks;
   }
@@ -817,9 +818,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
   function render() {
     const work = state.work;
+    const aiGenerated = work.ai_generated !== false;
+    const aiLabel = aiGenerated ? "AI 生成，发布时各平台会标注" : "不是 AI 生成";
+    const aiChange = aiGenerated ? "改为不是 AI 生成" : "改为 AI 生成";
+    const aiButton = `<button class="link" type="button" data-ai-generated="${!aiGenerated}" title="${aiChange}" aria-label="${aiLabel}，点击${aiChange}">${aiLabel}</button>`;
     document.title = `${work.title} · 作品详情 · Hifabu`;
     if (!(work.cuts ?? []).length) {
-      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body"><h1>${esc(work.title)}</h1></div></div>` +
+      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body"><h1>${esc(work.title)}</h1>${aiButton}</div></div>` +
         `<div class="panel empty">这个作品还没有成片。</div>`;
       return;
     }
@@ -827,7 +832,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const { html: copyHtml, enTitle } = commonCopySection(work);
     const header = `<a class="crumb" href="/works">← 作品</a>` +
       `<div class="wh"><div class="wh-th">${workThumbHtml(work)}</div>` +
-      `<div class="wh-body"><h1>${esc(work.title)}</h1><div class="wh-sum">${esc(workSummary(work))}</div>${copyHtml}</div></div>`;
+      `<div class="wh-body"><h1>${esc(work.title)}</h1>${aiButton}<div class="wh-sum">${esc(workSummary(work))}</div>${copyHtml}</div></div>`;
 
     if (state.ed) {
       const edCut = work.cuts.find((c) => c.id === state.ed.cutId) ?? work.cuts[0];
@@ -961,9 +966,17 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit]");
+    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-ai-generated]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
+    if ("aiGenerated" in d) {
+      const ai_generated = d.aiGenerated === "true";
+      const wasFocused = document.activeElement === el;
+      return act(() => VK.request(`/api/works/${encodeURIComponent(id)}/ai-generated`, { method: "POST", body: { ai_generated } }),
+        ai_generated ? "已标为 AI 生成" : "已标为不是 AI 生成").then(() => {
+        if (wasFocused && document.activeElement === document.body) main.querySelector("[data-ai-generated]")?.focus();
+      });
+    }
     if (d.see) {
       state.seeCutId = state.seeCutId === d.see ? null : d.see;
       state.cutId = d.see;

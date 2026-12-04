@@ -64,6 +64,32 @@ async function openWorkPage(work, commands = {}) {
   return { main, click, edClick, toasts };
 }
 
+test("ACC-aigc-01/02 在作品页改标记，确认面板同步显示或移除 AI 标注提示", async () => {
+  const work = {
+    id: "w_ai", title: "作品", status: { key: "awaiting_confirm" }, ai_generated: true,
+    cuts: [{ id: "c_ai", title: "成片", versions: [], publishes: [
+      { id: "p_ai", platform: "youtube", title: "平台稿", state: "pending_confirm", scheduledAt: Date.now() + 3600e3 },
+    ] }],
+  };
+  const { main, click } = await openWorkPage(work, {
+    request: async (path, options) => {
+      assert.equal(path, "/api/works/w_ai/ai-generated");
+      assert.equal(options.method, "POST");
+      work.ai_generated = options.body.ai_generated;
+    },
+  });
+  const note = /AI 生成的内容，每个平台都会按要求标注/;
+  assert.match(main.innerHTML, /AI 生成，发布时各平台会标注/);
+  assert.match(main.innerHTML, note);
+  await click({ aiGenerated: "false" });
+  assert.equal(work.ai_generated, false);
+  assert.match(main.innerHTML, /不是 AI 生成/);
+  assert.doesNotMatch(main.innerHTML, note);
+  await click({ aiGenerated: "true" });
+  assert.equal(work.ai_generated, true);
+  assert.match(main.innerHTML, note);
+});
+
 test("ACC-layout-03 标题只出现一次，一行一个平台并按要核对→等确认→已发布排序，单条平台不出现横屏/竖屏、双条时注明", async () => {
   const now = Date.now();
   const TITLE = "点了不感兴趣还在推？TikTok 可能面临巨额罚款";

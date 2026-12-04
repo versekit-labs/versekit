@@ -15,7 +15,7 @@
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { getPublish } from "../../core/src/store.mjs";
-import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
 import { openAccount, browserReady, evidencePath, sleep, findOpenTab } from "../../driver-browser/src/index.mjs";
@@ -473,6 +473,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     const row = load(publishId, givenCopy ?? undefined);
     accountId = row.account_id;
     const plan = planPost(row);
+    const aiGenerated = aiGeneratedOfWork(row.meta_json);
+    const aiStep = aiGenerated ? "打开 AI 生成内容声明" : "确认 AI 生成内容声明已关闭";
     const policy = requestedVisibility(row);
     // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）；直接调用（dry-run、测试）时
     // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
@@ -499,7 +501,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         asset,
         cover,
         ...(notes.length ? { notes } : {}),
-        steps: ["打开 TikTok Studio 上传页", "设置 1600x1000 视口", "上传视频", "填写描述与话题", "设置封面", "设置可见性", "打开 AI 生成内容声明"],
+        steps: ["打开 TikTok Studio 上传页", "设置 1600x1000 视口", "上传视频", "填写描述与话题", "设置封面", "设置可见性", aiStep],
       };
     }
 
@@ -622,18 +624,20 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
     const checked = await tab.eval(findAiChecked, [T.ai]);
     if (checked == null) throw new AdapterError("flaky_ui", "找不到「AI 生成的内容」开关，页面可能改版了");
-    if (!checked) {
+    if (checked !== aiGenerated) {
       await clickOn(tab, findAiSwitchParent, T.ai, "AI 生成的内容开关");
-      const confirm = await pointOrNull(tab, findDialogButton, T.turnOn);
-      if (confirm) {
-        await tab.click(confirm);
-        await sleep(800);
+      if (aiGenerated) {
+        const confirm = await pointOrNull(tab, findDialogButton, T.turnOn);
+        if (confirm) {
+          await tab.click(confirm);
+          await sleep(800);
+        }
       }
-      if (!(await tab.eval(findAiChecked, [T.ai]))) {
-        throw new AdapterError("flaky_ui", "「AI 生成的内容」没有打开");
+      if ((await tab.eval(findAiChecked, [T.ai])) !== aiGenerated) {
+        throw new AdapterError("flaky_ui", aiGenerated ? "「AI 生成的内容」没有打开" : "「AI 生成的内容」没有关闭");
       }
     }
-    steps.push("打开 AI 生成内容声明");
+    steps.push(aiStep);
 
     await clickOn(tab, findButton, T.post, "发布");
 

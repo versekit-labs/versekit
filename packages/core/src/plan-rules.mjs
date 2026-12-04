@@ -14,8 +14,9 @@ export const requireString = (value, field, { max = 500 } = {}) => {
  * 清单的校验与规整：只看清单本身，不碰库、不看文件在不在。work.add 入库前用它，
  * 制作机 `vk work push` 上传前也用它。支持接收超限文案的发布机会保留原文，在确认时处理。
  */
-export function checkWorkPlan({ title, source = null, cuts }, { onCopyViolation, deliveryV1 = false, allowCopyOverlimit = false } = {}) {
+export function checkWorkPlan({ title, source = null, cuts, ai_generated }, { onCopyViolation, deliveryV1 = false, allowCopyOverlimit = false } = {}) {
   const t = requireString(title, "作品标题", { max: 200 });
+  if (ai_generated !== undefined && typeof ai_generated !== "boolean") invalidPlan("work.ai_generated 必须是 true 或 false");
   if (!Array.isArray(cuts) || !cuts.length) invalidPlan("至少要有一支成片");
   const seenCuts = new Set();
   const copyOptions = { deliveryV1, allowCopyOverlimit };
@@ -302,6 +303,8 @@ export const asObject = (json) => {
     return {};
   }
 };
+
+export const aiGeneratedOfWork = (meta) => asObject(meta).ai_generated !== false;
 
 export const nonEmpty = (value) => (typeof value === "string" && value.trim() ? value : null);
 

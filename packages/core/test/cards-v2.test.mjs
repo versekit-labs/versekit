@@ -129,9 +129,18 @@ test("ACC-card-03 新作品第一张就是确认卡，数量按投递那一刻�
   assert.equal(card.header.subtitle.content, "长片 · 第 1 支，共 2 支");
   assert.equal(cb(card, "publish.approve").args.cutId, f.cutIds[0]);
   assert.doesNotMatch(text(card), /开始确认/);
+  assert.match(text(card), /AI 生成的内容，每个平台都会按要求标注/);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind = 'publish'").get().n, 0);
 
   assert.equal((await deliverPending({ channel: ch, binding, now: sentAt + 5e3 })).sent, 0, "同一个事件不会发两次");
+});
+
+test("ACC-aigc-02 作品不是 AI 生成时，确认卡只保留发布提醒", async () => {
+  const f = fixture();
+  store.setWorkAiGenerated(f.workId, false);
+  const card = await deliverNewWork(f, fakeChannel());
+  assert.doesNotMatch(text(card), /AI 生成的内容/);
+  assert.match(text(card), /没确认的到时间也不会发/);
 });
 
 test("ACC-v2-card-01 投递时已经没有待确认的：不发、不重试", async () => {

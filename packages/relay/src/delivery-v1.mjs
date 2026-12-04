@@ -25,6 +25,7 @@ export const deliverySchema = {
       key: { type: "string", pattern: "^[^/\\\\]+/[^/\\\\]+$", maxLength: 512 },
       title: label(200),
       language: label(32),
+      ai_generated: { type: "boolean" },
     }),
     cuts: {
       type: "array", minItems: 1,
@@ -118,6 +119,9 @@ function validate(value, rule, field) {
       break;
     case "integer":
       if (!Number.isInteger(value) || value < rule.minimum || value > rule.maximum) invalid();
+      break;
+    case "boolean":
+      if (typeof value !== "boolean") invalid();
       break;
   }
   if (Object.hasOwn(rule, "const") && value !== rule.const) invalid();

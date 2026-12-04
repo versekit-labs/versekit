@@ -1186,7 +1186,7 @@ window.VKPanel = function createPanel(state) {
       `<span class="ti">${esc(String(m.reason ?? "").replace(/^[^·]*·\s*/, ""))}</span>` +
       `${m.canApply ? `<button class="btn" type="button" data-miss="${esc(m.accountId)}" data-cut="${esc(cut.id)}">补上</button>` : ""}</div>`).join("");
 
-    const soloBlocks = solo.map((p) => tkHtml(p, work.id)).join("");
+    const soloBlocks = solo.map((p) => tkHtml(p, work)).join("");
 
     const stoppedBatch = pausedOf([...batch, ...solo.filter((p) => p.state === "pending_confirm")]);
     const stopNote = stoppedBatch.length ? `${[...new Set(stoppedBatch.map((p) => pfName(p.platform)))].join("、")}的出口位置变了，先暂停发布：确认后会等位置处理完再发。` : "";
@@ -1215,7 +1215,7 @@ window.VKPanel = function createPanel(state) {
       `<span class="vers">${showVers ? versions.map((v) => `<button class="btn" type="button" data-ver="${esc(cut.id)}:${esc(v.id)}" aria-pressed="${(state.ver.get(cut.id) ?? versions[0].id) === v.id}">${esc(v.language)}</button>`).join("") : ""}` +
       `${editable.length ? '<button class="btn edit" type="button" data-ed="start" data-arg="">改内容</button>' : ""}</span></div>` +
       mediaBox(cut) + coverRow(cut) +
-      `<div class="ai">${anyOpen ? "AI 生成的内容，每个平台都会按它的要求标注。标题、正文、话题和时间是建议，想改再改。" : "AI 生成的内容，每个平台都按它的要求标注了。"}</div>` +
+      (anyOpen ? `<div class="ai">${work.ai_generated === false ? "" : "AI 生成的内容，每个平台都会按要求标注。"}标题、正文、话题和时间是建议，想改再改。</div>` : "") +
       `<div class="rows">${rows}${missRows}</div>${soloBlocks}${foot}</section>`;
   }
 
@@ -1266,9 +1266,9 @@ window.VKPanel = function createPanel(state) {
     return null;
   }
 
-  function tkHtml(p, workId) {
+  function tkHtml(p, work) {
     const t = tkOf(p.id);
-    t.workId = workId;
+    t.workId = work.id;
     if (t.caption == null) t.caption = p.title ?? "";
     if (p.state === "pending_confirm" && reconfirmReason(p)) t.live = null;
     if (!t.polling && TK_RUNNING.has(p.state)) t.live = { state: p.state, error: p.error, url: p.url, waitingForLogin: Boolean(p.waitingForLogin), accountId: loginAccountId(p) };
@@ -1289,7 +1289,7 @@ window.VKPanel = function createPanel(state) {
     return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}" data-account-id="${esc(loginAccountId(p))}">${head}${tkProb}${duplicateHint(p)}${login}${missed ? `<div class="tk-note">${esc(missed)}</div>` : ""}` +
       `<div class="tk-note">发之前由你来选：隐私级别、谁能互动、文案。没选隐私级别不能 Post。</div>` +
       `<div class="tk-grid" data-tk-form>${tkForm(p, t, c)}</div>` +
-      `<div class="tk-ai"><b>AI 生成</b><span>这支视频是 AI 生成的，发布时会带 TikTok 的 AI 生成标记（is_aigc）。</span></div>` +
+      (work.ai_generated === false ? "" : `<div class="tk-ai"><b>AI 生成</b><span>这支视频是 AI 生成的，发布时会带 TikTok 的 AI 生成标记（is_aigc）。</span></div>`) +
       `<div class="tk-wm">不加水印。</div>` +
       `<div class="acts"><button class="btn" type="button" data-tk-post="${esc(p.id)}"${blocked(p) ? " disabled" : ""}>Post</button>` +
       `<button class="btn" type="button" data-tk-draft="${esc(p.id)}"${blocked(p) ? " disabled" : ""}>Send to TikTok drafts</button>` +

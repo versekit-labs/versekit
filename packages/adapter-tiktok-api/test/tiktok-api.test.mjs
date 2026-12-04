@@ -295,11 +295,11 @@ test("Direct Post：creator_info → init(FILE_UPLOAD 分片) → 上传 → 轮
     assert.equal(init.source_info.total_chunk_count, 2);
     assert.equal(init.post_info.title, "我的第一条");
     assert.equal(init.post_info.privacy_level, "SELF_ONLY");
-    // 评论、合拍、拼接默认全关（disable_* = true）；没有 AI 标记、没有水印相关字段
+    // 评论、合拍、拼接默认全关（disable_* = true）；作品缺省按 AI 生成，没有水印相关字段。
     assert.equal(init.post_info.disable_comment, true);
     assert.equal(init.post_info.disable_duet, true);
     assert.equal(init.post_info.disable_stitch, true);
-    assert.ok(!("is_aigc" in init.post_info));
+    assert.equal(init.post_info.is_aigc, true);
     assert.ok(!JSON.stringify(init).toLowerCase().includes("watermark"));
 
     // 分片：0-1023 与 1024-2999，合起来就是整个文件
@@ -322,6 +322,21 @@ test("Direct Post：人打开的开关、AI 生成标记都进请求", async () 
   assert.equal(post.disable_comment, false);
   assert.equal(post.disable_duet, false);
   assert.equal(post.disable_stitch, true);
+
+  const workId = row(id).work_id;
+  store.setWorkAiGenerated(workId, false);
+  const anotherAccount = await connectedAccount();
+  const another = store.createPublish({ workId, accountId: anotherAccount.accountId });
+  store.editPublish({ publishId: another.id, privacy: "SELF_ONLY" });
+  const draft = row(another.id);
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
+    .run(JSON.stringify({ ...JSON.parse(draft.overrides_json), ai_generated: true }), another.id);
+  db().prepare("UPDATE cut_version SET meta_json = ? WHERE id = ?").run('{"ai_generated":true}', draft.version_id);
+  store.approvePublishes({ publishId: another.id });
+  await drain();
+  assert.equal(row(another.id).state, "published");
+  assert.ok(!("is_aigc" in mock.state.lastInit.body.post_info), "成片版本和平台稿都不能覆盖作品");
+  assert.equal(post.is_aigc, true);
 });
 
 test("草稿箱：inbox/video/init，状态是「已送到草稿箱」(draft_pending)，不算已发布，且说清是你的选择", async () => {

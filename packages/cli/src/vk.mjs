@@ -1495,7 +1495,7 @@ async function cmdToday() {
 async function cmdWork() {
   const sub = pos[1];
   const log = (m) => human && console.log(m);
-  const usage = "用法：hifabu work list [--group <组>] | show <workId> | add <视频文件或图片目录> [--title <标题>] | add <清单.json> | push <清单.json> [--group <组名>] [--dry-run]";
+  const usage = "用法：hifabu work list [--group <组>] | show <workId> | ai-generated <workId> <true|false> | add <视频文件或图片目录> [--title <标题>] | add <清单.json> | push <清单.json> [--group <组名>] [--dry-run]";
   if (sub === "push") {
     const target = pos[2];
     if (!target || (Object.hasOwn(flags, "--group") && !val("--group"))) throw new Error(usage);
@@ -1523,6 +1523,7 @@ async function cmdWork() {
     if (human) {
       const w = data.work;
       console.log(`${w.title}（${w.id}）  ${w.status.label}`);
+      console.log(w.ai_generated ? "AI 生成，发布时各平台会标注" : "不是 AI 生成");
       for (const c of w.cuts) {
         console.log(`  成片 ${c.title}  ${c.status.label}`);
         for (const v of c.versions) console.log(`    版本 ${v.language.padEnd(10)}${v.asset}`);
@@ -1534,6 +1535,14 @@ async function cmdWork() {
         }
       }
     } else out(data);
+    return data;
+  }
+  if (sub === "ai-generated") {
+    const [, , workId, value] = pos;
+    if (!workId || !["true", "false"].includes(value)) throw new Error(usage);
+    const data = await send("work.aiGenerated", { workId, ai_generated: value === "true" }, { log });
+    if (human) console.log(data.ai_generated ? "已标为 AI 生成" : "已标为不是 AI 生成");
+    else out(data);
     return data;
   }
   if (sub === "add") {

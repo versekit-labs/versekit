@@ -47,7 +47,7 @@ function validateManifestForPush(manifest, clientName) {
 
 /** v1 uses file identities on the wire. The work pipeline still takes cuts with local asset paths. */
 export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") {
-  const { title, language = defaultLanguage } = manifest.work;
+  const { title, language = defaultLanguage, ai_generated } = manifest.work;
   const cuts = manifest.cuts.map(({ title: cutTitle, language: cutLanguage, platforms, video, cover, covers, copy }, i) => ({
     title: cutTitle ?? (manifest.cuts.length === 1 ? title : "成片 " + (i + 1)),
     ...(cover ? { cover: pathOf(cover) } : {}),
@@ -56,7 +56,7 @@ export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") 
     versions: [{ language: cutLanguage ?? language, asset: pathOf(video),
       ...(platforms ? { meta: { deliveryPlatforms: platforms } } : {}) }],
   }));
-  return { title, cuts };
+  return { title, cuts, ai_generated };
 }
 
 export async function getDeliveryTargetGroup(cfg, group) {
@@ -366,7 +366,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         ...(c?.cover ? { cover: rel(c.cover) } : {}),
         versions: (Array.isArray(c?.versions) ? c.versions : []).map((v) => ({ ...v, ...(v?.cover ? { cover: rel(v.cover) } : {}), asset: rel(v?.asset) })),
       }));
-      const plan = deliveryV1 ? deliveryWorkPlan(raw, (file) => rel(file.name)) : { title: raw?.title, source: raw?.source, cuts: legacyCuts() };
+      const plan = deliveryV1 ? deliveryWorkPlan(raw, (file) => rel(file.name))
+        : { title: raw?.title, source: raw?.source, cuts: legacyCuts(), ai_generated: raw?.work?.ai_generated };
       const { cuts } = plan;
       // 结构仍按 work.add 校验。专属文案的超限由发布机能力决定是否允许交付。
       const rejected = [];
@@ -533,6 +534,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const wire = deliveryV1 ? raw : {
         title: raw.title,
         ...(raw.source == null ? {} : { source: rel(raw.source.trim()) }),
+        ...(plan.ai_generated !== undefined ? { work: { ai_generated: plan.ai_generated } } : {}),
         cuts: cuts.map((c) => ({ ...c, ...blobOf(c), versions: c.versions.map((v) => ({ ...v, ...blobOf(v), asset: "blob:" + bySha.get(v.asset).sha256 })) })),
       };
       const id = newDeliveryId();

@@ -11,7 +11,7 @@ import { queueCollect, queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
-import { asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
+import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
 
@@ -443,6 +443,13 @@ export function getWork(workId) {
   return open().prepare("SELECT * FROM work WHERE id = ?").get(workId) ?? null;
 }
 
+export function setWorkAiGenerated(workId, ai_generated) {
+  const result = open().prepare("UPDATE work SET meta_json = json_set(COALESCE(meta_json, '{}'), '$.ai_generated', json(?)) WHERE id = ?")
+    .run(JSON.stringify(ai_generated), workId);
+  if (!result.changes) fail(`没有这个作品：${workId}（到作品页看有哪些）`, "vk work list");
+  return { workId, ai_generated };
+}
+
 const editedList = (json) => {
   try {
     const list = JSON.parse(json ?? "[]");
@@ -529,11 +536,11 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
  * copy 是 Claude 入库时写好的各平台文案（见 normaliseCopy）；成片级打底、版本级覆盖，
  * 整理后存进每个语言版本的 meta_json.copy。
  */
-export function upsertWork({ title, source = null, cuts, meta = null }, {
+export function upsertWork({ title, source = null, cuts, meta = null, ai_generated }, {
   relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts, relayDelivery,
 } = {}) {
   const deliveryV1 = deliveryKey != null;
-  const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts }, { deliveryV1, allowCopyOverlimit: relay });
+  const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts, ai_generated }, { deliveryV1, allowCopyOverlimit: relay });
 
   const conn = open();
   const now = Date.now();
@@ -622,6 +629,7 @@ export function upsertWork({ title, source = null, cuts, meta = null }, {
     if (existed) {
       conn.prepare("UPDATE work SET title = ?, meta_json = COALESCE(?, meta_json) WHERE id = ?").run(t, meta ? JSON.stringify(meta) : null, work.id);
     }
+    if (ai_generated !== undefined) setWorkAiGenerated(work.id, ai_generated);
     // work.asset_path 跟着第一支成片的第一个版本走：适配器至今仍直接读这一列。
     const first = conn
       .prepare(
@@ -801,6 +809,7 @@ function effectiveCopyOfRow(row) {
  * core 解析好、交给适配器的文案（ACC-v2-copy-03）：适配器不再 JOIN `work` 表取标题/元数据。
  * 返回 { title, body, tags, language, cutId, cutTitle, workTitle, metaJson, overridesJson }：
  * `metaJson` 是作品 meta 叠语言版本 meta、再用解析后的标题/正文/话题盖住同名字段（平台专属字段原样保留），
+ * AI 声明来自作品。已发的交付稿保留发出时的值。
  * 适配器里原有的纯函数（planNote / planPost / postSettings）读它就行；`overridesJson` 是这条平台稿自己的。
  */
 export function resolvePublishCopy(publishId) {
@@ -819,8 +828,9 @@ export function resolvePublishCopy(publishId) {
   if (!row) fail(`没有这条发布：${publishId}`);
   const copy = effectiveCopyOfRow(row);
   const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, ...versionRest } = asObject(row.version_meta);
-  const meta = { ...asObject(row.work_meta), ...versionRest, title: copy.title, body: copy.body, description: copy.body, tags: copy.tags };
   const published = asObject(row.overrides_json).relayPublishedV1;
+  const meta = { ...asObject(row.work_meta), ...versionRest, ai_generated: aiGeneratedOfWork(published ?? row.work_meta),
+    title: copy.title, body: copy.body, description: copy.body, tags: copy.tags };
   if (published) {
     delete meta.cover;
     delete meta.covers;
@@ -842,7 +852,7 @@ function publishedSnapshot(conn, row, input) {
   const { title, body, tags, language, workTitle, cutTitle, metaJson } = input?.copy ?? resolvePublishCopy(row.id);
   const asset = input?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
   const { cover, covers } = asObject(metaJson);
-  return { title, body, tags, language, workTitle, cutTitle, asset, cover, ...(covers ? { covers } : {}) };
+  return { title, body, tags, language, workTitle, cutTitle, asset, cover, ...(covers ? { covers } : {}), ai_generated: aiGeneratedOfWork(metaJson) };
 }
 
 /** Record the resolved v1 draft when it leaves the queue. Subsequent cut updates can safely change shared media and defaults. */
@@ -1129,6 +1139,7 @@ function workView(work, coverAdapters, preflightDraft) {
   return {
     id: work.id,
     title: work.title,
+    ai_generated: aiGeneratedOfWork(work.meta_json),
     source: work.source ?? null,
     asset: work.asset_path,
     createdAt: work.created_at,

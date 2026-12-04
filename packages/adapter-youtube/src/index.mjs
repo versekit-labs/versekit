@@ -14,7 +14,6 @@
 // 平台稿参数（逐条放在平台稿 overrides.youtube，或作品 / 成片 meta.youtube；逐条的优先）：
 //   privacy          public | unlisted | private（缺省用平台稿的可见性）
 //   category_id      类目 id（缺省 config 的 youtube.default_category_id，再缺省 22）
-//   contains_synthetic_media   true | false（缺省不声明；meta.ai_generated 为 true 时按 true）
 //   made_for_kids    缺省 false
 //   playlist         按名字找已有播放列表（找不到只记 notes，不新建）；playlist_id 直接指定 id
 //   captions         { path, language, name } 字幕文件（可选）
@@ -24,7 +23,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { closeSync, existsSync, openSync, readSync, readFileSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
-import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { callApi, classifyError, QuotaExceededError, readJson, requestJson, backoffBaseMs } from "./api.mjs";
@@ -101,9 +100,8 @@ export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "pu
     ...(scheduled ? { publishAt: new Date(scheduledAt).toISOString() } : {}),
     selfDeclaredMadeForKids: params.made_for_kids === true,
     embeddable: true,
+    containsSyntheticMedia: aiGeneratedOfWork(meta),
   };
-  const synthetic = typeof params.contains_synthetic_media === "boolean" ? params.contains_synthetic_media : meta.ai_generated === true ? true : null;
-  if (synthetic !== null) status.containsSyntheticMedia = synthetic;
   const language = /^[a-z]{2,3}(-[A-Za-z0-9]+)*$/.test(copy.language ?? "") ? copy.language : null; // 来自成片的语言版本；default 之类不传
   const snippet = {
     title,

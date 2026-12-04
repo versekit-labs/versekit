@@ -215,7 +215,7 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
   for (const [id, episode, projectRules] of [
     ["p_numbered", "02", { episodes: { video: "{episode}*.mp4", pick: "highest-version" } }],
     ["p_nested", "07", { episodes: {} }],
-    ["p_named", "work_01", { episodes: {}, works: { "纸飞机": "work_01" } }],
+    ["p_named", "work_01", { episodes: {}, works: { "纸飞机": "work_01" }, ai_generated: false }],
   ]) {
     const expected = pretty({ id, ...projectRules });
     writeFileSync(file, expected);
@@ -226,6 +226,7 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
     const doc = JSON.parse(readFileSync(manifest));
     assert.equal(group, "记住的组");
     assert.equal(doc.work.key, `${id}/${episode}`);
+    assert.equal(doc.work.ai_generated, projectRules.ai_generated);
     assert.deepEqual(doc.cuts[0].video, { name: video, sha256: sha("fixture"), size: 7 });
     assert.equal(readFileSync(file, "utf8"), expected);
   }
