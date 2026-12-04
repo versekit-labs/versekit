@@ -11,11 +11,11 @@ import { queueCollect, queuePublish } from "./runner.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
-import { asObject, changedPublishedFields, checkWorkPlan, CONFIRMABLE_STATES, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, effectiveOverrides, nonEmpty, requireString, textList } from "./plan-rules.mjs";
+import { asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
 
-export { checkWorkPlan, CONFIRMABLE_STATES, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
+export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
 export const PUBLISH_MODES = ["auto", "draft", "notify", "manual"];
 export const PUBLISH_VISIBILITIES = ["public", "private", "friends", "private_then_public"];
@@ -786,10 +786,17 @@ export function effectiveTitle(row) {
   return effectiveCopyOfRow(row).title;
 }
 
+/** 兼容旧版退回待确认时仍留着发布快照的平台稿。 */
+function effectiveOverrides(overrides, state) {
+  const ov = asObject(overrides);
+  if (!CONFIRMABLE_STATES.includes(state) || !Object.hasOwn(ov, "relayPublishedV1")) return ov;
+  const { relayPublishedV1: _snapshot, ...live } = ov;
+  return live;
+}
+
 function effectiveCopyOfRow(row) {
   return effectiveCopy({
-    overrides: row?.overrides_json ?? row?.overrides,
-    state: row?.state,
+    overrides: effectiveOverrides(row?.overrides_json ?? row?.overrides, row?.state),
     versionMeta: row?.version_meta,
     workMeta: row?.work_meta_json ?? row?.work_meta,
     cutTitle: row?.cut_title ?? row?.cutTitle,
@@ -1614,6 +1621,9 @@ export const patchFeishuDelivery = (patch) => {
 //
 // 与 approval.mjs 的区别：那是「签名审批链接」，处理的是已经失败 / 阻塞的平台稿要不要重试；
 // 这里是「还没发过的平台稿要不要发」。两者不共用状态集合，命令名也不重叠。
+
+/** 等人拍板的状态：待确认，以及「这支先不发」之后还能再确认的。 */
+export const CONFIRMABLE_STATES = ["pending_confirm", "skipped"];
 
 /**
  * 逐条决定的平台：按成片确认时**不会**被带上（ACC-v2-confirm-02），每条由人单独选
@@ -2497,7 +2507,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
   const links = [];
   for (const [id, { row, overrides, changes }] of after) {
     const ctx = { workMeta: work.meta_json, cutTitle: cut.title, workTitle: work.title };
-    const was = effectiveCopy({ overrides: row.overrides_json, state: row.state, versionMeta: row.version_meta, ...ctx });
+    const was = effectiveCopy({ overrides: effectiveOverrides(row.overrides_json, row.state), versionMeta: row.version_meta, ...ctx });
     const editsGeneric = version?.id === row.version_id;
     const draft = {
       overrides,
@@ -2509,7 +2519,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
     for (const message of copyViolations(row.platform, next)) if (!had.includes(message)) problems.push({ publishId: id, platform: row.platform, message });
     if (row.state === "queued" && (editsGeneric || COPY_FIELDS.some((field) => Object.hasOwn(changes, field)))) {
       // 校验这次要写入的文案，即使这条稿的实际发布仍用已冻结的快照。
-      const copy = effectiveCopy({ ...draft, state: "pending_confirm" });
+      const copy = effectiveCopy({ ...draft, overrides: effectiveOverrides(overrides, "pending_confirm") });
       for (const issue of publishCopyLinkBlockers(row.platform, copy, JSON.stringify(overrides))) {
         links.push({ ...issue, publishId: id, platform: row.platform });
       }
