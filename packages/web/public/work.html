@@ -635,6 +635,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         loginAdvisory(p) ? `<div class="sub">${pendingLoginHtml(p)}</div>` : "",
         missed ? `<div class="sub">${esc(missed)}</div>` : "",
         legacyDouyinDraft(p) ? `<div class="sub">${legacyDraftNote}</div>` : "",
+        ...(p.followups ?? []).map(({ kind, hint }) => {
+          const ai = kind === "declare_ai_generated";
+          const label = ai ? "已经勾好了" : "已经加好了";
+          const detail = ai ? "给这条勾上 AI 生成声明" : hint || "把这条加入合集";
+          return `<div class="say wait"><i class="dot wait" aria-hidden="true"></i><span>${esc(detail)}</span>` +
+            `<button class="btn sm" type="button" data-ack="${esc(p.id)}" data-followup-kind="${esc(kind)}">${label}</button></div>`;
+        }),
         state.opened.has(p.id) ? detHtml(p) : "",
       ].filter(Boolean);
 
@@ -985,7 +992,15 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       else act(() => VK.skipCut(d.skip), "好，先不发", { advance: true });
       return;
     }
-    if (d.ack) { act(() => VK.ackPublish(d.ack), "已标为改好"); return; }
+    if (d.ack) {
+      if (d.followupKind) {
+        act(async () => {
+          const result = await VK.ackPublish(d.ack, { followupKind: d.followupKind });
+          window.VKShell?.toast(result.message);
+        });
+      } else act(() => VK.ackPublish(d.ack), "已标为改好");
+      return;
+    }
 
     const entries = allEntries(state.work);
     const findEntry = (pubId) => entries.find(({ p }) => p.id === pubId);

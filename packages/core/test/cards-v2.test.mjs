@@ -15,6 +15,7 @@ const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const cards = await import("../src/cards.mjs");
 const { deliverPending, handleCardEvent, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
+const { publishInputFor } = await import("../src/publish-flow.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { normalizeFormValue } = await import("../../channel-feishu/src/index.mjs");
 
@@ -236,6 +237,50 @@ test("ACC-v2-card-02 实际发出的确认卡片：每条待确认平台稿一�
   assert.match(rows[0].content, /\*\*抖音\*\*　抖音专属标题/);
   assert.match(rows[1].content, /\*\*小红书\*\*/);
   assert.match(text(card), /这支有 2 条可以确认/);
+});
+
+test("ACC-edit-15 旧版已退回稿的确认卡与编辑表单使用当前文案", async () => {
+  const f = fixture();
+  const ch = fakeChannel();
+  const publishId = f.pubs["0:bilibili"];
+  const row = store.getPublish(publishId);
+  const title = "第二版标题";
+  const body = "第二版正文\nhttps://example.org/guide";
+  db().prepare("UPDATE cut_version SET meta_json = ? WHERE id = ?")
+    .run(JSON.stringify({ copy: { default: { title, tags: ["新话题"] } } }), row.version_id);
+  // 旧库从排队退回待确认时，仍保留再交付前冻结的第一版文案。
+  const overrides = JSON.stringify({ body, relayPublishedV1: { title: "第一版标题", body: "第一版正文", tags: ["旧话题"] } });
+  db().prepare("UPDATE publish SET overrides_json = ?, error_code = ?, error_message = ? WHERE id = ?")
+    .run(overrides, "missed_while_logged_out", "因为没登录错过了排期，还要发的话再确认一次", publishId);
+
+  const shown = store.showWork(f.workId).cuts[0].publishes.find(({ id }) => id === publishId);
+  assert.equal(shown.title, title);
+  assert.equal(shown.body, body);
+  const confirm = await deliverNewWork(f, ch);
+  assert.match(text(confirm), /\*\*B站\*\*　第二版标题/);
+  assert.doesNotMatch(text(confirm), /第一版标题/);
+  await click(ch, confirm, "card.edit");
+  const edit = ch.updates().at(-1).card;
+  const { elements } = edit.body.elements.find(({ tag }) => tag === "form");
+  const form = Object.fromEntries(elements.filter(({ name }) => name === "title_bilibili" || name === "body_bilibili")
+    .map(({ name, default_value }) => [name, default_value]));
+  assert.deepEqual(form, { title_bilibili: title, body_bilibili: body });
+  await click(ch, edit, "publish.edit", { form });
+  assert.equal(store.getPublish(publishId).overrides_json, overrides, "原样提交不能覆盖当前文案");
+  const unchanged = ch.updates().at(-1).card;
+  assert.match(text(unchanged), /没有改动/);
+
+  const remove = unchanged.body.elements.find((el) => el.text?.content === "删掉链接");
+  assert.ok(remove);
+  await click(ch, unchanged, "publish.edit", { value: remove.behaviors[0].value });
+  const ready = ch.updates().at(-1).card;
+  assert.doesNotMatch(text(ready), /B站不能放链接/);
+  await click(ch, ready, "publish.approve");
+  assert.equal(stateOf(publishId), "queued");
+  const { copy } = publishInputFor(publishId);
+  assert.equal(copy.title, title);
+  assert.equal(copy.body, "第二版正文");
+  assert.deepEqual(copy.tags, ["新话题"]);
 });
 
 test("ACC-v2-card-02 改标题或时间：上一张卡片原地换成表单；取消在表单外面，表单里没有带回调的重置", async () => {
