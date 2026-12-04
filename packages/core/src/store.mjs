@@ -794,7 +794,7 @@ function effectiveOverrides(overrides, state) {
   return live;
 }
 
-function effectiveCopyOfRow(row) {
+export function effectiveCopyOfRow(row) {
   return effectiveCopy({
     overrides: effectiveOverrides(row?.overrides_json ?? row?.overrides, row?.state),
     versionMeta: row?.version_meta,
