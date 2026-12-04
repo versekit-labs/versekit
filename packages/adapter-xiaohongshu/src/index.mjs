@@ -178,12 +178,30 @@ function coverSample(image) {
   const width = image?.naturalWidth ?? image?.width;
   const height = image?.naturalHeight ?? image?.height;
   if (!width || !height) return null;
+  // Average each region so its color stays stable when the platform scales the image.
+  const blockSize = 8;
+  const size = 16 * blockSize;
   const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 16;
+  canvas.width = canvas.height = size;
   const context = canvas.getContext("2d");
   try {
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    return { ratio: width / height, pixels: [...context.getImageData(0, 0, canvas.width, canvas.height).data] };
+    context.imageSmoothingQuality = "high";
+    context.drawImage(image, 0, 0, size, size);
+    const { data } = context.getImageData(0, 0, size, size);
+    const pixels = [];
+    for (let y = 0; y < size; y += blockSize) {
+      for (let x = 0; x < size; x += blockSize) {
+        const sums = [0, 0, 0, 0];
+        for (let row = y; row < y + blockSize; row++) {
+          for (let col = x; col < x + blockSize; col++) {
+            const offset = (row * size + col) * 4;
+            for (let channel = 0; channel < 4; channel++) sums[channel] += data[offset + channel];
+          }
+        }
+        pixels.push(...sums.map((sum) => Math.round(sum / blockSize ** 2)));
+      }
+    }
+    return { ratio: width / height, pixels };
   } catch {
     return null; // An unfinished or cross-origin preview may not expose its pixels.
   }
@@ -510,7 +528,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
     await uploadVideo(tab, set.files[0], step);
 
-    let coverFailure = null;
+    let coverSet = false;
     if (cover) {
       step("设置封面");
       let dialogDom = "";
@@ -518,12 +536,20 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         await setVideoCover(tab, cover, (dom) => {
           if (dom) dialogDom = dom;
         });
+        coverSet = true;
       } catch (err) {
         signal?.throwIfAborted();
         if (await tab.eval("location.pathname.includes('/login')")) throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
         const message = `封面没设上：${err.message}`.slice(0, 500);
         const evidence = await captureCoverFailure(tab, accountId, dialogDom);
-        coverFailure = { code: "cover_not_set", platform: "xiaohongshu", message, evidence };
+        // Keep the warning and evidence even if a later publish step fails.
+        emit({
+          type: "publish.cover_not_set",
+          severity: "warn",
+          publishId,
+          payload: { code: "cover_not_set", platform: "xiaohongshu", message, evidence },
+          dedupeKey: `publish:${publishId}:cover_not_set`,
+        });
         notes.push(message);
         if (!(await tab.eval(COVER_CLOSED))) {
           const cancel = await at(tab, coverControl(COVER_CANCEL, coverDialog));
@@ -603,15 +629,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       );
     }
 
-    if (coverFailure) {
-      emit({
-        type: "publish.cover_not_set",
-        severity: "warn",
-        publishId,
-        payload: coverFailure,
-        dedupeKey: `publish:${publishId}:cover_not_set`,
-      });
-    } else if (cover) {
+    if (coverSet) {
       emit({
         type: "publish.cover_set",
         publishId,

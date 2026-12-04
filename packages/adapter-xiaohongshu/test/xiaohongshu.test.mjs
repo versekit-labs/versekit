@@ -14,7 +14,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-xhs-"));
 
 const core = await import("../../core/src/index.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
-const { applyPublishResult } = await import("../../core/src/publish-flow.mjs");
+const { applyPublishError, applyPublishResult } = await import("../../core/src/publish-flow.mjs");
 const { showWork } = await import("../../core/src/store.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 const { planImageNote, rejectionSentenceOf, submitAndWait, submitVerdict, NET_HOOK } = await import("../src/image-note.mjs");
@@ -191,7 +191,7 @@ function simulatedVideoPage(scenario) {
       return {
         getContext: () => ({
           drawImage: (source) => { pixels = source.pixels; },
-          getImageData: () => ({ data: new Uint8Array(16 * 16 * 4).fill(pixels) }),
+          getImageData: (_x, _y, width, height) => ({ data: new Uint8Array(width * height * 4).fill(pixels) }),
         }),
       };
     },
@@ -321,6 +321,51 @@ test("ACC-cover-08 同为 3:4 的首帧刷新不算设上，内容一致时才�
       assert.match(dom, /^<div role="dialog">自定义封面/);
       assert.equal(dom.length, 8192);
     }
+  }
+});
+
+test("ACC-cover-08 发布前失败或发布结果待确认时仍保留封面警告与取证", async () => {
+  const dir = imageDir("video-cover-unconfirmed", ["clip.mp4", "version.jpg"]);
+  const cover = join(dir, "version.jpg");
+  for (const outcome of ["flaky_ui", "result_unconfirmed"]) {
+    const publishId = fixture(join(dir, "clip.mp4"));
+    const { tab, clicks } = simulatedVideoPage("first-frame");
+    if (outcome === "flaky_ui") {
+      const waitFor = tab.waitFor;
+      tab.waitFor = async (expr, args, options) => {
+        if (options.what === "发布按钮可用") throw new Error("等不到发布按钮");
+        return waitFor(expr, args, options);
+      };
+    } else {
+      tab.collectJson = async (_match, run) => {
+        await run();
+        return [];
+      };
+    }
+    await assert.rejects(adapter.publish({ publishId, tab, covers: { "3:4": cover } }), (error) => {
+      assert.equal(error.code, outcome);
+      applyPublishError(publishId, error);
+      return true;
+    });
+    assert.equal(clicks.filter((label) => label === "发布").length, Number(outcome === "result_unconfirmed"));
+    const events = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_not_set'").all(publishId);
+    assert.equal(events.length, 1);
+    const { message, evidence } = JSON.parse(events[0].payload_json);
+    assert.match(message, /^封面没设上：/);
+    assert.equal(readFileSync(evidence.screenshot, "utf8"), "offline screenshot");
+    assert.match(readFileSync(evidence.dialog, "utf8"), /^<div role="dialog">自定义封面/);
+    const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
+    const work = showWork(workId);
+    const [publish] = work.cuts[0].publishes;
+    if (outcome === "result_unconfirmed") {
+      assert.equal(publish.state, "notify_pending");
+      assert.equal(publish.error.code, "result_unconfirmed");
+    }
+    assert.equal(publish.coverWarning.message, message);
+    assert.equal(publish.coverSet, undefined);
+    const html = await renderWork(work);
+    assert.match(html, /class="cvbad" role="alert"[^>]*>小红书 封面没设上/);
+    assert.match(html, /<summary>看经过<\/summary>[\s\S]*小红书 封面没设上/);
   }
 });
 // ---- ACC-publish-08 / 09：以发布接口响应为准；点击后判不出不可重试
