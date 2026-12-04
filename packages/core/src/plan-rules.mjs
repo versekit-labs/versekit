@@ -307,6 +307,17 @@ export const nonEmpty = (value) => (typeof value === "string" && value.trim() ? 
 
 export const textList = (v) => (Array.isArray(v) ? v.filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim()) : null);
 
+/** 等人拍板的状态，包括「这支先不发」之后还能再确认的。 */
+export const CONFIRMABLE_STATES = ["pending_confirm", "skipped"];
+
+/** 兼容旧版退回待确认时仍留着发布快照的平台稿。 */
+export function effectiveOverrides(overrides, state) {
+  const ov = asObject(overrides);
+  if (!CONFIRMABLE_STATES.includes(state) || !Object.hasOwn(ov, "relayPublishedV1")) return ov;
+  const { relayPublishedV1: _snapshot, ...live } = ov;
+  return live;
+}
+
 /**
  * 一条平台稿「现在点确认，实际会发出去」的标题、正文、话题（ACC-v2-plan-03 / ACC-v2-copy-03）。
  *
@@ -316,8 +327,8 @@ export const textList = (v) => (Array.isArray(v) ? v.filter((t) => typeof t === 
  * 成片标题 > 作品标题。正文、话题没有就是空，不编造。生效文案只在这一处算，发布、卡片、页面都读它。
  * 平台自己的限制仍在适配器里判；这里给的是页面、卡片、适配器共用的那一个值。
  */
-export function effectiveCopy({ overrides, versionMeta, workMeta, cutTitle = null, workTitle = null }) {
-  const ov = asObject(overrides);
+export function effectiveCopy({ overrides, state, versionMeta, workMeta, cutTitle = null, workTitle = null }) {
+  const ov = effectiveOverrides(overrides, state);
   if (ov.relayPublishedV1) {
     const { title, body, tags } = ov.relayPublishedV1;
     return { title, body, tags };
