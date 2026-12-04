@@ -12,7 +12,7 @@
 
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { emit, open } from "../../core/src/index.mjs";
+import { emit, newId, open } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
@@ -267,6 +267,22 @@ async function captureCoverFailure(tab, accountId, previousDom) {
     }
   }
   return { screenshot, dialog };
+}
+
+function recordCoverOutcome(publishId, outcome, payload) {
+  const event = {
+    type: `publish.${outcome}`,
+    severity: outcome === "cover_not_set" ? "warn" : "info",
+    publishId,
+    payload,
+  };
+  // Use the existing key for the first outcome of each kind. For a warning,
+  // this also deduplicates the summary core emits from the adapter's notes.
+  // A later attempt is its own event and can have different evidence.
+  const key = `publish:${publishId}:${outcome}`;
+  if (!emit({ ...event, dedupeKey: key })) {
+    emit({ ...event, dedupeKey: `${key}:${newId("attempt")}` });
+  }
 }
 
 /** 通过编辑器的话题面板加一个真话题；面板里没有就跳过并记录。 */
@@ -543,13 +559,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         const message = `封面没设上：${err.message}`.slice(0, 500);
         const evidence = await captureCoverFailure(tab, accountId, dialogDom);
         // Keep the warning and evidence even if a later publish step fails.
-        emit({
-          type: "publish.cover_not_set",
-          severity: "warn",
-          publishId,
-          payload: { code: "cover_not_set", platform: "xiaohongshu", message, evidence },
-          dedupeKey: `publish:${publishId}:cover_not_set`,
-        });
+        recordCoverOutcome(publishId, "cover_not_set", { code: "cover_not_set", platform: "xiaohongshu", message, evidence });
         notes.push(message);
         if (!(await tab.eval(COVER_CLOSED))) {
           const cancel = await at(tab, coverControl(COVER_CANCEL, coverDialog));
@@ -629,14 +639,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       );
     }
 
-    if (coverSet) {
-      emit({
-        type: "publish.cover_set",
-        publishId,
-        payload: { filename: basename(cover) },
-        dedupeKey: `publish:${publishId}:cover_set`,
-      });
-    }
+    if (coverSet) recordCoverOutcome(publishId, "cover_set", { filename: basename(cover) });
 
     // 视频路径行为不变（流程与超时都和以前一样）；只把返回的 visibility/state 修正成契约值：
     // 旧值是 "公开" 且没有 state，applyPublishResult 会直接打回，等于平台发完了、库里却记失败。

@@ -13,6 +13,7 @@ import { createContext, runInContext } from "node:vm";
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-xhs-"));
 
 const core = await import("../../core/src/index.mjs");
+const { buildHandlers } = await import("../../core/src/adapters.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
 const { applyPublishError, applyPublishResult } = await import("../../core/src/publish-flow.mjs");
 const { showWork } = await import("../../core/src/store.mjs");
@@ -292,6 +293,7 @@ test("ACC-cover-08 同为 3:4 的首帧刷新不算设上，内容一致时才�
     const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
     const work = showWork(workId);
     const published = work.cuts[0].publishes[0];
+    assert.equal(published.coverHistory, undefined);
     assert.deepEqual(uploads, scenario === "missing" ? [video] : [video, cover]);
     assert.equal(clicks.filter((label) => label === "发布").length, 1);
     const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_not_set'").get(publishId);
@@ -368,6 +370,63 @@ test("ACC-cover-08 发布前失败或发布结果待确认时仍保留封面警�
     assert.match(html, /<summary>看经过<\/summary>[\s\S]*小红书 封面没设上/);
   }
 });
+
+for (const retry of ["ok", "first-frame"]) {
+  test(`ACC-cover-08 同一平台稿重试：${retry === "ok" ? "成功后收起红字，保留失败经过" : "再次失败保留两次现场"}`, async () => {
+    const dir = imageDir(`video-cover-retry-${retry}`, ["clip.mp4", "version.jpg"]);
+    const cover = join(dir, "version.jpg");
+    const publishId = fixture(join(dir, "clip.mp4"), { covers: { "3:4": cover } });
+    const first = simulatedVideoPage("first-frame");
+    const waitFor = first.tab.waitFor;
+    first.tab.waitFor = async (expr, args, options) => {
+      if (options.what === "发布按钮可用") throw new Error("等不到发布按钮");
+      return waitFor(expr, args, options);
+    };
+    let tab = first.tab;
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none", cover: adapter.capabilities.cover,
+      adapter: { publish: (input) => adapter.publish({ ...input, tab }) },
+    }]);
+    const run = { id: `attempt_${publishId}`, target_id: publishId };
+    await assert.rejects(handlers.publish(run), { code: "flaky_ui" });
+    assert.ok(!first.clicks.includes("发布"));
+    const events = db().prepare(`SELECT created_at, dedupe_key, payload_json FROM event
+      WHERE publish_id = ? AND type = 'publish.cover_not_set' ORDER BY created_at, rowid`);
+    assert.equal(events.all(publishId).length, 1);
+
+    tab = simulatedVideoPage(retry).tab;
+    assert.equal((await handlers.publish(run)).state, "published");
+    const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
+    const work = showWork(workId);
+    const [publish] = work.cuts[0].publishes;
+    assert.equal(publish.coverHistory.length, 2);
+    const html = await renderWork(work);
+    const warnings = events.all(publishId);
+
+    if (retry === "ok") {
+      assert.equal(publish.coverWarning, undefined);
+      assert.equal(publish.coverSet.filename, "version.jpg");
+      assert.equal(warnings.length, 1);
+      assert.doesNotMatch(html, /class="cvbad" role="alert"/);
+      assert.match(html, /<summary>看经过<\/summary>[\s\S]*第 1 次核对，封面没设上[\s\S]*第 2 次核对，封面已设为 version\.jpg/);
+    } else {
+      assert.equal(warnings.length, 2);
+      assert.ok(warnings.every(({ dedupe_key }) => dedupe_key));
+      assert.notEqual(warnings[0].dedupe_key, warnings[1].dedupe_key);
+      assert.equal(publish.coverSet, undefined);
+      assert.equal(publish.coverWarning.at, warnings[1].created_at);
+      assert.match(html, /class="cvbad" role="alert"[^>]*>小红书 封面没设上/);
+      assert.match(html, /<summary>看经过<\/summary>[\s\S]*第 1 次核对，封面没设上[\s\S]*第 2 次核对，封面没设上/);
+      const [earlier, latest] = warnings.map(({ payload_json }) => JSON.parse(payload_json).evidence);
+      assert.notEqual(earlier.screenshot, latest.screenshot);
+      assert.notEqual(earlier.dialog, latest.dialog);
+      for (const { screenshot, dialog } of [earlier, latest]) {
+        assert.equal(readFileSync(screenshot, "utf8"), "offline screenshot");
+        assert.match(readFileSync(dialog, "utf8"), /^<div role="dialog">自定义封面/);
+      }
+    }
+  });
+}
 // ---- ACC-publish-08 / 09：以发布接口响应为准；点击后判不出不可重试
 import { noteIdFromPublishResponse, findPostedNote } from "../src/index.mjs";
 import { ERROR_CODES, isRetryable } from "../../core/src/errors.mjs";
