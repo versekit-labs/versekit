@@ -251,7 +251,10 @@ test("授权：回调在 127.0.0.1 临时端口的 /callback/youtube/，链接�
   assert.equal(redirect.hostname, "127.0.0.1");
   assert.equal(redirect.pathname, "/callback/youtube/");
   assert.equal((await fetch(`${redirect.origin}/other`)).status, 404);
-  await mock.approve(first.url, { code: "code_port" });
+  const response = await mock.approve(first.url, { code: "code_port" });
+  const html = await response.text();
+  assert.match(html, /<h1>授权完成<\/h1><p>可以关掉这个页面，回到 Hifabu。<\/p>/);
+  assert.doesNotMatch(html, /versekit/i);
   const done = await coreHandlers["account.connect"]({ accountId: id, timeoutMs: 5000 });
   assert.equal(done.state, "connected");
   assert.equal(done.displayName, "Mock Channel");
@@ -271,7 +274,10 @@ test("授权：state 不符 → 拒绝并给人话、不用其中的 code、端�
   assert.equal(acct(id).credential_ref, null);
 
   const second = await coreHandlers["account.connect"]({ accountId: id });
-  await mock.approve(second.url, { error: "access_denied" });
+  const response = await mock.approve(second.url, { error: "access_denied" });
+  const html = await response.text();
+  assert.match(html, /你在 Google 页面上取消了授权。回到 Hifabu 可以重新开始。/);
+  assert.doesNotMatch(html, /versekit/i);
   await assert.rejects(coreHandlers["account.connect"]({ accountId: id, timeoutMs: 5000 }), /取消了授权/);
 });
 
@@ -646,15 +652,21 @@ test("视频已在 YouTube 上后，缩略图、字幕、播放列表失败只�
   assert.equal(calls("/youtube/v3/playlistItems").length, 0, "找不到播放列表不新建、不乱加");
 });
 
-test("尽力而为的步骤成功时：按名字找已有播放列表加入，封面与字幕上传；不留 notes 事件", async () => {
-  reset();
+test("ACC-ytapp-08 内置应用旧授权有 force-ssl 时仍能回读、设置缩略图和字幕、加入播放列表", async (t) => {
+  removeClientEnv(t);
+  mockBuiltinApp(t, () => ({ clientId: mock.state.clientId, clientSecret: mock.state.clientSecret }));
+  reset({ scope: ALL_SCOPES.slice(0, 2).join(" ") });
   const a = await connectedAccount();
   const cover = join(mkdtempSync(join(tmpdir(), "vk-yt-cover-")), "c.jpg");
   writeFileSync(cover, Buffer.from("jpg-bytes"));
-  const id = plan(a, { versionMeta: { cover }, youtube: { playlist: "Existing List" } });
+  const srt = join(mkdtempSync(join(tmpdir(), "vk-yt-srt-")), "c.srt");
+  writeFileSync(srt, "1\n00:00:00,000 --> 00:00:01,000\nhi\n");
+  const id = plan(a, { versionMeta: { cover }, youtube: { playlist: "Existing List", captions: { path: srt } } });
   await drain();
   assert.equal(row(id).state, "published");
+  assert.equal(calls("/youtube/v3/videos", "GET").at(-1).query.part, "snippet,status");
   assert.equal(mock.state.thumbnail.type, "image/jpeg");
+  assert.equal(calls("/upload/youtube/v3/captions", "POST").length, 1);
   assert.equal(mock.state.playlistItem.snippet.playlistId, "PL_mock_1");
   assert.equal(mock.state.playlistItem.snippet.resourceId.videoId, row(id).external_id);
   assert.equal(events(id, "publish.needs_followup").length, 0);
@@ -869,13 +881,14 @@ test("token 失效（401）：转「需要重新登录」+ error_code=auth + 事
   assert.equal(inserts(), 1, "起会话被 401 挡回，没有重试");
 });
 
-test("授权里缺「管理账号」权限：授权时就拒绝；之后权限被收回的，上传之前就拦下（回读读不了就不要传）", async () => {
+test("ACC-ytapp-08 缺查看权限时，授权、登录检查和发布提示重新授权", async () => {
+  const message = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
   reset({ scope: "https://www.googleapis.com/auth/youtube.upload" });
   const group = store.addGroup({ name: `组 ${++n}` });
-  const { id: noManage } = store.addAccount({ platform: "youtube", handle: "@nomanage", groupId: group.id });
-  const first = await coreHandlers["account.connect"]({ accountId: noManage });
-  await mock.approve(first.url, { code: "code_nomanage" });
-  await assert.rejects(coreHandlers["account.connect"]({ accountId: noManage, timeoutMs: 5000 }), /管理 YouTube 账号.*权限/);
+  const { id: noRead } = store.addAccount({ platform: "youtube", handle: "@noread", groupId: group.id });
+  const first = await coreHandlers["account.connect"]({ accountId: noRead });
+  await mock.approve(first.url, { code: "code_noread" });
+  await assert.rejects(coreHandlers["account.connect"]({ accountId: noRead, timeoutMs: 5000 }), { message });
 
   reset();
   const a = await connectedAccount();
@@ -885,7 +898,8 @@ test("授权里缺「管理账号」权限：授权时就拒绝；之后权限�
   await drain();
   assert.equal(inserts(), 0, "没有起上传会话");
   assert.equal(row(id).error_code, "auth");
-  assert.match(row(id).error_message, /管理账号.*没有上传/);
+  assert.equal(row(id).error_message, message);
+  assert.deepEqual(await adapterModule.default.check({ accountId: a.accountId }), { state: "expired", detail: message });
 });
 
 test("文件被 YouTube 判为损坏（failureReason）：asset_invalid 终态 + 人话，不重试", async () => {
@@ -956,14 +970,24 @@ test("collect：videos.list(statistics) 回填播放、点赞、评论；授权�
   assert.equal(calls("/youtube/v3/videos", "GET").at(-1).query.part, "statistics");
 });
 
-test("ACC-ytapp-03 内置应用只请求两项权限，播放、点赞、评论照常采集", async (t) => {
+test("ACC-ytapp-03 / 08 内置应用只请求上传和只读权限，能检查登录、发布、回读和采集", async (t) => {
   removeClientEnv(t);
   mockBuiltinApp(t, () => ({ clientId: mock.state.clientId, clientSecret: mock.state.clientSecret }));
-  const scopes = ALL_SCOPES.slice(0, 2);
+  const scopes = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"];
   reset({ scope: scopes.join(" ") });
   const a = await connectedAccount(null, scopes);
-  const id = plan(a);
+  assert.equal((await checkAccount(adapters, a.accountId)).state, "ok");
+  const cover = join(mkdtempSync(join(tmpdir(), "vk-yt-cover-")), "c.jpg");
+  writeFileSync(cover, Buffer.from("jpg-bytes"));
+  const id = plan(a, { versionMeta: { cover }, youtube: { playlist: "Existing List", captions: { path: join(dirname(cover), "missing.srt") } } });
   await drain();
+  assert.equal(row(id).state, "published");
+  assert.equal(calls("/youtube/v3/videos", "GET").at(-1).query.part, "snippet,status");
+  assert.equal(calls("/upload/youtube/v3/thumbnails/set", "POST").length, 1);
+  assert.equal(calls("/upload/youtube/v3/captions").length, 0);
+  assert.equal(calls("/youtube/v3/playlists").length, 0);
+  assert.equal(calls("/youtube/v3/playlistItems").length, 0);
+  assert.equal(events(id, "publish.needs_followup").length, 0);
   const res = await adapterModule.default.collect({ publishId: id });
   assert.equal(res.status, "ok");
   assert.deepEqual(res.metrics, { play: 1234, like: 56, comment: 7, fav: 0 });

@@ -54,7 +54,9 @@
 
 移植自视频工厂 `trustbridge@1f9c92f videos/factory/publishers/youtube.mjs`；工厂里为某个频道写死的东西（播放列表名与简介、类目 28、只发英文版、AI 合成声明、话题过滤与 `#Shorts`、目录约定、`~/.config/assurelane` 凭证）全部剥掉，改成平台稿参数或 core 传入的文案与素材。
 
-**怎么接入（全在系统页，界面上没有命令行）**：账号那一行「填应用凭证」→ 填你自己在 Google Cloud 控制台建的 OAuth 客户端（Desktop 类型）的 client id / client secret → 「Connect YouTube」→ 新标签页里用你的 Google 账号同意 → 本机 `127.0.0.1` 临时端口收回调（带 `state` 和 PKCE S256），拿到 code 立刻关端口。token 只在本机凭证目录（权限 600），账号表只存 `credential_ref`。用哪个 Google 号由你在授权页上选，适配器不写死。授权要勾全权限（上传、管理账号用来回读核实、Analytics 可选）。
+**怎么接入**：在系统页点「授权 YouTube」，在 Google 授权页选择账号和频道。也可以填自己的 Google Cloud OAuth 桌面客户端的 client id 和 client secret 再授权。本机 `127.0.0.1` 临时端口收回调（带 `state` 和 PKCE S256），拿到 code 立刻关端口。token 只在本机凭证目录（权限 600），账号表只存 `credential_ref`。
+
+**授权权限**：Hifabu 内置应用请求 `youtube.upload`（上传视频和设置缩略图）和 `youtube.readonly`（回读发布结果、检查登录和读取播放等数据）。自己的 Google 项目仍请求 `youtube.upload`、`youtube.force-ssl` 和 `yt-analytics.readonly`（观看时长，可选）。之前授予的 `youtube.force-ssl` 也能用于读取，可以继续使用现有授权。设置字幕与加入播放列表需要 `youtube.force-ssl`，其余账号会跳过这两步。
 
 **发布**：
 - `videos.insert` 可续传，**分块**读文件（默认 8 MiB，必须是 256 KB 的整数倍），断线后先问服务端偏移再续传，不重传。整个发布受 `publish.timeout_ms`（默认 5 分钟）约束：上传大文件（如 4K 母版）要在 `config.json` 里调大。

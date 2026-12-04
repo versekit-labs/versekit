@@ -28,7 +28,7 @@ import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { callApi, classifyError, QuotaExceededError, readJson, requestJson, backoffBaseMs } from "./api.mjs";
-import { connect, ensureAccessToken, hasScope } from "./auth.mjs";
+import { connect, ensureAccessToken, hasReadScope, hasScope, MISSING_READ_SCOPE_HINT } from "./auth.mjs";
 import { mp4Info, shortsVerdict } from "./mp4.mjs";
 import { proxiedFetch } from "./proxy.mjs";
 import * as quota from "./quota.mjs";
@@ -343,7 +343,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   const verdict = shortsVerdict(info);
   const request = buildRequest({ copy, meta, overrides, visibility: row.visibility, scheduledAt: row.scheduled_at, shorts: verdict, selectedCover: selectedCovers && (selectedCovers["16:9"] ?? null) });
   const plan = planChunks(size);
-  const need = quota.estimate({ thumbnail: Boolean(request.steps.thumbnail), captions: Boolean(request.steps.captions), playlist: Boolean(request.steps.playlist) });
+  const { thumbnail, captions, playlist } = request.steps;
 
   // 彩排：不联网、不改任何东西，只产出「真发会提交什么」。契约门禁要求 dry-run 不联网、不写库。
   if (dryRun) {
@@ -356,7 +356,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
         scheduled: request.scheduled,
         shorts: verdict,
         steps: request.steps,
-        estimatedQuota: need,
+        estimatedQuota: quota.estimate({ thumbnail, captions, playlist }),
       },
     };
   }
@@ -371,18 +371,19 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
     if (builtin) throw deferredUpload(pausedTo);
     throw new AdapterError("platform_reject", `YouTube 今天的接口配额用完了：这个项目暂停到 ${quota.ptLabel(pausedTo)}配额重置，这条没有发；到点后到今天页重试`);
   }
+  onStep?.("检查 YouTube 授权");
+  const { token, record } = await ensureAccessToken(row.credential_ref, { signal });
+  // 回读核实要读视频状态，没有这个权限就别上传：传完才发现读不了，只会留下一个没法核实的视频。
+  if (!hasReadScope(record)) throw new AdapterError("auth", MISSING_READ_SCOPE_HINT);
+  const canManage = hasScope(record, SCOPE_MANAGE);
+
   // 内置项目跨安装共享额度，以 YouTube 返回的结果为准。
-  const short = builtin ? null : quota.shortfall(clientId, need);
+  const short = builtin ? null : quota.shortfall(clientId, quota.estimate({ thumbnail, captions: canManage && captions, playlist: canManage && playlist }));
   if (short) {
     const err = new AdapterError("platform_reject", short);
     err.platformCode = "quota_estimate_short";
     throw err;
   }
-
-  onStep?.("检查 YouTube 授权");
-  const { token, record } = await ensureAccessToken(row.credential_ref, { signal });
-  // 回读核实要读视频状态，没有这个权限就别上传：传完才发现读不了，只会留下一个没法核实的视频。
-  if (!hasScope(record, SCOPE_MANAGE)) throw new AdapterError("auth", "YouTube 授权里没有「管理账号」权限，没法回读核实：到系统页重新授权，并勾选全部权限（没有上传）");
 
   let session;
   try {
@@ -422,9 +423,9 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
       notes.push(`${prefix}${name}失败：${String(e.message).slice(0, 200)}`);
     }
   };
-  if (request.steps.thumbnail) await tryStep("缩略图", () => setThumbnail({ token, id, file: request.steps.thumbnail, signal, clientId }), "封面没设上：");
-  if (request.steps.captions) await tryStep("字幕", () => addCaptions({ token, id, captions: request.steps.captions, signal, clientId }));
-  if (request.steps.playlist) await tryStep("播放列表", () => addToPlaylist({ token, id, playlist: request.steps.playlist, signal, clientId, notes }));
+  if (thumbnail) await tryStep("缩略图", () => setThumbnail({ token, id, file: thumbnail, signal, clientId }), "封面没设上：");
+  if (canManage && captions) await tryStep("字幕", () => addCaptions({ token, id, captions, signal, clientId }));
+  if (canManage && playlist) await tryStep("播放列表", () => addToPlaylist({ token, id, playlist, signal, clientId, notes }));
   if (verdict.reason && !verdict.short && info.height && info.width && info.height >= info.width) notes.push(verdict.reason);
 
   const forced = verdictReadback.notice;
@@ -507,7 +508,7 @@ async function check({ accountId } = {}) {
   if (!credentialStatus().configured) return { state: "expired", detail: MISSING_CLIENT_HINT };
   const { clientId } = clientCredentials();
   const { token, record } = await ensureAccessToken(credentialRefOf(accountId));
-  if (!hasScope(record, SCOPE_MANAGE)) return { state: "expired", detail: "YouTube 授权里缺「管理账号」权限：到系统页重新授权，并勾选全部权限" };
+  if (!hasReadScope(record)) return { state: "expired", detail: MISSING_READ_SCOPE_HINT };
   // 配额用完时不再探测（探测也要花 1 单位）；token 能续期已经说明授权还在。
   if (!quota.pausedUntil(clientId)) {
     await callApi("/channels", { token, query: { part: "id", mine: "true" } }); // 401 → auth，core 据此转「需要重新登录」

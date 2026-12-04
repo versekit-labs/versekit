@@ -10,10 +10,12 @@ import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
 import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialRefFor, readTokens, requireClientCredentials, writeTokens } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/youtube/";
+export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
+const SCOPE_READONLY = "https://www.googleapis.com/auth/youtube.readonly";
 const REFRESH_MARGIN_MS = 5 * 60e3;
 
 export function authorizeUrl({ clientId, redirectUri, state, verifier, source }) {
-  const scopes = source === "builtin" ? [SCOPE_UPLOAD, SCOPE_MANAGE] : SCOPES;
+  const scopes = source === "builtin" ? [SCOPE_UPLOAD, SCOPE_READONLY] : SCOPES;
   const url = new URL(authBase() + "/o/oauth2/v2/auth");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
@@ -49,13 +51,13 @@ export async function listenForCallback({ state, timeoutMs }) {
       send(400, "授权被拒绝", "回调里的 state 对不上，可能不是你刚才发起的授权。回到系统页重新连接。");
       settle.reject(new Error("Google 回调的 state 对不上（可能是别的页面伪造的回调），已拒绝，没有使用其中的授权码；请到系统页重新连接"));
     } else if (error) {
-      send(200, "授权没有完成", "你在 Google 页面上取消了授权。回到 versekit 可以重新开始。");
+      send(200, "授权没有完成", "你在 Google 页面上取消了授权。回到 Hifabu 可以重新开始。");
       settle.reject(new Error(`你在 Google 授权页上取消了授权（${error}）：需要时到系统页重新连接`));
     } else if (!url.searchParams.get("code")) {
       send(400, "授权没有完成", "回调里没有授权码。");
       settle.reject(new Error("Google 回调里没有授权码：请到系统页重新连接"));
     } else {
-      send(200, "授权完成", "可以关掉这个页面，回到 versekit。");
+      send(200, "授权完成", "可以关掉这个页面，回到 Hifabu。");
       settle.resolve({ code: url.searchParams.get("code") });
     }
   });
@@ -105,6 +107,7 @@ function tokenRecord(token, now, { profile, previous, source = previous?.client_
 
 /** 授权里有没有勾选某个权限（Google 允许用户只勾部分）。 */
 export const hasScope = (record, scope) => String(record?.scope ?? "").split(/[\s,]+/).includes(scope);
+export const hasReadScope = (record) => hasScope(record, SCOPE_READONLY) || hasScope(record, SCOPE_MANAGE);
 
 /**
  * 完整授权：起临时端口 → 给出授权链接（onUrl）→ 等回调 → 换 token → 读频道 → 存凭证。
@@ -126,7 +129,7 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     );
     if (!token.refresh_token) throw new Error("Google 没有给长期授权（refresh_token）：到 Google 账号的「第三方访问」里移除这个应用，再回系统页重新连接");
     if (!hasScope(token, SCOPE_UPLOAD)) throw new Error("授权时没有勾选「上传视频」权限，没法发布：回系统页重新连接，并勾选全部权限");
-    if (!hasScope(token, SCOPE_MANAGE)) throw new Error("授权时没有勾选「管理 YouTube 账号」权限，没法回读核实发布结果：回系统页重新连接，并勾选全部权限");
+    if (!hasReadScope(token)) throw new Error(MISSING_READ_SCOPE_HINT);
     const profile = await fetchChannel(token.access_token, { signal });
     const ref = credentialRefFor(accountId);
     writeTokens(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));

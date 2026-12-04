@@ -140,7 +140,10 @@ test("授权：回调在 127.0.0.1 临时端口的 /callback/tiktok/，拿到 co
   assert.equal(redirect.pathname, "/callback/tiktok/");
   // 别的路径不接
   assert.equal((await fetch(`${redirect.origin}/other`)).status, 404);
-  await mock.approve(first.url, { code: "code_port" });
+  const response = await mock.approve(first.url, { code: "code_port" });
+  const html = await response.text();
+  assert.match(html, /<h1>授权完成<\/h1><p>可以关掉这个页面，回到 Hifabu。<\/p>/);
+  assert.doesNotMatch(html, /versekit/i);
   const done = await coreHandlers["account.connect"]({ accountId: id, timeoutMs: 5000 });
   assert.equal(done.state, "connected");
   // 端口已关：再连会被拒
