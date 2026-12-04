@@ -1,6 +1,6 @@
 // issue #163 · ACC-v2-title-01
 // 同一条平台稿的标题，workView、确认卡片、适配器三处必须是同一个值：
-// 都来自 store.effectiveTitle（= resolvePublishCopy 交给适配器的 title），notify.mjs 不再自带回退链。
+// 都用 store 的文案解析，notify.mjs 不再自带回退链。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
@@ -22,7 +22,7 @@ const cardRow = (publishId) =>
   core
     .open()
     .prepare(
-      `SELECT p.overrides_json, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
+      `SELECT p.state, p.overrides_json, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p JOIN cut c ON c.id = p.cut_id JOIN work w ON w.id = p.work_id
          LEFT JOIN cut_version v ON v.id = p.version_id WHERE p.id = ?`,
     )
@@ -47,7 +47,7 @@ test("ACC-v2-title-01 workView、确认卡片、适配器拿到的标题三者�
   for (const [overrides, expected] of cases) {
     set(overrides);
     const view = store.showWork(w.id).cuts[0].publishes[0].title;
-    const card = store.effectiveTitle(cardRow(pub.id));
+    const card = store.effectiveCopyOfRow(cardRow(pub.id)).title;
     const adapter = store.resolvePublishCopy(pub.id).title;
     assert.equal(adapter, expected);
     assert.equal(view, adapter, "workView 与适配器一致");
@@ -58,5 +58,5 @@ test("ACC-v2-title-01 workView、确认卡片、适配器拿到的标题三者�
 test("ACC-v2-title-01 notify.mjs 不再自带标题回退链", () => {
   const src = readFileSync(new URL("../src/notify.mjs", import.meta.url), "utf8");
   assert.ok(!/\browTitle\b/.test(src), "rowTitle 已删除");
-  assert.match(src, /effectiveTitle/);
+  assert.match(src, /import \{[^}]*\beffectiveCopyOfRow\b[^}]*\} from "\.\/store\.mjs";/);
 });

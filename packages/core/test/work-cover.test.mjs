@@ -281,6 +281,7 @@ test("ACC-cover-05 work.show uses adapter capabilities offline and serves each s
 
   const updateOverrides = core.open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?");
   updateOverrides.run(JSON.stringify({ shipinhao: { cover43: shareImage } }), byPlatform.shipinhao.id);
+  core.transitionPublish(byPlatform.youtube.id, "queued");
   updateOverrides.run(JSON.stringify({ relayPublishedV1: { title: "成片", body: "", tags: [], cover: overrideImage } }), byPlatform.youtube.id);
   const updated = (await offline["work.show"]({ workId: id, group: group.id })).work.cuts[0].publishes;
   assert.equal(updated.find((p) => p.platform === "shipinhao").cover.source, "platform");

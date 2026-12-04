@@ -178,6 +178,42 @@ test("ACC-v3-edit-06：已确认、还没发的（按时间发的）也能改，
   assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.bilibili]: { title: "晚了" } } }), { message: "B站这条已经发出去了，不能改" });
 });
 
+test("ACC-edit-15：排队时校验通用和专属文案，冻结的稿也拒绝新增链接", () => {
+  const f = fixture();
+  const publishId = f.pub.bilibili;
+  const approved = h["publish.approve"]({ publishId }).approved[0];
+  const { rev, id: cutId } = f.cut();
+  const edit = (change) => h["cut.edit"]({ cutId, rev, ...change });
+  const link = "assurelane.ai";
+  const rejectsLink = (field) => (error) => error.code === "copy_has_link"
+    && error.problems.some((issue) => issue.publishId === publishId && issue.field === field && issue.matches.includes(link));
+  assert.throws(() => edit({ generic: { body: link } }), rejectsLink("body"));
+
+  const db = core.open();
+  const copy = f.copyOf("bilibili");
+  const frozen = JSON.stringify({ ...JSON.parse(copy.overridesJson), relayPublishedV1: { title: copy.title, body: copy.body, tags: copy.tags } });
+  db.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(frozen, publishId);
+  assert.throws(() => edit({ platforms: { [publishId]: { tags: [link] } } }), rejectsLink("tags"));
+  assert.throws(() => h["publish.edit"]({ publishId, body: link }), /不在等确认/);
+  assert.equal(f.cut().rev, rev);
+  assert.equal(store.getPublish(publishId).overrides_json, frozen);
+  const run = db.prepare("SELECT state, run_after FROM run WHERE id = ?").get(approved.runId);
+  assert.equal(run.state, "queued");
+  assert.equal(run.run_after, approved.scheduledAt);
+});
+
+test("ACC-edit-15：已退回的旧稿读取和单条编辑都用当前文案", () => {
+  const f = fixture();
+  const publishId = f.pub.bilibili;
+  const overrides = { body: "已删链接的文案", relayPublishedV1: { title: "旧标题", body: "assurelane.ai", tags: ["旧话题"] } };
+  core.open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
+  assert.equal(f.cut().publishes.find(({ id }) => id === publishId).body, overrides.body);
+  assert.deepEqual(store.publishBlockers([publishId])[publishId], []);
+  h["publish.edit"]({ publishId, title: "新标题", body: "", tags: [] });
+  assert.deepEqual(JSON.parse(store.getPublish(publishId).overrides_json), { title: "新标题", body: "", tags: [] });
+  assert.equal(f.copyOf("bilibili").body, "");
+});
+
 test("ACC-flowfix-02：已确认的时间改动写进队列，仍然无需确认", () => {
   const f = fixture();
   const publishId = f.pub.bilibili;
