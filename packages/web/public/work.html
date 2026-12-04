@@ -684,7 +684,11 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       else if (resultUnconfirmed(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} ${reviewMessage}`, false]);
       else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
-      if (p.coverWarning) ev.push([p.coverWarning.at, `${name} ${p.coverWarning.message}`, false]);
+      const covers = p.coverHistory ?? [p.coverWarning, p.coverSet].filter(Boolean);
+      for (const [index, { at, message, filename }] of covers.entries()) {
+        const attempt = p.coverHistory ? ` 第 ${index + 1} 次核对，` : " ";
+        ev.push([at, `${name}${attempt}${message ?? `封面已设为 ${filename}`}`, false]);
+      }
       for (const failure of p.failureEvidence ?? []) ev.push([failure.at, `${name} ${failure.message}`, true, failure]);
     }
     return ev.sort((a, b) => a[0] - b[0]);

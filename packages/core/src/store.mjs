@@ -1081,7 +1081,6 @@ function workView(work, coverAdapters, preflightDraft) {
         `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
-                cover_event.created_at AS cover_warning_at, cover_event.payload_json AS cover_warning_payload,
                 CASE WHEN p.state = 'canceled' THEN (
                   SELECT e.created_at FROM event e
                    WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
@@ -1092,7 +1091,6 @@ function workView(work, coverAdapters, preflightDraft) {
            FROM publish p
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
-           LEFT JOIN event cover_event ON cover_event.publish_id = p.id AND cover_event.dedupe_key = 'publish:' || p.id || ':cover_not_set'
           WHERE p.cut_id = ? OR (? = 1 AND p.cut_id IS NULL AND p.work_id = ?)
           ORDER BY p.created_at, p.id`,
       )
@@ -1103,7 +1101,6 @@ function workView(work, coverAdapters, preflightDraft) {
         const copy = effectiveCopy({ overrides, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
-        const coverWarning = asObject(p.cover_warning_payload).message;
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
         return {
         id: p.id,
@@ -1135,7 +1132,6 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(p.dropped_at != null ? { droppedAt: p.dropped_at } : {}),
         ...(p.state === "skipped" && p.skipped_individually ? { skippedIndividually: true } : {}),
         ...(notes.has(p.id) ? { notes: notes.get(p.id) } : {}),
-        ...(coverWarning ? { coverWarning: { at: p.cover_warning_at, message: coverWarning } } : {}),
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
         // 现算：文案、账号与适配器预检的阻断和提醒。
@@ -1221,22 +1217,36 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
     if (!kinds.has(kind)) kinds.set(kind, { kind, hint });
     byPublish.set(publish_id, kinds);
   }
-  const attempts = conn.prepare(`SELECT id, created_at, payload_json FROM event
-    WHERE publish_id = ? AND type = 'publish.attempt_failed' ORDER BY created_at, rowid`);
+  const attempts = conn.prepare(`SELECT id, type, created_at, payload_json FROM event
+    WHERE publish_id = ? AND type IN ('publish.attempt_failed', 'publish.cover_not_set', 'publish.cover_set')
+    ORDER BY created_at, rowid`);
   for (const publish of view.cuts.flatMap((cut) => cut.publishes)) {
     const kinds = byPublish.get(publish.id);
     if (kinds) publish.followups = [...kinds.values()];
-    const failures = attempts.all(publish.id).map((row) => {
-      const { message, evidence } = asObject(row.payload_json);
-      const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
-      return {
-        at: row.created_at,
-        message,
-        ...(evidence?.screenshot ? { screenshot: `${url}/screenshot` } : {}),
-        ...(evidence?.description ? { description: `${url}/description` } : {}),
-      };
-    });
+    const failures = [];
+    const coverHistory = [];
+    for (const row of attempts.all(publish.id)) {
+      const { message, evidence, filename } = asObject(row.payload_json);
+      const at = row.created_at;
+      if (row.type === "publish.attempt_failed") {
+        const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
+        failures.push({
+          at,
+          message,
+          ...(evidence?.screenshot ? { screenshot: `${url}/screenshot` } : {}),
+          ...(evidence?.description ? { description: `${url}/description` } : {}),
+        });
+      } else if (row.type === "publish.cover_not_set" && message) {
+        coverHistory.push({ at, message });
+      } else if (row.type === "publish.cover_set" && filename) {
+        coverHistory.push({ at, filename });
+      }
+    }
     if (failures.length) publish.failureEvidence = failures;
+    const latest = coverHistory.at(-1);
+    if (latest?.message) publish.coverWarning = latest;
+    if (latest?.filename) publish.coverSet = latest;
+    if (coverHistory.length > 1) publish.coverHistory = coverHistory;
   }
   return view;
 }
