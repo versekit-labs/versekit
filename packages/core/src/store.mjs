@@ -500,7 +500,7 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
     if (draftTargets && !CONFIRMABLE_STATES.includes(row.state)) {
       // Shared defaults and media will change. Keep what this draft was confirmed with.
       if (!asObject(row.overrides_json).relayPublishedV1) {
-        const frozen = frozenDeliveryOverrides(conn, row, row.overrides_json);
+        const frozen = frozenDeliveryOverrides(conn, row, row.overrides_json, undefined, { recordAi: false });
         conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(frozen, row.id);
       }
       if (!removeProblem) continue;
@@ -836,21 +836,23 @@ export function resolvePublishCopy(publishId) {
   if (!row) fail(`没有这条发布：${publishId}`);
   const copy = effectiveCopyOfRow(row);
   const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, ...versionRest } = asObject(row.version_meta);
-  const published = effectiveOverrides(row.overrides_json, row.state).relayPublishedV1;
-  const meta = { ...asObject(row.work_meta), ...versionRest, ai_generated: aiGeneratedOfWork(published ?? row.work_meta),
+  const frozen = effectiveOverrides(row.overrides_json, row.state).relayPublishedV1;
+  // 重交时的文案和素材快照也可能挂在待发稿上，只有已发稿才从快照读取 AI 标记。
+  const aiMeta = PUBLISHED_STATES.has(row.state) ? frozen ?? row.work_meta : row.work_meta;
+  const meta = { ...asObject(row.work_meta), ...versionRest, ai_generated: aiGeneratedOfWork(aiMeta),
     title: copy.title, body: copy.body, description: copy.body, tags: copy.tags };
-  if (published) {
+  if (frozen) {
     delete meta.cover;
     delete meta.covers;
-    if (published.cover) meta.cover = published.cover;
-    if (published.covers) meta.covers = published.covers;
+    if (frozen.cover) meta.cover = frozen.cover;
+    if (frozen.covers) meta.covers = frozen.covers;
   }
   return {
     ...copy,
-    language: published?.language ?? row.language ?? null,
+    language: frozen?.language ?? row.language ?? null,
     cutId: row.cut_id ?? null,
-    cutTitle: published?.cutTitle ?? row.cut_title ?? null,
-    workTitle: published?.workTitle ?? row.work_title,
+    cutTitle: frozen?.cutTitle ?? row.cut_title ?? null,
+    workTitle: frozen?.workTitle ?? row.work_title,
     metaJson: JSON.stringify(meta),
     overridesJson: overridesForState(row.overrides_json, row.state),
   };
@@ -870,10 +872,12 @@ function overridesForState(json, state) {
   return Object.keys(effective).length ? JSON.stringify(effective) : null;
 }
 
-/** Record the resolved v1 draft when it leaves the queue. Subsequent cut updates can safely change shared media and defaults. */
-export function frozenDeliveryOverrides(conn, row, overridesJson, input) {
+/** Freeze the v1 draft's copy and media. Record the AI setting when publication succeeds. */
+export function frozenDeliveryOverrides(conn, row, overridesJson, input, { recordAi = true } = {}) {
   if (!conn.prepare("SELECT 1 FROM relay_work_key WHERE work_id = ?").get(row.work_id)) return overridesJson;
-  return JSON.stringify({ ...asObject(overridesJson), relayPublishedV1: publishedSnapshot(conn, row, input) });
+  const snapshot = publishedSnapshot(conn, row, input);
+  if (!recordAi) delete snapshot.ai_generated;
+  return JSON.stringify({ ...asObject(overridesJson), relayPublishedV1: snapshot });
 }
 
 function coverIdentity(path) {
