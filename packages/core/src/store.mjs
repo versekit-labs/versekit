@@ -795,9 +795,17 @@ export function effectiveTitle(row) {
   return effectiveCopyOfRow(row).title;
 }
 
-function effectiveCopyOfRow(row) {
+/** 兼容旧版退回待确认时仍留着发布快照的平台稿。 */
+function effectiveOverrides(overrides, state) {
+  const ov = asObject(overrides);
+  if (!CONFIRMABLE_STATES.includes(state) || !Object.hasOwn(ov, "relayPublishedV1")) return ov;
+  const { relayPublishedV1: _snapshot, ...live } = ov;
+  return live;
+}
+
+export function effectiveCopyOfRow(row) {
   return effectiveCopy({
-    overrides: row?.overrides_json ?? row?.overrides,
+    overrides: effectiveOverrides(row?.overrides_json ?? row?.overrides, row?.state),
     versionMeta: row?.version_meta,
     workMeta: row?.work_meta_json ?? row?.work_meta,
     cutTitle: row?.cut_title ?? row?.cutTitle,
@@ -815,7 +823,7 @@ function effectiveCopyOfRow(row) {
 export function resolvePublishCopy(publishId) {
   const row = open()
     .prepare(
-      `SELECT p.id, p.overrides_json, a.platform, c.title AS cut_title, c.id AS cut_id, v.language, v.meta_json AS version_meta,
+      `SELECT p.id, p.state, p.overrides_json, a.platform, c.title AS cut_title, c.id AS cut_id, v.language, v.meta_json AS version_meta,
               w.title AS work_title, w.meta_json AS work_meta
          FROM publish p
          JOIN account a ON a.id = p.account_id
@@ -828,7 +836,7 @@ export function resolvePublishCopy(publishId) {
   if (!row) fail(`没有这条发布：${publishId}`);
   const copy = effectiveCopyOfRow(row);
   const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, ...versionRest } = asObject(row.version_meta);
-  const published = asObject(row.overrides_json).relayPublishedV1;
+  const published = effectiveOverrides(row.overrides_json, row.state).relayPublishedV1;
   const meta = { ...asObject(row.work_meta), ...versionRest, ai_generated: aiGeneratedOfWork(published ?? row.work_meta),
     title: copy.title, body: copy.body, description: copy.body, tags: copy.tags };
   if (published) {
@@ -844,7 +852,7 @@ export function resolvePublishCopy(publishId) {
     cutTitle: published?.cutTitle ?? row.cut_title ?? null,
     workTitle: published?.workTitle ?? row.work_title,
     metaJson: JSON.stringify(meta),
-    overridesJson: row.overrides_json ?? null,
+    overridesJson: overridesForState(row.overrides_json, row.state),
   };
 }
 
@@ -853,6 +861,13 @@ function publishedSnapshot(conn, row, input) {
   const asset = input?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
   const { cover, covers } = asObject(metaJson);
   return { title, body, tags, language, workTitle, cutTitle, asset, cover, ...(covers ? { covers } : {}), ai_generated: aiGeneratedOfWork(metaJson) };
+}
+
+function overridesForState(json, state) {
+  const overrides = asObject(json);
+  const effective = effectiveOverrides(overrides, state);
+  if (effective === overrides) return json ?? null;
+  return Object.keys(effective).length ? JSON.stringify(effective) : null;
 }
 
 /** Record the resolved v1 draft when it leaves the queue. Subsequent cut updates can safely change shared media and defaults. */
@@ -948,7 +963,7 @@ const coverPath = (value) => typeof value === "string" && value.trim() ? resolve
 
 /** The same metadata layers the adapter receives through resolvePublishCopy. */
 function publishCoverChoice(row, workMeta) {
-  const overrides = asObject(row.overrides_json);
+  const overrides = effectiveOverrides(row.overrides_json, row.state);
   const version = asObject(row.version_meta);
   const meta = { ...asObject(workMeta), ...version };
   const platformMeta = meta[row.platform];
@@ -993,14 +1008,14 @@ function publishCoverView(row, workMeta, coverSupport) {
 
 function publishCoverRow(publishId) {
   return open().prepare(
-    `SELECT p.overrides_json, a.platform, v.meta_json AS version_meta, w.meta_json AS work_meta
+    `SELECT p.state, p.overrides_json, a.platform, v.meta_json AS version_meta, w.meta_json AS work_meta
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
        LEFT JOIN cut_version v ON v.id = p.version_id WHERE p.id = ?`,
   ).get(publishId);
 }
 
 function coverSelectionOf(row, workMeta, capability) {
-  const overrides = asObject(row.overrides_json);
+  const overrides = effectiveOverrides(row.overrides_json, row.state);
   const meta = { ...asObject(workMeta), ...asObject(row.version_meta) };
   const frozen = overrides.relayPublishedV1;
   if (frozen) {
@@ -1080,8 +1095,8 @@ function workView(work, coverAdapters, preflightDraft) {
       // 没挂成片的平台稿（早期数据、手工入库）算在作品的第一支成片上：和数据页、今天页数的是同一批发布，倍数才对得上（ACC-v3-fid-12）。
       .all(c.id, ci === 0 ? 1 : 0, work.id)
       .map((p) => {
-        const copy = effectiveCopy({ overrides: p.overrides_json, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
-        const overrides = asObject(p.overrides_json);
+        const overrides = effectiveOverrides(p.overrides_json, p.state);
+        const copy = effectiveCopy({ overrides, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
         const coverWarning = asObject(p.cover_warning_payload).message;
@@ -1898,7 +1913,7 @@ export function publishBlockers(ids, preflightDraft) {
     )
     .all(...ids);
   for (const r of rows) {
-    const copy = effectiveCopy({ overrides: r.overrides_json, versionMeta: r.version_meta, workMeta: r.work_meta, cutTitle: r.cut_title, workTitle: r.work_title });
+    const copy = effectiveCopyOfRow(r);
     out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ id: r.id, platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy, overrides: r.overrides_json }, preflightDraft) : [];
   }
   return out;
@@ -1949,6 +1964,8 @@ function admit(row, { now, immediate, schedule }) {
   const { at, shifted, originalAt } = schedule;
   const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
   const patch = immediate || shifted ? { scheduled_at: at } : {};
+  const overridesJson = overridesForState(row.overrides_json, row.state);
+  if (overridesJson !== row.overrides_json) patch.overrides_json = overridesJson;
   if (row.skipped_individually) patch.skipped_individually = 0;
   if (row.error_code === MISSED_WHILE_LOGGED_OUT) Object.assign(patch, { error_code: null, error_message: null });
   transitionPublish(row.id, "queued", { reason, patch });
@@ -1988,7 +2005,7 @@ function cancelQueuedPublishRuns(conn, publishId) {
 function rescheduleAfterRelogin(account, now) {
   const conn = open();
   const overdue = conn.prepare(
-    `SELECT p.id, r.id AS run_id, r.run_after, COALESCE(p.scheduled_at, r.run_after, r.created_at) AS at
+    `SELECT p.id, p.overrides_json, r.id AS run_id, r.run_after, COALESCE(p.scheduled_at, r.run_after, r.created_at) AS at
        FROM publish p JOIN run r ON r.target_id = p.id
       WHERE p.account_id = ? AND p.state = 'queued'
         AND r.kind = 'publish' AND r.target_type = 'publish' AND r.state = 'queued'
@@ -2008,7 +2025,13 @@ function rescheduleAfterRelogin(account, now) {
       const message = `原定 ${whenLabel(row.at, now)} 发，因为没登录错过了。还要发的话再确认一次`;
       transitionPublish(row.id, "pending_confirm", {
         reason: MISSED_WHILE_LOGGED_OUT,
-        patch: { scheduled_at: row.at, approved_now: 0, error_code: MISSED_WHILE_LOGGED_OUT, error_message: message },
+        patch: {
+          scheduled_at: row.at,
+          approved_now: 0,
+          error_code: MISSED_WHILE_LOGGED_OUT,
+          error_message: message,
+          overrides_json: overridesForState(row.overrides_json, "pending_confirm"),
+        },
       });
       cancelQueuedPublishRuns(conn, row.id);
       continue;
@@ -2271,7 +2294,10 @@ export function publishNow({ publishId, now = Date.now() }, preflightDraft) {
  */
 export function publishManual({ publishId }) {
   const row = requireConfirmable(publishId);
-  transitionPublish(row.id, "notify_pending", { reason: "self_publish_by_operator", patch: { fallback_reason: "self_publish", skipped_individually: 0 } });
+  transitionPublish(row.id, "notify_pending", {
+    reason: "self_publish_by_operator",
+    patch: { fallback_reason: "self_publish", skipped_individually: 0, overrides_json: overridesForState(row.overrides_json, row.state) },
+  });
   return { publishId: row.id, platform: row.platform, handle: row.handle, state: "notify_pending", next: `在 App 里发完后：vk publish confirm ${row.id}` };
 }
 
@@ -2347,7 +2373,7 @@ export function editPublish({
     fail(`隐私级别、评论/合拍/拼接开关、文案和送草稿箱只适用于 TikTok 官方接口的平台稿；这条是 ${row.platform}，只能改标题和时间`);
   }
   const changes = {};
-  const overrides = row.overrides_json ? JSON.parse(row.overrides_json) : {};
+  const overrides = effectiveOverrides(row.overrides_json ? JSON.parse(row.overrides_json) : {}, row.state);
   if (title != null) {
     changes.title = { from: overrides.title ?? null, to: requireString(title, "标题", { max: 200 }) };
     overrides.title = changes.title.to;
@@ -2541,7 +2567,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
   if (version) for (const r of rows) if (r.version_id === version.id && isEditable(r, now)) touched.add(r.id);
   for (const id of touched) {
     const { row, spec = {} } = targets.get(id) ?? { row: rows.find((r) => r.id === id) };
-    const overrides = asObject(row.overrides_json);
+    const overrides = effectiveOverrides(row.overrides_json, row.state);
     const changes = {};
     for (const [k, v] of Object.entries(spec)) {
       if (k === "at") continue;
@@ -2571,20 +2597,31 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
 
   // 只拦这次新出现的超限（入库时就超的不拦无关的保存）。
   const problems = [];
-  for (const [id, { row, overrides }] of after) {
+  const links = [];
+  for (const [id, { row, overrides, changes }] of after) {
     const ctx = { workMeta: work.meta_json, cutTitle: cut.title, workTitle: work.title };
-    const was = effectiveCopy({ overrides: row.overrides_json, versionMeta: row.version_meta, ...ctx });
-    const now_ = effectiveCopy({
-      overrides: JSON.stringify(overrides),
-      versionMeta: version && row.version_id === version.id ? JSON.stringify(nextMeta) : row.version_meta,
+    const was = effectiveCopy({ overrides: effectiveOverrides(row.overrides_json, row.state), versionMeta: row.version_meta, ...ctx });
+    const editsGeneric = version?.id === row.version_id;
+    const draft = {
+      overrides,
+      versionMeta: editsGeneric ? nextMeta : row.version_meta,
       ...ctx,
-    });
+    };
+    const next = effectiveCopy(draft);
     const had = copyViolations(row.platform, was);
-    for (const message of copyViolations(row.platform, now_)) if (!had.includes(message)) problems.push({ publishId: id, platform: row.platform, message });
+    for (const message of copyViolations(row.platform, next)) if (!had.includes(message)) problems.push({ publishId: id, platform: row.platform, message });
+    if (row.state === "queued" && (editsGeneric || COPY_FIELDS.some((field) => Object.hasOwn(changes, field)))) {
+      // 校验这次要写入的文案，即使这条稿的实际发布仍用已冻结的快照。
+      const copy = effectiveCopy({ ...draft, overrides: effectiveOverrides(overrides, "pending_confirm") });
+      for (const issue of publishCopyLinkBlockers(row.platform, copy, JSON.stringify(overrides))) {
+        links.push({ ...issue, publishId: id, platform: row.platform });
+      }
+    }
   }
   if (problems.length) {
     throw coded("E_COPY_LIMIT", `${problems.map((p) => p.message).join("；")}（超限不会自动截断，请改短，或给该平台单独写一份）`, { problems });
   }
+  if (links.length) throw coded("copy_has_link", links.map(({ message }) => message).join("；"), { problems: links });
 
   return inTransaction(() => {
     const bumped = conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ? AND rev = ?").run(cut.id, rev);

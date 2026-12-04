@@ -1742,6 +1742,89 @@ test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提�
   assert.deepEqual(second.summary.warnings ?? [], []);
 });
 
+test("ACC-edit-15 旧版带链接的 B 站排队稿错过排期后，网页改正文会清掉阻断并使用新素材", async (t) => {
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "错过排期改稿组" });
+  const account = store.addAccount({ platform: "bilibili", handle: "@b-reconfirm-edit", groupId: group.id });
+  await publisher["relay.pull"]();
+  const manifest = (revision) => {
+    const doc = multiCutDelivery("test/reconfirm-edit", group.name, ["B站成片"], revision);
+    doc.cuts[0].platforms = ["bilibili"];
+    return doc;
+  };
+  const receipt = await deliver(manifest());
+  as(PUBLISHER);
+  const workId = store.getRelayDelivery(receipt.id).workId;
+  const [cut] = store.showWork(workId).cuts;
+  const [{ id: publishId }] = cut.publishes;
+  const originalAsset = resolvePublishAsset(publishId).asset;
+  const { runId, scheduledAt } = publisher["publish.approve"]({ publishId }).approved[0];
+  assert.ok(scheduledAt > Date.now());
+  const linked = "旧文案的链接 assurelane.ai";
+  const edit = (body) => ({ platforms: { [publishId]: { body } } });
+  assert.throws(() => publisher["cut.edit"]({ cutId: cut.id, rev: cut.rev, ...edit(linked) }), (error) =>
+    error.code === "copy_has_link" && error.problems[0].field === "body");
+  assert.equal(resolvePublishCopy(publishId).body, "正文");
+
+  // 模拟修复前已经写入队列的正文。新版的 cut.edit 已经拒绝这一步。
+  const conn = core.open();
+  conn.prepare("UPDATE publish SET overrides_json = json_set(COALESCE(overrides_json, '{}'), '$.body', ?) WHERE id = ?").run(linked, publishId);
+  const redelivery = manifest("v2");
+  redelivery.cuts[0].copy.default.title = "再交的标题";
+  await deliver(redelivery);
+  as(PUBLISHER);
+  const snapshot = JSON.parse(store.getPublish(publishId).overrides_json).relayPublishedV1;
+  assert.equal(snapshot.body, linked);
+  assert.equal(resolvePublishCopy(publishId).title, snapshot.title);
+  assert.equal(resolvePublishAsset(publishId).asset, originalAsset);
+  const currentAsset = store.showWork(workId).cuts[0].versions[0].asset;
+  assert.notEqual(currentAsset, originalAsset);
+
+  store.setAccountState(account.id, "expired");
+  t.mock.method(Date, "now", () => scheduledAt + 25 * 3600e3);
+  store.setAccountState(account.id, "ok");
+  const returned = store.getPublish(publishId);
+  assert.equal(returned.state, "pending_confirm");
+  assert.equal(returned.error_code, "missed_while_logged_out");
+  assert.ok(!Object.hasOwn(JSON.parse(returned.overrides_json), "relayPublishedV1"));
+  assert.equal(conn.prepare("SELECT state FROM run WHERE id = ?").get(runId).state, "canceled");
+  assert.equal(resolvePublishAsset(publishId).asset, currentAsset);
+
+  const daemon = await startDaemon({ handlers: publisher, port: 0, runQueue: false, offline: true });
+  try {
+    const base = `http://127.0.0.1:${daemon.port}`;
+    const workView = async () => (await (await fetch(`${base}/api/works/${workId}?group=${group.id}`)).json()).work.cuts[0];
+    const before = await workView();
+    assert.equal(before.publishes[0].title, "再交的标题");
+    assert.match(before.publishes[0].blockers[0].message, /B站不能放链接.*assurelane\.ai/);
+    const body = "发布机改好的正文";
+    const response = await fetch(`${base}/api/cuts/${cut.id}/edit`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rev: before.rev, ...edit(body) }),
+    });
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    assert.equal(result.publishes[0].body, body);
+    const [row] = (await workView()).publishes;
+    assert.equal(row.body, body);
+    assert.deepEqual(row.blockers, []);
+
+    const approved = publisher["publish.approve"]({ publishId }).approved[0];
+    assert.notEqual(approved.runId, runId);
+    const input = publishInputFor(publishId);
+    assert.equal(input.copy.body, body);
+    assert.equal(input.copy.title, "再交的标题");
+    assert.equal(input.asset, currentAsset);
+  } finally {
+    await daemon.close();
+    as(MAKER);
+  }
+});
+
 test("ACC-relogin-04 投递回报：3 个登录过期账号合并成 3 个提醒，12 条平台稿都可确认", async () => {
   as(PUBLISHER);
   const g = store.addGroup({ name: "三号组" });

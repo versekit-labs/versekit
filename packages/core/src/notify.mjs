@@ -35,7 +35,7 @@ import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
-import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopy, effectiveTitle, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings } from "./store.mjs";
+import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings } from "./store.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
 
 const RETRY_AFTER_MS = 60e3;
@@ -374,9 +374,6 @@ function groupNameOf(groupId) {
   return open().prepare("SELECT name FROM account_group WHERE id = ?").get(groupId)?.name ?? null;
 }
 
-/** 卡片上这条平台稿的标题 = 适配器真正会发的标题，只读 store.effectiveTitle，不在这里另写回退链。 */
-const rowCopy = (r) => effectiveCopy({ overrides: r.overrides_json, versionMeta: r.version_meta, workMeta: r.work_meta_json, cutTitle: r.cut_title, workTitle: r.work_title });
-
 function loadCut(cutId) {
   const rows = open()
     .prepare(
@@ -402,7 +399,7 @@ function loadCut(cutId) {
 }
 
 const toRow = (r, found = {}) => ({
-  ...rowCopy(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [],
+  ...effectiveCopyOfRow(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [],
   ...(r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
 });
 
@@ -833,7 +830,7 @@ async function stripDraftLinks({ parsed, evt, channel, binding, handlers, log, n
   const cutId = cutOfPublish(publishId)?.cut_id;
   const row = cutId && loadCut(cutId).batch.find((r) => r.publish_id === publishId);
   if (!row) return { ok: false, message: "这条平台稿已经不能修改。" };
-  const copy = rowCopy(row);
+  const copy = effectiveCopyOfRow(row);
   const links = publishBlockers([publishId])[publishId]?.filter((b) => b.code === "copy_has_link") ?? [];
   const changes = { publishId };
   for (const { field, matches } of links) {
@@ -918,12 +915,13 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       const rawTitle = form[fields.title];
       const rawBody = form[fields.body];
       const rawAt = form[fields.at];
+      const copy = effectiveCopyOfRow(r);
       const change = { publishId: r.publish_id, label };
-      if (typeof rawTitle === "string" && rawTitle.trim() !== effectiveTitle(r)) {
+      if (typeof rawTitle === "string" && rawTitle.trim() !== copy.title) {
         if (!rawTitle.trim()) problems.push(`${label}：标题不能为空`);
         else change.title = rawTitle.trim();
       }
-      if (typeof rawBody === "string" && rawBody.trim() !== rowCopy(r).body) change.body = rawBody.trim();
+      if (typeof rawBody === "string" && rawBody.trim() !== copy.body) change.body = rawBody.trim();
       // 现在发：卡片上没有时间输入，也就不处理时间（ACC-v3-time-06）。
       if (when !== "now" && typeof rawAt === "string" && rawAt.trim()) {
         const at = parsePickerTime(rawAt);
