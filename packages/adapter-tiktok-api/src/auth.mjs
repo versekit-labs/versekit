@@ -51,7 +51,7 @@ export async function listenForCallback({ state, timeoutMs }) {
       send(400, "授权没有完成", "回调里没有授权码。");
       settle.reject(new Error("TikTok 回调里没有授权码：请重新运行 vk account connect"));
     } else {
-      send(200, "授权完成", "可以关掉这个页面，回到 versekit。");
+      send(200, "授权完成", "可以关掉这个页面，回到 Hifabu。");
       settle.resolve({ code: url.searchParams.get("code") });
     }
   });

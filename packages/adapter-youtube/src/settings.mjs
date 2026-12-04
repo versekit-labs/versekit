@@ -14,9 +14,10 @@ import { paths } from "../../core/src/index.mjs";
 import { readConfig, updateConfig, writeConfig } from "../../core/src/config.mjs";
 
 export const PLATFORM = "youtube";
-export const SCOPE_UPLOAD = "https://www.googleapis.com/auth/youtube.upload";
-export const SCOPE_MANAGE = "https://www.googleapis.com/auth/youtube.force-ssl"; // 读回、缩略图、字幕、播放列表
+export const SCOPE_UPLOAD = "https://www.googleapis.com/auth/youtube.upload"; // 上传视频、设置缩略图
+export const SCOPE_MANAGE = "https://www.googleapis.com/auth/youtube.force-ssl"; // 兼容旧授权的读取权限，另可设置字幕和播放列表
 export const SCOPE_ANALYTICS = "https://www.googleapis.com/auth/yt-analytics.readonly"; // 观看时长；可选
+// 自备凭证请求以下三项；内置凭证在 auth.mjs 请求上传与 youtube.readonly。
 export const SCOPES = [SCOPE_UPLOAD, SCOPE_MANAGE, SCOPE_ANALYTICS];
 
 const trimSlash = (s) => String(s).replace(/\/+$/, "");
