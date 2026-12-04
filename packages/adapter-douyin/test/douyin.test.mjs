@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +27,7 @@ const { AdapterError } = await import("../../core/src/errors.mjs");
 const { publishInputFor, sweepStuckPublishesWithBrowser } = await import("../../core/src/publish-flow.mjs");
 const { buildHandlers, checkAccount } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
+const { createDispatcher } = await import("../../core/src/daemon.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
 const { applyApproval, signApproval } = await import("../../core/src/approval.mjs");
 const { planRules, describeRules } = await import("../../core/src/schedule-rules.mjs");
@@ -36,7 +38,7 @@ const skipNoChrome = browser.browserReady() ?? (process.env.CI === "true" ? "CI 
 
 core.migrate();
 const db = core.open();
-const EVIDENCE = mkdtempSync(join(tmpdir(), "vk-douyin-evidence-"));
+const EVIDENCE = join(core.paths().state, "evidence");
 const ASSET = join(HOME, "成片.mp4");
 const COVER = join(HOME, "封面.png");
 writeFileSync(ASSET, "stub video");
@@ -720,6 +722,136 @@ test("离线模拟页（fixtures/）复现了适配器依赖的结构和文案",
     assert.ok(html.includes(needle), `fixtures 里没有「${needle}」：适配器依赖它，模拟页必须复现`);
   }
   assert.doesNotMatch(html, /草稿箱|暂存离开/);
+});
+
+test("ACC-douyin-pub-07 找不到作品描述框时留截图和现场并停在发布前", async () => {
+  const { adapter, input, sim } = setup({ faults: { noDescriptionEditor: true } });
+  const error = await rejects(adapter.publish(input()), "flaky_ui");
+  assert.equal(error.message, "找不到作品描述框");
+  assert.ok(hasShot(error));
+  assert.deepEqual(JSON.parse(readFileSync(error.evidence.description, "utf8")), {
+    editorCount: 0, editors: [], outerHTML: null, truncated: false,
+  });
+  assert.equal(sim.site.published, false);
+});
+
+test("ACC-douyin-pub-07 失败事件的现场由作品页打开，拒绝读取目录外文件", async (t) => {
+  const { adapter, pub, acc } = setup({ faults: { noDescriptionEditor: true } });
+  await rejects(buildHandlers([validateAdapter(adapter)]).publish({ id: `run_${pub}`, target_id: pub }), "flaky_ui");
+  const failure = events(pub).find((event) => event.type === "publish.attempt_failed");
+  assert.equal(failure.payload.error_code, "flaky_ui");
+  assert.equal(failure.payload.message, "找不到作品描述框");
+  const { screenshot, description } = failure.payload.evidence;
+  assert.ok(existsSync(screenshot));
+  assert.ok(existsSync(description));
+
+  const handlers = createCoreHandlers({ offline: true });
+  const server = createServer(createDispatcher({ handlers, offline: true }));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const { work_id: workId } = rowOf(pub);
+  const api = await fetch(`${base}/api/works/${workId}`);
+  assert.equal(api.status, 200);
+  const { work } = await api.json();
+  const [evidence] = work.cuts[0].publishes[0].failureEvidence;
+  assert.equal(evidence.message, failure.payload.message);
+
+  const image = await fetch(`${base}${evidence.screenshot}`);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/png");
+  assert.equal(await image.text(), "simulated-screenshot");
+  const report = await fetch(`${base}${evidence.description}`);
+  assert.equal(report.status, 200);
+  assert.equal(report.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.deepEqual(JSON.parse(await report.text()), JSON.parse(readFileSync(description, "utf8")));
+
+  const outside = join(HOME, "douyin-description-100.json");
+  writeFileSync(outside, "outside evidence");
+  const symlink = join(EVIDENCE, acc, "douyin-description-101.json");
+  symlinkSync(outside, symlink);
+  for (const file of [outside, symlink]) {
+    const id = core.emit({ type: "publish.attempt_failed", publishId: pub, payload: { message: "现场文件不可用", evidence: { description: file } } });
+    const blocked = await fetch(`${base}/media/publish-attempt/${id}/description`);
+    assert.equal(blocked.status, 404);
+  }
+  const traversal = await fetch(`${base}/media/publish-attempt/${failure.id}%2f..%2f..%2fcredentials/description`);
+  assert.equal(traversal.status, 404);
+
+  await t.test("作品页「看经过」渲染两份现场的链接", { skip: skipNoChrome }, async () => {
+    const tab = await browser.openAccount({ accountId: acc, headless: true, url: `${base}/work?id=${workId}#history` });
+    try {
+      const links = await tab.waitFor(() => {
+        const section = document.querySelector("#history[open]");
+        if (!section?.innerText.includes("找不到作品描述框")) return null;
+        return [...section.querySelectorAll(".evidence-links a")].slice(0, 2).map((a) => ({ href: a.getAttribute("href"), label: a.innerText }));
+      }, { timeout: 5000 });
+      assert.deepEqual(links, [
+        { href: evidence.screenshot, label: "查看截图" },
+        { href: evidence.description, label: "查看编辑器现场" },
+      ]);
+    } finally {
+      await tab.close();
+      await browser.closeAccount(acc);
+    }
+  });
+});
+
+test("ACC-douyin-pub-07 Chrome 离线页清空描述框并回读正文和话题", {
+  skip: skipNoChrome,
+  timeout: 30_000,
+}, async () => {
+  const accountId = "acc_desc_fixture";
+  const tab = await browser.openAccount({ accountId, headless: true });
+  const editor = page.descriptionEditor;
+  const clear = () => tab.clear(editor, { args: ["remaining"], what: "作品描述框", timeout: 50, every: 10 });
+  try {
+    for (const scenario of ["hidden", "zero-width", "placeholder", "remaining"]) {
+      await tab.goto("about:blank");
+      await tab.eval((mode) => {
+        document.body.innerHTML = `<section id="description"><div id="desc" class="zone-container" contenteditable="true" style="min-height:3em">旧作品描述</div></section>`;
+        const desc = document.querySelector("#desc");
+        if (mode === "hidden") {
+          desc.insertAdjacentHTML("beforebegin", '<div class="zone-container" contenteditable="true" style="visibility:hidden">隐藏编辑器仍有字</div>');
+          return;
+        }
+        desc.addEventListener("keydown", (event) => {
+          if (event.key !== "Backspace") return;
+          event.preventDefault();
+          if (mode === "placeholder") {
+            desc.innerHTML = '<span contenteditable="false" class="editor-placeholder">填写作品描述</span>';
+          } else {
+            desc.textContent = mode === "remaining" ? "残\u200b留文字" : "\u200b\u200c\u2060\ufeff";
+          }
+          getSelection().collapse(desc, desc.childNodes.length);
+        });
+      }, scenario);
+
+      assert.equal(await tab.eval(editor, "ready"), true, scenario);
+      await tab.click(await tab.point(editor));
+      if (scenario === "remaining") {
+        await assert.rejects(clear, /作品描述框里还有内容「残\\u200b留文字」/);
+        continue;
+      }
+      await clear();
+      assert.equal(await tab.eval(editor, "remaining"), "", scenario);
+      await tab.type("新作品描述 #话题");
+      assert.equal((await tab.eval(editor, "text")).replace(/\p{Cf}/gu, ""), "新作品描述 #话题", scenario);
+      const evidence = await tab.eval(editor, "evidence");
+      assert.equal(evidence.editorCount, scenario === "hidden" ? 2 : 1);
+      assert.deepEqual(evidence.editors.map(({ visible }) => visible), scenario === "hidden" ? [false, true] : [true]);
+      assert.match(evidence.outerHTML, /<section id="description">/);
+    }
+    await tab.eval(() => document.querySelector("#desc").remove());
+    await assert.rejects(clear, /找不到作品描述框/);
+    await assert.rejects(() => tab.clear(() => false, { timeout: 50, every: 10 }), /编辑器未清空/);
+  } finally {
+    await tab.close();
+    await browser.closeAccount(accountId);
+  }
 });
 
 test("ACC-douyin-pub-01/02 Chrome 跑回环模拟页，回读新作品并拒绝旧同名和更新的异名作品", {

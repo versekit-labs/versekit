@@ -12,7 +12,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 const core = await import("../src/index.mjs");
 const { buildHandlers, checkAccount } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
-const { recordSnapshot } = await import("../src/publish-flow.mjs");
+const { applyPublishResult, recordSnapshot } = await import("../src/publish-flow.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { buildEventCard, resultCard, cardActions, cardButtonCount } = await import("../src/cards.mjs");
 const { deliverPending, executeAction, handleCardEvent } = await import("../src/notify.mjs");
@@ -62,7 +62,7 @@ const fakeChannel = (failTimes = 0) => {
 before(() => core.migrate());
 
 beforeEach(() => {
-  db().exec("DELETE FROM delivery; DELETE FROM event; DELETE FROM command_audit; DELETE FROM run; DELETE FROM snapshot; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
+  db().exec("DELETE FROM delivery; DELETE FROM event; DELETE FROM command_audit; DELETE FROM run; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
 });
 
 // ---------------------------------------------------------------- 卡片
@@ -82,6 +82,82 @@ test("发布失败卡片：一句话结论 + 最多三个按钮，按钮带 24h 
   assert.match(button.value.key, /evt_1/);
   // 卡片不该出现内部路径 / 凭证 / open_id
   assert.doesNotMatch(JSON.stringify(card), /ou_|\/Users\/|cookie|token/i);
+});
+
+test("ACC-aigc-04 B 站卡片写明要勾声明或加入指定合集，并打开对应创作中心", () => {
+  const publish = { id: "p1", platform: "bilibili", title: "第一条", external_id: "BV1yy411c7mF" };
+  const event = { id: "evt_followup", type: "publish.needs_followup", severity: "warn" };
+  const actions = (card) => card.elements.find((element) => element.tag === "action").actions;
+  const ai = { ...event, payload: { kind: "declare_ai_generated" } };
+  const card = buildEventCard(ai, { publish });
+  assert.match(card.header.title.content, /B 站：给这条勾上 AI 生成声明/);
+  assert.match(card.elements[0].text.content, /「第一条」已经发出。这条是 AI 生成的内容.*勾上「AI 生成内容」/);
+  assert.equal(actions(card)[0].text.content, "打开这条的编辑页");
+  assert.equal(actions(card)[0].url, "https://member.bilibili.com/platform/upload/video/frame?type=edit&bvid=BV1yy411c7mF");
+  assert.equal(actions(card)[1].text.content, "已经勾好了");
+  assert.deepEqual(actions(card)[1].value.args, { publishId: publish.id, followupKind: "declare_ai_generated" });
+
+  const archives = "https://member.bilibili.com/platform/upload-manager/article";
+  assert.equal(actions(buildEventCard(ai, { publish: { ...publish, external_id: null } }))[0].url, archives);
+  const collection = buildEventCard({ ...event, payload: { kind: "add_to_collection", hint: "创作中心：加入合集「出海」" } }, { publish });
+  assert.match(collection.header.title.content, /B 站：把这条加入合集/);
+  assert.match(collection.elements[0].text.content, /请到创作中心把这条加入「出海」/);
+  assert.equal(actions(collection)[0].text.content, "打开创作中心");
+  assert.equal(actions(collection)[0].url, archives);
+  assert.equal(actions(collection)[1].text.content, "已经加好了");
+  assert.deepEqual(actions(collection)[1].value.args, { publishId: publish.id, followupKind: "add_to_collection" });
+  assert.equal(buildEventCard({ ...event, payload: { kind: "upload_captions" } }, { publish }), null);
+});
+
+test("ACC-aigc-03/04 历史字幕提醒无声关闭，两种手动提醒各发一次且分别确认", async () => {
+  const { publishId } = seed("bilibili");
+  const { publishId: youtubeId } = seed("youtube");
+  db().exec("DELETE FROM event");
+  db().prepare("UPDATE publish SET state = 'auto_running', overrides_json = ? WHERE id = ?")
+    .run(JSON.stringify({ title: "B 站投稿标题" }), publishId);
+  const result = {
+    id: "BV1yy411c7mF", url: "https://www.bilibili.com/video/BV1yy411c7mF/", visibility: "public", state: "published",
+    followups: [{ kind: "declare_ai_generated", hint: "勾声明" }, { kind: "add_to_collection", hint: "创作中心：加入合集「合集名」" }],
+  };
+  assert.equal(applyPublishResult(publishId, result, undefined, { collect: false }).followups.length, 2);
+  assert.deepEqual(applyPublishResult(publishId, result, undefined, { collect: false }).followups, []);
+
+  const addLegacy = db().prepare("INSERT INTO followup (id, publish_id, kind) VALUES (?, ?, 'upload_captions')");
+  addLegacy.run("old-bili", publishId);
+  addLegacy.run("old-yt", youtubeId);
+  const oldEvent = core.emit({ type: "publish.needs_followup", publishId, payload: { kind: "upload_captions" } });
+  const eventsBefore = db().prepare("SELECT COUNT(*) AS n FROM event").get().n;
+  core.migrate();
+  const readFollowup = db().prepare("SELECT state, done_at FROM followup WHERE id = ?");
+  const retired = readFollowup.get("old-bili");
+  assert.equal(retired.state, "waived");
+  assert.ok(Number.isInteger(retired.done_at));
+  assert.equal(readFollowup.get("old-yt").state, "open");
+  core.migrate();
+  assert.deepEqual(readFollowup.get("old-bili"), retired);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM event").get().n, eventsBefore);
+
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_1" };
+  const handlers = createCoreHandlers();
+  assert.equal((await deliverPending({ channel, binding })).sent, 2);
+  assert.equal((await deliverPending({ channel, binding })).sent, 0);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id = ?").get(oldEvent).state, "skipped");
+  const aiIndex = channel.sent.findIndex(({ card }) => card.header.title.content.includes("AI 生成声明"));
+  const { card } = channel.sent[aiIndex];
+  assert.match(card.elements[0].text.content, /「B 站投稿标题」已经发出/);
+  const evt = { action_value: cardActions(card)[0], operator_id: binding.external_user_id, message_id: `om_${aiIndex + 1}` };
+  assert.equal((await handleCardEvent({ evt, channel, binding, handlers })).ok, true);
+  assert.equal(channel.updates[0].messageId, evt.message_id);
+  assert.match(channel.updates[0].card.elements[0].text.content, /已勾选 AI 生成声明/);
+  assert.equal(cardButtonCount(channel.updates[0].card), 0);
+  const states = () => db().prepare("SELECT kind, state FROM followup WHERE publish_id = ? ORDER BY kind").all(publishId).map(({ kind, state }) => [kind, state]);
+  assert.deepEqual(states(), [["add_to_collection", "open"], ["declare_ai_generated", "done"], ["upload_captions", "waived"]]);
+  assert.equal((await executeAction({ action: evt.action_value, operator: evt.operator_id, binding, handlers })).duplicate, true);
+  const collection = channel.sent.find(({ card }) => card.header.title.content.includes("加入合集"));
+  assert.equal((await executeAction({ action: cardActions(collection.card)[0], operator: evt.operator_id, binding, handlers })).ok, true);
+  assert.deepEqual(states(), [["add_to_collection", "done"], ["declare_ai_generated", "done"], ["upload_captions", "waived"]]);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM event WHERE type = 'publish.acked' AND publish_id = ?").get(publishId).n, 2);
 });
 
 test("ACC-card-06 登录失效卡指向发布机系统页，只保留转手动", () => {

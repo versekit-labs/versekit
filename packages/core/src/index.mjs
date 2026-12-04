@@ -108,6 +108,7 @@ export function migrate() {
   dropLegacyPublishUnique(conn);
   backfillApprovedNow(conn);
   unsnapshotGenericCopy(conn);
+  retireBilibiliCaptionFollowups();
   conn.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(SCHEMA_VERSION);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('installed_at', ?) ON CONFLICT(key) DO NOTHING").run(String(Date.now()));
   try {
@@ -116,6 +117,16 @@ export function migrate() {
     /* ignore */
   }
   return p;
+}
+
+/** 已经挂着的 B 站字幕提醒随升级关闭，保留历史记录。 */
+export function retireBilibiliCaptionFollowups() {
+  open().prepare(
+    `UPDATE followup SET state = 'waived', done_at = ?
+      WHERE kind = 'upload_captions' AND state = 'open' AND publish_id IN (
+        SELECT p.id FROM publish p JOIN account a ON a.id = p.account_id WHERE a.platform = 'bilibili'
+      )`,
+  ).run(Date.now());
 }
 
 /** SQLite has no "ADD COLUMN IF NOT EXISTS"; keep re-runs cheap and idempotent. */

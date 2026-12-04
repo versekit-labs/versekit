@@ -6,7 +6,7 @@
 import { ERROR_CODES } from "./errors.mjs";
 import { CARD_VIEWS, cardCallbackValue, findCommand } from "./commands.mjs";
 import { relayArrivalMessage } from "./events.mjs";
-import { confirmationBlockers } from "./store.mjs";
+import { BILIBILI_MANUAL_FOLLOWUP_KINDS, confirmationBlockers } from "./store.mjs";
 
 export const CARD_TTL_MS = 24 * 3600e3;
 
@@ -22,6 +22,15 @@ function button(label, cmd, args, eventId, now, style = "default") {
 }
 
 const line = (...parts) => parts.filter(Boolean).join("\n");
+
+const BILIBILI_ARCHIVES = "https://member.bilibili.com/platform/upload-manager/article";
+
+function bilibiliFollowupLink(kind, externalId) {
+  const url = kind === "declare_ai_generated" && /^BV[0-9A-Za-z]{10}$/.test(externalId ?? "")
+    ? `https://member.bilibili.com/platform/upload/video/frame?type=edit&bvid=${externalId}`
+    : BILIBILI_ARCHIVES;
+  return { url, label: kind === "declare_ai_generated" ? "打开这条的编辑页" : "打开创作中心" };
+}
 
 export function accountReauthGuide(platform) {
   return `回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录${platform ? platformLabel(platform) : "这个账号"}。`;
@@ -115,10 +124,32 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       break;
 
     case "publish.needs_followup": {
-      title = "还差一步";
       template = "orange";
-      const hint = guidance(payload.hint, "平台侧还有一处要补。");
-      body = line(`${who} ${what}已经上线，但平台还要求补一件事：`, hint, "这一步需要你到平台后台完成。");
+      const published = `${what || "这条稿件"}已经发出。`;
+      if (platform === "bilibili" && payload.kind === "upload_captions") return null;
+      if (platform === "bilibili" && BILIBILI_MANUAL_FOLLOWUP_KINDS.includes(payload.kind)) {
+        if (!publish) return null;
+        let ackLabel;
+        if (payload.kind === "declare_ai_generated") {
+          title = "B 站：给这条勾上 AI 生成声明";
+          body = `${published}这条是 AI 生成的内容，要标注出来；B 站的这个开关 Hifabu 没法替你勾，要在创作中心的稿件编辑里勾上「AI 生成内容」。`;
+          ackLabel = "已经勾好了";
+        } else {
+          title = "B 站：把这条加入合集";
+          const collection = /^创作中心：加入合集(「[^\n]+」)$/.exec(payload.hint)?.[1] ?? "你指定的合集";
+          body = `${published}请到创作中心把这条加入${collection}。`;
+          ackLabel = "已经加好了";
+        }
+        const { url, label } = bilibiliFollowupLink(payload.kind, publish.external_id);
+        buttons.push({ tag: "button", text: { tag: "plain_text", content: label }, type: "default", url });
+        buttons.push(button(ackLabel, "publish.ack", { publishId: publish.id, followupKind: payload.kind }, actionKey, now));
+      } else if (payload.kind === "set_visibility_public") {
+        title = "检查稿件的可见范围";
+        body = line(`${who} ${published}`.trim(), guidance(payload.hint, "请在平台上核对可见范围。"));
+      } else {
+        title = payload.kind === "notes" ? "发布后的处理结果" : "发布提醒";
+        body = line(`${who} ${published}`.trim(), guidance(payload.hint));
+      }
       break;
     }
 
