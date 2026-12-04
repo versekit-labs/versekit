@@ -733,10 +733,16 @@ test("ACC-iface-02 / ACC-iface-04 同一个 work.key 连交两次只有一个作
   assert.equal(store.showWork(withoutAi.workId).ai_generated, false, "首次交付明确为否");
 });
 
-test("ACC-aigc-01/02 按平台重交后待发稿跟作品更新标记，已发稿保留本次请求的值", async () => {
+test("ACC-aigc-01/02 按平台重交后待发稿跟作品更新标记，已发稿保留本次请求的值", async (t) => {
   const { buildRequest } = await import("../../adapter-youtube/src/index.mjs");
   const { postSettings } = await import("../../adapter-tiktok-api/src/index.mjs");
-  as(PUBLISHER);
+  const priorHome = process.env.HIFABU_HOME;
+  as(join(ROOT, "aigc"));
+  t.after(() => {
+    core.close();
+    as(priorHome);
+  });
+  core.migrate();
   const group = store.addGroup({ name: "AI 声明回归组" });
   const { id: accountId } = store.addAccount({ platform: "youtube", handle: "@aigc", groupId: group.id });
   const oldAsset = video("aigc-first.mp4", "original video");
