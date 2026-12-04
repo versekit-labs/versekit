@@ -79,6 +79,20 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     return wrapped;
   }
 
+  async function withDescriptionEvidence({ tab, accountId }, err) {
+    const wrapped = toAdapterError(err);
+    wrapped.evidence = { ...wrapped.evidence, kind: "douyin_description" };
+    try {
+      const snapshot = await tab.eval(page.descriptionEditor, "evidence");
+      const path = driver.evidencePath(accountId, "douyin-description").replace(/\.png$/, ".json");
+      writeFileSync(path, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+      wrapped.evidence.description = path;
+    } catch {
+      // 保留原始错误；发布的外层仍会尝试截图。
+    }
+    return wrapped;
+  }
+
   /** 驱动抛的普通 Error 翻成 flaky_ui：「页面没按预期走」不能被记成未知错误。 */
   async function uiStep(what, fn) {
     try {
@@ -187,9 +201,22 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   async function fillDescription(ctx, { body, topics }) {
     const { tab } = ctx;
-    await uiStep("等正文编辑器", () => tab.waitFor(page.descEditorReady, [], { timeout: TIMEOUTS.element, what: "作品描述编辑器" }));
-    await clickOn(tab, page.findDescEditor, undefined, "作品描述");
-    await uiStep("清空作品描述", () => tab.clear(page.descEmpty));
+    const missingEditor = (cause) => new AdapterError("flaky_ui", "找不到作品描述框", { cause });
+    const readDescription = async () => {
+      const text = await tab.eval(page.descriptionEditor, "text");
+      if (text == null) throw missingEditor();
+      return text;
+    };
+    try {
+      await tab.waitFor(page.descriptionEditor, ["ready"], { timeout: TIMEOUTS.element, what: "作品描述框" });
+    } catch (err) {
+      throw missingEditor(err);
+    }
+    const point = await pointOrNull(tab, page.descriptionEditor);
+    if (!point) throw missingEditor();
+    await tab.click(point);
+    await sleep(SETTLE.afterClickMs);
+    await uiStep("清空作品描述", () => tab.clear(page.descriptionEditor, { args: ["remaining"], what: "作品描述框" }));
 
     const lines = body ? body.split("\n") : [];
     for (const [i, line] of lines.entries()) {
@@ -204,7 +231,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       await sleep(SETTLE.topicMs);
       await tab.type(" ");
       await sleep(SETTLE.afterTopicMs);
-      const typed = await tab.eval(page.descText);
+      const typed = await readDescription();
       if (!squash(typed).includes(`#${topic}`)) {
         throw new AdapterError("flaky_ui", `话题「#${topic}」没有填进作品描述，现在是：${String(typed).slice(0, 200)}`);
       }
@@ -212,7 +239,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     await tab.key("Escape", "Escape", 27); // 收起话题下拉，避免浮层挡住后面的点击
     await tab.eval(page.removeOverlays).catch(() => 0);
 
-    const typed = squash(await tab.eval(page.descText));
+    const typed = squash(await readDescription());
     const head = [...squash(body)].slice(0, 40).join("");
     if ((head && !typed.includes(head)) || topics.some((t) => !typed.includes(`#${t}`))) {
       throw new AdapterError("flaky_ui", `作品描述没有填对，现在是：${typed.slice(0, 300)}`);
@@ -366,7 +393,11 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     step("填写标题");
     await fillTitle(ctx, plan.title);
     step("填写正文与话题");
-    await fillDescription(ctx, plan);
+    try {
+      await fillDescription(ctx, plan);
+    } catch (err) {
+      throw await withDescriptionEvidence(ctx, err);
+    }
     step("等视频上传完成");
     await waitUploadDone(ctx, signal);
     if (cover) {
