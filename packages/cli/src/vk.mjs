@@ -42,6 +42,7 @@ import * as updates from "../../core/src/update.mjs";
 // 发布结果确认只在完整版提供，制作机继续使用共用的参数表。
 VALUE_FLAGS.add("--url");
 VALUE_FLAGS.add("--when");
+VALUE_FLAGS.add("--followup-kind");
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
