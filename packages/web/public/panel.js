@@ -261,7 +261,7 @@ window.VKPanel = function createPanel(state) {
       return null;
     }
   }
-  const markPublic = (id) => `<button class="link" type="button" data-ack="${esc(id)}">我已改成公开</button>`;
+  const markPublic = (id, visibility) => `<button class="link" type="button" data-ack="${esc(id)}">我已改成${visibility === "friends" ? "不公开" : "公开"}</button>`;
   const legacyDouyinDraft = (p) => p.platform === "douyin" && p.state === "draft_pending";
   const legacyDraftNote = "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。";
   const draftsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter((p) => p.state === "draft_pending");
@@ -426,12 +426,14 @@ window.VKPanel = function createPanel(state) {
   // 状态在 state.ed 里（页面重画不丢）；打字只更新会变的地方（sync），不重画，免得输入框丢焦点。
   // 一次提交走 cut.edit（带 rev）；这里不自己判平台规则，后端说了算，只把原因和最近能排的时间原地写出来。
   const FIELDS = [["title", "标题"], ["body", "正文"], ["tags", "话题"]];
+  const YOUTUBE_VISIBILITY = { public: "公开", friends: "不公开（有链接的人能看）", private: "私享（只有你）" };
+  const youtubeVisibility = (p) => p.platform === "youtube" ? p.visibility ?? "public" : undefined;
   const tagList = (text) => VK.parseTags(text);
   const tagStr = (tags) => (tags ?? []).map((t) => "#" + t).join(" ");
   const sameField = (f, a, b) => (f === "tags" ? tagList(a).join() === tagList(b).join() : String(a ?? "") === String(b ?? ""));
   const nChars = (t) => [...String(t ?? "")].length;
   // 按时间发的、还没发的才能改：待确认，或已确认且还没到点（现在发的已经到点，不能改）。TikTok 官方接口有自己的设置面板。
-  const isEditable = (p) => p.platform !== "tiktok-api" && (p.state === "pending_confirm" || (p.state === "queued" && p.scheduledAt != null && p.scheduledAt > Date.now()));
+  const isEditable = (p) => p.platform !== "tiktok-api" && (p.state === "pending_confirm" || (p.state === "queued" && (p.platform === "youtube" || p.scheduledAt > Date.now())));
   const editableOf = (cut) => (cut?.publishes ?? []).filter(isEditable);
   let ctx = null;
   const reviews = new Map();
@@ -587,7 +589,7 @@ window.VKPanel = function createPanel(state) {
     const pubs = new Map(rows.map((p) => {
       const own = {};
       for (const f of p.ownFields ?? []) own[f] = f === "tags" ? tagStr(p.tags) : p[f] ?? "";
-      return [p.id, { p, own, ownWas: new Set(p.ownFields ?? []), at: p.scheduledAt ?? null, atText: p.scheduledAt == null ? "" : VK.toLocalStamp(p.scheduledAt) }];
+      return [p.id, { p, own, ownWas: new Set(p.ownFields ?? []), at: p.scheduledAt ?? null, atText: p.scheduledAt == null ? "" : VK.toLocalStamp(p.scheduledAt), visibility: youtubeVisibility(p) }];
     }));
     return {
       cutId: cut.id, workId: work.id, rev: cut.rev ?? 0, vid, open: new Set(focus ? [focus.id] : []), ask: false,
@@ -616,6 +618,7 @@ window.VKPanel = function createPanel(state) {
     for (const d of ed.pubs.values()) {
       for (const [f] of FIELDS) if (!sameOwn(f, d.own[f], ownBase(d, f))) n++;
       if (d.at !== (d.p.scheduledAt ?? null)) n++;
+      if (d.visibility !== youtubeVisibility(d.p)) n++;
     }
     return n;
   }
@@ -668,6 +671,12 @@ window.VKPanel = function createPanel(state) {
       const p = d.p;
       const name = pfName(p.platform);
       const open = ed.open.has(id);
+      const visibilityField = p.platform === "youtube"
+        ? `<div class="fl"><label class="lab" for="p-${esc(id)}-visibility">谁能看到</label></div>` +
+          `<select class="yt-visibility" id="p-${esc(id)}-visibility" data-edf="visibility" data-id="${esc(id)}">${Object.entries(YOUTUBE_VISIBILITY).map(([value, label]) =>
+            `<option value="${value}"${value === d.visibility ? " selected" : ""}>${label}</option>`).join("")}</select>` +
+          `<div data-viserr="${esc(id)}"></div>`
+        : "";
       const body = open
         ? `<div class="eb">${FIELDS.map(([f, n]) => `<div class="fl"><label class="lab" for="p-${esc(id)}-${f}">${n}</label><span class="fs" data-fs="${esc(id)}:${f}"></span>` +
             `<button class="link" type="button" data-ed="follow" data-arg="${esc(id)}:${f}">改回跟通用</button></div>` +
@@ -675,7 +684,7 @@ window.VKPanel = function createPanel(state) {
             `<div data-perr="${esc(id)}:${f}"></div>`).join("")}` +
           `<div class="fl"><label class="lab" for="p-${esc(id)}-at">按时间发的话，什么时候发</label></div>` +
           `<div class="tmr"><input type="datetime-local" id="p-${esc(id)}-at" data-edf="at" data-id="${esc(id)}" value="${esc(d.atText)}"><span class="sub" data-trel="${esc(id)}"></span></div>` +
-          `<div data-terr="${esc(id)}"></div></div>`
+          `<div data-terr="${esc(id)}"></div>${visibilityField}</div>`
         : "";
       return `<div class="erow"><button class="eh" type="button" data-ed="open" data-arg="${esc(id)}" aria-expanded="${open}">${pfBadge(p.platform)}<span class="nm">${esc(name)}</span>` +
         `<span class="sm" data-sum="${esc(id)}"></span><span class="tm" data-tsum="${esc(id)}"></span></button>${body}</div>`;
@@ -748,6 +757,7 @@ window.VKPanel = function createPanel(state) {
       q(`[data-terr="${CSS.escape(id)}"]`).innerHTML = mine.filter((e) => e.kind === "time" || e.kind === "srv").map((e) => e.kind === "time"
         ? `<div class="err">${esc(e.text)}${e.use != null ? `<button class="link" type="button" data-ed="use" data-arg="${esc(id)}">用这个时间</button>` : ""}</div>`
         : `<div class="err">${esc(e.text)}</div>`).join("") + conflictHtml(ed, id, "at");
+      if (d.p.platform === "youtube") q(`[data-viserr="${CSS.escape(id)}"]`).innerHTML = conflictHtml(ed, id, "visibility");
     }
     for (const b of root.querySelectorAll('[data-ed="lang"]')) {
       const k = errs.filter((e) => e.vid === b.dataset.arg).length;
@@ -804,6 +814,7 @@ window.VKPanel = function createPanel(state) {
         spec[f] = d.own[f] == null ? null : f === "tags" ? tagList(d.own[f]) : d.own[f];
       }
       if (d.at !== (d.p.scheduledAt ?? null) && d.at != null) spec.at = d.at;
+      if (d.visibility !== youtubeVisibility(d.p)) spec.visibility = d.visibility;
       if (Object.keys(spec).length) platforms[id] = spec;
     }
     const generics = [];
@@ -851,6 +862,14 @@ window.VKPanel = function createPanel(state) {
             addConflict(draft.p.versionId, id, f, theirText || "还没定时间", () => { draft.at = theirs; draft.atText = theirText; });
           }
           draft.at = prev.at; draft.atText = prev.atText;
+          continue;
+        }
+        if (f === "visibility") {
+          const theirs = draft.visibility;
+          if (theirs !== youtubeVisibility(prev.p) && theirs !== prev.visibility) {
+            addConflict(draft.p.versionId, id, f, YOUTUBE_VISIBILITY[theirs], () => { draft.visibility = theirs; });
+          }
+          draft.visibility = prev.visibility;
           continue;
         }
         const mine = prev.own[f];
@@ -919,6 +938,7 @@ window.VKPanel = function createPanel(state) {
             d.own = Object.fromEntries([...d.ownWas].map((f) => [f, ownBase(d, f)]));
             d.at = p.scheduledAt;
             d.atText = d.at == null ? "" : VK.toLocalStamp(d.at);
+            d.visibility = youtubeVisibility(d.p);
           }
         }
       }
@@ -1101,6 +1121,7 @@ window.VKPanel = function createPanel(state) {
       if (!ed || !kind || actionBusy) return;
       if (kind === "c") ed.common[ed.vid][t.dataset.f] = t.value;
       else if (kind === "p") { ed.pubs.get(t.dataset.id).own[t.dataset.f] = t.value; ed.srv.delete(t.dataset.id); }
+      else if (kind === "visibility") ed.pubs.get(t.dataset.id).visibility = t.value;
       else if (kind === "at") {
         const x = ed.pubs.get(t.dataset.id);
         const ms = t.value ? VK.fromLocalStamp(t.value) : null;

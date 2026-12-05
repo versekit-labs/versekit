@@ -20,6 +20,16 @@ export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, ef
 export const PUBLISH_MODES = ["auto", "draft", "notify", "manual"];
 export const PUBLISH_VISIBILITIES = ["public", "private", "friends", "private_then_public"];
 export const BILIBILI_MANUAL_FOLLOWUP_KINDS = ["declare_ai_generated", "add_to_collection"];
+const YOUTUBE_VISIBILITIES = ["public", "friends", "private"];
+
+/** 旧稿可能在平台参数或素材元数据里设置了 YouTube 的可见范围。 */
+export function youtubeVisibilityOf({ visibility = "public", overrides_json, work_meta_json, version_meta }) {
+  const meta = { ...asObject(work_meta_json), ...asObject(version_meta) };
+  const params = { ...asObject(meta.youtube), ...asObject(asObject(overrides_json).youtube) };
+  const wanted = params.privacy ?? visibility;
+  if (wanted === "unlisted") return "friends";
+  return YOUTUBE_VISIBILITIES.includes(wanted) ? wanted : "private";
+}
 
 /**
  * 已失效 = 这个账号现在发不出去，不是「快过期了提醒一下」。expired 需要重登，banned 需要换号/申诉；
@@ -1078,7 +1088,7 @@ function workView(work, coverAdapters, preflightDraft) {
       });
     const publishes = conn
       .prepare(
-        `SELECT p.id, p.state, p.mode, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
+        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
                 CASE WHEN p.state = 'canceled' THEN (
@@ -1109,6 +1119,7 @@ function workView(work, coverAdapters, preflightDraft) {
         accountName: p.account_name,
         state: p.state,
         mode: p.mode,
+        ...(p.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...p, work_meta_json: work.meta_json }) } : {}),
         title: copy.title,
         body: copy.body,
         tags: copy.tags,
@@ -1845,7 +1856,7 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state
+      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state
          FROM publish p JOIN account a ON a.id = p.account_id
         WHERE ${where}
         ORDER BY p.created_at, p.id`,
@@ -2357,6 +2368,28 @@ export function unskipPublish({ publishId }) {
   });
 }
 
+function editYoutubeVisibility(row, overrides, visibility, from) {
+  if (row.platform !== "youtube" || !YOUTUBE_VISIBILITIES.includes(visibility)) {
+    throw coded("invalid_visibility", "YouTube 平台稿的可见范围只能是公开（public）、不公开（friends）或私享（private）");
+  }
+  // 逐条选择优先于旧稿与素材里的 privacy，也保留原有的平台专属参数。
+  overrides.youtube = { ...asObject(overrides.youtube), privacy: visibility === "friends" ? "unlisted" : visibility };
+  return { from, to: visibility };
+}
+
+function assertYoutubeUploadNotStarted(conn, row) {
+  if (row.state !== "queued") return;
+  const started = conn.prepare("SELECT 1 FROM run WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'running'").get(row.id);
+  if (started) throw coded("publish_started", "这条 YouTube 稿已经开始发布，不能再改可见范围");
+}
+
+function holdYoutubeUpload(conn, id, at, visibility) {
+  if (visibility === "public" || at == null) return;
+  // 公开预约可能已经排成立即上传；改成不公开或私享后，恢复到点执行，保留更晚的重试时间。
+  conn.prepare(`UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'
+                  AND (run_after IS NULL OR run_after < ?)`).run(at, id, at);
+}
+
 /**
  * publish.edit：确认前改这一条的标题和建议时间（ACC-v2-confirm-04 前半）。
  * 标题写进这条平台稿的 overrides_json.title（适配器优先读它），不改作品标题——
@@ -2375,12 +2408,13 @@ export function editPublish({
   draft = null,
   body = null,
   tags = null,
+  visibility = null,
   now = Date.now(),
 }) {
-  const row = requireConfirmable(publishId);
+  const row = requireConfirmable(publishId, { acceptQueued: visibility != null });
   const tiktokFields = { privacy, comment, duet, stitch, caption, draft };
   const touchesTiktok = Object.values(tiktokFields).some((v) => v != null);
-  if (title == null && at == null && body == null && tags == null && !touchesTiktok) {
+  if (title == null && at == null && body == null && tags == null && visibility == null && !touchesTiktok) {
     fail("要改什么？给 title、body、tags 或 at（至少一个）；TikTok 平台稿还可以改隐私级别、评论、合拍、拼接、说明或草稿");
   }
   if (touchesTiktok && row.platform !== TIKTOK_API) {
@@ -2408,6 +2442,10 @@ export function editPublish({
     overrides.tags = to;
   }
   const now0 = resolvePublishCopy(row.id);
+  if (visibility != null) {
+    const previous = youtubeVisibilityOf({ ...row, work_meta_json: now0.metaJson });
+    changes.visibility = editYoutubeVisibility(row, overrides, visibility, previous);
+  }
   if (body != null || tags != null || (title != null && title.trim() !== now0.title)) {
     const next = {
       title: overrides.title ?? now0.title,
@@ -2449,12 +2487,18 @@ export function editPublish({
     changes.at = { from: row.scheduled_at ?? null, to: at };
   }
   return inTransaction(() => {
+    const conn = open();
+    if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
     // 「送到草稿箱」走现有的 draft 模式（draft_running → draft_pending），不新增状态。
     const mode = changes.draft ? (changes.draft.to ? "draft" : row.mode === "draft" ? "auto" : row.mode) : row.mode;
-    open()
-      .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, mode = ?, updated_at = ? WHERE id = ?")
-      .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, changes.at ? at : row.scheduled_at, mode, Date.now(), row.id);
-    if (row.cut_id) open().prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(row.cut_id);
+    const scheduledAt = changes.at ? at : row.scheduled_at;
+    conn.prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), mode = ?, updated_at = ? WHERE id = ?")
+      .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, visibility, mode, Date.now(), row.id);
+    if (row.state === "queued") {
+      if (changes.at) rescheduleQueuedPublish(conn, row.id, scheduledAt);
+      if (changes.visibility) holdYoutubeUpload(conn, row.id, scheduledAt, visibility);
+    }
+    if (row.cut_id) conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(row.cut_id);
     emit({ type: "publish.edited", severity: "info", publishId: row.id, payload: { state: row.state, changes } });
     return {
       publishId: row.id,
@@ -2464,7 +2508,8 @@ export function editPublish({
       title: overrides.title ?? null,
       body: overrides.body ?? null,
       tags: overrides.tags ?? null,
-      scheduledAt: changes.at ? at : row.scheduled_at,
+      scheduledAt,
+      ...(changes.visibility ? { visibility } : {}),
       ...(touchesTiktok ? { tiktok: { ...(overrides.tiktok ?? {}), caption: overrides.caption ?? null, draft: overrides.draft === true } } : {}),
       changes,
     };
@@ -2474,11 +2519,14 @@ export function editPublish({
 // ------------------------------------------------------------------ 改内容：cut.edit（ACC-v3-edit-*）
 
 /**
- * 还能改的平台稿：等确认的（含先不发），以及已确认、还没到点的（按时间发的那些，ACC-v3-edit-06）。
- * 已经发出去的、正在发的（含现在发）、失败的都不能改。
+ * 等确认、已确认还没到点的稿可以改（ACC-v3-edit-06）。YouTube 稿在队列里等候时也可以改可见范围。
  */
 const isEditable = (row, now) =>
-  CONFIRMABLE_STATES.includes(row.state) || (row.state === "queued" && row.scheduled_at != null && row.scheduled_at > now);
+  CONFIRMABLE_STATES.includes(row.state) || (row.state === "queued" && (row.platform === "youtube" || row.scheduled_at > now));
+
+function rescheduleQueuedPublish(conn, id, at) {
+  conn.prepare("UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(at, id);
+}
 
 const COPY_FIELDS = ["title", "body", "tags"];
 
@@ -2534,7 +2582,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
   const versions = conn.prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY rowid").all(cut.id);
   const rows = conn
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
+      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
          FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut_version v ON v.id = p.version_id
         WHERE p.cut_id = ? ORDER BY p.created_at, p.id`,
     )
@@ -2569,7 +2617,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
   for (const [publishId, spec] of Object.entries(platforms ?? {})) {
     const row = rows.find((r) => r.id === publishId) ?? fail(`成片「${cut.title}」下没有这条平台稿：${publishId}`);
     if (!isObj(spec) || !Object.keys(spec).length) fail(`平台稿 ${publishId}：要改什么？给 title / body / tags / at`);
-    for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（只有 title / body / tags / at；现在发还是按时间发在确认时选）`);
+    for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at", "visibility"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（只有 title / body / tags / at，YouTube 还有 visibility；现在发还是按时间发在确认时选）`);
     if (!isEditable(row, now)) {
       fail(`${publishStateMessage(row)}，不能改`);
     }
@@ -2584,7 +2632,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
     const overrides = effectiveOverrides(row.overrides_json, row.state);
     const changes = {};
     for (const [k, v] of Object.entries(spec)) {
-      if (k === "at") continue;
+      if (k === "at" || k === "visibility") continue;
       const own = ownCopyFields(row.overrides_json).includes(k);
       if (v === null) {
         // 改回跟通用：顶层和入库时写的都去掉。
@@ -2599,6 +2647,10 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
         overrides[k] = to;
         changes[k] = { from: own ? "own" : "generic", to };
       }
+    }
+    if (Object.hasOwn(spec, "visibility")) {
+      const previous = youtubeVisibilityOf({ ...row, work_meta_json: work.meta_json });
+      changes.visibility = editYoutubeVisibility(row, overrides, spec.visibility, previous);
     }
     let scheduledAt = row.scheduled_at;
     if ("at" in spec && spec.at !== null && spec.at !== row.scheduled_at) {
@@ -2645,14 +2697,17 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
     }
     const out = [];
     for (const [id, { row, overrides, scheduledAt, changes }] of after) {
+      const visibility = changes.visibility?.to ?? row.visibility;
       if (Object.keys(changes).length) {
+        if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
         conn
-          .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, updated_at = ? WHERE id = ?")
-          .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, Date.now(), id);
-        // 已确认、还没到点的：时间变了，队列里的开始时间跟着变；没改时间就仍按原来的时间发。
+          .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), updated_at = ? WHERE id = ?")
+          .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, changes.visibility?.to ?? null, Date.now(), id);
+        // 改时间时，队列里的开始时间跟着变。
         if (changes.at && row.state === "queued") {
-          conn.prepare("UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(scheduledAt, id);
+          rescheduleQueuedPublish(conn, id, scheduledAt);
         }
+        if (changes.visibility && row.state === "queued") holdYoutubeUpload(conn, id, scheduledAt, visibility);
         emit({ type: "publish.edited", severity: "info", publishId: id, payload: { state: row.state, via: "cut.edit", changes } });
       }
       const shown = effectiveCopy({
@@ -2672,6 +2727,7 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
         tags: shown.tags,
         ownFields: ownCopyFields(JSON.stringify(overrides)),
         scheduledAt,
+        ...(row.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...row, visibility, overrides_json: overrides, work_meta_json: work.meta_json }) } : {}),
         changes,
       });
     }

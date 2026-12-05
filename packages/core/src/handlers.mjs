@@ -349,12 +349,17 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   /**
    * 平台自己能按时公开的（YouTube：上传时带 publishAt，到点由平台公开）：确认后立刻开始上传，而不是等到
    * 预约时间才开始传。store 按预约时间排的 run 在这里改成马上跑；适配器看到平稿的预约时间在未来，
-   * 就私享上传并带 publishAt。其余平台不受影响。
+   * 就私享上传并带 publishAt。不公开和私享仍由队列等到时间再发。
    */
   function releaseNativeSchedule(result) {
     for (const item of result?.approved ?? []) {
       if (!item?.runId || !item.runAfter || item.state !== "queued") continue;
       if (byPlatform.get(item.platform)?.adapter?.nativeSchedule !== true) continue;
+      if (item.platform === "youtube") {
+        const row = store.getPublish(item.publishId);
+        const { metaJson } = store.resolvePublishCopy(item.publishId);
+        if (store.youtubeVisibilityOf({ ...row, work_meta_json: metaJson }) !== "public") continue;
+      }
       open().prepare("UPDATE run SET run_after = NULL WHERE id = ? AND state = 'queued'").run(item.runId);
     }
     return result;
@@ -1784,13 +1789,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "publish.unskip": store.unskipPublish,
 
-    "publish.edit": ({ publishId, title = null, at = null, privacy = null, comment = null, duet = null, stitch = null, caption = null, draft = null, body = null, tags = null }) => {
+    "publish.edit": ({ publishId, title = null, at = null, privacy = null, comment = null, duet = null, stitch = null, caption = null, draft = null, body = null, tags = null, visibility = null }) => {
       // 时间要先过平台规则（每日上限、最小间隔）。状态不对、过去的时间等错误仍由 store 报，保持原来的措辞。
       if (at != null && Number.isInteger(at) && at > Date.now()) {
         const row = store.getPublish(publishId);
-        if (row && store.CONFIRMABLE_STATES.includes(row.state)) assertPlanSlot(row, at);
+        if (row && (store.CONFIRMABLE_STATES.includes(row.state) || (visibility != null && row.platform === "youtube" && row.state === "queued"))) assertPlanSlot(row, at);
       }
-      return store.editPublish({ publishId, title, at, privacy, comment, duet, stitch, caption, draft, body, tags });
+      return store.editPublish({ publishId, title, at, privacy, comment, duet, stitch, caption, draft, body, tags, visibility });
     },
 
     "collect.now": ({ publishId = null, platform = null }) => {

@@ -394,6 +394,8 @@ function blockerGuidance(blocker, platform) {
   return WORK_PAGE_GUIDE;
 }
 
+const YOUTUBE_VISIBILITY = { public: "公开", friends: "不公开", private: "私享" };
+
 /** 一支成片的确认卡。需要逐条确认的 TikTok 官方接口平台稿单独说明。 */
 export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = true, rows, groupId = null, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null }) {
   const immediate = when === "now";
@@ -408,7 +410,8 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
       : grey(formatWhen(r.at, now));
     const login = r.blockers?.some((b) => b.blocksConfirm === false) ? `\n${grey(reloginCardLine(r.platform))}` : "";
     const reconfirm = r.reconfirmReason ? `\n${grey(r.reconfirmReason)}` : "";
-    const visibility = r.platform === "douyin" ? `\n${grey("公开发布")}` : "";
+    const visibilityLabel = r.platform === "douyin" ? "公开发布" : r.platform === "youtube" && r.visibility !== "public" ? YOUTUBE_VISIBILITY[r.visibility] : null;
+    const visibility = visibilityLabel ? `\n${grey(visibilityLabel)}` : "";
     lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${login}${reconfirm}${visibility}\n${copyLines(r)}`));
     if (r.blockers?.some((b) => b.code === "copy_has_link" && ["title", "body", "tags"].includes(b.field))) {
       lines.push(cardButton("删掉链接", commandButton("publish.edit", { publishId: r.publishId, stripLinks: true, when }, { key: `${cardKey}:strip:${r.publishId}`, now })));
@@ -463,7 +466,9 @@ export function editFieldNames(rows) {
     const n = (seen.get(r.platform) ?? 0) + 1;
     seen.set(r.platform, n);
     const suffix = n > 1 ? `_${n}` : "";
-    return { publishId: r.publishId, platform: r.platform, title: `title_${r.platform}${suffix}`, body: `body_${r.platform}${suffix}`, at: `at_${r.platform}${suffix}` };
+    return { publishId: r.publishId, platform: r.platform, title: `title_${r.platform}${suffix}`, body: `body_${r.platform}${suffix}`, at: `at_${r.platform}${suffix}`,
+      ...(r.platform === "youtube" ? { visibility: `visibility_youtube${suffix}` } : {}),
+    };
   });
 }
 
@@ -487,6 +492,20 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
       default_value: r.body ?? "",
       placeholder: { tag: "plain_text", content: "正文" },
     },
+    ...(r.platform === "youtube" ? [
+      md("**谁能看到**"),
+      {
+        tag: "select_static",
+        type: "default",
+        name: names[i].visibility,
+        initial_option: r.visibility ?? "public",
+        placeholder: { tag: "plain_text", content: "谁能看到" },
+        options: Object.entries(YOUTUBE_VISIBILITY).map(([value, label]) => ({
+          value,
+          text: { tag: "plain_text", content: label + ({ friends: "（有链接的人能看）", private: "（只有你）" }[value] ?? "") },
+        })),
+      },
+    ] : []),
     ...(immediate
       ? []
       : [

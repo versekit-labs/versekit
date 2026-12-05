@@ -61,8 +61,55 @@ async function openWorkPage(work, commands = {}) {
   const edClick = (dataset) => {
     for (const fn of docEvents.click ?? []) fn({ target: { closest: (sel) => (sel === "[data-ed]" ? { dataset } : null) } });
   };
-  return { main, click, edClick, toasts };
+  const edInput = (dataset, value) => {
+    for (const fn of docEvents.input ?? []) fn({ target: { dataset, value } });
+  };
+  return { main, click, edClick, edInput, toasts };
 }
+
+test("ACC-ytvis-01 作品页 YouTube 改稿预选公开，保存为不公开或私享后显示在行上", async () => {
+  const youtube = { id: "p_yt", platform: "youtube", state: "pending_confirm", title: "作品", versionId: "v1" };
+  const other = { ...youtube, id: "p_dy", platform: "douyin" };
+  const cut = {
+    id: "c1", title: "作品", rev: 0, versions: [{ id: "v1", language: "zh" }], publishes: [youtube, other],
+  };
+  const work = { id: "w_yt", title: "作品", cuts: [cut] };
+  const saves = [];
+  const { main, edClick, edInput } = await openWorkPage(work, {
+    editCut: async (id, { rev, platforms }) => {
+      assert.equal(id, cut.id);
+      assert.equal(rev, cut.rev++);
+      const spec = JSON.parse(JSON.stringify(platforms));
+      saves.push(spec);
+      youtube.visibility = spec.p_yt.visibility;
+      return { rev: cut.rev, publishes: [{ ...youtube, publishId: youtube.id }] };
+    },
+  });
+  const row = () => main.innerHTML.match(/data-publish-id="p_yt"[\s\S]*?(?=<div class="plat-row|<div class="below")/)?.[0];
+  assert.doesNotMatch(row(), /公开|私享/);
+  edClick({ ed: "start", arg: other.id });
+  assert.doesNotMatch(main.innerHTML, /谁能看到/);
+  edClick({ ed: "cancel" });
+  edClick({ ed: "start", arg: youtube.id });
+  assert.match(main.innerHTML, /谁能看到/);
+  assert.match(main.innerHTML, /<option value="public" selected>公开<\/option>/);
+  assert.match(main.innerHTML, /<option value="friends">不公开（有链接的人能看）<\/option>/);
+  assert.match(main.innerHTML, /<option value="private">私享（只有你）<\/option>/);
+  edInput({ edf: "visibility", id: youtube.id }, "friends");
+  edClick({ ed: "save" });
+  await settle();
+  assert.match(row(), />不公开<\/span>/);
+
+  youtube.state = "queued";
+  youtube.scheduledAt = Date.now() + 3600e3;
+  edClick({ ed: "start", arg: youtube.id });
+  assert.match(main.innerHTML, /<option value="friends" selected>/);
+  edInput({ edf: "visibility", id: youtube.id }, "private");
+  edClick({ ed: "save" });
+  await settle();
+  assert.match(row(), />私享<\/span>/);
+  assert.deepEqual(saves, [{ p_yt: { visibility: "friends" } }, { p_yt: { visibility: "private" } }]);
+});
 
 test("ACC-aigc-01/02 在作品页改标记，确认面板同步显示或移除 AI 标注提示", async () => {
   const work = {

@@ -927,10 +927,11 @@ export const COMMANDS = [
       stitch: "boolean?",
       caption: "string?",
       draft: "boolean?",
+      visibility: "string?",
     },
     // 同一次改动点两下只执行一次；改成别的值是另一次改动。
     idempotent: (a) =>
-      `edit:${a.publishId}:${a.title ?? ""}:${a.at ?? ""}:${a.body ?? ""}:${(a.tags ?? []).join(",")}:${a.privacy ?? ""}:${a.comment ?? ""}:${a.duet ?? ""}:${a.stitch ?? ""}:${a.caption ?? ""}:${a.draft ?? ""}`,
+      `edit:${a.publishId}:${a.title ?? ""}:${a.at ?? ""}:${a.body ?? ""}:${(a.tags ?? []).join(",")}:${a.privacy ?? ""}:${a.comment ?? ""}:${a.duet ?? ""}:${a.stitch ?? ""}:${a.caption ?? ""}:${a.draft ?? ""}${a.visibility == null ? "" : `:visibility=${a.visibility}`}`,
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/:publishId/edit" },
     cli: { usage: "hifabu publish edit <publishId> [--title <标题>] [--body <正文>] [--tags <话题,逗号分隔>] [--at <2026-11-10T20:00|2h>] [--privacy <级别>] [--comment|--no-comment] [--duet|--no-duet] [--stitch|--no-stitch] [--caption <文案>] [--draft|--no-draft]" },

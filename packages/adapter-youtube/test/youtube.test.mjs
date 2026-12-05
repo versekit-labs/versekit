@@ -602,6 +602,56 @@ test("现在发：按平台稿的可见性直接发；离现在不到 15 分钟�
   assert.equal(row(soon).state, "published");
 });
 
+test("ACC-ytvis-01 选择不公开后按 unlisted 上传，回读一致不提示私享", async () => {
+  reset();
+  const account = await connectedAccount();
+  const id = plan(account, { approve: false, youtube: { privacy: "private", category_id: "27" } });
+  assert.equal(coreHandlers["publish.edit"]({ publishId: id, visibility: "friends" }).visibility, "friends");
+  assert.equal(row(id).visibility, "friends");
+  coreHandlers["publish.approve"]({ publishId: id, when: "now" });
+  await drain();
+  assert.equal(mock.state.lastInsert.resource.snippet.categoryId, "27");
+  assert.equal(mock.state.lastInsert.resource.status.privacyStatus, "unlisted");
+  assert.equal(vid(id).status.privacyStatus, "unlisted");
+  assert.equal(row(id).state, "published");
+  assert.equal(row(id).error_code, null);
+  assert.equal(events(id, "publish.needs_followup").length, 0);
+  assert.throws(() => coreHandlers["publish.edit"]({ publishId: id, visibility: "public" }), /不在等确认/);
+});
+
+for (const [visibility, privacyStatus] of [["friends", "unlisted"], ["private", "private"]]) {
+  test(`ACC-ytvis-01 预约 ${visibility} 到点才上传，且不附带 publishAt`, async (t) => {
+    reset();
+    const account = await connectedAccount();
+    const at = Date.now() + 3 * 3600e3;
+    const id = plan(account, { at, approve: false });
+    const run = () => db().prepare("SELECT run_after FROM run WHERE target_id = ? AND kind = 'publish'").get(id);
+    if (visibility === "friends") coreHandlers["publish.edit"]({ publishId: id, visibility });
+    coreHandlers["publish.approve"]({ publishId: id });
+    if (visibility === "private") {
+      assert.equal(run().run_after, null, "默认公开使用 YouTube 原生预约");
+      const cut = coreHandlers["work.show"]({ workId: row(id).work_id, group: account.groupId }).work.cuts[0];
+      assert.equal(cut.publishes[0].visibility, "public");
+      const saved = coreHandlers["cut.edit"]({ cutId: cut.id, rev: cut.rev, platforms: { [id]: { visibility } } });
+      assert.equal(saved.publishes[0].visibility, visibility);
+    }
+    assert.equal(row(id).state, "queued");
+    assert.equal(row(id).visibility, visibility);
+    assert.equal(run().run_after, at);
+    await drain();
+    assert.equal(inserts(), 0);
+
+    t.mock.method(Date, "now", () => at);
+    await drain();
+    assert.equal(inserts(), 1);
+    const status = mock.state.lastInsert.resource.status;
+    assert.equal(status.privacyStatus, privacyStatus);
+    assert.ok(!Object.hasOwn(status, "publishAt"));
+    assert.equal(row(id).state, "published");
+    assert.equal(events(id, "publish.needs_followup").length, 0);
+  });
+}
+
 // ------------------------------------------------------------------ ACC-youtube-04：不静默的私享；视频在之后的尽力而为
 
 test("强制私享：回读的 privacyStatus 和请求的不一致 → published_limited + visibility_forced_private + 人话 + 事件，不算悄悄成功", async () => {

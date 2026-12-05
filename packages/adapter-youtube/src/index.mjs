@@ -26,6 +26,7 @@ import { open } from "../../core/src/index.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
+import { youtubeVisibilityOf } from "../../core/src/store.mjs";
 import { callApi, classifyError, QuotaExceededError, readJson, requestJson, backoffBaseMs } from "./api.mjs";
 import { connect, ensureAccessToken, hasReadScope, hasScope, MISSING_READ_SCOPE_HINT } from "./auth.mjs";
 import { mp4Info, shortsVerdict } from "./mp4.mjs";
@@ -50,7 +51,6 @@ const IMAGE_TYPES = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image
 export const hooks = { onRead: null };
 
 const VISIBILITY_OF = { public: "public", unlisted: "friends", private: "private" };
-const PRIVACIES = Object.keys(VISIBILITY_OF);
 
 // ------------------------------------------------------------------ 纯逻辑（可单测）
 
@@ -91,10 +91,10 @@ export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "pu
     throw new AdapterError("asset_invalid", `简介（正文加话题）${chars(description)} 字，YouTube 最多 ${MAX_DESCRIPTION_CHARS} 字：改短后再发（没有上传）`);
   }
 
-  const wanted = params.privacy ?? visibility;
-  const privacy = PRIVACIES.includes(wanted) ? wanted : "private"; // 认不出的可见性按最严的记，宁可私享也不公开
-  const scheduled = scheduledAt != null && scheduledAt > now + MIN_SCHEDULE_LEAD_MS;
-  // 预约发：先私享上传，带 publishAt，到点由 YouTube 公开；现在发：按平台稿的可见性直接发。
+  const wanted = youtubeVisibilityOf({ visibility, overrides_json: overrides, work_meta_json: meta });
+  const privacy = wanted === "friends" ? "unlisted" : wanted;
+  const scheduled = privacy === "public" && scheduledAt != null && scheduledAt > now + MIN_SCHEDULE_LEAD_MS;
+  // publishAt 到点会转公开，只用于预约公开；不公开和私享由队列等到时间再上传。
   const status = {
     privacyStatus: scheduled ? "private" : privacy,
     ...(scheduled ? { publishAt: new Date(scheduledAt).toISOString() } : {}),
@@ -164,7 +164,10 @@ export function judgeReadback(item, { id, wantedPrivacy, scheduled, publishAt })
   // 预约发：请求的就是 private + publishAt；YouTube 把 publishAt 丢了，到点就不会公开。
   const lostSchedule = scheduled && !st.publishAt;
   if (forcedPrivate) {
-    return { actual, notice: { code: "visibility_forced_private", message: "YouTube 把这条设成了私享，没有公开。到 YouTube Studio 把它改成公开。" } };
+    const message = wantedPrivacy === "unlisted"
+      ? "YouTube 把这条设成了私享。到 YouTube Studio 把它改成不公开。"
+      : "YouTube 把这条设成了私享，没有公开。到 YouTube Studio 把它改成公开。";
+    return { actual, notice: { code: "visibility_forced_private", message } };
   }
   if (lostSchedule) {
     return { actual, notice: { code: "visibility_forced_private", message: `YouTube 没有保留预约时间（${publishAt}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新预约。` } };

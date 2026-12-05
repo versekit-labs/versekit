@@ -35,7 +35,7 @@ import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
-import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings } from "./store.mjs";
+import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, youtubeVisibilityOf } from "./store.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
 
 const RETRY_AFTER_MS = 60e3;
@@ -377,7 +377,7 @@ function groupNameOf(groupId) {
 function loadCut(cutId) {
   const rows = open()
     .prepare(
-      `SELECT p.id AS publish_id, p.state, p.mode, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
+      `SELECT p.id AS publish_id, p.state, p.mode, p.visibility, p.skipped_individually, p.scheduled_at, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
               a.platform, a.display_name, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
@@ -400,6 +400,7 @@ function loadCut(cutId) {
 
 const toRow = (r, found = {}) => ({
   ...effectiveCopyOfRow(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [],
+  ...(r.platform === "youtube" ? { visibility: youtubeVisibilityOf(r) } : {}),
   ...(r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
 });
 
@@ -922,6 +923,10 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
         else change.title = rawTitle.trim();
       }
       if (typeof rawBody === "string" && rawBody.trim() !== copy.body) change.body = rawBody.trim();
+      if (fields.visibility) {
+        const visibility = form[fields.visibility];
+        if (typeof visibility === "string" && visibility && visibility !== youtubeVisibilityOf(r)) change.visibility = visibility;
+      }
       // 现在发：卡片上没有时间输入，也就不处理时间（ACC-v3-time-06）。
       if (when !== "now" && typeof rawAt === "string" && rawAt.trim()) {
         const at = parsePickerTime(rawAt);
