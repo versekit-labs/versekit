@@ -103,11 +103,11 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     }
   }
 
-  function riskError(accountId, hit, where) {
-    const until = ledger.pauseUntil(accountId, ledger.nextLocalMidnight(now()));
+  function riskError(hit, where) {
+    const until = ledger.nextLocalMidnight(now());
     const err = new AdapterError(
       "platform_reject",
-      `抖音要你在发布机的窗口里手动过一下验证（${where}，页面提示：「${String(hit).slice(0, 40)}」）：已立即停下、没有重试，这个账号暂停到明天零点；验证通过后到系统页恢复`,
+      `抖音要你在发布机的窗口里手动过一下验证（${where}，页面提示：「${String(hit).slice(0, 40)}」）：已立即停下、没有重试，这个账号暂停到明天零点`,
     );
     err.platformCode = "douyin_risk_control";
     err.pause = { code: "douyin_risk_control", until };
@@ -117,10 +117,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   const ctxOf = (tab, accountId) => ({ tab, accountId });
 
   /** 每次页面发生变化之后都要问一句：被踢回登录页了吗、撞上风控了吗。先判登录（登录页自己也有「验证码」字样）。 */
-  async function guard({ tab, accountId }, where) {
+  async function guard({ tab }, where) {
     if (await tab.eval(page.loginShown, page.T.login).catch(() => false)) throw new AdapterError("auth", LOGIN_DETAIL);
     const hit = await tab.eval(page.riskText, page.RISK_PATTERNS).catch(() => "");
-    if (hit) throw riskError(accountId, hit, where);
+    if (hit) throw riskError(hit, where);
   }
 
   const pointOrNull = async (tab, find, ...args) => {
@@ -483,12 +483,6 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
       if (!publishId || !accountId) throw new AdapterError("unknown", "publish 需要 publishId");
 
-      // 适配器不另设每日条数上限（ACC-douyin-06，所有者 2026-11-21 定）：只有风控暂停才停。
-      const pausedTo = ledger.pausedUntil(accountId, now());
-      if (pausedTo) {
-        throw new AdapterError("platform_reject", `这个抖音账号因验证 / 风控暂停到 ${new Date(pausedTo).toLocaleString("zh-CN")}：这条还没发，到点或验证通过后再试`);
-      }
-
       tab = await driver.openAccount({ accountId });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
       const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, publishId, dryRun });
@@ -528,7 +522,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       if (state === "limited") {
         return { state: "banned", detail: "抖音提示这个账号被限制了：到手机抖音里看一下限制原因，处理好之前别用这个账号发布" };
       }
-      if (state === "risk") return { state: "manual", detail: "抖音要你在发布机的窗口里手动过一下验证，过完再检查一次" };
+      if (state === "risk") {
+        const error = riskError("需要验证", "创作者中心首页");
+        return { state: "manual", detail: error.message, pause: error.pause };
+      }
       return { state: "ok" };
     } catch (err) {
       throw await withEvidence(tab, accountId, "douyin-check", err);
@@ -566,10 +563,9 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     },
     publishClickError: (publishId) => ledger.hasPublishClick(publishId) ? clickRecorded() : null,
     clearPublishClick: ledger.clearPublishClick,
-    /** 撞上验证 / 风控后账号暂停到次日零点，core 的 publish handler 读这两项。 */
+    /** 保留手动模式的发布保护。风控暂停时间由 core 管。 */
     respectsPause: true,
     pausedWhy: "抖音要你在发布机的窗口里手动过一下验证",
-    lapsedPauses: () => ledger.lapsedPauses(now()),
     /** 声明：vk publish --dry-run 真的调这里的彩排（本机模拟页上走一遍并截图，真实站点只出计划）。 */
     dryRunPreview: true,
     ready() {

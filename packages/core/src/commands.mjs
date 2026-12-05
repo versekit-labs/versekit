@@ -155,6 +155,18 @@ export const COMMANDS = [
     audit: "never",
   },
   {
+    name: "inbox.status",
+    roles: ["executor"],
+    summary: "本机收件服务的监听、上传、登记和最近拒绝",
+    remote: false,
+    localOnly: true,
+    args: {},
+    http: { method: "GET", path: "/api/inbox" },
+    cli: { usage: "hifabu inbox status [--human]" },
+    card: null,
+    audit: "never",
+  },
+  {
     name: "relay.status",
     summary: "中转连接状态：上次拉取时间、正在下载的投递和进度、最近失败（发布机）；是否配了推送（制作机）",
     remote: false,

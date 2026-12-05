@@ -11,6 +11,7 @@ import { basename, extname } from "node:path";
 import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from "./index.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { offlineError } from "./daemon.mjs";
+import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
@@ -199,7 +200,7 @@ export function loginHint(platform, accountId) {
 /**
  * `updater.apply({ now })` 由 CLI 那一层给（更新要动服务和程序目录）。
  */
-export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, offline = false } = {}) {
+export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, offline = false } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const manualUpdate = updater && updates.createManualUpdate({ ...updater, platformLabel, log });
   const checking = new Map();
@@ -624,6 +625,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   // 这一轮（或刚结束的一轮）的逐个投递进展，给 vk relay pull 和 relay.status 看（ACC-relay-06）
   let relayRound = null;
   let relayRoundAccount;
+  const inboxStatus = () => inbox()?.status() ?? inactiveInboxStatus(offline
+    ? { error_code: "offline_mode", message: "发布机处于离线模式" } : undefined);
   const makerConnection = () => {
     const cfg = relayConfig();
     if (offline && !isLocalRelay(cfg.url)) throw offlineError("relay");
@@ -862,12 +865,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   const defaultGroupId = (ref) => ref ? store.findGroup(ref)?.id : null;
 
   let lastGroupSnapshotAt = 0;
-  function publisherGroupSnapshot(defaultGroup) {
+  function publisherGroupSnapshot(defaultGroup, directDeviceId) {
     const name = deviceName();
     const defaultId = defaultGroupId(defaultGroup);
     lastGroupSnapshotAt = Math.max(Date.now(), lastGroupSnapshotAt + 1);
     return {
-      device: { id: store.relayDeviceId(), name: safeLabel(name) ? name : "发布机" },
+      device: { id: directDeviceId ?? store.relayDeviceId(), name: safeLabel(name) ? name : "发布机" },
+      ...(directDeviceId && { features: [...DELIVERY_FEATURES, "direct-inbox"] }),
       reportedAt: lastGroupSnapshotAt,
       groups: store.listGroups().filter((group) => safeLabel(group.name)).map((group) => ({
         name: group.name,
@@ -923,30 +927,43 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     patchPullState(accountId, { waiting_for_update: { count, batch, revision, url } });
   }
 
-  function recordRelay(id, rec, { accountId, url }, delivery) {
-    const key = deliveryKey(accountId, id);
+  const sourceScope = ({ accountId, sourceKey }) => sourceKey ?? accountId;
+  const sourceDeliveryKey = (cfg, id) => deliveryKey(sourceScope(cfg), id);
+
+  function getDeliveryRecord(cfg, id) {
+    const shared = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
+    return !cfg.sourceKey || shared?.state === "ingested" ? shared : store.getRelayDelivery(sourceDeliveryKey(cfg, id));
+  }
+
+  function recordRelay(id, rec, cfg, delivery) {
+    const scope = sourceScope(cfg);
+    const key = rec.state === "ingested" ? deliveryKey(cfg.accountId, id) : sourceDeliveryKey(cfg, id);
     if (rec.state === "failed") emitDeliveryFailure(id, rec, key);
     if (rec.state === "waiting") emitDeliveryFailure(id, rec, `${key}:${rec.errorCode}:${rec.reason}`);
     store.setRelayDelivery(key, rec);
-    const st = pullState(accountId);
+    if (rec.state === "ingested" && rec.workId && (rec.fromMaker || store.latestWorkDelivery(rec.workId)?.fromMaker)) {
+      store.setLatestWorkDelivery(rec.workId, { at: rec.at, ...(rec.fromMaker && { fromMaker: rec.fromMaker }) });
+    }
+    const st = pullState(scope);
     const recent = [{ id, state: rec.state, title: rec.title ?? null, at: rec.at }, ...(st.recent ?? []).filter((r) => r.id !== id)].slice(0, 5);
     const others = (st.failures ?? []).filter((f) => f.id !== id);
     const failures = rec.state === "failed" ? [{ id, at: rec.at, title: rec.title ?? null, message: rec.reason, ...(rec.nextStep ? { nextStep: rec.nextStep } : {}) }, ...others].slice(0, 20) : others;
-    const retries = delivery ? { ...st.retries, [id]: { url, delivery, reported: false } } : st.retries;
-    patchPullState(accountId, { recent, failures, retries });
+    const retries = delivery ? { ...st.retries, [id]: { url: cfg.sourceKey ?? cfg.url, delivery, reported: false } } : st.retries;
+    patchPullState(scope, { recent, failures, retries });
   }
 
-  function markRetryReported(id, state, { accountId }) {
-    const retries = { ...pullState(accountId).retries };
+  function markRetryReported(id, state, cfg) {
+    const scope = sourceScope(cfg);
+    const retries = { ...pullState(scope).retries };
     if (!retries[id]) return;
     if (state === "waiting") retries[id] = { ...retries[id], reported: true };
     else delete retries[id];
-    patchPullState(accountId, { retries });
+    patchPullState(scope, { retries });
   }
 
-  function localRelayRetries({ accountId, url }, retryId) {
-    return Object.values(pullState(accountId).retries ?? {}).filter((entry) =>
-      entry.url === url && (retryId == null || entry.delivery.id === retryId));
+  function localRelayRetries(cfg, retryId) {
+    return Object.values(pullState(sourceScope(cfg)).retries ?? {}).filter((entry) =>
+      entry.url === (cfg.sourceKey ?? cfg.url) && (retryId == null || entry.delivery.id === retryId));
   }
 
   async function pullRound(retryId) {
@@ -965,58 +982,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!localRelayRetries(cfg, retryId).length) return;
       return pullRound(retryId);
     }
-    const inboxDir = joinPath(paths().state, "relay-inbox", accountId ?? "");
-    const groupSnapshot = publisherGroupSnapshot(cfg.defaultGroup);
     relayRoundAccount = accountId;
     relayRound = { startedAt: Date.now(), finishedAt: null, total: 0, items: [] };
     relayPulling = (async () => {
       try {
-        const r = await pullOnce({
-          url: cfg.url,
-          token: cfg.pullToken,
-          inboxDir,
-          groupSnapshot,
-          log,
-          getRecord: (id) => store.getRelayDelivery(deliveryKey(accountId, id)),
-          record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
-          localRetries: localRelayRetries(cfg, retryId),
-          retryOnly: retryId != null,
-          onReported: (id, state) => markRetryReported(id, state, cfg),
-          ingest: (d, filePaths) => ingestDelivery(d, filePaths, inboxDir, accountId),
-          localFiles: ({ manifest }) => {
-            if (!isVersionedDelivery(manifest)) return [];
-            const versions = open({ readonly: true }).prepare(`
-              SELECT v.asset_path, v.meta_json
-              FROM relay_work_key k
-              JOIN cut c ON c.work_id = k.work_id
-              JOIN cut_version v ON v.cut_id = c.id
-              WHERE k.scope = ? AND k.work_key = ?
-            `).all(accountId ?? "", manifest.work.key);
-            return versions.flatMap(({ asset_path, meta_json }) => {
-              const meta = asObject(meta_json);
-              return [asset_path, meta.cover, ...Object.values(asObject(meta.covers))];
-            })
-              .filter((path) => typeof path === "string" && path);
-          },
-          onEvent: (e) => {
-            const rd = relayRound;
-            if (!rd) return;
-            if (e.type === "round") {
-              rd.total = e.total;
-              if (!e.localOnly) recordPublisherUpdate(accountId, cfg.url, e.waitingForPublisherUpdateCount ?? 0, e.waitingForPublisherUpdateBatch ?? null);
-            } else {
-              const prev = rd.items.find((i) => i.id === e.id);
-              const item = prev ?? { id: e.id, index: e.index, title: e.title ?? null, size: e.size ?? null };
-              if (!prev) rd.items.push(item);
-              item.state = { begin: "downloading", ingested: "ingested", failed: "failed", pending: "pending", waiting: "waiting" }[e.type];
-              if (e.type === "ingested") item.drafts = e.drafts;
-              if (e.reason) item.reason = e.reason;
-            }
-          },
-          onProgress: (p) => {
-            relayDownloading = p ? { ...p, title: p.title ?? null } : null;
-          },
-        });
+        await inbox()?.pendingPull();
+        const r = await pullSource(cfg, retryId);
         const at = Date.now();
         if (retryId == null) patchPullState(accountId, { last_ok_at: at, last_error: null, pending: r.pending.length });
         if (r.ingested.length || r.failed.length) log(`[relay] 本轮：入库 ${r.ingested.length}，失败 ${r.failed.length}，没下完 ${r.pending.length}`);
@@ -1035,11 +1006,71 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     return relayPulling;
   }
 
+  function pullSource(cfg, retryId) {
+    const { accountId, sourceKey } = cfg;
+    const inboxDir = cfg.inboxDir ?? joinPath(paths().state, "relay-inbox", accountId ?? "");
+    return pullOnce({
+      url: cfg.url,
+      token: cfg.pullToken,
+      inboxDir,
+      groupSnapshot: sourceKey ? undefined : publisherGroupSnapshot(cfg.defaultGroup),
+      log,
+      getRecord: (id) => getDeliveryRecord(cfg, id),
+      record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
+      localRetries: localRelayRetries(cfg, retryId),
+      retryOnly: retryId != null,
+      onReported: (id, state) => markRetryReported(id, state, cfg),
+      sourceBlobPath: cfg.blobPath,
+      isCurrent: cfg.isCurrent,
+      ingest(d, filePaths) {
+        const result = ingestDelivery(d, filePaths, inboxDir, accountId);
+        const name = d.manifest?.from?.device;
+        return sourceKey ? { ...result, fromMaker: safeLabel(name) ? name : "制作机" } : result;
+      },
+      localFiles: ({ manifest }) => {
+        if (sourceKey) return [];
+        if (!isVersionedDelivery(manifest)) return [];
+        const versions = open({ readonly: true }).prepare(`
+          SELECT v.asset_path, v.meta_json
+          FROM relay_work_key k
+          JOIN cut c ON c.work_id = k.work_id
+          JOIN cut_version v ON v.cut_id = c.id
+          WHERE k.scope = ? AND k.work_key = ?
+        `).all(accountId ?? "", manifest.work.key);
+        return versions.flatMap(({ asset_path, meta_json }) => {
+          const meta = asObject(meta_json);
+          return [asset_path, meta.cover, ...Object.values(asObject(meta.covers))];
+        })
+          .filter((path) => typeof path === "string" && path);
+      },
+      onEvent: (e) => {
+        const rd = relayRound;
+        if (sourceKey || !rd) return;
+        if (e.type === "round") {
+          rd.total = e.total;
+          if (!e.localOnly) recordPublisherUpdate(accountId, cfg.url, e.waitingForPublisherUpdateCount ?? 0, e.waitingForPublisherUpdateBatch ?? null);
+        } else {
+          const prev = rd.items.find((i) => i.id === e.id);
+          const item = prev ?? { id: e.id, index: e.index, title: e.title ?? null, size: e.size ?? null };
+          if (!prev) rd.items.push(item);
+          item.state = { begin: "downloading", ingested: "ingested", failed: "failed", pending: "pending", waiting: "waiting" }[e.type];
+          if (e.type === "ingested") item.drafts = e.drafts;
+          if (e.reason) item.reason = e.reason;
+        }
+      },
+      onProgress: (p) => {
+        if (!sourceKey) relayDownloading = p ? { ...p, title: p.title ?? null } : null;
+      },
+    });
+  }
+
   async function retryRelayDelivery({ id }) {
-    const cfg = relayConfig();
+    const direct = inbox()?.connection();
+    const cfg = direct && localRelayRetries(direct, id).length ? direct : relayConfig();
     if (!localRelayRetries(cfg, id).length) fail("这台发布机没有这期待处理的成片。");
-    await pullRound(id);
-    const { state, reason, errorCode } = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
+    if (cfg.sourceKey) await inbox().retry(id);
+    else await pullRound(id);
+    const { state, reason, errorCode } = getDeliveryRecord(cfg, id);
     return { id, state, ...(reason ? { reason } : {}), ...(errorCode ? { errorCode } : {}) };
   }
 
@@ -1087,6 +1118,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     ...createDeliveryHandlers({ makerConnection, state: store.uploadState, uploadQueue, onFailure: emitDeliveryFailure, log }),
 
     reportPublisherGroups,
+    inboxGroupSnapshot: (deviceId) => publisherGroupSnapshot(readConfig().relay?.default_group, deviceId),
+    pullInbox: pullSource,
+    "inbox.status": inboxStatus,
     "relay.status": () => relayStatusView(),
 
     "relay.connect": async ({ url, token, push = false, group }) => {
@@ -1235,10 +1269,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "work.show": ({ workId, group = null }) => {
       const scope = overview.resolveScope(group);
-      return readWorkWithCovers((options) => ({
-        group: scope,
-        work: decorateWork(overview.showWorkInScope(workId, scope?.id ?? null, options), scope?.id ?? null),
-      }));
+      return readWorkWithCovers((options) => {
+        const work = decorateWork(overview.showWorkInScope(workId, scope?.id ?? null, options), scope?.id ?? null);
+        const latest = store.latestWorkDelivery(work.id);
+        return { group: scope, work: latest?.fromMaker ? { ...work, latestDirectDelivery: latest } : work };
+      });
     },
 
     "work.aiGenerated": ({ workId, ai_generated }) => store.setWorkAiGenerated(workId, ai_generated),
@@ -1675,6 +1710,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const queued = today.scheduled.filter((r) => r.state === "queued");
       const heartbeatAt = store.lastHeartbeat();
       const now = Date.now();
+      const direct = inboxStatus();
       return {
         group: g ? { id: g.id, name: g.name } : null,
         // 设备名：用户起的名字（config.json 的 device.name）；没起名就叫「发布机」，不把主机名 xxx.local 露给人看（ACC-v3-fid-11）。
@@ -1682,6 +1718,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         heartbeatAt,
         heartbeatAgeMs: heartbeatAt ? Math.max(0, now - heartbeatAt) : null,
         online: heartbeatAt != null && now - heartbeatAt < HEARTBEAT_STALE_MS,
+        inbox: { receiving: direct.receiving, otherComputers: direct.addresses.length > 1, error: direct.error },
         queued: { count: queued.length, nextAt: queued.find((r) => r.scheduledAt != null)?.scheduledAt ?? null },
         running: { count: running.length },
         awaiting: { count: today.awaiting.reduce((n, w) => n + w.cuts.reduce((m, c) => m + c.publishes.length, 0), 0) },

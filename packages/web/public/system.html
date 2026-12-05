@@ -301,8 +301,8 @@
     ui.sectionErr = null;
     const components = loadComponents();
     if (!group) {
-      const [relay] = await Promise.all([VK.request("/api/relay").catch(() => null), loadFeishu(), components]);
-      ui.egress = null; ui.plan = null; ui.machine = null; ui.update = null; ui.relay = relay; ui.checktime = null;
+      const [relay, machine] = await Promise.all([VK.request("/api/relay").catch(() => null), VK.request("/api/machine").catch(() => null), loadFeishu(), components]);
+      ui.egress = null; ui.plan = null; ui.machine = machine; ui.update = null; ui.relay = relay; ui.checktime = null;
       return;
     }
     const previousEgress = ui.egress;
@@ -449,14 +449,18 @@
 
   async function cloudTick() {
     const revision = cloudRevision;
-    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent, waitingForPublisherUpdate(), relayWaiting(), relayFailures()]);
+    const seen = () => JSON.stringify([ui.cloud, ui.cloudError?.message, ui.cloudRecent, ui.machine?.inbox, waitingForPublisherUpdate(), relayWaiting(), relayFailures()]);
     const before = seen();
     try {
-      const status = await VK.request("/api/cloud/status");
+      const [status, machine] = await Promise.all([
+        VK.request("/api/cloud/status"),
+        VK.request("/api/machine").catch(() => null),
+      ]);
       const relay = ui.relay?.configured || (status.relayEnabled && status.reachable && status.role === "executor")
         ? await VK.request("/api/relay").catch(() => null) : null;
       if (relay && revision === cloudRevision) ui.relay = relay;
       if (revision !== cloudRevision) return;
+      if (machine) ui.machine = { ...ui.machine, inbox: machine.inbox };
       ui.cloudError = null;
       if (ui.cloud?.state !== status.state) ui.cloudNote = "";
       ui.cloud = status;
@@ -1012,6 +1016,16 @@
   // ── 三行和「详情」 ─────────────────────────────────────────────────────────
   const pubRow = (title, say, side = "") => `<div class="pub-row"><div class="grow"><div class="t">${title}</div>${say}</div>${side}</div>`;
 
+  function inboxSentence(inbox) {
+    if (inbox?.receiving) {
+      const sentence = inbox.otherComputers ? "同一台电脑上的制作机，以及你其他电脑上的制作机，都能直接把成片交到这台。"
+        : "同一台电脑上的制作机能直接把成片交到这台。";
+      return `<div class="say">${sentence}</div>`;
+    }
+    if (!inbox?.error) return "";
+    return `<div class="say" data-error-code="${esc(inbox.error.error_code)}">现在收不了直接交来的成片：${esc(inbox.error.message)}</div>`;
+  }
+
   function machineRow() {
     const m = ui.machine;
     const s = ui.cloud;
@@ -1022,7 +1036,7 @@
       : m.online ? '<span class="say">在线</span>'
       : `<span class="say bad">不在线 · ${m.heartbeatAgeMs == null ? "还没连上过" : `${esc(ago(m.heartbeatAgeMs))}还连着`}</span>`;
     const login = s && !s.loggedIn && s.state !== "waiting" && !cloudNotice() ? cloudButton("login", ui.cloudAction ? "正在打开登录页…" : "登录 Hifabu", "btn") : "";
-    return pubRow("这台发布机", `<div class="say">${name}${who}</div>`, online + login);
+    return pubRow("这台发布机", `<div class="say">${name}${who}</div>${inboxSentence(m?.inbox)}`, online + login);
   }
 
   function versionRow() {

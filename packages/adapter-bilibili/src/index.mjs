@@ -159,23 +159,36 @@ function metricsFrom(stat) {
   return m;
 }
 
-async function fetchArchives(cookies, { pages = 20 } = {}) {
+function archivesRiskError(code) {
+  const error = new AdapterError("platform_reject", `B 站创作中心提示风控（${code}）：已停止采集，账号暂停三天`);
+  error.platformCode = String(code);
+  return error;
+}
+
+async function fetchArchives(cookies, { pages = 20, budget, externalId } = {}) {
   const all = new Map();
   for (let pn = 1; pn <= pages; pn++) {
+    if (budget && !budget.beforePage()) throw budget.deferredError();
     const res = await fetch(`${ARCHIVES}?status=is_pubing,pubed,not_pubed&pn=${pn}&ps=50`, {
       headers: { "User-Agent": UA, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
       signal: AbortSignal.timeout(30_000),
     });
+    if ([412, 429].includes(res.status)) {
+      const error = archivesRiskError(res.status);
+      error.httpStatus = res.status;
+      throw error;
+    }
     const json = await res.json();
+    if ([-412, -352].includes(Number(json.code))) throw archivesRiskError(json.code);
     if (json.code !== 0) throw new Error(`bilibili archives: ${json.code} ${json.message}`);
     const page = json.data?.arc_audits ?? [];
     for (const a of page) all.set(a.Archive.bvid, a.stat);
-    if (page.length < 50) break;
+    if (all.has(externalId) || page.length < 50) break;
   }
   return all;
 }
 
-async function collect({ publishId }) {
+async function collect({ publishId }, budget) {
   const { row } = load(publishId);
   if (!row.external_id) throw new AdapterError("unknown", "这条发布还没有 B站 BV 号，无法采集");
 
@@ -188,8 +201,9 @@ async function collect({ publishId }) {
 
   let archives;
   try {
-    archives = await fetchArchives(cookies);
+    archives = await fetchArchives(cookies, { budget, externalId: row.external_id });
   } catch (err) {
+    if (err instanceof AdapterError) throw err;
     // 页面改版 / 风控 / 登录过期 三者要分开，否则排障只能靠猜
     const auth = isAuthError(err);
     throw new AdapterError(auth ? "auth" : "flaky_ui", String(err.message).slice(0, 300), { cause: err });
@@ -256,5 +270,6 @@ export default {
   logout: ({ accountId, credentialRef = null }) => ({ removed: clearCredentials(accountId, credentialRef) }),
   check,
   publish,
+  metersCollectPages: true,
   collect,
 };

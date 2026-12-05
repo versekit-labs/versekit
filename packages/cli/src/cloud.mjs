@@ -247,6 +247,7 @@ function validChallenge(challenge, origin, now) {
 export function createCloudHandlers({
   offline, openBrowser, log, credentialsDir, credentialName = "hifabu-machine.json",
   persistMachineToken = true, defaultRole = "executor", onPublisherLinked = () => {},
+  publisherInbox = false, onPublisherIdentityChange = () => {},
 }) {
   const credentialFile = join(credentialsDir, credentialName);
   const makerStore = persistMachineToken ? null : makerCredentialStore(credentialFile);
@@ -301,6 +302,8 @@ export function createCloudHandlers({
 
   function scheduleRefresh(data, delay = Math.max(0, data.expiresAt - Date.now() - refreshAheadMs)) {
     clearTimeout(refreshTimer);
+    // The publisher's existing daemon heartbeat schedules its refresh and registration together.
+    if (publisherInbox && data.role === "executor") return;
     if (offline && !isLoopback(new URL(data.origin))) return;
     refreshTimer = setTimeout(() => refresh().catch(() => {
       log("[cloud] cloud_credential_unreadable 无法更新这台机器的登录资料。");
@@ -345,9 +348,10 @@ export function createCloudHandlers({
     return true;
   }
 
-  async function renew(data) {
+  async function renew(data, registration) {
     try {
-      const response = await request(data.origin, "device.refresh", {}, data.refreshToken);
+      const response = await request(data.origin, "device.refresh",
+        registration ? { inboxHash: registration.inboxHash } : {}, data.refreshToken);
       if (credential !== data) return;
       const updated = credentialFrom(response, data.origin, data.refreshToken, Date.now());
       if (updated.role !== data.role || updated.expiresAt <= Date.now() + refreshAheadMs) {
@@ -358,30 +362,55 @@ export function createCloudHandlers({
         updated.deviceId = data.deviceId;
       }
       save(updated);
+      if (registration && response.inboxRegistrationRequired) {
+        const result = await request(data.origin, "device.inbox.register", registration, data.refreshToken);
+        if (result?.registered !== true) throw error("cloud_response_invalid", "Hifabu 未确认收件登记。");
+      }
+      return true;
     } catch (err) {
-      if (credential !== data) return;
+      if (credential?.refreshToken !== data.refreshToken) return;
       if (err.code === "device_inactive") {
         clearCredential(data);
+        if (publisherInbox && data.role === "executor") onPublisherIdentityChange();
         log("[cloud] device_inactive 这台机器已退出 Hifabu。");
       } else {
         reachable = false;
         nextStatusCheckAt = Date.now() + refreshRetryMs;
-        scheduleRefresh(data, refreshRetryMs);
+        scheduleRefresh(credential, refreshRetryMs);
         log("[cloud] cloud_refresh_failed 暂时无法核对 Hifabu 登录，会自动重试。");
       }
+      if (registration) throw err;
     }
   }
 
-  async function refresh() {
-    if (refreshRequest) return refreshRequest;
+  async function refresh(registration) {
+    if (refreshRequest) {
+      // Ordinary status checks share the request, but never surface registration errors.
+      if (!registration) return refreshRequest.catch(() => {});
+      await refreshRequest.catch(() => {});
+      if (refreshRequest) return false;
+    }
     const data = currentCredential();
     if (!data) return;
-    const operation = renew(data);
+    if (registration && data.role !== "executor") return false;
+    const operation = renew(data, registration);
     refreshRequest = operation;
     try {
-      await operation;
+      return await operation;
     } finally {
       if (refreshRequest === operation) refreshRequest = null;
+    }
+  }
+
+  function publisherIdentity() {
+    const saved = currentCredential();
+    if (saved?.role !== "executor") return null;
+    try {
+      const { sub: accountId, deviceId } = machineClaims(saved.machineToken);
+      if (!accountIdPattern.test(accountId ?? "") || !accountIdPattern.test(deviceId ?? "")) throw new Error();
+      return { accountId, deviceId, refreshAt: saved.expiresAt - refreshAheadMs };
+    } catch {
+      throw unreadableCredential();
     }
   }
 
@@ -404,7 +433,7 @@ export function createCloudHandlers({
       }
       const stillConnected = () => credential?.refreshToken === saved.refreshToken && credential.relayUrl === saved.relayUrl;
       if (stillConnected()) {
-        if (refreshRequest) await refreshRequest;
+        if (refreshRequest) await refreshRequest.catch(() => {});
         else if (!refreshTimer) {
           if (credential.expiresAt - Date.now() <= refreshAheadMs) await refresh();
           else scheduleRefresh(credential);
@@ -451,6 +480,7 @@ export function createCloudHandlers({
       save(data, attempt);
       finish(attempt, "linked");
       if (data.role === "executor") {
+        if (publisherInbox) onPublisherIdentityChange();
         void Promise.resolve().then(onPublisherLinked).catch((err) => {
           log(`[cloud] 账号组同步失败：${err.message}`);
         });
@@ -511,6 +541,7 @@ export function createCloudHandlers({
     try {
       saved = currentCredential();
       credential = null; // An in-flight refresh must never restore credentials during logout.
+      if (publisherInbox && saved?.role === "executor") onPublisherIdentityChange();
       if (saved) {
         const result = await request(saved.origin, "device.revoke.self", {}, saved.refreshToken);
         if (result?.revoked !== true) throw error("cloud_response_invalid", "Hifabu 未确认注销。");
@@ -529,6 +560,7 @@ export function createCloudHandlers({
 
   return {
     relayConnection,
+    ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh }),
     ...(makerStore && { prepareEnvironmentCredential }),
     async "cloud.login"(args) {
       if (logoutRequest) await logoutRequest;

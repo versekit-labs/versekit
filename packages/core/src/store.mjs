@@ -48,6 +48,7 @@ export const PLATFORM_BACKENDS = { tiktok: ["tiktok", "tiktok-api"], "tiktok-api
 export const backendsOf = (platform) => PLATFORM_BACKENDS[platform] ?? [platform];
 const BACKEND_LABEL = { tiktok: "浏览器自动化", "tiktok-api": "官方接口" };
 export const TIKTOK_API = "tiktok-api";
+const MANUAL_RESUME = Number.MAX_SAFE_INTEGER;
 
 /** 对人展示的平台名：两个 TikTok 后端都叫 TikTok，不出现内部 id。 */
 export const platformLabelOf = (platform) => (backendsOf(platform).includes("tiktok") ? "TikTok" : platform);
@@ -280,7 +281,16 @@ export function setAccountMode(accountId, mode) {
   if (!["auto", "manual"].includes(mode)) fail("模式只能是 auto 或 manual");
   const account = getAccount(accountId);
   if (!account) fail(`没有这个账号：${accountId}`);
-  open().prepare("UPDATE account SET is_manual = ? WHERE id = ?").run(mode === "manual" ? 1 : 0, accountId);
+  if (mode === "auto" && backendsOf(account.platform).includes(TIKTOK_API)) {
+    // #143 的「恢复自动发布」同一次写操作解除人工暂停。
+    open().prepare(
+      `UPDATE account SET is_manual=0,
+       pause_reason=CASE WHEN paused_until=? THEN NULL ELSE pause_reason END,
+       paused_until=CASE WHEN paused_until=? THEN NULL ELSE paused_until END WHERE id=?`,
+    ).run(MANUAL_RESUME, MANUAL_RESUME, accountId);
+  } else {
+    open().prepare("UPDATE account SET is_manual = ? WHERE id = ?").run(mode === "manual" ? 1 : 0, accountId);
+  }
   return { id: accountId, mode };
 }
 
@@ -391,9 +401,138 @@ export function markAccountLoggedOut(accountId) {
   return { accountId, state: "expired" };
 }
 
-/** 暂停账号（不再自动发）并记因：TikTok 的 spam_risk_* / reached_active_user_cap 走这里。 */
-export function pauseAccount(accountId, { banned = false } = {}) {
-  open().prepare(`UPDATE account SET is_manual = 1${banned ? ", state = 'banned'" : ""} WHERE id = ?`).run(accountId);
+/** 暂停账号的自动任务。有限期的暂停独立于用户选择的手动模式。 */
+export function pauseAccount(accountId, { until, reason, source, banned = false } = {}) {
+  if (until === undefined) {
+    // 兼容旧的仅切换发布模式的调用方式。
+    open().prepare(`UPDATE account SET is_manual = 1${banned ? ", state = 'banned'" : ""} WHERE id = ?`).run(accountId);
+    return;
+  }
+  const deadline = until === Infinity ? MANUAL_RESUME : until;
+  if (!Number.isSafeInteger(deadline) || deadline <= 0) fail("账号暂停需要有效的截止时间");
+  const message = requireString(reason, "暂停原因", { max: 500 });
+  const saved = open().prepare(
+    `UPDATE account SET paused_until=?, pause_reason=?,
+       is_manual=CASE WHEN ? AND platform IN ('tiktok','tiktok-api') THEN 1 ELSE is_manual END,
+       state=CASE WHEN ? THEN 'banned' ELSE state END
+     WHERE id=? AND (paused_until IS NULL OR paused_until <= ?)`,
+  ).run(deadline, message, Number(until === Infinity), Number(banned), accountId, deadline);
+  return saved.changes ? { accountId, until: deadline, reason: message, source } : null;
+}
+
+/** 适配器保留平台的原始码，core 统一决定暂停时长。 */
+export function pauseForPlatformError(accountId, platform, error, source, at = Date.now()) {
+  const code = String(error?.pause?.code ?? error?.platformCode ?? "");
+  if (platform === "youtube" && code === "quotaExceeded") return null;
+  const httpStatus = error?.httpStatus ?? error?.status;
+  const isRisk = error?.pause || code.endsWith("_risk_control") || code.startsWith("spam_risk_")
+    || (platform === "bilibili" && ["-412", "-352"].includes(code))
+    || [412, 429].includes(httpStatus);
+  if (!isRisk) return null;
+  const manual = backendsOf(platform).includes(TIKTOK_API);
+  const until = error.pause?.until ?? (manual ? Infinity : at + 3 * 24 * 60 * 60_000);
+  const reason = String(error.message || error.detail || "平台要求停止自动操作").slice(0, 500);
+  const paused = pauseAccount(accountId, { until, reason, source, banned: Boolean(error.pause?.banned) });
+  return {
+    ...(paused ?? { accountId, until: getAccount(accountId, { includeRemoved: true })?.paused_until, reason, source }),
+    code: code || String(httpStatus ?? "risk_control"),
+  };
+}
+
+/** 旧版抖音把暂停放在凭证目录，并复用了 is_manual。迁完后凭证文件仍留给旧版本和发布点击记账。 */
+export function migrateDouyinPauses() {
+  const conn = open();
+  const key = "migration.douyin_account_pauses";
+  if (conn.prepare("SELECT 1 FROM meta WHERE key=?").get(key)) return;
+  let accounts;
+  try {
+    const data = JSON.parse(readFileSync(join(paths().credentials, "douyin", "_state.json"), "utf8"));
+    if (!data?.accounts || typeof data.accounts !== "object" || Array.isArray(data.accounts)) {
+      throw new Error("账号记账格式无效");
+    }
+    accounts = data.accounts;
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      emit({
+        type: "component.failed",
+        severity: "warn",
+        payload: { error_code: "douyin_pause_migration_failed", message: "旧版抖音暂停记账读取失败，请检查发布机上的抖音记账文件" },
+        dedupeKey: "migration:douyin_pauses:unreadable",
+      });
+    }
+    return;
+  }
+  const now = Date.now();
+  inTransaction(() => {
+    if (conn.prepare("SELECT 1 FROM meta WHERE key=?").get(key)) return;
+    const event = conn.prepare(
+      `SELECT json_extract(payload_json, '$.message') AS message FROM event
+       WHERE type='publish.needs_human' AND json_extract(payload_json, '$.accountId')=?
+         AND json_extract(payload_json, '$.platform')='douyin'
+         AND json_extract(payload_json, '$.platform_error')='douyin_risk_control'
+         AND json_extract(payload_json, '$.accountPaused')=1
+         AND json_extract(payload_json, '$.pausedUntil')=?
+       ORDER BY created_at DESC LIMIT 1`,
+    );
+    const lastMode = conn.prepare(
+      `SELECT json_extract(args_json, '$.mode') AS mode FROM command_audit
+       WHERE name='account.mode' AND result='ok' AND json_extract(args_json, '$.accountId')=?
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    );
+    const restoreMode = conn.prepare("UPDATE account SET is_manual=0 WHERE id=?");
+    for (const [accountId, entry] of Object.entries(accounts)) {
+      const until = entry?.paused_until;
+      if (!Number.isSafeInteger(until) || until <= 0) continue;
+      const account = getAccount(accountId, { includeRemoved: true });
+      if (account?.platform !== "douyin") continue;
+      const history = event.get(accountId, until);
+      if (until > now) {
+        pauseAccount(accountId, { until, reason: history?.message || "抖音风控暂停，等待次日本机零点恢复", source: "migration" });
+      }
+      if (history && lastMode.get(accountId)?.mode !== "manual") restoreMode.run(accountId);
+    }
+    conn.prepare("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO NOTHING").run(key);
+  });
+}
+
+const LOCAL_COLLECT_DAYS = new Set(["tiktok", "tiktok-api", "youtube"]);
+const BEIJING_OFFSET = 8 * 60 * 60_000;
+
+export function collectBudgetDay(platform, at) {
+  const date = new Date(at);
+  const offset = LOCAL_COLLECT_DAYS.has(platform) ? -date.getTimezoneOffset() * 60_000 : BEIJING_OFFSET;
+  return new Date(at + offset).toISOString().slice(0, 10);
+}
+
+/** 额度已满的任务排在第二天 09:00，按账号平台的采集日历计算。 */
+export function nextCollectBudgetWindow(platform, at) {
+  const date = new Date(at);
+  if (LOCAL_COLLECT_DAYS.has(platform)) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 9).getTime();
+  }
+  const beijing = new Date(at + BEIJING_OFFSET);
+  return Date.UTC(beijing.getUTCFullYear(), beijing.getUTCMonth(), beijing.getUTCDate() + 1, 9) - BEIJING_OFFSET;
+}
+
+export function getCollectBudget(accountId, day) {
+  return open().prepare("SELECT sessions, pages FROM collect_budget WHERE account_id=? AND day=?")
+    .get(accountId, day) ?? { sessions: 0, pages: 0 };
+}
+
+/** 与领取事务一起提交。重试或租约过期不会退回这次会话。 */
+export function recordCollectSession(accountId, day) {
+  open().prepare(
+    `INSERT INTO collect_budget (account_id, day, sessions, pages) VALUES (?, ?, 1, 0)
+     ON CONFLICT(account_id, day) DO UPDATE SET sessions=sessions+1`,
+  ).run(accountId, day);
+}
+
+/** 发请求前记账，失败的请求和中断都占用额度。 */
+export function reserveCollectPage(accountId, day, limit) {
+  return open().prepare(
+    `INSERT INTO collect_budget (account_id, day, sessions, pages) VALUES (?, ?, 0, 1)
+     ON CONFLICT(account_id, day) DO UPDATE SET pages=pages+1 WHERE pages < ?`,
+  ).run(accountId, day, limit).changes === 1;
 }
 
 export function setAccountState(accountId, state) {
@@ -2799,6 +2938,8 @@ const readMeta = (key) => {
 
 export const getRelayDelivery = (id) => readMeta(relayKey(id));
 export const setRelayDelivery = (id, record) => putMeta(relayKey(id), record);
+export const latestWorkDelivery = (workId) => readMeta(`work.delivery.${workId}`);
+export const setLatestWorkDelivery = (workId, value) => putMeta(`work.delivery.${workId}`, value);
 export function relayDeviceId() {
   const existing = readMeta(RELAY_DEVICE_ID_KEY);
   if (existing) return existing;
