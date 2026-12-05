@@ -1017,7 +1017,8 @@ test("collect：videos.list(statistics) 回填播放、点赞、评论；授权�
   const a = await connectedAccount();
   const id = plan(a);
   await drain();
-  const handlers = buildHandlers(adapters, { log: () => {} });
+  // 声明了 list 的平台 core 不再调单条 collect；它仍是账号作品表没就绪时的退路。
+  const handlers = buildHandlers(adapters.map((x) => ({ ...x, list: "none" })), { log: () => {} });
   const snap = await handlers.collect({ target_id: id });
   assert.equal(snap.duplicate, false);
   const { metrics, source, status } = store.seriesFor({ publishId: id })[0];

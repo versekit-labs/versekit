@@ -10,6 +10,8 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-list-"));
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
+const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
+const { createRunner } = await import("../../core/src/runner.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/archives.json", import.meta.url), "utf8"));
@@ -99,4 +101,32 @@ for (const [status, code] of [[200, -412], [200, -352], [412, 412], [429, 429]])
 test("ACC-data-03 B 站 list：登录失效抛 auth", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ code: -101, message: "账号未登录" }));
   await assert.rejects(adapter.list({ accountId: "a1", since: 0 }), (err) => err.code === "auth");
+});
+
+test("ACC-data-03 B 站 list 经 core 排程：逐页扣账、当场入库", async (t) => {
+  const now = Date.now();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const pn = Number(new URL(url).searchParams.get("pn"));
+    return Response.json(pn === 1 ? fullPage(1, now) : fixture);
+  });
+  await runList("a1");
+  assert.equal(db().prepare("SELECT state FROM run").get().state, "done");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM post").get().n, 52);
+  assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 2);
+});
+
+async function runList(accountId) {
+  db().exec("DELETE FROM run; DELETE FROM collect_budget;");
+  core.enqueue({ kind: "list", targetType: "collect_manual", targetId: `list_manual:${accountId}`, lane: accountId, runAfter: Date.now() });
+  const handlers = createCoreHandlers({ adapters: [validateAdapter(adapter)], collectClock: { wait: async () => {} } });
+  assert.equal(await createRunner({ handlers, heldLanes: () => [] }).tick(), 1);
+}
+
+test("ACC-data-03 B 站 list 经 core 排程：风控暂停账号三天，任务不重试", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({ code: -352 }));
+  const started = Date.now();
+  await runList("a1");
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.equal(db().prepare("SELECT state FROM run").get().state, "failed");
+  assert.ok(db().prepare("SELECT paused_until FROM account").get().paused_until >= started + 3 * 864e5);
 });

@@ -20,6 +20,8 @@ const { createRunner, queueCollect } = await import("../../core/src/runner.mjs")
 const adapter = (await import("../src/index.mjs")).default;
 
 const db = () => core.open();
+// 声明了 list 的平台 core 不再调单条 collect；它仍是账号作品表没就绪时的退路，这些用例按那条路测。
+const singleCollect = { ...adapter, capabilities: { ...adapter.capabilities, list: "none" } };
 let seq = 0;
 
 /** 一个只会照剧本说话的 biliup：STYLE 决定是成功、登录失效还是拿不到 BV 号。 */
@@ -285,7 +287,7 @@ test("ACC-data-00 B 站每次翻页先扣账，耗尽不再发请求，任务顺
     return Response.json({ code: 0, data: { arc_audits: archives } });
   });
   const id = queueCollect(publishId, accountId);
-  const runner = createRunner({ now: () => at, handlers: buildHandlers([validateAdapter(adapter)]) });
+  const runner = createRunner({ now: () => at, handlers: buildHandlers([validateAdapter(singleCollect)]) });
   assert.equal(await runner.tick(), 1);
   assert.deepEqual(calls, ["1", "2"]);
   const run = db().prepare("SELECT state, attempts, run_after, last_error FROM run WHERE id=?").get(id);
@@ -302,7 +304,7 @@ for (const [status, code] of [[200, -412], [200, -352], [412, 412], [429, 429]])
     const fetchMock = t.mock.method(globalThis, "fetch", async () =>
       status === 200 ? Response.json({ code }) : new Response("风控", { status }));
     const id = queueCollect(publishId, accountId);
-    const runner = createRunner({ handlers: buildHandlers([validateAdapter(adapter)]) });
+    const runner = createRunner({ handlers: buildHandlers([validateAdapter(singleCollect)]) });
     const startedAt = Date.now();
     assert.equal(await runner.tick(), 1);
     assert.equal(await runner.tick(), 0);

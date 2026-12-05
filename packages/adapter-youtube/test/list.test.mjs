@@ -12,6 +12,8 @@ process.env.HIFABU_YOUTUBE_BACKOFF_MS = "1";
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
+const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
+const { createRunner } = await import("../../core/src/runner.mjs");
 const { startMock, ALL_SCOPES } = await import("./mock-youtube.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 const quota = await import("../src/quota.mjs");
@@ -122,4 +124,14 @@ test("ACC-data-03 YouTube list：配额用完记下暂停，暂停期内不联�
 test("ACC-data-03 YouTube list：没有授权抛 auth", async () => {
   db().prepare("UPDATE account SET credential_ref = NULL").run();
   await assert.rejects(deep(), (err) => err.code === "auth");
+});
+
+test("ACC-data-03 YouTube list 经 core 排程：逐页扣账、当场入库", async () => {
+  db().exec("DELETE FROM run; DELETE FROM collect_budget;");
+  core.enqueue({ kind: "list", targetType: "collect_manual", targetId: "list_manual:a1", lane: "a1", runAfter: Date.now() });
+  const handlers = createCoreHandlers({ adapters: [validateAdapter(adapter)], collectClock: { wait: async () => {} } });
+  assert.equal(await createRunner({ handlers, heldLanes: () => [] }).tick(), 1);
+  assert.equal(db().prepare("SELECT state FROM run").get().state, "done");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM post").get().n, 6);
+  assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 2);
 });
