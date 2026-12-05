@@ -487,6 +487,19 @@ export function createCloudHandlers({
     };
   }
 
+  function publisherStatsAccess() {
+    const saved = currentCredential();
+    if (saved?.role !== "executor") return null;
+    const { origin, refreshToken } = saved;
+    const current = () => currentCredential()?.refreshToken === refreshToken;
+    return {
+      current,
+      identity: createHash("sha256").update(`${origin}\n${refreshToken}`).digest("hex"),
+      push: (args) => request(origin, "stats.push", args, refreshToken),
+      refresh: () => current() && refresh(),
+    };
+  }
+
   function schedulePoll(attempt) {
     pollTimer = setTimeout(() => void poll(attempt), Math.max(0, Math.min(pollIntervalMs, attempt.expiresAt - Date.now()))).unref();
   }
@@ -598,7 +611,7 @@ export function createCloudHandlers({
   return {
     relayConnection,
     ...(makerStore && { statsAccess }),
-    ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh }),
+    ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh, publisherStatsAccess }),
     ...(makerStore && { prepareEnvironmentCredential }),
     async "cloud.login"(args) {
       if (logoutRequest) await logoutRequest;

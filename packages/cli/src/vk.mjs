@@ -21,7 +21,7 @@ import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { offlineError, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
-import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
+import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, qrProbe, switchToQr, readQr, refreshQr, qrStateOf, readCreatorId, QR_ACCOUNT_HINT } from "./login-xhs.mjs";
@@ -1003,11 +1003,12 @@ async function cmdServe() {
   const { adapters, errors } = offline ? { adapters: [], errors: [] } : await loadAdapters();
   const log = (m) => (human ? console.log(m) : console.error(m));
   let inbox;
-  const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, ...cloud } = createCloudHandlers({
+  const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, publisherStatsAccess, ...cloud } = createCloudHandlers({
     offline, openBrowser, log, credentialsDir: paths().credentials,
     onPublisherLinked: () => handlers.reportPublisherGroups(),
     publisherInbox: !offline,
     onPublisherIdentityChange: () => { void inbox?.identityChanged(); },
+    onSignOut: () => resetStatsPush(null),
   });
   const uploadQueue = createRelayUploadQueue({
     log,
@@ -1048,7 +1049,7 @@ async function cmdServe() {
     apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
     busy: activeLogins,
   } : null;
-  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate, inbox });
+  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate, inbox, statsAccess: publisherStatsAccess });
   void handlers.reportPublisherGroups();
   uploadQueue.start();
   if (offline) log("离线模式：不会访问任何平台");

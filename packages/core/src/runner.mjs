@@ -19,6 +19,7 @@ export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
 
 const BUDGETED_KINDS = new Set(["list", "list_head", "check", "collect"]);
+const isCollection = (kind) => isListKind(kind) || kind === "collect";
 const managedList = (run) => isScheduledList(run.target_type) || run.target_type === LIST_MANUAL;
 
 export function createRunner({
@@ -31,8 +32,10 @@ export function createRunner({
   now = Date.now,
   // 出口位置变了的账号（#310）：它们的任务留在队列里，不烧重试次数。
   heldLanes = pausedAccountIds,
+  heldCollectionLanes = () => [],
   canClaimPublish = () => true,
   onRunFailed = null,
+  onCollectionFinished = null,
   log = () => {},
 } = {}) {
   const db = () => open();
@@ -88,6 +91,9 @@ export function createRunner({
              SELECT 1 FROM run busy WHERE busy.state='running' AND busy.kind IN ('list','list_head')
            ))
            AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=COALESCE(r.lane, a.id))
+           AND (r.kind NOT IN ('list','list_head','collect') OR NOT EXISTS (
+             SELECT 1 FROM json_each(?) WHERE value=COALESCE(r.lane, a.id)
+           ))
            AND a.paused_until IS NULL
            AND NOT (r.kind='publish' AND p.state IS 'queued' AND a.state IS 'expired')
            AND NOT (r.kind IN ('list','list_head','collect') AND a.state IS 'expired')
@@ -95,7 +101,7 @@ export function createRunner({
          ORDER BY r.priority ASC, r.created_at ASC
          LIMIT 1`,
       );
-      const args = [at, Number(canClaimPublish()), JSON.stringify([...heldLanes()])];
+      const args = [at, Number(canClaimPublish()), JSON.stringify([...heldLanes()]), JSON.stringify(heldCollectionLanes())];
       let run;
       for (let candidate = next.get(...args); candidate; candidate = next.get(...args)) {
         const { id, kind, account_id: accountId, platform, target_type: targetType, run_after: runAfter } = candidate;
@@ -273,7 +279,7 @@ export function createRunner({
       log(`[runner] ✗ ${run.kind}: ${message}`);
       return;
     }
-    active.set(run.id, { beat: beat(run.id) });
+    active.set(run.id, { beat: beat(run.id), collecting: isCollection(run.kind) });
     try {
       await handler(run, collectionBudget(run));
       finish(run, null);
@@ -298,6 +304,7 @@ export function createRunner({
     } finally {
       clearInterval(active.get(run.id)?.beat);
       active.delete(run.id);
+      if (isCollection(run.kind)) onCollectionFinished?.();
     }
   }
 
@@ -335,6 +342,9 @@ export function createRunner({
     claim,
     get activeCount() {
       return active.size;
+    },
+    get collecting() {
+      return [...active.values()].some(({ collecting }) => collecting);
     },
     stop() {
       stopping = true;

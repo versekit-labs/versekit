@@ -51,7 +51,7 @@ export async function callCloud(origin, name, args = {}, headers = {}) {
       method, redirect: "error", signal: AbortSignal.timeout(stats ? 30_000 : 10_000), body,
       headers: { Origin: origin, ...headers, ...(body && { "Content-Type": "application/json" }), ...(body && stats && { "Content-Encoding": "gzip" }) },
     });
-    data = await response.json();
+    data = stats && !response.ok ? await response.json().catch(() => null) : await response.json();
   } catch {
     throw Object.assign(new Error("暂时连不上 Hifabu 账号服务，请检查网络后重试。"), { code: "cloud_unavailable" });
   }
@@ -59,6 +59,8 @@ export async function callCloud(origin, name, args = {}, headers = {}) {
     throw Object.assign(new Error(data?.message ?? "Hifabu 账号服务暂时无法处理请求，请重试。"), {
       code: data?.error_code ?? "cloud_unavailable", status: response.status,
       ...(data?.retryAfter && { retryAfter: data.retryAfter }),
+      ...(stats && data?.record && { record: data.record }),
+      ...(stats && data?.field && { field: data.field }),
     });
   }
   return data;
