@@ -109,6 +109,7 @@ export function migrate() {
   backfillApprovedNow(conn);
   unsnapshotGenericCopy(conn);
   retireBilibiliCaptionFollowups();
+  cancelQueuedXiaohongshuCollections();
   conn.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(SCHEMA_VERSION);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('installed_at', ?) ON CONFLICT(key) DO NOTHING").run(String(Date.now()));
   try {
@@ -127,6 +128,16 @@ export function retireBilibiliCaptionFollowups() {
         SELECT p.id FROM publish p JOIN account a ON a.id = p.account_id WHERE a.platform = 'bilibili'
       )`,
   ).run(Date.now());
+}
+
+/** 小红书指标采集暂停：升级时取消未领取的采集，保留任务记录。 */
+export function cancelQueuedXiaohongshuCollections() {
+  open().prepare(
+    `UPDATE run SET state = 'canceled'
+      WHERE kind = 'collect' AND target_type = 'publish' AND state = 'queued' AND target_id IN (
+        SELECT p.id FROM publish p JOIN account a ON a.id = p.account_id WHERE a.platform = 'xiaohongshu'
+      )`,
+  ).run();
 }
 
 /** SQLite has no "ADD COLUMN IF NOT EXISTS"; keep re-runs cheap and idempotent. */

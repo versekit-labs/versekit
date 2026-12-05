@@ -14,6 +14,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-xhs-"));
 
 const core = await import("../../core/src/index.mjs");
 const { buildHandlers } = await import("../../core/src/adapters.mjs");
+const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
 const { applyPublishError, applyPublishResult } = await import("../../core/src/publish-flow.mjs");
 const { showWork } = await import("../../core/src/store.mjs");
@@ -57,6 +58,19 @@ beforeEach(() => {
 
 test("能力声明：小红书支持视频与图文", () => {
   assert.deepEqual(adapter.capabilities.assetTypes, ["video", "image"], "声明出来，发布台才能在创建前拦住发不了的素材");
+});
+
+test("ACC-xhscol-01 小红书发布成功后不排指标采集", async () => {
+  const publishId = fixture(join(imageDir("collect-paused", ["clip.mp4"]), "clip.mp4"));
+  const stub = validateAdapter({
+    ...adapter,
+    publish: async () => ({ id: "note1", url: "https://xhs.test/note1", visibility: "public", state: "published" }),
+  });
+  const handlers = buildHandlers([stub]);
+
+  assert.equal(stub.collect, "none");
+  assert.equal((await handlers.publish({ target_id: publishId })).state, "published");
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM run WHERE kind = 'collect' AND target_id = ?").get(publishId).n, 0);
 });
 
 test("图片素材不再被适配器拒绝：图文目录 dry-run 返回按文件名自然排序的图片", async () => {

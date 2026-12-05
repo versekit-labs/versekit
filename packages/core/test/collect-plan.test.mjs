@@ -12,6 +12,7 @@ const core = await import("../src/index.mjs");
 const { nextCollectAt, COLLECT_WINDOW_MS } = await import("../src/collect-plan.mjs");
 const { applyPublishResult } = await import("../src/publish-flow.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
+const { createCoreHandlers } = await import("../src/handlers.mjs");
 
 const H = 3600e3;
 const D = 24 * H;
@@ -62,10 +63,10 @@ test("没有发布时间就不猜", () => {
 
 // ---------------------------------------------------------------- 落库与排程
 
-function seed(publishedAt = null, state = "published") {
+function seed(publishedAt = null, state = "published", platform = "tiktok") {
   const k = ++n;
   db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,?,?)").run(`w${k}`, `t${k}`, "/tmp/a.mp4", Date.now());
-  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, "tiktok", `@h${k}`, Date.now());
+  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, platform, `@h${k}`, Date.now());
   db()
     .prepare("INSERT INTO publish (id, work_id, account_id, state, published_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?)")
     .run(`p${k}`, `w${k}`, `a${k}`, state, publishedAt, Date.now(), Date.now());
@@ -88,6 +89,45 @@ test("发布成功会盖上 published_at，并排第一次采集", () => {
   const run = db().prepare("SELECT run_after FROM run WHERE target_id=? AND kind='collect'").get(id);
   assert.ok(run, "发布后必须自动排第一次采集");
   assert.ok(Math.abs(run.run_after - (row.published_at + H)) < 5e3, "第一个点在一小时后");
+});
+
+test("ACC-xhscol-01 升级仅取消排队中的小红书采集，重复迁移结果相同", () => {
+  const xhs = seed(Date.now(), "published", "xiaohongshu");
+  const other = seed(Date.now());
+  const enqueue = (kind, targetId) => core.enqueue({ kind, targetType: "publish", targetId });
+  const done = enqueue("collect", xhs);
+  db().prepare("UPDATE run SET state = 'done' WHERE id = ?").run(done);
+  const canceled = enqueue("collect", xhs);
+  enqueue("collect", other);
+  enqueue("publish", xhs);
+  const runs = db().prepare("SELECT * FROM run ORDER BY id");
+  const expected = runs.all();
+  expected.find(({ id }) => id === canceled).state = "canceled";
+
+  core.migrate();
+  assert.deepEqual(runs.all(), expected);
+  core.migrate();
+  assert.deepEqual(runs.all(), expected);
+});
+
+test("ACC-xhscol-01 手动采集跳过停采平台，其余平台照常排队", () => {
+  const xhs = seed(Date.now(), "published", "xiaohongshu");
+  const collect = createCoreHandlers({ adapters: [
+    { platform: "xiaohongshu", collect: "none" },
+    { platform: "tiktok", collect: "web" },
+  ] })["collect.now"];
+  const empty = { queued: 0, targets: [] };
+
+  assert.deepEqual(collect({ publishId: xhs }), empty);
+  assert.deepEqual(collect({ platform: "xiaohongshu" }), empty);
+  assert.deepEqual(collect({}), empty);
+
+  const other = seed(Date.now());
+  const result = collect({});
+  const runs = db().prepare("SELECT id, target_id FROM run WHERE kind = 'collect'").all();
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].target_id, other);
+  assert.deepEqual(result, { queued: 1, targets: [{ publishId: other, runId: runs[0].id }] });
 });
 
 test("一次采集成功后，自动排下一个点（2h 时抓 → 下次 6h）", async () => {

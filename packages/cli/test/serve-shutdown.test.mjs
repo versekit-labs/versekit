@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
@@ -59,7 +60,6 @@ async function scenario(signal) {
   const base = `http://127.0.0.1:${port}`;
   try {
     await until(async () => (await fetch(`${base}/api/bootstrap`).catch(() => null))?.ok, "守护进程起来");
-    const { execFileSync } = await import("node:child_process");
     const chromePid = await until(() => {
       const ps = execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
       const line = ps.split("\n").find((l) => l.includes("fake-chrome.mjs") && l.includes(`--user-data-dir=${home}`));
@@ -78,3 +78,37 @@ async function scenario(signal) {
 
 test("vk serve 收到 SIGTERM：先关账号 Chrome 再退出", () => scenario("SIGTERM"));
 test("vk serve 收到 SIGINT：先关账号 Chrome 再退出", () => scenario("SIGINT"));
+
+test("ACC-xhscol-01 vk serve --offline 启动时取消旧的小红书采集", async () => {
+  const home = mkdtempSync(join(tmpdir(), "vk-xhs-upgrade-"));
+  const env = { ...process.env, HIFABU_HOME: home, VK_HOME: home };
+  let db;
+  let serve;
+  let exited;
+  try {
+    execFileSync(process.execPath, [VK, "init"], { env, stdio: "ignore" });
+    db = new DatabaseSync(join(home, ".local", "state", "versekit", "vk.db"));
+    db.exec(`INSERT INTO work (id, title, asset_path, created_at)
+               VALUES ('w1', '旧作品', '/tmp/a.mp4', 1);
+             INSERT INTO account (id, platform, handle, created_at)
+               VALUES ('a1', 'xiaohongshu', '@xhs', 1), ('a2', 'tiktok', '@tiktok', 1);
+             INSERT INTO publish (id, work_id, account_id, state, created_at, updated_at)
+               VALUES ('p1', 'w1', 'a1', 'published', 1, 1), ('p2', 'w1', 'a2', 'published', 1, 1);
+             INSERT INTO run (id, kind, target_type, target_id, created_at)
+               VALUES ('r1', 'collect', 'publish', 'p1', 1), ('r2', 'collect', 'publish', 'p2', 1);`);
+
+    const port = await freePort();
+    serve = spawn(process.execPath, [VK, "serve", "--offline", "--port", String(port)], { env, stdio: "ignore" });
+    exited = new Promise((r) => serve.once("close", r));
+    const url = `http://127.0.0.1:${port}/api/bootstrap`;
+    await until(async () => (await fetch(url).catch(() => null))?.ok, "离线守护进程起来");
+
+    const states = db.prepare("SELECT state FROM run ORDER BY id").all().map(({ state }) => state);
+    assert.deepEqual(states, ["canceled", "queued"]);
+  } finally {
+    serve?.kill("SIGTERM");
+    await exited;
+    db?.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
