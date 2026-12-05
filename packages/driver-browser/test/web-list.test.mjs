@@ -13,11 +13,10 @@ import { fixtureResponse, SINCE, TIKTOK_LIST, XHS_LIST } from "./fixtures/list-p
 
 const chrome = findChrome();
 
-test("ACC-data-04: 作品列表可测，平台能力等待分批开启", () => {
-  for (const adapter of [tiktok, xiaohongshu]) {
-    assert.equal(typeof adapter.list, "function");
-    assert.equal(normaliseCapabilities(adapter).list, "none");
-  }
+test("ACC-data-04: 作品列表可测，平台能力按 §8 分批开启（小红书已开，TikTok 仍关）", () => {
+  for (const adapter of [tiktok, xiaohongshu]) assert.equal(typeof adapter.list, "function");
+  assert.equal(normaliseCapabilities(tiktok).list, "none");
+  assert.equal(normaliseCapabilities(xiaohongshu).list, "web");
   assert.equal(normaliseCapabilities(xiaohongshu).collect, "none");
 });
 
