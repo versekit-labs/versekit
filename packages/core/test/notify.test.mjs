@@ -202,20 +202,32 @@ test("执行结果卡片把按钮收起来", () => {
   assert.match(JSON.stringify(card), /已重新排队/);
 });
 
-test("ACC-card-09 重抓指标未变、没有新快照，也在原卡更新数字", async () => {
-  const { publishId } = seed();
+const refreshCollectCard = async (accountList) => {
+  const { publishId, accountId } = seed();
   const now = Date.now();
+  let at = now + 2;
+  const externalId = "7200000000000000001";
+  const publishedAt = now - 3600e3;
   db().prepare("DELETE FROM event").run();
-  db().prepare("UPDATE publish SET state = 'published', external_id = '7200000000000000001', published_at = ? WHERE id = ?").run(now - 60e3, publishId);
+  db().prepare("UPDATE publish SET state = 'published', external_id = ?, published_at = ? WHERE id = ?").run(externalId, publishedAt, publishId);
   const metrics = { play: 12_345, like: 0, comment: 12 };
-  recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now - 1, metrics });
+  recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now - 31 * 60e3, metrics });
   core.emit({ type: "collect.degraded", severity: "warn", publishId });
   const channel = fakeChannel();
   const binding = { external_user_id: "ou_owner" };
   await deliverPending({ channel, binding, now: now + 1 });
   const action = cardActions(channel.sent[0].card).find((v) => v.cmd === "collect.now");
   const evt = { operator_id: binding.external_user_id, message_id: "om_1", action_value: action };
-  const handlers = createCoreHandlers({});
+  const adapters = accountList ? [{ platform: "tiktok", list: "web", collect: "none", adapter: {
+    async list({ pageBudget, beforePage, onPage }) {
+      assert.equal(pageBudget, 1);
+      assert.equal(await beforePage(), true);
+      const posts = [{ externalId, publishedAt, source: "api", status: "ok", metrics }];
+      onPage(posts);
+      return { posts, pages: 1, complete: true };
+    },
+  } }] : [];
+  const handlers = createCoreHandlers({ adapters, collectClock: { now: () => at } });
   const [clicked, duplicate] = await Promise.all([
     handleCardEvent({ evt, channel, binding, handlers, now: now + 2 }),
     handleCardEvent({ evt, channel, binding, handlers, now: now + 3 }),
@@ -225,7 +237,15 @@ test("ACC-card-09 重抓指标未变、没有新快照，也在原卡更新数�
   await deliverPending({ channel, binding, now: now + 4 });
   assert.equal(channel.updates.length, 0, "任务完成前不显示历史数字");
 
-  const runner = createRunner({ handlers: { collect: () => recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now + 5, metrics }) } });
+  at = now + 5;
+  const runner = createRunner({ now: () => at, handlers: {
+    ...handlers,
+    collect: () => recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: at, metrics }),
+  } });
+  if (accountList) {
+    const run = db().prepare("SELECT kind, lane FROM run").get();
+    assert.deepEqual({ ...run }, { kind: "list_head", lane: accountId });
+  }
   assert.equal(await runner.tick(), 1);
   assert.equal(db().prepare("SELECT COUNT(*) AS count FROM post_snapshot").get().count, 1);
   await deliverPending({ channel, binding, now: now + 6 });
@@ -236,7 +256,10 @@ test("ACC-card-09 重抓指标未变、没有新快照，也在原卡更新数�
   const result = JSON.stringify(channel.updates[0].card);
   assert.match(result, /播放 12,345 · 点赞 0 · 评论 12/);
   assert.doesNotMatch(result, /播放 41|稍后刷新/);
-});
+};
+
+test("ACC-card-09 重抓指标未变、没有新快照，也在原卡更新数字", () => refreshCollectCard(false));
+test("ACC-data-02 按账号翻首屏后，飞书卡片仍按作品检查时间更新", () => refreshCollectCard(true));
 
 // ---------------------------------------------------------------- 投递
 

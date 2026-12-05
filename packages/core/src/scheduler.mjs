@@ -7,10 +7,19 @@
 // The sweep is deliberately dumb — who is due, queue a check — so it can be tested without a
 // browser and cannot get stuck mid-way.
 
-import { open, enqueue } from "./index.mjs";
+import { open, enqueue, newId } from "./index.mjs";
 import { readConfig } from "./config.mjs";
+import { collectBudgetDay, nextCollectBudgetWindow, postStorageReady } from "./store.mjs";
+import { collectWindow, DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
 
 export const CHECK_INTERVAL_MS = 6 * 3600e3;
+const SWEEP_INTERVAL_MS = 10 * 60e3;
+
+/** A successful list has already checked the login today, even if the metrics did not change. */
+export function listCheckedToday(account, at) {
+  return account.last_collected_at != null && account.last_checked_at >= account.last_collected_at
+    && collectBudgetDay(account.platform, account.last_collected_at) === collectBudgetDay(account.platform, at);
+}
 
 // ---------------------------------------------------------------- 只在需要时查登录的平台（视频号，#275）
 //
@@ -62,11 +71,11 @@ export const takeCheckTrigger = (accountId) => {
 };
 
 /** 把要查登录的账号排进队列。过期的不排（已经知道要重新扫码了，再开页面只会多一次打扰）。 */
-export function queueLoginChecks({ trigger, accountIds = null, extra = {} } = {}) {
+export function queueLoginChecks({ trigger, accountIds = null, extra = {}, now = Date.now() } = {}) {
   const rows = open()
-    .prepare(`SELECT id, platform, state FROM account WHERE removed_at IS NULL AND is_manual = 0 AND platform IN (${marks()})`)
+    .prepare(`SELECT id, platform, state, last_checked_at, last_collected_at FROM account WHERE removed_at IS NULL AND is_manual = 0 AND platform IN (${marks()})`)
     .all(...trackedList())
-    .filter((a) => a.state !== "expired" && (!accountIds || accountIds.includes(a.id)));
+    .filter((a) => a.state !== "expired" && (!accountIds || accountIds.includes(a.id)) && (trigger !== "daily" || !listCheckedToday(a, now)));
   for (const a of rows) {
     noteCheckTrigger(a.id, trigger, extra);
     enqueue({ kind: "check", targetType: "account", targetId: a.id, lane: a.id, priority: 250 });
@@ -141,7 +150,7 @@ export function startLoginChecker({ log = () => {}, offline = false, now = Date.
   const fire = () => {
     const t = now();
     if (dailyAt != null && t >= dailyAt - 1000) {
-      const ids = safely(() => queueLoginChecks({ trigger: "daily" })) ?? [];
+      const ids = safely(() => queueLoginChecks({ trigger: "daily", now: t })) ?? [];
       if (ids.length) log(`[login-check] 每天一次，排了 ${ids.length} 个视频号登录检查`);
     }
     const pre = safely(() => queuePrePublishChecks({ now: t })) ?? [];
@@ -168,13 +177,14 @@ export function startLoginChecker({ log = () => {}, offline = false, now = Date.
 export function dueAccounts({ now = Date.now(), intervalMs = CHECK_INTERVAL_MS } = {}) {
   return open()
     .prepare(
-      `SELECT id, platform, handle, last_checked_at FROM account
+      `SELECT id, platform, handle, last_checked_at, last_collected_at FROM account
         WHERE is_manual = 0 AND removed_at IS NULL
           AND platform NOT IN (SELECT value FROM json_each(?))
           AND (last_checked_at IS NULL OR last_checked_at <= ?)
         ORDER BY last_checked_at IS NOT NULL, last_checked_at ASC`,
     )
-    .all(JSON.stringify([...LOGIN_TRACKED]), now - intervalMs);
+    .all(JSON.stringify([...LOGIN_TRACKED]), now - intervalMs)
+    .filter((account) => !listCheckedToday(account, now));
 }
 
 /**
@@ -190,10 +200,16 @@ export function sweepAccountChecks(options = {}) {
 }
 
 /** Starts the periodic sweep. Returns a stop function; the timer must not keep the process alive. */
-export function startCheckSweeper({ everyMs = 10 * 60e3, intervalMs = CHECK_INTERVAL_MS, log = () => {}, offline = false } = {}) {
+export function startCheckSweeper({ everyMs = SWEEP_INTERVAL_MS, intervalMs = CHECK_INTERVAL_MS, listPlatforms = {}, log = () => {}, offline = false } = {}) {
   // 离线模式不排任何体检（#180）。
   if (offline) return () => {};
   const run = () => {
+    try {
+      const queued = sweepAccountLists({ listPlatforms });
+      if (queued.length) log(`[scheduler] 排了 ${queued.length} 个账号列表任务`);
+    } catch (err) {
+      log(`[scheduler] 作品列表排单失败：${err.message}`);
+    }
     try {
       const queued = sweepAccountChecks({ intervalMs });
       if (queued.length) log(`[scheduler] 排了 ${queued.length} 个账号体检`);
@@ -205,4 +221,67 @@ export function startCheckSweeper({ everyMs = 10 * 60e3, intervalMs = CHECK_INTE
   const timer = setInterval(run, everyMs);
   timer.unref?.();
   return () => clearInterval(timer);
+}
+
+/** Sweep the existing login-check clock. A key remains taken after completion or failure. */
+export function sweepAccountLists({ now = Date.now(), random = Math.random, listPlatforms = {} } = {}) {
+  const platforms = Object.keys(listPlatforms).filter((platform) => ["api", "web"].includes(listPlatforms[platform]));
+  if (!platforms.length || !postStorageReady()) return [];
+  const conn = open();
+  const accounts = conn.prepare(
+    `SELECT id, platform FROM account WHERE removed_at IS NULL AND is_manual = 0
+       AND state IN ('ok','expiring') AND (paused_until IS NULL OR paused_until <= ?)
+       AND platform IN (SELECT value FROM json_each(?))`,
+  ).all(now, JSON.stringify(platforms));
+  const insert = conn.prepare(
+    `INSERT INTO run (id, kind, target_type, target_id, lane, priority, run_after, created_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM run WHERE kind=? AND target_id=?)`,
+  );
+  const queued = [];
+  function add(accountId, kind, type, key, priority, at) {
+    const id = newId("run");
+    if (insert.run(id, kind, type, key, accountId, priority, at, now, kind, key).changes) queued.push(id);
+  }
+  const lastDeep = conn.prepare(
+    `SELECT MAX(heartbeat_at) AS at FROM run WHERE lane=? AND kind='list' AND target_type=?`,
+  );
+  const deferredDaily = conn.prepare(
+    `SELECT 1 FROM run WHERE lane=? AND kind='list' AND state='queued' AND run_after>=? AND run_after<?`,
+  );
+  const recentPublishes = conn.prepare(
+    `SELECT published_at FROM publish WHERE account_id=? AND state IN ('published','published_limited') AND published_at>=?`,
+  );
+  const mergeHead = conn.prepare(
+    `UPDATE run SET run_after=? WHERE kind='list_head' AND target_id=? AND target_type=? AND state='queued' AND run_after<?`,
+  );
+  for (const { id, platform } of accounts) {
+    const { start, end } = collectWindow(platform, now);
+    const day = collectBudgetDay(platform, now);
+    if (now < end && !deferredDaily.get(id, start, end)) {
+      const last = lastDeep.get(id, LIST_DEEP).at;
+      const deep = last == null || Date.parse(day) - Date.parse(collectBudgetDay(platform, last)) >= 7 * DAILY_MS;
+      const earliest = Math.max(now, start);
+      add(id, "list", deep ? LIST_DEEP : LIST_DAILY, `list:${id}:${day}`, 220, earliest + Math.floor(random() * (end - earliest)));
+    }
+
+    const through = now + SWEEP_INTERVAL_MS + LIST_HEAD_INTERVAL_MS;
+    const times = recentPublishes.all(id, now - 8 * DAILY_MS)
+      .flatMap(({ published_at }) => listHeadTimes(published_at, now - DAILY_MS, through, listPlatforms[platform]))
+      .map((time) => {
+        const window = collectWindow(platform, time);
+        return time >= window.end ? nextCollectBudgetWindow(platform, time) : Math.max(time, window.start);
+      })
+      .sort((a, b) => a - b);
+    for (let i = 0; i < times.length;) {
+      const first = times[i++];
+      let last = first;
+      const window = collectWindow(platform, first);
+      while (i < times.length && times[i] - first <= LIST_HEAD_INTERVAL_MS && times[i] < window.end) last = times[i++];
+      if (first > now + SWEEP_INTERVAL_MS || last < now - SWEEP_INTERVAL_MS || now >= window.end) continue;
+      const key = `list_head:${id}:${first}`;
+      mergeHead.run(last, key, LIST_HEAD, last);
+      add(id, "list_head", LIST_HEAD, key, 190, last);
+    }
+  }
+  return queued;
 }

@@ -8,6 +8,7 @@
 import { chmodSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from "./index.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { offlineError } from "./daemon.mjs";
@@ -15,7 +16,7 @@ import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
-import { queueCollect, MAX_ATTEMPTS } from "./runner.mjs";
+import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
 import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
@@ -23,7 +24,8 @@ import { createDeliveryHandlers, deliveryWorkPlan, reloginDeliveryNote } from ".
 import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
 import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
 import * as planModel from "./plan.mjs";
-import { nextCollectAt } from "./collect-plan.mjs";
+import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, DAILY_MS, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
+import { AdapterError } from "./errors.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
@@ -197,11 +199,124 @@ export function loginHint(platform, accountId) {
   return `下一步：vk account reauth ${accountId}（在电脑前完成扫码）`;
 }
 
+async function collectAccountList(run, budget, adapters, { now = Date.now, random = Math.random, wait = sleep, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  const account = store.getAccount(run.lane);
+  const adapter = account && adapters.get(account.platform);
+  if (!adapter?.adapter?.list || !budget) throw new AdapterError("component_missing", "这个账号没有作品列表采集能力");
+  if (budget.publishDue()) return { stopReason: "yield" };
+
+  const capturedAt = now();
+  const windowEnd = isScheduledList(run.target_type) ? collectWindow(account.platform, capturedAt).end : Infinity;
+  const deadline = Math.min(capturedAt + LIST_WINDOW_MS, windowEnd);
+  const head = run.kind === "list_head";
+  const web = adapter.list === "web";
+  const since = capturedAt - (run.target_type === LIST_DAILY ? 7 : 90) * DAILY_MS;
+  const pageBudget = Math.min(budget.pagesLeft(), head ? 1 : web && run.target_type === LIST_DAILY ? 3 : Infinity);
+  const maxPosts = account.platform === "xiaohongshu" ? 100 : 300;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const saved = new Set();
+  let stopReason = null;
+  let pagesCollected = 0;
+  let pageAttempts = 0;
+  let metered = false;
+
+  // Older list adapters return one aggregate. Hold their maximum before the first request;
+  // a callback-aware adapter replaces that hold with actual per-request charges.
+  const release = budget.holdPages(pageBudget);
+  const shouldYield = () => {
+    if (signal.aborted || now() >= deadline) stopReason = "deadline";
+    else if (budget.publishDue()) stopReason = "yield";
+    else if (saved.size >= maxPosts) stopReason = "budget";
+    return stopReason != null;
+  };
+  const beforePage = async () => {
+    if (!metered) {
+      release(pageBudget);
+      metered = true;
+    }
+    if (shouldYield()) return false;
+    if (pageAttempts >= pageBudget) {
+      stopReason = "budget";
+      return false;
+    }
+    if (pageAttempts) {
+      const delay = web ? 4000 + Math.floor(random() * 5001) : 1000 + Math.floor(random() * 1001);
+      await wait(delay, undefined, { signal });
+    }
+    if (shouldYield()) return false;
+    if (!budget.beforePage()) {
+      stopReason = "budget";
+      return false;
+    }
+    pageAttempts++;
+    return true;
+  };
+  function save(posts, meta) {
+    const fresh = [];
+    for (const post of posts) {
+      if (saved.has(post.externalId)) continue;
+      if (saved.size >= maxPosts) {
+        stopReason ??= "budget";
+        break;
+      }
+      fresh.push(post);
+      saved.add(post.externalId);
+    }
+    return store.recordListPage(account.id, fresh, { capturedAt, ...meta, stopReason: stopReason ?? meta?.stopReason });
+  }
+  const onPage = (posts) => {
+    if (signal.aborted) return;
+    pagesCollected++;
+    save(posts);
+  };
+
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimer(() => {
+        stopReason = "deadline";
+        controller.abort();
+        reject(new AdapterError("timeout", "本次作品列表采集已到时限"));
+      }, Math.max(0, deadline - now()));
+    });
+    const result = await Promise.race([
+      Promise.resolve().then(() => adapter.adapter.list({ accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, onPage, signal })),
+      timeout,
+    ]);
+    if (!Array.isArray(result?.posts) || !Number.isSafeInteger(result.pages) || result.pages < 0 || result.pages > pageBudget) {
+      throw new AdapterError("unknown", "适配器返回了无效的作品列表页数或内容");
+    }
+    if (pagesCollected > pageBudget || (metered && Math.max(pagesCollected, result.pages) > pageAttempts)) {
+      throw new AdapterError("unknown", "适配器返回的作品列表页数多于已扣账页数");
+    }
+    if (!metered) release(pageBudget - Math.max(pagesCollected, result.pages));
+    pagesCollected = Math.max(pagesCollected, result.pages);
+    stopReason ??= result.stopReason ?? null;
+    if (pagesCollected > 0) {
+      save(result.posts, { complete: !head && result.complete === true, oldestSeenAt: result.oldestSeenAt });
+    } else if (!stopReason) {
+      throw new AdapterError("unknown", "这次没有取到作品列表");
+    }
+    return { pages: pagesCollected, stopReason };
+  } catch (err) {
+    if (stopReason === "deadline" && signal.aborted && pagesCollected > 0) return { pages: pagesCollected, stopReason };
+    const error = signal.aborted ? new AdapterError("timeout", "本次作品列表采集已到时限") : err;
+    throw Object.assign(error instanceof Error ? error : new AdapterError("unknown", String(error)), { pagesCollected });
+  } finally {
+    clearTimer(timer);
+    controller.abort();
+  }
+}
+
 /**
  * `updater.apply({ now })` 由 CLI 那一层给（更新要动服务和程序目录）。
  */
-export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, offline = false } = {}) {
+export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, offline = false, collectClock = {} } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
+  const listPlatforms = Object.fromEntries(adapters.filter((a) => ["api", "web"].includes(a.list)).map((a) => [a.platform, a.list]));
+  const collectNow = collectClock.now ?? Date.now;
+  const list = (run, budget) => collectAccountList(run, budget, byPlatform, collectClock);
   const manualUpdate = updater && updates.createManualUpdate({ ...updater, platformLabel, log });
   const checking = new Map();
   const retryReady = new Map();
@@ -215,7 +330,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...(store.resultUnconfirmed(row) ? { error_code: null, error_message: null } : {}),
     };
     const next = nextCollectAt(publishedAt);
-    store.recordConfirmedPublish(row, { reason, patch, collectAt: byPlatform.get(row.platform)?.collect === "none" ? null : next });
+    const usesList = Object.hasOwn(listPlatforms, row.platform) && store.postStorageReady();
+    const legacyCollect = !usesList && byPlatform.get(row.platform)?.collect !== "none";
+    store.recordConfirmedPublish(row, { reason, patch, collectAt: legacyCollect ? next : null });
     retryReady.delete(row.id);
     return { publishId: row.id, state: "published" };
   }
@@ -1110,6 +1227,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   const handlers = {
+    listPlatforms,
+    list,
+    list_head: list,
     now: () => ({ ...store.statusSnapshot() }),
 
     "bootstrap": () => overview.buildBootstrap(),
@@ -1836,29 +1956,87 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     "collect.now": ({ publishId = null, platform = null }) => {
-      const disabled = adapters.filter((adapter) => adapter.collect === "none").map((adapter) => adapter.platform);
-      if (!publishId && disabled.includes(platform)) return { queued: 0, targets: [] };
-
       const conn = open();
-      // 能采集的平台优先占用批次上限。只有已停采平台有已发布作品时，返回空批次。
-      const rows = publishId
-        ? [conn.prepare("SELECT p.id, p.account_id, a.platform, p.state FROM publish p JOIN account a ON a.id=p.account_id WHERE p.id=?").get(publishId)]
-        : conn
-            .prepare(
-              `SELECT p.id, p.account_id, a.platform, p.state FROM publish p JOIN account a ON a.id=p.account_id
-                WHERE (? IS NULL OR a.platform = ?) AND p.state IN ('published','published_limited')
-                ORDER BY a.platform IN (SELECT value FROM json_each(?)), p.updated_at DESC LIMIT 200`,
-            )
-            .all(platform, platform, JSON.stringify(disabled));
+      const publish = publishId && store.getPublish(publishId);
+      if (publishId && !publish) fail(`没有这条发布：${publishId}`);
+      const accounts = publish ? [store.getAccount(publish.account_id)].filter(Boolean)
+        : store.listAccounts().filter((account) => !platform || account.platform === platform);
+      const canList = store.postStorageReady(conn);
+      const latestPublished = conn.prepare(
+        `SELECT id FROM publish WHERE account_id=? AND state IN ('published','published_limited') ORDER BY updated_at DESC LIMIT 1`,
+      );
+      const targets = [];
+      const skipped = [];
+      let hasPublished = false;
+      for (const account of accounts) {
+        const supportsList = canList && Object.hasOwn(listPlatforms, account.platform);
+        const latest = publish ?? latestPublished.get(account.id);
+        hasPublished ||= Boolean(latest);
+        if (!supportsList && byPlatform.get(account.platform)?.collect === "none") continue;
+        if (publish && !["published", "published_limited"].includes(publish.state)) fail(`${store.publishStateMessage(publish)}，没有指标可采`);
+        if (supportsList) {
+          const result = ["ok", "expiring"].includes(account.state) && !account.is_manual
+            ? queueListNow(account, collectNow())
+            : { message: account.state === "expired" ? "登录过期了，重新登录后再取数据" : "这个账号已暂停自动采集" };
+          if (result.runId) targets.push({ accountId: account.id, publishId: latest?.id ?? null, runId: result.runId });
+          else skipped.push({ accountId: account.id, ...result });
+        } else if (latest) {
+          const runId = queueCollect(latest.id, account.id);
+          conn.prepare("UPDATE run SET run_after=NULL WHERE id=? AND state='queued'").run(runId);
+          targets.push({ publishId: latest.id, runId });
+        }
+      }
+      if (!targets.length && !skipped.length && !hasPublished && byPlatform.get(platform)?.collect !== "none") fail("没有已发布的作品可以采集");
+      const message = skipped.map((account) => account.message).join("；");
+      return { queued: targets.length, targets, ...(skipped.length ? { skipped, message } : {}) };
+    },
 
-      const target = rows.filter(Boolean);
-      if (!target.length) fail(publishId ? `没有这条发布：${publishId}` : "没有已发布的作品可以采集");
-
-      const targets = target.filter((r) => !disabled.includes(r.platform)).map((r) => {
-        if (!["published", "published_limited"].includes(r.state)) fail(`${store.publishStateMessage(r)}，没有指标可采`);
-        return { publishId: r.id, runId: queueCollect(r.id, r.account_id) };
+    "collect.status": ({ group = null } = {}) => {
+      const scope = overview.resolveScope(group);
+      const conn = open();
+      const havePosts = store.postStorageReady(conn);
+      const now = collectNow();
+      const latestBackfill = conn.prepare(
+        `SELECT state, run_after AS runAfter, last_error AS message FROM run WHERE lane=? AND kind='list' AND target_type=?
+          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      );
+      const countRecent = havePosts && conn.prepare("SELECT COUNT(*) AS posts FROM post WHERE account_id=? AND published_at>=? AND gone_at IS NULL");
+      const accounts = store.listAccounts({ groupId: scope?.id }).map((account) => {
+        const { id, platform, state, last_collected_at: lastCollectedAt, paused_until, pause_reason } = account;
+        const day = store.collectBudgetDay(platform, now);
+        const budget = store.getCollectBudget(id, day);
+        const run = latestBackfill.get(id, LIST_DEEP);
+        const backfill = Object.hasOwn(listPlatforms, platform)
+          ? { state: run?.state ?? "pending", posts: countRecent ? countRecent.get(id, now - 90 * DAILY_MS).posts : 0,
+            runAfter: run?.state === "queued" ? run.runAfter : null, message: run?.message ?? null }
+          : null;
+        return {
+          accountId: id, platform, state, lastCollectedAt, backfill,
+          pausedUntil: paused_until > now ? paused_until : null, pauseReason: paused_until > now ? pause_reason : null,
+          budget: { day, ...budget, sessionLimit: DAILY_COLLECT_SESSIONS, pageLimit: dailyCollectPages(platform) },
+        };
       });
-      return { queued: targets.length, targets };
+      return { group: scope, accounts };
+    },
+
+    "stats.posts": ({ group = null, account = null, days = 90 } = {}) => {
+      if (!Number.isSafeInteger(days) || days <= 0) fail("天数必须是大于零的整数");
+      const scope = overview.resolveScope(group);
+      const conn = open();
+      if (!store.postStorageReady(conn)) return { group: scope, rows: [], migrationWarning: store.postMigrationWarning(conn) };
+      const rows = conn.prepare(
+        `SELECT p.id, p.account_id AS accountId, a.platform, p.external_id AS externalId, p.url, p.title,
+                p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, p.publish_id AS publishId,
+                p.last_checked_at AS lastCheckedAt, p.gone_at AS goneAt, a.state AS accountState, a.last_collected_at AS lastCollectedAt,
+                s.captured_at AS capturedAt, s.source, s.status, s.metrics_json
+           FROM post p JOIN account a ON a.id=p.account_id
+           LEFT JOIN post_snapshot s ON s.id=(SELECT ps.id FROM post_snapshot ps WHERE ps.post_id=p.id ORDER BY ps.captured_at DESC LIMIT 1)
+          WHERE p.published_at>=? AND (? IS NULL OR a.group_id=?) AND (? IS NULL OR p.account_id=?)
+          ORDER BY p.published_at DESC, p.id`,
+      ).all(collectNow() - days * DAILY_MS, scope?.id ?? null, scope?.id ?? null, account, account);
+      return { group: scope, rows: rows.map(({ capturedAt, source, status, metrics_json, ...row }) => ({
+        ...row, latest: capturedAt == null ? null : { capturedAt, source, status, metrics: JSON.parse(metrics_json) },
+      })) };
     },
 
     "stats.works": ({ range = "all", publishId = null, group = null }) => {

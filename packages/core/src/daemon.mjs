@@ -941,7 +941,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   await inbox?.start();
   if (runQueue) {
     runner.loop();
-    const stopGeneric = startCheckSweeper({ log, offline });
+    const stopGeneric = startCheckSweeper({ log, offline, listPlatforms: handlers.listPlatforms });
     // 视频号：启动时查一次，之后只在每天的钟点和某条发布前 2 小时醒来，不做保活。
     const stopLogin = startLoginChecker({ log, offline });
     // 发布机出口位置（#310）：启动时、之后每 10 分钟探测一次；位置变了的账号，队列不再领取它们的发布。

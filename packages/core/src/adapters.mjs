@@ -18,7 +18,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { getAccount, pauseAccount, pauseForPlatformError, recordAccountHealth } from "./store.mjs";
+import { getAccount, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 
 const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -426,7 +426,8 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
       try {
         const result = await Promise.race([runAdapter, deadline]);
         if (result?.dryRun) return result;
-        const applied = applyPublishResult(publishId, result, input, { collect: adapter.collect !== "none" });
+        const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
+        const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
         if (result?.notice?.code) recordNotice(publishId, result.notice);
         const notes = [...(input?.coverNotes ?? []), ...(Array.isArray(result?.notes) ? result.notes : [])];
         if (notes.length) recordNotes(publishId, adapter.platform, notes);
@@ -491,6 +492,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
     handlers.collect = async (run, budget) => {
       const publishId = run.target_id;
       const adapter = adapterFor(publishId);
+      if (["api", "web"].includes(adapter.list) && postStorageReady()) return;
       if (adapter.collect === "none") throw new Error(`${adapter.platform} 还没有指标采集`);
       try {
         // 旧单条采集只读首屏或一次指标接口。会主动翻页的适配器在每次发请求前自行扣账。
@@ -517,7 +519,13 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         const paused = row && pauseForPlatformError(row.account_id, adapter.platform, err, "collect");
         const error = paused ? new AdapterError("platform_reject", err.message, { cause: err }) : toAdapterError(err);
         if (error.code === "auth" && row) {
-          open().prepare("UPDATE account SET state='expired' WHERE id=?").run(row.account_id);
+          recordAccountHealth(row.account_id, { state: "expired" });
+          emit({
+            type: "account.expired", severity: "critical", publishId,
+            payload: { accountId: row.account_id, platform: row.platform, handle: row.handle, error_code: "auth", message: error.message },
+            dedupeKey: `account:${row.account_id}:expired`,
+          });
+          throw error;
         }
         emit({
           type: "collect.degraded",

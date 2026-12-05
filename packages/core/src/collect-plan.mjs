@@ -17,14 +17,16 @@ const GRACE_MS = 60e3;
  * Next capture time for a publish, or null when the 30-day window is over.
  * `now` is injectable so the rule can be tested without waiting three days.
  */
-export function nextCollectAt(publishedAt, now = Date.now()) {
+export function nextCollectAt(publishedAt, now = Date.now(), { list = null } = {}) {
   if (!Number.isFinite(publishedAt) || publishedAt <= 0) return null;
   const age = now - publishedAt;
   if (age > COLLECT_WINDOW_MS) return null;
 
   for (const offset of COLLECT_OFFSETS) {
+    if (list === "web" && offset === COLLECT_OFFSETS[0]) continue;
     if (offset > age + GRACE_MS) return publishedAt + offset;
   }
+  if (list) return null;
 
   // 七天之后进入每日档：第 n 天 = 7d + n*1d，直到 30 天。
   const last = COLLECT_OFFSETS.at(-1);
@@ -35,3 +37,35 @@ export function nextCollectAt(publishedAt, now = Date.now()) {
 
 /** Human label for the schedule, used by docs and `vk now` later. */
 export const COLLECT_SHAPE = "发布后 +1h · +6h · +24h · +3d · +7d，之后每天一次，最多 30 天";
+
+export const LIST_WINDOW_MS = 10 * 60e3;
+export const LIST_HEAD_INTERVAL_MS = 30 * 60e3;
+export const DAILY_COLLECT_SESSIONS = 3;
+export const dailyCollectPages = (platform) => platform === "xiaohongshu" ? 12 : 30;
+export const isListKind = (kind) => kind === "list" || kind === "list_head";
+export const LIST_DAILY = "collect_daily";
+export const LIST_DEEP = "collect_deep";
+export const LIST_HEAD = "collect_head";
+export const LIST_MANUAL = "collect_manual";
+export const isScheduledList = (targetType) => [LIST_DAILY, LIST_DEEP, LIST_HEAD].includes(targetType);
+
+const LOCAL_PLATFORMS = new Set(["tiktok", "tiktok-api", "youtube"]);
+
+export function collectWindow(platform, at) {
+  if (LOCAL_PLATFORMS.has(platform)) {
+    const date = new Date(at);
+    return { start: date.setHours(9, 0, 0, 0), end: date.setHours(23, 0, 0, 0) };
+  }
+  const beijingDay = new Date(at + 8 * 3600e3).toISOString().slice(0, 10);
+  return { start: Date.parse(`${beijingDay}T09:00:00+08:00`), end: Date.parse(`${beijingDay}T23:00:00+08:00`) };
+}
+
+/** Return checkpoints through the next sweep and its complete 30-minute merge window. */
+export function listHeadTimes(publishedAt, from, through, list) {
+  const times = [];
+  for (let next = nextCollectAt(publishedAt, from - GRACE_MS - 1, { list }); next != null && next <= through;
+    next = nextCollectAt(publishedAt, next, { list })) {
+    times.push(next);
+  }
+  return times;
+}

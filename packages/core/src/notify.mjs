@@ -251,7 +251,7 @@ const RESULT_TEXT = {
   "publish.release": () => "已放行公开。",
   "account.reauth": (r, { accountId }) => r?.started ? "已发起重新授权。" : accountReauthGuide(getAccount(accountId)?.platform),
   "account.mode": (r) => `已切换为${r?.mode === "manual" ? "手动" : "自动"}。`,
-  "collect.now": () => "已排队重抓，完成后这张卡会自动更新。",
+  "collect.now": (r) => r?.message ?? "已排队重抓，完成后这张卡会自动更新。",
 };
 
 const describe = (command, result, args) => (RESULT_TEXT[command]?.(result, args) ?? "已完成。");
@@ -734,10 +734,10 @@ async function collectForCard({ parsed, evt, channel, binding, handlers, log, no
       conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?)").run(key, JSON.stringify(record));
       return res;
     }
-    const message = res.ok ? "没有排到重抓任务。" : cardGuidance(res.message, "发布机没能安排重抓。");
+    const message = res.ok ? res.result?.message ?? "没有排到重抓任务。" : cardGuidance(res.message, "发布机没能安排重抓。");
     await updateCard(channel, evt, buildCollectionResult({ error: message, retry: { publishId, key: `${parsed.key}:${now}` }, now }), log);
     log(`[card] 重抓没有排队：${message}`);
-    return { ok: false, message };
+    return { ok: Boolean(res.ok && res.result?.message), message };
   } finally {
     pendingCollectClicks.delete(key);
   }
@@ -754,7 +754,10 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
       continue;
     }
     if (now < retryAt || refreshingCollectCards.has(key)) continue;
-    const run = conn.prepare("SELECT state FROM run WHERE id = ? AND target_id = ? AND kind = 'collect'").get(runId, publishId);
+    const run = conn.prepare(
+      `SELECT r.state FROM run r JOIN publish p ON p.id=? WHERE r.id=?
+        AND ((r.kind='collect' AND r.target_id=p.id) OR (r.kind='list_head' AND r.lane=p.account_id))`,
+    ).get(publishId, runId);
     if (run && ["queued", "running"].includes(run.state)) continue;
     const publish = getPublishRow(publishId);
     const snapshot = run?.state === "done" && (postStorageReady(conn)
