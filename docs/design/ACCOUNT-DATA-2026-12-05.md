@@ -115,13 +115,14 @@ CREATE INDEX IF NOT EXISTS idx_post_snapshot ON post_snapshot(post_id, captured_
 
 - 写入用 `BEGIN IMMEDIATE`，一页一个事务。
 - **指标键名统一**：`play like comment fav share coin`，可选 `fans_delta impressions ctr avg_view_seconds finish_rate exit_2s_rate finish_5s_rate watch_minutes`。沿用 YouTube 现有的 `avg_view_seconds`（`adapter-youtube/src/index.mjs:557`），不改名。没有的字段省略，不补 0。
+- **存储只用新键名**。对外仍是旧键的输出（`stats.works` 等），在读的时候把新键投影回旧键，不在库里存两套。
 - `account.last_collected_at`：账号级「最近采集」时间。
 
 ### 3.2 迁移（ACC-data-01 内完成）
 
 - 用 `meta` 记迁移版本，整个迁移在一个事务里，可重跑。
 - 每条已发布的 `publish`，只要 `external_id` 是真正的平台 id，就建成 `post`，旧快照里 `status` 为 ok 或 partial 的复制过去，键名按上面映射。以下跳过不迁：视频号（存的是短标题，`adapter-shipinhao/src/index.mjs:103-110`）、TikTok 官方接口发的、`status='failed'` 的快照。
-- 迁移失败：记事件，守护进程照常启动，写入继续走旧路径（`recordSnapshot` 写 `snapshot`），读取也读旧表；数据页提示一句「数据升级没完成，已记录」。
+- 迁移失败：记事件，守护进程照常启动，写入继续走旧路径（`recordSnapshot` 写 `snapshot`），读取也读旧表；数据页提示一句「数据升级没完成，已记录」。数据页只加这一句，用现有的提示样式，不动别的。
 - **01 单同时改读和写**：`recordSnapshot` 改成「publish → post → post_snapshot」。读点全部改：`listStats`（`store.mjs:1486-1518`）、`seriesFor`（`:1642-1650`）、`overview.mjs:122`、`notify.mjs:725,728,755,759`、基线（`baseline.mjs`）。
 - 基线**仍只算经 Hifabu 发的**。历史作品没有 24 小时那个点，这里写明，不靠巧合。
 - 迁移前后，同一批发布的 `stats.works` 输出一致（有测试钉着）。
@@ -134,6 +135,7 @@ CREATE INDEX IF NOT EXISTS idx_post_snapshot ON post_snapshot(post_id, captured_
 ### 3.4 什么时候判「已删除」
 
 - 只对本轮**完整翻过的时间区间**判：`published_at ≥ 本轮看到的最老一条`。在这个区间里却没出现，才算这轮没看到。
+- 「本轮看到了哪些」：一轮翻页的所有页用同一个 `capturedAt` 写入（或者在最后一页显式传 `seenExternalIds`），core 据此算出这轮没看到的作品。只有最后一页的 `complete` 为真时才判。
 - 被预算截断、被发布让路、超时结束的轮次，一律不计数。
 - 连续 2 个完整轮次都没看到，才写 `gone_at`。
 - 置顶作品：`since` 截止要连续 3 条都早于 `since` 才停，跳过置顶。
@@ -144,7 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_post_snapshot ON post_snapshot(post_id, captured_
 
 ```js
 list({ accountId, since, pageBudget, deadline, shouldYield, signal })
-  → { posts: [{ externalId, url, title, publishedAt, durationS, coverUrl, metrics, source }],
+  → { posts: [{ externalId, url, title, publishedAt, durationS, coverUrl, metrics, source, pinned }],
       pages, complete, oldestSeenAt, stopReason }   // stopReason: since | budget | yield | deadline
 ```
 
@@ -155,6 +157,8 @@ list({ accountId, since, pageBudget, deadline, shouldYield, signal })
 - **不跨天续翻**：每次会话都从第 1 页开始。回填的条数上限，就是一次会话的翻页上限能覆盖到的条数。
 - 有 `list` 的平台，core 不再调它的 `collect`；单条 `collect` 只留给还没有 `list` 的平台。
 - core 新增 `recordListPage(accountId, posts, meta)`：写 `post`、`post_snapshot`，挂发布，更新 `last_checked_at`。归 ACC-data-01。
+  - `meta` 每页都带这一轮共用的 `capturedAt`；最后一页还带 `complete`、`oldestSeenAt`、`stopReason`（可选 `seenExternalIds`），core 收到最后一页才做 §3.4 的已删除判定。
+  - 列表项的 `pinned` 由适配器标出置顶，core 按 §3.4 跳过。
 
 ### 4.2 浏览器
 
@@ -349,7 +353,7 @@ assurelane-videos 说最能改变决定的是：涨粉、收藏/播放、分享/
 ## 9. 验收口径与拆单
 
 - **[ACC-data-00]** 风控底座（§2.1、§2.2）：`paused_until` 和 `pause_reason`；`pauseAccount`；`claim()` 对所有任务种类都跳过暂停中和出口位置变化的账号；自动恢复；抖音暂停迁过来；TikTok 人工恢复不变；每日账本在领取时强制执行。测试：暂停对 publish、collect、list、check 都生效；出口位置变化时不采集；重试和崩溃都不会突破账本；`is_manual` 的行为不变。
-- **[ACC-data-01]** 数据模型、迁移、读写切换（§3、§4.1 的 `recordListPage` 和 `list` 契约）：新表；迁移带版本、可重跑、失败时退回旧路径；跳过非平台 id；键名映射；全部读点改到新表；基线只算经 Hifabu 发的；「最近采集」在指标没变时也会前进；同一作品指标不变时不新增快照；gone 只在完整区间内判定；置顶跳过。
+- **[ACC-data-01]** 数据模型、迁移、读写切换（§3、§4.1 的 `recordListPage` 和 `list` 契约）：新表；迁移带版本、可重跑、失败时退回旧路径；跳过非平台 id；键名映射；全部读点改到新表；基线只算经 Hifabu 发的；「最近采集」在指标没变时也会前进；同一作品指标不变时不新增快照；gone 只在完整区间内判定（同一轮共用 `capturedAt`，最后一页 `complete` 为真才判）；置顶跳过；库里只存新键名，旧输出读时投影。`list` 契约同时写进 `docs/adapter-contract.md`。范围包括 `notify`、`contract`、`events`、`handlers`、数据页（只加迁移失败那一句）和 `scripts/demo-seed.mjs`。
 - **[ACC-data-02]** 排程（§1、§4.4、§4.5、§7 登录过期）：轻翻和深翻；时间段按平台时区，睡醒后不补跑；加密点只往后合并，24 小时点不早于 24h−1min；全机同一时间只翻一个账号；`shouldYield` 让发布；10 分钟总时限；失败后照样排下一次；list 成功即算登录检查；`collect.now` 只翻第 1 页、间隔 30 分钟、立刻执行；飞书卡片重抓照常刷新；`collect.status` 和 `stats.posts`；采集遇到 `auth` 时把账号标成过期并发提醒。测试用注入时钟和假适配器。
 - **[ACC-data-03]** YouTube 和 B 站的 `list`（§4.3）。用录好的响应做 fixture。
 - **[ACC-data-04]** TikTok 网页和小红书的 `list`，加上浏览器不抢焦点、不关登录窗口（§4.2、§4.3）。小红书改用拦截，不自己签名；按 noteId 匹配；英文键名；风控页识别。用 fixture 页面测试。
@@ -389,6 +393,8 @@ assurelane-videos 说最能改变决定的是：涨粉、收藏/播放、分享/
 9. 读快照的地方：`store.mjs:1486-1518,1642-1650`、`overview.mjs:122`、`notify.mjs:725,728,755,759`、`baseline.mjs:50-61`。
 
 ## 附录 B：改动记录
+
+12-05 补（#853 实现时协调器裁定）：§3.1 只存新键名、旧输出读时投影；§3.4、§4.1 同一轮共用 `capturedAt`，最后一页带 `complete`、`oldestSeenAt`、`stopReason`，列表项带 `pinned`；ACC-data-01 范围写全。
 
 12-05 补（#852 实现时协调器裁定）：§2.1 旧抖音暂停迁移时，来源不明的 `is_manual` 保留手动；§2.2 适配器先扣账本再翻页；§4.3 B 站 -412、-352、HTTP 412、429 都算风控。
 

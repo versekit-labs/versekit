@@ -1033,7 +1033,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 - [ACC-datadoc-01] 文档单（设计 §9 顺序第 1 条）：BLUEPRINT §2.8 和实体表、ARCHITECTURE §9.1、`docs/adapter-contract.md`（`list`、`detail`、`comments` 契约）、隐私政策（§5.4）按本设计同步，与设计文件一致；过 `npm run design:check`。
 - [ACC-data-00] 风控底座（§2.1、§2.2）：`paused_until` 和 `pause_reason`；`pauseAccount`；`claim()` 对所有任务种类都跳过暂停中和出口位置变化的账号；自动恢复；抖音暂停迁过来；TikTok 人工恢复不变；每日账本在领取时强制执行。测试：暂停对 publish、collect、list、check 都生效；出口位置变化时不采集；重试和崩溃都不会突破账本；`is_manual` 的行为不变。
-- [ACC-data-01] 数据模型、迁移、读写切换（§3、§4.1 的 `recordListPage` 和 `list` 契约）：新表；迁移带版本、可重跑、失败时退回旧路径；跳过非平台 id；键名映射；全部读点改到新表；基线只算经 Hifabu 发的；「最近采集」在指标没变时也会前进；同一作品指标不变时不新增快照；gone 只在完整区间内判定；置顶跳过。
+- [ACC-data-01] 数据模型、迁移、读写切换（§3、§4.1 的 `recordListPage` 和 `list` 契约）：新表；迁移带版本、可重跑、失败时退回旧路径；跳过非平台 id；键名映射；全部读点改到新表；基线只算经 Hifabu 发的；「最近采集」在指标没变时也会前进；同一作品指标不变时不新增快照；gone 只在完整区间内判定（同一轮共用 `capturedAt`，最后一页 `complete` 为真才判）；置顶跳过；库里只存新键名，旧输出读时投影。`list` 契约同时写进 `docs/adapter-contract.md`。范围包括 `notify`、`contract`、`events`、`handlers`、数据页（只加迁移失败那一句）和 `scripts/demo-seed.mjs`。
 - [ACC-data-02] 排程（§1、§4.4、§4.5、§7 登录过期）：轻翻和深翻；时间段按平台时区，睡醒后不补跑；加密点只往后合并，24 小时点不早于 24h−1min；全机同一时间只翻一个账号；`shouldYield` 让发布；10 分钟总时限；失败后照样排下一次；list 成功即算登录检查；`collect.now` 只翻第 1 页、间隔 30 分钟、立刻执行；飞书卡片重抓照常刷新；`collect.status` 和 `stats.posts`；采集遇到 `auth` 时把账号标成过期并发提醒。测试用注入时钟和假适配器。
 - [ACC-data-03] YouTube 和 B 站的 `list`（§4.3）。用录好的响应做 fixture。
 - [ACC-data-04] TikTok 网页和小红书的 `list`，加上浏览器不抢焦点、不关登录窗口（§4.2、§4.3）。小红书改用拦截，不自己签名；按 noteId 匹配；英文键名；风控页识别。用 fixture 页面测试。
