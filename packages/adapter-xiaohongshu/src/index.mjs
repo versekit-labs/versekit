@@ -784,7 +784,7 @@ export default {
   capabilities: {
     cover: { slots: BUILTIN_COVER_SLOTS.xiaohongshu },
     publish: "web",
-    collect: "web",
+    collect: "none",
     verifyPublish: true,
     draft: false,
     visibility: [],

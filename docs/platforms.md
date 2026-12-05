@@ -40,7 +40,7 @@
 | **成熟度** | 🟢 高（已在工厂跑通） | 🟢 高（已在工厂跑通） | 🟡 中（待建，social-auto-upload 有成熟参考） | 🟢 中高（已在工厂跑通，单账号） | 🟢 高（已在工厂跑通，151 行，含封面/AI 标签/可见性） |
 | **凭证** | OAuth refresh token | cookie（`bili_ticket` 等） | cookie（扫码） | cookie（扫码） | Chrome profile（扫码登录 @assurelane6） |
 | **草稿箱可用** | 否（直接发） | 是（`--draft`） | 是（存草稿） | 是（存草稿） | — （可见性当草稿用） |
-| **指标采集** | Analytics API | 公开接口 | 创作者中心接口 | 创作服务平台接口 | 未接（工厂 `stats: null`） |
+| **指标采集** | Analytics API | 公开接口 | 创作者中心接口 | 采集暂停，见 [ACCOUNT-DATA 设计](design/ACCOUNT-DATA-2026-12-05.md) | 未接（工厂 `stats: null`） |
 | **预期降级率** | <2% | 5–8% | 8–15% | **10–20%** | 5–10% |
 | **波次** | Wave 1 | Wave 1 | Wave 2 | Wave 1 | Wave 1 |
 

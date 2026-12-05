@@ -1799,21 +1799,25 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     "collect.now": ({ publishId = null, platform = null }) => {
+      const disabled = adapters.filter((adapter) => adapter.collect === "none").map((adapter) => adapter.platform);
+      if (!publishId && disabled.includes(platform)) return { queued: 0, targets: [] };
+
       const conn = open();
+      // 能采集的平台优先占用批次上限。只有已停采平台有已发布作品时，返回空批次。
       const rows = publishId
         ? [conn.prepare("SELECT p.id, p.account_id, a.platform, p.state FROM publish p JOIN account a ON a.id=p.account_id WHERE p.id=?").get(publishId)]
         : conn
             .prepare(
               `SELECT p.id, p.account_id, a.platform, p.state FROM publish p JOIN account a ON a.id=p.account_id
                 WHERE (? IS NULL OR a.platform = ?) AND p.state IN ('published','published_limited')
-                ORDER BY p.updated_at DESC LIMIT 200`,
+                ORDER BY a.platform IN (SELECT value FROM json_each(?)), p.updated_at DESC LIMIT 200`,
             )
-            .all(platform, platform);
+            .all(platform, platform, JSON.stringify(disabled));
 
       const target = rows.filter(Boolean);
       if (!target.length) fail(publishId ? `没有这条发布：${publishId}` : "没有已发布的作品可以采集");
 
-      const targets = target.map((r) => {
+      const targets = target.filter((r) => !disabled.includes(r.platform)).map((r) => {
         if (!["published", "published_limited"].includes(r.state)) fail(`${store.publishStateMessage(r)}，没有指标可采`);
         return { publishId: r.id, runId: queueCollect(r.id, r.account_id) };
       });

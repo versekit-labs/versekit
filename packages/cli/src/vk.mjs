@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import { paths, migrate, open, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups } from "../../core/src/index.mjs";
+import { paths, migrate, open, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
@@ -984,6 +984,7 @@ async function cmdServe() {
   }
 
   retireBilibiliCaptionFollowups();
+  cancelQueuedXiaohongshuCollections();
   const offline = has("--offline");
   if (offline) {
     // 环回测试服务也不能把请求重定向到外网。
