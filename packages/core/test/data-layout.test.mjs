@@ -6,6 +6,8 @@ import vm from "node:vm";
 
 const readWeb = (file) => readFileSync(new URL(`../../web/public/${file}`, import.meta.url), "utf8");
 const DAY = 864e5;
+// new1 / new2 各取 Date.now() 会跨毫秒、排序翻转；固定先后。
+const NOW = Date.now();
 
 function row(id, platform, play, multiple, extra = {}) {
   const verdict = multiple == null ? null : multiple >= 2 ? "better" : multiple <= 0.5 ? "worse" : "normal";
@@ -59,8 +61,8 @@ const ROWS = [
   row("good", "tiktok", 400, 4, { publishedAt: Date.now() - 3 * DAY }),
   row("mid", "bilibili", 100, 1),
   row("poor", "xiaohongshu", 30, 0.3, { publishedAt: Date.now() - 4 * DAY }),
-  row("new1", "youtube", 12, null),
-  row("new2", "bilibili", 15, null),
+  row("new1", "youtube", 12, null, { publishedAt: NOW - 2 * DAY }),
+  row("new2", "bilibili", 15, null, { publishedAt: NOW - 2 * DAY - 60_000 }),
   row("old", "tiktok", 900, 9, { publishedAt: Date.now() - 40 * DAY }),
 ];
 
