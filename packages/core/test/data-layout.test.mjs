@@ -21,7 +21,7 @@ function row(id, platform, play, multiple, extra = {}) {
   };
 }
 
-async function render(rows, accounts = []) {
+async function render(rows, accounts = [], { posts = [], status = [], timers = null, migrationWarning } = {}) {
   let click;
   const main = { innerHTML: "", addEventListener: (type, fn) => { if (type === "click") click = fn; }, querySelectorAll: () => [], querySelector: () => null };
   const other = () => ({ innerHTML: "", textContent: "", hidden: false, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
@@ -30,15 +30,17 @@ async function render(rows, accounts = []) {
     document: { readyState: "loading", title: "", getElementById: (id) => (id === "main" ? main : other()), addEventListener() {}, querySelectorAll: () => [], querySelector: () => null, documentElement: {} },
     location: { pathname: "/data", search: "", hash: "", replace() {} },
     history: { replaceState() {} },
-    URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    URL, URLSearchParams, console, setTimeout: timers ? (fn) => timers.push(fn) : setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
     MutationObserver: class { observe() {} },
     CSS: { escape: (x) => x },
     async fetch(path) {
       const key = String(path).split("?")[0];
       const body = key === "/api/stats/works" ? { rows }
+        : key === "/api/stats/posts" ? { rows: posts, migrationWarning }
+        : key === "/api/collect/status" ? { accounts: status }
         : key === "/api/bootstrap" ? { current: { id: "g1", name: "演示组" }, groups: [{ id: "g1", name: "演示组" }], accounts }
           : { works: [] };
-      return { ok: true, status: 200, json: async () => body };
+      return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
     },
   });
   for (const js of ["api.js", "shell.js", "panel.js"]) vm.runInContext(readWeb(js), sandbox);
@@ -93,25 +95,25 @@ test("ACC-layout-13 口径说明只在「和平时比」的提示里出现一次
 
 test("ACC-layout-13 每一条默认只列能比的，其余折成一行并能展开收起", async () => {
   const page = await render(ROWS);
-  assert.deepEqual(titles(list(page.html)), ["标题 good", "标题 mid", "标题 poor"]);
+  assert.deepEqual(titles(list(page.html)), ["标题 old", "标题 good", "标题 mid", "标题 poor"]);
   assert.match(page.html, /aria-expanded="false"><span>另有 2 条还不够比<\/span><span>展开/);
   page.click({ more: "" });
-  assert.deepEqual(titles(list(page.html)), ["标题 good", "标题 mid", "标题 poor", "标题 new1", "标题 new2"]);
+  assert.deepEqual(titles(list(page.html)), ["标题 old", "标题 good", "标题 mid", "标题 poor", "标题 new1", "标题 new2"]);
   assert.match(page.html, /aria-expanded="true"/);
   page.click({ more: "" });
-  assert.equal(titles(list(page.html)).length, 3);
+  assert.equal(titles(list(page.html)).length, 4);
 });
 
 test("ACC-layout-13 平台筛选、排序和时间范围照旧可用", async () => {
   const page = await render(ROWS);
   page.click({ s: "t" });
-  assert.deepEqual(titles(list(page.html)), ["标题 mid", "标题 good", "标题 poor"]);
+  assert.deepEqual(titles(list(page.html)), ["标题 mid", "标题 good", "标题 poor", "标题 old"]);
   page.click({ pf: "bilibili" });
   assert.deepEqual(titles(list(page.html)), ["标题 mid"]);
   assert.match(page.html, /另有 1 条还不够比/);
   assert.match(cards(page.html), /标题 good/, "筛选只管「每一条」");
   page.click({ d: "7" });
-  assert.match(page.html, /data-pf="all" aria-pressed="true"/);
+  assert.match(page.html, /data-pf="bilibili" aria-pressed="true"/, "时间范围只管和平时比的部分，列表固定 90 天");
 });
 
 test("ACC-layout-13 能比的不足两条时不硬凑；平时是 0 时不说成发得不够", async () => {
@@ -146,7 +148,7 @@ test("ACC-datafix-01 三条发布满 24 小时却都没采到数据，显示可�
   assert.match(html, /发布满 24 小时的 3 条/);
   assert.doesNotMatch(html, /还没有发布满 24 小时的内容|还不够比|被平台限制/);
   assert.match(list(html), /<details class="d-missing"><summary class="d-fold"><span>3 条发了但没采到数据<\/span>/);
-  assert.deepEqual(titles(list(html)), ["标题 miss-bili", "标题 miss-yt", "标题 miss-tt"]);
+  assert.deepEqual(titles(list(html)), ["标题 miss-tt", "标题 miss-bili", "标题 miss-yt"], "折起来的按时间排");
   assert.match(html, /href="\/work\?id=w_miss-bili&cut=c_miss-bili"/);
   assert.match(html, /B站要重新登录<\/span><a class="link" href="system\.html#tab=accounts&account=bili%2Freal">去登录<\/a>/);
   assert.equal((html.match(/>去登录</g) ?? []).length, 1);
@@ -169,10 +171,10 @@ test("ACC-datafix-01 缺少 24 小时播放和没有快照分别显示，播放�
   assert.doesNotMatch(list(page.html), /标题 partial|标题 missing/);
   page.click({ d: "7" });
   assert.match(page.html, /发布满 24 小时的 3 条/);
-  assert.doesNotMatch(page.html, /标题 last-week/);
+  assert.match(list(page.html), /标题 last-week/, "列表不随时间范围变");
 });
 
-test("ACC-datafix-01 空状态只在时间范围内没有发满 24 小时的条目时显示", async () => {
+test("ACC-datafix-01 对比部分的空状态只看时间范围内有没有发满 24 小时的条目", async () => {
   const { html } = await render([
     row("unpublished", "bilibili", null, null, { publishedAt: null }),
     row("recent", "tiktok", 1, null, { publishedAt: Date.now() - DAY + 60_000 }),
@@ -180,5 +182,75 @@ test("ACC-datafix-01 空状态只在时间范围内没有发满 24 小时的条�
   ]);
   assert.match(html, /发布满 24 小时的 0 条/);
   assert.match(html, /这段时间还没有发布满 24 小时的内容/);
-  assert.doesNotMatch(html, /条发了但没采到数据/);
+  assert.match(list(html), /标题 recent[\s\S]*发布不到 24 小时[\s\S]*1 条发了但没采到数据[\s\S]*标题 out-of-range/);
+  assert.doesNotMatch(html, /标题 unpublished/);
+});
+
+function post(id, platform, daysAgo, play, extra = {}) {
+  return {
+    id: `post_${id}`, accountId: `a_${platform}`, platform, externalId: id, url: `https://example.com/v/${id}`, title: `平台 ${id}`,
+    publishedAt: Date.now() - daysAgo * DAY, publishId: null, goneAt: null,
+    latest: play == null ? null : { capturedAt: Date.now(), metrics: { play } }, ...extra,
+  };
+}
+
+test("ACC-data-08 列表是账号组最近 90 天的全部作品：经 Hifabu 发的进作品页，其余标明并开平台链接", async () => {
+  const page = await render([row("good", "tiktok", 400, 4)], [], { posts: [
+    post("good-post", "tiktok", 2, 500, { publishId: "good" }),
+    post("outside", "bilibili", 60, 1234),
+    post("no-url", "bilibili", 61, null, { url: null }),
+    post("bad-url", "youtube", 62, 1, { url: "javascript:alert(1)", title: "<img src=x>", coverUrl: "https://cdn.example.com/c.jpg" }),
+    post("ancient", "youtube", 91, 1),
+  ] });
+  const l = list(page.html);
+  assert.match(l, /最近 90 天的全部作品 <span class="sub">4 条/);
+  assert.equal((l.match(/标题 good/g) ?? []).length, 1, "同一条不重复列");
+  assert.match(l, /href="\/work\?id=w_good&cut=c_good"/);
+  assert.match(l, /<a class="d-item" href="https:\/\/example\.com\/v\/outside" target="_blank" rel="noopener noreferrer">[\s\S]*平台 outside[\s\S]*1,234<small>累计播放<\/small>[\s\S]*不是从 Hifabu 发的/);
+  assert.match(l, /<div class="d-item">(?:(?!<\/div>)[\s\S])*平台 no-url[\s\S]*没有播放数据/);
+  assert.doesNotMatch(page.html, /javascript:|<img src=x>|cdn\.example\.com|平台 ancient/);
+  assert.equal((l.match(/不是从 Hifabu 发的/g) ?? []).length, 3);
+  page.click({ pf: "bilibili" });
+  assert.deepEqual(titles(list(page.html)), ["平台 outside", "平台 no-url"]);
+});
+
+test("ACC-data-08 一条经 Hifabu 发的都没有时，列表照样出来", async () => {
+  const { html } = await render([], [], { posts: [post("only", "youtube", 40, 7)] });
+  assert.match(html, /还没有发布满 24 小时的内容/);
+  assert.match(list(html), /平台 only/);
+});
+
+test("ACC-data-08 回填、暂停、登录过期在顶部说清楚；没事就不显示", async () => {
+  const at = Date.now() - 3 * DAY;
+  const status = [
+    { accountId: "a1", platform: "bilibili", state: "ok", backfill: { state: "running", posts: 120 }, pausedUntil: null },
+    { accountId: "a2", platform: "xiaohongshu", state: "ok", backfill: null, pausedUntil: Date.now() + DAY, pauseReason: "出现了验证码" },
+    { accountId: "a3", platform: "youtube", state: "expired", lastCollectedAt: at, backfill: { state: "queued", posts: 3 }, pausedUntil: null },
+    { accountId: "a4", platform: "tiktok", state: "ok", backfill: { state: "done", posts: 9 }, pausedUntil: Number.MAX_SAFE_INTEGER, pauseReason: "账号被限制" },
+  ];
+  const { html } = await render([], [], { status, timers: [] });
+  assert.match(html, /正在取 B站 过去 90 天的作品，已取 120 条/);
+  assert.match(html, /小红书 暂停到 明天 \d\d:\d\d：出现了验证码/);
+  assert.match(html, /YouTube 登录过期，数据停在 [^<]+<\/span><a class="link" href="system\.html#tab=accounts&account=a3">去登录/);
+  assert.match(html, /TikTok 暂停中，要手动恢复：账号被限制/);
+  assert.equal((html.match(/data-note=/g) ?? []).length, 4);
+  assert.doesNotMatch((await render(ROWS)).html, /data-note=/);
+});
+
+test("ACC-data-08 回填取完后页面自己重读，提示消失", async () => {
+  const timers = [];
+  const status = [{ accountId: "a1", platform: "bilibili", state: "ok", backfill: { state: "running", posts: 1 }, pausedUntil: null }];
+  const page = await render([], [], { status, timers });
+  assert.match(page.html, /正在取 B站/);
+  assert.equal(timers.length, 1);
+  status[0].backfill = { state: "done", posts: 2 };
+  await timers.shift()();
+  assert.doesNotMatch(page.html, /正在取/);
+  assert.equal(timers.length, 0, "取完就不再轮询");
+});
+
+test("ACC-data-08 数据升级没完成时只加原有那一句，经 Hifabu 发的照常列出", async () => {
+  const { html } = await render([row("good", "tiktok", 400, 4)], [], { migrationWarning: "数据升级没完成，已记录" });
+  assert.match(html, /<p class="sub" role="status">数据升级没完成，已记录<\/p>/);
+  assert.match(list(html), /标题 good/);
 });

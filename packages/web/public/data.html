@@ -42,7 +42,12 @@
 .d-item a.t{color:inherit;text-decoration:none}
 .d-item a.t:hover b{text-decoration:underline}
 .d-status{grid-column:4/-1;grid-row:1;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:0 8px}
+.d-notes{display:grid;gap:8px;margin-bottom:14px}
+.app .d-notes .note{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0 12px;overflow-wrap:anywhere}
+.d-ext{grid-column:5/-1;grid-row:1;text-align:right;font-size:12px;color:var(--ink2)}
+.app div.d-item:has(.d-ext):hover{background:none}
 @media (max-width:860px){
+  .d-ext{grid-column:3/-1;grid-row:3;text-align:left}
   .d-top{grid-template-columns:minmax(0,1fr)}
   .d-pf{grid-template-columns:96px minmax(0,1fr) 40px;gap:10px;padding:0 12px}
   .app .d-item{grid-template-columns:56px 20px minmax(0,1fr) auto;grid-template-areas:"th t t t" "th pf num x";row-gap:4px;column-gap:10px;padding:12px}
@@ -70,7 +75,7 @@
   const main = document.getElementById("main");
   const state = { covers: new Map() };
   const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls } = window.VKPanel(state);
-  const view = { days: 30, pf: "all", sort: "x", more: false, rows: [] };
+  const view = { days: 30, pf: "all", sort: "x", more: false, rows: [], posts: [], accounts: [] };
   const DAY = 864e5;
 
   // 点的位置：0.25 倍 … 4 倍，对数刻度，平时在正中。倍数本身是内核算好的，这里只换成位置。
@@ -81,9 +86,11 @@
   const workHref = (r) => `/work?id=${encodeURIComponent(r.workId)}${r.cutId ? "&cut=" + encodeURIComponent(r.cutId) : ""}`;
 
   async function load() {
-    const data = await VK.stats();
+    const [data, posts, collect] = await Promise.all([VK.stats(), VK.statsPosts(), VK.collectStatus()]);
     view.rows = data.rows ?? [];
-    view.migrationWarning = data.migrationWarning;
+    view.posts = posts.rows ?? [];
+    view.accounts = collect.accounts ?? [];
+    view.migrationWarning = data.migrationWarning ?? posts.migrationWarning;
     try {
       state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
     } catch {
@@ -91,19 +98,74 @@
     }
   }
 
+  // 最近 90 天的全部作品。经 Hifabu 发的按 publishId 对上 stats.works（倍数、作品链接都在那边）；
+  // 还没有作品记录的平台稿（比如拿不到平台 id 的）照样列出来。
+  function entries(now) {
+    const since = now - 90 * DAY;
+    const mine = new Map(view.rows.map((r) => [r.publishId, r]));
+    const seen = new Set();
+    const list = [];
+    for (const post of view.posts) {
+      const r = post.publishId ? mine.get(post.publishId) : null;
+      if (r) seen.add(r.publishId);
+      list.push({ post, r, platform: post.platform, at: r?.publishedAt ?? post.publishedAt });
+    }
+    for (const r of view.rows) {
+      if (!seen.has(r.publishId)) list.push({ post: null, r, platform: r.platform, at: r.publishedAt });
+    }
+    return list.filter((e) => e.at != null && e.at >= since && e.at <= now);
+  }
+
+  // 账号状况：没事就什么都不显示。
+  function notes() {
+    const known = VK.snapshot()?.accounts ?? [];
+    const label = (a) => {
+      const twin = view.accounts.filter((o) => o.platform === a.platform).length > 1;
+      const info = known.find((k) => k.id === a.accountId);
+      return pfName(a.platform) + (twin && info ? ` ${info.display_name || info.handle}` : "");
+    };
+    const note = (kind, a, text, link = "", cls = "") =>
+      `<div class="note${cls}" role="status" data-note="${kind}"><span>${esc(label(a))} ${esc(text)}</span>${link}</div>`;
+    const toAccount = (a, text) => `<a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(a.accountId)}">${text}</a>`;
+    const out = [];
+    for (const a of view.accounts) {
+      if (a.state === "expired") {
+        out.push(note("expired", a, a.lastCollectedAt ? `登录过期，数据停在 ${when(a.lastCollectedAt).text}` : "登录过期，还没取到过数据", toAccount(a, "去登录"), " bad"));
+      }
+      if (a.pausedUntil) {
+        // 要人手动恢复的暂停没有到点时间（内核用最大整数表示）。
+        const manual = a.pausedUntil >= Number.MAX_SAFE_INTEGER;
+        out.push(note("paused", a, `${manual ? "暂停中，要手动恢复" : `暂停到 ${when(a.pausedUntil).text}`}：${a.pauseReason ?? ""}`, manual ? toAccount(a, "查看账号") : ""));
+      }
+    }
+    for (const a of view.accounts) {
+      if (a.backfill?.state !== "running") continue;
+      out.push(`<div class="note" role="status" data-note="backfill"><span>正在取 ${esc(label(a))} 过去 90 天的作品，已取 ${fmt(a.backfill.posts)} 条</span></div>`);
+    }
+    return out.length ? `<div class="d-notes">${out.join("")}</div>` : "";
+  }
+
   function draw() {
     const now = Date.now();
     const since = now - view.days * DAY;
     const all = view.rows.filter((r) => r.publishedAt != null && r.publishedAt >= since && r.publishedAt <= now - DAY);
     const measured = all.filter((r) => play(r) != null);
-    const pfs = [...new Set(all.map((r) => r.platform))];
+    const posted = entries(now);
+    const pfs = [...new Set(posted.map((e) => e.platform))];
     if (view.pf !== "all" && !pfs.includes(view.pf)) view.pf = "all";
     const byX = (a, b) => (mult(b) ?? -Infinity) - (mult(a) ?? -Infinity);
-    const byT = (a, b) => b.publishedAt - a.publishedAt;
+    const multOf = (e) => (e.r && e.at <= now - DAY ? mult(e.r) : null);
+    const entryByT = (a, b) => b.at - a.at;
+    // 按倍数：能比的在前；比不了的（含不是从 Hifabu 发的）按时间接在后面。
+    const entryByX = (a, b) => {
+      const x = multOf(a), y = multOf(b);
+      if (x == null || y == null) return x == null && y == null ? entryByT(a, b) : x == null ? 1 : -1;
+      return y - x;
+    };
     const ranked = measured.filter((r) => mult(r) != null).sort(byX);
 
     // 成片名只在认不出来时注明：同一个作品在同一个平台发了不止一支。
-    const version = (r) => r.cutTitle && all.some((o) => o.workId === r.workId && o.platform === r.platform && o.cutId !== r.cutId)
+    const version = (r) => r.cutTitle && posted.some(({ r: o }) => o && o.workId === r.workId && o.platform === r.platform && o.cutId !== r.cutId)
       ? ` <span class="sub">${esc(r.cutTitle)}</span>` : "";
 
     const card = (kind, r, none) => r
@@ -129,35 +191,54 @@
         `<span class="n">${rs.length} 条</span></div>`;
     }).join("");
 
-    const itemTitle = (r) => `<b class="d-clip">${esc(r.title)}</b><span class="sub">${esc(when(r.publishedAt).day)}${version(r)}</span>`;
-    const item = (r) => {
+    const itemTitle = (r, gone = false) => `<b class="d-clip">${esc(r.title || "（没有标题）")}</b><span class="sub">${esc(when(r.publishedAt).day)}${version(r)}${gone ? " · 平台上已找不到" : ""}</span>`;
+    // 累计播放和 24 小时播放是两种数，行里写明是哪一种。
+    const total = (post) => {
+      const n = post?.latest?.metrics?.play;
+      return n == null ? '<span class="d-num"><small>没有播放数据</small></span>' : `<span class="d-num">${fmt(n)}<small>累计播放</small></span>`;
+    };
+    const item = (e) => {
+      const r = { ...e.r, publishedAt: e.at };
       const q = mult(r);
       const plays = play(r);
       const head = `<a class="d-item" href="${workHref(r)}">${cover(state.covers.get(r.workId), 56, 32)}` +
-        `<span class="t">${itemTitle(r)}</span>${pfBadge(r.platform)}`;
+        `<span class="t">${itemTitle(r, e.post?.goneAt)}</span>${pfBadge(r.platform)}`;
+      if (e.at > now - DAY) return head + total(e.post) + '<span class="d-ext">发布不到 24 小时</span></a>';
       if (plays == null) return head + '<span class="d-status sub">缺少 24 小时播放数据</span></a>';
       return head +
         `<span class="d-num">${fmt(plays)}${q == null ? "" : `<small>平时 ${fmt(r.baseline.baselineMedian)}</small>`}</span>` +
         (q == null ? "" : `<span class="typ ${ratioCls(q)}" role="img" aria-label="${ratioText(q)}，${esc(r.baseline.verdictLabel ?? "")}"><i style="width:${Math.min(100, q * 25)}%"></i><u></u></span>`) +
         `<span class="x ${ratioCls(q)}"${q == null ? ` title="${esc(r.baseline.reason ?? "还没法比")}"` : ""}>${ratioText(q)}</span></a>`;
     };
+    // 平台上的作品：封面用占位图（页面不向平台发请求），点开是平台链接。
+    const postItem = (e) => {
+      const url = /^https?:\/\//i.test(e.post.url ?? "") ? e.post.url : null;
+      const body = `${cover(null, 56, 32)}<span class="t">${itemTitle(e.post, e.post.goneAt)}</span>${pfBadge(e.platform)}${total(e.post)}` +
+        // 挂着发布记录的，就算这次没读到那条记录，也不能说成不是从 Hifabu 发的。
+        (e.post.publishId ? "" : '<span class="d-ext">不是从 Hifabu 发的</span>');
+      return url ? `<a class="d-item" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${body}</a>` : `<div class="d-item">${body}</div>`;
+    };
+    const row = (e) => (e.r ? item(e) : postItem(e));
     const accounts = VK.snapshot()?.accounts ?? [];
-    const missingItem = (r) => {
+    const missingItem = (e) => {
+      const r = { ...e.r, publishedAt: e.at };
       // stats.works 对外用平台与 handle 标识账号。
       const account = accounts.find((a) => a.platform === r.platform && a.handle === r.handle);
       const action = account?.state === "expired" ? "去登录" : account?.state === "banned" ? "查看账号" : null;
       const reason = action ? `<span class="d-status sub"><span>${esc(pfName(r.platform))}${esc(VK.loginState(account).label)}</span>` +
         `<a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(account.id)}">${action}</a></span>` : "";
       return `<div class="d-item">${cover(state.covers.get(r.workId), 56, 32)}` +
-        `<a class="t" href="${workHref(r)}">${itemTitle(r)}</a>${pfBadge(r.platform)}${reason}</div>`;
+        `<a class="t" href="${workHref(r)}">${itemTitle(r, e.post?.goneAt)}</a>${pfBadge(r.platform)}${reason}</div>`;
     };
-    const shown = all.filter((r) => view.pf === "all" || r.platform === view.pf).sort(view.sort === "x" ? byX : byT);
-    const compared = shown.filter((r) => mult(r) != null);
-    const rest = shown.filter((r) => mult(r) == null && !hasNoData(r));
-    const missing = shown.filter(hasNoData);
+    const shown = posted.filter((e) => view.pf === "all" || e.platform === view.pf).sort(view.sort === "x" ? entryByX : entryByT);
+    // 经 Hifabu 发、满 24 小时却比不了或没采到的才折起来；其余都直接列。
+    const settled = (e) => e.r && e.at <= now - DAY;
+    const missing = shown.filter((e) => settled(e) && hasNoData(e.r));
+    const rest = shown.filter((e) => settled(e) && !hasNoData(e.r) && mult(e.r) == null);
+    const listed = shown.filter((e) => !missing.includes(e) && !rest.includes(e));
     const fold = rest.length
       ? `<button type="button" class="d-fold" data-more aria-expanded="${view.more}"><span>另有 ${rest.length} 条还不够比</span><span>${view.more ? "收起" : "展开"}</span></button>` +
-        (view.more ? rest.map(item).join("") : "")
+        (view.more ? rest.map(row).join("") : "")
       : "";
     const missingOpen = main.querySelector(".d-missing")?.open;
     const missingFold = missing.length ? `<details class="d-missing"${missingOpen ? " open" : ""}>` +
@@ -170,20 +251,37 @@
       `<div class="hd"><h1>数据</h1><span class="sub">发布满 24 小时的 ${all.length} 条</span>` +
       `<span class="r">${seg("d", [[7, "最近 7 天"], [30, "最近 30 天"]], view.days, "时间范围")}</span></div>` +
       (view.migrationWarning ? `<p class="sub" role="status">${esc(view.migrationWarning)}</p>` : "") +
+      notes() +
       (all.length ? `
       <div class="d-top">${card("最好的一条", ranked[0], none)}${card("最差的一条", ranked.length > 1 ? ranked[ranked.length - 1] : null, none)}</div>
       ${plot ? `<div class="d-sec"><h2>各平台</h2><details class="d-tip"><summary>和平时比 ⓘ</summary><p>平时 = 这个账号最近 20 条在发布 24 小时的播放中位数。2 倍以上算好，一半以下算差。每个平台只和自己比。</p></details></div>
       <div class="panel">${plot}<div class="d-pf scale" aria-hidden="true"><div class="axis"><span style="left:0">0.25 倍</span><span style="left:50%">平时</span><span style="left:100%">4 倍</span></div></div></div>` : ""}
-      <div class="dbar"><h2>每一条</h2>${seg("pf", [["all", "全部"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}${seg("s", [["x", "按倍数"], ["t", "按时间"]], view.sort, "排序")}</div>
-      <div class="panel">${compared.map(item).join("")}${fold}${missingFold}</div>`
-      : '<div class="panel empty">这段时间还没有发布满 24 小时的内容。发布满 24 小时后，每条和平时的对比会出现在这里。</div>');
+`
+      : '<div class="panel empty">这段时间还没有发布满 24 小时的内容。发布满 24 小时后，每条和平时的对比会出现在这里。</div>') +
+      (posted.length ? `
+      <div class="dbar"><h2>最近 90 天的全部作品 <span class="sub">${posted.length} 条</span></h2>${seg("pf", [["all", "全部"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}${seg("s", [["x", "按倍数"], ["t", "按时间"]], view.sort, "排序")}</div>
+      <div class="panel">${listed.map(row).join("")}${fold}${missingFold}</div>` : "");
+  }
+
+  // 有账号正在回填时隔一会儿重读，取完那句提示自己消失。
+  const backfilling = () => view.accounts.some((a) => a.backfill?.state === "running");
+  const snapshotOf = () => JSON.stringify([view.rows, view.posts, view.accounts, view.migrationWarning]);
+  function follow() {
+    if (!backfilling()) return;
+    setTimeout(async () => {
+      const before = snapshotOf();
+      let lost = false;
+      await window.VKShell.retryRead(load, (waitingLong) => { lost = true; window.VKShell.showReconnect(main, "数据", waitingLong); });
+      if (lost || snapshotOf() !== before) draw();
+      follow();
+    }, 15000);
   }
 
   main.addEventListener("click", (e) => {
     const b = e.target.closest("[data-d],[data-pf],[data-s],[data-more]");
     if (!b) return;
     const d = b.dataset;
-    if (d.d) { view.days = Number(d.d); view.pf = "all"; }
+    if (d.d) view.days = Number(d.d);
     else if (d.pf) view.pf = d.pf;
     else if (d.s) view.sort = d.s;
     else view.more = !view.more;
@@ -195,6 +293,7 @@
     await load();
   }, (waitingLong) => window.VKShell.showReconnect(main, "数据", waitingLong));
   draw();
+  follow();
 })();
 </script>
 </body>

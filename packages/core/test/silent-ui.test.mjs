@@ -1083,6 +1083,9 @@ for (const [page, path, response, rendered] of reconnectCases) {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
     let online = false;
     const routes = { ...systemRoutes().routes };
+    // 数据页还读全部作品和账号状况两条。
+    routes["/api/stats/posts?days=90"] = () => ({ rows: [] });
+    routes["/api/collect/status"] = () => ({ accounts: [] });
     routes[path] = () => online ? response() : reject("服务暂时不可用");
     const ui = await openPage(page, routes, "", { deferReady: true });
     const status = () => ui.element("[data-reconnecting]").textContent;
