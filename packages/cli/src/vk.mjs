@@ -44,6 +44,8 @@ import * as updates from "../../core/src/update.mjs";
 VALUE_FLAGS.add("--url");
 VALUE_FLAGS.add("--when");
 VALUE_FLAGS.add("--followup-kind");
+VALUE_FLAGS.add("--account");
+VALUE_FLAGS.add("--days");
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -2154,8 +2156,26 @@ async function cmdPublish() {
 }
 
 async function cmdCollect() {
+  if (pos[1] === "status") {
+    const data = await send("collect.status", val("--group") ? { group: val("--group") } : {});
+    if (human) {
+      if (!data.accounts.length) console.log("这个账号组还没有账号");
+      for (const account of data.accounts) {
+        const { budget, backfill, pausedUntil, pauseReason, lastCollectedAt } = account;
+        console.log(`${shownAccountById(account)} · ${budget.day} 会话 ${budget.sessions}/${budget.sessionLimit} · 翻页 ${budget.pages}/${budget.pageLimit}`);
+        if (lastCollectedAt) console.log(`  最近采集 ${clock(lastCollectedAt)}`);
+        if (account.state === "expired") console.log("  登录过期，重新登录后继续采集");
+        if (pausedUntil) console.log(`  ${pausedUntil === Number.MAX_SAFE_INTEGER ? "等待手动恢复" : `暂停到 ${clock(pausedUntil)}`} · ${pauseReason}`);
+        if (backfill && ["queued", "running"].includes(backfill.state)) console.log(`  过去 90 天已取 ${backfill.posts} 条作品`);
+      }
+    } else out(data);
+    return data;
+  }
   const data = await send("collect.now", { ...(val("--platform") ? { platform: val("--platform") } : {}), ...(val("--publish") ? { publishId: val("--publish") } : {}) }, { log: (m) => human && console.log(m) });
-  if (human) console.log(`已排 ${data.queued} 个采集任务`);
+  if (human) {
+    if (data.queued || !data.message) console.log(`已排 ${data.queued} 个采集任务`);
+    if (data.message) console.log(data.message);
+  }
   else out(data);
   return data;
 }
@@ -2366,6 +2386,20 @@ async function cmdChannel() {
 
 async function cmdStats() {
   const sub = pos[1];
+  if (sub === "posts") {
+    const days = val("--days") ? Number(val("--days")) : undefined;
+    if (Object.hasOwn(flags, "--days") && (!Number.isSafeInteger(days) || days <= 0)) throw new Error("天数必须是大于零的整数");
+    const data = await send("stats.posts", {
+      ...(val("--group") ? { group: val("--group") } : {}),
+      ...(val("--account") ? { account: val("--account") } : {}),
+      ...(days === undefined ? {} : { days }),
+    });
+    if (human) {
+      if (!data.rows.length) console.log(data.migrationWarning ?? "这段时间还没有采到作品");
+      for (const row of data.rows) console.log(`${row.platform}  ${row.title ?? row.externalId}  ${row.latest ? JSON.stringify(row.latest.metrics) : "暂无指标"}`);
+    } else out(data);
+    return data;
+  }
   if (sub === "series") {
     if (val("--group")) throw new Error("stats series 是按单条发布的，不接受 --group；按组看作品用 hifabu stats works --group");
     const publishId = pos[2] ?? val("--publish");
@@ -2377,7 +2411,7 @@ async function cmdStats() {
     } else out(data);
     return data;
   }
-  if (sub !== "works") throw new Error("用法：hifabu stats works|series …");
+  if (sub !== "works") throw new Error("用法：hifabu stats works|series|posts …");
   const data = await send("stats.works", {
     range: val("--range") ?? "all",
     ...(val("--publish") ? { publishId: val("--publish") } : {}),
@@ -2505,7 +2539,9 @@ function usage() {
       "  hifabu cut edit <cutId> --rev <版本号> [--title ..] [--platforms <JSON>]  改成片内容（通用文案 + 各平台），一次提交",
       "  hifabu approval list | link <publishId> | apply <token> retry|cancel",
       "  hifabu collect [--now] [--platform <p>]",
+      `  ${findCommand("collect.status").cli.usage}`,
       "  hifabu stats works [--range 7d] [--group <组>] | series <publishId>",
+      `  ${findCommand("stats.posts").cli.usage}`,
       "  hifabu publish list [--state failed] [--platform tiktok]",
       "  hifabu schedule list [--group <g>] [--from <日期>] [--to <日期>] | move <workId> --at <时间> [--force] | cancel <workId>",
       "  hifabu platforms | runs [--state failed] [--group <组>] | events [--since <ms>]",
