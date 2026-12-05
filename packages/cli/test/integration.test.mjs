@@ -15,6 +15,8 @@ const { loadAdapters, buildHandlers } = await import("../../core/src/adapters.mj
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { startDaemon } = await import("../../core/src/daemon.mjs");
 const store = await import("../../core/src/store.mjs");
+const { nextCollectBudgetWindow } = store;
+const { sweepAccountLists } = await import("../../core/src/scheduler.mjs");
 
 const db = () => core.open();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -71,7 +73,7 @@ test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + �
   const { id: publishId } = store.createPublish({ workId: work.id, accountId });
   store.approvePublishes({ publishId }); // 人确认后才进队列（#146）
 
-  const { daemon } = await boot();
+  const { daemon, handlers } = await boot();
   try {
     const ok = await drain(daemon.runner, () => store.getPublish(publishId).state === "published");
     assert.ok(ok, `发布没有到 published，当前 ${store.getPublish(publishId).state}`);
@@ -83,9 +85,13 @@ test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + �
     const followups = db().prepare("SELECT kind FROM followup WHERE publish_id=? ORDER BY kind").all(publishId).map((r) => r.kind);
     assert.deepEqual(followups, ["declare_ai_generated"]);
 
-    const collect = db().prepare("SELECT run_after, lane FROM run WHERE target_id=? AND kind='collect'").get(publishId);
-    assert.ok(collect, "发布成功必须自动排采集");
-    assert.equal(collect.lane, accountId);
+    // B站声明了 list：不再给单条发布排 collect，改由账号列表排程翻页。
+    assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='collect'").get().n, 0);
+    // 用明天白天的时刻扫一次：排出来的任务还没到点，这个测试里的 runner 不会去执行它。
+    const tomorrow = nextCollectBudgetWindow("bilibili", Date.now()) + 3600e3;
+    sweepAccountLists({ now: tomorrow, listPlatforms: handlers.listPlatforms });
+    const next = db().prepare("SELECT run_after FROM run WHERE lane=? AND kind='list'").get(accountId);
+    assert.ok(next?.run_after >= tomorrow, "这个账号要有下一次翻列表的计划");
 
     const calls = readFileSync(log, "utf8");
     assert.match(calls, /upload/);
