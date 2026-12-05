@@ -7,6 +7,7 @@
 //   · 待确认：一个长片作品（含一支长片 + 一支短片，各发两个平台）
 //   · 已发布：三条，24 小时播放分别是平时的 4 倍（好）、1 倍（正常）、0.3 倍（差）
 //   · 出问题：一条 failed，带 error_code 与人话
+//   · 账号历史作品：几条不是从 Hifabu 发的；抖音暂停中，YouTube 登录过期
 // 账号全是假的，且 last_checked_at 都写成「刚刚」——哪怕有人误起了不带 --offline 的服务，
 // 调度器也不会马上给它们排体检。
 //
@@ -25,7 +26,8 @@ async function load() {
   const { createCoreHandlers } = await import("../packages/core/src/handlers.mjs");
   const { createPublish } = await import("../packages/core/src/store.mjs");
   const { recordSnapshot } = await import("../packages/core/src/publish-flow.mjs");
-  return { core, createCoreHandlers, createPublish, recordSnapshot };
+  const { recordListPage, pauseAccount } = await import("../packages/core/src/store.mjs");
+  return { core, createCoreHandlers, createPublish, recordSnapshot, recordListPage, pauseAccount };
 }
 
 export async function seedDemoAsync(options = {}) {
@@ -35,12 +37,12 @@ export async function seedDemoAsync(options = {}) {
   return run(await load(), options.now ?? Date.now());
 }
 
-function run({ core, createCoreHandlers, createPublish, recordSnapshot }, now) {
+function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordListPage, pauseAccount }, now) {
   core.ensureDirs();
   core.migrate();
   const db = core.open();
   const handlers = createCoreHandlers({
-    adapters: ["tiktok", "bilibili", "xiaohongshu"].map((platform) => ({ platform })),
+    adapters: ["tiktok", "bilibili", "xiaohongshu", "douyin", "youtube"].map((platform) => ({ platform })),
     log: () => {},
   });
 
@@ -110,6 +112,23 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot }, now) {
     state: "failed",
     error: { code: "demo_failed", message: "演示用的失败：素材转码超时，可以重试" },
   });
+
+  // 4. 账号历史作品（#860）：不是从 Hifabu 发的几条，外加暂停、登录过期两种账号状况。
+  for (const [platform, name] of [["douyin", "@demo_dy"], ["youtube", "@demo_yt"]]) {
+    accounts[platform] = handlers["account.add"]({ platform, name, group: group.name }).id;
+    db.prepare("UPDATE account SET last_checked_at = ?, last_ok_at = ?, state = 'ok' WHERE id = ?").run(now, now, accounts[platform]);
+  }
+  const listed = (platform, capturedAt, posts) =>
+    recordListPage(accounts[platform], posts.map(([externalId, title, daysAgo, play]) => ({
+      externalId, title, url: `https://example.com/demo/${externalId}`, publishedAt: now - daysAgo * DAY,
+      source: "api", status: "ok", metrics: { play },
+    })), { capturedAt });
+  listed("bilibili", now - HOUR, [["demo_post_b1", "演示·直接在 B 站发的开箱", 2, 1830], ["demo_post_b2", "演示·两个月前的问答", 58, 6420]]);
+  listed("tiktok", now - HOUR, [["demo_post_t1", "演示·手机上随手发的花絮", 12, 912]]);
+  listed("douyin", now - DAY, [["demo_post_d1", "演示·抖音上的旧作品", 20, 2745]]);
+  listed("youtube", now - 3 * DAY, [["demo_post_y1", "演示·YouTube 上的旧作品", 35, 388]]);
+  pauseAccount(accounts.douyin, { until: now + 2 * DAY, reason: "平台要求验证，先停下自动操作", source: "demo" });
+  db.prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(accounts.youtube);
 
   const works = db.prepare("SELECT COUNT(*) n FROM work").get().n;
   const publishes = db.prepare("SELECT COUNT(*) n FROM publish").get().n;

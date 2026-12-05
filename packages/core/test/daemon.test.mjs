@@ -254,7 +254,7 @@ test("v2 四个页面都能打开，侧栏四项顺序与设计稿一致，没�
   assert.match(dataPage, /VK\.stats\(\)/, "/data 要读 stats.works");
   assert.match(dataPage, /最好的一条/);
   assert.match(dataPage, /最差的一条/);
-  assert.match(dataPage, /每一条/);
+  assert.match(dataPage, /最近 90 天的全部作品/);
   // 系统页（#208）已经做成真的：不再有「还没做」，也不带原型演示数据与旧流程入口卡片。
   const system = await (await fetch(`${base}/system`)).text();
   assert.doesNotMatch(system, /这一页还没做|现在还能用的旧流程|演示数据/, "/system 不能再说「还没做」");
