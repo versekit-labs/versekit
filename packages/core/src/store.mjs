@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "no
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import { play24hWindow, withBaselines } from "./baseline.mjs";
+import { collectWindow, DAILY_MS, isScheduledList } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
@@ -2044,6 +2045,91 @@ export function feedbackRecords({ groupId = null, publishedOnly = false, days = 
   return { posts, accounts, works };
 }
 
+export function statsPushAccounts(now = Date.now()) {
+  // TikTok risk pauses also set is_manual. Keep the sign-in registered until the pause ends.
+  return open().prepare(
+    `SELECT a.id, a.platform, a.handle, uid.value AS platform_uid, g.name AS group_name,
+            a.last_collected_at, a.state, a.paused_until
+       FROM account a
+       LEFT JOIN account_group g ON g.id = a.group_id
+       LEFT JOIN meta uid ON uid.key = 'acct_uid:' || a.id
+      WHERE a.removed_at IS NULL AND (a.is_manual = 0 OR a.paused_until > ?)
+        AND (uid.value IS NOT NULL OR a.last_ok_at IS NOT NULL OR a.credential_ref IS NOT NULL
+             OR a.last_collected_at IS NOT NULL)
+      ORDER BY a.id`,
+  ).all(now);
+}
+
+export function statsPushCollectionDue(accountIds, now) {
+  const due = open().prepare(
+    `SELECT r.target_type, r.run_after, a.platform FROM run r JOIN account a ON a.id = r.lane
+      WHERE r.kind IN ('list', 'list_head', 'collect') AND r.state = 'queued'
+        AND (r.run_after IS NULL OR r.run_after <= ?)
+        AND (a.paused_until IS NULL OR a.paused_until <= ?) AND a.state NOT IN ('expired', 'banned')
+        AND r.lane IN (SELECT value FROM json_each(?))`,
+  ).iterate(now, now, JSON.stringify(accountIds));
+  for (const { target_type, run_after, platform } of due) {
+    if (!isScheduledList(target_type)) return true;
+    const { start, end } = collectWindow(platform, now);
+    if (run_after >= start && now < end) return true;
+  }
+  return false;
+}
+
+export function statsPushPosts(accountIds, now) {
+  if (!accountIds.length) return [];
+  const conn = open();
+  if (!postStorageReady(conn)) throw coded("post_storage_unavailable", postMigrationWarning(conn) ?? "账号作品表还没有初始化");
+  const rows = conn.prepare(
+    `SELECT post.*, s.metrics_json, p.published_at AS sent_at, p.work_id, c.title AS cut_title, v.language,
+            delivery.scope, delivery.work_key
+       FROM post
+       LEFT JOIN post_snapshot s ON s.post_id = post.id AND s.captured_at =
+         (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)
+       LEFT JOIN publish p ON p.id = post.publish_id
+       LEFT JOIN cut c ON c.id = p.cut_id
+       LEFT JOIN cut_version v ON v.id = p.version_id
+       LEFT JOIN relay_work_key delivery ON delivery.work_id = p.work_id
+      WHERE post.account_id IN (SELECT value FROM json_each(?))
+        AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ?
+      ORDER BY post.account_id, post.external_id`,
+  ).all(JSON.stringify(accountIds), now - 400 * DAILY_MS);
+  const firstSnapshot = conn.prepare(
+    `SELECT captured_at, metrics_json FROM post_snapshot WHERE post_id = ? AND captured_at BETWEEN ? AND ?
+       ORDER BY captured_at LIMIT 1`,
+  );
+  const childTables = new Set(conn.prepare(
+    "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('post_detail', 'post_comment')",
+  ).all().map(({ name }) => name));
+  const detail = childTables.has("post_detail") ? conn.prepare(
+    "SELECT captured_at, retention_json, sources_json FROM post_detail WHERE post_id = ? ORDER BY captured_at DESC LIMIT 1",
+  ) : null;
+  const comments = childTables.has("post_comment") ? conn.prepare(
+    "SELECT captured_at, comments_json FROM post_comment WHERE post_id = ? AND captured_at >= ? ORDER BY captured_at DESC LIMIT 1",
+  ) : null;
+  const baselines = new Map(withBaselines(rows.filter((row) => row.publish_id)
+    .map((row) => ({ publishId: row.publish_id, accountId: row.account_id, publishedAt: row.sent_at })))
+    .map((row) => [row.publishId, row.baseline]));
+  for (const row of rows) {
+    row.detail = detail?.get(row.id);
+    row.comments = comments?.get(row.id, now - 90 * DAILY_MS);
+    row.checkpoints = {};
+    if (!row.publish_id || row.sent_at == null) continue;
+    for (const [key, day] of [["h24", 1], ["d3", 3], ["d7", 7], ["d30", 30]]) {
+      const { from, to } = play24hWindow(row.sent_at + (day - 1) * DAILY_MS);
+      const sample = firstSnapshot.get(row.id, from, to);
+      if (key === "h24" && row.checkpoint_24h_at >= from && row.checkpoint_24h_at <= to &&
+          row.checkpoint_24h_play != null && (!sample || row.checkpoint_24h_at < sample.captured_at)) {
+        row.checkpoints[key] = { play: row.checkpoint_24h_play };
+      } else if (sample) {
+        row.checkpoints[key] = JSON.parse(sample.metrics_json);
+      }
+    }
+    row.multiple = baselines.get(row.publish_id)?.multiple;
+  }
+  return rows;
+}
+
 // ------------------------------------------------------------------ 列表（Web / CLI 共用）
 
 const boundedLimit = (limit, fallback = 100) => {
@@ -3327,6 +3413,41 @@ const readMeta = (key) => {
     return null;
   }
 };
+
+const STATS_PUSH_STATE = "stats.push.state";
+const STATS_PUSH_RECORDS = "stats.push.record.";
+
+export const statsPushState = () => readMeta(STATS_PUSH_STATE);
+
+export function resetStatsPush(identity) {
+  if ((statsPushState()?.identity ?? null) === identity) return;
+  inTransaction(() => {
+    const conn = open();
+    conn.prepare("DELETE FROM meta WHERE key GLOB ? OR key = ?").run(`${STATS_PUSH_RECORDS}*`, STATS_PUSH_STATE);
+    if (identity !== null) putMeta(STATS_PUSH_STATE, { identity });
+  }, { immediate: true });
+}
+
+export function saveStatsPushState(identity, patch) {
+  const state = statsPushState();
+  if (state?.identity === identity) putMeta(STATS_PUSH_STATE, { ...state, ...patch });
+}
+
+export function statsPushHashes(kind = "") {
+  const scope = kind ? `${kind}.` : "";
+  const rows = open().prepare("SELECT key, value FROM meta WHERE key GLOB ?").all(`${STATS_PUSH_RECORDS}${scope}*`);
+  return new Map(rows.map(({ key, value }) => [key.slice(STATS_PUSH_RECORDS.length), JSON.parse(value)]));
+}
+
+export function saveStatsPushHashes(identity, updates) {
+  if (statsPushState()?.identity !== identity || !updates.length) return;
+  inTransaction(() => {
+    for (const { key, hash, rejected } of updates) {
+      const metaKey = `${STATS_PUSH_RECORDS}${key}`;
+      putMeta(metaKey, rejected ? { ...readMeta(metaKey), rejected_hash: hash } : { pushed_hash: hash });
+    }
+  }, { immediate: true });
+}
 
 export const getRelayDelivery = (id) => readMeta(relayKey(id));
 export const setRelayDelivery = (id, record) => putMeta(relayKey(id), record);

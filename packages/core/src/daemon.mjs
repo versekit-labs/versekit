@@ -19,6 +19,7 @@ import { paths, newId, open } from "./index.mjs";
 import { matchRoute, ROUTES } from "./routes.mjs";
 import { findCommand, parseArgs } from "./commands.mjs";
 import { createRunner } from "./runner.mjs";
+import { createStatsPusher } from "./stats-push.mjs";
 import { applyTerminalFailure, getPublishRow, sweepStuckPublishesWithBrowser } from "./publish-flow.mjs";
 import { publishTimeoutMs, readConfig } from "./config.mjs";
 import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
@@ -891,7 +892,7 @@ export async function startDaemon({ socketPath = paths().socket, ...options } = 
   }
 }
 
-async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, offline = false, autoUpdate = null, inbox = null }) {
+async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, offline = false, autoUpdate = null, inbox = null, statsAccess = null }) {
   // 离线服务不访问任何外部：登录成功也不探测出口位置（#325）。
   setLoginRecording(!offline);
   if (offline) {
@@ -900,9 +901,12 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     channels = [];
     handlers = offlineHandlers(handlers);
   }
+  const stats = runQueue && statsAccess ? createStatsPusher({ access: statsAccess, log, canReadPosts: () => !runner.collecting }) : null;
   const runner = createRunner({
     handlers,
     log,
+    heldCollectionLanes: stats?.heldLanes,
+    onCollectionFinished: () => { void stats?.pulse({ collected: true }); },
     canClaimPublish: handlers.canClaimPublish,
     // When the queue gives up on a publish, the row has to end somewhere a person can see.
     onRunFailed: (run, err) => {
@@ -940,6 +944,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   let heartbeatTimer = null;
   await inbox?.start();
   if (runQueue) {
+    void stats?.pulse();
     runner.loop();
     const stopGeneric = startCheckSweeper({ log, offline, listPlatforms: handlers.listPlatforms });
     // 视频号：启动时查一次，之后只在每天的钟点和某条发布前 2 小时醒来，不做保活。
@@ -980,6 +985,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     heartbeatTimer = setInterval(() => {
       beat();
       void inbox?.beat();
+      void stats?.pulse();
     }, 30e3);
     heartbeatTimer.unref?.();
   }
@@ -1079,6 +1085,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       stopSweeper();
       stopAutoUpdate();
       stopRelayPull();
+      stats?.stop();
       if (stuckTimer) clearInterval(stuckTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (deliveryTimer) clearInterval(deliveryTimer);

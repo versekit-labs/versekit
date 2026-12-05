@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gunzipSync } from "node:zlib";
 import { migrate, paths } from "../../core/src/index.mjs";
 import { readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
@@ -51,7 +52,8 @@ test("ACC-direct-03 发布机刷新只发送收件哈希，接到通知后才登
   const mock = createHttpServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
+    const bytes = Buffer.concat(chunks);
+    const body = bytes.length ? JSON.parse(req.headers["content-encoding"] === "gzip" ? gunzipSync(bytes) : bytes) : null;
     requests.push({ path: req.url, auth: req.headers.authorization, body });
     res.end(JSON.stringify(req.url.endsWith("/refresh") ? { ...data, ...(required && { inboxRegistrationRequired: true }) }
       : req.url.endsWith("/revoke") ? { revoked: true } : { registered: true }));
@@ -75,9 +77,19 @@ test("ACC-direct-03 发布机刷新只发送收件哈希，接到通知后才登
   required = false;
   assert.equal(await cloud.refreshPublisherInbox(registration), true);
   assert.equal(requests.length, 3);
+  const access = cloud.publisherStatsAccess();
+  assert.equal(access.current(), true);
+  await access.push({ accounts: [] });
+  assert.equal(await access.refresh(), true);
+  assert.deepEqual(requests.slice(3).map(({ path, body }) => ({ path, body })), [
+    { path: "/api/stats/push", body: { accounts: [] } },
+    { path: "/api/devices/refresh", body: null },
+  ]);
   assert.ok(requests.every(({ auth }) => auth === `Bearer ${refreshToken}`));
   await cloud["cloud.logout"]();
   assert.equal(cloud.publisherIdentity(), null);
+  assert.equal(cloud.publisherStatsAccess(), null);
+  assert.equal(access.current(), false);
   assert.equal(changes, 1);
 });
 
