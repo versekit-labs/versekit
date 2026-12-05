@@ -126,13 +126,14 @@ ready: () => !hasBiliup() ? 'B站 未配置：没有安装 biliup（见 README�
 [账号历史作品数据设计](design/ACCOUNT-DATA-2026-12-05.md) §4.1 定义账号级列表接口：
 
 ```text
-list({ accountId, since, pageBudget, deadline, shouldYield, signal })
+list({ accountId, since, pageBudget, deadline, shouldYield, beforePage, onPage, signal })
   → { posts: [{ externalId, url, title, publishedAt, durationS, coverUrl, metrics, source, pinned?, description?, shortTitle? }],
       pages, complete, oldestSeenAt, stopReason }
 ```
 
 - `capabilities.list` 为 `"api" | "web" | "none"`。声明 `api` 或 `web` 时须提供 `list()`，core 调它采集该账号。`collect()` 仅用于尚无 `list` 能力、仍支持单条采集的平台。
 - 每次会话从第一页开始，遵守 `pageBudget`、`deadline` 和 `signal`。每翻一页调用 `shouldYield()`，返回 `true` 就停。`stopReason` 为 `since | budget | yield | deadline`；被预算截断、为发布让路或超时的轮次属于未完成。检查 `since` 时跳过置顶，连续 3 条都早于 `since` 才停止。
+- 实现分页时，在每次发请求前调用 `await beforePage()`。core 在页间按平台随机等待、复查是否要让路，再扣账；返回 `false` 就结束，不发请求。收到一页后调用 `onPage(posts)`，空页传空数组；core 当场保存，后续超时或出错也能保住已收的页。返回值仍是整轮结果，core 用它记录停止原因和完整覆盖区间。只支持聚合返回的适配器仍须遵守 `pageBudget` 并逐页检查 `shouldYield()`；core 会在开始前预留整轮翻页额度。
 - `source` 为 `api`、`intercept` 或 `csv`。指标键名为 `play`、`like`、`comment`、`fav`、`share`、`coin`，可选 `fans_delta`、`impressions`、`ctr`、`avg_view_seconds`、`finish_rate`、`exit_2s_rate`、`finish_5s_rate`、`watch_minutes`。缺失字段省略。
 - 无发布回执时，抖音可传 `description`、视频号可传 `shortTitle` 供 core 匹配发布记录。这两个匹配字段不单独落库。
 - 网页采集只读页面自身请求的响应，列表翻页用滚动或点击下一页。命中风控立即抛 `platform_reject`，附 `platformCode: "<平台>_risk_control"`；跳转到登录页抛 `auth`。采集标签页保持后台，结束时保留可能正被用户使用的账号窗口。
