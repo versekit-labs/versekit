@@ -14,7 +14,7 @@ function temp(t) {
   return dir;
 }
 
-test("ACC-cloud-01: opening the control store repeatedly preserves six tables and merges verified identities by email", (t) => {
+test("ACC-cloud-01: opening the control store repeatedly preserves its tables and merges verified identities by email", (t) => {
   const path = join(temp(t), "control.db");
   let now = 1_800_000_000_000;
   const clock = () => now;
@@ -41,7 +41,7 @@ test("ACC-cloud-01: opening the control store repeatedly preserves six tables an
     const database = new DatabaseSync(path, { readOnly: true });
     try {
       const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
-      assert.deepEqual(tables.map(({ name }) => name), ["device", "identity", "login_code", "relay_grant", "session", "user"]);
+      assert.deepEqual(tables.map(({ name }) => name), ["device", "device_inbox", "identity", "login_code", "relay_grant", "session", "user"]);
       assert.equal(database.prepare("PRAGMA user_version").get().user_version, 1);
       assert.equal(database.prepare("SELECT count(*) AS n FROM user").get().n, 2);
       assert.equal(database.prepare("SELECT count(*) AS n FROM identity WHERE user_id = ?").get(google.user.id).n, 2);
@@ -68,7 +68,7 @@ test("ACC-cloud-01: an existing non-Hifabu database is rejected without changes"
   assert.deepEqual(readFileSync(path), before);
 });
 
-test("ACC-cloud-06: upgrading a control database preserves existing grants and adds a nullable closure timestamp", (t) => {
+test("ACC-cloud-06 / ACC-direct-02: a legacy control database gains the closure timestamp and device inbox storage", (t) => {
   const path = join(temp(t), "control.db");
   const schema = readFileSync(new URL("../src/schema.sql", import.meta.url), "utf8");
   const oldSchema = schema.replace(",\n  closed_at INTEGER\n", "\n");
@@ -79,6 +79,8 @@ test("ACC-cloud-06: upgrading a control database preserves existing grants and a
     PRAGMA user_version = 1;
     INSERT INTO user VALUES ('a', 'a@example.test', 100), ('b', 'b@example.test', 100);
     INSERT INTO relay_grant VALUES ('a', NULL, 1, 500), ('b', 120, 0, 10000000000);
+    INSERT INTO device (id, user_id, role, name, refresh_token_hash, created_at)
+    VALUES ('executor-a', 'a', 'executor', 'Publisher', 'credential-hash', 100);
   `);
   old.close();
 
@@ -87,12 +89,15 @@ test("ACC-cloud-06: upgrading a control database preserves existing grants and a
     assert.deepEqual(first.relayGrant("a"), { enabled: true, capacityBytes: 500, requestedAt: null, closedAt: null });
     assert.deepEqual(first.relayGrant("b"), { enabled: false, capacityBytes: 10_000_000_000, requestedAt: 120, closedAt: null });
     assert.equal(first.setRelayGrant("a", { enabled: false }).closedAt, 200);
+    assert.equal(first.listMachines("a")[0].id, "executor-a");
+    assert.equal(first.inboxHash("executor-a"), null);
   } finally {
     first.close();
   }
   const reopened = openControlStore(path);
   try {
     assert.equal(reopened.relayGrant("a").closedAt, 200);
+    assert.equal(reopened.listMachines("a")[0].id, "executor-a");
   } finally {
     reopened.close();
   }

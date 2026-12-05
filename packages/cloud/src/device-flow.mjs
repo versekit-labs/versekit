@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
+import { inboxRegistrationHash, isInboxHash, projectInbox, projectInboxGroupSnapshot } from "./device-inbox.mjs";
 import { randomToken, tokenHash } from "./google.mjs";
 import { isMachineRole } from "./machine-token.mjs";
 
@@ -33,16 +34,52 @@ export function createDeviceFlow({ store, signer, relayUrl, origin, clock = Date
     return link && link.expiresAt > clock() ? link : null;
   }
 
-  function refresh(refreshToken) {
-    const machine = store.refreshMachine(refreshToken);
+  function requireMachine(machine, role) {
     if (!machine || isDeleting(machine.userId)) throw new DeviceFlowError("device_inactive", 401);
+    if (role && machine.role !== role) throw new DeviceFlowError("device_inbox_role_required", 403);
+    return machine;
+  }
+
+  const invalidInbox = () => new DeviceFlowError("device_inbox_invalid", 400);
+
+  function refresh(refreshToken, inboxHash) {
+    if (inboxHash !== undefined && !isInboxHash(inboxHash)) throw invalidInbox();
+    const machine = store.refreshMachine(refreshToken);
+    requireMachine(machine);
     const { email, role, relayEnabled } = machine;
-    return { email, role, relayEnabled, relayUrl, ...signer.issue(machine) };
+    const inboxRegistrationRequired = role === "executor" && inboxHash !== undefined &&
+      store.inboxHash(machine.deviceId) !== inboxHash;
+    return {
+      email, role, relayEnabled, relayUrl, ...signer.issue(machine),
+      ...(inboxRegistrationRequired && { inboxRegistrationRequired }),
+    };
   }
 
   return {
     find,
     refresh,
+
+    registerInbox(refreshToken, { inboxHash, inbox, groupSnapshot }) {
+      const machine = requireMachine(store.activeMachine(refreshToken), "executor");
+      const registration = {
+        inbox: projectInbox(inbox, invalidInbox),
+        groupSnapshot: projectInboxGroupSnapshot(groupSnapshot, machine, invalidInbox),
+      };
+      if (!isInboxHash(inboxHash)) throw invalidInbox();
+      let expected;
+      try {
+        expected = inboxRegistrationHash(inbox, groupSnapshot);
+      } catch {
+        throw invalidInbox();
+      }
+      if (expected !== inboxHash) throw invalidInbox();
+      return store.registerInbox(machine.deviceId, inboxHash, registration);
+    },
+
+    listInboxes(refreshToken) {
+      const machine = requireMachine(store.activeMachine(refreshToken), "maker");
+      return store.listInboxes(machine.userId).map(({ registration, ...device }) => ({ ...device, ...registration }));
+    },
 
     linksFor(userId) {
       return [...byId].filter(([, link]) => link.userId === userId).map(([id]) => id);

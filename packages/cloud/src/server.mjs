@@ -45,12 +45,12 @@ function validLink(value) {
   return linkPattern.test(value ?? "") ? value : null;
 }
 
-async function readSmallBody(req, invalid) {
+async function readSmallBody(req, invalid, maxBytes = 2048) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 2048) {
+    if (size > maxBytes) {
       req.resume();
       throw invalid();
     }
@@ -70,7 +70,8 @@ async function readCommandArgs(req, route, errorCode) {
   const invalid = () => new DeviceFlowError(errorCode, 400);
   const command = cloudCommands.get(route.command);
   try {
-    const raw = req.method === "POST" ? await readSmallBody(req, invalid) : "";
+    const maxBytes = route.command === "device.inbox.register" ? 64 * 1024 : undefined;
+    const raw = req.method === "POST" ? await readSmallBody(req, invalid, maxBytes) : "";
     const type = req.headers["content-type"]?.split(";")[0].trim();
     let fields = {};
     if (raw && type === "application/json") {
@@ -289,11 +290,19 @@ export function createCloudServer({
       if (req.headers.accept?.includes("text/html")) redirect(res, linkPath(code));
       else json(res, 200, { state });
     },
-    "device.refresh"(req, res) {
-      json(res, 200, requirePairing().refresh(deviceCredential(req)));
+    "device.refresh"(req, res, { inboxHash }) {
+      json(res, 200, requirePairing().refresh(deviceCredential(req), inboxHash));
     },
     "device.list"(req, res, args, session) {
       json(res, 200, { machines: store.listMachines(session.id) });
+    },
+    "device.inbox.register"(req, res, args) {
+      const changed = requirePairing().registerInbox(deviceCredential(req), args);
+      if (changed) log.record("device_inbox_registered");
+      json(res, 200, { registered: true });
+    },
+    "device.inbox.list"(req, res) {
+      json(res, 200, { publishers: requirePairing().listInboxes(deviceCredential(req)) });
     },
     "device.revoke"(req, res, { deviceId }, session) {
       if (!store.revokeMachine(session.id, deviceId)) throw new DeviceFlowError("device_not_found", 404);
@@ -380,7 +389,9 @@ export function createCloudServer({
         if (rejection) return fail(res, ...rejection);
         if (actions[route.command]) return await actions[route.command](req, res);
         const accountAction = accountActions[route.command];
-        const args = await readCommandArgs(req, route, accountAction ? "account_request_invalid" : "device_link_invalid");
+        const errorCode = accountAction ? "account_request_invalid" :
+          route.command.startsWith("device.inbox.") ? "device_inbox_invalid" : "device_link_invalid";
+        const args = await readCommandArgs(req, route, errorCode);
         if (sessionNeeded) session = sessionFor(req);
         const recheck = denied();
         if (recheck) return fail(res, ...recheck);

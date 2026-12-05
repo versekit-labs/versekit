@@ -21,6 +21,9 @@ const entries = Object.freeze({
   device_link_invalid: ["device.link.failed", "机器接入请求格式有误，请重试。"],
   device_link_busy: ["device.link.failed", "当前接入请求过多，请稍后重试。"],
   device_inactive: ["device.refresh.failed", "这台机器已经退出或接入已失效，请重新登录 Hifabu。"],
+  device_inbox_invalid: ["device.inbox.failed", "收件登记格式有误，请在发布机检查收件状态。"],
+  device_inbox_role_required: ["device.inbox.failed", "这台机器的接入角色无法执行该收件操作。"],
+  device_inbox_registered: ["device.inbox.registered", "已更新发布机收件信息。"],
   device_not_found: ["device.revoke.failed", "找不到这台机器。"],
   device_revoke_credential_invalid: ["device.revoke.failed", "无法核对这台机器的刷新凭据。"],
   device_revoked: ["device.revoked", "机器已退出。"],
@@ -40,7 +43,7 @@ const entries = Object.freeze({
 });
 const successfulEvents = new Set([
   "login.started", "login.succeeded", "logout.succeeded", "device.link.started", "device.link.allowed", "device.revoked",
-  "relay.grant.requested", "relay.grant.updated", "account.deleted",
+  "device.inbox.registered", "relay.grant.requested", "relay.grant.updated", "account.deleted",
 ]);
 
 const dateStamp = (timestamp) => new Date(timestamp).toISOString().slice(0, 10);
