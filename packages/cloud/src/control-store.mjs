@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomToken, tokenHash } from "./google.mjs";
 
 const schema = readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
+const deviceInboxSchema = readFileSync(new URL("./device-inbox.sql", import.meta.url), "utf8");
 const applicationId = 0x48494641; // HIFA
 const schemaVersion = 1;
 const loginTtlMs = 10 * 60_000;
@@ -61,11 +62,12 @@ export function openControlStore(filename, { clock = Date.now } = {}) {
         const columns = db.prepare("PRAGMA table_info(relay_grant)").all();
         // The nullable column is additive. Older cloud binaries can still open this database.
         if (!columns.some(({ name }) => name === "closed_at")) db.exec("ALTER TABLE relay_grant ADD COLUMN closed_at INTEGER");
+        db.exec(deviceInboxSchema);
         return;
       }
       const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
       if (id !== 0 || version !== 0 || hasObjects) throw new Error("文件不是受支持的 Hifabu 控制库。");
-      db.exec(`${schema}\nPRAGMA application_id = ${applicationId}; PRAGMA user_version = ${schemaVersion};`);
+      db.exec(`${schema}\n${deviceInboxSchema}\nPRAGMA application_id = ${applicationId}; PRAGMA user_version = ${schemaVersion};`);
     });
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 
@@ -128,6 +130,23 @@ export function openControlStore(filename, { clock = Date.now } = {}) {
       UPDATE device SET last_seen_at = ?
       WHERE refresh_token_hash = ? AND revoked_at IS NULL
       RETURNING id, user_id, role
+    `);
+    const activeDevice = db.prepare(`
+      SELECT id AS deviceId, user_id AS userId, role, name FROM device
+      WHERE refresh_token_hash = ? AND revoked_at IS NULL
+    `);
+    const inboxHash = db.prepare("SELECT hash FROM device_inbox WHERE device_id = ?");
+    const upsertInbox = db.prepare(`
+      INSERT INTO device_inbox (device_id, hash, registration)
+      SELECT id, ?, ? FROM device WHERE id = ? AND role = 'executor' AND revoked_at IS NULL
+      ON CONFLICT(device_id) DO UPDATE SET hash = excluded.hash, registration = excluded.registration
+      WHERE device_inbox.hash <> excluded.hash
+    `);
+    const listInboxes = db.prepare(`
+      SELECT d.id AS deviceId, d.name, d.last_seen_at AS lastSeenAt, i.registration
+      FROM device d JOIN device_inbox i ON i.device_id = d.id
+      WHERE d.user_id = ? AND d.role = 'executor' AND d.revoked_at IS NULL
+      ORDER BY d.last_seen_at DESC, d.id
     `);
     const machineAccount = db.prepare(`
       SELECT u.email, g.enabled, g.capacity_bytes FROM user u JOIN relay_grant g ON g.user_id = u.id
@@ -217,6 +236,24 @@ export function openControlStore(filename, { clock = Date.now } = {}) {
             email: account.email, relayEnabled: account.enabled === 1, capacityBytes: account.capacity_bytes,
           };
         });
+      },
+
+      activeMachine(refreshToken) {
+        return activeDevice.get(tokenHash(refreshToken)) ?? null;
+      },
+
+      inboxHash(deviceId) {
+        return inboxHash.get(deviceId)?.hash ?? null;
+      },
+
+      registerInbox(deviceId, hash, registration) {
+        return upsertInbox.run(hash, JSON.stringify(registration), deviceId).changes > 0;
+      },
+
+      listInboxes(userId) {
+        return listInboxes.all(userId).map(({ registration, ...device }) => ({
+          ...device, registration: JSON.parse(registration),
+        }));
       },
 
       revokeMachine(userId, deviceId) {

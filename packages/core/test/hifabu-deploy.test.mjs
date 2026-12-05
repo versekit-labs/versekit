@@ -47,7 +47,7 @@ test("ACC-deploy-cloud-01 nginx 仅增加账号服务路径，重复渲染结果
     assert.match(path, route);
   }
   for (const path of ["/", "/download/index.html", "/admin.html", "/login/other",
-    "/api/anything-else", "/api/devices/test-id/unrelated", "/.well-known/another.pem"]) {
+    "/api/anything-else", "/api/devices/test-id/unrelated", "/api/devices/inbox/unrelated", "/.well-known/another.pem"]) {
     assert.doesNotMatch(path, route);
   }
   assert.match(snippet, /proxy_pass http:\/\/127\.0\.0\.1:8791;/);
