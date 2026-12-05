@@ -27,7 +27,7 @@ function ulid(timestamp) {
   return base32(BigInt(timestamp), 10) + base32(suffix, 16);
 }
 
-function transaction(db, run) {
+export function transaction(db, run) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = run();
@@ -39,7 +39,7 @@ function transaction(db, run) {
   }
 }
 
-function reservePrivateFile(filename) {
+export function reservePrivateFile(filename, label = "控制库") {
   if (filename === ":memory:") return;
   mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
   try {
@@ -47,7 +47,7 @@ function reservePrivateFile(filename) {
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
   }
-  if (!lstatSync(filename).isFile()) throw new Error("Hifabu 控制库必须是普通文件。");
+  if (!lstatSync(filename).isFile()) throw new Error(`Hifabu ${label}必须是普通文件。`);
 }
 
 export function openControlStore(filename, { clock = Date.now } = {}) {
