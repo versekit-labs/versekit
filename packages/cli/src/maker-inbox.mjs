@@ -131,6 +131,7 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     const local = readLocal(cfg);
     const cache = privateJson(cachePath(cfg, "publishers"));
     let publishers = onlinePublishers(cache);
+    let hasPublisherDirectory = cache?.available === true;
     const routes = privateJson(cachePath(cfg, "routes")) ?? {};
     const tried = new Set();
     let verifyAgain = refresh;
@@ -174,13 +175,14 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
       refreshed ||= retrying;
       try {
         publishers = registeredPublishers(await cfg.listInboxes());
+        hasPublisherDirectory = true;
         // Account data is written atomically, and retains the same permissions as the local pointer.
-        saveJson(cachePath(cfg, "publishers"), { at: now(), publishers });
+        saveJson(cachePath(cfg, "publishers"), { at: now(), available: true, publishers });
       } catch (err) {
-        if (err.status === 401) publishers = [];
-        if (err.status === 404) {
+        if (err.status === 401 || err.status === 404) {
           publishers = [];
-          saveJson(cachePath(cfg, "publishers"), { at: now(), publishers });
+          hasPublisherDirectory ||= err.status === 401;
+          saveJson(cachePath(cfg, "publishers"), { at: now(), available: hasPublisherDirectory, publishers });
         }
       }
     };
@@ -192,11 +194,11 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         const current = privateJson(cachePath(cfg, "routes")) ?? {};
         saveJson(cachePath(cfg, "routes"), { ...current, [deviceId]: remembered });
         diagnose(cfg, { kind, deviceId, name }, attempts);
-        return { route, name, refreshed };
+        return { route, name, refreshed, hasPublisherDirectory };
       }
       diagnose(cfg, null, attempts);
       const publisher = eligible()[0];
-      return { name: routes[deviceId ?? local?.deviceId]?.name ?? publisher?.name, refreshed };
+      return { name: routes[deviceId ?? local?.deviceId]?.name ?? publisher?.name, refreshed, hasPublisherDirectory };
     };
 
     let route;

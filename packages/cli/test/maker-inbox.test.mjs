@@ -298,12 +298,14 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   assert.equal(relay.deliveries.size, 0);
 
   await eventually(() => !existsSync(relay.lock));
-  save(relay.credentialPath, { ...read(relay.credentialPath), relayEnabled: false, relayUrl: null });
   rmSync(online);
+  const accountResponse = relay.response;
+  relay.response = (url, req) => url.pathname.startsWith("/v1/") ? "disconnect" : accountResponse(url, req);
   const queued = await run(bundle, "work", "push", makeManifest(directory, 2));
   assert.match(queued.message, new RegExp(name + "现在连不上，这一期先在这台电脑上排着"));
   assert.doesNotMatch(queued.message, humanDiagnostics);
-  await eventually(() => record(queued.id)?.job?.directQueue);
+  const noRoute = await eventually(() => record(queued.id)?.job?.directQueue && record(queued.id).job);
+  assert.ok(noRoute.retryAt - noRoute.updatedAt >= 24_000 && noRoute.retryAt - noRoute.updatedAt <= 36_000);
   writeFileSync(online, "true");
   writeFileSync(clock, "180000");
   assert.equal((await eventually(() => record(queued.id)?.receipt)).publisherId, deviceId);

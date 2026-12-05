@@ -388,9 +388,9 @@ function makerDirectDelivery({ inbox, state, offline }) {
     relayAvailable,
     owns: makerOwnsDelivery,
     async choose(cfg, group) {
-      const { route, name: publisherName } = await inbox.select(cfg, { group });
+      const { route, name: publisherName, hasPublisherDirectory } = await inbox.select(cfg, { group });
       return {
-        direct: Boolean(route), publisherName,
+        direct: Boolean(route), publisherName, hasPublisherDirectory,
         connection: route?.connection ?? (relayAvailable(cfg) ? cfg : null),
         pendingMessage: publisherQueued(publisherName),
       };
@@ -480,6 +480,7 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
   let deliveryRoute = job.deliveryRoute;
   let publisherId = job.publisherId;
   let publisherName = job.publisherName;
+  let selection;
   const pin = () => {
     checkOwnership();
     const route = { deliveryRoute, publisherId, publisherName, ...(deliveryRoute === "relay" && { url: cfg.url }) };
@@ -522,7 +523,7 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
   });
   try {
     let delivery;
-    const selection = job.routingVersion && deliveryRoute !== "relay"
+    selection = job.routingVersion && deliveryRoute !== "relay"
       ? await inbox.select(cfg, { group: job.group, deviceId: publisherId, signal }) : null;
     if (selection?.name) publisherName = selection.name;
     if (selection?.route) {
@@ -565,7 +566,8 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
     const updatedAt = Date.now();
     const errorCode = err.code ?? "upload_failed";
     const row = { ...job, updatedAt, sent: progress.sent, errorCode, publisherName };
-    if (deliveryRoute === "direct" || deliveryRoute == null) {
+    const noReachableRoute = !job.deliveryRoute && selection?.hasPublisherDirectory && err.retryable;
+    if (deliveryRoute === "direct" || deliveryRoute == null || noReachableRoute) {
       if (err.retryable || isUnauthorized(err) || [507, 409].includes(err.status) || err.code === "group_not_found") {
         const attempts = job.attempts + 1;
         const reason = err.status === 507 ? "发布机磁盘快满了，空出空间后会自动接着交。"

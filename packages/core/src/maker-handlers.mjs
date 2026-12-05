@@ -442,7 +442,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       const defer = (err) => {
         if (!canDefer(err)) throw err;
         const groups = err.data?.groups ?? [];
-        const message = direct ? routing.pendingMessage : relayQueueBlockMessage(err.code) ??
+        const message = direct || routing.hasPublisherDirectory && relayInterrupted(err.code) ? pendingMessage : relayQueueBlockMessage(err.code) ??
           (err.code === "group_not_found" && groups.length === 1 ? `发布机上只有「${groups[0]}」，Hifabu 会改交到这个组。`
             : err.code === "group_not_found" ? "Hifabu 会核对账号组并接着传。" : "发布机连上后会自动收下。");
         warnings.push({ code: err.code, message });
@@ -588,7 +588,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
           throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
         }
         const relayDisabled = sent?.failure?.code === "relay_disabled" || warnings.some(({ code }) => code === "relay_disabled");
-        const message = !connection && pendingMessage ? `${pendingMessage}投递 ${job.id}。`
+        const noReachableRoute = !connection || routing.hasPublisherDirectory && warnings.some(({ code }) => relayInterrupted(code));
+        const message = noReachableRoute && pendingMessage ? `${pendingMessage}投递 ${job.id}。`
           : direct ? `已登记，后台会交给${publisherName || "发布机"}。投递 ${job.id}。`
           : relayDisabled
           ? `已排队，投递 ${job.id}。${RELAY_DISABLED_QUEUE_MESSAGE}`
