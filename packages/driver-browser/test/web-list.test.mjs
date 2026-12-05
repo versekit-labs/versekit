@@ -136,20 +136,31 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     clearInterval(trigger);
   }
 
-  for (const [fixture, list, code, platformCode, pages] of [
-    ["login", dashboard, "auth", undefined, 0],
-    ["challenge", dashboard, "platform_reject", "xiaohongshu_risk_control", 0],
-    ["http-risk", studio, "platform_reject", "tiktok_risk_control", 0],
-    ["later-risk", dashboard, "platform_reject", "xiaohongshu_risk_control", 1],
+  for (const [fixture, list, riskCode, expectedRequests, pages = 0] of [
+    ["login", dashboard, undefined, 0],
+    ["operation-frequency-login", dashboard, "xiaohongshu_risk_control", 0],
+    ["challenge", dashboard, "xiaohongshu_risk_control", 0],
+    ["operation-frequency-page", dashboard, "xiaohongshu_risk_control", 0],
+    ["slider-page", dashboard, "xiaohongshu_risk_control", 0],
+    ["captcha-page", dashboard, "xiaohongshu_risk_control", 0],
+    ["operation-frequency-dashboard", dashboard, "xiaohongshu_risk_control", 1],
+    ["operation-too-frequent", dashboard, "xiaohongshu_risk_control", 1],
+    ["operation-frequency-studio", studio, "tiktok_risk_control", 1],
+    ["http-risk", studio, "tiktok_risk_control", 1],
+    ["later-risk", dashboard, "xiaohongshu_risk_control", 2, 1],
   ]) {
-    mode = fixture;
-    const saved = [];
-    await assert.rejects(list({ accountId, pageBudget: 3, deadline: Date.now() + 15e3, onPage: (posts) => saved.push(posts) }), (err) => {
-      assert.equal(err.code, code);
-      assert.equal(err.platformCode, platformCode);
-      return true;
+    await t.test(fixture, async () => {
+      mode = fixture;
+      requests.length = 0;
+      const saved = [];
+      await assert.rejects(list({ accountId, pageBudget: 3, deadline: Date.now() + 15e3, onPage: (posts) => saved.push(posts) }), (err) => {
+        assert.equal(err.code, riskCode ? "platform_reject" : "auth");
+        assert.equal(err.platformCode, riskCode);
+        return true;
+      });
+      assert.equal(saved.length, pages);
+      assert.equal(requests.length, expectedRequests);
     });
-    assert.equal(saved.length, pages);
   }
 
   assert.equal(await loginTab.url(), `${origin}/login`);

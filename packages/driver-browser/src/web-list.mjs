@@ -3,17 +3,31 @@ import { listSinceReached } from "../../core/src/contract.mjs";
 import { openAccount } from "./index.mjs";
 
 const RESPONSE_TIMEOUT = 45e3;
-const RISK_TEXT = /安全验证|访问过于频繁|操作过于频繁|访问频繁|当前访问存在风险|请完成验证|拖动滑块|security verification|verify (?:that )?you are human|verify to continue|too many requests/i;
+const RISK_TEXT = new RegExp([
+  "安全验证|当前访问存在风险|请完成验证",
+  "(?:访问|操作|请求)(?:太|过于)?频繁",
+  "^滑块$|(?:拖动|滑动).{0,8}滑块|滑块(?:验证|校验)",
+  "security verification|verify (?:that )?you are human|verify to continue|too many requests|\\bcaptcha\\b",
+].join("|"), "i");
+const CODE_PROMPT = /^验证码$|(?:输入|填写|图形|人机)验证码|验证码(?:验证|校验)/;
 
-function listPageState(riskText) {
+function listPageState(riskText, codePrompt) {
   if (/\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:\/|$)/i.test(location.pathname)) return "risk";
   const challenge = document.querySelector("#captcha-verify-container, #captcha_container, iframe[src*='captcha'], iframe[src*='verifycenter']");
   if (challenge?.getClientRects().length) return "risk";
   const text = document.body?.innerText?.trim() ?? "";
-  const notices = [document.title, ...Array.from(document.querySelectorAll("[role=alert], [role=dialog], h1"), (node) => node.innerText)];
+  const notices = [document.title, ...Array.from(document.querySelectorAll("[role=alert], [role=dialog], h1"))
+    .filter((node) => node.getClientRects().length)
+    .map((node) => node.innerText ?? "")];
   if (text.length < 500) notices.push(text);
-  if (notices.some((value) => new RegExp(riskText, "i").test(value))) return "risk";
-  return /\/login(?:\/|$)/i.test(location.pathname) ? "auth" : null;
+  const matches = (source) => {
+    const pattern = new RegExp(source, "i");
+    return notices.some((notice) => pattern.test(notice.trim()));
+  };
+  if (matches(riskText)) return "risk";
+  // An ordinary SMS code prompt on a login page indicates expired auth.
+  if (/\/login(?:\/|$)/i.test(location.pathname)) return "auth";
+  return matches(codePrompt) ? "risk" : null;
 }
 
 export function listTimestamp(value) {
@@ -41,7 +55,7 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
     const risk = () => Object.assign(new AdapterError("platform_reject", `${label}要求安全验证或限制了访问，已停止采集`), { platformCode: `${platform}_risk_control` });
     const checkPage = async () => {
       // Navigation can destroy the previous document's execution context.
-      const state = await tab.eval(listPageState, RISK_TEXT.source).catch(() => null);
+      const state = await tab.eval(listPageState, RISK_TEXT.source, CODE_PROMPT.source).catch(() => null);
       if (state === "risk") throw risk();
       if (state === "auth") throw new AdapterError("auth", loginDetail);
     };
@@ -68,8 +82,8 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
             for (const { url: responseUrl, body, status } of found.slice(checked)) {
               if (riskStatuses.includes(status)) throw risk();
               if (status === 401) throw new AdapterError("auth", loginDetail);
-              const message = body?.message ?? body?.msg ?? body?.status_msg;
-              if (typeof message === "string" && RISK_TEXT.test(message)) throw risk();
+              const messages = [body?.message, body?.msg, body?.status_msg];
+              if (messages.some((message) => typeof message === "string" && (RISK_TEXT.test(message.trim()) || CODE_PROMPT.test(message.trim())))) throw risk();
               page ??= parsePage(body, responseUrl, pages + 1);
             }
             checked = found.length;

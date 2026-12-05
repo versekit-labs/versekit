@@ -46,18 +46,27 @@ const notes = [
 export function fixtureResponse(url, mode) {
   if (url.pathname === TIKTOK_CONTENT) return { html: studio };
   if (url.pathname === XHS_CONTENT) {
-    if (mode === "login") return { redirect: "/login" };
+    if (mode === "login" || mode === "operation-frequency-login") return { redirect: "/login" };
     if (mode === "challenge") return { html: "<h1>安全验证</h1>" };
+    if (mode === "operation-frequency-page") return { html: "<h1>操作频繁，请稍后再试</h1>" };
+    if (mode === "slider-page") return { html: "<h1>请向右滑动滑块完成拼图</h1>" };
+    if (mode === "captcha-page") return { html: "<h1>请输入验证码</h1>" };
     return { html: dashboard };
   }
-  if (url.pathname === "/login") return { html: "<h1>Fixture 登录窗口</h1>" };
+  if (url.pathname === "/login") {
+    if (mode === "operation-frequency-login") return { html: "<h1>操作频繁，请稍后再试</h1>" };
+    return { html: "<h1>Fixture 登录窗口</h1><p>请输入验证码</p><button>获取验证码</button>" };
+  }
   if (url.pathname === TIKTOK_LIST) {
-    if (mode === "http-risk") return { status: 429, html: "Rate limited" };
     const page = Number(url.searchParams.get("page"));
+    if (mode === "http-risk") return { page, status: 429, html: "Rate limited" };
+    if (mode === "operation-frequency-studio") return { page, json: { status_code: 8, status_msg: "操作频繁" } };
     return { page, json: { statusCode: 0, data: { item_list: studioItems[page - 1], has_more: true } } };
   }
   if (url.pathname === XHS_LIST) {
     const page = Number(url.searchParams.get("page_num"));
+    if (mode === "operation-frequency-dashboard") return { page, json: { success: false, msg: "操作频繁，请稍后再试" } };
+    if (mode === "operation-too-frequent") return { page, json: { success: false, message: "", msg: "操作太频繁" } };
     if (mode === "later-risk" && page === 2) return { page, status: 471, html: "Verify to continue" };
     if (mode === "hold" && page === 2) return { page, hold: true };
     return { page, json: { success: true, data: { note_infos: notes[page - 1], total: 11 } } };
