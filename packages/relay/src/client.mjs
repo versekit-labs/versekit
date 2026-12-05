@@ -48,12 +48,14 @@ export async function withRetry(fn, { retries = 5, backoffMs = 1000, sleepImpl =
 
 async function request({ url, token, method = "GET", path, body, headers = {}, duplex, signal }) {
   const rotating = typeof token === "function";
-  const bearer = rotating ? await token() : token;
+  const credential = rotating ? await token({ method, path }) : token;
+  const authorization = rotating && typeof credential?.authorization === "string"
+    ? credential.authorization : `Bearer ${credential}`;
   let res;
   try {
     res = await fetch(`${base(url)}${path}`, {
       method,
-      headers: { authorization: `Bearer ${bearer}`, ...(body && typeof body === "string" ? { "content-type": "application/json" } : {}), ...headers },
+      headers: { authorization, ...(body && typeof body === "string" ? { "content-type": "application/json" } : {}), ...headers },
       ...(rotating && { redirect: "error" }),
       body,
       duplex,

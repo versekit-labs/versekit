@@ -6,18 +6,20 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
+import { readEnv } from "../../core/src/env.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted } from "../../core/src/maker-handlers.mjs";
-import { getGroupSnapshot, hashFile, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
+import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted } from "../../core/src/maker-handlers.mjs";
+import { getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
+import { createMakerInbox, directRetryDelay, publisherQueued, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
 import { checkPluginUpdate } from "./maker-update.mjs";
 
-const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"]]);
+const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"]]);
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
 const updateCheckCommands = new Set(["cloud.status", "work.push", "delivery.list", "delivery.show"]);
 const queueFilename = /^dl_[0-9a-f]{12,32}\.json$/;
@@ -287,9 +289,14 @@ const groupNextSteps = {
   service_outdated: "Hifabu 服务端还没更新完，这不是你这边的问题，过一会儿再试。",
 };
 
-async function makerGroupList(connection) {
+async function makerGroupList(connection, direct) {
   const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
   try {
+    if (!connection && !direct?.snapshot) return { ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" };
+    if (direct?.snapshot) {
+      const view = projectGroupSnapshot(direct.snapshot);
+      return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
+    }
     const info = await ping({ ...connection, details: true });
     if (!info.relay?.features?.includes("group-snapshot")) return empty("service_outdated");
     const snapshot = await getGroupSnapshot(connection, { requireRoute: true });
@@ -306,6 +313,7 @@ async function makerGroupList(connection) {
 }
 
 function fileUploadState(directory) {
+  const filePath = (id) => join(directory, id + ".json");
   function records() {
     let files;
     try {
@@ -328,6 +336,8 @@ function fileUploadState(directory) {
     jobs: () => records().flatMap(({ job }) => job ? [job] : []).sort((a, b) => a.createdAt - b.createdAt),
     failures: () => records().flatMap(({ failure }) => failure ? [failure] : []),
     notices: () => records().flatMap(({ receipt }) => receipt && Date.now() - receipt.updatedAt < RETENTION_MS ? [receipt] : []),
+    receipt: (id) => readJson(filePath(id))?.receipt,
+    putReceipt: (receipt) => save(receipt.id, { receipt }),
     putJob(job) {
       const event = job.errorCode && { type: "delivery.upload_queued", at: job.updatedAt, error_code: job.errorCode };
       save(job.id, { job, ...(event ? { event } : {}) });
@@ -337,25 +347,85 @@ function fileUploadState(directory) {
       else if (receipt) save(id, { receipt });
       else rmSync(join(directory, id + ".json"), { force: true });
       const history = records().flatMap((row) => [row.failure ?? row.receipt].filter(Boolean)).sort((a, b) => b.updatedAt - a.updatedAt);
-      for (const [i, row] of history.entries()) {
+      let recent = 0;
+      for (const row of history) {
         const name = row.id + ".json";
-        if (queueFilename.test(name) && (i >= 20 || row.updatedAt < since)) rmSync(join(directory, name), { force: true });
+        if (queueFilename.test(name) && (row.updatedAt < since || (!row.publisherId && recent++ >= 20))) {
+          rmSync(join(directory, name), { force: true });
+        }
       }
     },
   };
 }
 
+function makerOwnsDelivery(row, cfg) {
+  const sameSource = row.origin && row.deliveryRoute !== "relay" ? row.origin === cfg.origin : row.url === cfg.url;
+  return sameSource && row.connectionKey === relayConnectionKey(cfg);
+}
+
+function makerDirectDelivery({ inbox, state, offline }) {
+  const relayAvailable = (cfg) => deliveryRouteAvailable(cfg, offline);
+  const receipts = (cfg) => state.notices().filter((row) => row.publisherId && makerOwnsDelivery(row, cfg));
+  const unreachable = ({ view }) => ({ ...view, offline: true, message: view.message + " " + publisherUnreachable + "。" });
+  const updateReceipt = (receipt, row, activity) => {
+    if (!row) return unreachable(receipt);
+    const view = directDeliveryStatus({ ...activity, ...row }, receipt.publisherName);
+    if (JSON.stringify(view) !== JSON.stringify(receipt.view)) state.putReceipt({ ...receipt, view });
+    return view;
+  };
+  const queryPublisher = async (cfg, deviceId, query) => {
+    const selected = await inbox.select(cfg, { deviceId });
+    if (!selected.route) return null;
+    try {
+      return await query(selected.route.connection);
+    } catch (err) {
+      if (err.status !== 401) return null;
+      const again = await inbox.select(cfg, { deviceId, refresh: !selected.refreshed && err.data?.error !== "clock_skew" });
+      return again.route ? query(again.route.connection).catch(() => null) : null;
+    }
+  };
+  return {
+    relayAvailable,
+    owns: makerOwnsDelivery,
+    async choose(cfg, group) {
+      const { route, name: publisherName, hasPublisherDirectory } = await inbox.select(cfg, { group });
+      return {
+        direct: Boolean(route), publisherName, hasPublisherDirectory,
+        connection: route?.connection ?? (relayAvailable(cfg) ? cfg : null),
+        pendingMessage: publisherQueued(publisherName),
+      };
+    },
+    async show(cfg, id) {
+      const receipt = receipts(cfg).find((row) => row.id === id);
+      if (!receipt) return null;
+      const row = await queryPublisher(cfg, receipt.publisherId, (connection) => getDeliveryStatus({ ...connection, id }));
+      return updateReceipt(receipt, row);
+    },
+    async list(cfg) {
+      const byPublisher = Map.groupBy(receipts(cfg), ({ publisherId }) => publisherId);
+      const views = [];
+      // Query each original publisher once, independent of the number of receipts.
+      for (const [deviceId, rows] of byPublisher) {
+        const result = await queryPublisher(cfg, deviceId, listDeliveryStatus);
+        const byId = new Map((result?.deliveries ?? []).map((row) => [row.id, row]));
+        for (const receipt of rows) views.push(updateReceipt(receipt, byId.get(receipt.id), result));
+      }
+      return views;
+    },
+  };
+}
+
 function makerUploadQueue(state, lockPath) {
-  const matching = (cfg) => state.jobs().filter((row) => row.url === cfg.url && row.connectionKey === relayConnectionKey(cfg));
+  const matching = (cfg) => state.jobs().filter((row) => makerOwnsDelivery(row, cfg));
   return {
     background: true,
     matching,
     register(job) {
-      const existing = state.jobs().find((row) => row.url === job.url && row.connectionKey === job.connectionKey &&
+      const existing = matching({ url: job.url, accountId: job.connectionKey, origin: job.origin }).find((row) =>
         row.group === job.group && JSON.stringify(row.manifest) === JSON.stringify(job.manifest) &&
         JSON.stringify(row.files) === JSON.stringify(job.files));
       if (existing) return existing;
-      const stored = { ...job, attempts: 0, retryAt: 0 };
+      const stored = { ...job, routingVersion: 1, attempts: 0, retryAt: 0 };
       state.putJob(stored);
       return stored;
     },
@@ -402,16 +472,33 @@ async function retargetDelivery(dataDir, state, queue, cfg, { id, group }) {
   }
 }
 
-async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, refresh, dataDir }) {
-  const send = async (connection) => {
+function deliveryRouteAvailable(cfg, offline) {
+  return Boolean(cfg.url && cfg.relayEnabled !== false && (!offline || isLoopback(new URL(cfg.url))));
+}
+
+async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, refresh, dataDir, inbox, offline }) {
+  let deliveryRoute = job.deliveryRoute;
+  let publisherId = job.publisherId;
+  let publisherName = job.publisherName;
+  let selection;
+  const pin = () => {
+    checkOwnership();
+    const route = { deliveryRoute, publisherId, publisherName, ...(deliveryRoute === "relay" && { url: cfg.url }) };
+    Object.assign(job, route);
+    Object.assign(progress, route);
+    state.putJob({ ...progress, updatedAt: Date.now() });
+  };
+  const send = async (connection, direct = false) => {
     let publisherInfo;
-    if (isVersionedDelivery(job.manifest)) {
+    const versioned = isVersionedDelivery(job.manifest);
+    if (versioned || job.routingVersion && !direct && job.deliveryRoute == null) {
       publisherInfo = await ping({ ...connection, signal, details: true });
-      if (!Array.isArray(publisherInfo.accepts) && publisherInfo.lastPullAt == null && publisherInfo.relay?.features?.includes("group-snapshot")) {
+      if (direct) publisherInfo = directPublisherInfo(publisherInfo);
+      if (versioned && !Array.isArray(publisherInfo.accepts) && publisherInfo.lastPullAt == null && publisherInfo.relay?.features?.includes("group-snapshot")) {
         throw new RelayError("发布机连上后会自动收下。", { code: "publisher_unavailable", retryable: true });
       }
       // pushDelivery 校验成片去向，即使发布机尚不支持成片级交付。
-      if (!usesCutTargets(job.manifest)) await getDeliveryTargetGroup({ ...connection, signal }, job.group);
+      if (versioned && !usesCutTargets(job.manifest)) await getDeliveryTargetGroup({ ...connection, signal }, job.group);
     }
     if (job.copyOverlimit) {
       const info = publisherInfo ?? await ping({ ...connection, signal });
@@ -419,32 +506,76 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
         throw new RelayError("发布机上的 Hifabu 还无法接收超长文案，请在制作机改短后再交。", { code: "copy_too_long" });
       }
     }
-    await pushDelivery({
+    if (job.deliveryRoute == null) pin();
+    return pushDelivery({
       ...connection, id: job.id, group: job.group, manifest: job.manifest, files: job.files, retries: 0, signal, publisherInfo,
       onProgress: ({ deliverySent }) => { progress.sent = deliverySent; },
     });
   };
   const isUnauthorized = (err) => err.code === "unauthorized" || err.status === 401;
+  const unavailable = () => new RelayError(publisherQueued(publisherName), { code: "publisher_unavailable", retryable: true });
+  const directConnection = (route) => ({
+    ...route.connection,
+    token(context) {
+      checkOwnership();
+      return route.connection.token(context);
+    },
+  });
   try {
-    const grantMayHaveChanged = job.errorCode === "relay_disabled" || job.errorCode === "quota_exceeded";
-    const connection = grantMayHaveChanged ? (await refresh() ?? cfg) : cfg;
-    try {
-      await send(connection);
-    } catch (err) {
-      if (!isUnauthorized(err)) throw err;
-      const updated = await refresh();
-      if (!updated) throw err;
-      await send(updated);
+    let delivery;
+    selection = job.routingVersion && deliveryRoute !== "relay"
+      ? await inbox.select(cfg, { group: job.group, deviceId: publisherId, signal }) : null;
+    if (selection?.name) publisherName = selection.name;
+    if (selection?.route) {
+      const { route, refreshed } = selection;
+      deliveryRoute = "direct";
+      publisherId = route.deviceId;
+      try {
+        delivery = await send(directConnection(route), true);
+      } catch (err) {
+        if (!isUnauthorized(err)) throw err;
+        const again = await inbox.select(cfg, { group: job.group, deviceId: publisherId, signal,
+          refresh: !refreshed && err.data?.error !== "clock_skew" });
+        if (!again.route) throw unavailable();
+        delivery = await send(directConnection(again.route), true);
+      }
+    } else {
+      if (deliveryRoute === "direct") throw unavailable();
+      const grantMayHaveChanged = cfg.url && (cfg.relayEnabled === false || job.errorCode === "relay_disabled" || job.errorCode === "quota_exceeded");
+      const connection = grantMayHaveChanged ? (await refresh() ?? cfg) : cfg;
+      if (!deliveryRouteAvailable(connection, offline)) throw unavailable();
+      deliveryRoute = "relay";
+      inbox.recordRelay(cfg);
+      try {
+        delivery = await send(connection);
+      } catch (err) {
+        if (!isUnauthorized(err)) throw err;
+        const updated = await refresh();
+        if (!updated) throw err;
+        delivery = await send(updated);
+      }
     }
     checkOwnership();
     const updatedAt = Date.now();
-    const { id, url, connectionKey, notice } = job;
-    state.finishJob(id, null, updatedAt - RETENTION_MS, notice && { id, url, connectionKey, notice, updatedAt });
+    const { id, url, origin, connectionKey, notice } = job;
+    const receipt = deliveryRoute === "direct" ? { id, url, origin, connectionKey, notice, updatedAt, publisherId, publisherName,
+      view: directDeliveryStatus(delivery, publisherName) } : notice && { id, url, connectionKey, notice, updatedAt };
+    state.finishJob(id, null, updatedAt - RETENTION_MS, receipt);
   } catch (err) {
     checkOwnership();
     const updatedAt = Date.now();
     const errorCode = err.code ?? "upload_failed";
-    const row = { ...job, updatedAt, sent: progress.sent, errorCode };
+    const row = { ...job, updatedAt, sent: progress.sent, errorCode, publisherName };
+    const noReachableRoute = !job.deliveryRoute && selection?.hasPublisherDirectory && err.retryable;
+    if (deliveryRoute === "direct" || deliveryRoute == null || noReachableRoute) {
+      if (err.retryable || isUnauthorized(err) || [507, 409].includes(err.status) || err.code === "group_not_found") {
+        const attempts = job.attempts + 1;
+        const reason = err.status === 507 ? "发布机磁盘快满了，空出空间后会自动接着交。"
+          : err.code === "inbox_busy" ? "发布机正在收其他文件，这一期会自动接着交。" : publisherQueued(publisherName);
+        state.putJob({ ...row, directQueue: true, attempts, retryAt: updatedAt + directRetryDelay(attempts), reason });
+        return;
+      }
+    }
     if (err.code === "group_not_found") {
       const groupOptions = err.data?.groups ?? [];
       if (groupOptions.length === 1) {
@@ -472,17 +603,18 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
       state.putJob({ ...row, attempts, retryAt, reason });
       return;
     }
-    const { id, url, connectionKey, title, group, totalBytes, createdAt, uploadBytesPerSecond } = job;
+    const { id, url, origin, connectionKey, title, group, totalBytes, createdAt, uploadBytesPerSecond } = job;
     const nextStep = errorCode === "source_unavailable" || errorCode === "hash_mismatch" ? "检查制作机上的素材，选好文件后重新交付。"
       : errorCode === "copy_too_long" ? "请在制作机改短后再交。"
       : errorCode === "publisher_outdated" || errorCode === "schema_unsupported" ? "先在发布机更新 Hifabu。"
       : "在 Hifabu 查看这个投递的详情。";
-    state.finishJob(id, { id, url, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
-      sent: progress.sent, errorCode, reason: err.message, nextStep }, updatedAt - RETENTION_MS);
+    const reason = deliveryRoute === "direct" && err.status ? "发布机这次没能收下，请查看投递详情。": err.message;
+    state.finishJob(id, { id, url, origin, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
+      sent: progress.sent, errorCode, reason, nextStep, publisherName, deliveryRoute }, updatedAt - RETENTION_MS);
   }
 }
 
-async function runUploader({ state, queue, lockPath, connection, refresh, dataDir }) {
+async function runUploader({ state, queue, lockPath, connection, refresh, dataDir, inbox, offline }) {
   const cfg = connection();
   if (!cfg || !queue.matching(cfg).some((row) => !row.hold)) return;
   const lock = await acquireLock(lockPath);
@@ -493,9 +625,9 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
     if (!lock.owns() || !current || current.url !== cfg.url || current.accountId !== cfg.accountId) controller.abort();
     controller.signal.throwIfAborted();
   };
-  const secure = (source) => ({ ...source, async token() {
+  const secure = (source) => ({ ...source, async token(context) {
     checkOwnership();
-    const token = await source.token();
+    const token = await source.token(context);
     checkOwnership();
     return token;
   } });
@@ -522,10 +654,13 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
       controller.abort(err);
     }
   }, heartbeatMs).unref();
-  const awake = process.platform === "darwin"
-    ? spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {}).unref()
-    : null;
   try {
+    for (const job of queue.matching(cfg)) {
+      if (job.directQueue && !job.hold && job.uploaderPid !== process.pid && job.retryAt > Date.now()) {
+        checkOwnership();
+        state.putJob({ ...job, retryAt: 0 });
+      }
+    }
     for (;;) {
       checkOwnership();
       const jobs = queue.matching(cfg).filter((row) => !row.hold);
@@ -536,10 +671,17 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
         await wait(Math.min(heartbeatMs, ...jobs.map((row) => row.retryAt - now)), undefined, { signal: controller.signal });
         continue;
       }
-      progress = { ...job, uploaderPid: process.pid, errorCode: null, updatedAt: now };
+      progress = { ...job, uploaderPid: process.pid, directQueue: false, errorCode: null, updatedAt: now };
       sample = { sent: job.sent, at: now };
       state.putJob(progress);
-      await uploadJob(job, secured, { state, signal: controller.signal, checkOwnership, progress, refresh: renew, dataDir });
+      const awake = process.platform === "darwin"
+        ? spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {}).unref()
+        : null;
+      try {
+        await uploadJob(job, secured, { state, signal: controller.signal, checkOwnership, progress, refresh: renew, dataDir, inbox, offline });
+      } finally {
+        awake?.kill();
+      }
       progress = null;
     }
   } catch (err) {
@@ -547,7 +689,6 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
     return true;
   } finally {
     clearInterval(timer);
-    awake?.kill();
     await lock.release();
   }
 }
@@ -620,6 +761,16 @@ function printHuman(name, data) {
     console.log(data.manifest);
   } else if (name === "delivery.retarget") {
     console.log(data.message);
+  } else if (name === "status") {
+    console.log(data.message);
+    if (data.details?.selected) {
+      const paths = { local: "这台电脑的发布机", remote: "另一台电脑的发布机", relay: "Hifabu 传片" };
+      console.log(`交付路径 · ${paths[data.details.selected.kind]}`);
+    }
+    for (const { kind, result, elapsedMs } of data.details?.attempts ?? []) {
+      const target = kind === "local" ? "这台电脑的发布机" : "另一台电脑的发布机";
+      console.log(`${target} · ${result} · ${elapsedMs}ms`);
+    }
   } else {
     if (data.warning) console.log(data.warning);
     const rows = data.deliveries ?? [data];
@@ -648,23 +799,25 @@ try {
     credentialName: "device.json", persistMachineToken: false, defaultRole: "maker",
   });
   const cloud = makeCloud();
-  const makerConnection = () => {
-    const cfg = cloud.relayConnection();
-    if (!cfg) throw Object.assign(new Error("这台电脑还没登录 Hifabu。"), { code: "cloud_login_required", hint: "hifabu cloud login" });
-    if (cfg.role !== "maker" || !cfg.url) {
-      throw Object.assign(new Error("这台电脑暂时无法传片，请核对 Hifabu 登录状态。"), { code: "maker_relay_unavailable" });
-    }
-    if (offline && !isLoopback(new URL(cfg.url))) {
-      throw Object.assign(new Error("离线模式只能连接本机的 Hifabu。"), { code: "offline_mode" });
-    }
-    return cfg;
-  };
   const connection = (api = cloud) => {
     const cfg = api.relayConnection();
-    if (cfg?.role === "maker" && cfg.url && (!offline || isLoopback(new URL(cfg.url)))) return cfg;
+    if (cfg?.role === "maker") return cfg;
   };
+  const makerConnection = () => {
+    const cfg = connection();
+    if (!cfg) throw Object.assign(new Error("这台电脑还没登录 Hifabu。"), { code: "cloud_login_required", hint: "hifabu cloud login" });
+    return cfg;
+  };
+  const inbox = createMakerInbox({
+    dataDir, pointerPath: join(readEnv("HIFABU_HOME") ?? homedir(), ".local", "state", "versekit", "inbox.json"), offline, pidAlive,
+    saveJson(path, data) {
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      saveJson(path, data);
+    },
+  });
   const state = fileUploadState(join(dataDir, "queue"));
   const uploadQueue = makerUploadQueue(state, lockPath);
+  const directDelivery = makerDirectDelivery({ inbox, state, offline });
   async function kickUploader() {
     if (!state.jobs().some((row) => !row.hold)) return;
     const { live, pid } = readLock(lockPath);
@@ -689,7 +842,7 @@ try {
         log(`[upload] ${err.code ?? "cloud_refresh_failed"} 暂时无法更新 Hifabu 登录。`);
       }
     };
-    const options = { state, queue: uploadQueue, lockPath, dataDir, refresh, connection: () => connection(usesEnvironment ? cloud : makeCloud()) };
+    const options = { state, queue: uploadQueue, lockPath, dataDir, refresh, inbox, offline, connection: () => connection(usesEnvironment ? cloud : makeCloud()) };
     // Recheck after releasing the lock in case a foreground command saw the
     // live worker while it was finishing and queued another job.
     while (await runUploader(options)) {}
@@ -707,20 +860,34 @@ try {
       if (command.name !== "scan" && !(command.name === "cloud.logout" && process.env.HIFABU_DEVICE_TOKEN !== undefined)) {
         await kickUploader();
       }
-      if (["work.push", "delivery.list", "delivery.show", "delivery.retarget", "group.list"].includes(command.name)) {
+      if (["work.push", "delivery.list", "delivery.show", "delivery.retarget", "group.list", "status"].includes(command.name)) {
         await cloud.prepareEnvironmentCredential();
       }
       const handlers = {
         ...cloud,
         ...createDeliveryHandlers({
-          makerConnection, state, uploadQueue, defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
+          makerConnection, state, uploadQueue, directDelivery, defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
         }),
         scan: scanProject,
-        "group.list": () => makerGroupList(makerConnection()),
+        async "group.list"() {
+          const cfg = makerConnection();
+          const { route } = await inbox.select(cfg);
+          return makerGroupList(directDelivery.relayAvailable(cfg) ? cfg : null, route);
+        },
+        status({ details }) {
+          const cfg = connection();
+          const deliveries = cfg ? uploadQueue.list(cfg) : [];
+          const queued = deliveries.filter((row) => row.queued).length;
+          const uploading = deliveries.length - queued;
+          const message = cfg ? `交付排队 ${queued} 期，正在交付 ${uploading} 期。` : "这台电脑还没登录 Hifabu。";
+          return { loggedIn: Boolean(cfg), queued, uploading, message, ...(details && { details: cfg ? inbox.details(cfg) : null }) };
+        },
         "project.prepare": (args) => prepareProject(dataDir, args),
         "delivery.retarget": (args) => retargetDelivery(dataDir, state, uploadQueue, makerConnection(), args),
       };
+      const logoutConnection = command.name === "cloud.logout" ? connection() : null;
       let data = await handlers[command.name](args);
+      if (logoutConnection && !data.loggedIn) inbox.clear(logoutConnection, (path) => rmSync(path, { force: true }));
       if (command.name === "cloud.login" && data.state === "waiting") {
         console.error(`请在浏览器核对 ${data.code} 后点「允许」。接入地址：${data.url}`);
         const deadline = data.expiresAt + 2000;
@@ -740,6 +907,19 @@ try {
         }
       }
       if ((command.name === "work.push" && !data.dryRun) || ["cloud.login", "delivery.retarget"].includes(command.name)) await kickUploader();
+      if (command.name === "work.push" && !data.dryRun && data.route === "direct") {
+        const deadline = Date.now() + 500;
+        let receipt = state.receipt(data.id);
+        while (!receipt && Date.now() < deadline) {
+          await wait(25);
+          receipt = state.receipt(data.id);
+        }
+        if (receipt?.publisherId) {
+          const { publisherName } = receipt;
+          const prefix = data.confirmBlocked > 0 ? data.message.split("。", 1)[0] + "。" : "";
+          data = { ...data, publisherName, message: prefix + directDelivered(publisherName) + `投递 ${data.id}。` };
+        }
+      }
       const update = updateCheckCommands.has(command.name) && !data.dryRun
         ? await checkPluginUpdate({ dataDir, offline })
         : undefined;

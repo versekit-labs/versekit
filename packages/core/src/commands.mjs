@@ -1232,6 +1232,19 @@ export const MAKER_COMMANDS = [
     card: null,
     audit: "never",
   },
+  {
+    name: "status",
+    roles: ["maker"],
+    summary: "查看制作机的交付状态",
+    permission: "local",
+    remote: false,
+    localOnly: true,
+    args: { details: "boolean?" },
+    http: null,
+    cli: { usage: "hifabu status [--details]" },
+    card: null,
+    audit: "never",
+  },
 ];
 
 // 云端命令只挂在 Hifabu 账号服务，供它的 CLI 和 HTTP 投影使用。

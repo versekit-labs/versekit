@@ -203,7 +203,10 @@ export function formatWorkPush(data) {
     for (const cut of data.cuts ?? []) {
       if (cut.platforms) lines.push(`  ${cut.title}（${cut.language}） → ${cut.platforms.join("、") || "无平台"}`);
     }
-    for (const file of data.files) lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? "已在 Hifabu" : "需上传"}`);
+    for (const file of data.files) {
+      const present = data.route === "direct" ? "已在发布机" : "已在 Hifabu";
+      lines.push(`  ${file.name} · ${formatBytes(file.size)} · ${file.upload === false ? present : "需上传"}`);
+    }
     for (const row of data.rejected) lines.push(`  ${row.cut}：${row.reason}`);
   } else if (data.warning && !data.message.includes(data.warning.message)) lines.push(data.warning.message);
   for (const { cut, account, code, reason, nextStep, blocksConfirm } of data.problems ?? []) {
@@ -275,6 +278,25 @@ function remoteDeliveryStatus(row, activity) {
   };
 }
 
+export const directDelivered = (name) => `已经直接交到${name || "发布机"}。`;
+
+export function directDeliveryStatus(row, name) {
+  const view = remoteDeliveryStatus(row, row);
+  const advisory = confirmBlockMessage(view.summary?.confirmBlocked);
+  const summary = view.message.startsWith(advisory) ? view.message.slice(advisory.length) : view.message;
+  return {
+    ...view, route: "direct", publisherName: name,
+    ...(view.state === "waiting" && { label: "已交到发布机", message: directDelivered(name), offline: false }),
+    ...(view.state === "downloading" && { label: "发布机在处理", message: directDelivered(name) + "正在处理作品。" }),
+    ...(view.state === "awaiting_confirmation" && { message: advisory + directDelivered(name) + summary }),
+  };
+}
+
+// A new inbox can accept v1 before its first pull has recorded an accepts array.
+export function directPublisherInfo(info) {
+  return info?.features?.includes("direct-inbox") && !info.accepts ? { ...info, accepts: [DELIVERY_V1] } : info;
+}
+
 async function estimateTransfer(cfg, files, details) {
   const estimates = await Promise.all(files.map(async ({ name, size, sha256 }) => {
     const status = details ? await getBlobStatus({ ...cfg, sha256 }).catch((error) => ({ error })) : null;
@@ -286,7 +308,8 @@ async function estimateTransfer(cfg, files, details) {
   const error = estimates.find((estimate) => estimate.error)?.error;
   const warning = error && {
     code: error.code,
-    message: error.code === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。",
+    message: cfg.direct ? "暂时查不到发布机上已有的文件，未确认的文件按需要上传估算。"
+      : error.code === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。",
   };
   const totalBytes = files.reduce((n, { size }) => n + size, 0);
   const bytes = estimates.reduce((n, estimate) => n + estimate.bytes, 0);
@@ -304,9 +327,10 @@ async function estimateTransfer(cfg, files, details) {
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
-export function createDeliveryHandlers({ makerConnection, state, uploadQueue, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, log = () => {} }) {
+export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, log = () => {} }) {
   const uploading = new Map();
-  const sameMaker = (row, cfg) => row.url === cfg.url && (row.connectionKey ? row.connectionKey === relayConnectionKey(cfg) : !cfg.accountId);
+  const sameMaker = (row, cfg) => directDelivery ? directDelivery.owns(row, cfg)
+    : row.url === cfg.url && (row.connectionKey ? row.connectionKey === relayConnectionKey(cfg) : !cfg.accountId);
   const makerFailures = (cfg) => state.failures().filter((row) => sameMaker(row, cfg) && Date.now() - row.updatedAt < RETENTION_MS);
   const withNotice = (view, notices) => {
     const notice = notices.get(view.id);
@@ -319,12 +343,14 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
     const progress = deliveryProgress(row.sent, row.totalBytes, speed);
     const state = row.queued ? "queued" : row.errorCode ? "failed" : "uploading";
     const { id, title, group, totalBytes, createdAt, updatedAt } = row;
-    const view = { id, title, group, totalBytes, createdAt, updatedAt, lastPullAt, state, progress };
+    const view = { id, title, group, totalBytes, createdAt, updatedAt, lastPullAt, state, progress,
+      ...(row.deliveryRoute === "direct" && { route: "direct" }), ...(row.publisherName && { publisherName: row.publisherName }) };
     if (state === "queued") {
       const { errorCode, retryAt } = row;
       const reason = errorCode === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : row.reason;
       let message = "已登记，等后台上传。";
-      if (errorCode === "relay_disabled") message = reason;
+      if (row.directQueue) message = row.reason;
+      else if (errorCode === "relay_disabled") message = reason;
       else if (uploadQueue?.background && (row.hold || relayQueueBlockMessage(errorCode) || relayInterrupted(errorCode) ||
           ["group_not_found", "publisher_unavailable"].includes(errorCode))) {
         message = reason ?? message;
@@ -410,22 +436,25 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const canDefer = (err) => !!uploadQueue && (err.code === "relay_disabled" ||
         (uploadQueue.background && (err.retryable || relayQueueBlockMessage(err.code) ||
           err.code === "group_not_found" || err.code === "unauthorized")));
-      const probe = { ...cfg, signal: !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
+      const routing = directDelivery ? await directDelivery.choose(cfg, groupName) : { connection: cfg };
+      const { direct, connection, publisherName, pendingMessage } = routing;
+      const probe = { ...connection, direct, signal: !direct && !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
       const defer = (err) => {
         if (!canDefer(err)) throw err;
         const groups = err.data?.groups ?? [];
-        const message = relayQueueBlockMessage(err.code) ??
+        const message = direct || routing.hasPublisherDirectory && relayInterrupted(err.code) ? pendingMessage : relayQueueBlockMessage(err.code) ??
           (err.code === "group_not_found" && groups.length === 1 ? `发布机上只有「${groups[0]}」，Hifabu 会改交到这个组。`
             : err.code === "group_not_found" ? "Hifabu 会核对账号组并接着传。" : "发布机连上后会自动收下。");
         warnings.push({ code: err.code, message });
         return null;
       };
-      const details = await ping({ ...probe, details: true }).catch((err) => {
+      const details = connection && await ping({ ...probe, details: true }).then((info) => direct ? directPublisherInfo(info) : info).catch((err) => {
         if (canDefer(err)) return defer(err);
         if (explicit || multiCover || (dryRun && !err.retryable)) throw err;
         warnings.push({ code: err.code, message: "暂时连不上 Hifabu，按所有文件都需要上传估算。" });
         return null;
       });
+      if (!connection && pendingMessage) warnings.push({ code: "publisher_unavailable", message: pendingMessage });
       const waitingForPublisher = uploadQueue?.background && deliveryV1 && details &&
         !Array.isArray(details.accepts) && details.lastPullAt == null && details.relay?.features?.includes("group-snapshot");
       if (waitingForPublisher) warnings.push({ code: "group_snapshot_unavailable", message: "发布机连上后会自动收下。" });
@@ -511,20 +540,22 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       };
       const [{ result, transfer, warning: transferWarning }, historyPreview] = await Promise.all([
         estimateTransfer(probe, unique, details),
-        dryRun && deliveryV1 ? previewPublishedChanges(cfg, raw.work.key, raw, checked, previewCuts) : noPublishedPreview,
+        dryRun && deliveryV1 && connection ? previewPublishedChanges(connection, raw.work.key, raw, checked, previewCuts) : noPublishedPreview,
       ]);
       if (transferWarning) warnings.push(transferWarning);
       if (dryRun) {
         const { freeBytes = null, minFreeBytes = MIN_FREE_BYTES } = details ?? {};
-        if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: "暂时查不到 Hifabu 的剩余传片空间。" });
+        if (freeBytes == null && details) warnings.push({ code: "disk_unknown", message: direct ? "暂时查不到发布机的剩余空间。" : "暂时查不到 Hifabu 的剩余传片空间。" });
         if (freeBytes != null && freeBytes - result.bytes < minFreeBytes) {
           const gb = (n) => `${(n / 1024 ** 3).toFixed(1)}GB`;
-          const message = uploadQueue?.background ? "Hifabu 传片空间暂时满了，交付会先排队。"
+          const message = direct ? "发布机磁盘快满了，交付会先排队。"
+            : uploadQueue?.background ? "Hifabu 传片空间暂时满了，交付会先排队。"
             : `Hifabu 传片空间不足，剩余 ${gb(freeBytes)}，交付后需保留 ${gb(minFreeBytes)}。已送到发布机的旧投递满 7 天会自动清理。`;
           warnings.push({ code: "disk_low", message });
         }
         return {
           dryRun: true, group: groupName, title: checked.t, ...result, transfer,
+          ...(direct && { route: "direct", publisherName }),
           freeBytes, minFreeBytes, rejected: targetPlatforms ? rejected.filter(({ platform }) => targetPlatforms.includes(platform)) : rejected,
           ...copyNotes, warnings: [...warnings, ...reportWarnings()], ...historyPreview, ...((copyRefusal || advisory) ? { message: copyRefusal ?? advisory } : {}),
           ...(deliveryV1 ? { cuts: previewCuts } : {}),
@@ -548,7 +579,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
         ...(warnings.length ? { warning: warnings[0] } : {}),
       });
       if (uploadQueue) {
-        const job = uploadQueue.register({ ...upload, manifest: wire, files: unique,
+        const job = uploadQueue.register({ ...upload, manifest: wire, files: unique, ...(publisherName && { publisherName }),
+          ...(directDelivery && { origin: cfg.origin }),
           ...(deferredCopyCheck && explicitOverages.length ? { copyOverlimit: true } : {}) });
         const sent = await uploadQueue.flush?.(cfg, job.id);
         if (sent?.delivery) return submitted(sent.delivery);
@@ -556,7 +588,10 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
           throw Object.assign(sent.failure, { hint: `${sent.nextStep} 投递号 ${job.id}` });
         }
         const relayDisabled = sent?.failure?.code === "relay_disabled" || warnings.some(({ code }) => code === "relay_disabled");
-        const message = relayDisabled
+        const noReachableRoute = !connection || routing.hasPublisherDirectory && warnings.some(({ code }) => relayInterrupted(code));
+        const message = noReachableRoute && pendingMessage ? `${pendingMessage}投递 ${job.id}。`
+          : direct ? `已登记，后台会交给${publisherName || "发布机"}。投递 ${job.id}。`
+          : relayDisabled
           ? `已排队，投递 ${job.id}。${RELAY_DISABLED_QUEUE_MESSAGE}`
           : warnings.some(({ code }) => relayInterrupted(code)) && uploadQueue.background
           ? `${OFFLINE_QUEUE_MESSAGE}发布机连上后会自动收下。投递 ${job.id}。`
@@ -568,7 +603,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
             (warnings.some(({ code }) => code === "group_snapshot_unavailable") ? "发布机连上后会自动收下。" : "");
         const warning = relayDisabled ? { code: "relay_disabled", message: RELAY_DISABLED_QUEUE_MESSAGE }
           : warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
-        return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes(), message: advisory + message, ...(warning ? { warning } : {}) };
+        return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes(), message: advisory + message,
+          ...(direct && { route: "direct" }), ...(publisherName && { publisherName }), ...(warning ? { warning } : {}) };
       }
       log(needsUpload ? `[relay] 上传文件并提交清单到中转…` : `[relay] 提交清单到中转…`);
       uploading.set(id, upload);
@@ -596,13 +632,16 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const cfg = makerConnection();
       const active = uploadQueue ? uploadQueue.list(cfg) : [...uploading.values()].filter((row) => sameMaker(row, cfg));
       const local = active.concat(makerFailures(cfg));
-      const result = await listDeliveryStatus(cfg).catch((err) => {
-        if (!local.length || (!err.retryable && !relayQueueBlockMessage(err.code) && err.code !== "unauthorized")) throw err;
+      const direct = await directDelivery?.list(cfg) ?? [];
+      const result = directDelivery && !directDelivery.relayAvailable(cfg) ? { deliveries: [] } : await listDeliveryStatus(cfg).catch((err) => {
+        if (!(local.length || direct.length) || (!err.retryable && !relayQueueBlockMessage(err.code) && err.code !== "unauthorized")) throw err;
         return { deliveries: [], warning: local.some((row) => row.hold === "login") ? undefined : "暂时无法查询 Hifabu 上的其他投递。" };
       });
       const { lastPullAt = null, downloadBytesPerSecond, warning } = result;
       const notices = makerNotices(cfg);
-      const deliveries = result.deliveries.map((row) => withNotice(remoteDeliveryStatus(row, { lastPullAt, downloadBytesPerSecond }), notices));
+      const directIds = new Set(direct.map(({ id }) => id));
+      const deliveries = direct.concat(result.deliveries.filter(({ id }) => !directIds.has(id))
+        .map((row) => withNotice(remoteDeliveryStatus(row, { lastPullAt, downloadBytesPerSecond }), notices)));
       const remoteIds = new Set(deliveries.map((row) => row.id));
       for (const row of local) if (!remoteIds.has(row.id)) deliveries.push(localStatus(row, lastPullAt));
       deliveries.sort((a, b) => b.createdAt - a.createdAt);
@@ -614,11 +653,17 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, de
       const cfg = makerConnection();
       const active = uploadQueue ? uploadQueue.list(cfg).find((row) => row.id === id) : uploading.get(id);
       if (active && sameMaker(active, cfg)) return localStatus(active);
+      const direct = await directDelivery?.show(cfg, id);
+      if (direct) return withNotice(direct, makerNotices(cfg));
+      const failed = makerFailures(cfg).find((row) => row.id === id);
+      if (directDelivery && !directDelivery.relayAvailable(cfg)) {
+        if (failed) return localStatus(failed);
+        fail("找不到这条投递。请核对投递号，或查看最近的投递。");
+      }
       try {
         const cloud = await getDeliveryStatus({ ...cfg, id });
         return withNotice(remoteDeliveryStatus(cloud, cloud), makerNotices(cfg));
       } catch (err) {
-        const failed = makerFailures(cfg).find((row) => row.id === id);
         if (failed && (err.status === 404 || err.retryable || err.code === "relay_disabled")) return localStatus(failed);
         throw err;
       }
