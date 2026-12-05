@@ -35,18 +35,23 @@ function preventIdleSleep(log) {
 }
 
 /** The publisher owns key storage and rotation. Read its current keyset on every request. */
-export function createInbox({ deviceId, getKeys, preventSleep = preventIdleSleep }, { now, log }) {
+export function createInbox({ deviceId, getKeys, preventSleep = preventIdleSleep, onDelivery = () => {} }, { now, log }) {
   if (typeof deviceId !== "string" || !validId.test(deviceId) || typeof getKeys !== "function") {
     throw new Error("relay：收件模式需要发布机设备编号与钥匙读取函数");
   }
   const pullToken = randomBytes(32).toString("base64url");
   let rejectedAt = -Infinity;
-  const reject = (error, message, extra) => {
+  let lastRejected = null;
+  const noteRejection = ({ error, message }) => {
+    if (!message) return;
     const at = now();
+    lastRejected = { at, error_code: error, message };
     if (at < rejectedAt || at - rejectedAt >= 60_000) {
       rejectedAt = at;
       log(`[relay] ${error} ${message}`);
     }
+  };
+  const reject = (error, message, extra) => {
     return { status: 401, reply: { error, message, ...extra } };
   };
   const unauthorized = () => reject("unauthorized", "发布机无法验证收件请求");
@@ -111,5 +116,8 @@ export function createInbox({ deviceId, getKeys, preventSleep = preventIdleSleep
     };
   }
 
-  return { authenticate, deny: () => unauthorized().reply, deviceId, pullToken, holdAwake };
+  return {
+    authenticate, deny: () => unauthorized().reply, deviceId, pullToken, holdAwake, noteRejection,
+    lastRejected: () => lastRejected, onDelivery,
+  };
 }

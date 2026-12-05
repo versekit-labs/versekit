@@ -2799,6 +2799,8 @@ const readMeta = (key) => {
 
 export const getRelayDelivery = (id) => readMeta(relayKey(id));
 export const setRelayDelivery = (id, record) => putMeta(relayKey(id), record);
+export const latestWorkDelivery = (workId) => readMeta(`work.delivery.${workId}`);
+export const setLatestWorkDelivery = (workId, value) => putMeta(`work.delivery.${workId}`, value);
 export function relayDeviceId() {
   const existing = readMeta(RELAY_DEVICE_ID_KEY);
   if (existing) return existing;

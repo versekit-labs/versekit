@@ -77,7 +77,7 @@ async function reuseFile(dest, sha, size, candidates) {
  *   onProgress(p)           { id, name, title, received, total } 或 null（没有在下载的）
  *   onEvent(e)              这一轮的进展（ACC-relay-06）：round{total} / begin{index,total,id,title,size} / ingested / failed / pending
  */
-export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, localFiles = () => [], localRetries = [], retryOnly = false, onReported = () => {}, onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
+export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, sourceBlobPath, isCurrent = () => true, localFiles = () => [], localRetries = [], retryOnly = false, onReported = () => {}, onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
   const out = { seen: 0, ingested: [], failed: [], skipped: [], pending: [], waiting: [] };
   let listError;
   const { deliveries: remote = [], waitingForPublisherUpdateCount, waitingForPublisherUpdateBatch } = retryOnly ? {} : await listDeliveries(
@@ -105,6 +105,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
   });
 
   for (const d of deliveries) {
+    if (!isCurrent()) return out;
     // 中转是外部输入：id 和 sha 要长得对，才拿来拼本地路径。
     if (!wellFormed(d)) {
       log("[relay] 跳过一条格式不对的投递");
@@ -121,11 +122,14 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
         log(`[relay] 回报 ${d.id} 没送到（下一轮补报）：${err.message}`);
       }
     };
-    if (known?.state === "ingested" || known?.state === "failed") {
+    const reportKnown = async (saved) => {
       // 本机已经处理过；中转还显示待拉取，说明上次的回报没送到：补报，不再入库。
       out.skipped.push(d.id);
-      const { state, reason, summary, errorCode, nextStep } = known;
+      const { state, reason, summary, errorCode, nextStep } = saved;
       await reportResult({ state, reason, summary, errorCode, nextStep }, local && state);
+    };
+    if (known?.state === "ingested" || known?.state === "failed") {
+      await reportKnown(known);
       continue;
     }
 
@@ -158,6 +162,9 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       const files = versioned ? deliveryFiles(d.manifest) : d.blobs;
       const workFiles = local ? [] : new Set(localFiles(d));
       async function* candidates(sha) {
+        const source = sourceBlobPath?.(sha);
+        if (source) yield source;
+        if (sourceBlobPath) return;
         yield* workFiles;
         yield* inboxFiles(inboxDir, sha);
       }
@@ -236,6 +243,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
     }
     onProgress(null);
     await reporting;
+    if (!isCurrent()) return out;
 
     if (!failure) {
       if (started != null) {
@@ -244,9 +252,18 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       } else if (!local && d.progress) {
         await report({ state: "downloading", progress: null }).catch((err) => log(`[relay] 清除 ${d.id} 上次下载进度失败：${err.message}`));
       }
+      if (!isCurrent()) return out;
+      // The local inbox and the relay may finish downloading the same delivery concurrently.
+      const accepted = getRecord(d.id);
+      if (accepted?.state === "ingested") {
+        await reportKnown(accepted);
+        continue;
+      }
       let res;
       try {
-        res = await ingest(d, paths);
+        const result = ingest(d, paths);
+        // A synchronous publisher commits and records acceptance in the same turn.
+        res = typeof result?.then === "function" ? await result : result;
       } catch (err) {
         failure = { errorCode: err.code ?? "ingest_failed", reason: err.message, nextStep: err.hint, action: err.action };
       }
@@ -257,6 +274,11 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
         await reportResult({ state: "ingested", reason: res?.reason, summary: res?.summary }, local && "ingested");
         continue;
       }
+    }
+    const accepted = getRecord(d.id);
+    if (accepted?.state === "ingested") {
+      await reportKnown(accepted);
+      continue;
     }
     const { errorCode, reason, action } = failure;
     if (waitsForPublisherSetup(errorCode)) {

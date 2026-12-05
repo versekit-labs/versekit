@@ -17,6 +17,7 @@ import { paths, migrate, open, getMeta, isInitialised, emit, retireBilibiliCapti
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
+import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { offlineError, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
@@ -467,7 +468,7 @@ async function qrStatus(accountId, account, session, log = () => {}) {
   return { mode: "qr", state: "waiting", qr: session.qr, ...(refreshed ? { refreshed: true } : {}), note: "等待用手机小红书扫码…" };
 }
 
-function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offline }) {
+function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, offline }) {
   const core = createCoreHandlers({
     adapters,
     log,
@@ -476,6 +477,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offli
     updater: service.installLayout().installed ? { apply: () => startManualUpdate(log) } : null,
     uploadQueue,
     machineRelay,
+    inbox,
     offline,
   });
   // 登录也按适配器分派：有 login() 的平台自己决定怎么登录（B站=页面扫码），
@@ -997,9 +999,12 @@ async function cmdServe() {
   // 离线模式连适配器都不加载：不会有任何东西能走到真实平台。
   const { adapters, errors } = offline ? { adapters: [], errors: [] } : await loadAdapters();
   const log = (m) => (human ? console.log(m) : console.error(m));
-  const { relayConnection: machineRelay, ...cloud } = createCloudHandlers({
+  let inbox;
+  const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, ...cloud } = createCloudHandlers({
     offline, openBrowser, log, credentialsDir: paths().credentials,
     onPublisherLinked: () => handlers.reportPublisherGroups(),
+    publisherInbox: !offline,
+    onPublisherIdentityChange: () => { void inbox?.identityChanged(); },
   });
   const uploadQueue = createRelayUploadQueue({
     log,
@@ -1018,7 +1023,20 @@ async function cmdServe() {
       emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
     },
   });
-  const handlers = daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, offline });
+  const handlers = daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox: () => inbox, offline });
+  if (!offline) {
+    inbox = createPublisherInbox({
+      stateDir: paths().state, identity: publisherIdentity, refresh: refreshPublisherInbox,
+      snapshot: handlers.inboxGroupSnapshot, pull: handlers.pullInbox, log,
+      onFailure(payload) {
+        try {
+          emit({ type: "inbox.failed", severity: "warn", payload });
+        } catch {
+          log("[inbox] inbox_event_failed 无法保存收件故障事件");
+        }
+      },
+    });
+  }
   const port = Number(val("--port") ?? 8787);
   const host = has("--lan") ? "0.0.0.0" : "127.0.0.1";
   updateConfig({ server: { port, host } });
@@ -1027,7 +1045,7 @@ async function cmdServe() {
     apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
     busy: activeLogins,
   } : null;
-  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate });
+  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate, inbox });
   void handlers.reportPublisherGroups();
   uploadQueue.start();
   if (offline) log("离线模式：不会访问任何平台");
@@ -1044,12 +1062,13 @@ async function cmdServe() {
       if (stopping) return;
       stopping = true;
       uploadQueue.stop();
+      const inboxClosed = inbox?.close().catch((err) => log(`[inbox] inbox_shutdown_failed ${err.message}`));
       log(`\n收到 ${sig}，正在停止`);
       // Chrome 是 detached 起的，不在这里关就会变成孤儿（#91）。先关浏览器：daemon.close() 可能被未断开的连接拖住，
       // 拖住时进程被强杀，Chrome 就留下了（#339）。
       const closed = await closeAllAccounts({ shutdown: true }).catch(() => 0);
       if (closed) log(`已关闭 ${closed} 个账号浏览器`);
-      await Promise.race([daemon.close().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+      await Promise.all([inboxClosed, Promise.race([daemon.close().catch(() => {}), wait(3000, undefined, { ref: false })])]);
       process.exit(0);
     });
   }
@@ -1656,6 +1675,20 @@ async function cmdDelivery() {
   const data = await send("delivery.show", { id: pos[2] });
   if (human) printDelivery(data, { showCuts: true });
   else out(data);
+}
+
+async function cmdInbox() {
+  const command = findCommand("inbox.status");
+  if (pos[1] !== "status" || pos.length !== 2) throw new Error(command.cli.usage);
+  const result = await send(command.name);
+  if (!human) return out(result);
+  if (!result.receiving) return console.log(`现在收不了直接交来的成片：${result.error.message}（${result.error.error_code}）`);
+  console.log(`收件服务正在运行 · 端口 ${result.port} · 监听 ${result.addresses.join("、")}`);
+  console.log(`正在上传 ${result.activeUploads} 个 · 已接收 ${formatBytes(result.receivedBytes)}`);
+  const registration = result.lastRegistration;
+  console.log(registration ? `上次登记 ${fmtTime(registration.at)} · ${registration.ok ? "成功" : `${registration.message}（${registration.error_code}）`}` : "还没有登记结果");
+  const rejection = result.lastRejected;
+  if (rejection) console.log(`上次拒绝 ${fmtTime(rejection.at)} · ${rejection.message}（${rejection.error_code}）`);
 }
 
 /** hifabu relay serve|status|connect|pull|token（#226）。serve 是云端（volc1）上跑的中转，不需要数据库。 */
@@ -2456,6 +2489,7 @@ function usage() {
       "  hifabu relay connect <地址> --token <token> [--push] [--group <默认组名>]   连接中转并记住默认账号组",
       "  hifabu relay status | pull | token push|pull                中转连接状态 / 立刻拉一轮 / 在云端取 token",
       `  ${findCommand("relay.retry").cli.usage}`,
+      `  ${findCommand("inbox.status").cli.usage}`,
       ...COMMANDS.filter(({ name }) => name.startsWith("cloud.")).map(({ cli }) => `  ${cli.usage}`),
       "  hifabu plan show / set / reset                              看、改、恢复默认的发布方案（哪种成片发到哪些平台）",
       "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（待确认，建议时间守平台规则）",
@@ -2510,6 +2544,7 @@ try {
   else if (cmd === "delivery") await cmdDelivery();
   else if (cmd === "plan") await cmdPlan();
   else if (cmd === "relay") await cmdRelay();
+  else if (cmd === "inbox") await cmdInbox();
   else if (cmd === "cloud") await cmdCloud();
   else if (cmd === "account") await cmdAccount();
   else if (cmd === "publish") await cmdPublish();

@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +37,48 @@ test("ACC-sysfix-10 登录资料损坏时提示重新登录，退出能清理损
   });
   assert.equal((await cloud["cloud.logout"]()).state, "logged_out");
   assert.equal(existsSync(path), false);
+});
+
+test("ACC-direct-03 发布机刷新只发送收件哈希，接到通知后才登记完整信息", async (t) => {
+  const credentialsDir = mkdtempSync(join(tmpdir(), "vk-cloud-inbox-"));
+  const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const deviceId = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+  const refreshToken = "r".repeat(43);
+  const machineToken = `head.${Buffer.from(JSON.stringify({ sub: accountId, deviceId })).toString("base64url")}.sig`;
+  const data = { email: "executor@example.test", role: "executor", relayEnabled: false, machineToken, expiresAt: Date.now() + 3600e3 };
+  let required = true;
+  const requests = [];
+  const mock = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
+    requests.push({ path: req.url, auth: req.headers.authorization, body });
+    res.end(JSON.stringify(req.url.endsWith("/refresh") ? { ...data, ...(required && { inboxRegistrationRequired: true }) }
+      : req.url.endsWith("/revoke") ? { revoked: true } : { registered: true }));
+  });
+  t.after(async () => {
+    await close(mock);
+    rmSync(credentialsDir, { recursive: true, force: true });
+  });
+  await listen(mock);
+  const origin = `http://127.0.0.1:${mock.address().port}`;
+  writeFileSync(join(credentialsDir, "hifabu-machine.json"), JSON.stringify({ ...data, origin, refreshToken }), { mode: 0o600 });
+  let changes = 0;
+  const cloud = createCloudHandlers({ credentialsDir, offline: true, log() {}, publisherInbox: true, onPublisherIdentityChange() { changes += 1; } });
+  assert.deepEqual(cloud.publisherIdentity(), { accountId, deviceId, refreshAt: data.expiresAt - 60_000 });
+  const registration = { inboxHash: "a".repeat(64), inbox: { port: 40000 }, groupSnapshot: { groups: [] } };
+  assert.equal(await cloud.refreshPublisherInbox(registration), true);
+  assert.deepEqual(requests.map(({ path, body }) => ({ path, body })), [
+    { path: "/api/devices/refresh", body: { inboxHash: registration.inboxHash } },
+    { path: "/api/devices/inbox", body: registration },
+  ]);
+  required = false;
+  assert.equal(await cloud.refreshPublisherInbox(registration), true);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(({ auth }) => auth === `Bearer ${refreshToken}`));
+  await cloud["cloud.logout"]();
+  assert.equal(cloud.publisherIdentity(), null);
+  assert.equal(changes, 1);
 });
 
 async function freePort() {
