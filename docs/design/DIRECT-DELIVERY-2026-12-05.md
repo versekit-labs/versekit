@@ -6,7 +6,7 @@
 
 第 2 版按所有者 12-05「架构师要把好关，不要占用太多性能，要做成生产级系统」做了第二轮架构审阅，改动集中在：钥匙不再频繁更换、收到即收下、超时和资源上限、落盘、探测缓存和退避、登记合并进现有心跳。
 
-12-05 补（#846 实现时协调器裁定）：§2.2 定了钥匙和签名的线上编码，`ping` 可带旧 `kid`；§2.5 的 24 小时清理由心跳调用，不新增定时器。
+12-05 补（#846 实现时协调器裁定）：§2.2 定了钥匙和签名的线上编码，`ping` 可带旧 `kid`；§2.5 的 24 小时清理由心跳调用，不新增定时器。#847 实现时又定了 §2.3 的两条命令名、路由和 `inboxHash` 规则。
 
 ## 0. 起因和决定
 
@@ -80,8 +80,10 @@
 - **账号服务挂了**：标记「还没登记上」，按 30 秒、1、2、5、15 分钟退避重试，上限 1 小时，每次加 ±20% 随机抖动。旧登记在这期间照样能用（钥匙不变）。
 - 账号服务在 `device` 表加列或新建表（`schema.sql:35-45`），只存元数据，不存成片。退出这台发布机（`revoked_at`）时一并清掉。
 - 新增 `CLOUD_COMMANDS`（三端一致律）：
-  - 发布机用：登记收件信息（由 refresh 带出，也能单独调用，供 `hifabu inbox status` 诊断）。
-  - 制作机用：列出**同一个账号**下没退出的发布机的收件信息和账号组快照。现有 `device.list` 只认网页登录（`cloud/server.mjs:295`），不要放宽它。
+  - 发布机用：`device.inbox.register`（`POST /api/devices/inbox`，发布机的 refresh 凭据）登记收件信息。refresh 发现哈希不一致时调它，也能单独调，供 `hifabu inbox status` 诊断。
+  - 制作机用：`device.inbox.list`（`GET /api/devices/inbox`，制作机的 refresh 凭据），按设备返回 **同一个账号** 下没退出的发布机的 `inbox` 和 `groupSnapshot`。现有 `device.list` 只认网页登录（`cloud/server.mjs:295`），不要放宽它。
+- **哈希的线上契约**：`device.refresh` 加可选的 `inboxHash`；它和服务端存的不一致（或服务端还没有）时，响应带 `inboxRegistrationRequired: true`，发布机随后调 `device.inbox.register`。`inboxHash` = `inbox` 加 `groupSnapshot` 的稳定 JSON（键排序、不含时间字段）的 SHA-256，小写十六进制；服务端收到登记时按同样规则重算核对，对不上就拒收。
+- `deploy/hifabu/nginx-account.conf.snippet` 只放行 `/api/devices/inbox` 这一条新路由。
 
 ### 2.4 同一台电脑
 
@@ -186,7 +188,7 @@
   - 第 3 个同时上传返回 503 带 `Retry-After`；磁盘余量不足返回 507；
   - 模拟「改名后内容是坏的」：拉取发现哈希不对后坏文件被删，再传能成功；
   - 现有中转的测试照旧通过。
-- **[ACC-direct-02]** 账号服务（§2.3）：收件信息随 `device.refresh` 带哈希，哈希没变不写库；新增两条 `CLOUD_COMMANDS`。测试：只能登记自己设备的；制作机只看到同一个账号、没退出的发布机和它们的账号组快照；退出这台后列表里没有它、收件信息被清掉；`device.list` 行为不变；连续 refresh 且内容不变时没有写入。
+- **[ACC-direct-02]** 账号服务（§2.3）：收件信息随 `device.refresh` 带 `inboxHash`，哈希没变不写库，变了回 `inboxRegistrationRequired: true`；新增 `device.inbox.register`、`device.inbox.list` 两条 `CLOUD_COMMANDS`；服务端重算哈希核对；nginx 只放行 `/api/devices/inbox`。测试：只能登记自己设备的；制作机只看到同一个账号、没退出的发布机和它们的账号组快照；退出这台后列表里没有它、收件信息被清掉；`device.list` 行为不变；连续 refresh 且内容不变时没有写入。
 - **[ACC-direct-03]** 发布机（§1、§2.1、§2.4–§2.7）：单独的收件服务，只监听 `127.0.0.1` 和按 §2.1 认定的 Tailscale 地址；端口记住复用；网卡检测（每 60 秒，即每隔一拍）和登记重试并进现有 30 秒心跳，不新增定时器；指针文件只在变化时写；收到清单后立即拉取；拉取支持多个来源；收文件期间防睡眠；退出时等正在传的请求；收下 24 小时后的清理由现有心跳调用传片服务的清理函数；系统页状态句和 `hifabu inbox status`。测试：
   - 没有 Tailscale 网卡时只监听 `127.0.0.1`，不报错；只有 100.x、没有 fd7a 的网卡不算；
   - 模拟网卡出现 Tailscale 地址，下一轮心跳补开监听并触发登记；地址不变时不登记、不写盘；
