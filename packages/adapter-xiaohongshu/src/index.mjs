@@ -873,6 +873,7 @@ export default {
     cover: { slots: BUILTIN_COVER_SLOTS.xiaohongshu },
     publish: "web",
     collect: "none",
+    list: "web", // 按账号翻创作中心作品列表（ACCOUNT-DATA §8）；所有者 12-05 定提前打开
     verifyPublish: true,
     draft: false,
     visibility: [],
