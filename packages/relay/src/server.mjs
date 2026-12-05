@@ -22,14 +22,16 @@
 
 import { createServer } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, createReadStream, createWriteStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createMachineTokenVerifier, machineTokenTtlMs } from "../../cloud/src/machine-token.mjs";
 import { createRelayControlVerifier, relayAccountId as ACCOUNT_ID } from "../../cloud/src/relay-control.mjs";
 import { CUT_COVERS, CUT_TARGETS, DELIVERY_FEATURES, isVersionedDelivery, supportedDeliveryFeatures, usesCutCovers, usesCutTargets, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 import { projectGroupSnapshot } from "./group-snapshot.mjs";
+import { createInbox, INBOX_RETENTION_MS } from "./inbox.mjs";
 import { MIN_FREE_BYTES, RETENTION_MS } from "./status.mjs";
 
 export { MIN_FREE_BYTES, RETENTION_MS };
@@ -109,6 +111,43 @@ function storageAt(root) {
   return { root, ensure, blobsDir, partialDir, blobPath, partPath, readDelivery, writeDelivery, allDeliveries, usedBytes, readActivity, saveActivity };
 }
 
+function syncDirectory(path) {
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function openVerifiedBlob(path, sha, log) {
+  const file = await open(path, "r").catch((err) => {
+    if (err.code !== "ENOENT") throw err;
+    return null;
+  });
+  if (!file) return null;
+  let verified = false;
+  try {
+    const info = await file.stat();
+    const hash = createHash("sha256");
+    await pipeline(file.createReadStream({ autoClose: false }), hash);
+    verified = hash.digest("hex") === sha;
+    if (verified) return { file, size: info.size };
+
+    // A sweep or another pull may already have removed this copy. Keep any replacement.
+    const current = statSync(path, { throwIfNoEntry: false });
+    if (current?.dev === info.dev && current.ino === info.ino) {
+      rmSync(path);
+      syncDirectory(dirname(path));
+      log(`[relay] hash_mismatch 已删除损坏的收件文件 ${sha}，等待制作机补传`);
+    }
+    return null;
+  } finally {
+    if (!verified) await file.close();
+  }
+}
+
+/** Inbox options: { deviceId, getKeys: () => ({ kid, inboxKey, previous? }) }. */
 export function createRelayServer({
   dataDir,
   pushToken,
@@ -116,22 +155,24 @@ export function createRelayServer({
   machinePublicKey,
   allowLegacyTokens = machinePublicKey == null,
   minFreeBytes = MIN_FREE_BYTES,
-  retentionMs = RETENTION_MS,
+  inbox: inboxOptions,
+  retentionMs = inboxOptions == null ? RETENTION_MS : INBOX_RETENTION_MS,
   freeBytes = null,
   now = () => Date.now(),
   log = () => {},
   sweepEveryMs = 3600e3,
 } = {}) {
   if (!dataDir) throw new Error("relay：缺数据目录");
-  if (allowLegacyTokens && (!pushToken || !pullToken)) throw new Error("relay：推送 token 和拉取 token 都要有");
-  if (allowLegacyTokens && pushToken === pullToken) throw new Error("relay：推送 token 和拉取 token 不能相同");
-  if (!allowLegacyTokens && machinePublicKey == null) throw new Error("relay：关闭固定令牌后必须配置 Hifabu 验签公钥");
-  const verifyMachine = machinePublicKey == null ? null : createMachineTokenVerifier(machinePublicKey, { clock: now });
-  const verifyControl = machinePublicKey == null ? null : createRelayControlVerifier(machinePublicKey, now);
+  const inbox = inboxOptions == null ? null : createInbox(inboxOptions, { now, log });
+  if (!inbox && allowLegacyTokens && (!pushToken || !pullToken)) throw new Error("relay：推送 token 和拉取 token 都要有");
+  if (!inbox && allowLegacyTokens && pushToken === pullToken) throw new Error("relay：推送 token 和拉取 token 不能相同");
+  if (!inbox && !allowLegacyTokens && machinePublicKey == null) throw new Error("relay：关闭固定令牌后必须配置 Hifabu 验签公钥");
+  const verifyMachine = inbox || machinePublicKey == null ? null : createMachineTokenVerifier(machinePublicKey, { clock: now });
+  const verifyControl = inbox || machinePublicKey == null ? null : createRelayControlVerifier(machinePublicKey, now);
 
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const legacy = storageAt(dataDir);
-  if (allowLegacyTokens) legacy.ensure();
+  if (inbox || allowLegacyTokens) legacy.ensure();
   const uploading = new Map();
   const activeAccounts = new Map();
   // Store only hashed IDs, outside the deleted directory, until all outstanding machine tokens expire.
@@ -153,6 +194,7 @@ export function createRelayServer({
   const lowDisk = (incoming = 0) => {
     const reserved = reservedBytes();
     const left = free();
+    if (inbox && left - reserved - incoming < minFreeBytes) return "发布机磁盘快满了";
     return left - reserved - incoming < minFreeBytes
       ? `Hifabu 传片空间不足，剩余 ${gb(left)}，${left < minFreeBytes ? "不足" : "上传后会不足"} ${gb(minFreeBytes)}。已送到发布机的文件满 7 天会自动清理。`
       : null;
@@ -183,7 +225,7 @@ export function createRelayServer({
   });
 
   /** 已入库满保留期的投递：文件不再被任何还需要它的投递引用时删掉。 */
-  function sweepStorage(storage, at, account) {
+  function sweepStorage(storage, at, removeOrphans) {
     const { allDeliveries, blobPath, writeDelivery, blobsDir, partialDir } = storage;
     const all = allDeliveries();
     const keep = new Set();
@@ -212,7 +254,7 @@ export function createRelayServer({
       }
     }
     // 上传完成但没有建投递的文件也会占容量，给断点续传和重试保留七天。
-    if (account) {
+    if (removeOrphans) {
       for (const sha of readdirSync(blobsDir)) {
         const path = blobPath(sha);
         if (keep.has(sha) || at - statSync(path).mtimeMs < STALE_PARTIAL_MS) continue;
@@ -224,6 +266,7 @@ export function createRelayServer({
   }
 
   function sweep({ at = now() } = {}) {
+    if (inbox) return sweepStorage(legacy, at, true);
     if (existsSync(revocationsDir)) {
       for (const name of readdirSync(revocationsDir)) {
         const path = join(revocationsDir, name);
@@ -253,15 +296,24 @@ export function createRelayServer({
 
   const send = (res, status, body, headers = {}) => {
     const payload = body == null ? "" : JSON.stringify(body);
-    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(payload), ...headers });
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(payload),
+      ...(inbox && status >= 400 && !res.req.complete ? { connection: "close" } : {}), ...headers });
     res.end(payload);
   };
   const drain = (req) => req.resume();
+  const beginBody = (req, res) => {
+    if (inbox && req.headers.expect?.toLowerCase() === "100-continue") res.writeContinue();
+  };
+  const diskFull = (res, message = "发布机磁盘快满了") => {
+    log("[relay] disk_low 磁盘不足，拒收");
+    return send(res, 507, { error: "disk_low", message });
+  };
 
-  async function readJson(req) {
+  async function readJson(req, res) {
+    beginBody(req, res);
     const chunks = [];
     let n = 0;
-    for await (const c of req) {
+    for await (const c of inbox ? req.iterator({ destroyOnReturn: false }) : req) {
       n += c.length;
       if (n > MAX_JSON) throw Object.assign(new Error("请求体太大"), { status: 413 });
       chunks.push(c);
@@ -323,8 +375,7 @@ export function createRelayServer({
     const low = lowDisk(incoming);
     if (low) {
       drain(req);
-      log("[relay] disk_low 磁盘不足，拒收");
-      return send(res, 507, { error: "disk_low", message: low });
+      return diskFull(res, low);
     }
     if (Number(req.headers["content-length"]) > incoming) {
       drain(req);
@@ -337,12 +388,26 @@ export function createRelayServer({
       transform(chunk, _encoding, callback) {
         if (chunk.length > remaining) oversized = true;
         remaining -= chunk.length;
+        if (inbox && oversized) return callback(Object.assign(new Error("上传的文件超过声明的大小，请核对素材后重新上传"), { code: "size_mismatch", status: 422 }));
         callback(null, oversized ? undefined : chunk);
       },
     });
     uploading.set(part, { root, total });
+    const abortBody = (err) => limit.destroy(err);
+    const interrupted = () => abortBody(Object.assign(new Error("上传连接已断开"), { code: "ECONNRESET" }));
+    let releaseAwake;
     try {
-      await pipeline(req, limit, createWriteStream(part, { flags: offset ? "a" : "w", mode: 0o600 }));
+      releaseAwake = inbox?.holdAwake();
+      beginBody(req, res);
+      const output = createWriteStream(part, { flags: offset ? "a" : "w", mode: 0o600 });
+      if (inbox) {
+        // Keep the HTTP response writable if storage fails while reading the body.
+        req.once("aborted", interrupted);
+        req.once("error", abortBody);
+        const writing = pipeline(limit, output);
+        req.pipe(limit);
+        await writing;
+      } else await pipeline(req, limit, output);
       if (oversized) {
         rmSync(part, { force: true });
         return send(res, 422, { error: "size_mismatch", message: "上传的文件超过声明的大小，请核对素材后重新上传" });
@@ -356,38 +421,71 @@ export function createRelayServer({
         rmSync(part, { force: true });
         return send(res, 422, { error: "hash_mismatch", message: "上传的文件和声明的 sha256 对不上，已丢弃，请重新上传" });
       }
-      renameSync(part, blobPath(sha));
+      const final = blobPath(sha);
+      if (inbox) {
+        const file = await open(part, "r+");
+        try {
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+      }
+      renameSync(part, final);
+      if (inbox) {
+        try {
+          syncDirectory(storage.blobsDir);
+          syncDirectory(storage.partialDir);
+        } catch (err) {
+          renameSync(final, part);
+          throw err;
+        }
+      }
       if (elapsed >= 100 && got > have) saveActivity({ uploadBytesPerSecond: Math.round((got - have) * 1000 / elapsed) });
       return send(res, 201, { complete: true, received: got });
     } catch (err) {
+      if (inbox && err.code === "size_mismatch") rmSync(part, { force: true });
       if (!["ECONNRESET", "ERR_STREAM_PREMATURE_CLOSE"].includes(err.code)) throw err;
     } finally {
+      if (inbox) {
+        req.off("aborted", interrupted);
+        req.off("error", abortBody);
+        req.unpipe(limit);
+      }
+      releaseAwake?.();
       uploading.delete(part);
     }
   }
 
-  function getBlob(req, res, sha, { blobPath }) {
+  async function getBlob(req, res, sha, { blobPath }) {
     const p = blobPath(sha);
-    const size = sizeOf(p);
-    if (size == null) return send(res, 404, { error: "not_found", message: "没有这个文件（可能已清理）" });
-    let start = 0;
-    const range = /^bytes=(\d+)-$/.exec(req.headers.range ?? "");
-    if (range) start = Number(range[1]);
-    if (start >= size) {
-      res.writeHead(416, { "content-range": `bytes */${size}` });
-      return res.end();
+    const releaseAwake = inbox?.holdAwake();
+    let verified;
+    try {
+      verified = inbox ? await openVerifiedBlob(p, sha, log) : null;
+      const size = inbox ? verified?.size : sizeOf(p);
+      if (size == null) return send(res, 404, { error: "not_found", message: inbox ? "发布机上没有可用的文件，等待制作机补传" : "没有这个文件（可能已清理）" });
+      let start = 0;
+      const range = /^bytes=(\d+)-$/.exec(req.headers.range ?? "");
+      if (range) start = Number(range[1]);
+      if (start >= size) {
+        res.writeHead(416, { "content-range": `bytes */${size}` });
+        return res.end();
+      }
+      res.writeHead(range ? 206 : 200, {
+        "content-type": "application/octet-stream",
+        "content-length": size - start,
+        "accept-ranges": "bytes",
+        ...(range ? { "content-range": `bytes ${start}-${size - 1}/${size}` } : {}),
+      });
+      await pipeline(verified ? verified.file.createReadStream({ start }) : createReadStream(p, { start }), res).catch(() => {});
+    } finally {
+      await verified?.file.close();
+      releaseAwake?.();
     }
-    res.writeHead(range ? 206 : 200, {
-      "content-type": "application/octet-stream",
-      "content-length": size - start,
-      "accept-ranges": "bytes",
-      ...(range ? { "content-range": `bytes ${start}-${size - 1}/${size}` } : {}),
-    });
-    return pipeline(createReadStream(p, { start }), res).catch(() => {});
   }
 
   async function postDelivery(req, res, { readDelivery, writeDelivery, blobPath }) {
-    const body = await readJson(req);
+    const body = await readJson(req, res);
     const { id, group, manifest, blobs } = body;
     if (!DELIVERY_ID.test(id ?? "")) return send(res, 400, { error: "bad_request", message: "投递 id 不合法" });
     const old = readDelivery(id);
@@ -406,7 +504,7 @@ export function createRelayServer({
       }
     }
     const low = lowDisk();
-    if (low) return send(res, 507, { error: "disk_low", message: low });
+    if (low) return inbox ? diskFull(res, low) : send(res, 507, { error: "disk_low", message: low });
     const missing = blobs.filter((b) => sizeOf(blobPath(b.sha256)) !== b.size).map((b) => b.sha256);
     if (missing.length) return send(res, 409, { error: "missing_blobs", missing, message: "还有文件没传完，先把文件传完再建投递" });
     const at = now();
@@ -417,7 +515,7 @@ export function createRelayServer({
   }
 
   async function postState(req, res, id, { readDelivery, writeDelivery, saveActivity }) {
-    const { state, reason, summary, progress, errorCode, nextStep, downloadBytesPerSecond } = await readJson(req);
+    const { state, reason, summary, progress, errorCode, nextStep, downloadBytesPerSecond } = await readJson(req, res);
     const d = readDelivery(id);
     if (!d) return send(res, 404, { error: "not_found", message: "没有这个投递" });
     if (!["downloading", "downloaded", "ingested", "failed"].includes(state)) return send(res, 400, { error: "bad_request", message: "投递回报状态不合法" });
@@ -484,6 +582,13 @@ export function createRelayServer({
 
   async function handle(req, res) {
     const url = new URL(req.url, "http://relay.local");
+    if (inbox) {
+      if (/^\/v1\/+control(?:\/|$)/.test(url.pathname)) return send(res, 404, { error: "not_found" });
+      const result = inbox.authenticate(req, url);
+      if (result.reply) return send(res, result.status, result.reply);
+      const deny = () => send(res, 401, inbox.deny());
+      return handleDelivery(req, res, url, { role: result.role, deviceId: inbox.deviceId, storage: legacy }, deny);
+    }
     const controlId = /^\/v1\/control\/accounts\/([^/]+)$/.exec(url.pathname)?.[1];
     if (controlId) return controlAccount(req, res, controlId);
     const auth = authOf(req);
@@ -565,6 +670,10 @@ export function createRelayServer({
       }
       if (!tail && m === "PUT") {
         if (!need("push")) return;
+        if (inbox && uploading.size >= 2) {
+          log("[relay] inbox_busy 发布机同时正在接收两份文件");
+          return send(res, 503, { error: "inbox_busy", message: "发布机正在接收其他文件，请稍后再试" }, { "retry-after": "1" });
+        }
         // 上一条连接的文件流可能还在关闭，等它结束再追加，防止两个 PUT 从同一位置写。
         if (uploading.has(partPath(key))) {
           drain(req);
@@ -577,7 +686,7 @@ export function createRelayServer({
     if (kind === "deliveries") {
       if (key === "pull" && !tail && m === "POST") {
         if (!need("pull")) return;
-        const { accepts, features, groupSnapshot } = await readJson(req) ?? {};
+        const { accepts, features, groupSnapshot } = await readJson(req, res) ?? {};
         if (!Array.isArray(accepts) || accepts.length > 16 || accepts.some((s) => typeof s !== "string" || !/^hifabu\.delivery\/[1-9][0-9]{0,7}$/.test(s))) {
           return send(res, 400, { error: "invalid_accepts", message: "发布机声明的交付清单版本格式不正确。" });
         }
@@ -613,46 +722,76 @@ export function createRelayServer({
     return send(res, 404, { error: "not_found" });
   }
 
-  const server = createServer((req, res) => {
+  let closing = false;
+  const onRequest = (req, res) => {
+    if (inbox && closing) return send(res, 503, { error: "inbox_closing", message: "发布机正在关闭收件服务，请稍后再试" },
+      { connection: "close", "retry-after": "1" });
     handle(req, res).catch((err) => {
+      if (inbox && !res.headersSent && ["ENOSPC", "EDQUOT"].includes(err.code)) return diskFull(res);
       log(`[relay] 处理请求出错：${err.message}`);
       if (!res.headersSent) send(res, err.status ?? 500, { error: err.status && err.code ? err.code : "error",
-        message: err.status ? err.message : "云端出错了，稍后再试" });
+        message: err.status ? err.message : inbox ? "发布机收件服务出错了，请稍后再试" : "云端出错了，稍后再试" });
       else res.destroy();
     });
-  });
+  };
+  const server = inbox ? createServer({ headersTimeout: 10_000, requestTimeout: 0, connectionsCheckingInterval: 1000 }, onRequest)
+    : createServer(onRequest);
+  if (inbox) {
+    server.maxConnections = 32;
+    server.setTimeout(60_000);
+    server.on("checkContinue", onRequest);
+  }
 
   let timer = null;
   return {
     server,
     sweep,
+    ...(inbox ? {
+      inboxPullToken: inbox.pullToken,
+      holdAwake: inbox.holdAwake,
+      // pullOnce verifies the clone and falls back to the HTTP pull if needed.
+      inboxBlobPath: (sha) => typeof sha === "string" && SHA.test(sha) ? legacy.blobPath(sha) : null,
+    } : {}),
     /** 只绑 127.0.0.1：公网入口由反向代理给。 */
     listen: ({ port = 0 } = {}) =>
       new Promise((resolve, reject) => {
+        closing = false;
         server.once("error", reject);
         server.listen(port, "127.0.0.1", () => {
           server.off("error", reject);
-          try {
-            sweep();
-          } catch (err) {
-            log(`[relay] 启动清理失败：${err.message}`);
-          }
-          timer = setInterval(() => {
+          // For the inbox, the publisher calls sweep() on its existing heartbeat.
+          if (!inbox) {
             try {
               sweep();
             } catch (err) {
-              log(`[relay] 清理失败：${err.message}`);
+              log(`[relay] 启动清理失败：${err.message}`);
             }
-          }, sweepEveryMs);
-          timer.unref?.();
+            timer = setInterval(() => {
+              try {
+                sweep();
+              } catch (err) {
+                log(`[relay] 清理失败：${err.message}`);
+              }
+            }, sweepEveryMs);
+            timer.unref?.();
+          }
           resolve(server.address().port);
         });
       }),
     close: () =>
       new Promise((resolve) => {
         if (timer) clearInterval(timer);
-        server.closeAllConnections?.();
-        server.close(() => resolve());
+        if (!inbox) {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+          return;
+        }
+        closing = true;
+        const deadline = setTimeout(() => server.closeAllConnections(), 10_000).unref();
+        server.close(() => {
+          clearTimeout(deadline);
+          resolve();
+        });
       }),
   };
 }
