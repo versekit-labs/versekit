@@ -21,6 +21,7 @@ import { planImageNote, publishImageNote, noteIdFromPublishResponse } from "./im
 
 export { noteIdFromPublishResponse };
 import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath, sleep } from "../../driver-browser/src/index.mjs";
+import { createWebList, listTimestamp } from "../../driver-browser/src/web-list.mjs";
 
 const CREATE = "https://creator.xiaohongshu.com/publish/publish?source=official";
 const LOGIN = "https://creator.xiaohongshu.com/login";
@@ -664,6 +665,93 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   }
 }
 
+const NOTES_PER_PAGE = 10;
+const NOTE_LIST_METRICS = {
+  play: "read_count",
+  like: "like_count",
+  comment: "comment_count",
+  share: "share_count",
+  fav: "fav_count",
+  fans_delta: "increase_fans_count",
+  impressions: "imp_count",
+  ctr: "coverClickRate",
+  avg_view_seconds: "view_time_avg",
+};
+
+function listMetric(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string" || !/^-?\d+(?:\.\d+)?%?$/.test(value.trim())) return null;
+  const number = value.trim();
+  return number.endsWith("%") ? Number(number.slice(0, -1)) / 100 : Number(number);
+}
+
+function parseNotePage(body, url, page) {
+  const { searchParams } = new URL(url);
+  if (searchParams.has("page_num") && Number(searchParams.get("page_num")) !== page) return null;
+  if (searchParams.has("type") && searchParams.get("type") !== "0") return null;
+  const data = body?.data;
+  if (body?.success !== true || !Array.isArray(data?.note_infos)) return null;
+  const posts = data.note_infos.map((note) => {
+    const externalId = text(note.noteId ?? note.note_id ?? note.id);
+    if (!/^[\w-]+$/.test(externalId)) throw new AdapterError("flaky_ui", "小红书数据看板里有无法识别的笔记 id");
+    const metrics = {};
+    for (const [key, field] of Object.entries(NOTE_LIST_METRICS)) {
+      const value = listMetric(note[field]);
+      if (value != null) metrics[key] = value;
+    }
+    return {
+      externalId,
+      url: `https://www.xiaohongshu.com/explore/${externalId}`,
+      title: text(note.title ?? note.display_title),
+      publishedAt: listTimestamp(note.publish_time ?? note.post_time ?? note.create_time ?? note.time),
+      durationS: listMetric(note.duration),
+      coverUrl: text(note.cover_url ?? note.cover?.url ?? (typeof note.cover === "string" ? note.cover : null)),
+      metrics,
+      source: "intercept",
+      pinned: [true, 1, "1"].includes(note.is_top ?? note.is_pinned ?? note.pinned),
+    };
+  });
+  const more = data.has_more ?? data.hasMore;
+  const total = listMetric(data.total ?? data.total_count);
+  const hasMore = more == null
+    ? total == null ? posts.length >= NOTES_PER_PAGE : page * NOTES_PER_PAGE < total
+    : [true, 1, "1"].includes(more);
+  return { posts, hasMore };
+}
+
+function nextNoteButton() {
+  const controls = document.querySelectorAll('button, a, [role="button"], .ant-pagination-next, .arco-pagination-item-next');
+  const button = Array.from(controls).find((node) => node.getClientRects().length && (
+    node.matches(".ant-pagination-next, .arco-pagination-item-next, .el-pagination .btn-next")
+    || /^(?:下一页|next(?: page)?)$/i.test((node.getAttribute("aria-label") ?? node.title ?? "").trim() || node.textContent.trim())
+  ));
+  if (!button) return null;
+  if (button.matches(":disabled, [aria-disabled=true], .ant-pagination-disabled, .arco-pagination-item-disabled")) return { disabled: true };
+  button.scrollIntoView({ block: "center", behavior: "instant" });
+  const { x, y, width, height } = button.getBoundingClientRect();
+  return { point: [x + width / 2, y + height / 2] };
+}
+
+async function nextNotePage(tab) {
+  const button = await tab.eval(nextNoteButton);
+  if (!button) throw new AdapterError("flaky_ui", "小红书数据看板找不到下一页按钮");
+  return button.disabled ? null : () => tab.click(button.point);
+}
+
+export function createXiaohongshuList(driver) {
+  return createWebList({
+    platform: "xiaohongshu",
+    label: "小红书",
+    url: DATA,
+    responsePattern: /^https:\/\/creator\.xiaohongshu\.com\/(?:api\/galaxy\/creator\/datacenter\/note\/analyze\/list|statistics\/data-analysis)(?:[/?#]|$)/,
+    parsePage: parseNotePage,
+    nextPage: nextNotePage,
+    loginDetail: LOGIN_DETAIL,
+    maxPages: 10,
+    riskStatuses: [412, 429, 461, 471],
+  }, driver);
+}
+
 async function collect({ publishId } = {}) {
   requireId(publishId);
   let tab = null;
@@ -801,4 +889,5 @@ export default {
   publish,
   verifyPublish,
   collect,
+  list: createXiaohongshuList(),
 };

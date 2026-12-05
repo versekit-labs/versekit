@@ -1,7 +1,7 @@
 // #91 账号 Chrome 回收：用假 Chrome 验证「退出即关」「接管孤儿」「用户页面不强关」「池上限」。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -139,4 +139,44 @@ test("closeLoginWindow：无头/未知账号不动，有头账号延时后关闭
   assert.equal(d.hasLiveBrowser("acc_login"), false);
   void tab;
   await d.closeAllAccounts();
+});
+
+test("ACC-data-04：采集复用有头实例，后台建标签，且只关自己的标签", async (t) => {
+  const log = join(HOME, "background-cdp.jsonl");
+  process.env.FAKE_CHROME_CDP_LOG = log;
+  t.after(async () => {
+    delete process.env.FAKE_CHROME_CDP_LOG;
+    await d.closeAllAccounts();
+  });
+
+  const accountId = "acc_background";
+  const login = await d.openAccount({ accountId });
+  const list = await d.openAccount({ accountId, background: true });
+  assert.equal(list.port, login.port);
+  await list.close();
+  assert.equal(await login.url(), "loading");
+
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(commands.filter(({ method }) => method === "Target.createTarget"), [
+    { target: "/devtools/browser/x", method: "Target.createTarget", params: { url: "about:blank", background: true } },
+  ]);
+  assert.deepEqual(commands.filter(({ method }) => method?.includes("Focus") || method === "Page.bringToFront").map(({ target }) => target), ["/devtools/page/t1", "/devtools/page/t1"]);
+  assert.ok(commands.some(({ target }) => target === "/json/close/background-tab"));
+  assert.ok(commands.every(({ target, method }) => target !== "/json/close/t1" && method !== "Browser.close"));
+});
+
+test("ACC-data-04：采集拉起的新实例两分钟空闲回收", async (t) => {
+  const previous = process.env.HIFABU_BROWSER_IDLE_MS;
+  delete process.env.HIFABU_BROWSER_IDLE_MS;
+  t.after(async () => {
+    if (previous !== undefined) process.env.HIFABU_BROWSER_IDLE_MS = previous;
+    await d.closeAllAccounts();
+  });
+  const collected = await d.openAccount({ accountId: "acc_collect_idle", background: true });
+  const normal = await d.openAccount({ accountId: "acc_normal_idle", headless: true });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  await collected.close();
+  await normal.close();
+  const idleTimers = timers.mock.calls.map(({ arguments: [, ms] }) => ms).filter((ms) => ms >= 120e3);
+  assert.deepEqual(idleTimers, [120e3, 600e3]);
 });

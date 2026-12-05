@@ -461,7 +461,7 @@ async function startChrome({ accountId, port, profile, headless, deadline }) {
   }
 }
 
-async function startInstance(accountId, { headless = false } = {}) {
+async function startInstance(accountId, { headless = false, background = false } = {}) {
   const profile = accountProfile(accountId);
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   try {
@@ -497,6 +497,7 @@ async function startInstance(accountId, { headless = false } = {}) {
       }
       instance.child = child;
       instance.pid = child.pid;
+      if (background) instance.idleLimit = 2 * 60e3;
       writeMarker(profile, { accountId, port, pid: instance.pid, startedAt: Date.now(), headless });
       break;
     }
@@ -689,31 +690,63 @@ async function hasUserPages(port) {
 function scheduleIdleClose(instance) {
   if (instance.tabs.size > 0) return;
   clearTimeout(instance.idleTimer);
-  instance.idleTimer = setTimeout(async () => {
-    if (instance.tabs.size !== 0 || instances.get(instance.accountId) !== instance) return;
+  const timer = setTimeout(async () => {
+    const idle = () => instance.idleTimer === timer && instance.tabs.size === 0 && instances.get(instance.accountId) === instance;
+    if (!idle()) return;
     // 有头窗口里若还开着用户的页面（比如正在扫码的登录窗口），不强关，下个周期再看。
     if (!instance.headless && (await hasUserPages(instance.port))) {
-      scheduleIdleClose(instance);
+      if (idle()) scheduleIdleClose(instance);
       return;
     }
-    if (instance.tabs.size === 0) closeAccount(instance.accountId).catch(() => {});
-  }, idleCloseMs());
+    if (idle()) closeAccount(instance.accountId).catch(() => {});
+  }, Math.min(idleCloseMs(), instance.idleLimit ?? Infinity));
+  instance.idleTimer = timer;
   instance.idleTimer.unref?.();
 }
 
-async function newTab(instance) {
-  clearTimeout(instance.idleTimer);
+async function createBackgroundTarget(port) {
+  const ws = await browserSocket(port);
+  try {
+    const { targetId } = await new Promise((resolveTarget, rejectTarget) => {
+      const disconnect = () => rejectTarget(new Error("创建后台 tab 时 Chrome 连接已断开"));
+      const timer = setTimeout(() => rejectTarget(new Error("创建后台 tab 超时")), 10e3);
+      ws.onclose = ws.onerror = () => {
+        clearTimeout(timer);
+        disconnect();
+      };
+      ws.onmessage = ({ data }) => {
+        const response = JSON.parse(data);
+        if (response.id !== 1) return;
+        clearTimeout(timer);
+        if (response.error) rejectTarget(new Error(`创建后台 tab 失败：${response.error.message}`));
+        else resolveTarget(response.result);
+      };
+      ws.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url: "about:blank", background: true } }));
+    });
+    return { id: targetId, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${targetId}` };
+  } finally {
+    ws.close();
+  }
+}
+
+async function createForegroundTarget(port) {
   let res;
   try {
-    res = await fetch(`${base(instance.port)}/json/new?${encodeURIComponent("about:blank")}`, {
+    res = await fetch(`${base(port)}/json/new?${encodeURIComponent("about:blank")}`, {
       method: "PUT",
       signal: AbortSignal.timeout(10e3),
     });
   } catch (err) {
-    throw new Error(`连不上端口 ${instance.port} 的 Chrome：${err.message}`);
+    throw new Error(`连不上端口 ${port} 的 Chrome：${err.message}`);
   }
-  if (!res.ok) throw new Error(`开新 tab 失败：HTTP ${res.status}（端口 ${instance.port}）`);
-  const target = await res.json();
+  if (!res.ok) throw new Error(`开新 tab 失败：HTTP ${res.status}（端口 ${port}）`);
+  return res.json();
+}
+
+async function newTab(instance, { background }) {
+  clearTimeout(instance.idleTimer);
+  instance.idleTimer = null;
+  const target = await (background ? createBackgroundTarget(instance.port) : createForegroundTarget(instance.port));
   if (!target.webSocketDebuggerUrl) throw new Error(`Chrome 没有返回 tab 调试地址（端口 ${instance.port}）`);
 
   const ws = new WebSocket(target.webSocketDebuggerUrl);
@@ -1069,39 +1102,49 @@ async function newTab(instance) {
 
     /**
      * 读页面自己发出的 JSON 响应（合规的采集方式：不逆向签名，只读页面已签好的那次请求）。
-     * match 对响应 URL 生效，返回 [{url, body}]。
+     * match 对响应 URL 生效，返回 [{url, body}]。includeStatus 也保留非 JSON 的 HTTP 失败。
      */
-    async collectJson(match, run, { timeout = 45e3, until = null } = {}) {
+    async collectJson(match, run, { timeout = 45e3, until = null, includeStatus = false, signal } = {}) {
+      signal?.throwIfAborted();
       await send("Network.enable");
       const found = [];
       const requests = new Map();
+      const ready = [];
       const onEvent = (d) => {
-        if (d.method !== "Network.responseReceived") return;
-        match.lastIndex = 0; // 带 /g 的正则 test 有状态，先归零再匹配
-        if (match.test(d.params.response.url)) requests.set(d.params.requestId, d.params.response.url);
+        if (d.method === "Network.responseReceived") {
+          const { requestId, response: { url, status } } = d.params;
+          match.lastIndex = 0; // 带 /g 的正则 test 有状态，先归零再匹配
+          if (!match.test(url)) return;
+          const entry = includeStatus ? { url, status } : { url };
+          if (includeStatus && status >= 400) found.push(entry);
+          else requests.set(requestId, entry);
+        } else if (d.method === "Network.loadingFinished" || d.method === "Network.loadingFailed") {
+          const { requestId } = d.params;
+          if (d.method === "Network.loadingFinished" && requests.has(requestId)) ready.push([requestId, requests.get(requestId)]);
+          requests.delete(requestId);
+        }
       };
       listeners.add(onEvent);
-      const drain = setInterval(async () => {
-        for (const [requestId, url] of [...requests]) {
-          requests.delete(requestId);
-          try {
-            const r = await send("Network.getResponseBody", { requestId });
-            found.push({ url, body: JSON.parse(r.base64Encoded ? Buffer.from(r.body, "base64").toString() : r.body) });
-          } catch {
-            /* body 已被回收 / 不是 JSON —— 下一次刷新会再拿 */
-          }
-        }
-      }, 500);
-      drain.unref?.();
       try {
         await run();
         const end = Date.now() + timeout;
-        while (!until?.(found) && Date.now() < end) await sleep(500);
+        for (;;) {
+          signal?.throwIfAborted();
+          for (const [requestId, entry] of ready.splice(0)) {
+            try {
+              const r = await send("Network.getResponseBody", { requestId });
+              const body = JSON.parse(r.base64Encoded ? Buffer.from(r.body, "base64").toString() : r.body);
+              found.push({ ...entry, body });
+            } catch {
+              /* body 已被回收 / 不是 JSON；采集继续等待下一次响应或页面状态。 */
+            }
+          }
+          if (await until?.(found) || Date.now() >= end) return found;
+          await sleep(Math.min(250, Math.max(0, end - Date.now())));
+        }
       } finally {
-        clearInterval(drain);
         listeners.delete(onEvent);
       }
-      return found;
     },
 
     /** 读某个域名下的 cookie。登录态判定不能只看页面文案：页面会重载、文案会变。 */
@@ -1198,12 +1241,14 @@ async function newTab(instance) {
     },
   });
 
-  try {
-    await send("Page.bringToFront");
-    await send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  } catch (err) {
-    tab.__dispose();
-    throw err;
+  if (!background) {
+    try {
+      await send("Page.bringToFront");
+      await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    } catch (err) {
+      await tab.close();
+      throw err;
+    }
   }
 
   clearTimeout(instance.idleTimer);
@@ -1219,7 +1264,7 @@ async function newTab(instance) {
  */
 export async function openAccount(options = {}) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
-  const { accountId, url, headless = false, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor } = options;
+  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
   const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: true, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
   const id = requireAccountId(accountId);
@@ -1234,7 +1279,7 @@ export async function openAccount(options = {}) {
     if (!["http:", "https:", "about:"].includes(parsed.protocol)) throw new TypeError(`url 只支持 http/https：${url}`);
   }
 
-  const instance = await ensureInstance(id, { headless });
+  const instance = await ensureInstance(id, { headless, background });
   // reuse：复用已有标签页。传字符串时按 URL 匹配，避免拿到 about:blank
   // 这种空页（会把「已登录」误判成未登录）。
   let existing = null;
@@ -1257,12 +1302,14 @@ export async function openAccount(options = {}) {
       /* 旧的废了就开新的 */
     }
   }
-  const tab = await newTab(instance);
+  let tab;
   try {
+    tab = await newTab(instance, { background });
     if (clearCookiesFor) await tab.clearSiteCookies(clearCookiesFor);
     if (url) await tab.goto(url, gotoOpts);
   } catch (err) {
-    await tab.close().catch(() => {});
+    if (tab) await tab.close().catch(() => {});
+    else scheduleIdleClose(instance);
     throw err;
   }
   return tab;

@@ -19,6 +19,7 @@ import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rule
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
 import { openAccount, browserReady, evidencePath, sleep, findOpenTab } from "../../driver-browser/src/index.mjs";
+import { createWebList, listTimestamp } from "../../driver-browser/src/web-list.mjs";
 
 const UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?lang=en";
 const CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content";
@@ -702,6 +703,64 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
 // ------------------------------------------------------------------ 采集
 
+function parseStudioPage(body) {
+  if (Number(body?.statusCode ?? body?.status_code ?? 0) !== 0) return null;
+  const data = body?.data ?? body;
+  const items = data?.item_list ?? data?.itemList ?? data?.aweme_list;
+  if (!Array.isArray(items)) return null;
+  const posts = items.map((entry) => {
+    const item = entry.item ?? entry.itemInfo?.itemStruct ?? entry.aweme ?? entry;
+    const id = item.id ?? item.itemId ?? item.aweme_id ?? item.video?.id;
+    if ((!Number.isSafeInteger(id) && typeof id !== "string") || !/^\d+$/.test(String(id))) {
+      throw new AdapterError("flaky_ui", "TikTok 作品列表里有无法识别的作品 id");
+    }
+    const externalId = String(id);
+    const author = firstText(item.author?.uniqueId, item.author?.unique_id, typeof item.author === "string" ? item.author : null);
+    const video = item.video ?? {};
+    return {
+      externalId,
+      url: firstText(item.shareUrl, item.share_url) || `https://www.tiktok.com/@${encodeURIComponent(author || "_")}/video/${externalId}`,
+      title: firstText(item.desc, item.title),
+      publishedAt: listTimestamp(item.createTime ?? item.create_time),
+      durationS: toCount(video.duration ?? item.duration),
+      coverUrl: firstText(typeof video.cover === "string" ? video.cover : video.cover?.url_list?.[0], video.originCover, video.dynamicCover),
+      metrics: item === entry ? normaliseMetrics(entry) : { ...normaliseMetrics(item), ...normaliseMetrics(entry) },
+      source: "intercept",
+      pinned: [true, 1, "1"].includes(item.isPinned ?? item.isTop ?? item.is_top ?? item.pinned ?? entry.pinned),
+    };
+  });
+  const more = data.has_more ?? data.hasMore;
+  return { posts, hasMore: more == null ? posts.length > 0 : [true, 1, "1"].includes(more) };
+}
+
+const scrollStudio = () => {
+  const rows = document.querySelectorAll('a[href*="/video/"], main [role="row"], main tbody tr');
+  let node = rows[rows.length - 1];
+  while (node && node !== document.body) {
+    if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(getComputedStyle(node).overflowY)) {
+      node.scrollTo({ top: node.scrollHeight, behavior: "instant" });
+      // Chromium defers scroll events to the next paint in a background tab.
+      if (document.hidden) node.dispatchEvent(new Event("scroll"));
+      return;
+    }
+    node = node.parentElement;
+  }
+  window.scrollTo({ top: document.scrollingElement.scrollHeight, behavior: "instant" });
+  if (document.hidden) document.dispatchEvent(new Event("scroll", { bubbles: true }));
+};
+
+export function createTikTokList(driver) {
+  return createWebList({
+    platform: "tiktok",
+    label: "TikTok",
+    url: CONTENT_URL,
+    responsePattern: /^https:\/\/(?:[^/?#]+\.)?tiktok\.com\/(?:(?:[^/?#]+\/)*(?:item_list|posts|video\/list)(?:[/?#]|$)|tiktokstudio\/content(?:[/?#]|$))/,
+    parsePage: parseStudioPage,
+    nextPage: (tab) => () => tab.eval(scrollStudio),
+    loginDetail: LOGIN_DETAIL,
+  }, driver);
+}
+
 async function collect({ publishId } = {}) {
   requirePublishId(publishId);
   let tab = null;
@@ -820,4 +879,5 @@ export default {
   loginStatus: createLoginStatus(),
   publish,
   collect,
+  list: createTikTokList(),
 };
