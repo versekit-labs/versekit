@@ -39,6 +39,12 @@ const entries = Object.freeze({
   account_relay_busy: ["account.delete.failed", "这个账号正在传片，请稍后重试删除。"],
   account_relay_unavailable: ["account.delete.failed", "传片服务未确认删除，账号已保留。请检查服务后重试。"],
   account_deleted: ["account.deleted", "已删除 Hifabu 账号及其传片目录。"],
+  device_role_required: ["stats.request.failed", "这台机器的接入角色无法执行该数据操作。"],
+  stats_request_invalid: ["stats.request.failed", "作品数据请求格式有误。"],
+  stats_record_invalid: ["stats.request.failed", "有一条作品数据包含不支持的字段或值。"],
+  stats_too_large: ["stats.request.failed", "作品数据请求过大，请分批上传。"],
+  stats_rate_limited: ["stats.request.limited", "作品数据请求过于频繁，请稍后再试。"],
+  stats_cleanup_failed: ["stats.cleanup.failed", "过期作品数据清理失败，请检查数据目录。"],
   internal_error: ["request.failed", "Hifabu 账号服务暂时无法处理请求，请重试。"],
 });
 const successfulEvents = new Set([

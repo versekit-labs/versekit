@@ -28,4 +28,18 @@
 
 签名公钥通过 `GET /.well-known/hifabu-machine-key.pem` 公开，`src/machine-token.mjs` 提供 Ed25519 离线验签。短期接入申请在账号服务进程中保存 10 分钟，服务重启后需重发申请。控制库只保存刷新凭证的哈希。本机登录使用权限为 600 的凭据文件。
 
+## 作品数据（`stats.push`、`stats.query`）
+
+两条命令都是 POST，用 `Authorization: Bearer <机器 refresh token>` 鉴权，用户和设备只从凭据取。`stats.push`（`/api/stats/push`）只给发布机，`stats.query`（`/api/stats/query`）只给制作机，角色不对返回 403。机器退出后下一次请求返回 401，账号删除中返回 409。`hifabu-cloud stats push` 和 `stats query` 从 stdin 读 JSON，凭据放在 `HIFABU_DEVICE_CREDENTIAL`。
+
+请求体支持 `Content-Encoding: gzip`，线上字节 ≤ 1MB、解压后 ≤ 8MB，超出返回 413。设计与取值见 `docs/design/ACCOUNT-DATA-2026-12-05.md` §5。
+
+- `stats.push` 收 `accounts`、`posts`、`details`、`comments` 四个可选数组，字段按白名单校验。任何一处不合格，整个请求返回 400，回复里的 `record: { kind, index }` 和 `field` 指出位置，什么都不写入。`checkpoints` 的 `h24`、`d3`、`d7`、`d30` 各是一组指标，键与 `metrics` 相同。
+- `accounts` 出现时是这台发布机当前登录的全部平台账号，需要整份放在同一个请求里。省略时沿用上次的名单。
+- 回复是 `{ version, results, collectFor }`。`results` 与各数组一一对应，值为 `accepted` 或 `stale`。子记录按 `at` 比较，`null` 或省略的字段保留原值。`collectFor` 是这台发布机负责采集的 `accountKey`。
+- `stats.query` 收 `workKeys`、`group`、`days`（默认 90，最多 400）、`include`（`detail`、`comments`）、`cursor`、`ifVersion`，回复 `{ version, posts, accounts, cursor }`，每页最多 1000 条。不带 `cursor` 且版本没变时回复 `{ notModified: true }`。
+- 限流按设备计：上传每小时 60 次、每 24 小时 2 万条记录，查询每小时 30 次。超出返回 429 和 `retryAfter`（秒）。
+
+数据单独放在 `HIFABU_DATA_DIR/stats.db`，备份时一并带上。服务启动时和之后每天清理一次：作品发布满 400 天删除，评论自采集起满 90 天删除。删除账号先清这个库，再删控制库里的账号，中途失败可以重做。运维检查：活跃用户到 2000 时，评估把作品数据迁到独立数据库，或按用户分库。
+
 本地测试运行 `node --test packages/cloud/test/*.test.mjs`，Google 授权、换令牌和验签密钥均来自本地假服务。

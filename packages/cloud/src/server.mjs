@@ -10,6 +10,8 @@ import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
 import { linkPage, loginPage, loginStyleHash } from "./login-page.mjs";
 import { loadMachineSigner } from "./machine-token.mjs";
 import { createRelayControl } from "./relay-control.mjs";
+import { createStatsApi, StatsError } from "./stats-api.mjs";
+import { openStatsStore } from "./stats-store.mjs";
 import { cloudCommands, cloudRoute, cloudRoutes, cloudTextArgs, isLoopback, publicOrigin } from "./transport.mjs";
 
 const googlePath = cloudRoute("session.create").path;
@@ -134,15 +136,19 @@ export function createCloudServer({
   const relayControl = createRelayControl(relayUrl, signer);
   const log = createActivityLog({ directory: join(dataDir, "logs"), retentionDays: logRetentionDays, clock });
   let store;
+  let stats;
   try {
     store = openControlStore(join(dataDir, "control.db"), { clock });
+    stats = openStatsStore(join(dataDir, "stats.db"), { clock, onCleanupError: () => log.record("stats_cleanup_failed") });
   } catch (error) {
+    store?.close();
     log.close();
     throw error;
   }
   const deleting = new Set();
   const isDeleting = (id) => deleting.has(id);
   const pairing = signer && createDeviceFlow({ store, signer, relayUrl, origin, clock, isDeleting });
+  const statsApi = createStatsApi({ store, stats, isDeleting });
 
   const headers = {
     "Cache-Control": "no-store",
@@ -360,6 +366,8 @@ export function createCloudServer({
           return accountFailure(req, res, busy ? 409 : 502, busy ? "account_relay_busy" : "account_relay_unavailable", session, "/admin", user);
         }
         const links = pairing?.linksFor(accountId) ?? [];
+        // Stats go first: if either step fails the account remains and deletion can be run again.
+        stats.deleteUser(accountId);
         store.deleteUser(accountId, links);
         pairing?.forget(links);
         log.record("account_deleted");
@@ -381,6 +389,7 @@ export function createCloudServer({
       const route = matchRoute(req.method, url.pathname, cloudRoutes);
       if (route) {
         const { permission } = cloudCommands.get(route.command);
+        if (permission === "machine") return await statsApi(req, res, route.command);
         const sessionNeeded = permission === "session" || permission === "owner";
         let session = sessionNeeded ? sessionFor(req) : null;
         const denied = () => permission === "owner" && !isOwner(session) ? [403, "owner_required"] :
@@ -440,6 +449,12 @@ export function createCloudServer({
       json(res, 404, { error_code: "not_found", message: "找不到这一页。" });
     } catch (error) {
       if (error instanceof GoogleLoginError) return fail(res, 400, error.code);
+      if (error instanceof StatsError) {
+        log.record(error.code);
+        if (error.details.retryAfter) res.setHeader("Retry-After", String(error.details.retryAfter));
+        const where = error.details.field ? `（${error.details.record ? `${error.details.record.kind} 第 ${error.details.record.index + 1} 条，` : ""}字段 ${error.details.field}）` : "";
+        return json(res, error.status, { error_code: error.code, message: activityMessage(error.code) + where, ...error.details });
+      }
       if (error instanceof DeviceFlowError) {
         if (error.code === "device_link_expired" && req.headers.accept?.includes("text/html")) {
           log.record(error.code);
@@ -451,6 +466,7 @@ export function createCloudServer({
     }
   });
   server.once("close", () => {
+    stats.close();
     store.close();
     log.close();
   });

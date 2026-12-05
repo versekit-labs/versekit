@@ -1,5 +1,5 @@
     # Only paths owned by packages/cloud. Other requests use the site's static locations.
-    location ~ ^/(?:login(?:/google(?:/callback)?)?|account|admin|link|\.well-known/hifabu-machine-key\.pem|api/(?:session(?:/revoke)?|devices(?:/link(?:/poll|/[^/]+/decision)?|/refresh|/inbox|/[^/]+/revoke)?|relay/grant(?:/request)?|admin/users(?:/[^/]+/(?:relay-grant|delete))?))$ {
+    location ~ ^/(?:login(?:/google(?:/callback)?)?|account|admin|link|\.well-known/hifabu-machine-key\.pem|api/(?:session(?:/revoke)?|devices(?:/link(?:/poll|/[^/]+/decision)?|/refresh|/inbox|/[^/]+/revoke)?|relay/grant(?:/request)?|admin/users(?:/[^/]+/(?:relay-grant|delete))?|stats/(?:push|query)))$ {
         proxy_pass http://127.0.0.1:8791;
         proxy_set_header Host $host;
         access_log off;

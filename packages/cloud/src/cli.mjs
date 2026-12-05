@@ -16,7 +16,7 @@ function stdinArgs() {
   } catch {
     // Parser errors can contain parts of the input, including the inbox key.
   }
-  throw new Error("请从 stdin 提供 JSON 格式的收件登记。");
+  throw new Error("请从 stdin 提供 JSON 格式的参数对象。");
 }
 
 try {
@@ -38,7 +38,7 @@ try {
       const token = process.env.HIFABU_SESSION_TOKEN;
       if (token && !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error("Hifabu 会话凭据格式不正确。");
       const credential = process.env.HIFABU_DEVICE_CREDENTIAL;
-      const machineRequest = command.permission === "link" || command.permission === "device";
+      const machineRequest = ["link", "device", "machine"].includes(command.permission);
       if (machineRequest && !/^[A-Za-z0-9_-]{43}$/.test(credential ?? "")) throw new Error("请提供有效的 Hifabu 机器凭据。");
       const headers = machineRequest ? { Authorization: `Bearer ${credential}` } : token ? { Cookie: `${sessionCookieName}=${token}` } : {};
       const params = bodyFromStdin ? stdinArgs() :

@@ -1372,6 +1372,24 @@ export const CLOUD_COMMANDS = [
     http: { method: "POST", path: "/api/admin/users/:accountId/delete" },
     cli: { usage: "vk-cloud user delete <账号 id> <确认删除的完整邮箱>" },
   },
+  {
+    name: "stats.push",
+    summary: "发布机上传账号作品数据",
+    permission: "machine",
+    roles: ["executor"],
+    args: { accounts: "array?", posts: "array?", details: "array?", comments: "array?" },
+    http: { method: "POST", path: "/api/stats/push" },
+    cli: { usage: "vk-cloud stats push（从 stdin 读取 JSON）", bodyFromStdin: true },
+  },
+  {
+    name: "stats.query",
+    summary: "制作机读取账号作品数据",
+    permission: "machine",
+    roles: ["maker"],
+    args: { workKeys: "string[]?", group: "string?", days: "number?", include: "string[]?", cursor: "string?", ifVersion: "number?" },
+    http: { method: "POST", path: "/api/stats/query" },
+    cli: { usage: "vk-cloud stats query（从 stdin 读取 JSON）", bodyFromStdin: true },
+  },
 ];
 
 /**
