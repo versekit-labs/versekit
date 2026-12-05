@@ -448,7 +448,19 @@ export function createCloudHandlers({
       }
       return credential.machineToken;
     };
-    return { role: saved.role, url, accountId, token };
+    return {
+      role: saved.role, url, accountId, token,
+      ...(makerStore && saved.role === "maker" && {
+        origin: saved.origin,
+        relayEnabled: saved.relayEnabled,
+        async listInboxes() {
+          if (currentCredential()?.refreshToken !== saved.refreshToken) return [];
+          const result = await request(saved.origin, "device.inbox.list", {}, saved.refreshToken);
+          if (!Array.isArray(result?.publishers)) throw error("cloud_response_invalid", "Hifabu 没有返回发布机列表。");
+          return result.publishers;
+        },
+      }),
+    };
   }
 
   // 取作品数据用的是刷新凭据本身，账号服务每次都查设备表，所以不用先换机器令牌。

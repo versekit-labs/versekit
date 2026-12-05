@@ -149,7 +149,8 @@ test("ACC-readme-01：发版前同步 README 标签和链接，并拒绝版本�
   const readme = readFileSync(readmePath, "utf8");
   const [forUsers, forDevelopers] = readme.split("\n## 给开发者\n");
   assert.match(forUsers, /需要一台装了 Hifabu 的发布机/);
-  for (const term of ["v1 清单", "传片地址", "交付清单", "HIFABU_DEVICE_TOKEN", "cloud status"]) {
+  assert.match(forUsers, /登录同一个 Hifabu 账号。.*断网也能交/);
+  for (const term of ["v1 清单", "status --details", "交付清单", "HIFABU_DEVICE_TOKEN", "cloud status"]) {
     assert.ok(!forUsers.includes(term), `使用者说明出现 ${term}`);
     assert.ok(forDevelopers.includes(term), `开发者说明缺少 ${term}`);
   }

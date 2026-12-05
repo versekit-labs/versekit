@@ -2,7 +2,7 @@
 
 在 Claude Code 里说「把第 17 期交给发布机」，或运行 `/hifabu:handoff 17`。插件会找这一期的成片、封面和发布文案，先预览，再交到你选的 Hifabu 账号组。新会话里问「Hifabu 到了吗」，可查最近 7 天的交付状态。平台稿在发布机的「今天」页或飞书等待你确认。
 
-请在电脑上使用 Claude Code 2.1.292 或更新版本。你需要一个 Hifabu 账号，也需要一台装了 Hifabu 的发布机，可以是另一台电脑。在「我的 Hifabu」点「申请开通」来开通传片，通常需要一个工作日。开通前可以照常交片，开通后会自动接着传。
+请在电脑上使用 Claude Code 2.1.292 或更新版本。你需要一台装了 Hifabu 的发布机，制作机和发布机登录同一个 Hifabu 账号。两台电脑能连上时会直接交付；制作机和发布机在同一台电脑上时，断网也能交。暂时交不了的作品留在制作机排队，连上后自动交过去。
 
 在终端安装市场上的版本：
 
@@ -17,7 +17,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 ## 会运行和发送什么
 
 - `handoff` 运行随包附带的 `hifabu` 小程序。第一次交付时一起确认怎么找素材和交到哪个账号组。小程序保存约定、暂存素材并在本机预览。打开自动更新后，Claude Code 会自动更新插件。未开启时，Claude 会在交付完成后询问并在你同意后执行更新。
-- 用 hifabu.com 登录并交片。插件只发送你选中的成片、封面和发布文案，发布机随后会来取。关掉 Claude Code 后上传也会继续，传完就结束。项目约定、账号组偏好和本机素材路径留在本地。
+- 用 hifabu.com 登录。插件只发送你选中的成片、封面和发布文案，优先直接交给发布机。关掉 Claude Code 后交付也会继续。电脑重启后，下次使用 Hifabu 会接着交。项目约定、账号组偏好和本机素材路径留在本地。
 - 你问到数据时，`feedback` 才从 hifabu.com 取这个账号的作品数据（指标、标题、评论文字），在插件数据目录缓存，1 小时内不重复取。退出 Hifabu 时删掉缓存。
 - 电脑上如果没有可用的 Node.js，Claude 会先问你，再从 nodejs.org 下载一次。
 
@@ -31,7 +31,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 ### 运行时与传片
 
 - 插件含本机 `bin/`，因此网页版 Claude 和 Cowork 无法安装。启动器先找系统 Node.js ≥ 22.13，再找插件数据目录里的 Node。两处均不可用时，经用户同意才调用 `hifabu-runtime` 从 nodejs.org 下载固定版本，校验 SHA-256 后安装到插件数据目录。
-- 浏览器授权和投递使用 hifabu.com，实际上传使用 Hifabu 账号提供的传片地址。后台进程将素材和 v1 交付清单发往 Hifabu，供支持 v1 清单的发布机拉取。后台进程不注册开机启动服务。
+- 浏览器授权使用 hifabu.com。后台进程核对发布机身份后直接交付素材和 v1 清单。通过已开通的 Hifabu 传片时，发布机来取素材和交付清单。用 `hifabu status --details` 查看最近一次选路的结果和耗时。后台进程由使用 Hifabu 的操作启动。
 
 ### 数据、凭据与退出
 
@@ -43,7 +43,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 ### 源码与校验
 
-此版本对应源码标签 [hifabu--v0.3.22](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.22)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.23](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.23)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild
