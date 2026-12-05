@@ -25,7 +25,7 @@ const clip = (value, max) => value == null ? value : [...value].slice(0, max).jo
 
 function accountsForPush(now) {
   const accounts = new Map();
-  for (const row of statsPushAccounts()) {
+  for (const row of statsPushAccounts(now)) {
     const accountKey = platformAccountKey(row.platform, row.platform_uid, row.handle);
     if (!accountKey) continue;
     const state = row.state === "expired" ? "auth_expired" : row.paused_until > now ? "paused" : "ok";
@@ -128,6 +128,7 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
   async function synchronize(connection, state, at) {
     const { identity } = connection;
     let refreshed = false;
+    let refreshFailure;
     const current = () => !stopped && connection.current();
     const accountHashes = statsPushHashes("accounts");
     const roster = [...new Map([...accounts.values()].map((record) => [record.accountKey, record])).values()]
@@ -152,7 +153,12 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
         if (!current() || err.status !== 401 || refreshed) throw err;
         refreshed = true;
         const renewed = await Promise.resolve().then(connection.refresh).catch(() => false);
-        if (!renewed || !current()) throw err;
+        if (!renewed) {
+          // A rejected refresh can clear the credential before the original 401 is recorded.
+          refreshFailure = err;
+          throw err;
+        }
+        if (!current()) return;
         reply = await connection.push(body);
       }
       if (!current()) return;
@@ -180,7 +186,7 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
           await send({ accounts: entries.map(({ record }) => record) }, entries);
           return;
         } catch (err) {
-          if (!current()) return;
+          if (!current() && err !== refreshFailure) return;
           const index = err.status === 413 && entries.length === 1 ? 0
             : err.status === 400 && err.record?.kind === "accounts" ? err.record.index : null;
           if (!Number.isSafeInteger(index) || !entries[index]) throw err;
@@ -203,7 +209,7 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
           if (includeRoster) refreshAccountTimes = false;
           return;
         } catch (err) {
-          if (!current()) return;
+          if (!current() && err !== refreshFailure) return;
           if (includeRoster && err.status === 400 && err.record?.kind === "accounts") {
             await sendRoster(roster);
             refreshAccountTimes = false;

@@ -2045,18 +2045,19 @@ export function feedbackRecords({ groupId = null, publishedOnly = false, days = 
   return { posts, accounts, works };
 }
 
-export function statsPushAccounts() {
+export function statsPushAccounts(now = Date.now()) {
+  // TikTok risk pauses also set is_manual. Keep the sign-in registered until the pause ends.
   return open().prepare(
     `SELECT a.id, a.platform, a.handle, uid.value AS platform_uid, g.name AS group_name,
             a.last_collected_at, a.state, a.paused_until
        FROM account a
        LEFT JOIN account_group g ON g.id = a.group_id
        LEFT JOIN meta uid ON uid.key = 'acct_uid:' || a.id
-      WHERE a.removed_at IS NULL AND a.is_manual = 0
+      WHERE a.removed_at IS NULL AND (a.is_manual = 0 OR a.paused_until > ?)
         AND (uid.value IS NOT NULL OR a.last_ok_at IS NOT NULL OR a.credential_ref IS NOT NULL
              OR a.last_collected_at IS NOT NULL)
       ORDER BY a.id`,
-  ).all();
+  ).all(now);
 }
 
 export function statsPushCollectionDue(accountIds, now) {

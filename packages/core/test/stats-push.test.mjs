@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { createCloudHandlers } from "../../cli/src/cloud.mjs";
+import { openControlStore } from "../../cloud/src/control-store.mjs";
+import { tokenHash } from "../../cloud/src/google.mjs";
+import { createCloudServer } from "../../cloud/src/server.mjs";
 import { checkBatch } from "../../cloud/src/stats-records.mjs";
 import { openStatsStore } from "../../cloud/src/stats-store.mjs";
 import { callCloud } from "../../cloud/src/transport.mjs";
-import { close, enqueue, migrate, open } from "../src/index.mjs";
+import { close as closeServer, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
+import { close, enqueue, migrate, open, paths } from "../src/index.mjs";
 import { createRunner } from "../src/runner.mjs";
-import { getCollectBudget, collectBudgetDay, recordListPage, resetStatsPush, statsPushHashes, statsPushState } from "../src/store.mjs";
+import { getCollectBudget, collectBudgetDay, pauseForPlatformError, recordListPage, resetStatsPush, statsPushHashes, statsPushState } from "../src/store.mjs";
 import { createStatsPusher, platformAccountKey } from "../src/stats-push.mjs";
 
 const hour = 3600e3;
@@ -264,6 +269,81 @@ test("a late receipt cannot restore hashes after logout", async () => {
   await upload;
   assert.equal(statsPushHashes().size, 0);
   assert.equal(statsPushState(), null);
+});
+
+for (const batch of ["account roster", "posts"]) {
+  test(`ACC-data-06a: a revoked device records one failed event for ${batch} after refresh clears credentials`, async (t) => {
+    const google = await fakeGoogle();
+    t.after(() => closeServer(google.server));
+    const listener = createServer();
+    const origin = await listen(listener);
+    t.after(() => closeServer(listener));
+    const signingKeyFile = join(root, "key.pem");
+    writeFileSync(signingKeyFile, generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+    const service = createCloudServer({ origin, dataDir: root, google: google.config, signingKeyFile });
+    t.after(() => service.emit("close"));
+    const requests = [];
+    listener.on("request", (req, res) => {
+      requests.push(req.url);
+      service.emit("request", req, res);
+    });
+    const controls = openControlStore(join(root, "control.db"));
+    t.after(() => controls.close());
+    const { user } = controls.signIn({ provider: "google", subject: "publisher", email: "publisher@example.test" });
+    const refreshToken = randomBytes(32).toString("base64url");
+    controls.addMachine(user.id, { name: "publisher", role: "executor", refreshTokenHash: tokenHash(refreshToken) });
+    const authorization = { Authorization: `Bearer ${refreshToken}` };
+    const credentials = await callCloud(origin, "device.refresh", {}, authorization);
+    const credentialsDir = paths().credentials;
+    writeFileSync(join(credentialsDir, "hifabu-machine.json"), JSON.stringify({ ...credentials, origin, refreshToken }), { mode: 0o600 });
+    const cloud = createCloudHandlers({ credentialsDir, offline: true, log() {}, publisherInbox: true, onSignOut: () => resetStatsPush(null) });
+    const pusher = createStatsPusher({ access: cloud.publisherStatsAccess, now });
+    savePost();
+    await pusher.pulse({ collected: true });
+    assert.equal(statsPushHashes().size, 2);
+
+    await callCloud(origin, "device.revoke.self", {}, authorization);
+    requests.length = 0;
+    time++;
+    if (batch === "account roster") pauseForPlatformError("a1", "bilibili", httpError(429), "list", now());
+    else savePost({ play: 20 });
+    await pusher.pulse({ collected: true });
+    await pusher.pulse();
+
+    assert.deepEqual(requests, ["/api/stats/push", "/api/devices/refresh"]);
+    assert.equal(cloud.publisherStatsAccess(), null);
+    assert.equal(statsPushHashes().size, 0);
+    assert.equal(statsPushState(), null);
+    const failures = open().prepare("SELECT payload_json FROM event WHERE type = 'component.failed'").all()
+      .map(({ payload_json }) => JSON.parse(payload_json));
+    assert.deepEqual(failures, [{ component: "stats.push", error_code: "device_inactive", message: "Hifabu 登录已失效，请重新登录后再上传作品数据。" }]);
+  });
+}
+
+test("ACC-data-06a: a TikTok risk pause retains the current publisher's assignment and reports the pause", async (t) => {
+  open().prepare("UPDATE account SET platform = 'tiktok' WHERE id = 'a1'").run();
+  const key = platformAccountKey("tiktok", "123456");
+  const cloud = openStatsStore(join(root, "service.db"), { clock: now });
+  t.after(() => cloud.close());
+  const devices = [{ id: "main", createdAt: now() - 10, lastSeenAt: now() }, { id: "second", createdAt: now(), lastSeenAt: now() }];
+  const pushAs = (deviceId, body) => cloud.push({ userId: "owner", deviceId }, checkBatch(JSON.parse(JSON.stringify(body)), assert.fail), devices);
+  const account = { platform: "tiktok", accountKey: key, state: "ok" };
+  const { pusher, requests } = fixture({ push: (body) => pushAs("main", body) });
+  await pusher.pulse();
+  assert.deepEqual(statsPushState().collectFor, [key]);
+  assert.deepEqual(pushAs("second", { accounts: [account] }).collectFor, []);
+
+  const pause = pauseForPlatformError("a1", "tiktok", httpError(429), "list", now());
+  assert.equal(pause.until, Number.MAX_SAFE_INTEGER);
+  assert.equal(open().prepare("SELECT is_manual FROM account WHERE id = 'a1'").get().is_manual, 1);
+  await pusher.pulse({ collected: true });
+
+  assert.deepEqual(requests.at(-1).accounts, [{ ...account, groupName: null, lastCollectedAt: null, state: "paused", pausedUntil: pause.until }]);
+  assert.deepEqual(statsPushState().collectFor, [key]);
+  assert.deepEqual(pushAs("second", { accounts: [account] }).collectFor, []);
+  const { accounts: [stored] } = cloud.query("owner", { days: 90, include: [] });
+  assert.equal(stored.state, "paused");
+  assert.equal(stored.pausedUntil, pause.until);
 });
 
 test("assignment falls back to the last reply on outages and delays empty polls for an hour", async () => {
