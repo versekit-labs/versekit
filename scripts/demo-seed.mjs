@@ -24,7 +24,8 @@ async function load() {
   const core = await import("../packages/core/src/index.mjs");
   const { createCoreHandlers } = await import("../packages/core/src/handlers.mjs");
   const { createPublish } = await import("../packages/core/src/store.mjs");
-  return { core, createCoreHandlers, createPublish };
+  const { recordSnapshot } = await import("../packages/core/src/publish-flow.mjs");
+  return { core, createCoreHandlers, createPublish, recordSnapshot };
 }
 
 export async function seedDemoAsync(options = {}) {
@@ -34,7 +35,7 @@ export async function seedDemoAsync(options = {}) {
   return run(await load(), options.now ?? Date.now());
 }
 
-function run({ core, createCoreHandlers, createPublish }, now) {
+function run({ core, createCoreHandlers, createPublish, recordSnapshot }, now) {
   core.ensureDirs();
   core.migrate();
   const db = core.open();
@@ -79,14 +80,14 @@ function run({ core, createCoreHandlers, createPublish }, now) {
   let n = 0;
   const insertPublish = ({ workId, accountId, state, publishedAt, play, error }) => {
     const id = `demo_pub_${++n}`;
+    const externalId = play == null ? null : accountId === accounts.tiktok ? `72000000000000000${String(n).padStart(2, "0")}`
+      : accountId === accounts.bilibili ? `BV${String(n).padStart(10, "0")}` : n.toString(16).padStart(24, "0");
     db.prepare(
-      `INSERT INTO publish (id, work_id, account_id, state, published_at, error_code, error_message, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?)`,
-    ).run(id, workId, accountId, state, publishedAt ?? null, error?.code ?? null, error?.message ?? null, now - DAY, now - DAY);
+      `INSERT INTO publish (id, work_id, account_id, state, published_at, external_id, error_code, error_message, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    ).run(id, workId, accountId, state, publishedAt ?? null, externalId, error?.code ?? null, error?.message ?? null, now - DAY, now - DAY);
     if (play != null) {
-      db.prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES (?,?,?,?,?,?)").run(
-        `demo_snap_${n}`, id, publishedAt + DAY, "api", "ok", JSON.stringify({ play }),
-      );
+      recordSnapshot({ publishId: id, capturedAt: publishedAt + DAY, source: "api", status: "ok", metrics: { play } });
     }
     return id;
   };

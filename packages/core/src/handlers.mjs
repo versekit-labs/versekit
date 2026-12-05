@@ -1865,7 +1865,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const g = overview.resolveScope(group);
       const rows = overview.statsWithBaseline(store.listStats({ range, publishId, groupId: g?.id ?? null }));
       const sole = store.soleCutTitles(rows.filter((r) => !r.cutTitle).map((r) => r.workId));
-      return { group: g, rows: rows.map((r) => (r.cutTitle || !sole.has(r.workId) ? r : { ...r, cutTitle: sole.get(r.workId) })) };
+      const warning = store.postMigrationWarning();
+      return {
+        group: g,
+        rows: rows.map((r) => (r.cutTitle || !sole.has(r.workId) ? r : { ...r, cutTitle: sole.get(r.workId) })),
+        ...(warning ? { migrationWarning: warning } : {}),
+      };
     },
 
     "stats.series": ({ publishId }) => ({ publishId, points: store.seriesFor({ publishId }) }),

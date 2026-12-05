@@ -8,7 +8,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
-import { withBaselines } from "./baseline.mjs";
+import { play24hWindow, withBaselines } from "./baseline.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
@@ -1599,6 +1599,335 @@ export function statusSnapshot() {
   };
 }
 
+// ------------------------------------------------------------------ 账号作品和采集
+
+const POST_MIGRATION_KEY = "migration.account_posts";
+const POST_MIGRATION_ERROR_KEY = "migration.account_posts.error";
+const POST_METRIC_KEYS = {
+  play: ["views", "view_count", "播放"],
+  like: ["likes", "like_count", "点赞"],
+  comment: ["comments", "reply", "评论"],
+  fav: ["favorites", "favorite", "收藏"],
+  share: ["shares", "分享"],
+  coin: ["coins", "投币"],
+  fans_delta: ["涨粉"],
+  impressions: ["曝光"],
+  ctr: ["封面点击率"],
+  avg_view_seconds: ["人均观看秒"],
+  finish_rate: ["完播率"],
+  exit_2s_rate: ["2秒退出率"],
+  finish_5s_rate: ["5秒完播率"],
+  watch_minutes: [],
+};
+
+function normalisePostMetrics(metrics) {
+  if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) throw new Error("快照缺少有效的 metrics");
+  const out = {};
+  for (const [key, aliases] of Object.entries(POST_METRIC_KEYS)) {
+    for (const field of [key, ...aliases]) {
+      const value = metrics[field];
+      if ((typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value))) {
+        out[key] = Number(value);
+        break;
+      }
+    }
+  }
+  return JSON.stringify(out);
+}
+
+// Each old adapter has its own receipt format. Video Channels stored a title, and the
+// official TikTok adapter could store an upload ticket instead of a video ID.
+const RECEIPT_IDS = {
+  bilibili: /^BV[\da-zA-Z]{10}$/,
+  douyin: /^\d{15,}$/,
+  tiktok: /^\d{15,}$/,
+  xiaohongshu: /^[\da-f]{24}$/i,
+  youtube: /^[\w-]{11}$/,
+};
+
+function hasPlatformReceipt({ platform, external_id }) {
+  return typeof external_id === "string" && RECEIPT_IDS[copyPlatformOf(platform)]?.test(external_id)
+    && platform !== "tiktok-api";
+}
+
+export function postStorageReady(conn = open()) {
+  return conn.prepare("SELECT value FROM meta WHERE key = ?").get(POST_MIGRATION_KEY)?.value === "1";
+}
+
+export function postMigrationWarning(conn = open()) {
+  return conn.prepare("SELECT value FROM meta WHERE key = ?").get(POST_MIGRATION_ERROR_KEY)?.value ?? null;
+}
+
+function postLinkConflict(accountId, externalId, publishIds) {
+  emit({
+    type: "collect.post_link_conflict", severity: "warn",
+    payload: { error_code: "post_link_conflict", message: "平台作品与发布记录无法唯一对应，已保留为账号作品", accountId, externalId, publishIds },
+    dedupeKey: `post:link:${accountId}:${externalId}`,
+  });
+}
+
+function linkPost(conn, post, publishIds) {
+  if (!publishIds.length) return false;
+  if (publishIds.length === 1 && post.publish_id === publishIds[0]) return true;
+  if (publishIds.length === 1 && !post.publish_id) {
+    const { changes } = conn.prepare(
+      `UPDATE post SET publish_id = ? WHERE id = ?
+         AND NOT EXISTS (SELECT 1 FROM post WHERE publish_id = ?)`,
+    ).run(publishIds[0], post.id, publishIds[0]);
+    if (changes) return true;
+  }
+  postLinkConflict(post.account_id, post.external_id, publishIds);
+  return false;
+}
+
+function postForReceipt(conn, row, at) {
+  conn.prepare(
+    `INSERT INTO post (id, account_id, external_id, url, title, published_at, first_seen_at, last_seen_at, last_checked_at)
+       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (account_id, external_id) DO NOTHING`,
+  ).run(newId("post"), row.account_id, row.external_id, row.external_url, resolvePublishCopy(row.id).title,
+    row.published_at, at, at, at);
+  return conn.prepare("SELECT * FROM post WHERE account_id = ? AND external_id = ?").get(row.account_id, row.external_id);
+}
+
+function bumpCollection(conn, accountId, at, list = false) {
+  conn.prepare(
+    `UPDATE account SET last_collected_at = MAX(COALESCE(last_collected_at, ?), ?)
+       ${list ? ", last_checked_at = MAX(COALESCE(last_checked_at, ?), ?)" : ""} WHERE id = ?`,
+  ).run(at, at, ...(list ? [at, at] : []), accountId);
+}
+
+export function migrateAccountPosts(conn, schema) {
+  if (postStorageReady(conn)) return;
+  try {
+    inTransaction(() => {
+      if (postStorageReady(conn)) return;
+      conn.exec(schema);
+      if (!conn.prepare("PRAGMA table_info(account)").all().some(({ name }) => name === "last_collected_at")) {
+        conn.exec("ALTER TABLE account ADD COLUMN last_collected_at INTEGER");
+      }
+      const rows = conn.prepare(
+        `SELECT p.*, a.platform FROM publish p JOIN account a ON a.id = p.account_id
+          WHERE p.state IN ('published', 'published_limited') AND p.external_id IS NOT NULL
+          ORDER BY p.account_id, p.external_id, p.id`,
+      ).all().filter(hasPlatformReceipt);
+      const posts = new Map();
+      for (const row of rows) {
+        const key = JSON.stringify([row.account_id, row.external_id]);
+        if (!posts.has(key)) posts.set(key, []);
+        posts.get(key).push(row);
+      }
+      const old = conn.prepare(
+        "SELECT * FROM snapshot WHERE publish_id = ? AND status IN ('ok', 'partial') ORDER BY captured_at",
+      );
+      const insert = conn.prepare(
+        `INSERT INTO post_snapshot (id, post_id, captured_at, source, status, metrics_json, legacy_metrics_json)
+           VALUES (?,?,?,?,?,?,?) ON CONFLICT (post_id, captured_at) DO NOTHING`,
+      );
+      for (const samePost of posts.values()) {
+        const row = samePost[0];
+        const snapshots = samePost.flatMap(({ id }) => old.all(id)).sort((a, b) => a.captured_at - b.captured_at);
+        const first = Math.min(row.published_at ?? Infinity, snapshots[0]?.captured_at ?? Infinity);
+        const post = postForReceipt(conn, row, Number.isFinite(first) ? first : row.updated_at);
+        linkPost(conn, post, samePost.map(({ id }) => id));
+        for (const s of snapshots) {
+          const original = JSON.stringify(JSON.parse(s.metrics_json));
+          const metrics = normalisePostMetrics(JSON.parse(original));
+          insert.run(s.id, post.id, s.captured_at, s.source, s.status, metrics, metrics === original ? null : original);
+        }
+        const last = snapshots.at(-1)?.captured_at;
+        if (last == null) continue;
+        conn.prepare("UPDATE post SET last_seen_at = MAX(last_seen_at, ?), last_checked_at = MAX(last_checked_at, ?) WHERE id = ?")
+          .run(last, last, post.id);
+        bumpCollection(conn, row.account_id, last);
+      }
+      conn.prepare("INSERT INTO meta (key, value) VALUES (?, '1')").run(POST_MIGRATION_KEY);
+      conn.prepare("DELETE FROM meta WHERE key = ?").run(POST_MIGRATION_ERROR_KEY);
+    }, { immediate: true });
+  } catch (err) {
+    const message = "数据升级没完成，已记录";
+    conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+      .run(POST_MIGRATION_ERROR_KEY, message);
+    emit({
+      type: "collect.post_migration_failed", severity: "warn",
+      payload: { error_code: "post_migration_failed", message, detail: String(err.message).slice(0, 500) },
+      dedupeKey: "migration:account_posts:failed",
+    });
+  }
+}
+
+/** Link a verified receipt without turning it into a successful collection. */
+export function recordPublishedPost(conn, publishId) {
+  if (!postStorageReady(conn)) return null;
+  const row = conn.prepare(
+    `SELECT p.*, a.platform FROM publish p JOIN account a ON a.id = p.account_id
+       WHERE p.id = ? AND p.state IN ('published', 'published_limited')`,
+  ).get(publishId);
+  if (!row || !hasPlatformReceipt(row)) return null;
+  const post = postForReceipt(conn, row, row.published_at ?? row.updated_at);
+  const matches = conn.prepare(
+    `SELECT id FROM publish WHERE account_id = ? AND external_id = ? AND state IN ('published', 'published_limited') ORDER BY id`,
+  ).all(row.account_id, row.external_id);
+  return linkPost(conn, post, matches.map(({ id }) => id)) ? post : null;
+}
+
+function capturePost(conn, post, { capturedAt, source, status, metrics }, legacy = false) {
+  const json = normalisePostMetrics(metrics);
+  const play = JSON.parse(json).play;
+  const previous = conn.prepare(
+    `SELECT captured_at, metrics_json FROM post_snapshot WHERE post_id = ? AND captured_at <= ?
+       ORDER BY captured_at DESC LIMIT 1`,
+  ).get(post.id, capturedAt);
+  if (previous?.captured_at === capturedAt) return { id: null, capturedAt, duplicate: true };
+
+  if (post.publish_id) {
+    const { published_at: publishedAt } = conn.prepare("SELECT published_at FROM publish WHERE id = ?").get(post.publish_id);
+    const window = play24hWindow(publishedAt);
+    if (window && capturedAt >= window.from && capturedAt <= window.to) {
+      // Even when the value is unchanged, keep evidence that it was observed at 24h.
+      conn.prepare(
+        `UPDATE post SET checkpoint_24h_at = ?, checkpoint_24h_play = ?
+           WHERE id = ? AND (checkpoint_24h_at IS NULL OR checkpoint_24h_at > ?)`,
+      ).run(capturedAt, play ?? null, post.id, capturedAt);
+    }
+  }
+  if (previous?.metrics_json === json) return { id: null, capturedAt, duplicate: true };
+  const id = newId("snap");
+  const original = legacy ? JSON.stringify(metrics) : json;
+  conn.prepare(
+    `INSERT INTO post_snapshot (id, post_id, captured_at, source, status, metrics_json, legacy_metrics_json)
+       VALUES (?,?,?,?,?,?,?)`,
+  ).run(id, post.id, capturedAt, source, status ?? (play == null ? "partial" : "ok"), json, original === json ? null : original);
+  return { id, capturedAt, duplicate: false };
+}
+
+export function recordCollectedSnapshot(input) {
+  const { publishId, capturedAt, status } = input;
+  const conn = open();
+  const recorded = inTransaction(() => {
+    if (status === "failed") return { id: null, capturedAt, duplicate: false };
+    const post = conn.prepare("SELECT * FROM post WHERE publish_id = ?").get(publishId) ?? recordPublishedPost(conn, publishId);
+    if (!post) return null;
+    // recordPublishedPost returns the receipt as read before attaching it.
+    const result = capturePost(conn, { ...post, publish_id: publishId }, input, true);
+    conn.prepare("UPDATE post SET last_seen_at = MAX(last_seen_at, ?), last_checked_at = MAX(last_checked_at, ?) WHERE id = ?")
+      .run(capturedAt, capturedAt, post.id);
+    bumpCollection(conn, post.account_id, capturedAt);
+    return result;
+  }, { immediate: true });
+  if (!recorded) throw coded("post_unlinked", "这条发布还没有可对应的平台作品，没法保存采集数据");
+  return recorded;
+}
+
+const LIST_SOURCES = new Set(["api", "intercept", "csv"]);
+const INCOMPLETE_LIST_STOPS = new Set(["budget", "yield", "deadline"]);
+const textOf = (value) => typeof value === "string" ? value.trim() : "";
+const douyinMatchText = (value) => [...textOf(value).replace(/#[^\s#]+/gu, "").replace(/\s+/gu, " ").trim()].slice(0, 30).join("");
+
+function titleMatchKey(platform, item, copy = null) {
+  switch (copyPlatformOf(platform)) {
+    case "bilibili": return textOf(copy ? copy.title : item.title);
+    case "douyin": return douyinMatchText(copy ? copy.body : item.description ?? item.title);
+    case "shipinhao": return textOf(copy
+      ? item.external_id || asObject(asObject(copy.metaJson).shipinhao).shortTitle || copy.title
+      : item.shortTitle ?? item.title);
+    default: return "";
+  }
+}
+
+function listPublishMatches(conn, accountId, platform) {
+  const exact = new Map();
+  const byTitle = new Map();
+  const rows = conn.prepare(
+    `SELECT p.id, p.state, p.external_id, p.published_at, p.updated_at,
+            (SELECT MAX(e.created_at) FROM event e WHERE e.publish_id = p.id
+               AND (json_extract(e.payload_json, '$.to') = 'draft_pending'
+                    OR json_extract(e.payload_json, '$.to') = 'notify_pending')) AS attempted_at
+       FROM publish p WHERE p.account_id = ? AND
+            (p.state IN ('published','published_limited','draft_pending')
+                OR (p.state = 'notify_pending' AND p.error_code = 'result_unconfirmed'))`,
+  ).all(accountId);
+  for (const row of rows) {
+    if (PUBLISHED_STATES.has(row.state) && hasPlatformReceipt({ ...row, platform })) {
+      if (!exact.has(row.external_id)) exact.set(row.external_id, []);
+      exact.get(row.external_id).push(row.id);
+      continue;
+    }
+    if (!["bilibili", "douyin", "shipinhao"].includes(copyPlatformOf(platform))) continue;
+    const key = titleMatchKey(platform, row, resolvePublishCopy(row.id));
+    if (!key) continue;
+    if (!byTitle.has(key)) byTitle.set(key, []);
+    byTitle.get(key).push({ id: row.id, earliest: row.attempted_at ?? row.published_at ?? row.updated_at });
+  }
+  return (item) => {
+    if (exact.has(item.externalId)) return exact.get(item.externalId);
+    const key = titleMatchKey(platform, item);
+    return (byTitle.get(key) ?? []).filter(({ earliest }) => item.publishedAt != null && item.publishedAt >= earliest).map(({ id }) => id);
+  };
+}
+
+/** Commit one page. All pages of a round share capturedAt, including any final empty page. */
+export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null } = {}) {
+  if (!Array.isArray(posts) || !Number.isSafeInteger(capturedAt) || capturedAt < 0) throw coded("invalid_list_page", "作品列表页或采集时间无效");
+  const conn = open();
+  return inTransaction(() => {
+    if (!postStorageReady(conn)) throw coded("post_storage_unavailable", postMigrationWarning(conn) ?? "账号作品表还没有初始化");
+    const account = conn.prepare("SELECT platform FROM account WHERE id = ?").get(accountId);
+    if (!account) throw coded("account_not_found", "没有这个平台账号，无法保存作品列表");
+    const matches = listPublishMatches(conn, accountId, account.platform);
+    const upsert = conn.prepare(
+      `INSERT INTO post (id, account_id, external_id, url, title, published_at, duration_s, cover_url, first_seen_at, last_seen_at, last_checked_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT (account_id, external_id) DO UPDATE SET
+           url = COALESCE(excluded.url, post.url), title = COALESCE(excluded.title, post.title),
+           published_at = COALESCE(excluded.published_at, post.published_at),
+           duration_s = COALESCE(excluded.duration_s, post.duration_s), cover_url = COALESCE(excluded.cover_url, post.cover_url),
+           last_seen_at = excluded.last_seen_at, last_checked_at = excluded.last_checked_at,
+           gone_at = NULL, missing_rounds = 0
+         WHERE excluded.last_seen_at >= post.last_seen_at AND (post.gone_at IS NULL OR excluded.last_seen_at >= post.gone_at)`,
+    );
+    const get = conn.prepare("SELECT * FROM post WHERE account_id = ? AND external_id = ?");
+    const candidates = posts.map((item) => {
+      if (!textOf(item?.externalId) || !LIST_SOURCES.has(item.source)) {
+        throw coded("invalid_list_post", "作品列表缺少平台作品 ID 或有效的采集来源");
+      }
+      return { item, publishIds: matches(item) };
+    });
+    const postsByPublish = new Map();
+    for (const { item, publishIds } of candidates) {
+      for (const id of publishIds) {
+        if (!postsByPublish.has(id)) postsByPublish.set(id, new Set());
+        postsByPublish.get(id).add(item.externalId);
+      }
+    }
+    let snapshots = 0;
+    for (const { item, publishIds } of candidates) {
+      const { externalId, url = null, title = null, publishedAt = null, durationS = null, coverUrl = null, source, metrics, status } = item;
+      upsert.run(newId("post"), accountId, externalId, url, title, publishedAt, durationS, coverUrl, capturedAt, capturedAt, capturedAt);
+      const post = get.get(accountId, externalId);
+      if (publishIds.some((id) => postsByPublish.get(id).size > 1)) postLinkConflict(accountId, externalId, publishIds);
+      else if (linkPost(conn, post, publishIds)) post.publish_id = publishIds[0];
+      if (capturePost(conn, post, { capturedAt, source, metrics, status }).id) {
+        snapshots += 1;
+      }
+    }
+    bumpCollection(conn, accountId, capturedAt, true);
+    const completeKey = `collect.list_complete:${accountId}`;
+    const previous = conn.prepare("SELECT value FROM meta WHERE key = ?").get(completeKey);
+    if (complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason)
+        && Number.isSafeInteger(oldestSeenAt) && oldestSeenAt >= 0 && oldestSeenAt <= capturedAt
+        && (!previous || Number(previous.value) < capturedAt)) {
+      conn.prepare(
+        `UPDATE post SET missing_rounds = missing_rounds + 1,
+                         gone_at = CASE WHEN missing_rounds = 1 THEN ? ELSE NULL END
+           WHERE account_id = ? AND published_at >= ? AND last_seen_at < ? AND gone_at IS NULL`,
+      ).run(capturedAt, accountId, oldestSeenAt, capturedAt);
+      conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+        .run(completeKey, String(capturedAt));
+    }
+    return { posts: posts.length, snapshots };
+  }, { immediate: true });
+}
+
 /** "7d" / "24h" / "all" → a cutoff timestamp. Unknown values are rejected rather than ignored. */
 export function rangeCutoff(range = "all", now = Date.now()) {
   if (range === "all") return 0;
@@ -1625,16 +1954,22 @@ export function soleCutTitles(workIds) {
 export function listStats({ range = "all", publishId = null, groupId = null } = {}) {
   const cutoff = rangeCutoff(range);
   const conn = open();
+  const posts = postStorageReady(conn);
+  const latest = posts
+    ? `LEFT JOIN post ON post.publish_id = p.id
+       LEFT JOIN post_snapshot s ON s.post_id = post.id
+        AND s.captured_at = (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)`
+    : `LEFT JOIN snapshot s ON s.publish_id = p.id
+        AND s.captured_at = (SELECT MAX(captured_at) FROM snapshot WHERE publish_id = p.id AND json_valid(metrics_json))`;
   const rows = conn
     .prepare(
       `SELECT p.id, p.state, p.visibility, p.external_url, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
               w.title,
-              s.captured_at, s.source, s.status, s.metrics_json
+              s.captured_at, s.source, s.status, ${posts ? "COALESCE(s.legacy_metrics_json, s.metrics_json)" : "s.metrics_json"} AS metrics_json
          FROM publish p
          JOIN account a ON a.id = p.account_id
          JOIN work w ON w.id = p.work_id
-         LEFT JOIN snapshot s ON s.publish_id = p.id
-          AND s.captured_at = (SELECT MAX(captured_at) FROM snapshot WHERE publish_id = p.id)
+         ${latest}
         WHERE (? IS NULL OR p.id = ?)
           AND (? IS NULL OR a.group_id = ?)
           AND (? = 0 OR p.created_at >= ?)
@@ -1780,10 +2115,14 @@ export function listEvents({ since = 0, limit = 100 } = {}) {
 
 /** Every capture for one publish, oldest first: the shape a trend line needs. */
 export function seriesFor({ publishId }) {
-  const row = open().prepare("SELECT id FROM publish WHERE id = ?").get(publishId);
+  const conn = open();
+  const row = conn.prepare("SELECT id FROM publish WHERE id = ?").get(publishId);
   if (!row) fail(`没有这条发布：${publishId}`);
-  return open()
-    .prepare("SELECT captured_at, source, status, metrics_json FROM snapshot WHERE publish_id = ? ORDER BY captured_at")
+  return conn
+    .prepare(postStorageReady(conn)
+      ? `SELECT s.captured_at, s.source, s.status, COALESCE(s.legacy_metrics_json, s.metrics_json) AS metrics_json
+           FROM post p JOIN post_snapshot s ON s.post_id = p.id WHERE p.publish_id = ? ORDER BY s.captured_at`
+      : "SELECT captured_at, source, status, metrics_json FROM snapshot WHERE publish_id = ? AND json_valid(metrics_json) ORDER BY captured_at")
     .all(publishId)
     .map((s) => ({ at: s.captured_at, source: s.source, status: s.status, metrics: JSON.parse(s.metrics_json) }));
 }
@@ -2148,9 +2487,9 @@ function admit(row, { now, immediate, schedule }) {
   };
 }
 
-function inTransaction(fn) {
+function inTransaction(fn, { immediate = false } = {}) {
   const conn = open();
-  conn.exec("BEGIN");
+  conn.exec(immediate ? "BEGIN IMMEDIATE" : "BEGIN");
   try {
     const out = fn();
     conn.exec("COMMIT");

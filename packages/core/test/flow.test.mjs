@@ -122,12 +122,13 @@ test("a plain error is treated as unknown, not dropped", () => {
 
 test("snapshots refuse an unknown source and a duplicate capture is reported, not thrown", () => {
   const id = seed("published");
+  db().prepare("UPDATE publish SET external_id = '7200000000000000001', published_at = 100 WHERE id = ?").run(id);
   assert.throws(() => recordSnapshot({ publishId: id, source: "guess", status: "ok", metrics: {} }), /采集来源/);
   const first = recordSnapshot({ publishId: id, source: "intercept", status: "ok", metrics: { play: 3 }, capturedAt: 1000 });
   assert.equal(first.duplicate, false);
   const second = recordSnapshot({ publishId: id, source: "intercept", status: "ok", metrics: { play: 3 }, capturedAt: 1000 });
   assert.equal(second.duplicate, true);
-  assert.equal(db().prepare("SELECT COUNT(*) n FROM snapshot WHERE publish_id=?").get(id).n, 1);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM post_snapshot s JOIN post p ON p.id = s.post_id WHERE p.publish_id=?").get(id).n, 1);
 });
 
 test("result_unconfirmed 落结果待确认，不重试、不转草稿（ACC-publish-09）", () => {

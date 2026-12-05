@@ -10,7 +10,7 @@ import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { publishCoverSelection, resolvePublishCopy, copyRowFields } from "./store.mjs";
+import { postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
@@ -90,6 +90,7 @@ export function recordSnapshot({ publishId, source, status, metrics, capturedAt 
   if (!SNAPSHOT_SOURCES.includes(source)) throw new Error(`未知的采集来源：${source}（只能是 ${SNAPSHOT_SOURCES.join(" / ")}）`);
   if (!SNAPSHOT_STATUSES.includes(status)) throw new Error(`未知的快照状态：${status}（只能是 ${SNAPSHOT_STATUSES.join(" / ")}）`);
   if (!metrics || typeof metrics !== "object") throw new Error("快照缺少 metrics");
+  if (postStorageReady()) return recordCollectedSnapshot({ publishId, source, status, metrics, capturedAt });
   const id = newId("snap");
   try {
     open()
@@ -119,6 +120,7 @@ export function applyPublishResult(publishId, result, input, { collect = true } 
     open()
       .prepare("UPDATE publish SET external_id=?, external_url=?, updated_at=? WHERE id=?")
       .run(patch.external_id, patch.external_url, Date.now(), publishId);
+    if (result.state === "published" || result.state === "published_limited") recordPublishedPost(open(), publishId);
   } else {
     transitionPublish(publishId, result.state, { patch, input });
   }
