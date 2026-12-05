@@ -1,0 +1,17 @@
+{
+  "code": 0,
+  "message": "0",
+  "data": {
+    "page": { "pn": 1, "ps": 50, "count": 2 },
+    "arc_audits": [
+      {
+        "Archive": { "aid": 1001, "bvid": "BV1aa411c7mA", "title": "第一条稿件", "cover": "http://i0.hdslb.com/bfs/archive/a.jpg", "duration": 95, "ptime": 1796284800, "ctime": 1796281200, "state": 0 },
+        "stat": { "view": 1234, "like": 56, "favorite": 7, "coin": 8, "share": 9, "reply": 10, "danmaku": 11 }
+      },
+      {
+        "Archive": { "aid": 1000, "bvid": "BV1bb411c7mB", "title": "第二条稿件", "cover": "//i0.hdslb.com/bfs/archive/b.jpg", "duration": 0, "ptime": 1795852800, "ctime": 1795849200, "state": 0 },
+        "stat": { "view": 3 }
+      }
+    ]
+  }
+}

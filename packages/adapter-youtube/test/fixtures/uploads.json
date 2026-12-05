@@ -1,0 +1,43 @@
+{
+  "channels": {
+    "kind": "youtube#channelListResponse",
+    "items": [{ "kind": "youtube#channel", "id": "UC_mock_1", "contentDetails": { "relatedPlaylists": { "likes": "", "uploads": "UU_mock_1" } } }]
+  },
+  "pages": {
+    "": {
+      "kind": "youtube#playlistItemListResponse",
+      "nextPageToken": "PAGE2",
+      "items": [
+        { "kind": "youtube#playlistItem", "contentDetails": { "videoId": "vidNew00001", "videoPublishedAt": "2026-12-04T08:00:00Z" } },
+        { "kind": "youtube#playlistItem", "contentDetails": { "videoId": "vidNew00002", "videoPublishedAt": "2026-12-01T08:00:00Z" } }
+      ]
+    },
+    "PAGE2": {
+      "kind": "youtube#playlistItemListResponse",
+      "nextPageToken": "PAGE3",
+      "items": [
+        { "kind": "youtube#playlistItem", "contentDetails": { "videoId": "vidMid00003", "videoPublishedAt": "2026-10-20T08:00:00Z" } },
+        { "kind": "youtube#playlistItem", "contentDetails": { "videoId": "vidOld00004", "videoPublishedAt": "2026-08-03T08:00:00Z" } },
+        { "kind": "youtube#playlistItem", "contentDetails": { "videoId": "vidOld00005", "videoPublishedAt": "2026-08-02T08:00:00Z" } },
+        { "kind": "youtube#playlistItem", "contentDetails": { "videoId": "vidOld00006", "videoPublishedAt": "2026-08-01T08:00:00Z" } }
+      ]
+    },
+    "PAGE3": { "kind": "youtube#playlistItemListResponse", "items": [] }
+  },
+  "videos": {
+    "kind": "youtube#videoListResponse",
+    "items": [
+      {
+        "id": "vidNew00001",
+        "snippet": { "publishedAt": "2026-12-04T08:00:00Z", "title": "New one", "thumbnails": { "default": { "url": "https://mock.test/1-s.jpg" }, "high": { "url": "https://mock.test/1.jpg" } } },
+        "contentDetails": { "duration": "PT1H2M3S" },
+        "statistics": { "viewCount": "100", "likeCount": "10", "commentCount": "3", "favoriteCount": "0" }
+      },
+      { "id": "vidNew00002", "snippet": { "publishedAt": "2026-12-01T08:00:00Z", "title": "Hidden likes" }, "contentDetails": { "duration": "PT45S" }, "statistics": { "viewCount": "7" } },
+      { "id": "vidMid00003", "snippet": { "publishedAt": "2026-10-20T08:00:00Z", "title": "Middle" }, "contentDetails": { "duration": "PT3M" }, "statistics": { "viewCount": "500", "likeCount": "5", "commentCount": "0" } },
+      { "id": "vidOld00004", "snippet": { "publishedAt": "2026-08-03T08:00:00Z", "title": "Old 4" }, "contentDetails": { "duration": "PT1M" }, "statistics": { "viewCount": "4" } },
+      { "id": "vidOld00005", "snippet": { "publishedAt": "2026-08-02T08:00:00Z", "title": "Old 5" }, "contentDetails": { "duration": "PT1M" }, "statistics": { "viewCount": "5" } },
+      { "id": "vidOld00006", "snippet": { "publishedAt": "2026-08-01T08:00:00Z", "title": "Old 6" }, "contentDetails": { "duration": "P0D" }, "statistics": { "viewCount": "6" } }
+    ]
+  }
+}
