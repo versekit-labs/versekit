@@ -36,11 +36,12 @@
 <li>You can use Hifabu on one computer without a Hifabu account. In that case nothing is sent to us.</li>
 <li>If you sign in to a Hifabu account, we store your email address and a list of the computers you connected.</li>
 <li>If you turn on transfer between two computers, your finished videos pass through our relay server and are deleted after delivery.</li>
+<li>When performance sync is available, your publishing computer syncs data about your posts to your Hifabu account so you can view it on your production computer.</li>
 <li>Your logins to TikTok, YouTube and other platforms always stay on your own computer. We never receive them.</li>
 </ul>
 
 <h2>2. Data that stays on your computer</h2>
-<p>The Hifabu app stores the following only on computers you control. We do not receive any of it, with the one exception described in section 4.</p>
+<p>The Hifabu app stores the following on computers you control. Section 4 describes the data shared when you use transfer or sync between computers.</p>
 <ul>
 <li><strong>Your content</strong>: videos, images, titles, captions and other files you add to your library.</li>
 <li><strong>Platform authorization</strong>: when you connect a platform account (for example through TikTok Login Kit or Google OAuth for YouTube), Hifabu receives access and refresh tokens from that platform. They are stored only on the computer that publishes for that account, and are sent only back to the platform that issued them.</li>
@@ -61,7 +62,7 @@
 </ul>
 <p>There are no passwords. We never store one.</p>
 
-<h2>4. Transfer between two computers</h2>
+<h2>4. Transfer and sync between computers</h2>
 <p>Transfer is off by default. If it is turned on for your account and you send a finished piece from one computer to another, the following pass through our relay server:</p>
 <ul>
 <li>the video file and its cover image;</li>
@@ -70,9 +71,11 @@
 <p>Only computers signed in to your own account can download them. We keep these files until 7 days after the receiving computer confirms it has them, then delete them. Our staff do not open or review your files, except when needed to fix a fault you reported or when the law requires it.</p>
 <p>To let you choose a group in Claude, Hifabu syncs account group names, account display names, and whether each account needs a new sign-in from your publishing computer to your Hifabu account. Login credentials stay on your publishing computer.</p>
 <p lang="zh">发布机会把账号组名、账号显示名和账号是否需要重新登录同步到你的 Hifabu 账号，用于在 Claude 里选择交到哪个组。登录凭据留在发布机。</p>
+<p>When performance sync is available and your publishing computer is signed in to your Hifabu account, it uploads your posts’ titles and performance data, such as views and likes, along with comment text stripped of commenter information. We store these on Hifabu servers in Asia so you can view them on your production computer. We keep post data until 400 days after publication and comments for 90 days after collection. When you delete your Hifabu account, we delete all of this synced data.</p>
+<p lang="zh">作品数据同步功能可用后，登录了 Hifabu 账号的发布机会把你账号里作品的标题、播放量和点赞数等作品数据，以及去掉评论者信息的评论文字，存到位于亚洲的 Hifabu 服务器，供你在制作机上查看。作品数据保留至发布后 400 天，评论自采集起保留 90 天。删除 Hifabu 账号时，这些同步数据会全部删除。</p>
 
 <h2>5. How we use data</h2>
-<p>We use the data in sections 3 and 4 only to sign you in, to connect your computers to your account, to move your files between them, and to keep the service secure. We do not sell, rent or share your data, do not show ads, and do not use your data to train AI models.</p>
+<p>We use the data in sections 3 and 4 only to sign you in, to connect your computers to your account, to move your files between them, to show your post performance data on your production computer, and to keep the service secure. We do not sell, rent or share your data, do not show ads, and do not use your data to train AI models.</p>
 <p>Our use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
 <p>Hifabu uses YouTube API Services to upload videos, set thumbnails and captions, manage playlists, and read public video metrics such as views, likes and comment counts. YouTube authorization tokens are stored only on your own computer. hifabu.com never receives them. You can revoke Hifabu's YouTube access in your <a href="https://myaccount.google.com/permissions">Google Account permissions</a>. See the <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a> and the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</p>
 <p lang="zh">Hifabu 使用 YouTube API 服务上传视频、设置封面和字幕、管理播放列表，并读取播放次数、点赞数和评论数等公开视频指标。YouTube 授权令牌仅存储在你自己的电脑上，hifabu.com 不会接收这些令牌。你可以在 <a href="https://myaccount.google.com/permissions">Google 账号权限设置</a>中撤销 Hifabu 对 YouTube 的访问权限。请参阅 <a href="https://www.youtube.com/t/terms">YouTube 服务条款</a>和 <a href="https://policies.google.com/privacy">Google 隐私政策</a>。</p>
@@ -86,12 +89,12 @@
 </ul>
 
 <h2>7. Where it is stored</h2>
-<p>Account data and relay files are stored on servers we operate in Asia. Everything described in section 2 is stored on your own computers.</p>
+<p>Account data, relay files, and synced post data are stored on servers we operate in Asia. The Hifabu app also stores the data described in section 2 on your own computers.</p>
 
 <h2>8. Your control</h2>
 <ul>
 <li><strong>Sign out a computer</strong>: on hifabu.com, under your connected computers. It loses access within one hour.</li>
-<li><strong>Delete your account</strong>: email us from the address of your account. We delete your account data and any relay files within 30 days.</li>
+<li><strong>Delete your account</strong>: email us from the address of your account. We delete your account data, any relay files, and all synced post data within 30 days.</li>
 <li><strong>Remove Google sign-in</strong>: at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</li>
 <li><strong>Disconnect a platform account</strong>: in Hifabu at any time; its stored tokens are deleted. You can also revoke access from the platform itself, for example in TikTok's settings under Security and permissions.</li>
 <li><strong>Remove local data</strong>: deleting Hifabu's data directory removes everything it stored on that computer.</li>

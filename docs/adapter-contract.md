@@ -121,6 +121,28 @@ ready: () => !hasBiliup() ? 'B站 未配置：没有安装 biliup（见 README�
 
 它同时是"账号墙 Why" 的数据源——**不要让用户看到"error code 403"**。
 
+### 2.1 账号作品采集（分批实施）
+
+[账号历史作品数据设计](design/ACCOUNT-DATA-2026-12-05.md) §4.1 定义账号级列表接口：
+
+```text
+list({ accountId, since, pageBudget, deadline, shouldYield, signal })
+  → { posts: [{ externalId, url, title, publishedAt, durationS, coverUrl, metrics, source }],
+      pages, complete, oldestSeenAt, stopReason }
+```
+
+- `capabilities.list` 为 `"api" | "web" | "none"`。声明 `api` 或 `web` 时须提供 `list()`，core 调它采集该账号。`collect()` 仅用于尚无 `list` 能力、仍支持单条采集的平台。
+- 每次会话从第一页开始，遵守 `pageBudget`、`deadline` 和 `signal`。每翻一页调用 `shouldYield()`，返回 `true` 就停。`stopReason` 为 `since | budget | yield | deadline`；被预算截断、为发布让路或超时的轮次属于未完成。检查 `since` 时跳过置顶，连续 3 条都早于 `since` 才停止。
+- `source` 为 `api`、`intercept` 或 `csv`。指标键名为 `play`、`like`、`comment`、`fav`、`share`、`coin`，可选 `fans_delta`、`impressions`、`ctr`、`avg_view_seconds`、`finish_rate`、`exit_2s_rate`、`finish_5s_rate`、`watch_minutes`。缺失字段省略。
+- 网页采集只读页面自身请求的响应，列表翻页用滚动或点击下一页。命中风控立即抛 `platform_reject`，附 `platformCode: "<平台>_risk_control"`；跳转到登录页抛 `auth`。采集标签页保持后台，结束时保留可能正被用户使用的账号窗口。
+- core 通过 `recordListPage(accountId, posts, meta)` 按页写作品及快照、关联发布记录、更新最近采到时间；适配器只报告列表结果。
+
+第 1.5 批按设计 §4.6 增加两个可选方法，通过 `capabilities.detail` 和 `capabilities.comments` 分别声明，遵守同样的只读和风控约定。各平台支持的字段由真机样本确认后开启。
+
+- `detail({ accountId, externalId })` 读取详情指标。留存只存 1、2、3、5、10、30、60 秒的剩余比例；按流量来源提供曝光、点击率和人均观看时长，缺失字段省略。
+- `comments({ accountId, externalId, limit })` 读取经 Hifabu 发布作品的评论，在 3d、7d 各取热度排序的第一页（约 20 条）。上传前移除 `@` 提及和回复前缀，每条截断至 500 字，仅保留文字、点赞数和时间。
+- 两个方法均复用已有列表会话，计入每日翻页额度及其子额度（浏览器类合计最多 6 次，小红书最多 3 次）。经 Hifabu 发的作品优先补 24h、3d、7d 详情；历史作品只补 90 天内播放最高的 30 条详情。
+
 ---
 
 ## 3. 从已验证实现里提炼的 14 条硬规则

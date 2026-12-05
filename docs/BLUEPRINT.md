@@ -133,15 +133,24 @@ defineCommand({
 
 ### 2.3 领域模型
 
+账号采集与同步相关实体按 §2.8 分批实施。
+
 | 实体 | 关键点 |
 |---|---|
-| account | 平台 + 昵称 + 凭证状态机（ok/expiring/expired/banned/manual）+ 凭证存储位置 |
+| account | 平台 + 昵称 + 凭证状态机（ok/expiring/expired/banned/manual）+ 凭证存储位置；独立记录 `paused_until`、`pause_reason` 和 `last_collected_at` |
 | work | 一条内容（与平台无关的主素材） |
 | publish | work × account 一行，携带平台差异字段（标题/话题/封面/定时/可见性） |
-| snapshot | (publish, 抓取时间) + 宽松 KV 指标集 + source(api/intercept/csv) + status(ok/partial/failed) |
+| post | 平台账号下的作品，以 `(account_id, external_id)` 去重；可选关联 `publish`，记录首次、最近见到和最近采到的时间，以及确认消失的时间 |
+| post_snapshot | `(post_id, captured_at)` + 统一键名的指标 + `source`（api/intercept/csv）+ `status`（ok/partial） |
+| post_detail | `(post_id, captured_at)` + 留存和流量来源指标 |
+| post_comment | `(post_id, captured_at)` + 已处理的评论文字、点赞数和时间 |
+| collect_budget | `(account_id, day)` + 当天的会话数和翻页数 |
+| snapshot | 旧的按 `publish` 记录的快照，作为迁移来源和迁移失败时的读写回退 |
 | followup | 发布后还需要做的事（合集/AI 声明/字幕/可见性），可核实可关闭 |
-| run | 任务队列一行：publish/collect/check/reauth，含心跳、重试、失败原因 |
+| run | 任务队列一行：publish/collect/list/list_head/check/reauth，含心跳、重试、失败原因 |
 | event | 通知目录落地，dedupe_key 保证幂等 |
+
+账号服务另设 `stats.db`。`stat_account` 按 `(user_id, account_key)` 标识账号，`stat_post`、`stat_detail`、`stat_comment` 按 `(user_id, platform, external_id)` 标识作品及其子记录；`stat_version` 记录用户的数据版本。
 
 ### 2.4 发布模式
 
@@ -182,9 +191,13 @@ ok → expiring → expired → ok
 
 ### 2.8 采集模型
 
-- 节奏：发布后 +1h, +6h, +24h, +3d, +7d, 之后每天（上限 30 天）
-- 每条快照记录：source(api/intercept/csv) + status(ok/partial/failed) + metrics(KV)
-- 三条路径按能力分级，同一张表
+按[账号历史作品数据设计](design/ACCOUNT-DATA-2026-12-05.md)分批实施。
+
+- **按账号采集**。发布机翻一次作品列表，按页写入本轮触及的全部作品，覆盖最近 90 天，每账号最多 300 条（小红书 100 条）。经 Hifabu 发的作品可关联发布记录，历史作品也进入数据页。支持 `list` 的平台由 core 调 `list`，仅支持单条采集的平台沿用 `collect`。每次采到作品都更新最近采集时间，指标变化时才新增快照。基线仍只使用经 Hifabu 发布且有 24 小时数据的作品。
+- **节奏与风控**。每天轻翻到 7 天、每周深翻到 90 天或当天页数上限，首次深翻用于回填。新发作品的 +6h、+24h、+3d、+7d 检查点只翻第一页，接口类另有 +1h。core 统一账号暂停和每日账本，出口位置变化或账号暂停时阻止该账号领取所有任务。全机同时最多一个账号翻列表，采集为到点发布让路。
+- **详情与评论**。复用列表会话，使用每日翻页子额度。详情优先补经 Hifabu 发的作品的检查点，历史作品仅补最近 90 天播放最高的 30 条。评论仅对经 Hifabu 发的作品在 3d、7d 取热度第一页，清除提及和评论者信息，每条最多 500 字。接口见[适配器契约](adapter-contract.md#2-接口)。
+- **后台同步**。列表会话结束后，发布机通过 `stats.push` 向 Hifabu 账号服务上传有变化的账号采集状态、作品元数据、指标和处理后的评论。账号服务按平台账号的哈希标识分配采集，在已登录该平台账号、未退出且最近 7 天内在线的发布机中选登记最早的一台。作品数据保留到发布后 400 天，评论保留 90 天，删号时清除该用户的同步数据。
+- **制作机按需读取**。`stats.query` 从账号服务获取数据，发布机关机也可读取；制作机只在用户或 Claude 查询时请求。`stats.feedback` 按期提供数据反馈，`stats.posts` 和 `collect.status` 分别提供账号作品列表和采集状态。命令统一注册，页面与通道复用。
 
 ### 2.9 事件目录
 
