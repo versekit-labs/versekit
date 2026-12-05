@@ -341,6 +341,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-ytapp-07] 用内置凭证时，从「接入账号」加 YouTube，加完当场开始授权，和别的平台「接入后当场登录」一致：这一行直接展开登录框，主按钮是「打开 YouTube 授权页」（ACC-sysfix-04：由人点的链接，不自动弹窗），未验证提示开着时同时显示那句说明（ACC-ytapp-04）。不再加完后停在一行没登录的账号上、要人再找「授权 YouTube」。面板上「接入后当场登录」这句不改。去掉系统页 `addAccount` 里对内置 YouTube 的提前返回，走和其他官方接口一样的 `startLogin`。测试：内置凭证下加一个 YouTube 账号，加完这一行有「打开 YouTube 授权页」；授权完成后这一行变成已接好。设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next 72b7d06）。
 - [ACC-ytapp-08] （12-04 所有者定）内置凭证的第二项权限从 `youtube.force-ssl` 换成 `youtube.readonly`。原因：force-ssl 是为字幕和播放列表申请的，但产品里没有任何地方能设字幕和播放列表（适配器支持，没有入口），录屏演示不出来，验证会被问；现在实际用到的只有读回发布结果、检查登录、读播放数，`youtube.readonly` 都够，封面（`thumbnails.set`）用 `youtube.upload` 就够。以后做字幕和播放列表时再加回 force-ssl，那时再验证一次。 要求：(a) 授权请求：内置凭证只请求 `youtube.upload` 和 `youtube.readonly`；用户自己的凭证不变。 (b) 「能读」的判断：token 里有 `youtube.readonly` 或 `youtube.force-ssl` 任一项就算能读（`auth.mjs:129`、`index.mjs:385`、`:510` 三处）。已经用 force-ssl 授权过的账号不用重新授权，照常能发。缺读权限时的人话改成「YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权」，不再说「管理账号」。 (c) 字幕、播放列表这两步只在 token 有 force-ssl 时执行；没有时跳过，不报错、不写进给人看的说明（产品里本来就设不了，没什么可提醒的）。 (d) `settings.mjs` 的注释、`docs/platforms.md` 里关于权限的说法同步。 测试：内置凭证的授权地址里 scope 正好是这两项；只有 upload + readonly 的 token 能发布、能读回、能采数据；只有 upload + force-ssl 的旧 token 照样能发；没有读权限时报上面那句话。 设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next 14a58a5）。
 - [ACC-ytapp-09] 授权完成和取消后浏览器里显示的页面（`adapter-youtube/src/auth.mjs:52`、`:58`，`adapter-tiktok-api/src/auth.mjs:54`）把「versekit」改成「Hifabu」：「授权完成，可以关掉这个页面，回到 Hifabu。」字面检查：这两个文件给人看的字符串里没有 versekit。 设计：`docs/design/YOUTUBE-BUILTIN-APP-2026-12-03.md`（design/next 14a58a5）。
+- [ACC-ytvis-01] （设计 docs/design/YOUTUBE-VISIBILITY-2026-12-05.md）作品页 YouTube 那一行（待确认、已确认还没发的都可以改）的「改」里有「谁能看到」：公开 / 不公开（有链接的人能看） / 私享（只有你），默认公开。改了写进平台稿的 `visibility`（`public` / `friends` / `private`），发布时按它发。行上在不是公开时写出来（「不公开」「私享」），公开不写。预约发布时选不公开或私享，到点按这个可见性发（YouTube 的 `publishAt` 只配私享，适配器已经处理，核实后照现有逻辑）。命令行和飞书改稿表单有同样的选项。测试：选不公开后发布请求里 `privacyStatus` 是 `unlisted`；回读一致时不出「被设成私享」的提示。
 
 ### 抖音（`packages/adapter-douyin`，第一版只存草稿，2026-11-21）
 
@@ -1005,6 +1006,16 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-aigc-02] 所有平台都从这一个字段决定标不标，不再各自判断： YouTube：`containsSyntheticMedia` 等于这个字段。 TikTok 官方接口：`is_aigc` 等于这个字段。 TikTok 网页版：只在是的时候打开 AI 开关，否的时候确认它是关着的。 B 站：见 ACC-aigc-03。 抖音、小红书、视频号：在 PR 里列出它们现在怎么处理 AI 声明（有没有开关、适配器有没有动它）。这一单不改它们的行为，列出来另议。 确认面板和确认卡上那句「AI 生成的内容，每个平台都会按要求标注」只在是的时候出现，否的时候不出现。测试：同一个作品在是和否两种情况下，YouTube 和 TikTok 官方接口的请求体里，这两个标记分别为真和假（或不带）。 设计：`docs/design/FIX-AIGC-FOLLOWUP-2026-12-04.md`（design/next 1ce972d）。
 - [ACC-aigc-03] B 站： `upload_captions` 不再产生。已经挂着的这类提醒，升级后自动关闭，不发卡片。 先核实投稿接口（biliup 或 B 站投稿接口本身）能不能在投稿时带上 AI 生成声明，结论写进 PR。 **能**：作品是 AI 生成时投稿就带上，投完回读确认带上了，不再产生 `declare_ai_generated`。 **不能**：只在作品是 AI 生成时产生 `declare_ai_generated`，否的时候不产生。 测试：AI 生成和不是 AI 生成各发一条，前者按上面两种结论之一处理，后者没有任何提醒；任何情况下都没有字幕提醒。 设计：`docs/design/FIX-AIGC-FOLLOWUP-2026-12-04.md`（design/next 1ce972d）。
 - [ACC-aigc-04] 「还差一步」卡片按提醒的种类写具体的话，不再用「平台还要求补一件事」「平台侧还有一处要补」： B 站 AI 声明：标题「B 站：给这条勾上 AI 生成声明」。正文「<标题>已经发出。这条是 AI 生成的内容，要标注出来；B 站的这个开关 Hifabu 没法替你勾，要在创作中心的稿件编辑里勾上「AI 生成内容」。」按钮「打开这条的编辑页」（链到这条稿件在 B 站创作中心的编辑页；拿不到编辑页地址就链到稿件管理）和「已经勾好了」。 加入合集：同一个格式，按钮「打开创作中心」和「已经加好了」。 「已经勾好了」「已经加好了」关闭这条提醒，用已有的 `publish.ack`（和 ACC-flowfix-01 同一个），先核实它能关这类提醒。作品页上这条提醒的行同样有这个按钮。 同一条稿的同一种提醒只发一次卡片。 有测试。 ## 4. 明确不做 设计：`docs/design/FIX-AIGC-FOLLOWUP-2026-12-04.md`（design/next 1ce972d）。
+
+### 共享文件夹交付（2026-12-05）
+
+设计：`docs/design/FOLDER-INBOX-2026-12-05.md`（第 1 节文件夹约定、第 2 节界面、第 4 节明确不做）。
+
+- [ACC-inbox-01] 文件夹约定按第 1 节实现成一个两边共用的模块（读写 `hifabu-inbox.json`、写 blob 带 `.part` 改名、写一期带 `.partial` 改名、读写回执、清理），放在 `packages/relay/src` 旁边，和 Hifabu 传片共用清单校验（`delivery-v1.mjs`）。测试用临时目录覆盖：写到一半中断，发布机看不到这一期；哈希不对拒收并写失败回执；同一个 blob 两期共用只写一次；清理只删不再被引用且过了 24 小时的 blob。
+- [ACC-inbox-02] 发布机：(a) 共享文件夹默认开，默认路径在发布机数据目录下，可以换。(b) 在线时每分钟刷新 `hifabu-inbox.json`，每轮扫描收件夹，收下走和传片同一个收下函数。(c) 收下和失败都写回执。收不下的原因和传片一样留在本机等修好（ACC-sysfix-08 的做法同样适用）。(d) 系统页按 2.1 显示，命令行有对应命令（`hifabu inbox show`、`hifabu inbox set <路径>`、`hifabu inbox off`）。(e) 测试：放进一期，下一轮收下，平台稿是待确认，回执是 ingested，`deliveries/<id>/` 被删掉。
+- [ACC-inbox-03] 制作机：(a) `hifabu inbox add/list/remove` 按 2.2 工作。(b) 交付按 2.2 的顺序选路，回复里说清楚走的哪条路。(c) 「到了吗」读回执。(d) 面向人的文案里不出现 SMB、挂载、blob、manifest、receipt。(e) 完整版插件和小程序一致。(f) 测试：有可用收件夹时不调 Hifabu 传片；收件夹路径读不到时退回传片并说明；两条都没有时排队。
+- [ACC-inbox-04] 同一台电脑：插件找到本机发布机的指针文件时，不登录 Hifabu 也能交付，交付走本机收件夹。测试：没有 Hifabu 登录信息、本机有发布机收件夹时，交付成功并被收下。
+- [ACC-inbox-05] 兼容：(a) Hifabu 传片的行为一点不变，现有测试照旧通过。(b) 发布机在 `features` 里声明 `folder-inbox`。(c) 旧版发布机没有收件夹，制作机照旧走传片。(d) 一期只走一条路，不会两条都交、收下两份。测试：两条路都可用时只写文件夹，传片上没有这一期。
 
 ### 流程与测试环境（2026-12-02）
 
