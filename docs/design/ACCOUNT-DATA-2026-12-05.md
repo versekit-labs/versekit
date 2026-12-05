@@ -62,11 +62,13 @@
 - `runner.claim()` 对**所有任务种类**都跳过两类 lane：一是 `paused_until > now` 的账号，二是出口位置变化被挡住的账号（现在只挡 publish，`runner.mjs:76`）。
 - 到时间自动恢复由 core 统一做，不再依赖各适配器有没有写 `lapsedPauses`（`adapters.mjs:220-229`）。
 - 抖音现有的「暂停到次日 00:00」（`adapter-douyin/src/state.mjs`）迁到这套机制上，时长不变。TikTok 继续按 #143 人工恢复：`paused_until` 设为无穷大，由人点恢复。
+- 迁移旧的抖音暂停时，只有能从事件确认是系统写入的 `is_manual`，才清掉并改成 `paused_until`；来源不明的一律保留为手动模式。宁可让用户自己点一次恢复，也不能把用户选的手动模式悄悄关掉。
 
 ### 2.2 每日账本
 
 - 新表 `collect_budget(account_id, day, sessions, pages, PRIMARY KEY(account_id, day))`。`day` 按 §1 的时区算。
 - 领取 `list`、`check`、`collect` 任务前先查账本，超了就把任务推迟到第二天的时段内；任务开始时先记一次会话，每翻一页记一页。
+- **先扣后翻**：适配器每次真的向平台请求一页之前先记账本，记不上（已到上限）就不请求。这样请求失败、重试、崩溃都不会多出账本外的请求。B 站现有的 `fetchArchives` 也照这个规则改。
 - `collect.status` 命令（§6）显示当天账本，真机验收靠它。
 
 ### 2.3 每个平台账号只由一台发布机采
@@ -164,7 +166,7 @@ list({ accountId, since, pageBudget, deadline, shouldYield, signal })
 | 平台 | 第几批 | 怎么列 | 备注 |
 |---|---|---|---|
 | YouTube | 1 | 深翻：`channels.list(contentDetails, mine)` → uploads 播放列表 → `playlistItems.list` 每页 50。日常：`playlistItems` 只拉第 1 页找新作品，加上 `videos.list` 按已知 id 每 50 个批量取 statistics | 内置应用配额所有人共用，一次上传要 1600 单位，所以 Analytics 这次不取；调用前查 `pausedUntil`，并且记账 |
-| B 站 | 1 | 现有 `fetchArchives`（每页 50），连同 `Archive` 保留标题、发布时间、时长、封面；只要 `pubed` 状态 | 不开浏览器；风控看 JSON 里的 `code`，不看 HTTP 状态 |
+| B 站 | 1 | 现有 `fetchArchives`（每页 50），连同 `Archive` 保留标题、发布时间、时长、封面；只要 `pubed` 状态 | 不开浏览器；`code` -412、-352 和 HTTP 412、429 都结构化上报为风控（`platformCode: "bilibili_risk_control"`），触发 §2.1 暂停 |
 | TikTok 网页 | 1 | Studio 内容页拦截作品列表接口，靠滚动翻页 | 现在只看首屏 |
 | 小红书 | 1（最后打开） | 数据看板拦截 `analyze/list`，靠点翻页触发 | 每页 10 条，每天 ≤ 12 页，回填最多 100 条；按 noteId 匹配 |
 | 抖音 | 2 | 作品管理页拦截列表接口，靠滚动翻页 | 需要所有者交回 HAR 才能写解析（§7） |
@@ -387,6 +389,8 @@ assurelane-videos 说最能改变决定的是：涨粉、收藏/播放、分享/
 9. 读快照的地方：`store.mjs:1486-1518,1642-1650`、`overview.mjs:122`、`notify.mjs:725,728,755,759`、`baseline.mjs:50-61`。
 
 ## 附录 B：改动记录
+
+12-05 补（#852 实现时协调器裁定）：§2.1 旧抖音暂停迁移时，来源不明的 `is_manual` 保留手动；§2.2 适配器先扣账本再翻页；§4.3 B 站 -412、-352、HTTP 412、429 都算风控。
 
 第 3 版（所有者「数据存 Hifabu 后台」、assurelane-videos 的需求，以及第二轮架构复审）：
 
