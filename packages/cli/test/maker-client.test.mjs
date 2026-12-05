@@ -76,7 +76,7 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
   assert.ok(modulePaths.includes("packages/cli/src/maker.mjs"));
   assert.ok(modulePaths.includes(registry));
   const cloudCommands = CLOUD_COMMANDS.filter(({ name }) =>
-    ["device.link.start", "device.link.poll", "device.refresh", "device.revoke.self"].includes(name));
+    ["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self"].includes(name));
   const registrySource = readFileSync(join(root, registry), "utf8");
   const validation = registrySource.slice(registrySource.indexOf("const EMPTY_STRING_MEANS_VALUE =")).trimEnd();
   const projectedRegistry = [
@@ -105,9 +105,9 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
   assert.deepEqual(listed, MAKER_COMMANDS.map(({ cli }) => cli.usage));
   assert.deepEqual(
     MAKER_COMMANDS.map(({ name, roles }) => { assert.deepEqual(roles, ["maker"]); return name; }),
-    [...COMMANDS.filter(({ roles }) => roles?.includes("maker")).map(({ name }) => name), "scan", "project.prepare", "delivery.retarget"],
+    [...COMMANDS.filter(({ roles }) => roles?.includes("maker")).map(({ name }) => name), "scan", "project.prepare", "delivery.retarget", "status"],
   );
-  for (const name of ["project.prepare", "delivery.retarget"]) {
+  for (const name of ["project.prepare", "delivery.retarget", "status"]) {
     const command = MAKER_COMMANDS.find((entry) => entry.name === name);
     assert.equal(command.permission, "local");
     assert.equal(command.remote, false);

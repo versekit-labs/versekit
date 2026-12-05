@@ -12,7 +12,7 @@ const pluginPath = "plugins/hifabu";
 const pluginDir = join(root, pluginPath);
 const launchers = ["bin/hifabu", "bin/hifabu-runtime"];
 const byteLimit = 256 * 1024;
-const cloudNames = new Set(["device.link.start", "device.link.poll", "device.refresh", "device.revoke.self"]);
+const cloudNames = new Set(["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self"]);
 const namedImport = /^import \{([^}]+)\} from "([^"]+)";$/;
 const namedDeclaration = /^export ((?:async )?(?:const|function|class) (\w+))/;
 
