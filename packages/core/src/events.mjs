@@ -65,6 +65,8 @@ export const EVENTS = {
 
   "collect.degraded": { severity: "warn", required: true, card: "collect" },
   "collect.recovered": { severity: "info", required: false, card: null },
+  "collect.post_migration_failed": { severity: "warn", required: false, internal: true },
+  "collect.post_link_conflict": { severity: "warn", required: false, internal: true },
 
   "digest.daily": { severity: "info", required: false, card: "digest" },
   "metric.milestone": { severity: "info", required: false, card: null },

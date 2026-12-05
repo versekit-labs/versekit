@@ -46,10 +46,8 @@ let w3 = null;
 
 const db = () => core.open();
 const setState = (publishId, state) => db().prepare("UPDATE publish SET state = ? WHERE id = ?").run(state, publishId);
-const snapshot = (publishId, capturedAt, source = "public_api", status = "ok") =>
-  db()
-    .prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES (?,?,?,?,?,?)")
-    .run(`snap_${publishId}`, publishId, capturedAt, source, status, JSON.stringify({ views: 1 }));
+const snapshot = (accountId, capturedAt) =>
+  store.recordListPage(accountId, [{ externalId: "historical-post", source: "api", metrics: { play: 1 } }], { capturedAt });
 
 function publish(workId, accountId) {
   return store.createPublish({ workId, accountId, enqueue: false }).id;
@@ -92,10 +90,10 @@ before(() => {
   setState(w2yt, "published_limited");
   setState(w3tt, "queued");
 
-  snapshot(w1bili, now - 10 * MIN); // 新鲜
-  snapshot(w1xhs, now - 3 * 24 * H); // 3 天前；账号已失效 → bad
-  snapshot(w2dy, now - 2 * H); // 超过 1 小时 → warn
-  snapshot(w2yt, now - 5 * MIN); // 新鲜
+  snapshot(bilibili, now - 10 * MIN); // 新鲜
+  snapshot(xhs, now - 3 * 24 * H); // 3 天前；账号已失效 → bad
+  snapshot(douyin, now - 2 * H); // 超过 1 小时 → warn
+  snapshot(youtube, now - 5 * MIN); // 新鲜
   // w3tt 没有快照：unknown，不能算进 fresh
 });
 

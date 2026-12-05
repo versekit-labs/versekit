@@ -16,6 +16,7 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { buildConfirmCard, buildEventCard } = await import("../src/cards.mjs");
 const { baselineFor, median, play24hOf, BASELINE_DEFAULTS } = await import("../src/baseline.mjs");
 const { updateConfig } = await import("../src/config.mjs");
+const { recordSnapshot } = await import("../src/publish-flow.mjs");
 
 after(() => core.close());
 
@@ -40,16 +41,16 @@ const account = (g, platform, name) => handlers["account.add"]({ platform, name,
 /** 直接写一条发布与它的快照：测的是聚合口径，不经过调度和适配器。 */
 function insertPublish({ workId, accountId, state = "published", publishedAt = null, scheduledAt = null, cutId = null, play = null, snapshotAt = null, error = null }) {
   const pid = id("pub");
+  const { platform } = conn().prepare("SELECT platform FROM account WHERE id = ?").get(accountId);
+  const externalId = play == null ? null : platform === "bilibili" ? `BV${String(seq).padStart(10, "0")}` : String(720_000_000_000_000 + seq);
   conn()
     .prepare(
-      `INSERT INTO publish (id, work_id, account_id, state, scheduled_at, published_at, cut_id, error_code, error_message, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO publish (id, work_id, account_id, state, scheduled_at, published_at, cut_id, error_code, error_message, created_at, updated_at, external_id)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     )
-    .run(pid, workId, accountId, state, scheduledAt, publishedAt, cutId, error?.code ?? null, error?.message ?? null, 1 + seq, 1 + seq);
+    .run(pid, workId, accountId, state, scheduledAt, publishedAt, cutId, error?.code ?? null, error?.message ?? null, 1 + seq, 1 + seq, externalId);
   if (play != null) {
-    conn()
-      .prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES (?,?,?,?,?,?)")
-      .run(id("snap"), pid, snapshotAt ?? publishedAt + DAY, "api", "ok", JSON.stringify({ play }));
+    recordSnapshot({ publishId: pid, capturedAt: snapshotAt ?? publishedAt + DAY, source: "api", status: "ok", metrics: { play } });
   }
   return pid;
 }

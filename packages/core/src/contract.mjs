@@ -39,10 +39,12 @@ export function normaliseCapabilities(adapter) {
   const caps = adapter?.capabilities ?? {};
   const publish = caps.publish ?? (isFn(adapter?.publish) ? "web" : "none");
   const collect = caps.collect ?? (isFn(adapter?.collect) ? "web" : "none");
+  const list = caps.list ?? "none";
   const visibility = Array.isArray(caps.visibility) ? caps.visibility.filter((v) => VISIBILITIES.includes(v)) : [];
   return {
     publish,
     collect,
+    list,
     // [] means "the platform decides", null/undefined means "the adapter did not say". Both are
     // treated as empty here; the declared value stays visible for docs and for the account wall.
     visibility,
@@ -66,11 +68,13 @@ export function validateAdapter(adapter, where = "adapter") {
   if (!adapter.platform || typeof adapter.platform !== "string") fail(where, "缺少 platform");
   if (!isFn(adapter.ready)) fail(where, "缺少 ready()");
 
-  for (const m of ["login", "check", "publish", "collect"]) {
+  for (const m of ["login", "check", "publish", "collect", "list"]) {
     if (adapter[m] != null && !isFn(adapter[m])) fail(where, `${m} 不是函数`);
   }
 
   const caps = normaliseCapabilities(adapter);
+  if (!["api", "web", "none"].includes(caps.list)) fail(where, "capabilities.list 只能是 api / web / none");
+  if (caps.list !== "none" && !isFn(adapter.list)) fail(where, `capabilities.list = ${caps.list}，但没有 list()`);
 
   for (const key of ["publish", "collect"]) {
     if (!CAPABILITY_VALUES.includes(caps[key])) {
@@ -108,11 +112,23 @@ export function validateAdapter(adapter, where = "adapter") {
     }
   }
 
-  if (caps.publish === "none" && caps.collect === "none") {
-    fail(where, "publish 与 collect 都是 none，这个适配器没有意义");
+  if (caps.publish === "none" && caps.collect === "none" && caps.list === "none") {
+    fail(where, "publish、collect 与 list 都是 none，这个适配器没有意义");
   }
 
   return { platform: adapter.platform, ...caps, adapter };
+}
+
+/** Examine the list in platform order, ignoring pinned items when checking the cutoff. */
+export function listSinceReached(posts, since) {
+  if (!Number.isFinite(since)) return false;
+  let older = 0;
+  for (const post of posts) {
+    if (post.pinned) continue;
+    older = Number.isFinite(post.publishedAt) && post.publishedAt < since ? older + 1 : 0;
+    if (older === 3) return true;
+  }
+  return false;
 }
 
 /**

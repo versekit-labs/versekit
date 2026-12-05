@@ -127,15 +127,16 @@ ready: () => !hasBiliup() ? 'B站 未配置：没有安装 biliup（见 README�
 
 ```text
 list({ accountId, since, pageBudget, deadline, shouldYield, signal })
-  → { posts: [{ externalId, url, title, publishedAt, durationS, coverUrl, metrics, source }],
+  → { posts: [{ externalId, url, title, publishedAt, durationS, coverUrl, metrics, source, pinned?, description?, shortTitle? }],
       pages, complete, oldestSeenAt, stopReason }
 ```
 
 - `capabilities.list` 为 `"api" | "web" | "none"`。声明 `api` 或 `web` 时须提供 `list()`，core 调它采集该账号。`collect()` 仅用于尚无 `list` 能力、仍支持单条采集的平台。
 - 每次会话从第一页开始，遵守 `pageBudget`、`deadline` 和 `signal`。每翻一页调用 `shouldYield()`，返回 `true` 就停。`stopReason` 为 `since | budget | yield | deadline`；被预算截断、为发布让路或超时的轮次属于未完成。检查 `since` 时跳过置顶，连续 3 条都早于 `since` 才停止。
 - `source` 为 `api`、`intercept` 或 `csv`。指标键名为 `play`、`like`、`comment`、`fav`、`share`、`coin`，可选 `fans_delta`、`impressions`、`ctr`、`avg_view_seconds`、`finish_rate`、`exit_2s_rate`、`finish_5s_rate`、`watch_minutes`。缺失字段省略。
+- 无发布回执时，抖音可传 `description`、视频号可传 `shortTitle` 供 core 匹配发布记录。这两个匹配字段不单独落库。
 - 网页采集只读页面自身请求的响应，列表翻页用滚动或点击下一页。命中风控立即抛 `platform_reject`，附 `platformCode: "<平台>_risk_control"`；跳转到登录页抛 `auth`。采集标签页保持后台，结束时保留可能正被用户使用的账号窗口。
-- core 通过 `recordListPage(accountId, posts, meta)` 按页写作品及快照、关联发布记录、更新最近采到时间；适配器只报告列表结果。
+- core 通过 `recordListPage(accountId, posts, meta)` 按页写作品及快照、关联发布记录、更新最近采到时间；适配器只报告列表结果。同一轮每页传同一个毫秒时间戳 `meta.capturedAt`，最后一页再带 `complete`、`oldestSeenAt`（已覆盖区间内最早的非置顶作品发布时间，无则为 `null`）和 `stopReason`。置顶作品仍入库，在计算时间截止和最早时间时跳过；判断三条连续旧作品可复用 core 的 `listSinceReached`。只有完整区间内的作品才计漏看；重复提交同一轮不重复计数。
 
 第 1.5 批按设计 §4.6 增加两个可选方法，通过 `capabilities.detail` 和 `capabilities.comments` 分别声明，遵守同样的只读和风控约定。各平台支持的字段由真机样本确认后开启。
 

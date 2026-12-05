@@ -34,7 +34,7 @@ import { getPublishRow, resolvePublishCopy } from "./publish-flow.mjs";
 import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
-import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery } from "./store.mjs";
+import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery, postStorageReady } from "./store.mjs";
 import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, youtubeVisibilityOf } from "./store.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
 
@@ -722,13 +722,15 @@ async function collectForCard({ parsed, evt, channel, binding, handlers, log, no
   }
   pendingCollectClicks.add(key);
   try {
-    const lastSnapshot = conn.prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM snapshot WHERE publish_id = ?").get(publishId).seq;
+    const previous = postStorageReady(conn)
+      ? { lastCheckedAt: conn.prepare("SELECT last_checked_at FROM post WHERE publish_id = ?").get(publishId)?.last_checked_at ?? 0 }
+      : { lastSnapshot: conn.prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM snapshot WHERE publish_id = ?").get(publishId).seq };
     const res = await executeAction({ action: parsed, operator: evt.operator_id, binding, handlers, now });
     if (res.duplicate) return res;
     const runId = res.result?.targets?.find((target) => target.publishId === publishId)?.runId;
     if (res.ok && runId) {
       // 与这一次采集任务绑定，进程重启后也会更新点按钮的那张卡。
-      const record = { publishId, runId, lastSnapshot, messageId: evt.message_id, operator: evt.operator_id, requestedAt: now };
+      const record = { publishId, runId, ...previous, messageId: evt.message_id, operator: evt.operator_id, requestedAt: now };
       conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?)").run(key, JSON.stringify(record));
       return res;
     }
@@ -746,7 +748,7 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
   const rows = conn.prepare("SELECT key, value FROM meta WHERE key GLOB ?").all(`${prefix}*`);
   for (const { key, value } of rows) {
     const record = JSON.parse(value);
-    const { publishId, runId, lastSnapshot, messageId, operator, requestedAt, retryAt = 0 } = record;
+    const { publishId, runId, lastSnapshot, lastCheckedAt, messageId, operator, requestedAt, retryAt = 0 } = record;
     if (operator !== binding.external_user_id || now - requestedAt > 7 * CARD_TTL_MS) {
       conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
       continue;
@@ -755,9 +757,14 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
     const run = conn.prepare("SELECT state FROM run WHERE id = ? AND target_id = ? AND kind = 'collect'").get(runId, publishId);
     if (run && ["queued", "running"].includes(run.state)) continue;
     const publish = getPublishRow(publishId);
-    const snapshot = run?.state === "done" && conn.prepare(
-      "SELECT status, metrics_json FROM snapshot WHERE publish_id = ? AND rowid > ? ORDER BY captured_at DESC, rowid DESC LIMIT 1",
-    ).get(publishId, lastSnapshot);
+    const snapshot = run?.state === "done" && (postStorageReady(conn)
+      ? conn.prepare(
+        `SELECT s.status, s.metrics_json FROM post p JOIN post_snapshot s ON s.post_id = p.id
+          WHERE p.publish_id = ? AND p.last_checked_at > ? ORDER BY s.captured_at DESC LIMIT 1`,
+      ).get(publishId, lastCheckedAt ?? requestedAt)
+      : conn.prepare(
+        "SELECT status, metrics_json FROM snapshot WHERE publish_id = ? AND rowid > ? ORDER BY captured_at DESC, rowid DESC LIMIT 1",
+      ).get(publishId, lastSnapshot ?? 0));
     const error = run?.state === "failed" ? "这次重抓失败了，可以再试一次。" : null;
     const card = buildCollectionResult({
       platform: publish?.platform, snapshot: snapshot && { status: snapshot.status, metrics: jsonOr(snapshot.metrics_json) },

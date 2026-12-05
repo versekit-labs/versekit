@@ -83,6 +83,7 @@
   async function load() {
     const data = await VK.stats();
     view.rows = data.rows ?? [];
+    view.migrationWarning = data.migrationWarning;
     try {
       state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
     } catch {
@@ -168,6 +169,7 @@
     main.innerHTML =
       `<div class="hd"><h1>数据</h1><span class="sub">发布满 24 小时的 ${all.length} 条</span>` +
       `<span class="r">${seg("d", [[7, "最近 7 天"], [30, "最近 30 天"]], view.days, "时间范围")}</span></div>` +
+      (view.migrationWarning ? `<p class="sub" role="status">${esc(view.migrationWarning)}</p>` : "") +
       (all.length ? `
       <div class="d-top">${card("最好的一条", ranked[0], none)}${card("最差的一条", ranked.length > 1 ? ranked[ranked.length - 1] : null, none)}</div>
       ${plot ? `<div class="d-sec"><h2>各平台</h2><details class="d-tip"><summary>和平时比 ⓘ</summary><p>平时 = 这个账号最近 20 条在发布 24 小时的播放中位数。2 倍以上算好，一半以下算差。每个平台只和自己比。</p></details></div>

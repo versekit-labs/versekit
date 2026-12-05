@@ -12,12 +12,19 @@
 
 import { open } from "./index.mjs";
 import { readConfig } from "./config.mjs";
+import { postStorageReady } from "./store.mjs";
 
 export const DAY_MS = 24 * 3600e3;
 /** 采集晚了几分钟不该让 +24h 的快照落选。 */
 const EARLY_GRACE_MS = 60e3;
 /** 24 小时那张快照最晚可以晚多久；再晚就是别的时间点的数，不当 24 小时用。 */
 export const PLAY24H_TOLERANCE_MS = 6 * 3600e3;
+
+export function play24hWindow(publishedAt) {
+  if (publishedAt == null || !Number.isFinite(Number(publishedAt))) return null;
+  const at = Number(publishedAt) + DAY_MS;
+  return { from: at - EARLY_GRACE_MS, to: at + PLAY24H_TOLERANCE_MS };
+}
 
 export const BASELINE_DEFAULTS = { window: 20, minHistory: 5, good: 2, bad: 0.5 };
 
@@ -49,15 +56,32 @@ const playOf = (metricsJson) => {
 
 /** 一条发布 24 小时的播放；没有合格的快照返回 null。 */
 export function play24hOf(publishId, publishedAt) {
-  if (!publishId || !Number.isFinite(Number(publishedAt))) return null;
-  const from = Number(publishedAt) + DAY_MS - EARLY_GRACE_MS;
-  const row = open()
+  const window = play24hWindow(publishedAt);
+  if (!publishId || !window) return null;
+  const { from, to } = window;
+  const conn = open();
+  if (postStorageReady(conn)) {
+    // An account's history can contain posts without a Hifabu publish. Those never supply a baseline.
+    const post = conn.prepare(
+      "SELECT id, checkpoint_24h_at, checkpoint_24h_play FROM post WHERE publish_id = ?",
+    ).get(publishId);
+    if (!post) return null;
+    const first = conn.prepare(
+      `SELECT captured_at, COALESCE(legacy_metrics_json, metrics_json) AS metrics_json
+         FROM post_snapshot WHERE post_id = ? AND captured_at BETWEEN ? AND ?
+         ORDER BY captured_at LIMIT 1`,
+    ).get(post.id, from, to);
+    const at = post.checkpoint_24h_at;
+    if (at != null && at >= from && at <= to && (!first || at < first.captured_at)) return post.checkpoint_24h_play;
+    return first ? playOf(first.metrics_json) : null;
+  }
+  const row = conn
     .prepare(
       `SELECT metrics_json FROM snapshot
         WHERE publish_id = ? AND captured_at >= ? AND captured_at <= ?
         ORDER BY captured_at ASC LIMIT 1`,
     )
-    .get(publishId, from, Number(publishedAt) + DAY_MS + PLAY24H_TOLERANCE_MS);
+    .get(publishId, from, to);
   return row ? playOf(row.metrics_json) : null;
 }
 

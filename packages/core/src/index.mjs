@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
-import { frozenDeliveryOverrides, migrateDouyinPauses } from "./store.mjs";
+import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, recordPublishedPost } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCHEMA = join(HERE, "schema.sql");
@@ -94,7 +94,7 @@ export function close() {
 export function migrate() {
   const p = ensureDirs();
   const conn = open();
-  const schema = readFileSync(SCHEMA, "utf8");
+  const [schema, accountPostsSchema] = readFileSync(SCHEMA, "utf8").split("-- account posts migration v1");
   try {
     conn.exec(schema);
   } catch (err) {
@@ -111,6 +111,7 @@ export function migrate() {
   retireBilibiliCaptionFollowups();
   cancelQueuedXiaohongshuCollections();
   migrateDouyinPauses();
+  migrateAccountPosts(conn, accountPostsSchema);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(SCHEMA_VERSION);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('installed_at', ?) ON CONFLICT(key) DO NOTHING").run(String(Date.now()));
   try {
@@ -439,6 +440,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
     payload: { from: row.state, to, reason },
     dedupeKey: `${publishId}:${row.state}->${to}:${row.updated_at}`,
   });
+  if (to === "published" || to === "published_limited") recordPublishedPost(conn, publishId);
   return { from: row.state, to };
 }
 

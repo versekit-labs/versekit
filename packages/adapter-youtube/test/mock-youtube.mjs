@@ -185,7 +185,7 @@ export async function startMock(opts = {}) {
   /** 上传收齐了：登记视频。forcePrivate 模拟「项目没过审」：privacyStatus 被锁成 private，publishAt 被丢。 */
   function finish(s) {
     if (s.video) return s.video;
-    const id = `vid_${s.id}`;
+    const id = `vid_${String(s.id).padStart(7, "0")}`;
     const req = s.resource;
     const status = { ...req.status, uploadStatus: state.uploadStatus };
     if (state.forcePrivate) {
