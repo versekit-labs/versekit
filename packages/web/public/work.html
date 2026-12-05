@@ -840,7 +840,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const { html: copyHtml, enTitle } = commonCopySection(work);
     const header = `<a class="crumb" href="/works">← 作品</a>` +
       `<div class="wh"><div class="wh-th">${workThumbHtml(work)}</div>` +
-      `<div class="wh-body"><h1>${esc(work.title)}</h1>${aiButton}<div class="wh-sum">${esc(workSummary(work))}</div>${copyHtml}</div></div>`;
+      `<div class="wh-body"><h1>${esc(work.title)}</h1>${aiButton}<div class="wh-sum">${esc(workSummary(work))}</div>` +
+      (work.latestDirectDelivery?.fromMaker ? `<div class="wh-sum">上一期直接从${esc(work.latestDirectDelivery.fromMaker)}收到</div>` : "") +
+      `${copyHtml}</div></div>`;
 
     if (state.ed) {
       const edCut = work.cuts.find((c) => c.id === state.ed.cutId) ?? work.cuts[0];

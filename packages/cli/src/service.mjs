@@ -285,7 +285,8 @@ async function detachStop() {
   const pid = readPid();
   if (pid && pidAlive(pid)) {
     process.kill(pid, "SIGTERM");
-    const end = Date.now() + 8000;
+    // Allow the publisher's 10-second inbox drain before forcing termination.
+    const end = Date.now() + 12_000;
     while (Date.now() < end && pidAlive(pid)) await sleep(150);
     if (pidAlive(pid)) process.kill(pid, "SIGKILL");
   }

@@ -891,7 +891,7 @@ export async function startDaemon({ socketPath = paths().socket, ...options } = 
   }
 }
 
-async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, offline = false, autoUpdate = null }) {
+async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, offline = false, autoUpdate = null, inbox = null }) {
   // 离线服务不访问任何外部：登录成功也不探测出口位置（#325）。
   setLoginRecording(!offline);
   if (offline) {
@@ -938,6 +938,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   let stuckTimer = null;
   let stuckSweep = null;
   let heartbeatTimer = null;
+  await inbox?.start();
   if (runQueue) {
     runner.loop();
     const stopGeneric = startCheckSweeper({ log, offline });
@@ -976,7 +977,10 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       }
     };
     beat();
-    heartbeatTimer = setInterval(beat, 30e3);
+    heartbeatTimer = setInterval(() => {
+      beat();
+      void inbox?.beat();
+    }, 30e3);
     heartbeatTimer.unref?.();
   }
 
@@ -1071,6 +1075,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     port: boundPort,
     socketPath,
     async close() {
+      const inboxClosed = inbox?.close();
       stopSweeper();
       stopAutoUpdate();
       stopRelayPull();
@@ -1091,7 +1096,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       try {
         removeDaemonFile(infoFile);
       } finally {
-        await closeListeners();
+        await Promise.all([closeListeners(), inboxClosed]);
       }
     },
   };

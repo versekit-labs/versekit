@@ -156,6 +156,36 @@ test("ACC-direct-01 pull token only works from IPv4 loopback, even with forwarde
   assert.equal((await f.send("GET", "/v1/ping")).status, 200);
 });
 
+test("ACC-direct-03 additional listeners share upload limits and graceful shutdown", async (t) => {
+  const f = await fixture(t);
+  await f.relay.listenAddress("::1", f.port);
+  const other = `http://[::1]:${f.port}`;
+  const data = "finish on the second listener";
+  const path = blobRequest(data);
+  const req = request(other + path, { method: "PUT", agent: false, headers: {
+    authorization: f.sign("PUT", path), "content-length": data.length,
+  } });
+  const response = once(req, "response");
+  req.write(data.slice(0, 8));
+  await waitForBytes(f, data, 8);
+  const second = f.upload("a concurrent upload");
+  second.req.write("a ");
+  await waitForBytes(f, "a concurrent upload", 2);
+  assert.equal(f.relay.inboxStats().activeUploads, 2);
+  const busy = await f.send("PUT", blobRequest("third"), { body: "third" });
+  assert.equal(busy.status, 503);
+  const privatePath = "/v1/deliveries";
+  assert.equal((await fetch(other + privatePath, { headers: { authorization: `Bearer ${f.connection.token}` } })).status, 401);
+  const closed = f.relay.close();
+  req.end(data.slice(8));
+  second.req.end("concurrent upload");
+  const [res] = await response;
+  res.resume();
+  assert.equal(res.statusCode, 201);
+  assert.equal((await second.result).status, 201);
+  await closed;
+});
+
 test("ACC-direct-01 replays stay idempotent and ingested blobs expire after 24 hours", async (t) => {
   const f = await fixture(t, { machinePublicKey: undefined, pushToken: undefined, pullToken: undefined });
   const data = "one delivery";
