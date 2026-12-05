@@ -18,7 +18,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { getAccount, recordAccountHealth } from "./store.mjs";
+import { getAccount, pauseAccount, pauseForPlatformError, recordAccountHealth } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 
 const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -125,6 +125,9 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
       if (!states.includes(health?.state)) {
         throw new Error(`${account.platform} 的 check() 返回了未知状态：${JSON.stringify(health?.state)}`);
       }
+      if (health.pause) {
+        recordCheckPause(account, { pause: health.pause, message: health.detail }, at);
+      }
       const patch = { state: health.state, last_checked_at: at };
       if (health.state === "ok") patch.last_ok_at = at;
       if (Number.isInteger(health.expiresAt)) patch.expires_at = health.expiresAt;
@@ -144,7 +147,8 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
       }
       return { accountId, state: health.state, detail: health.detail ?? null };
     } catch (err) {
-      const error = toAdapterError(err);
+      const paused = recordCheckPause(account, err, at);
+      const error = paused ? new AdapterError("platform_reject", err.message, { cause: err }) : toAdapterError(err);
       if (error.code === "auth") {
         mark({ state: "expired", last_checked_at: at });
         if (tracked) recordLoginCheck(account, "expired", { at, trigger: why.trigger, publishId: why.publishId, wasOk });
@@ -162,63 +166,58 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
   }
 }
 
-/**
- * 适配器报了「必须暂停账号」的错（TikTok 的 spam_risk_* / reached_active_user_cap）：立即暂停、推事件。
- * 不重试由错误码 platform_reject（终态）保证；这里只负责暂停与留痕。TikTok 自己的错误码写进事件。
- */
-function pauseAccountFor(publishId, row, err) {
-  const { code, banned } = err.pause;
-  open().prepare(`UPDATE account SET is_manual = 1${banned ? ", state = 'banned'" : ""} WHERE id = ?`).run(row.account_id);
-  const day = new Date().toISOString().slice(0, 10);
+function recordCheckPause(account, err, at) {
+  const paused = pauseForPlatformError(account.id, account.platform, err, "check", at);
+  if (!paused) return null;
+  emit({
+    type: "account.check_result",
+    severity: "warn",
+    payload: {
+      accountId: account.id, platform: account.platform, handle: account.handle, result: "paused", at,
+      error_code: "platform_reject", platform_error: paused.code, message: paused.reason, pausedUntil: paused.until,
+    },
+    dedupeKey: `account:${account.id}:check_paused:${paused.until}`,
+  });
+  return paused;
+}
+
+function recordPublishPause(publishId, row, err) {
+  // 自有 YouTube 项目的配额记账仍由该适配器管理。
+  const legacyQuota = row.platform === "youtube" && err?.pause?.code === "quotaExceeded";
+  if (legacyQuota) pauseAccount(row.account_id);
+  const paused = legacyQuota
+    ? { code: err.pause.code, until: err.pause.until, reason: String(err.message) }
+    : pauseForPlatformError(row.account_id, row.platform, err, "publish");
+  if (!paused) return null;
+  const { code, until, reason } = paused;
+  const banned = err.pause?.banned;
   const payload = {
-    error_code: err.code,
+    error_code: err.code === "result_unconfirmed" ? err.code : "platform_reject",
     platform_error: code,
     accountId: row.account_id,
     platform: row.platform,
     handle: row.handle,
     accountPaused: true,
-    message: String(err.message).slice(0, 300),
+    pausedUntil: until,
+    message: reason.slice(0, 300),
   };
-  emit({ type: "publish.needs_human", severity: "critical", publishId, payload, dedupeKey: `publish:${publishId}:${code}` });
+  const severity = until === Number.MAX_SAFE_INTEGER ? "critical" : "warn";
+  emit({ type: "publish.needs_human", severity, publishId, payload, dedupeKey: `publish:${publishId}:${code}` });
   if (banned) {
     emit({
       type: "account.banned",
       severity: "critical",
       publishId,
       payload: { accountId: row.account_id, platform: row.platform, handle: row.handle, detail: payload.message },
-      dedupeKey: `account:${row.account_id}:banned:${day}`,
+      dedupeKey: `account:${row.account_id}:banned:${new Date().toISOString().slice(0, 10)}`,
     });
   }
+  return paused;
 }
 
-/**
- * 适配器报了「暂停到某个时刻」的错（YouTube 每日配额用完，到太平洋时间零点重置）：账号暂停（和 TikTok 的
- * 暂停是同一个开关 is_manual）并推事件。适配器自己记着暂停到几点；到点后 resumeLapsedPauses 放开。
- */
-function pauseAccountUntil(publishId, row, err) {
-  const { code, until } = err.pause;
-  open().prepare("UPDATE account SET is_manual = 1 WHERE id = ?").run(row.account_id);
-  emit({
-    type: "publish.needs_human",
-    severity: "warn",
-    publishId,
-    payload: {
-      error_code: err.code,
-      platform_error: code,
-      accountId: row.account_id,
-      platform: row.platform,
-      handle: row.handle,
-      accountPaused: true,
-      pausedUntil: until,
-      message: String(err.message).slice(0, 300),
-    },
-    dedupeKey: `publish:${publishId}:${code}`,
-  });
-}
-
-/** 适配器声明的定时暂停到期了：把它们的账号放开。返回被放开的账号 id。 */
+/** 兼容自有 YouTube 项目的旧配额记账。 */
 function resumeLapsedPauses(adapter) {
-  if (typeof adapter.adapter.lapsedPauses !== "function") return [];
+  if (adapter.platform !== "youtube" || typeof adapter.adapter.lapsedPauses !== "function") return [];
   let ids = [];
   try {
     ids = adapter.adapter.lapsedPauses() ?? [];
@@ -337,22 +336,23 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
 
       // 暂停中的账号不再发（#143）：TikTok 判了 spam_risk_* / 活跃用户上限后，账号已被暂停；
       // 队列里同账号的其他平台稿不能绕过暂停继续往外发。不静默：转「待人处理」并留事件。
-      if (adapter.adapter.respectsPause) {
-        resumeLapsedPauses(adapter);
-        const acc = getAccount(row.account_id, { includeRemoved: true });
-        if (acc?.is_manual) {
-          const name = acc.display_name?.trim() || platformLabel(row.platform);
-          const message = `账号 ${name} 已被暂停自动发布（${adapter.adapter.pausedWhy ?? "TikTok 风控或用户上限"}）：这条没有发；确认没问题后到系统页恢复自动发布，再重新确认`;
-          transitionPublish(publishId, "notify_pending", { reason: "account_paused", patch: { fallback_reason: "risk_control", error_message: message.slice(0, 500) } });
-          emit({
-            type: "publish.needs_human",
-            severity: "warn",
-            publishId,
-            payload: { error_code: "account_paused", accountId: row.account_id, message },
-            dedupeKey: `publish:${publishId}:account_paused`,
-          });
-          return { state: "notify_pending", error: "account_paused" };
-        }
+      if (adapter.adapter.respectsPause) resumeLapsedPauses(adapter);
+      const acc = getAccount(row.account_id, { includeRemoved: true });
+      const timedPause = acc?.paused_until > Date.now();
+      if (timedPause || (adapter.adapter.respectsPause && acc?.is_manual)) {
+        const name = acc.display_name?.trim() || platformLabel(row.platform);
+        const why = timedPause ? acc.pause_reason : adapter.adapter.pausedWhy ?? "TikTok 风控或用户上限";
+        const recovery = timedPause ? "" : "；确认没问题后到系统页恢复自动发布，再重新确认";
+        const message = `账号 ${name} 已被暂停自动发布（${why}）：这条没有发${recovery}`;
+        transitionPublish(publishId, "notify_pending", { reason: "account_paused", patch: { fallback_reason: "risk_control", error_message: message.slice(0, 500) } });
+        emit({
+          type: "publish.needs_human",
+          severity: "warn",
+          publishId,
+          payload: { error_code: "account_paused", accountId: row.account_id, message },
+          dedupeKey: `publish:${publishId}:account_paused`,
+        });
+        return { state: "notify_pending", error: "account_paused" };
       }
 
       // notify / manual are choices, not failures: the person asked to be told, so tell them.
@@ -442,8 +442,10 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         }
         return applied;
       } catch (err) {
-        if (err?.pause?.until) pauseAccountUntil(publishId, row, err);
-        else if (err?.pause) pauseAccountFor(publishId, row, err);
+        const paused = recordPublishPause(publishId, row, err);
+        if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
+          err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
+        }
         // 视频号发布途中落到二维码页（auth）：同样记一次「过期」，登录时长才算得准。
         if (LOGIN_TRACKED.has(row.platform) && toAdapterError(err).code === "auth") {
           const acct = open().prepare("SELECT * FROM account WHERE id = ?").get(row.account_id);
@@ -461,7 +463,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         }
         // 适配器给了平台自己的错误码（uploadLimitExceeded、视频被拒、预估配额不够……）：留一条带原码的事件，
         // 光有 error_code=platform_reject 分不清是哪一种。暂停类已在上面单独发过事件。
-        if (err?.platformCode && !err.pause?.until && ["platform_reject", "result_unconfirmed"].includes(err.code)) {
+        if (err?.platformCode && !paused && ["platform_reject", "result_unconfirmed"].includes(err.code)) {
           emit({
             type: "publish.needs_human",
             severity: "warn",
@@ -486,12 +488,14 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
   }
 
   if (adapters.some((a) => a.collect !== "none")) {
-    handlers.collect = async (run) => {
+    handlers.collect = async (run, budget) => {
       const publishId = run.target_id;
       const adapter = adapterFor(publishId);
       if (adapter.collect === "none") throw new Error(`${adapter.platform} 还没有指标采集`);
       try {
-        const result = await adapter.adapter.collect({ publishId });
+        // 旧单条采集只读首屏或一次指标接口。会主动翻页的适配器在每次发请求前自行扣账。
+        if (budget && !adapter.adapter.metersCollectPages && !budget.beforePage()) throw budget.deferredError();
+        const result = await adapter.adapter.collect({ publishId }, budget);
         const snap = recordSnapshot({
           publishId,
           source: result.source,
@@ -508,8 +512,10 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         }
         return snap;
       } catch (err) {
-        const error = toAdapterError(err);
+        if (err?.code === "quota" && Number.isSafeInteger(err.retryAt)) throw err;
         const row = getPublishRow(publishId);
+        const paused = row && pauseForPlatformError(row.account_id, adapter.platform, err, "collect");
+        const error = paused ? new AdapterError("platform_reject", err.message, { cause: err }) : toAdapterError(err);
         if (error.code === "auth" && row) {
           open().prepare("UPDATE account SET state='expired' WHERE id=?").run(row.account_id);
         }
@@ -517,7 +523,10 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
           type: "collect.degraded",
           severity: error.code === "auth" ? "critical" : "warn",
           publishId,
-          payload: { platform: adapter.platform, code: error.code, message: String(error.message).slice(0, 300) },
+          payload: {
+            platform: adapter.platform, code: error.code, message: String(error.message).slice(0, 300),
+            ...(paused ? { error_code: error.code, platform_error: paused.code, pausedUntil: paused.until, accountId: row.account_id } : {}),
+          },
           // One card per publish per hour per reason — a flaky selector must not become a stream.
           dedupeKey: `collect:${publishId}:${error.code}:${new Date().toISOString().slice(0, 13)}`,
         });

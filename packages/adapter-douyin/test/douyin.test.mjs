@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -71,6 +71,7 @@ function setup({ faults = {}, mode = "auto", title = "离线模拟页：AI 剪�
 }
 
 const rowOf = (pub) => db.prepare("SELECT * FROM publish WHERE id = ?").get(pub);
+const pauseOf = (accountId) => db.prepare("SELECT paused_until, pause_reason, is_manual FROM account WHERE id=?").get(accountId);
 const events = (pub) => db.prepare("SELECT * FROM event WHERE publish_id = ? ORDER BY created_at").all(pub).map((e) => ({ ...e, payload: e.payload_json ? JSON.parse(e.payload_json) : null }));
 
 async function rejects(promise, code) {
@@ -537,6 +538,10 @@ test("[05] check：正常 / 登录过期 / 被限制 / 需要人工验证，给�
   const r = await risk.adapter.check({ accountId: risk.acc });
   assert.equal(r.state, "manual");
   assert.match(r.detail, /手动过一下验证/);
+  const checked = await checkAccount([validateAdapter(risk.adapter)], risk.acc);
+  assert.equal(checked.state, "manual");
+  assert.equal(pauseOf(risk.acc).paused_until, r.pause.until);
+  assert.equal(pauseOf(risk.acc).is_manual, 0);
 
   const blank = setup({ faults: { homeBlank: true } });
   const err = await rejects(blank.adapter.check({ accountId: blank.acc }), "flaky_ui");
@@ -603,15 +608,7 @@ test("[06] 风控页面（验证码 / 滑块 / 操作太频繁）：立即停下
     assert.equal(s.sim.site.opened, 1, "不重试：只开过一次浏览器");
     assert.equal(s.sim.site.closed, 1);
     assert.equal(s.sim.site.published, false);
-    assert.equal(state.pausedUntil(s.acc, start), err.pause.until);
-    // 暂停期间再发：不开浏览器直接拒
-    const again = setup({ accountId: s.acc, clockStart: start });
-    await rejects(again.adapter.publish(again.input()), "platform_reject");
-    assert.equal(again.sim.site.opened, 0);
-    // 到点放开，且只放开一次
-    assert.deepEqual(state.lapsedPauses(err.pause.until + 1), [s.acc]);
-    assert.deepEqual(state.lapsedPauses(err.pause.until + 2), []);
-    assert.equal(state.pausedUntil(s.acc, err.pause.until + 1), null);
+    assert.equal(pauseOf(s.acc).paused_until, null, "适配器上报信号，由 core 入账");
   }
 });
 
@@ -620,14 +617,15 @@ test("[06] 风控走 core：账号暂停 + 事件（publish.needs_human）；暂
   const handlers = buildHandlers([validateAdapter(s.adapter, "adapter-douyin")]);
   const out = await handlers.publish({ id: `run_${s.pub}`, target_id: s.pub });
   assert.equal(out.state, "notify_pending");
-  assert.equal(db.prepare("SELECT is_manual FROM account WHERE id = ?").get(s.acc).is_manual, 1);
+  assert.equal(pauseOf(s.acc).is_manual, 0);
   const paused = events(s.pub).find((e) => e.payload?.accountPaused);
   assert.ok(paused, "要发账号暂停事件");
   assert.equal(paused.payload.platform_error, "douyin_risk_control");
   assert.ok(paused.payload.pausedUntil > Date.now());
+  assert.equal(pauseOf(s.acc).paused_until, paused.payload.pausedUntil);
   assert.match(paused.payload.message, /手动过一下验证/);
 
-  // 同账号的另一条：core 的 respectsPause 拦住，没开浏览器
+  // 同账号的另一条即使直接调用执行器也不打开浏览器。
   const other = setup({ accountId: s.acc });
   const info = validateAdapter(other.adapter, "adapter-douyin");
   const out2 = await buildHandlers([info]).publish({ id: `run_${other.pub}`, target_id: other.pub });
@@ -641,14 +639,57 @@ test("ACC-douyin-pub-05 点发布后遇到风控仍暂停账号，作品结果�
     const runner = buildHandlers([validateAdapter(adapter)]);
     const out = await runner.publish({ id: `run_${pub}`, target_id: pub });
     assert.deepEqual(out, { state: "notify_pending", error: "result_unconfirmed" });
-    assert.equal(db.prepare("SELECT is_manual FROM account WHERE id = ?").get(acc).is_manual, 1);
+    assert.equal(pauseOf(acc).is_manual, 0);
     assert.match(rowOf(pub).error_message, /手动过一下验证.*内容管理 → 作品/);
     assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
-    assert.ok(state.pausedUntil(acc, sim.now()));
+    assert.ok(pauseOf(acc).paused_until > sim.now());
     const paused = events(pub).find((event) => event.payload?.accountPaused);
     assert.equal(paused.payload.platform_error, "douyin_risk_control");
     assert.equal(paused.payload.error_code, "result_unconfirmed");
   }
+});
+
+test("ACC-data-00 旧抖音暂停迁入账本，清掉有据可查的系统标志，保留用户或来源不明的手动模式", () => {
+  const system = setup();
+  const unknown = setup();
+  const user = setup();
+  const file = join(core.paths().credentials, "douyin", "_state.json");
+  mkdirSync(dirname(file), { recursive: true });
+  const legacy = existsSync(file)
+    ? JSON.parse(readFileSync(file, "utf8"))
+    : { version: 1, accounts: {}, publishClicks: {} };
+  const until = Date.now() + 20 * 60_000;
+  for (const s of [system, unknown, user]) {
+    db.prepare("UPDATE account SET is_manual=1 WHERE id=?").run(s.acc);
+    legacy.accounts[s.acc] = { paused_until: until };
+  }
+  for (const s of [system, user]) {
+    core.emit({
+      type: "publish.needs_human", publishId: s.pub,
+      payload: {
+        accountId: s.acc, platform: "douyin", platform_error: "douyin_risk_control",
+        accountPaused: true, pausedUntil: until, message: "抖音需要验证",
+      },
+    });
+  }
+  db.prepare(
+    "INSERT INTO command_audit (id,name,actor,origin,args_json,result,created_at) VALUES (?,'account.mode','user','http',?,'ok',?)",
+  ).run("legacy-manual-douyin", JSON.stringify({ accountId: user.acc, mode: "manual" }), Date.now());
+  const contents = JSON.stringify(legacy);
+  writeFileSync(file, contents);
+  core.migrate();
+  assert.deepEqual({ ...pauseOf(system.acc) }, { paused_until: until, pause_reason: "抖音需要验证", is_manual: 0 });
+  assert.equal(pauseOf(unknown.acc).paused_until, until);
+  assert.equal(pauseOf(unknown.acc).is_manual, 1);
+  assert.equal(pauseOf(user.acc).paused_until, until);
+  assert.equal(pauseOf(user.acc).is_manual, 1);
+  assert.equal(readFileSync(file, "utf8"), contents, "保留原文件及旧发布点击记录");
+
+  const runner = createRunner({ now: () => until, heldLanes: () => [system.acc, unknown.acc, user.acc], canClaimPublish: () => false });
+  runner.claim();
+  core.migrate();
+  assert.equal(pauseOf(system.acc).paused_until, null, "迁移幂等，已到期的暂停不会重新迁入");
+  assert.equal(pauseOf(unknown.acc).is_manual, 1);
 });
 
 test("[06] 每种失败都有 AdapterError code：asset_invalid / auth / flaky_ui / platform_reject（上面逐条钉过），错误码都是 core 登记过的", async () => {

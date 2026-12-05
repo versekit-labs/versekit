@@ -463,8 +463,9 @@ for (const code of ["spam_risk_too_many_posts", "spam_risk_user_banned_from_post
     assert.ok(p.error_message.includes(code), "人话里带着 TikTok 的原始码");
     assert.equal(db().prepare("SELECT state FROM run WHERE target_id=?").get(id).state, "done", "run 正常结束，不再排重试");
 
-    const acc = db().prepare("SELECT is_manual, state FROM account WHERE id=?").get(acct.accountId);
+    const acc = db().prepare("SELECT is_manual, state, paused_until FROM account WHERE id=?").get(acct.accountId);
     assert.equal(acc.is_manual, 1, "账号已暂停");
+    assert.equal(acc.paused_until, Number.MAX_SAFE_INTEGER, "只由人恢复");
     assert.equal(acc.state, code === "spam_risk_user_banned_from_posting" ? "banned" : "ok");
 
     const [ev] = events(id, "publish.needs_human");
@@ -475,10 +476,19 @@ for (const code of ["spam_risk_too_many_posts", "spam_risk_user_banned_from_post
 
     // 另一条没有被发出去：暂停是真的
     const q = row(id2);
-    assert.equal(q.state, "notify_pending");
+    assert.equal(q.state, "queued");
     assert.equal(calls("/v2/post/publish/video/init/").length, 1);
-    assert.ok(events(id2, "publish.needs_human").some((e) => e.payload.error_code === "account_paused"), "暂停挡下的这条要留事件");
+    const waiting = db().prepare("SELECT state, attempts FROM run WHERE target_id=?").get(id2);
+    assert.deepEqual({ ...waiting }, { state: "queued", attempts: 0 });
     assert.equal(mock.state.uploads.length, 0);
+    if (code === "spam_risk_too_many_posts") {
+      coreHandlers["account.mode"]({ accountId: acct.accountId, mode: "auto" });
+      assert.equal(store.getAccount(acct.accountId).paused_until, null);
+      assert.equal(store.getAccount(acct.accountId).is_manual, 0);
+      mock.state.initError = null;
+      await drain();
+      assert.equal(row(id2).state, "published");
+    }
   });
 }
 

@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
-import { frozenDeliveryOverrides } from "./store.mjs";
+import { frozenDeliveryOverrides, migrateDouyinPauses } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCHEMA = join(HERE, "schema.sql");
@@ -110,6 +110,7 @@ export function migrate() {
   unsnapshotGenericCopy(conn);
   retireBilibiliCaptionFollowups();
   cancelQueuedXiaohongshuCollections();
+  migrateDouyinPauses();
   conn.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(SCHEMA_VERSION);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('installed_at', ?) ON CONFLICT(key) DO NOTHING").run(String(Date.now()));
   try {
@@ -154,7 +155,14 @@ const COLUMNS = {
   work: { source: "TEXT" },
   cut: { rev: "INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0)" },
   cut_version: { edited_fields: "TEXT CHECK (edited_fields IS NULL OR json_valid(edited_fields))" },
-  account: { last_checked_at: "INTEGER", group_id: "TEXT REFERENCES account_group(id)", removed_at: "INTEGER", platform_name: "TEXT" },
+  account: {
+    last_checked_at: "INTEGER",
+    group_id: "TEXT REFERENCES account_group(id)",
+    removed_at: "INTEGER",
+    platform_name: "TEXT",
+    paused_until: "INTEGER",
+    pause_reason: "TEXT",
+  },
   command_audit: { idempotency_key: "TEXT" },
 };
 
