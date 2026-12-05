@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS account (
   platform_name  TEXT,                               -- 平台授权返回的昵称，与人起的账号名独立
   paused_until   INTEGER,
   pause_reason   TEXT,
+  last_collected_at INTEGER,
   UNIQUE (platform, handle)
 );
 -- 一个组里每个平台只有一个槽位；未分组与已移除的账号不占槽位。
@@ -204,3 +205,38 @@ CREATE TABLE IF NOT EXISTS channel_binding (
   paired_at        INTEGER,
   UNIQUE (channel, external_user_id)
 );
+
+-- account posts migration v1
+CREATE TABLE IF NOT EXISTS post (
+  id              TEXT PRIMARY KEY,
+  account_id      TEXT NOT NULL REFERENCES account(id),
+  external_id     TEXT NOT NULL CHECK (length(trim(external_id)) > 0),
+  url             TEXT,
+  title           TEXT,
+  published_at    INTEGER,
+  duration_s      INTEGER,
+  cover_url       TEXT,
+  publish_id      TEXT REFERENCES publish(id) ON DELETE SET NULL,
+  first_seen_at   INTEGER NOT NULL,
+  last_seen_at    INTEGER NOT NULL,
+  last_checked_at INTEGER NOT NULL,
+  gone_at         INTEGER,
+  missing_rounds  INTEGER NOT NULL DEFAULT 0 CHECK (missing_rounds BETWEEN 0 AND 2),
+  checkpoint_24h_at INTEGER,
+  checkpoint_24h_play REAL,
+  UNIQUE (account_id, external_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_post_publish ON post(publish_id) WHERE publish_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_post_account_published ON post(account_id, published_at);
+
+CREATE TABLE IF NOT EXISTS post_snapshot (
+  id           TEXT PRIMARY KEY,
+  post_id      TEXT NOT NULL REFERENCES post(id),
+  captured_at  INTEGER NOT NULL,
+  source       TEXT NOT NULL CHECK (source IN ('api', 'intercept', 'csv')),
+  status       TEXT NOT NULL CHECK (status IN ('ok', 'partial')),
+  metrics_json TEXT NOT NULL CHECK (json_valid(metrics_json)),
+  legacy_metrics_json TEXT CHECK (legacy_metrics_json IS NULL OR json_valid(legacy_metrics_json)),
+  UNIQUE (post_id, captured_at)
+);
+CREATE INDEX IF NOT EXISTS idx_post_snapshot ON post_snapshot(post_id, captured_at DESC);

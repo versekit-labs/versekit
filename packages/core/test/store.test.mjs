@@ -11,6 +11,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-store-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
+const { recordSnapshot } = await import("../src/publish-flow.mjs");
 const { DatabaseSync } = await import("node:sqlite");
 
 const db = () => core.open();
@@ -106,13 +107,13 @@ test("accountsForPlatforms reports what is missing instead of silently skipping 
 
 test("stats returns the latest snapshot per publish, with source and status", () => {
   const work = store.createWork({ title: "数据", assetPath: "/tmp/a.mp4" });
-  const account = store.listAccounts()[0];
+  const account = store.listAccounts().find(({ platform }) => platform === "tiktok");
   const { id } = store.createPublish({ workId: work.id, accountId: account.id });
   store.approvePublishes({ publishId: id });
   core.transitionPublish(id, "auto_running");
-  core.transitionPublish(id, "published");
-  db().prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES ('s1',?,'1000','intercept','ok','{\"play\":1}')").run(id);
-  db().prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES ('s2',?,'2000','intercept','partial','{\"play\":9}')").run(id);
+  core.transitionPublish(id, "published", { patch: { external_id: "7200000000000000001", published_at: 100 } });
+  recordSnapshot({ publishId: id, capturedAt: 1000, source: "intercept", status: "ok", metrics: { play: 1 } });
+  recordSnapshot({ publishId: id, capturedAt: 2000, source: "intercept", status: "partial", metrics: { play: 9 } });
 
   const [row] = store.listStats({ publishId: id });
   assert.equal(row.latest.capturedAt, 2000);

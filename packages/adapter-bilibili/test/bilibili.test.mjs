@@ -74,7 +74,7 @@ before(() => {
 });
 
 beforeEach(() => {
-  db().exec("DELETE FROM collect_budget; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account; DELETE FROM run; DELETE FROM event;");
+  db().exec("DELETE FROM collect_budget; DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account; DELETE FROM run; DELETE FROM event;");
   process.env.STYLE = "ok";
 });
 
@@ -252,7 +252,7 @@ test("collect 返回指标与来源，不写快照", async () => {
   assert.deepEqual(res.metrics, { play: 1234, like: 56, fav: 7, coin: 8, share: 9, comment: 10 });
   assert.equal(res.source, "intercept");
   assert.equal(res.status, "ok");
-  assert.equal(db().prepare("SELECT COUNT(*) n FROM snapshot").get().n, 0, "快照由 core 落库");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM post_snapshot").get().n, 0, "快照由 core 落库");
 });
 
 test("collect 遇到登录失效抛 auth，不自己发事件", async () => {

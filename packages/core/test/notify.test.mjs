@@ -62,7 +62,7 @@ const fakeChannel = (failTimes = 0) => {
 before(() => core.migrate());
 
 beforeEach(() => {
-  db().exec("DELETE FROM delivery; DELETE FROM event; DELETE FROM command_audit; DELETE FROM run; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
+  db().exec("DELETE FROM delivery; DELETE FROM event; DELETE FROM command_audit; DELETE FROM run; DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
 });
 
 // ---------------------------------------------------------------- 卡片
@@ -202,12 +202,13 @@ test("执行结果卡片把按钮收起来", () => {
   assert.match(JSON.stringify(card), /已重新排队/);
 });
 
-test("ACC-card-09 重抓取到新快照后，在原卡更新数字", async () => {
+test("ACC-card-09 重抓指标未变、没有新快照，也在原卡更新数字", async () => {
   const { publishId } = seed();
   const now = Date.now();
   db().prepare("DELETE FROM event").run();
-  db().prepare("UPDATE publish SET state = 'published' WHERE id = ?").run(publishId);
-  recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now - 1, metrics: { play: 41 } });
+  db().prepare("UPDATE publish SET state = 'published', external_id = '7200000000000000001', published_at = ? WHERE id = ?").run(now - 60e3, publishId);
+  const metrics = { play: 12_345, like: 0, comment: 12 };
+  recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now - 1, metrics });
   core.emit({ type: "collect.degraded", severity: "warn", publishId });
   const channel = fakeChannel();
   const binding = { external_user_id: "ou_owner" };
@@ -224,8 +225,9 @@ test("ACC-card-09 重抓取到新快照后，在原卡更新数字", async () =>
   await deliverPending({ channel, binding, now: now + 4 });
   assert.equal(channel.updates.length, 0, "任务完成前不显示历史数字");
 
-  const runner = createRunner({ handlers: { collect: () => recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now + 5, metrics: { play: 12_345, like: 0, comment: 12 } }) } });
+  const runner = createRunner({ handlers: { collect: () => recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now + 5, metrics }) } });
   assert.equal(await runner.tick(), 1);
+  assert.equal(db().prepare("SELECT COUNT(*) AS count FROM post_snapshot").get().count, 1);
   await deliverPending({ channel, binding, now: now + 6 });
   await deliverPending({ channel, binding, now: now + 7 });
   assert.equal(channel.sent.length, 1);

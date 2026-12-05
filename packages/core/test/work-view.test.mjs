@@ -11,6 +11,7 @@ process.env.HIFABU_HOME = HOME;
 
 const core = await import("../src/index.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { recordSnapshot } = await import("../src/publish-flow.mjs");
 after(() => core.close());
 
 const handlers = createCoreHandlers({ adapters: ["tiktok", "bilibili"].map((platform) => ({ platform })), log: () => {} });
@@ -24,15 +25,15 @@ const conn = () => core.open();
 
 function insertPublish({ workId, cutId, accountId, state = "published", publishedAt = null, play = null }) {
   const pid = `pub_wv${++seq}`;
+  const { platform } = conn().prepare("SELECT platform FROM account WHERE id = ?").get(accountId);
+  const externalId = play == null ? null : platform === "bilibili" ? `BV${String(seq).padStart(10, "0")}` : String(720_000_000_000_000 + seq);
   conn()
     .prepare(
-      `INSERT INTO publish (id, work_id, account_id, state, published_at, cut_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)`,
+      `INSERT INTO publish (id, work_id, account_id, state, published_at, cut_id, created_at, updated_at, external_id) VALUES (?,?,?,?,?,?,?,?,?)`,
     )
-    .run(pid, workId, accountId, state, publishedAt, cutId, 1 + seq, 1 + seq);
+    .run(pid, workId, accountId, state, publishedAt, cutId, 1 + seq, 1 + seq, externalId);
   if (play != null) {
-    conn()
-      .prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES (?,?,?,?,?,?)")
-      .run(`snap_wv${++seq}`, pid, publishedAt + DAY, "api", "ok", JSON.stringify({ play }));
+    recordSnapshot({ publishId: pid, capturedAt: publishedAt + DAY, source: "api", status: "ok", metrics: { play } });
   }
   return pid;
 }

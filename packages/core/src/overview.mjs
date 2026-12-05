@@ -10,7 +10,7 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
-import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
+import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
 import { copyFieldLabel, copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
@@ -114,11 +114,15 @@ const asPlatform = (platform) => PLATFORM_ALIASES.get(String(platform)) ?? Strin
 
 const zeroCounts = () => ({ works: 0, publishes: 0, publishedPublishes: 0 });
 
-function latestCollection(accountId) {
+function latestCollection(conn, accountId, posts) {
   return (
-    open()
+    conn
       .prepare(
-        `SELECT s.captured_at, s.source, s.status
+        posts
+          ? `SELECT p.last_checked_at AS captured_at, s.source, s.status
+               FROM post p JOIN post_snapshot s ON s.post_id = p.id
+              WHERE p.account_id = ? ORDER BY p.last_checked_at DESC, s.captured_at DESC LIMIT 1`
+          : `SELECT s.captured_at, s.source, s.status
            FROM snapshot s JOIN publish p ON p.id = s.publish_id
           WHERE p.account_id = ?
           ORDER BY s.captured_at DESC LIMIT 1`,
@@ -206,16 +210,19 @@ export function freshnessOf({ state, lastCollectedAt }, now = Date.now()) {
  * 不是靠两张页面各自算，而是同一份对象。
  */
 export function listAccountViews({ groupId = null, now = Date.now() } = {}) {
+  const conn = open();
+  const posts = postStorageReady(conn);
   const groups = new Map(listGroups().map((g) => [g.id, g]));
   return listAccounts({ groupId }).map((row) => {
-    const collection = latestCollection(row.id);
+    const collection = latestCollection(conn, row.id, posts);
     const publish = latestPublish(row.id);
-    const freshness = freshnessOf({ state: row.state, lastCollectedAt: collection?.captured_at }, now);
+    const lastCollectedAt = posts ? row.last_collected_at : collection?.captured_at ?? null;
+    const freshness = freshnessOf({ state: row.state, lastCollectedAt }, now);
     return {
       ...row,
       groupId: row.group_id ?? null,
       groupName: row.group_id ? (groups.get(row.group_id)?.name ?? null) : null,
-      lastCollectedAt: collection?.captured_at ?? null,
+      lastCollectedAt,
       collection: collection ? { at: collection.captured_at, source: collection.source, status: collection.status } : null,
       lastPublishAt: publish?.at ?? null,
       lastPublish: publish,

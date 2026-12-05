@@ -1020,14 +1020,13 @@ test("collect：videos.list(statistics) 回填播放、点赞、评论；授权�
   const handlers = buildHandlers(adapters, { log: () => {} });
   const snap = await handlers.collect({ target_id: id });
   assert.equal(snap.duplicate, false);
-  const metrics = JSON.parse(db().prepare("SELECT metrics_json, source, status FROM snapshot WHERE publish_id = ?").get(id).metrics_json);
+  const { metrics, source, status } = store.seriesFor({ publishId: id })[0];
   assert.equal(metrics.play, 1234, "和别的平台一样用 play 这个键，倍数口径才一致");
   assert.equal(metrics.like, 56);
   assert.equal(metrics.comment, 7);
   assert.equal(metrics.watch_minutes, 42);
   assert.equal(metrics.avg_view_seconds, 61);
-  const row0 = db().prepare("SELECT source, status FROM snapshot WHERE publish_id = ?").get(id);
-  assert.deepEqual({ ...row0 }, { source: "api", status: "ok" });
+  assert.deepEqual({ source, status }, { source: "api", status: "ok" });
   assert.equal(calls("/youtube/v3/videos", "GET").at(-1).query.part, "statistics");
 });
 

@@ -184,7 +184,7 @@ test("stats.works --group 只返回该组数据；不存在的组给人话", () 
   const pa = handlers["publish.create"]({ asset, to: ["tiktok"], title: "A 组作品" }).publishes[0].publishId;
   handlers["publish.approve"]({ publishId: pa });
   core.transitionPublish(pa, "auto_running");
-  core.transitionPublish(pa, "published");
+  core.transitionPublish(pa, "published", { patch: { external_id: "7200000000000000001", published_at: 1 } });
   recordSnapshot({ publishId: pa, source: "api", status: "ok", metrics: { play: 11 }, capturedAt: 1 });
 
   const b = handlers["group.add"]({ name: "ACC-stats B" });
@@ -192,7 +192,7 @@ test("stats.works --group 只返回该组数据；不存在的组给人话", () 
   const pb = handlers["publish.create"]({ asset, to: ["tiktok"], title: "B 组作品" }).publishes[0].publishId;
   handlers["publish.approve"]({ publishId: pb });
   core.transitionPublish(pb, "auto_running");
-  core.transitionPublish(pb, "published");
+  core.transitionPublish(pb, "published", { patch: { external_id: "7200000000000000002", published_at: 2 } });
   recordSnapshot({ publishId: pb, source: "api", status: "ok", metrics: { play: 22 }, capturedAt: 2 });
 
   const onlyA = handlers["stats.works"]({ group: a.name });

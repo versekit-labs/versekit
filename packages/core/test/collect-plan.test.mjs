@@ -68,15 +68,15 @@ function seed(publishedAt = null, state = "published", platform = "tiktok") {
   db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,?,?)").run(`w${k}`, `t${k}`, "/tmp/a.mp4", Date.now());
   db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, platform, `@h${k}`, Date.now());
   db()
-    .prepare("INSERT INTO publish (id, work_id, account_id, state, published_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?)")
-    .run(`p${k}`, `w${k}`, `a${k}`, state, publishedAt, Date.now(), Date.now());
+    .prepare("INSERT INTO publish (id, work_id, account_id, state, published_at, external_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)")
+    .run(`p${k}`, `w${k}`, `a${k}`, state, publishedAt, state === "published" && platform === "tiktok" ? "7200000000000000001" : null, Date.now(), Date.now());
   return `p${k}`;
 }
 
 before(() => core.migrate());
 
 beforeEach(() => {
-  db().exec("DELETE FROM snapshot; DELETE FROM followup; DELETE FROM run; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
+  db().exec("DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM run; DELETE FROM publish; DELETE FROM work; DELETE FROM account;");
 });
 
 test("发布成功会盖上 published_at，并排第一次采集", () => {
@@ -157,7 +157,7 @@ test("一次采集成功后，自动排下一个点（2h 时抓 → 下次 6h）
 
   await handler({ target_id: id, kind: "collect" });
 
-  assert.equal(db().prepare("SELECT COUNT(*) n FROM snapshot WHERE publish_id=?").get(id).n, 1);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM post_snapshot s JOIN post p ON p.id = s.post_id WHERE p.publish_id=?").get(id).n, 1);
   const next = db().prepare("SELECT run_after, state FROM run WHERE target_id=? AND kind='collect'").get(id);
   assert.ok(next, "抓完一次必须排下一次");
   assert.equal(next.state, "queued");
