@@ -1,0 +1,9 @@
+{
+  "enabledPlugins": {
+    "claude-seo@agricidaniel-claude-seo": false,
+    "privacy-legal@claude-for-legal": false,
+    "ai-governance-legal@claude-for-legal": false,
+    "ansvar-compliance-skills@ansvar-compliance-skills": false,
+    "ansvar-compliance-skills@anthropic-plugin-directory": false
+  }
+}
