@@ -54,6 +54,9 @@
   .d-num{text-align:left}.d-num small{display:inline;margin-left:6px}
   .d-status{grid-column:3/-1;grid-row:2;justify-content:flex-start}
   .d-item .typ{display:none}
+  /* 内边距 4px：横向滚动会裁掉超出的部分，给焦点环留位置。 */
+  .app .dbar .seg:has([data-pf]){flex-wrap:nowrap;overflow-x:auto;padding:4px}
+  .app .seg button[data-pf]{flex:none}
 }
 </style>
 </head>
@@ -247,6 +250,10 @@
 
     const seg = (attr, items, on, aria) => `<span class="seg" role="group" aria-label="${aria}">${items.map(([v, t]) => `<button type="button" data-${attr}="${esc(v)}" aria-pressed="${String(v) === String(on)}">${esc(t)}</button>`).join("")}</span>`;
 
+    // 重画会换掉筛选条，记住它横向滚到哪了。
+    const pfBar = () => main.querySelector('[aria-label="按平台筛选"]');
+    const pfScroll = pfBar()?.scrollLeft;
+
     main.innerHTML =
       `<div class="hd"><h1>数据</h1><span class="sub">发布满 24 小时的 ${all.length} 条</span>` +
       `<span class="r">${seg("d", [[7, "最近 7 天"], [30, "最近 30 天"]], view.days, "时间范围")}</span></div>` +
@@ -261,6 +268,7 @@
       (posted.length ? `
       <div class="dbar"><h2>最近 90 天的全部作品 <span class="sub">${posted.length} 条</span></h2>${seg("pf", [["all", "全部"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}${seg("s", [["x", "按倍数"], ["t", "按时间"]], view.sort, "排序")}</div>
       <div class="panel">${listed.map(row).join("")}${fold}${missingFold}</div>` : "");
+    if (pfScroll) pfBar().scrollLeft = pfScroll;
   }
 
   // 有账号正在回填时隔一会儿重读，取完那句提示自己消失。
