@@ -104,6 +104,7 @@
 .more-item:hover{background:var(--hover)}
 
 /* 编辑面板 */
+.eb .yt-visibility{width:fit-content;max-width:100%;min-height:36px;padding:0 9px;border:1px solid var(--ctl);border-radius:7px;background:var(--paper)}
 .ed-panel{padding:22px}
 
 /* 下方区块：问题、已发差异、结果表、看经过 */
@@ -566,6 +567,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       // 状态文案：正常/已发布不带颜色和状态标签；等确认/要核对带黄点；出问题带红字。
       let statusHtml = "";
       let actsHtml = "";
+      const editBtn = `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(name)}的内容${p.platform === "youtube" ? "、时间或可见范围" : "或时间"}">改</button>`;
       const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
 
       if (resultUnconfirmed(p)) {
@@ -573,14 +575,15 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         actsHtml = reviewActions(p, { compact: true });
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;
-        actsHtml = `${isEditable(p) ? `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(name)}的内容或时间">改</button>` : ""}` +
+        actsHtml = (isEditable(p) ? editBtn : "") +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`], `更多：${name}`);
       } else if (probs) {
         statusHtml = `<span class="say bad pbk" role="alert">${blockerHtml(p)}</span>`;
-        actsHtml = moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
+        actsHtml = (p.platform === "youtube" ? editBtn : "") +
+          moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
       } else if (nowBlocked(p)) {
         statusHtml = `<span class="say bad pbk" role="alert">${nowBlockHtml(p)}</span>`;
-        actsHtml = `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(name)}的内容或时间">改</button>` +
+        actsHtml = editBtn +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
       } else if (p.state === "pending_confirm") {
         const w = when(p.scheduledAt);
@@ -588,12 +591,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         const vis = p.platform === "douyin" ? " · 公开发布" : "";
         const tm = stopped ? "暂停中" : p.scheduledAt != null ? `${esc(w.text)} 发` : "还没定时间";
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${tm}${late}${vis}</span>`;
-        actsHtml = `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(name)}的内容或时间">改</button>` +
+        actsHtml = editBtn +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
       } else if (p.state === "queued") {
         const tm = sendingNow(p) ? "正在发" : stopped ? "暂停中" : `已确认 · ${esc(when(p.scheduledAt).text)} 发`;
         statusHtml = `<span class="say">${tm}</span>`;
-        actsHtml = `${isEditable(p) ? `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(name)}的内容或时间">改</button>` : ""}` +
+        actsHtml = (isEditable(p) ? editBtn : "") +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`], `更多：${name}`);
       } else if (["auto_running", "draft_running"].includes(p.state)) {
         statusHtml = `<span class="say">正在发，停不下来了</span>`;
@@ -631,6 +634,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const pTitle = String(p.title ?? "").trim();
       const diffTitle = pTitle && pTitle !== workTitle && pTitle !== enTrim && (p.titleEdited || p.title !== cut.title)
         ? `<div class="faint clip">标题：${esc(p.title)}</div>` : "";
+      const visibility = p.platform === "youtube" ? { friends: "不公开", private: "私享" }[p.visibility] : null;
       const extras = [
         duplicateHint(p, hasCopyFix),
         loginAdvisory(p) ? `<div class="sub">${pendingLoginHtml(p)}</div>` : "",
@@ -650,7 +654,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         `${pfBadge(p.platform, badgeState)}${rowCoverButton(p, cut)}` +
         `<div class="grow"><div class="t"><span>${esc(name)}</span>` +
         `${isDup ? `<span class="faint" data-dup-cut>${esc(cutLabel(work, cut, cutIndex))}</span>` : ""}` +
-        `${p.accountName ? `<span class="faint">${esc(p.accountName)}</span>` : ""}</div>${diffTitle}</div>` +
+        `${p.accountName ? `<span class="faint">${esc(p.accountName)}</span>` : ""}${visibility ? `<span class="faint">${visibility}</span>` : ""}</div>${diffTitle}</div>` +
         `${statusHtml}<div class="acts">${actsHtml}</div>` +
         `${extras.length ? `<div class="row-extra">${extras.join("")}</div>` : ""}</div>`;
     }).join("");
@@ -737,7 +741,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
     const retry = `<button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
     const buttons = acked ? "" : locked
-      ? openPublished(studioVideo(p.url) ?? studioHome, studioLabel) + markPublic(p.id) + history
+      ? openPublished(studioVideo(p.url) ?? studioHome, studioLabel) + markPublic(p.id, p.visibility) + history
       : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
     const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
       `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;

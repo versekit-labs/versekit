@@ -97,6 +97,35 @@ const click = (channel, card, cmd, { messageId = "om_click", form = undefined, o
 const text = (card) => JSON.stringify(card);
 const stateOf = (id) => store.getPublish(id).state;
 
+test("ACC-ytvis-01 飞书只在 YouTube 改稿表单里选择可见范围，保存走 publish.edit", async () => {
+  const f = fixture();
+  const cutId = f.cutIds[0];
+  const { id: accountId } = store.addAccount({ platform: "youtube", handle: "@yt", groupId: f.groupId });
+  const { id: publishId } = store.createPublish({ workId: f.workId, cutId, accountId, scheduledAt: Date.now() + H });
+  const ch = fakeChannel();
+  const first = await deliverNewWork(f, ch);
+  await click(ch, first, "card.edit");
+  const edit = ch.updates().at(-1).card;
+  const selectors = edit.body.elements.find((e) => e.tag === "form").elements.filter((e) => e.tag === "select_static");
+  assert.equal(selectors.length, 1);
+  const [select] = selectors;
+  assert.equal(select.name, "visibility_youtube");
+  assert.equal(select.initial_option, "public");
+  assert.deepEqual(select.options.map(({ value, text }) => [value, text.content]), [
+    ["public", "公开"], ["friends", "不公开（有链接的人能看）"], ["private", "私享（只有你）"],
+  ]);
+  const submitted = await click(ch, edit, "publish.edit", { form: { [select.name]: "friends" } });
+  assert.equal(submitted.ok, true);
+  assert.equal(store.getPublish(publishId).visibility, "friends");
+  assert.equal(store.getPublish(f.pubs["0:douyin"]).visibility, "public");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE name='publish.edit' AND json_extract(args_json, '$.visibility')='friends' AND result='ok'").get().n, 1);
+  const confirm = ch.updates().at(-1).card;
+  assert.match(text(confirm), /不公开/);
+  await click(ch, confirm, "card.edit", { now: Date.now() + 1e3 });
+  const reopened = ch.updates().at(-1).card;
+  assert.equal(reopened.body.elements.find((e) => e.tag === "form").elements.find((e) => e.name === select.name).initial_option, "friends");
+});
+
 /** 把新作品卡片发出来（假时钟 T0+31s），返回它。 */
 async function deliverNewWork(f, channel) {
   const res = await deliverPending({ channel, binding, handlers, now: f.T0 + NEW_WORK_DELAY_MS + 1e3 });

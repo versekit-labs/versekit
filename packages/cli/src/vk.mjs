@@ -2003,6 +2003,8 @@ async function cmdPublish() {
   if (sub === "edit") {
     const publishId = pos[2];
     const at = val("--at") != null ? parseSchedule(val("--at")) : null;
+    const visibility = val("--visibility");
+    if (Object.hasOwn(flags, "--visibility") && !visibility) throw new Error("--visibility 要给 YouTube 的可见范围：public / friends / private");
     // 开关三态：--comment 开、--no-comment 关、都不写 = 不改。
     const toggle = (name) => (has(`--${name}`) ? true : has(`--no-${name}`) ? false : undefined);
     const tiktok = {
@@ -2013,12 +2015,13 @@ async function cmdPublish() {
     // 话题用逗号分隔（半角或全角）；--tags "" 表示清空话题。
     const tags = val("--tags") != null ? val("--tags").split(/[,，]/).map((t) => t.trim().replace(/^#/, "")).filter(Boolean) : undefined;
     const body = val("--body");
-    if (!publishId || (val("--title") == null && body == null && tags === undefined && at == null && !Object.keys(tiktok).length)) {
-      throw new Error("用法：hifabu publish edit <publishId> [--title <标题>] [--body <正文>] [--tags <话题,逗号分隔>] [--at <2026-11-10T20:00|2h>] [--privacy <级别>] [--comment|--no-comment] [--duet|--no-duet] [--stitch|--no-stitch] [--caption <文案>] [--draft|--no-draft]");
+    if (!publishId || (val("--title") == null && body == null && tags === undefined && at == null && visibility == null && !Object.keys(tiktok).length)) {
+      throw new Error(`用法：${findCommand("publish.edit").cli.usage} [--visibility public|friends|private]`);
     }
-    const data = await send("publish.edit", { publishId, ...(val("--title") != null ? { title: val("--title") } : {}), ...(body != null ? { body } : {}), ...(tags !== undefined ? { tags } : {}), ...(at != null ? { at } : {}), ...tiktok }, { log });
+    const data = await send("publish.edit", { publishId, title: val("--title"), body, tags, at: at ?? undefined, visibility, ...tiktok }, { log });
     if (human) {
       console.log(`已改 ${platformLabelOf(data.platform)} ${data.publishId}：${data.title ? `标题「${data.title}」 ` : ""}${data.scheduledAt ? fmtTime(data.scheduledAt) : ""}`);
+      if (data.visibility) console.log(`  谁能看到：${{ public: "公开", friends: "不公开", private: "私享" }[data.visibility]}`);
       if (data.tiktok) {
         const on = (v) => (v ? "开" : "关");
         console.log(`  隐私级别：${data.tiktok.privacy_level ?? "（还没选，没选不能发）"}  评论 ${on(data.tiktok.allow_comment)} / 合拍 ${on(data.tiktok.allow_duet)} / 拼接 ${on(data.tiktok.allow_stitch)}`);
@@ -2463,7 +2466,7 @@ function usage() {
       "      单条确认可用 --when next_available，按当前能发的最近时间排上",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
-      "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>]  确认前改标题或时间",
+      "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>] [--visibility public|friends|private]  改标题、时间或 YouTube 的可见范围",
       "  hifabu cut edit <cutId> --rev <版本号> [--title ..] [--platforms <JSON>]  改成片内容（通用文案 + 各平台），一次提交",
       "  hifabu approval list | link <publishId> | apply <token> retry|cancel",
       "  hifabu collect [--now] [--platform <p>]",
