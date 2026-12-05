@@ -16,8 +16,11 @@ import { parseArgv } from "./argv.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { scanProject } from "./maker-scan.mjs";
 import { checkPluginUpdate } from "./maker-update.mjs";
+import { makerFeedback, statsCacheDir } from "./maker-stats.mjs";
+import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 
-const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"]]);
+const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"],
+  ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments"].map((name) => [`--${name}`, name])]);
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
 const updateCheckCommands = new Set(["cloud.status", "work.push", "delivery.list", "delivery.show"]);
 const queueFilename = /^dl_[0-9a-f]{12,32}\.json$/;
@@ -552,19 +555,44 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
   }
 }
 
-// The skill owns preference changes. An explicit group can be a one-off override.
-function projectGroup(dataDir, manifest) {
-  let directory = dirname(manifest);
+function findProjectId(start) {
+  let directory = start;
   for (;;) {
     const project = readJson(join(directory, ".hifabu", "project.json"));
-    if (project) {
-      if (typeof project.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(project.id)) return null;
-      const group = readJson(join(dataDir, "projects", `${project.id}.json`))?.group;
-      return typeof group === "string" ? group : null;
-    }
+    if (project) return typeof project.id === "string" && projectIdPattern.test(project.id) ? project.id : null;
     const parent = dirname(directory);
     if (parent === directory) return null;
     directory = parent;
+  }
+}
+
+// The skill owns preference changes. An explicit group can be a one-off override.
+function projectGroup(dataDir, manifest) {
+  const id = findProjectId(dirname(manifest));
+  const group = id && readJson(join(dataDir, "projects", `${id}.json`))?.group;
+  return typeof group === "string" ? group : null;
+}
+
+const deliveryLog = (dataDir) => join(dataDir, "deliveries.json");
+
+// 交过哪些期要长期记着，不随投递队列清掉：查数据时靠它给期起名、按标题对回历史作品。
+async function rememberDelivery(dataDir, { work, cuts = [] }) {
+  const [projectId, ...episode] = String(work?.key ?? "").split("/");
+  if (!projectIdPattern.test(projectId) || !episode.length) return;
+  const path = deliveryLog(dataDir);
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  let lock;
+  while (!(lock = await acquireLock(path + ".lock"))) await wait(25);
+  try {
+    const all = readJson(path) ?? {};
+    const titles = cuts.flatMap(({ title, copy }) => [title, ...Object.values(copy ?? {}).map((entry) => entry?.title)]);
+    all[work.key] = {
+      projectId, episode: episode.join("/"), deliveredAt: Date.now(), title: work.title,
+      titles: [...new Set([...(all[work.key]?.titles ?? []), ...titles].filter((title) => typeof title === "string" && title))],
+    };
+    saveJson(path, all);
+  } finally {
+    await lock.release();
   }
 }
 
@@ -593,7 +621,7 @@ function commandArgs(command, target, flags) {
     if (globalOptions.has(flag)) continue;
     const field = options.get(flag);
     if (!field || !Object.hasOwn(command.args, field) || value === undefined) throw new Error(command.cli.usage);
-    args[field] = value;
+    args[field] = command.args[field] === "number?" ? Number(value) : value;
   }
   return parseArgs(command, args);
 }
@@ -616,6 +644,8 @@ function printHuman(name, data) {
     }
   } else if (name === "work.push") {
     console.log(formatWorkPush(data).join("\n"));
+  } else if (name === "stats.feedback") {
+    console.log(formatFeedback(data).join("\n"));
   } else if (name === "project.prepare") {
     console.log(data.manifest);
   } else if (name === "delivery.retarget") {
@@ -634,7 +664,7 @@ function printHuman(name, data) {
 }
 
 const { flags, pos } = parseArgv(process.argv.slice(2));
-const human = !flags["--json"] && (flags["--human"] || pos[0] === "group");
+const human = !flags["--json"] && (flags["--human"] || pos[0] === "group" || pos[0] === "stats");
 const out = (data) => console.log(JSON.stringify(data, null, 2));
 
 try {
@@ -646,6 +676,7 @@ try {
   const makeCloud = () => createCloudHandlers({
     offline, openBrowser, log, credentialsDir: dataDir,
     credentialName: "device.json", persistMachineToken: false, defaultRole: "maker",
+    onSignOut: () => rmSync(statsCacheDir(dataDir), { recursive: true, force: true }),
   });
   const cloud = makeCloud();
   const makerConnection = () => {
@@ -719,8 +750,28 @@ try {
         "group.list": () => makerGroupList(makerConnection()),
         "project.prepare": (args) => prepareProject(dataDir, args),
         "delivery.retarget": (args) => retargetDelivery(dataDir, state, uploadQueue, makerConnection(), args),
+        "stats.feedback": (args) => makerFeedback({
+          dataDir, access: cloud.statsAccess(), args, projectId: findProjectId(process.cwd()),
+          deliveries: readJson(deliveryLog(dataDir)) ?? {},
+        }),
       };
+      // 先读清单：交付成功后记下这一期。
+      let pushed;
+      if (command.name === "work.push" && !args.dryRun) {
+        try {
+          pushed = readJson(args.manifest);
+        } catch {
+          // 清单读不动时，下面的交付自己报错。
+        }
+      }
       let data = await handlers[command.name](args);
+      if (pushed) {
+        try {
+          await rememberDelivery(dataDir, pushed);
+        } catch (err) {
+          log(`[stats] ${err.code ?? "delivery_log_failed"} 交付已登记，但没能记下这一期，查数据时可能对不上标题。`);
+        }
+      }
       if (command.name === "cloud.login" && data.state === "waiting") {
         console.error(`请在浏览器核对 ${data.code} 后点「允许」。接入地址：${data.url}`);
         const deadline = data.expiresAt + 2000;
