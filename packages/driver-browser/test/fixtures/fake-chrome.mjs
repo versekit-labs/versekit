@@ -4,16 +4,19 @@
 // FAKE_CHROME_PAGE_ERROR 指定当前这页的 Chromium 网络错误码。
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { appendFileSync } from "node:fs";
 
 const arg = (n) => process.argv.find((a) => a.startsWith(`--${n}=`))?.split("=")[1];
 const port = Number(arg("remote-debugging-port"));
 const pages = JSON.parse(process.env.FAKE_CHROME_PAGES ?? '["about:blank"]');
 const pageError = process.env.FAKE_CHROME_PAGE_ERROR;
+const cdpLog = process.env.FAKE_CHROME_CDP_LOG;
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url.startsWith("/json/version")) return res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/x` }));
   if (req.url.startsWith("/json/new")) return res.end(JSON.stringify({ id: "t1", type: "page", url: "about:blank", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/t1` }));
   if (req.url.startsWith("/json/list")) return res.end(JSON.stringify(pages.map((url, i) => ({ id: String(i), type: "page", url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${i}` }))));
+  if (cdpLog && req.url.startsWith("/json/close/")) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url })}\n`);
   res.end("{}");
 });
 server.on("upgrade", (req, socket) => {
@@ -29,10 +32,12 @@ server.on("upgrade", (req, socket) => {
     const mask = buf.subarray(start, start + 4);
     const text = Buffer.from(buf.subarray(start + 4, start + 4 + len).map((b, i) => b ^ mask[i % 4])).toString();
     const msg = JSON.parse(text);
+    if (cdpLog) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url, method: msg.method, params: msg.params })}\n`);
     if (browser && msg.method === "Browser.close") process.exit(0);
     // 导航到 .invalid 域名：像断网/DNS 失败一样返回 errorText；其余页面永不触发 load/DOM 事件。
     const failNav = msg.method === "Page.navigate" && String(msg.params?.url).includes(".invalid");
     let result = {};
+    if (browser && msg.method === "Target.createTarget") result = { targetId: "background-tab" };
     if (failNav) result = { errorText: "net::ERR_NAME_NOT_RESOLVED" };
     if (msg.method === "Page.getFrameTree") {
       result = { frameTree: { frame: pageError ? { url: "chrome-error://chromewebdata/", unreachableUrl: pages[0] } : { url: pages[0] } } };

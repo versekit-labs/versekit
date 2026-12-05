@@ -1,0 +1,110 @@
+import { AdapterError } from "../../core/src/errors.mjs";
+import { listSinceReached } from "../../core/src/contract.mjs";
+import { openAccount } from "./index.mjs";
+
+const RESPONSE_TIMEOUT = 45e3;
+const RISK_TEXT = /安全验证|访问过于频繁|操作过于频繁|访问频繁|当前访问存在风险|请完成验证|拖动滑块|security verification|verify (?:that )?you are human|verify to continue|too many requests/i;
+
+function listPageState(riskText) {
+  if (/\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:\/|$)/i.test(location.pathname)) return "risk";
+  const challenge = document.querySelector("#captcha-verify-container, #captcha_container, iframe[src*='captcha'], iframe[src*='verifycenter']");
+  if (challenge?.getClientRects().length) return "risk";
+  const text = document.body?.innerText?.trim() ?? "";
+  const notices = [document.title, ...Array.from(document.querySelectorAll("[role=alert], [role=dialog], h1"), (node) => node.innerText)];
+  if (text.length < 500) notices.push(text);
+  if (notices.some((value) => new RegExp(riskText, "i").test(value))) return "risk";
+  return /\/login(?:\/|$)/i.test(location.pathname) ? "auth" : null;
+}
+
+export function listTimestamp(value) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const numeric = Number(value);
+  const time = Number.isFinite(numeric) ? numeric * (numeric < 1e12 ? 1000 : 1) : Date.parse(value);
+  return Number.isSafeInteger(time) && time > 0 ? time : null;
+}
+
+/** Drive pagination through a platform's own page and report each captured page to core. */
+export function createWebList({ platform, label, url, responsePattern, parsePage, nextPage, loginDetail, maxPages = Infinity, riskStatuses = [412, 429] }, { open = openAccount } = {}) {
+  return async function list({ accountId, since, pageBudget = 1, deadline = Infinity, shouldYield, beforePage, onPage, signal } = {}) {
+    if (typeof accountId !== "string" || !accountId.trim()) throw new AdapterError("unknown", "list 需要 accountId");
+    const budget = Math.min(pageBudget, maxPages);
+    if (!Number.isSafeInteger(budget) || budget < 0) throw new AdapterError("unknown", "list 需要有效的 pageBudget");
+    let tab;
+    let closing;
+    let pages = 0;
+    let oldestSeenAt = null;
+    const posts = new Map();
+    const result = (stopReason, complete = false) => ({ posts: [...posts.values()], pages, complete, oldestSeenAt, stopReason });
+    const expired = () => signal?.aborted || Date.now() >= deadline;
+    const close = () => (closing ??= tab?.close().catch(() => {}));
+    const timeout = () => Math.max(1, Math.min(RESPONSE_TIMEOUT, deadline - Date.now()));
+    const risk = () => Object.assign(new AdapterError("platform_reject", `${label}要求安全验证或限制了访问，已停止采集`), { platformCode: `${platform}_risk_control` });
+    const checkPage = async () => {
+      // Navigation can destroy the previous document's execution context.
+      const state = await tab.eval(listPageState, RISK_TEXT.source).catch(() => null);
+      if (state === "risk") throw risk();
+      if (state === "auth") throw new AdapterError("auth", loginDetail);
+    };
+    const stop = async () => expired() ? "deadline" : await shouldYield?.() ? "yield" : null;
+
+    try {
+      let reason = await stop();
+      if (reason || budget === 0) return result(reason ?? "budget");
+      tab = await open({ accountId, background: true });
+      signal?.addEventListener("abort", close, { once: true });
+      let advance = () => tab.goto(url, { waitUntil: "domcontentloaded", timeout: timeout(), tolerateTimeout: true });
+
+      while (pages < budget) {
+        if (expired()) return result("deadline");
+        if (await beforePage?.() === false) return result(await stop() ?? "budget");
+        if (expired()) return result("deadline");
+        let page;
+        let checked = 0;
+        await tab.collectJson(responsePattern, advance, {
+          includeStatus: true,
+          signal,
+          timeout: timeout(),
+          until: async (found) => {
+            for (const { url: responseUrl, body, status } of found.slice(checked)) {
+              if (riskStatuses.includes(status)) throw risk();
+              if (status === 401) throw new AdapterError("auth", loginDetail);
+              const message = body?.message ?? body?.msg ?? body?.status_msg;
+              if (typeof message === "string" && RISK_TEXT.test(message)) throw risk();
+              page ??= parsePage(body, responseUrl, pages + 1);
+            }
+            checked = found.length;
+            if (!expired()) await checkPage();
+            return Boolean(page) || expired();
+          },
+        });
+        if (expired()) return result("deadline");
+        if (!page) throw new AdapterError("flaky_ui", `${label}第 ${pages + 1} 页没有等到作品列表响应`);
+
+        const fresh = [];
+        for (const post of page.posts) {
+          if (posts.has(post.externalId)) continue;
+          posts.set(post.externalId, post);
+          fresh.push(post);
+          if (!post.pinned && Number.isFinite(post.publishedAt)) oldestSeenAt = Math.min(oldestSeenAt ?? Infinity, post.publishedAt);
+        }
+        pages++;
+        await onPage?.(fresh);
+        if (listSinceReached(posts.values(), since)) return result("since", true);
+        if (page.hasMore === false) return result(null, true);
+        if (pages === budget) return result("budget");
+        reason = await stop();
+        if (reason) return result(reason);
+        await checkPage();
+        advance = await nextPage(tab);
+        if (!advance) return result(null, true);
+      }
+    } catch (cause) {
+      if (expired()) return result("deadline");
+      if (cause instanceof AdapterError) throw cause;
+      throw new AdapterError("flaky_ui", `${label}作品列表采集失败：${cause?.message ?? String(cause)}`, { cause });
+    } finally {
+      signal?.removeEventListener("abort", close);
+      await close();
+    }
+  };
+}
