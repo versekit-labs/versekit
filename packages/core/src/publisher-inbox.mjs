@@ -245,7 +245,8 @@ export function createPublisherInbox({
       active.hash = inboxHash;
       active.nextAttempt = 0;
     }
-    if (active.registering || at < active.nextAttempt || (saved.hash === inboxHash && at < device.refreshAt)) return;
+    const alreadyRegistered = saved.hash === inboxHash && active.lastRegistration?.ok !== false;
+    if (active.registering || at < active.nextAttempt || (alreadyRegistered && at < device.refreshAt)) return;
     active.registering = (async () => {
       try {
         if (!await refresh({ inboxHash, inbox, groupSnapshot }) || active !== current || !sameDevice(active, identity())) return;

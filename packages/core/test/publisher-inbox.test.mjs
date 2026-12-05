@@ -47,15 +47,17 @@ test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，�
   let addresses = { utun0: [TAILSCALE[0]], en0: TAILSCALE };
   let probes = 0;
   let reject = true;
+  let refreshAt = Infinity;
   const registrations = [];
   const bound = new Set();
   const inbox = createPublisherInbox({
     stateDir, platform: "darwin", now: () => time, jitter: () => 0.5,
     interfaces: () => { ++probes; return addresses; },
-    identity: () => ({ deviceId: DEVICE, accountId: ACCOUNT, refreshAt: Infinity }),
+    identity: () => ({ deviceId: DEVICE, accountId: ACCOUNT, refreshAt }),
     snapshot: () => ({ device: { id: DEVICE, name: "发布机" }, groups: [], reportedAt: time }),
     refresh: async (registration) => {
       registrations.push(registration);
+      if (refreshAt <= time) refreshAt = time + 3600e3;
       if (reject) throw Object.assign(new Error("断网"), { code: "cloud_unavailable" });
       return true;
     },
@@ -117,6 +119,15 @@ test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，�
   await inbox.beat();
   assert.deepEqual([...bound], []);
   assert.deepEqual(registrations.at(-1).inbox.addresses, []);
+  const beforeRefresh = registrations.length;
+  refreshAt = time;
+  reject = true;
+  await inbox.beat();
+  assert.equal(registrations.length, beforeRefresh + 1);
+  reject = false;
+  time += 30_000;
+  await inbox.beat();
+  assert.equal(registrations.length, beforeRefresh + 2, "刷新已延长登录有效期时仍按退避重试登记");
   assert.deepEqual(tailscaleAddresses({ tailscale0: TAILSCALE }, "linux"), TAILSCALE.map(({ address }) => address));
   assert.deepEqual(tailscaleAddresses({ tun0: TAILSCALE }, "linux"), []);
 });
