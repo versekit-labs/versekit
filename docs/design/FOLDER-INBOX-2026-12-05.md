@@ -35,7 +35,7 @@ Hifabu 不配 SMB、不配 Tailscale、不负责挂载，只要求「两边都�
   receipts/<id>.json       发布机写：这一期的结果
 ```
 
-- `hifabu-inbox.json`：`{ v: 1, publisherId, name, accepts, features, groupSnapshot, updatedAt }`。字段含义和 Hifabu 传片的 ping、账号组快照一致（`relay/src/server.mjs:534-537`、`group-snapshot`）。发布机在线时每分钟刷新一次 `updatedAt`。
+- `hifabu-inbox.json`：`{ v: 1, publisherId, accountId, name, accepts, features, groupSnapshot, updatedAt }`。`accountId` 是发布机登录的 Hifabu 账号标识（不透明的 id，不写邮箱）。字段含义和 Hifabu 传片的 ping、账号组快照一致（`relay/src/server.mjs:534-537`、`group-snapshot`）。发布机在线时每分钟刷新一次 `updatedAt`。
 - 写入顺序：制作机先写 `blobs/`（已存在且哈希对的跳过），再写 `deliveries/<id>.partial/manifest.json`，最后把目录改名成 `deliveries/<id>/`。同一个共享里的改名是原子的，发布机只读不带 `.partial` 的目录。
 - 发布机收一期：读清单，按清单里的 sha256 核对每个文件，然后走和 Hifabu 传片**同一个**收下函数（`handlers.mjs` 的 `ingestDelivery`，现在由 `relay/src/puller.mjs` 调用）。不另写一套入库逻辑。
 - `receipts/<id>.json`：`{ state: "downloaded" | "ingested" | "failed" | "waiting", reason, summary, at }`，字段和 Hifabu 传片的回报一致（`server.mjs:411-434`）。制作机问「到了吗」时读它。
@@ -64,9 +64,17 @@ Hifabu 不配 SMB、不配 Tailscale、不负责挂载，只要求「两边都�
 - 写入进度和现在的上传进度用同一套说法，只是不出现「上传到 Hifabu」，写「放进共享文件夹」。
 - 「到了吗」：读 `receipts/<id>.json`，说法和传片的一致（已送到、收下了、还差一步）。
 
-### 2.3 同一台电脑
+### 2.3 两边都要登录 Hifabu（12-05 所有者定）
 
-- 发布机把默认收件夹的路径写进一个固定位置的指针文件（发布机数据目录下的 `inbox-path`）。同一台电脑上的插件交付前先找这个文件；找到、而且 `hifabu-inbox.json` 有效，就直接走这个文件夹，**不需要登录 Hifabu、不需要开通传片**。
+所有者 12-05：「最好都登陆啊，交互统一、简单」。所以不管走哪条路，制作机和发布机都登录同一个 Hifabu 账号，第一次交付的流程处处一样：登录 → 确认交到哪个组 → 交。
+
+- 制作机没登录时，先走现有的登录（`cloud login`），和走传片时一样，不因为有共享文件夹就跳过。
+- 制作机只往同一个 Hifabu 账号的发布机的收件夹里写：`hifabu-inbox.json` 的 `accountId` 和自己登录的账号不一致时不写，说「这个文件夹属于另一个 Hifabu 账号的发布机」。发布机没登录时不写 `accountId`，制作机也不往里写，说「这台发布机还没登录 Hifabu，在发布机上登录后再交」。
+- 走共享文件夹不需要「开通传片」：开通管的是 Hifabu 服务器上的空间，文件夹不经过服务器。
+
+### 2.4 同一台电脑
+
+- 发布机把默认收件夹的路径写进一个固定位置的指针文件（发布机数据目录下的 `inbox-path`）。同一台电脑上的插件交付前先找这个文件；找到、`hifabu-inbox.json` 有效、账号一致，就直接走这个文件夹，不用人加路径。
 - 这样「一台电脑上制作和发布」（ADR-0005 §15 定的默认形态）第一次有了从插件直接交的路。
 
 ## 3. 验收口径
@@ -85,7 +93,8 @@ Hifabu 不配 SMB、不配 Tailscale、不负责挂载，只要求「两边都�
   - 面向人的文案里不出现 SMB、挂载、blob、manifest、receipt。
   - 完整版插件和小程序一致。
   - 测试：有可用收件夹时不调 Hifabu 传片；收件夹路径读不到时退回传片并说明；两条都没有时排队。
-- **[ACC-inbox-04]** 同一台电脑：插件找到本机发布机的指针文件时，不登录 Hifabu 也能交付，交付走本机收件夹。测试：没有 Hifabu 登录信息、本机有发布机收件夹时，交付成功并被收下。
+- **[ACC-inbox-04]** 登录和同一台电脑（12-05 改）：两边都要登录同一个 Hifabu 账号，走哪条路第一次交付的流程都一样（2.3）。`hifabu-inbox.json` 带 `accountId`，账号不一致或发布机没登录时不写，并按 2.3 说明原因。走共享文件夹不要求开通传片。同一台电脑上，插件找到本机发布机的指针文件、账号一致时，不用加路径就走本机收件夹（2.4）。测试：没登录时先要求登录；账号不一致的收件夹被拒；同一台电脑、已登录、没开通传片时交付成功并被收下。
+
 - **[ACC-inbox-05]** 兼容：
   - Hifabu 传片的行为一点不变，现有测试照旧通过。
   - 发布机在 `features` 里声明 `folder-inbox`。
