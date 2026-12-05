@@ -80,34 +80,38 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
 
   // 2. 已发布：先给每个账号铺 6 条平时的历史（24 小时播放 100），倍数才算得出来。
   let n = 0;
-  const insertPublish = ({ workId, accountId, state, publishedAt, play, error }) => {
+  const insertPublish = ({ workId, cut, accountId, state, publishedAt, play, error }) => {
     const id = `demo_pub_${++n}`;
     const externalId = play == null ? null : accountId === accounts.tiktok ? `72000000000000000${String(n).padStart(2, "0")}`
       : accountId === accounts.bilibili ? `BV${String(n).padStart(10, "0")}` : n.toString(16).padStart(24, "0");
     db.prepare(
-      `INSERT INTO publish (id, work_id, account_id, state, published_at, external_id, error_code, error_message, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    ).run(id, workId, accountId, state, publishedAt ?? null, externalId, error?.code ?? null, error?.message ?? null, now - DAY, now - DAY);
+      `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, state, published_at, external_id, error_code, error_message, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(id, workId, cut.id, cut.versions[0].id, accountId, state, publishedAt ?? null, externalId, error?.code ?? null, error?.message ?? null, now - DAY, now - DAY);
     if (play != null) {
       recordSnapshot({ publishId: id, capturedAt: publishedAt + DAY, source: "api", status: "ok", metrics: { play } });
     }
     return id;
   };
-  const history = addWork("演示·历史作品", [["历史", "history.mp4"]]);
+  // 每个账号的六条历史各用一支成片，满足 (cut_id, account_id) 唯一约束。
+  const history = addWork("演示·历史作品", Array.from({ length: 6 }, (_, i) => [`历史 ${i + 1}`, `history-${i + 1}.mp4`]));
   for (const accountId of [accounts.tiktok, accounts.bilibili, accounts.xiaohongshu]) {
-    for (let i = 0; i < 6; i++) insertPublish({ workId: history.id, accountId, state: "published", publishedAt: now - (30 - i) * DAY, play: 100 });
+    for (const [i, cut] of history.work.cuts.entries()) {
+      insertPublish({ workId: history.id, cut, accountId, state: "published", publishedAt: now - (30 - i) * DAY, play: 100 });
+    }
   }
   const good = addWork("演示·爆款", [["爆款", "good.mp4"]]);
   const normal = addWork("演示·平稳", [["平稳", "normal.mp4"]]);
   const poor = addWork("演示·冷清", [["冷清", "poor.mp4"]]);
-  insertPublish({ workId: good.id, accountId: accounts.tiktok, state: "published", publishedAt: now - 3 * DAY, play: 400 });
-  insertPublish({ workId: normal.id, accountId: accounts.bilibili, state: "published", publishedAt: now - 3 * DAY, play: 100 });
-  insertPublish({ workId: poor.id, accountId: accounts.xiaohongshu, state: "published", publishedAt: now - 3 * DAY, play: 30 });
+  insertPublish({ workId: good.id, cut: good.work.cuts[0], accountId: accounts.tiktok, state: "published", publishedAt: now - 3 * DAY, play: 400 });
+  insertPublish({ workId: normal.id, cut: normal.work.cuts[0], accountId: accounts.bilibili, state: "published", publishedAt: now - 3 * DAY, play: 100 });
+  insertPublish({ workId: poor.id, cut: poor.work.cuts[0], accountId: accounts.xiaohongshu, state: "published", publishedAt: now - 3 * DAY, play: 30 });
 
   // 3. 出问题。
   const broken = addWork("演示·发布失败", [["失败稿", "broken.mp4"]]);
   insertPublish({
     workId: broken.id,
+    cut: broken.work.cuts[0],
     accountId: accounts.tiktok,
     state: "failed",
     error: { code: "demo_failed", message: "演示用的失败：素材转码超时，可以重试" },
