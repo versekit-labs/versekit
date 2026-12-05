@@ -251,7 +251,8 @@
     const seg = (attr, items, on, aria) => `<span class="seg" role="group" aria-label="${aria}">${items.map(([v, t]) => `<button type="button" data-${attr}="${esc(v)}" aria-pressed="${String(v) === String(on)}">${esc(t)}</button>`).join("")}</span>`;
 
     // 重画会换掉筛选条，记住它横向滚到哪了。
-    const pfScroll = main.querySelector("[data-pf]")?.parentNode.scrollLeft;
+    const pfBar = () => main.querySelector('[aria-label="按平台筛选"]');
+    const pfScroll = pfBar()?.scrollLeft;
 
     main.innerHTML =
       `<div class="hd"><h1>数据</h1><span class="sub">发布满 24 小时的 ${all.length} 条</span>` +
@@ -267,7 +268,7 @@
       (posted.length ? `
       <div class="dbar"><h2>最近 90 天的全部作品 <span class="sub">${posted.length} 条</span></h2>${seg("pf", [["all", "全部"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}${seg("s", [["x", "按倍数"], ["t", "按时间"]], view.sort, "排序")}</div>
       <div class="panel">${listed.map(row).join("")}${fold}${missingFold}</div>` : "");
-    if (pfScroll) main.querySelector("[data-pf]").parentNode.scrollLeft = pfScroll;
+    if (pfScroll) pfBar().scrollLeft = pfScroll;
   }
 
   // 有账号正在回填时隔一会儿重读，取完那句提示自己消失。
