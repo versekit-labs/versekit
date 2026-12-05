@@ -5,6 +5,7 @@
 // cannot diverge. Adapter work is queued, never awaited here: an HTTP request that waits 20
 // minutes for an upload is a timeout, not a feature.
 
+import { buildFeedback, feedbackOptions } from "./stats-feedback.mjs";
 import { chmodSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
@@ -1870,6 +1871,18 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         group: g,
         rows: rows.map((r) => (r.cutTitle || !sole.has(r.workId) ? r : { ...r, cutTitle: sole.get(r.workId) })),
         ...(warning ? { migrationWarning: warning } : {}),
+      };
+    },
+
+    "stats.feedback": (args) => {
+      const options = feedbackOptions(args);
+      const scope = overview.resolveScope(options.group ?? null);
+      // 不指定账号组时看当前组里从 Hifabu 发的期；指定了就连历史作品一起看。
+      const { posts, accounts, works } = store.feedbackRecords({ groupId: scope?.id ?? null, publishedOnly: !options.group, days: options.days });
+      return {
+        asOf: Date.now(), source: "local",
+        ...((options.detail || options.comments) && { notice: "本机还没有采集逐秒留存、流量来源和评论。" }),
+        ...buildFeedback({ posts, accounts, deliveries: works, options }),
       };
     },
 

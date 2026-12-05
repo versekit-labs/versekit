@@ -1991,6 +1991,59 @@ export function listStats({ range = "all", publishId = null, groupId = null } = 
   }));
 }
 
+/**
+ * 本机库里的账号作品，整成 stats.query 的记录形状给 stats.feedback 用（ACC-data-06b）。
+ * 账号的 accountKey 用本机账号 id；期就是作品，`works` 记它的标题，供历史作品按标题对回。
+ */
+export function feedbackRecords({ groupId = null, publishedOnly = false, days = 90, now = Date.now() } = {}) {
+  const conn = open();
+  if (!postStorageReady(conn)) throw coded("post_storage_unavailable", postMigrationWarning(conn) ?? "账号作品表还没有初始化");
+  const groups = new Map(listGroups().map(({ id, name }) => [id, name]));
+  const accounts = listAccounts({ groupId }).map((a) => {
+    const state = a.state === "expired" ? "auth_expired" : a.paused_until > now ? "paused" : "ok";
+    return {
+      platform: a.platform, accountKey: a.id, groupName: groups.get(a.group_id), lastCollectedAt: a.last_collected_at ?? undefined,
+      state, ...(state === "paused" && { pausedUntil: a.paused_until }),
+    };
+  });
+  const rows = conn.prepare(
+    `SELECT post.*, a.platform, s.captured_at, s.metrics_json, p.id AS publishId, p.published_at AS sentAt,
+            w.id AS workId, w.title AS workTitle, c.title AS cutTitle, v.language
+       FROM post
+       JOIN account a ON a.id = post.account_id AND a.removed_at IS NULL
+       LEFT JOIN publish p ON p.id = post.publish_id
+       LEFT JOIN work w ON w.id = p.work_id
+       LEFT JOIN cut c ON c.id = p.cut_id
+       LEFT JOIN cut_version v ON v.id = p.version_id
+       LEFT JOIN post_snapshot s ON s.post_id = post.id
+        AND s.captured_at = (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)
+      WHERE (? IS NULL OR a.group_id = ?) AND (? = 0 OR post.publish_id IS NOT NULL)
+        AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ?
+      ORDER BY a.platform, post.external_id`,
+  ).all(groupId, groupId, Number(publishedOnly), now - days * 24 * 3600e3);
+  const baselines = new Map(withBaselines(rows.filter((r) => r.publishId)
+    .map((r) => ({ publishId: r.publishId, accountId: r.account_id, publishedAt: r.sentAt })))
+    .map((r) => [r.publishId, r.baseline]));
+  const posts = rows.map((r) => {
+    const baseline = baselines.get(r.publishId);
+    return {
+      platform: r.platform, accountKey: r.account_id, externalId: r.external_id, url: r.url, title: r.title,
+      publishedAt: r.published_at ?? r.sentAt, durationS: r.duration_s,
+      metrics: r.metrics_json ? JSON.parse(r.metrics_json) : {},
+      checkpoints: baseline?.play24h != null ? { h24: { play: baseline.play24h } } : null,
+      multiple: baseline?.multiple ?? null,
+      delivery: r.workId ? { workKey: r.workId, cut: r.cutTitle, language: r.language === DEFAULT_LANGUAGE ? null : r.language } : null,
+      gone: r.gone_at != null, at: r.captured_at ?? r.last_checked_at,
+    };
+  });
+  const works = {};
+  for (const w of conn.prepare("SELECT w.id, w.title, c.title AS cutTitle FROM work w LEFT JOIN cut c ON c.work_id = w.id").all()) {
+    works[w.id] ??= { title: w.title, titles: [] };
+    if (w.cutTitle) works[w.id].titles.push(w.cutTitle);
+  }
+  return { posts, accounts, works };
+}
+
 // ------------------------------------------------------------------ 列表（Web / CLI 共用）
 
 const boundedLimit = (limit, fallback = 100) => {
