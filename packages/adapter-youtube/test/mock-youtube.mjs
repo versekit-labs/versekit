@@ -145,6 +145,7 @@ export async function startMock(opts = {}) {
       return json(res, 200, { id: "cap_1" });
     }
     if (url.pathname === "/youtube/v3/channels") {
+      if (url.searchParams.get("part") === "contentDetails" && state.library) return json(res, 200, state.library.channels);
       return json(res, 200, { items: state.channel ? [{ id: state.channel.id, snippet: { title: state.channel.title, thumbnails: { default: { url: state.channel.avatar } } } }] : [] });
     }
     if (url.pathname === "/youtube/v3/videos" && req.method === "GET") {
@@ -154,6 +155,10 @@ export async function startMock(opts = {}) {
         return res.writeHead(status).end();
       }
       const id = url.searchParams.get("id");
+      if (state.library && url.searchParams.get("part")?.includes("contentDetails")) {
+        const ids = id.split(",");
+        return json(res, 200, { ...state.library.videos, items: state.library.videos.items.filter((v) => ids.includes(v.id)) });
+      }
       const v = state.videos.get(id);
       if (!v) return json(res, 200, { items: [] });
       if (state.missingAfterUpload > 0) {
@@ -169,6 +174,15 @@ export async function startMock(opts = {}) {
     }
     if (url.pathname === "/youtube/v3/playlists" && req.method === "GET") {
       return json(res, 200, { items: state.playlists.map((p) => ({ id: p.id, snippet: { title: p.title } })) });
+    }
+    if (url.pathname === "/youtube/v3/playlistItems" && req.method === "GET" && state.library) {
+      if (state.playlistStatuses?.length) {
+        const status = state.playlistStatuses.shift();
+        if (status === 403) return gerr(res, status, "quotaExceeded", "The daily quota was exceeded.");
+        if (status !== 200) return res.writeHead(status).end();
+      }
+      const page = state.library.pages[url.searchParams.get("pageToken") ?? ""];
+      return page ? json(res, 200, page) : gerr(res, 400, "invalidPageToken");
     }
     if (url.pathname === "/youtube/v3/playlistItems" && req.method === "POST") {
       if (state.failPlaylistItem) return gerr(res, 404, "playlistNotFound", "nope");

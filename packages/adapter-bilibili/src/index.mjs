@@ -12,6 +12,7 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary } from "../../core/src/components.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
@@ -165,48 +166,125 @@ function archivesRiskError(code) {
   return error;
 }
 
+async function fetchArchivePage(cookies, pn, { status, signal } = {}) {
+  const timeout = AbortSignal.timeout(30_000);
+  const res = await fetch(`${ARCHIVES}?status=${status}&pn=${pn}&ps=50`, {
+    headers: { "User-Agent": UA, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if ([412, 429].includes(res.status)) {
+    const error = archivesRiskError(res.status);
+    error.httpStatus = res.status;
+    throw error;
+  }
+  const json = await res.json();
+  if ([-412, -352].includes(Number(json.code))) throw archivesRiskError(json.code);
+  if (json.code !== 0) throw new Error(`bilibili archives: ${json.code} ${json.message}`);
+  return json.data?.arc_audits ?? [];
+}
+
 async function fetchArchives(cookies, { pages = 20, budget, externalId } = {}) {
   const all = new Map();
   for (let pn = 1; pn <= pages; pn++) {
     if (budget && !budget.beforePage()) throw budget.deferredError();
-    const res = await fetch(`${ARCHIVES}?status=is_pubing,pubed,not_pubed&pn=${pn}&ps=50`, {
-      headers: { "User-Agent": UA, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if ([412, 429].includes(res.status)) {
-      const error = archivesRiskError(res.status);
-      error.httpStatus = res.status;
-      throw error;
-    }
-    const json = await res.json();
-    if ([-412, -352].includes(Number(json.code))) throw archivesRiskError(json.code);
-    if (json.code !== 0) throw new Error(`bilibili archives: ${json.code} ${json.message}`);
-    const page = json.data?.arc_audits ?? [];
+    const page = await fetchArchivePage(cookies, pn, { status: "is_pubing,pubed,not_pubed" });
     for (const a of page) all.set(a.Archive.bvid, a.stat);
     if (all.has(externalId) || page.length < 50) break;
   }
   return all;
 }
 
+function archivesFailure(err) {
+  if (err instanceof AdapterError) return err;
+  // 页面改版 / 风控 / 登录过期 三者要分开，否则排障只能靠猜
+  const auth = isAuthError(err);
+  return new AdapterError(auth ? "auth" : "flaky_ui", String(err.message).slice(0, 300), { cause: err });
+}
+
+function cookiesForCollect(credentialRef) {
+  try {
+    return cookiesOf(credentialRef);
+  } catch (err) {
+    throw new AdapterError("auth", String(err.message), { cause: err });
+  }
+}
+
+// ------------------------------------------------------------------ 作品列表
+
+function postFrom({ Archive: archive, stat }) {
+  const cover = String(archive.cover ?? "");
+  return {
+    externalId: archive.bvid,
+    url: `https://www.bilibili.com/video/${archive.bvid}/`,
+    title: archive.title ?? null,
+    publishedAt: archive.ptime > 0 ? archive.ptime * 1000 : null,
+    durationS: archive.duration > 0 ? archive.duration : null,
+    coverUrl: cover ? cover.replace(/^(http:)?\/\//, "https://") : null,
+    metrics: metricsFrom(stat ?? {}),
+    source: "intercept",
+    pinned: false, // 稿件列表没有置顶这回事
+  };
+}
+
+/**
+ * 账号的已发布稿件，从第 1 页翻起。`beforePage` 在每次请求前扣账（返回 false 就不请求），
+ * `onPage` 让 core 当场保存收到的页；间隔与总账本由 core 管。
+ */
+async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, beforePage, onPage, signal } = {}) {
+  const row = open().prepare("SELECT credential_ref FROM account WHERE id = ?").get(accountId);
+  if (!row) throw new AdapterError("unknown", `没有这个账号：${accountId}`);
+  const cookies = cookiesForCollect(row.credential_ref);
+  const posts = [];
+  let pages = 0;
+  let complete = false;
+  let stopReason = "budget";
+
+  while (pages < pageBudget) {
+    if (signal?.aborted || Date.now() >= deadline) {
+      stopReason = "deadline";
+      break;
+    }
+    if (beforePage && !(await beforePage())) break;
+    let page;
+    try {
+      page = await fetchArchivePage(cookies, pages + 1, { status: "pubed", signal });
+    } catch (err) {
+      if (signal?.aborted) throw new AdapterError("timeout", "B 站作品列表采集已到时限", { cause: err });
+      const failure = archivesFailure(err);
+      if (failure.platformCode) failure.platformCode = "bilibili_risk_control";
+      throw failure;
+    }
+    pages++;
+    const found = page.map(postFrom);
+    posts.push(...found);
+    onPage?.(found);
+    if (page.length < 50 || listSinceReached(posts, since)) {
+      complete = true;
+      stopReason = "since";
+      break;
+    }
+    if (shouldYield?.()) {
+      stopReason = "yield";
+      break;
+    }
+  }
+
+  const times = posts.map((p) => p.publishedAt).filter(Number.isFinite);
+  return { posts, pages, complete, oldestSeenAt: times.length ? Math.min(...times) : null, stopReason };
+}
+
+// ------------------------------------------------------------------ 单条指标
+
 async function collect({ publishId }, budget) {
   const { row } = load(publishId);
   if (!row.external_id) throw new AdapterError("unknown", "这条发布还没有 B站 BV 号，无法采集");
 
-  let cookies;
-  try {
-    cookies = cookiesOf(row.credential_ref);
-  } catch (err) {
-    throw new AdapterError("auth", String(err.message), { cause: err });
-  }
-
+  const cookies = cookiesForCollect(row.credential_ref);
   let archives;
   try {
     archives = await fetchArchives(cookies, { budget, externalId: row.external_id });
   } catch (err) {
-    if (err instanceof AdapterError) throw err;
-    // 页面改版 / 风控 / 登录过期 三者要分开，否则排障只能靠猜
-    const auth = isAuthError(err);
-    throw new AdapterError(auth ? "auth" : "flaky_ui", String(err.message).slice(0, 300), { cause: err });
+    throw archivesFailure(err);
   }
 
   const stat = archives.get(row.external_id);
@@ -253,6 +331,7 @@ export default {
     cover: { slots: BUILTIN_COVER_SLOTS.bilibili },
     publish: "cli", // biliup 是模拟官方客户端的 CLI，按契约归 cli 路线
     collect: "web", // 指标读创作中心接口，不是 biliup
+    list: "api", // 同一个接口，带 cookie 直接请求，不开浏览器
     draft: false, // biliup 没有草稿箱：要么发，要么不发
     requiresQualification: false,
     visibility: [], // 稿件先过审再公开，发布时不能选可见性
@@ -272,4 +351,5 @@ export default {
   publish,
   metersCollectPages: true,
   collect,
+  list,
 };

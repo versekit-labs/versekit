@@ -7,7 +7,7 @@
 // 剥掉的（工厂里为某个频道写死的）：播放列表名与简介、类目 28、defaultLanguage=en 与只发英文版、
 // containsSyntheticMedia=true、话题过滤与 #Shorts、filesOf()/episode/en/tiktok.json 目录约定、
 // ~/.config/assurelane 下的凭证文件。这些现在全是**平台稿参数**或来自 core 传入的文案与素材。
-// 新做的：网页授权（auth.mjs）、分块续传（工厂是整个文件读进内存）、ready / check / collect / dry-run、配额记账。
+// 新做的：网页授权（auth.mjs）、分块续传（工厂是整个文件读进内存）、ready / check / collect / list / dry-run、配额记账。
 //
 // 适配器不写库：只 open() 读行，返回结果或抛带码的 AdapterError；暂停账号、推事件、状态迁移归 core。
 //
@@ -24,6 +24,7 @@ import { closeSync, existsSync, openSync, readSync, readFileSync, statSync } fro
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { youtubeVisibilityOf } from "../../core/src/store.mjs";
@@ -563,6 +564,169 @@ async function collect({ publishId } = {}) {
   return { source: "api", status: metrics.play == null ? "partial" : "ok", metrics };
 }
 
+// ------------------------------------------------------------------ 作品列表
+
+const LIST_PAGE_SIZE = 50;
+const DAY_MS = 24 * 3600e3;
+// core 只给 since：日常轻翻往回看 7 天，深翻和首屏看 90 天。14 天以内按日常处理。
+const DAILY_SINCE_MS = 14 * DAY_MS;
+const HISTORY_MS = 90 * DAY_MS;
+const HISTORY_POSTS = 300;
+
+/**
+ * 列表用的单次请求：不走 requestJson 的退避重试，一次请求对应账本里的一次扣账，
+ * HTTP 412 / 429 直接按风控上报。
+ */
+async function listRequest(path, query, { token, clientId, signal }) {
+  const url = new URL(`${apiBase()}/youtube/v3${path}`);
+  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+  const timeout = AbortSignal.timeout(30_000);
+  const res = await proxiedFetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  quota.spend(clientId, "list"); // 被拒的请求也占 YouTube 配额
+  const body = await readJson(res);
+  if ([412, 429].includes(res.status)) {
+    const err = new AdapterError("platform_reject", `YouTube 要求停止请求（HTTP ${res.status}）：已停止采集，账号暂停三天`);
+    err.platformCode = "youtube_risk_control";
+    err.httpStatus = res.status;
+    throw err;
+  }
+  if (!res.ok) throw classifyError(res.status, body);
+  return body;
+}
+
+/** ISO 8601 时长（PT1H2M3S、P1DT2S）→ 秒；直播等给 P0D，按没有时长处理。 */
+function durationSeconds(iso) {
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(iso ?? "");
+  if (!m) return null;
+  const [d, h, min, s] = m.slice(1).map((v) => Number(v ?? 0));
+  return d * 86400 + h * 3600 + min * 60 + s || null;
+}
+
+function statisticsMetrics(stats = {}) {
+  const metrics = {};
+  // favoriteCount 已废弃、恒为 0，不当收藏数写进历史作品。
+  for (const [key, field] of [["play", "viewCount"], ["like", "likeCount"], ["comment", "commentCount"]]) {
+    if (stats[field] != null && Number.isFinite(Number(stats[field]))) metrics[key] = Number(stats[field]);
+  }
+  return metrics;
+}
+
+function postFrom(video) {
+  const { snippet = {}, contentDetails = {} } = video;
+  const t = snippet.thumbnails ?? {};
+  const publishedAt = Date.parse(snippet.publishedAt);
+  return {
+    externalId: video.id,
+    url: `https://www.youtube.com/watch?v=${video.id}`,
+    title: snippet.title ?? null,
+    publishedAt: Number.isFinite(publishedAt) ? publishedAt : null,
+    durationS: durationSeconds(contentDetails.duration),
+    coverUrl: (t.maxres ?? t.standard ?? t.high ?? t.medium ?? t.default)?.url ?? null,
+    metrics: statisticsMetrics(video.statistics),
+    source: "api",
+    pinned: false,
+  };
+}
+
+async function videosByIds(ids, request) {
+  if (!ids.length) return [];
+  const data = await request("/videos", { part: "snippet,contentDetails,statistics", id: ids.join(",") });
+  const found = new Map((data.items ?? []).map((v) => [v.id, v]));
+  return ids.filter((id) => found.has(id)).map((id) => postFrom(found.get(id)));
+}
+
+const knownVideoIds = (accountId, now) =>
+  open()
+    .prepare("SELECT external_id FROM post WHERE account_id = ? AND gone_at IS NULL AND published_at >= ? ORDER BY published_at DESC LIMIT ?")
+    .all(accountId, now - HISTORY_MS, HISTORY_POSTS)
+    .map((r) => r.external_id);
+
+/**
+ * 账号的上传列表。深翻与首屏：channels.list → uploads 播放列表逐页，每页的 id 用 videos.list 批量取详情。
+ * 日常：播放列表只拉第 1 页找新作品，其余已知作品按 id 每 50 个批量取。
+ * 一「页」= 账本里一次扣账：一页播放列表连同它的详情，或一批已知 id。
+ */
+async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, beforePage, onPage, signal } = {}) {
+  const credentialRef = credentialRefOf(accountId);
+  const { clientKey: clientId, source } = credentialStatus();
+  const builtin = source === "builtin";
+  const posts = [];
+  let pages = 0;
+  let stopReason = null;
+
+  const assertQuota = () => {
+    const until = quota.pausedUntil(clientId);
+    if (!until) return;
+    const err = new AdapterError("quota", `YouTube 今天的接口配额用完了，${quota.ptLabel(until)}重置后再采集`);
+    err.retryAt = until;
+    throw err;
+  };
+  assertQuota();
+  const { token, record } = await ensureAccessToken(credentialRef, { signal });
+  if (!hasReadScope(record)) throw new AdapterError("auth", MISSING_READ_SCOPE_HINT);
+
+  const request = async (path, query) => {
+    try {
+      return await listRequest(path, query, { token, clientId, signal });
+    } catch (err) {
+      if (signal?.aborted) throw new AdapterError("timeout", "YouTube 作品列表采集已到时限", { cause: err });
+      throw withPause(err, { clientId, accountId, builtin });
+    }
+  };
+
+  /** 取一页：先看时限和让路，再扣账，最后才请求。返回 false = 本次到此为止。 */
+  const turn = async (fetchPosts) => {
+    if (signal?.aborted || Date.now() >= deadline) stopReason = "deadline";
+    else if (pages && shouldYield?.()) stopReason = "yield";
+    else if (pages >= pageBudget) stopReason = "budget";
+    if (stopReason) return false;
+    assertQuota();
+    if (beforePage && !(await beforePage())) {
+      stopReason = "budget";
+      return false;
+    }
+    const found = await fetchPosts();
+    pages++;
+    posts.push(...found);
+    onPage?.(found);
+    return true;
+  };
+
+  const now = Date.now();
+  const daily = Number.isFinite(since) && now - since < DAILY_SINCE_MS;
+  const known = daily ? knownVideoIds(accountId, now) : [];
+  let uploads = null;
+  let pageToken = null;
+  let covered = false; // 播放列表翻到了 since 或到底了
+  do {
+    const more = await turn(async () => {
+      if (!uploads) {
+        const channel = await request("/channels", { part: "contentDetails", mine: "true" });
+        uploads = channel.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+        if (!uploads) throw new AdapterError("platform_reject", "这个 Google 账号下读不到 YouTube 频道的上传列表：到 YouTube 确认频道还在");
+      }
+      const data = await request("/playlistItems", { part: "contentDetails", playlistId: uploads, maxResults: String(LIST_PAGE_SIZE), ...(pageToken ? { pageToken } : {}) });
+      pageToken = data.nextPageToken ?? null;
+      return videosByIds((data.items ?? []).map((i) => i.contentDetails?.videoId).filter(Boolean), request);
+    });
+    if (!more) break;
+    covered = !pageToken || listSinceReached(posts, since);
+  } while (!covered && !daily);
+
+  if (daily && !stopReason) {
+    const seen = new Set(posts.map((p) => p.externalId));
+    const rest = known.filter((id) => !seen.has(id));
+    for (let i = 0; i < rest.length; i += LIST_PAGE_SIZE) {
+      if (!(await turn(() => videosByIds(rest.slice(i, i + LIST_PAGE_SIZE), request)))) break;
+    }
+  }
+
+  const complete = covered && !stopReason;
+  const times = posts.map((p) => p.publishedAt).filter(Number.isFinite);
+  // 日常第 1 页没翻到 since（一周内上传超过一页）：这一轮不算完整。
+  return { posts, pages, complete, oldestSeenAt: times.length ? Math.min(...times) : null, stopReason: stopReason ?? (complete ? "since" : "budget") };
+}
+
 // ------------------------------------------------------------------ 导出
 
 export default {
@@ -571,6 +735,7 @@ export default {
     cover: { slots: BUILTIN_COVER_SLOTS.youtube },
     publish: "api",
     collect: "api",
+    list: "api",
     draft: false, // 没有「存草稿箱」：要么按平台稿的可见性发，要么私享 + publishAt
     visibility: ["public", "friends", "private"], // friends = 不公开列出（unlisted）
     // 接入仍需自建 Google 项目。2026-11-02 起，YouTube 取消了未审核项目强制私享的规则。
@@ -595,6 +760,7 @@ export default {
   check,
   publish,
   collect,
+  list,
   connect,
   /** 退出登录 / 换号：删掉这个账号的授权令牌文件。 */
   logout: ({ credentialRef = null }) => ({ removed: clearTokens(credentialRef) }),
