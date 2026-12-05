@@ -18,6 +18,8 @@ export const VALUE_FLAGS = new Set([
   "--body", "--tags",
   // --data 只由 relay serve 用作中转目录；制作机命令接受它但使用完整版自己的数据目录。
   "--token", "--data", "--role",
+  // 作品数据短表（ACC-data-06b）。
+  "--by", "--sort", "--top", "--bottom", "--days",
 ]);
 
 /** argv（不含 node 与脚本路径）→ { flags, pos }。带值参数缺值时记为 undefined，不吞掉下一个 --flag。 */

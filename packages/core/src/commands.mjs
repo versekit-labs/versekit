@@ -1004,6 +1004,18 @@ export const COMMANDS = [
     audit: "never",
   },
   {
+    name: "stats.feedback",
+    roles: ["maker"],
+    summary: "已发作品的数据短表：按期聚合，可按平台、语言、横竖屏展开和排序",
+    remote: false,
+    localOnly: true,
+    args: { by: "string?", sort: "string?", top: "number?", bottom: "number?", group: "string?", days: "number?", platform: "string?", detail: "boolean?", comments: "boolean?" },
+    http: { method: "GET", path: "/api/stats/feedback" },
+    cli: { usage: "hifabu stats feedback [--by platform|language|format] [--sort fans_delta|play|fav_rate|share_rate|exit_2s_rate] [--top N] [--bottom N] [--group <组>] [--days 90] [--platform <p>] [--detail] [--comments] [--json]" },
+    card: null,
+    audit: "never",
+  },
+  {
     name: "run.list",
     summary: "看任务队列与失败原因（--group 只看某个组）",
     remote: false,

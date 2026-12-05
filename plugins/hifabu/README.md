@@ -12,10 +12,13 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 安装后运行 `/reload-plugins` 或重开 Claude Code 会话。
 
+发出去之后，直接问「那期发了 3 天，比平时高还是低」「评论区都在问什么」就行，插件用 `feedback` 技能去取数据。
+
 ## 会运行和发送什么
 
 - `handoff` 运行随包附带的 `hifabu` 小程序。第一次交付时一起确认怎么找素材和交到哪个账号组。小程序保存约定、暂存素材并在本机预览。打开自动更新后，Claude Code 会自动更新插件。未开启时，Claude 会在交付完成后询问并在你同意后执行更新。
 - 用 hifabu.com 登录。插件只发送你选中的成片、封面和发布文案，优先直接交给发布机。关掉 Claude Code 后交付也会继续。电脑重启后，下次使用 Hifabu 会接着交。项目约定、账号组偏好和本机素材路径留在本地。
+- 你问到数据时，`feedback` 才从 hifabu.com 取这个账号的作品数据（指标、标题、评论文字），在插件数据目录缓存，1 小时内不重复取。退出 Hifabu 时删掉缓存。
 - 电脑上如果没有可用的 Node.js，Claude 会先问你，再从 nodejs.org 下载一次。
 
 ## 本机数据与卸载
@@ -40,7 +43,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 ### 源码与校验
 
-此版本对应源码标签 [hifabu--v0.3.22](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.22)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.23](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.23)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild

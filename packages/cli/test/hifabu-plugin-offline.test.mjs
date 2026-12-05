@@ -371,7 +371,10 @@ esac
     const installed = await run("install", "hifabu@hifabu");
     const details = await run("details", "hifabu@hifabu");
     const tokens = Number(details.match(/Always-on:\s+~?(\d+)\s+tok/)?.[1]);
-    assert.ok(tokens <= 60, details);
+    assert.ok(tokens <= 100, details);
+    for (const skill of ["handoff", "feedback"]) {
+      assert.ok(Number(details.match(new RegExp(`^\\s*${skill}\\s+~?(\\d+)`, "m"))?.[1]) <= 60, details);
+    }
     const selected = JSON.parse(await run("list", "--json")).find(({ id }) => id === "hifabu@hifabu");
     assert.equal(selected.version, version);
     assert.equal(selected.enabled, true);

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, type } from "node:os";
 import { join } from "node:path";
@@ -247,7 +247,7 @@ function validChallenge(challenge, origin, now) {
 export function createCloudHandlers({
   offline, openBrowser, log, credentialsDir, credentialName = "hifabu-machine.json",
   persistMachineToken = true, defaultRole = "executor", onPublisherLinked = () => {},
-  publisherInbox = false, onPublisherIdentityChange = () => {},
+  publisherInbox = false, onPublisherIdentityChange = () => {}, onSignOut = () => {},
 }) {
   const credentialFile = join(credentialsDir, credentialName);
   const makerStore = persistMachineToken ? null : makerCredentialStore(credentialFile);
@@ -298,6 +298,7 @@ export function createCloudHandlers({
     }
     credential = null;
     reachable = true;
+    onSignOut();
   }
 
   function scheduleRefresh(data, delay = Math.max(0, data.expiresAt - Date.now() - refreshAheadMs)) {
@@ -462,6 +463,30 @@ export function createCloudHandlers({
     };
   }
 
+  // 取作品数据用的是刷新凭据本身，账号服务每次都查设备表，所以不用先换机器令牌。
+  function statsAccess() {
+    let saved;
+    if (environmentToken === undefined) saved = currentCredential();
+    else if (secretPattern.test(environmentToken)) {
+      saved = { role: "maker", refreshToken: environmentToken, origin: publicOrigin(readEnv("HIFABU_ORIGIN") ?? defaultOrigin) };
+    } else throw error("cloud_environment_credential_invalid", "环境变量 HIFABU_DEVICE_TOKEN 中的刷新凭据格式无效。");
+    if (!saved) return null;
+    const { role, origin, refreshToken } = saved;
+    const current = () => environmentToken !== undefined || currentCredential()?.refreshToken === refreshToken;
+    return {
+      role, origin, current,
+      identity: createHash("sha256").update(`${origin}\n${refreshToken}`).digest("hex"),
+      async query(args) {
+        try {
+          return await request(origin, "stats.query", args, refreshToken);
+        } catch (err) {
+          if (err.code === "device_inactive" && current()) clearCredential(saved);
+          throw err;
+        }
+      },
+    };
+  }
+
   function schedulePoll(attempt) {
     pollTimer = setTimeout(() => void poll(attempt), Math.max(0, Math.min(pollIntervalMs, attempt.expiresAt - Date.now()))).unref();
   }
@@ -572,6 +597,7 @@ export function createCloudHandlers({
 
   return {
     relayConnection,
+    ...(makerStore && { statsAccess }),
     ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh }),
     ...(makerStore && { prepareEnvironmentCredential }),
     async "cloud.login"(args) {

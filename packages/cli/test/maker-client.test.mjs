@@ -76,7 +76,7 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
   assert.ok(modulePaths.includes("packages/cli/src/maker.mjs"));
   assert.ok(modulePaths.includes(registry));
   const cloudCommands = CLOUD_COMMANDS.filter(({ name }) =>
-    ["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self"].includes(name));
+    ["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self", "stats.query"].includes(name));
   const registrySource = readFileSync(join(root, registry), "utf8");
   const validation = registrySource.slice(registrySource.indexOf("const EMPTY_STRING_MEANS_VALUE =")).trimEnd();
   const projectedRegistry = [
@@ -894,6 +894,10 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   await relay.close();
   const queued = JSON.parse((await runMaker("work", "push", manifest)).stdout);
   assert.equal(queued.state, "pending");
+  const { work } = JSON.parse(readFileSync(manifest, "utf8"));
+  const remembered = JSON.parse(readFileSync(join(dataDir, "deliveries.json"), "utf8"))[work.key];
+  assert.deepEqual([remembered.projectId, remembered.episode, remembered.title],
+    [work.key.split("/")[0], work.key.slice(work.key.indexOf("/") + 1), work.title], "ACC-data-06b: delivered episodes stay recorded");
   const jobFile = join(dataDir, "queue", queued.id + ".json");
   assert.equal(statSync(jobFile).mode & 0o777, 0o600);
   await eventually(() => JSON.parse(readFileSync(jobFile, "utf8")).job.errorCode === "unreachable");

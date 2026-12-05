@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { CLOUD_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { buildRoutes } from "../../core/src/routes.mjs";
 
@@ -39,13 +40,16 @@ export function cloudRoute(name, params = {}) {
 
 export async function callCloud(origin, name, args = {}, headers = {}) {
   const { path, method, fields } = cloudRoute(name, parseArgs(cloudCommands.get(name), args));
+  // 作品数据的请求体和回复都大：请求体压缩，超时放宽。回复的解压由 fetch 完成。
+  const stats = name.startsWith("stats.");
   let response;
   let data;
   try {
-    const body = method === "POST" && Object.keys(fields).length ? JSON.stringify(fields) : undefined;
+    const json = method === "POST" && Object.keys(fields).length ? JSON.stringify(fields) : undefined;
+    const body = json && stats ? gzipSync(json) : json;
     response = await fetch(new URL(path, origin), {
-      method, redirect: "error", signal: AbortSignal.timeout(10_000), body,
-      headers: { Origin: origin, ...headers, ...(body && { "Content-Type": "application/json" }) },
+      method, redirect: "error", signal: AbortSignal.timeout(stats ? 30_000 : 10_000), body,
+      headers: { Origin: origin, ...headers, ...(body && { "Content-Type": "application/json" }), ...(body && stats && { "Content-Encoding": "gzip" }) },
     });
     data = await response.json();
   } catch {
@@ -54,6 +58,7 @@ export async function callCloud(origin, name, args = {}, headers = {}) {
   if (!response.ok) {
     throw Object.assign(new Error(data?.message ?? "Hifabu 账号服务暂时无法处理请求，请重试。"), {
       code: data?.error_code ?? "cloud_unavailable", status: response.status,
+      ...(data?.retryAfter && { retryAfter: data.retryAfter }),
     });
   }
   return data;

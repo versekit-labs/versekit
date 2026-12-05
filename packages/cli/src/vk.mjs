@@ -19,6 +19,7 @@ import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../co
 import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { offlineError, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
@@ -2386,6 +2387,23 @@ async function cmdChannel() {
 
 async function cmdStats() {
   const sub = pos[1];
+  if (sub === "feedback") {
+    const command = findCommand("stats.feedback");
+    if (pos.length > 2) throw new Error(command.cli.usage);
+    const args = {};
+    for (const [name, type] of Object.entries(command.args)) {
+      const flag = `--${name}`;
+      if (!Object.hasOwn(flags, flag)) continue;
+      if (type === "boolean?") args[name] = true;
+      else if (val(flag) === undefined) throw new Error(command.cli.usage);
+      else args[name] = type === "number?" ? Number(val(flag)) : val(flag);
+    }
+    const data = await send("stats.feedback", args);
+    // 默认给短表，--json 才给完整记录。
+    if (has("--json")) process.stdout.write(JSON.stringify(data, null, 2) + "\n");
+    else console.log(formatFeedback(data).join("\n"));
+    return data;
+  }
   if (sub === "posts") {
     const days = val("--days") ? Number(val("--days")) : undefined;
     if (Object.hasOwn(flags, "--days") && (!Number.isSafeInteger(days) || days <= 0)) throw new Error("天数必须是大于零的整数");
@@ -2411,7 +2429,7 @@ async function cmdStats() {
     } else out(data);
     return data;
   }
-  if (sub !== "works") throw new Error("用法：hifabu stats works|series|posts …");
+  if (sub !== "works") throw new Error("用法：hifabu stats works|series|posts|feedback …");
   const data = await send("stats.works", {
     range: val("--range") ?? "all",
     ...(val("--publish") ? { publishId: val("--publish") } : {}),
@@ -2542,6 +2560,7 @@ function usage() {
       `  ${findCommand("collect.status").cli.usage}`,
       "  hifabu stats works [--range 7d] [--group <组>] | series <publishId>",
       `  ${findCommand("stats.posts").cli.usage}`,
+      `  ${findCommand("stats.feedback").cli.usage}`,
       "  hifabu publish list [--state failed] [--platform tiktok]",
       "  hifabu schedule list [--group <g>] [--from <日期>] [--to <日期>] | move <workId> --at <时间> [--force] | cancel <workId>",
       "  hifabu platforms | runs [--state failed] [--group <组>] | events [--since <ms>]",
