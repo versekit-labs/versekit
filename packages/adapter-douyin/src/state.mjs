@@ -1,4 +1,4 @@
-// 抖音适配器的本机记账：账号风控暂停时间，以及每条平台稿的发布点击时间。
+// 抖音适配器的本机记账：每条平台稿的发布点击时间。
 //
 // 记账文件放在本机凭证目录（douyin/_state.json，权限 600），经 core 的 paths() 拼路径，
 // 适配器不碰数据库（和 YouTube 的配额记账同一套做法）。「一天」按本机时区的自然日，
@@ -66,30 +66,3 @@ export const nextLocalMidnight = (t = Date.now()) => {
   const d = new Date(t);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
 };
-
-const entry = (data, accountId) => data.accounts[accountId] ?? {};
-
-/** 风控暂停：到哪个时刻为止。 */
-export function pauseUntil(accountId, until) {
-  const data = readAll();
-  data.accounts[accountId] = { ...entry(data, accountId), paused_until: until };
-  writeAll(data);
-  return until;
-}
-
-export function pausedUntil(accountId, now = Date.now()) {
-  const until = entry(readAll(), accountId).paused_until;
-  return until && until > now ? until : null;
-}
-
-/** 暂停到期的账号：返回 id 并清掉记录，core 据此把账号放开。 */
-export function lapsedPauses(now = Date.now()) {
-  const data = readAll();
-  const ids = Object.entries(data.accounts)
-    .filter(([, e]) => e.paused_until && e.paused_until <= now)
-    .map(([id]) => id);
-  if (!ids.length) return [];
-  for (const id of ids) data.accounts[id] = { ...data.accounts[id], paused_until: null };
-  writeAll(data);
-  return ids;
-}

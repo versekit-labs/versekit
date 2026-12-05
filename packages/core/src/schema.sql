@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS account (
   group_id       TEXT REFERENCES account_group(id),  -- null = 未分组，行为与引入账号组之前一致
   removed_at     INTEGER,                            -- 非空 = 已从组的槽位移除；行保留，历史发布仍可追溯
   platform_name  TEXT,                               -- 平台授权返回的昵称，与人起的账号名独立
+  paused_until   INTEGER,
+  pause_reason   TEXT,
   UNIQUE (platform, handle)
 );
 -- 一个组里每个平台只有一个槽位；未分组与已移除的账号不占槽位。
@@ -37,6 +39,15 @@ CREATE TABLE IF NOT EXISTS account (
 DROP INDEX IF EXISTS idx_account_group_platform;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_account_group_platform
   ON account(group_id, platform) WHERE group_id IS NOT NULL AND removed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_account_paused_until ON account(paused_until) WHERE paused_until IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS collect_budget (
+  account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  day        TEXT NOT NULL,
+  sessions   INTEGER NOT NULL DEFAULT 0 CHECK (sessions >= 0),
+  pages      INTEGER NOT NULL DEFAULT 0 CHECK (pages >= 0),
+  PRIMARY KEY (account_id, day)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS work (
   id         TEXT PRIMARY KEY,

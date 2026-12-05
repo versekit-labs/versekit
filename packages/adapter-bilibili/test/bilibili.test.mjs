@@ -15,7 +15,8 @@ const core = await import("../../core/src/index.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
 const { buildHandlers } = await import("../../core/src/adapters.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
-const { showWork } = await import("../../core/src/store.mjs");
+const { collectBudgetDay, showWork } = await import("../../core/src/store.mjs");
+const { createRunner, queueCollect } = await import("../../core/src/runner.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 
 const db = () => core.open();
@@ -73,7 +74,7 @@ before(() => {
 });
 
 beforeEach(() => {
-  db().exec("DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account; DELETE FROM run; DELETE FROM event;");
+  db().exec("DELETE FROM collect_budget; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account; DELETE FROM run; DELETE FROM event;");
   process.env.STYLE = "ok";
 });
 
@@ -269,6 +270,55 @@ test("collect 遇到登录失效抛 auth，不自己发事件", async () => {
   }
   assert.equal(db().prepare("SELECT COUNT(*) n FROM event").get().n, 0);
 });
+
+test("ACC-data-00 B 站每次翻页先扣账，耗尽不再发请求，任务顺延", async (t) => {
+  const { accountId, publishId } = seed({ state: "published" });
+  db().prepare("UPDATE publish SET external_id='BV_missing' WHERE id=?").run(publishId);
+  const at = Date.UTC(2026, 11, 5, 8);
+  db().prepare("INSERT INTO collect_budget VALUES (?, ?, 0, 28)").run(accountId, collectBudgetDay("bilibili", at));
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    calls.push(new URL(url).searchParams.get("pn"));
+    const page = db().prepare("SELECT pages FROM collect_budget WHERE account_id=?").get(accountId).pages;
+    assert.equal(page, 28 + calls.length, "请求前已经扣页");
+    const archives = Array.from({ length: 50 }, (_, i) => ({ Archive: { bvid: `BV${i}` }, stat: {} }));
+    return Response.json({ code: 0, data: { arc_audits: archives } });
+  });
+  const id = queueCollect(publishId, accountId);
+  const runner = createRunner({ now: () => at, handlers: buildHandlers([validateAdapter(adapter)]) });
+  assert.equal(await runner.tick(), 1);
+  assert.deepEqual(calls, ["1", "2"]);
+  const run = db().prepare("SELECT state, attempts, run_after, last_error FROM run WHERE id=?").get(id);
+  assert.equal(run.state, "queued");
+  assert.equal(run.attempts, 0);
+  assert.equal(run.run_after, Date.UTC(2026, 11, 6, 1));
+  assert.match(run.last_error, /翻页额度已用完/);
+});
+
+for (const [status, code] of [[200, -412], [200, -352], [412, 412], [429, 429]]) {
+  test(`ACC-data-00 B 站风控 ${status}/${code} 暂停三天，不翻下一页也不重试`, async (t) => {
+    const { accountId, publishId } = seed({ state: "published" });
+    db().prepare("UPDATE publish SET external_id='BV_missing' WHERE id=?").run(publishId);
+    const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+      status === 200 ? Response.json({ code }) : new Response("风控", { status }));
+    const id = queueCollect(publishId, accountId);
+    const runner = createRunner({ handlers: buildHandlers([validateAdapter(adapter)]) });
+    const startedAt = Date.now();
+    assert.equal(await runner.tick(), 1);
+    assert.equal(await runner.tick(), 0);
+    assert.equal(fetchMock.mock.callCount(), 1);
+    const run = db().prepare("SELECT state, attempts FROM run WHERE id=?").get(id);
+    assert.deepEqual({ ...run }, { state: "failed", attempts: 1 });
+    const account = db().prepare("SELECT paused_until, pause_reason, is_manual FROM account WHERE id=?").get(accountId);
+    assert.ok(account.paused_until >= startedAt + 3 * 864e5 && account.paused_until <= Date.now() + 3 * 864e5);
+    assert.equal(account.is_manual, 0);
+    assert.match(account.pause_reason, /风控/);
+    const event = db().prepare("SELECT payload_json FROM event WHERE type='collect.degraded' AND publish_id=?").get(publishId);
+    const payload = JSON.parse(event.payload_json);
+    assert.equal(payload.platform_error, String(code));
+    assert.equal(payload.error_code, "platform_reject");
+  });
+}
 
 test("同一账号里找不到稿件时，错误里带 external_id 便于排障", async () => {
   const { publishId } = seed();

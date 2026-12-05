@@ -11,6 +11,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-store-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
+const { DatabaseSync } = await import("node:sqlite");
 
 const db = () => core.open();
 
@@ -21,6 +22,33 @@ before(() => {
   groupId = store.addGroup({ name: "store 测试组" }).id;
   store.addAccount({ platform: "tiktok", handle: "@main", groupId });
   store.addAccount({ platform: "bilibili", handle: "@b", groupId });
+});
+
+test("ACC-arch-09 旧本机库只加暂停列和账本，已有账号数据保留", () => {
+  const home = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-old-account-"));
+  try {
+    const { db: file } = core.ensureDirs();
+    const old = new DatabaseSync(file);
+    old.exec(`
+      CREATE TABLE account (
+        id TEXT PRIMARY KEY, platform TEXT NOT NULL, handle TEXT NOT NULL, display_name TEXT,
+        credential_ref TEXT, state TEXT NOT NULL DEFAULT 'ok', is_manual INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER, last_ok_at INTEGER, created_at INTEGER NOT NULL, UNIQUE(platform, handle)
+      );
+      INSERT INTO account (id, platform, handle, is_manual, created_at) VALUES ('old','douyin','@old',1,10);
+    `);
+    old.close();
+    core.migrate();
+    const row = db().prepare("SELECT handle, is_manual, paused_until, pause_reason FROM account WHERE id='old'").get();
+    assert.deepEqual({ ...row }, { handle: "@old", is_manual: 1, paused_until: null, pause_reason: null });
+    db().prepare("INSERT INTO collect_budget (account_id,day) VALUES ('old','2026-12-05')").run();
+    core.migrate();
+    assert.deepEqual({ ...store.getCollectBudget("old", "2026-12-05") }, { sessions: 0, pages: 0 });
+  } finally {
+    core.close();
+    process.env.HIFABU_HOME = home;
+  }
 });
 
 test("creating a publish waits for confirmation; confirming queues it on the account's lane", () => {

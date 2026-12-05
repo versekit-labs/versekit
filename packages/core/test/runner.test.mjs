@@ -10,6 +10,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-runner-"));
 
 const core = await import("../src/index.mjs");
 const { createRunner, MAX_ATTEMPTS, BACKOFF_MS } = await import("../src/runner.mjs");
+const { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseAccount } = await import("../src/store.mjs");
 
 const db = () => core.open();
 let n = 0;
@@ -31,7 +32,7 @@ before(() => {
 });
 
 beforeEach(() => {
-  db().exec("DELETE FROM run");
+  db().exec("DELETE FROM run; DELETE FROM collect_budget; UPDATE account SET paused_until=NULL, pause_reason=NULL, is_manual=0");
 });
 
 test("a queued job runs once and ends done", async () => {
@@ -145,4 +146,140 @@ test("unknown kinds fail loudly instead of spinning", async () => {
 
 test("backoff schedule is monotonic", () => {
   for (let i = 1; i < BACKOFF_MS.length; i++) assert.ok(BACKOFF_MS[i] > BACKOFF_MS[i - 1]);
+});
+
+test("ACC-data-00 风控和出口变化挡住所有任务，分别恢复，不改手动模式", async () => {
+  let at = Date.UTC(2026, 11, 5, 4);
+  let held = ["a2"];
+  const account1 = "a1";
+  const account2 = "a2";
+  const kinds = ["publish", "collect", "list", "list_head", "check", "another"];
+  function queue(kind, accountId) {
+    const isPublish = kind === "publish" || kind === "collect";
+    core.enqueue({
+      kind,
+      targetType: isPublish ? "publish" : "account",
+      targetId: isPublish ? seedPublish(accountId) : accountId,
+    });
+  }
+  for (const kind of kinds) {
+    queue(kind, account1);
+    queue(kind, account2);
+  }
+  db().prepare("UPDATE account SET is_manual=1 WHERE id=?").run(account1);
+  const until = at + 1000;
+  pauseAccount(account1, { until, reason: "平台要求验证", source: "check" });
+  const calls = [];
+  const handler = async (run) => calls.push([run.lane, run.kind]);
+  const runner = createRunner({ now: () => at, heldLanes: () => held, handlers: Object.fromEntries(kinds.map((kind) => [kind, handler])) });
+  assert.equal(await runner.tick(), 0);
+  assert.deepEqual(calls, []);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM run WHERE state='queued' AND attempts=0").get().n, kinds.length * 2);
+  assert.deepEqual(getCollectBudget(account2, collectBudgetDay("bilibili", at)), { sessions: 0, pages: 0 });
+
+  at = until;
+  const state = () => db().prepare("SELECT paused_until, pause_reason, is_manual FROM account WHERE id=?").get(account1);
+  assert.equal(state().paused_until, until);
+  // 四种任务共享三次会话；发布和其他任务可领。
+  while (await runner.tick()) {}
+  assert.deepEqual(calls.map(([lane]) => lane), Array(5).fill(account1));
+  assert.deepEqual({ ...state() }, { paused_until: null, pause_reason: null, is_manual: 1 });
+  held = [];
+  while (await runner.tick()) {}
+  assert.deepEqual(calls.slice(5).map(([lane]) => lane), Array(5).fill(account2));
+});
+
+test("ACC-data-00 重试和租约过期各占一次会话，额度满后等到北京时间次日 09:00", async () => {
+  let at = Date.UTC(2026, 11, 5, 15, 59);
+  const id = core.enqueue({ kind: "list", targetType: "account", targetId: "a2" });
+  let calls = 0;
+  const options = {
+    now: () => at,
+    leaseMs: 100,
+    handlers: { list: async () => { calls++; throw new Error("临时断线"); } },
+  };
+  const runner = createRunner(options);
+  assert.equal(await runner.tick(), 1);
+  at += BACKOFF_MS[0] - 2000;
+  db().prepare("UPDATE run SET run_after=? WHERE id=?").run(at, id);
+  assert.equal(runner.claim().id, id, "第二次领取，进程随即中断");
+  at += 200;
+  const restarted = createRunner(options);
+  assert.equal(await restarted.tick(), 1);
+  assert.equal(calls, 2);
+  assert.deepEqual({ ...getCollectBudget("a2", "2026-12-05") }, { sessions: 3, pages: 0 });
+  const pending = core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
+  const getRun = db().prepare("SELECT state, attempts, run_after, last_error FROM run WHERE id=?");
+  const checkRunner = createRunner({ ...options, handlers: { check: async () => { calls++; } } });
+  assert.equal(await checkRunner.tick(), 0);
+  const deferral = getRun.get(pending);
+  const nextWindow = Date.UTC(2026, 11, 6, 1);
+  assert.equal(deferral.run_after, nextWindow);
+  assert.equal(deferral.attempts, 0);
+  assert.match(deferral.last_error, /采集额度已用完/);
+  at = nextWindow - 1;
+  assert.equal(await checkRunner.tick(), 0);
+  at++;
+  assert.equal(await checkRunner.tick(), 1);
+  assert.equal(getRun.get(pending).state, "done");
+  assert.deepEqual({ ...getCollectBudget("a2", "2026-12-06") }, { sessions: 1, pages: 0 });
+});
+
+test("ACC-data-00 小红书各次会话共用 12 页额度，满额后其他账号仍能领取", async () => {
+  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('xhs','xiaohongshu','@z',1)").run();
+  const at = Date.UTC(2026, 11, 5, 4);
+  db().prepare("INSERT INTO collect_budget VALUES ('xhs','2026-12-05',1,11)").run();
+  let pages = [];
+  const runner = createRunner({
+    now: () => at,
+    handlers: {
+      list: async (_run, { beforePage }) => { pages = [beforePage(), beforePage()]; },
+      check: async () => {},
+    },
+  });
+  core.enqueue({ kind: "list", targetType: "account", targetId: "xhs" });
+  assert.equal(await runner.tick(), 1);
+  assert.deepEqual(pages, [true, false]);
+  assert.deepEqual({ ...getCollectBudget("xhs", "2026-12-05") }, { sessions: 2, pages: 12 });
+  const held = core.enqueue({ kind: "check", targetType: "account", targetId: "xhs", priority: 1 });
+  const free = core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
+  assert.equal(await runner.tick(), 1);
+  const getRun = db().prepare("SELECT state, run_after FROM run WHERE id=?");
+  assert.equal(getRun.get(held).run_after, Date.UTC(2026, 11, 6, 1));
+  assert.equal(getRun.get(free).state, "done");
+});
+
+test("ACC-data-00 TikTok 和 YouTube 账本换日与顺延按本机日历", () => {
+  const at = new Date(2026, 11, 5, 23, 59).getTime();
+  const nextWindow = new Date(2026, 11, 6, 9).getTime();
+  for (const platform of ["tiktok", "tiktok-api", "youtube"]) {
+    assert.equal(collectBudgetDay(platform, at), "2026-12-05");
+    assert.equal(collectBudgetDay(platform, at + 60_000), "2026-12-06");
+    assert.equal(nextCollectBudgetWindow(platform, at), nextWindow);
+  }
+});
+
+test("ACC-data-00 列表任务上报风控后停三天并记录原始错误，不重试", async () => {
+  const at = Date.UTC(2026, 11, 5, 6);
+  const runId = core.enqueue({ kind: "list", targetType: "account", targetId: "a2", priority: 1 });
+  core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
+  const runner = createRunner({
+    now: () => at,
+    handlers: {
+      list: async () => { throw Object.assign(new Error("平台要求验证"), { platformCode: "bilibili_risk_control" }); },
+      check: async () => assert.fail("暂停中的账号不能领取登录检查"),
+    },
+  });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(await runner.tick(), 0);
+  const run = db().prepare("SELECT state, attempts FROM run WHERE id=?").get(runId);
+  assert.deepEqual({ ...run }, { state: "failed", attempts: 1 });
+  const until = at + 3 * 864e5;
+  assert.equal(db().prepare("SELECT paused_until FROM account WHERE id='a2'").get().paused_until, until);
+  const event = db().prepare("SELECT payload_json FROM event WHERE dedupe_key=?").get(`run:${runId}:failed`);
+  const payload = JSON.parse(event.payload_json);
+  assert.equal(payload.pausedUntil, until);
+  assert.equal(payload.error_code, "platform_reject");
+  assert.equal(payload.platform_error, "bilibili_risk_control");
+  assert.equal(payload.message, "平台要求验证");
 });
