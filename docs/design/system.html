@@ -30,6 +30,10 @@ tr.subrow td{padding-top:0}
 .subin .how b{font-size:14px;font-weight:600}
 .subin .how .alt{display:flex;gap:4px 16px;flex-wrap:wrap}
 .subin ol{margin:0;padding-left:18px;flex:1 1 320px;display:grid;gap:8px}
+.sample-review{display:grid;gap:8px;width:100%;min-width:0}
+.sample-review summary{min-height:32px;align-content:center;cursor:pointer}
+.sample-review pre{margin:0;max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.sample-review .acts{justify-self:start}
 .addrow input{width:100%;max-width:220px}
 .rn{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .rn input{max-width:200px}
@@ -102,6 +106,26 @@ function actCell(a) {
   if (!MACH.length) return '<span class="sub">先接一台发布机</span>';
   return `<span class="acts">${{ ok: a.via === 'api' ? B('login', k, '重新授权', 'link') : B('logout', k, '退出登录', 'link') + B('login', k, '重新登录', 'link'), expired: B('login', k, '重新登录'), failed: B('login', k, '再试一次'), off: B('login', k, '登录'), nocred: B('cred', k, '填应用凭证'), noauth: B('login', k, `Connect ${PF[k][1]}`) }[a.state]}</span>`;
 }
+const samplePurposes = {
+  bili: '要补 B 站的完播率和涨粉，需要最近一条作品的数据样本。',
+  dy: '要补抖音作品的播放和互动数据，需要一份数据样本。',
+  sph: '要补视频号作品的播放和互动数据，需要一份数据样本。',
+};
+function sampleRow(a) {
+  if (!samplePurposes[a.k] || !MACH.length || a.step || a.state === 'conflict') return '';
+  if (a.sample === 'sent') return sub(6, '<p role="status">已发送，谢谢。</p>');
+  if (a.sample === 'capturing') return sub(6, `<p role="status">正在取${PF[a.k][1]}样本…</p>`);
+  if (a.sample === 'review') {
+    const responses = [{ request: { method: 'GET', path: '/example', query: [['id', '<x>']] }, response: { id: '<x>', play: 180, ready: true } }];
+    return sub(6, `<div class="sample-review"><p role="status">取到 1 个接口响应、3 个字段。已去掉个人信息，保留字段名和指标数据。</p>
+      <details><summary>查看要发送的内容</summary><pre tabindex="0">${esc(JSON.stringify(responses, null, 2))}</pre></details>
+      <p class="sub">发送到 Hifabu 账号后台，保存 30 天。</p><span class="acts">${B('sample-delete', a.k, '不发', 'link')}${B('sample-send', a.k, '发送', 'btn pri')}</span>
+    </div>`, ' wait');
+  }
+  if (moved()) return sub(6, '<p>发布机出口位置变了，请先处理位置变化。</p>');
+  if (a.state !== 'ok') return sub(6, `<p>先去登录，再取样本。</p>${B('login', a.k, '去登录')}`);
+  return sub(6, `<p>${samplePurposes[a.k]} 大约 1 分钟，期间请让发布机自己操作。</p>${B('sample-capture', a.k, '取样本')}`);
+}
 function subRow(a) {
   const k = a.k, pf = PF[k][1]; const cancel = B('cancel', k, '取消', 'link');
   const alt = (...xs) => `<span class="alt">${xs.join('')}${cancel}</span>`;
@@ -136,7 +160,7 @@ function tabAccounts() {
   <div class="tblwrap"><table><thead><tr><th>账号组</th><th>账号</th><th>等你处理</th><th class="n"></th></tr></thead><tbody>${GROUPS.map((g) => { const n = g === GROUP ? todoCount() : (g.id === 'main' ? MAIN_TODO : 1); const ks = g === GROUP ? ACC.map((a) => a.k) : OTHER_PFS; return `<tr><td>${nameCell('g', g.id, g.name)}</td><td>${ks.length} 个 <span class="sub">· ${names(ks)}</span></td><td>${n ? `<span class="st wait">${n} 件</span>` : '<span class="st">没有</span>'}</td><td class="n"><span class="acts"><button class="link" data-rn="g:${g.id}">改名</button>${g === GROUP ? '<span class="sub">当前</span>' : `<a class="btn" href="system.html${g.q}" data-sw>切过去</a>`}</span></td></tr>`; }).join('')}
   ${groupAdd ? `<tr class="addrow"><td><input type="text" placeholder="新账号组的名字" aria-label="新账号组的名字" data-gname></td><td colspan="2" class="sub">建好后切过去，再接入这一套平台账号。飞书卡片标题会带上账号组的名字。</td><td class="n"><span class="acts"><button class="link" data-gx>取消</button><button class="btn" data-gok>建好</button></span></td></tr>` : `<tr><td colspan="4"><button class="link" data-gadd>新建账号组</button></td></tr>`}</tbody></table></div>
   <h2 class="sec">账号 · ${GROUP.name} · ${MACH.length ? `在发布机「${M0()}」上登录和发布` : '还没有发布机，现在登录不了、也发不了'}</h2>
-  <div class="tblwrap"><table><thead><tr><th>平台</th><th>账号</th><th>登录</th><th>今天还能发</th><th>说明</th><th class="n"></th></tr></thead><tbody>${ACC.map((a) => { const s = subRow(a); return `<tr${s ? ' class="has-sub"' : ''}><td>${pfn(a.k)}</td><td>${esc(a.name)}</td><td>${loginCell(a)}</td><td>${a.cap == null ? '<span class="sub">不限</span>' : a.state !== 'ok' || (moved() && a.via === 'web') ? '<span class="sub">现在发不了</span>' : `${a.left} 条 <span class="sub">每天最多 ${a.cap} 条</span>`}</td><td class="sub">${a.note}</td><td class="n">${actCell(a)}</td></tr>${s}`; }).join('')}${addRow()}</tbody></table></div>
+  <div class="tblwrap"><table><thead><tr><th>平台</th><th>账号</th><th>登录</th><th>今天还能发</th><th>说明</th><th class="n"></th></tr></thead><tbody>${ACC.map((a) => { const s = subRow(a) + sampleRow(a); return `<tr${s ? ' class="has-sub"' : ''}><td>${pfn(a.k)}</td><td>${esc(a.name)}</td><td>${loginCell(a)}</td><td>${a.cap == null ? '<span class="sub">不限</span>' : a.state !== 'ok' || (moved() && a.via === 'web') ? '<span class="sub">现在发不了</span>' : `${a.left} 条 <span class="sub">每天最多 ${a.cap} 条</span>`}</td><td class="sub">${a.note}</td><td class="n">${actCell(a)}</td></tr>${s}`; }).join('')}${addRow()}</tbody></table></div>
   <div class="cmd">平台的登录数据只存在你自己的发布机上，这个服务拿不到。手机上的通知和确认在飞书里，在「通知」里接：<button class="link" data-tab="notify">去接飞书</button></div>`;
 }
 
@@ -272,6 +296,12 @@ main.addEventListener('click', (e) => {
       const api = k === 'tk' || k === 'yt'; const a = A(k, name, 2, 2, api ? '走官方接口' : '', api ? 'api' : 'web', api ? 'noauth' : 'off'); ACC.push(a); startLogin(a);
     } else { const a = acct(ds.k); const pf = PF[a.k][1];
       if (ds.act === 'login') startLogin(a);
+      else if (ds.act === 'sample-capture') {
+        a.sample = 'capturing';
+        setTimeout(() => { a.sample = 'review'; draw(); }, 350);
+      }
+      else if (ds.act === 'sample-delete') a.sample = null;
+      else if (ds.act === 'sample-send') a.sample = 'sent';
       else if (ds.act === 'go' || ds.act === 'qr') a.step = 'qr';
       else if (ds.act === 'scan') { if (a.step === 'qr') a.step = 'scanned'; else { a.step = null; a.state = 'ok'; toast(`${pf}登录正常`); } }
       else if (ds.act === 'sms') a.step = 'sms1';

@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { createCloudHandlers } from "../../cli/src/cloud.mjs";
+import { openControlStore } from "../../cloud/src/control-store.mjs";
+import { tokenHash } from "../../cloud/src/google.mjs";
+import { createCloudServer } from "../../cloud/src/server.mjs";
+import { callCloud } from "../../cloud/src/transport.mjs";
+import { close as closeServer, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
+import { cardCallbackValue } from "../src/commands.mjs";
+import { DAILY_MS } from "../src/collect-plan.mjs";
+import { createDispatcher } from "../src/daemon.mjs";
+import { lineOf } from "../src/egress.mjs";
+import { AdapterError } from "../src/errors.mjs";
+import { createCoreHandlers } from "../src/handlers.mjs";
+import { close, migrate, open, paths } from "../src/index.mjs";
+import { executeAction } from "../src/notify.mjs";
+import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../src/samples.mjs";
+import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgress, setEgressBaselines } from "../src/store.mjs";
+
+const account = "fixture-account";
+const platform = "bilibili";
+const request = (json = { play: 12 }, url = "https://member.bilibili.com/x/stats") => ({
+  method: "GET", url, body: JSON.stringify(json),
+});
+let root;
+let time;
+let previousHome;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "vk-samples-"));
+  previousHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = root;
+  time = Date.now();
+  migrate();
+  open().prepare("INSERT INTO account (id, platform, handle, created_at, last_ok_at) VALUES (?, ?, ?, ?, ?)")
+    .run(account, platform, "PRIVATE_LOCAL_HANDLE", time, time);
+});
+
+afterEach(() => {
+  close();
+  rmSync(root, { recursive: true, force: true });
+  if (previousHome === undefined) delete process.env.HIFABU_HOME;
+  else process.env.HIFABU_HOME = previousHome;
+});
+
+const handlersFor = (sample, { access, timeoutMs, offline } = {}) => createCoreHandlers({
+  offline,
+  collectClock: { now: () => time },
+  samples: { access, timeoutMs },
+  adapters: [
+    { platform, adapter: { sample } },
+    { platform: "douyin", adapter: {} },
+    { platform: "xiaohongshu", adapter: { sample } },
+  ],
+});
+const capture = (handlers) => handlers["samples.capture"]({ account });
+const list = (handlers) => handlers["samples.list"]();
+const budget = () => ({ ...getCollectBudget(account, collectBudgetDay(platform, time)) });
+
+test("ACC-bi-12: capture filters domains and stores only the redacted platform response and request projection", async () => {
+  const privateText = "评论和标题不能上传";
+  const token = "0dd80a8957b631d4a62777e6e6d84e37";
+  const fixture = {
+    code: 0, state: "pubed", enum: "wait_review", date: "2026-12-06",
+    timestamp: "2026-12-06T09:01:02Z", numeric: "000394", badDate: "2026-02-30",
+    data: [{ metrics: { play: 12, avg: 0.25, active: true, missing: null }, nest: { uid: 98765 } }, false, null],
+    id: 1099, authorId: 123, OPEN_ID: "abc", mid: 1000, nickname: "Amy", avatarUrl: "tiny", phone: 12345,
+    mobile: "12345678901", token: "brief", opaqueValue: token, title: "ShortTitle", comment: privateText,
+  };
+  const expected = {
+    ...fixture, badDate: "<str:10>",
+    data: [{ ...fixture.data[0], nest: { uid: "<x>" } }, false, null],
+    id: "<x>", authorId: "<x>", OPEN_ID: "<x>", mid: "<x>", nickname: "<x>", avatarUrl: "<x>",
+    phone: "<x>", mobile: "<x>", token: "<x>", opaqueValue: "<str:32>", title: "<str:10>", comment: "<str:9>",
+  };
+  let uploads = 0;
+  const handlers = handlersFor(({ accountId, latestPost, page, hosts, limits, onResponse }) => {
+    assert.equal(accountId, account);
+    assert.equal(latestPost, true);
+    assert.equal(page, SAMPLE_REQUESTS.bilibili.page);
+    assert.deepEqual(hosts, ["member.bilibili.com", "api.bilibili.com"]);
+    assert.deepEqual(limits, { responses: 30, bytes: 2 * 1024 * 1024, timeoutMs: 90_000 });
+    for (const url of ["https://evil.test/", "https://member.bilibili.com.evil.test", "http://api.bilibili.com/", "https://api.bilibili.com:9999/"]) {
+      assert.equal(onResponse(request({ wrongHost: 1 }, url)), true);
+    }
+    onResponse({ ...request(fixture), body: "<html>" });
+    onResponse({
+      ...request(fixture, "https://PRIVATE_USER:PRIVATE_PASSWORD@api.bilibili.com/x/stats?csrf=private&filter=personal&csrf=again#PRIVATE_FRAGMENT"),
+      method: "post", headers: { Authorization: "PRIVATE_AUTH", Cookie: "PRIVATE_COOKIE" }, requestBody: "PRIVATE_BODY",
+    });
+  }, { access: () => ({ pushSample() { uploads++; } }) });
+
+  assert.deepEqual(list(handlers).platforms.map(({ platform }) => platform), ["bilibili"]);
+  const { sample } = await capture(handlers);
+  assert.deepEqual(sample.responses, [{
+    request: { method: "POST", domain: "api.bilibili.com", path: "/x/stats", query: [["csrf", "<x>"], ["filter", "<x>"], ["csrf", "<x>"]] },
+    response: expected,
+  }]);
+  assert.equal(sample.responseCount, 1);
+  assert.equal(sample.fieldCount, 27);
+  assert.deepEqual(budget(), { pages: 1, sessions: 0 });
+  close();
+  assert.deepEqual(list(handlersFor()).samples, [sample], "local review survives restart");
+  const stored = open().prepare("SELECT value FROM meta WHERE key = ?").get(`samples.local.${sample.id}`).value;
+  assert.doesNotMatch(stored, /PRIVATE_|private|personal|again|wrongHost|98765|ShortTitle|Amy|0dd80a|评论和标题/);
+  assert.equal(uploads, 0);
+
+  assert.deepEqual(handlers["samples.delete"]({ id: sample.id }), { id: sample.id, deleted: true });
+  assert.deepEqual(list(handlers).samples, []);
+  assert.equal(open().prepare("SELECT value FROM meta WHERE key = ?").get(`samples.local.${sample.id}`), undefined);
+  await assert.rejects(handlers["samples.send"]({ id: sample.id }), { code: "samples_not_found" });
+  assert.equal(uploads, 0);
+});
+
+test("ACC-bi-12: stop collecting at the response, total byte and time limits", async () => {
+  let capped = handlersFor(({ signal, onResponse }) => {
+    for (let i = 0; i < SAMPLE_LIMITS.responses - 1; i++) assert(onResponse(request({ i })));
+    assert.equal(onResponse(request({ last: true })), false);
+    assert(signal.aborted);
+    assert.equal(onResponse(request({ tooLate: true })), false);
+  });
+  assert.equal((await capture(capped)).sample.responseCount, 30);
+
+  capped = handlersFor(({ signal, onResponse }) => {
+    const big = request({ n: "a".repeat(Math.ceil(SAMPLE_LIMITS.bytes * 0.6)) });
+    assert(onResponse(big));
+    assert.equal(onResponse(big), false);
+    assert(signal.aborted, "raw bytes count before long strings shrink in redaction");
+  });
+  assert.equal((await capture(capped)).sample.responseCount, 1);
+
+  capped = handlersFor(({ signal, onResponse }) => {
+    const big = request({ ["a".repeat(SAMPLE_LIMITS.bytes - 50)]: true });
+    assert.equal(onResponse(big), false);
+    assert(signal.aborted, "the serialized upload also includes its envelope and request fields");
+  });
+  await assert.rejects(capture(capped), { code: "samples_too_large" });
+
+  let captureSignal;
+  let lateResponse;
+  capped = handlersFor(({ signal, onResponse }) => {
+    captureSignal = signal;
+    lateResponse = onResponse;
+    return new Promise(() => {});
+  }, { timeoutMs: 10 });
+  await assert.rejects(capture(capped), { code: "samples_timeout" });
+  assert(captureSignal.aborted);
+  assert.equal(lateResponse(request()), false);
+  assert.equal(list(capped).samples.length, 2);
+});
+
+test("ACC-bi-12: preflight rejects pauses, egress changes, depleted budgets and offline use", async () => {
+  let runs = 0;
+  const sample = () => { runs++; throw new Error("unexpected capture"); };
+  const handlers = handlersFor(sample);
+  pauseAccount(account, { until: time + 1_000, reason: "暂停", source: "fixture" });
+  await assert.rejects(capture(handlers), { code: "samples_account_paused" });
+  time += 1_001;
+
+  setEgressBaselines({ [account]: { country: "GB" } });
+  setEgress({ lines: [{ key: lineOf(platform), countryCode: "US" }] });
+  await assert.rejects(capture(handlers), { code: "samples_egress_changed" });
+  setEgress(null);
+  await assert.rejects(capture(handlersFor()), { code: "samples_unsupported" });
+  await assert.rejects(capture(handlersFor(sample, { offline: true })), { code: "offline_mode" });
+  assert.deepEqual(list(handlersFor(sample, { offline: true })).platforms, []);
+  assert.deepEqual(budget(), { pages: 0, sessions: 0 });
+
+  open().prepare("INSERT INTO collect_budget (account_id, day, pages, sessions) VALUES (?, ?, 30, 1)")
+    .run(account, collectBudgetDay(platform, time));
+  await assert.rejects(capture(handlers), { code: "samples_daily_limit" });
+  assert.equal(runs, 0);
+});
+
+test("ACC-bi-12: platform risk discards the partial capture, records the pause and leaves a safe event", async () => {
+  const handlers = handlersFor(({ onResponse }) => {
+    onResponse(request());
+    throw Object.assign(new AdapterError("platform_reject", "PRIVATE_PLATFORM_PAGE"), { httpStatus: 429 });
+  });
+  await assert.rejects(capture(handlers), { code: "samples_risk_control" });
+  assert.deepEqual(list(handlers).samples, []);
+  assert.equal(getAccount(account).paused_until, time + 3 * DAILY_MS);
+  assert.deepEqual(budget(), { pages: 1, sessions: 0 });
+  const { payload_json } = open().prepare("SELECT payload_json FROM event WHERE type='component.failed'").get();
+  const payload = JSON.parse(payload_json);
+  assert.equal(payload.component, "samples.capture");
+  assert.equal(payload.error_code, "samples_risk_control");
+  assert.match(payload.message, /暂停/);
+  assert.doesNotMatch(payload_json, /PRIVATE_PLATFORM_PAGE/);
+});
+
+test("ACC-bi-12: login expiry and empty responses leave no sample", async () => {
+  await assert.rejects(capture(handlersFor(() => {})), { code: "samples_empty" });
+  const handlers = handlersFor(() => { throw new AdapterError("auth", "PRIVATE_PLATFORM_PAGE"); });
+  await assert.rejects(capture(handlers), { code: "samples_login_required" });
+  assert.equal(getAccount(account).state, "expired");
+  assert.deepEqual(list(handlers).samples, []);
+});
+
+test("ACC-bi-12: only an approved send uploads, receipt failure can be retried and a concurrent discard is refused", async () => {
+  const calls = [];
+  let succeed;
+  const handlers = handlersFor(({ onResponse }) => onResponse(request()), {
+    access: () => ({ pushSample(payload) {
+      calls.push(payload);
+      if (calls.length === 1) return { id: "different" };
+      return new Promise((resolve) => { succeed = () => resolve({ id: payload.id, expiresAt: time + 30 * DAILY_MS }); });
+    } }),
+  });
+  const { sample } = await capture(handlers);
+  const send = () => handlers["samples.send"]({ id: sample.id });
+  assert.deepEqual(list(handlers).samples, [sample]);
+  assert.equal(calls.length, 0);
+  await assert.rejects(send(), { code: "samples_receipt_invalid" });
+  assert.deepEqual(list(handlers).samples, [sample]);
+
+  const sent = send();
+  assert.throws(() => handlers["samples.delete"]({ id: sample.id }), { code: "samples_send_busy" });
+  await assert.rejects(send(), { code: "samples_send_busy" });
+  succeed();
+  assert.equal((await sent).sentAt, time);
+  assert.deepEqual(calls, [
+    { id: sample.id, platform, capturedAt: time, responses: sample.responses },
+    { id: sample.id, platform, capturedAt: time, responses: sample.responses },
+  ]);
+  assert.equal((await send()).sentAt, time);
+  assert.equal(calls.length, 2);
+  assert.equal(list(handlers).samples[0].responses, undefined, "only the receipt remains");
+  time += DAILY_MS;
+  assert.deepEqual(list(handlers).samples, [], "the acknowledgement is visible for one day");
+});
+
+test("ACC-bi-12: HTTP and the paired owner's card callback use the same publisher handlers", async (t) => {
+  const upload = [];
+  const handlers = handlersFor(({ onResponse }) => onResponse(request()), {
+    access: () => ({ pushSample(payload) {
+      upload.push(payload);
+      return { id: payload.id, expiresAt: time + 30 * DAILY_MS };
+    } }),
+  });
+  const local = createServer(createDispatcher({ handlers }));
+  const origin = await listen(local);
+  t.after(() => closeServer(local));
+  const respond = async (path, method, body) => {
+    const res = await fetch(origin + path, { method, body: JSON.stringify(body) });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const { sample } = await respond("/api/samples/capture", "POST", { account });
+  assert.deepEqual((await respond("/api/samples")).samples, [sample]);
+  assert.equal((await respond(`/api/samples/${sample.id}`, "DELETE")).deleted, true);
+
+  const click = (cmd, args, operator = "owner") => executeAction({
+    action: cardCallbackValue(cmd, args, { now: time, ttlMs: DAILY_MS }),
+    binding: { external_user_id: "owner" }, operator, handlers, now: time,
+  });
+  assert.equal((await click("samples.capture", { account }, "stranger")).code, "operator");
+  const captured = await click("samples.capture", { account });
+  assert.equal(captured.ok, true);
+  const id = captured.result.sample.id;
+  assert.equal((await click("samples.list", {})).result.samples[0].id, id);
+  assert.equal(upload.length, 0);
+  assert.equal((await click("samples.send", { id })).result.id, id);
+  assert.equal(upload.length, 1);
+  const discarded = (await click("samples.capture", { account })).result.sample.id;
+  assert.equal((await click("samples.delete", { id: discarded })).result.deleted, true);
+});
+
+test("ACC-bi-12: publisher cloud transport uses the refresh credential and the merged upload API", async (t) => {
+  const google = await fakeGoogle();
+  t.after(() => closeServer(google.server));
+  const listener = createServer();
+  const origin = await listen(listener);
+  t.after(() => closeServer(listener));
+  const signingKeyFile = join(root, "test-key.pem");
+  writeFileSync(signingKeyFile, generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 });
+  const cloud = createCloudServer({ origin, dataDir: root, google: google.config, signingKeyFile });
+  t.after(() => cloud.emit("close"));
+  const requests = [];
+  listener.on("request", (req, res) => {
+    requests.push(req.url);
+    cloud.emit("request", req, res);
+  });
+  const controls = openControlStore(join(root, "control.db"));
+  t.after(() => controls.close());
+  const { user } = controls.signIn({ provider: "google", subject: "fixture-owner", email: "owner@example.test" });
+  const refreshToken = randomBytes(32).toString("base64url");
+  controls.addMachine(user.id, { name: "fixture-publisher", role: "executor", refreshTokenHash: tokenHash(refreshToken) });
+  const credential = await callCloud(origin, "device.refresh", {}, { Authorization: `Bearer ${refreshToken}` });
+  const credentialsDir = paths().credentials;
+  const saveCredential = (origin) => {
+    writeFileSync(join(credentialsDir, "hifabu-machine.json"), JSON.stringify({ ...credential, refreshToken, origin }), { mode: 0o600 });
+    return createCloudHandlers({ credentialsDir, offline: true, publisherInbox: true, log() {} }).publisherStatsAccess;
+  };
+  const handlers = handlersFor(({ onResponse }) => onResponse(request()), { access: saveCredential(origin) });
+  const { sample } = await capture(handlers);
+  assert.deepEqual(requests, ["/api/devices/refresh"]);
+  const wrongOrigin = handlersFor(() => {}, { access: saveCredential("https://example.test") });
+  await assert.rejects(wrongOrigin["samples.send"]({ id: sample.id }), { code: "samples_destination_invalid" });
+  const validOrigin = handlersFor(() => {}, { access: saveCredential(origin) });
+  const receipt = await validOrigin["samples.send"]({ id: sample.id });
+  assert(receipt.expiresAt > time);
+  assert.deepEqual(requests, ["/api/devices/refresh", "/api/samples/push"]);
+});

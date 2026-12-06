@@ -496,6 +496,13 @@ export function createCloudHandlers({
       current,
       identity: createHash("sha256").update(`${origin}\n${refreshToken}`).digest("hex"),
       push: (args) => request(origin, "stats.push", args, refreshToken),
+      pushSample(args) {
+        if (origin !== defaultOrigin && !isLoopback(new URL(origin))) {
+          throw error("samples_destination_invalid", "数据样本只能发送到 Hifabu 账号后台。");
+        }
+        if (!current()) throw error("cloud_connection_changed", "Hifabu 登录已变更，请重新确认后发送。");
+        return request(origin, "samples.push", args, refreshToken);
+      },
       refresh: () => current() && refresh(),
     };
   }

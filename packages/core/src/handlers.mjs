@@ -6,6 +6,7 @@
 // minutes for an upload is a timeout, not a feature.
 
 import { buildFeedback, feedbackOptions } from "./stats-feedback.mjs";
+import { createSampleHandlers } from "./samples.mjs";
 import { chmodSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
@@ -345,7 +346,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
 /**
  * `updater.apply({ now })` 由 CLI 那一层给（更新要动服务和程序目录）。
  */
-export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, offline = false, collectClock = {} } = {}) {
+export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, offline = false, collectClock = {}, samples = {} } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const listPlatforms = Object.fromEntries(adapters.filter((a) => ["api", "web"].includes(a.list)).map((a) => [a.platform, a.list]));
   const collectNow = collectClock.now ?? Date.now;
@@ -2023,6 +2024,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const message = skipped.map((account) => account.message).join("；");
       return { queued: targets.length, targets, ...(skipped.length ? { skipped, message } : {}) };
     },
+
+    ...createSampleHandlers({ ...samples, byPlatform, offline, now: collectNow, log }),
 
     "collect.status": ({ group = null } = {}) => {
       const scope = overview.resolveScope(group);
