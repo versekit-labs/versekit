@@ -3,13 +3,13 @@ import { listSinceReached } from "../../core/src/contract.mjs";
 import { openAccount } from "./index.mjs";
 
 const RESPONSE_TIMEOUT = 45e3;
-const RISK_TEXT = new RegExp([
+export const RISK_TEXT = new RegExp([
   "安全验证|当前访问存在风险|请完成验证",
   "(?:访问|操作|请求)(?:太|过于)?频繁",
   "^滑块$|(?:拖动|滑动).{0,8}滑块|滑块(?:验证|校验)",
   "security verification|verify (?:that )?you are human|verify to continue|too many requests|\\bcaptcha\\b",
 ].join("|"), "i");
-const CODE_PROMPT = /^验证码$|(?:输入|填写|图形|人机)验证码|验证码(?:验证|校验)/;
+export const CODE_PROMPT = /^验证码$|(?:输入|填写|图形|人机)验证码|验证码(?:验证|校验)/;
 
 function listPageState(riskText, codePrompt) {
   if (/\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:\/|$)/i.test(location.pathname)) return "risk";

@@ -850,6 +850,10 @@ async function newTab(instance, { background }) {
     accountId: instance.accountId,
     port: instance.port,
     send,
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
 
     /**
      * 页面内求值。函数会被序列化后调用；字符串在没有参数时按表达式求值，

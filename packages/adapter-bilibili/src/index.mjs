@@ -17,6 +17,7 @@ import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary } from "../../core/src/components.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
+import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { login, loginStatus, clearCredentials } from "./login.mjs";
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
@@ -184,6 +185,35 @@ async function fetchCollectJson(url, cookies, signal) {
   if ([-412, -352].includes(Number(json.code))) throw archivesRiskError(json.code);
   if (json.code !== 0) throw new Error(`bilibili ${new URL(url).pathname}: ${json.code} ${json.message}`);
   return json.data;
+}
+
+/** The creator center controls the detail URL. Use the first data link in page order. */
+function latestArchiveDataLink() {
+  const bv = /(?:^|[^\w])BV[0-9A-Za-z]{10}(?=$|[^\w])/i;
+  for (const link of document.querySelectorAll("a[href]")) {
+    const url = URL.parse(link.href);
+    if (!url || url.origin !== location.origin || url.href === location.href ||
+        !url.pathname.startsWith("/platform/data-up/")) continue;
+    const query = [url.searchParams, new URLSearchParams(url.hash.split("?")[1])];
+    if (query.some((params) => [...params].some(([key, value]) => /^bvid$/i.test(key) && bv.test(value))) ||
+        bv.test(url.pathname) || bv.test(url.hash.split("?")[0])) return url.href;
+  }
+  return null;
+}
+
+export function createBilibiliSample(options) {
+  return createBrowserSample({
+    platform: "bilibili",
+    label: "B 站",
+    loginDetail: "B 站登录过期，请重新扫码",
+    loginHosts: ["passport.bilibili.com"],
+    findDetail: latestArchiveDataLink,
+    checkJson(json) {
+      const code = Number(json?.code);
+      if ([-412, -352].includes(code)) throw archivesRiskError(code);
+      if (code === -101) throw new AdapterError("auth", "B 站登录过期，请重新扫码");
+    },
+  }, options);
 }
 
 async function fetchArchivePage(cookies, pn, { status, signal } = {}) {
@@ -378,4 +408,5 @@ export default {
   metersCollectPages: true,
   collect,
   list,
+  sample: createBilibiliSample(),
 };

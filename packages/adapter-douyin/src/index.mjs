@@ -18,6 +18,7 @@ import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { getAccount, getPublish } from "../../core/src/store.mjs";
 import * as realDriver from "../../driver-browser/src/index.mjs";
+import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import * as page from "./page.mjs";
 import { COVER_EXTENSIONS, MAX_TOPICS, VIDEO_EXTENSIONS, compact, planDraft, requireMedia, squash } from "./plan.mjs";
 import * as ledger from "./state.mjs";
@@ -576,6 +577,13 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     loginStatus,
     publish,
     verifyPublish,
+    sample: createBrowserSample({
+      platform: PLATFORM,
+      label: "抖音",
+      loginDetail: LOGIN_DETAIL,
+      loginNotice: "手机号登录|扫码登录|scan to log in",
+      riskError: () => riskError("需要验证", "作品管理页"),
+    }, { open: driver.openAccount }),
   };
 }
 

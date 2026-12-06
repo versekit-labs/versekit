@@ -20,6 +20,7 @@ import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath } from "../../driver-browser/src/index.mjs";
+import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { planDraft } from "./copy.mjs";
 import { fillDraft, CREATE } from "./form.mjs";
 import { probeLogin, startQrLogin, qrLoginStatus, EXPIRED_DETAIL } from "./login.mjs";
@@ -174,6 +175,7 @@ export default {
   check,
   preflight,
   publish,
+  sample: createBrowserSample({ platform: "shipinhao", label: "视频号", loginDetail: EXPIRED_DETAIL }),
   /** 网页扫码（ACC-v3-login-01 的做法）：vk 的 account.login.qr / login.status 委托到这两个。 */
   loginQr: startQrLogin,
   loginStatus: qrLoginStatus,
