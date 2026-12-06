@@ -254,6 +254,12 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     pageAttempts++;
     return true;
   };
+  const beforeFollowers = async () => {
+    const day = store.collectBudgetDay(account.platform, capturedAt);
+    if (pageAttempts >= pageBudget || store.followerRequestDay(account.id) === day || !(await beforePage())) return false;
+    store.recordFollowerRequest(account.id, day);
+    return true;
+  };
   function save(posts, meta) {
     const fresh = [];
     for (const post of posts) {
@@ -267,10 +273,10 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     }
     return store.recordListPage(account.id, fresh, { capturedAt, ...meta, stopReason: stopReason ?? meta?.stopReason });
   }
-  const onPage = (posts) => {
+  const onPage = (posts, meta) => {
     if (signal.aborted) return;
     pagesCollected++;
-    save(posts);
+    save(posts, { followersTotal: meta?.followersTotal });
   };
 
   let timer;
@@ -283,7 +289,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
       }, Math.max(0, deadline - now()));
     });
     const result = await Promise.race([
-      Promise.resolve().then(() => adapter.adapter.list({ accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, onPage, signal })),
+      Promise.resolve().then(() => adapter.adapter.list({ accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal })),
       timeout,
     ]);
     if (!Array.isArray(result?.posts) || !Number.isSafeInteger(result.pages) || result.pages < 0 || result.pages > pageBudget) {
@@ -296,7 +302,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     pagesCollected = Math.max(pagesCollected, result.pages);
     stopReason ??= result.stopReason ?? null;
     if (pagesCollected > 0) {
-      save(result.posts, { complete: !head && result.complete === true, oldestSeenAt: result.oldestSeenAt });
+      save(result.posts, { complete: !head && result.complete === true, oldestSeenAt: result.oldestSeenAt, followersTotal: result.followersTotal });
     } else if (!stopReason) {
       throw new AdapterError("unknown", "这次没有取到作品列表");
     }
@@ -2019,6 +2025,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         };
       });
       return { group: scope, accounts };
+    },
+
+    "stats.daily": ({ group = null, account = null, days = 28, metric = "fans_delta" } = {}) => {
+      const scope = overview.resolveScope(group);
+      return { group: scope, ...store.dailyStats({ groupId: scope?.id, accountId: account, days, metric, now: collectNow() }) };
     },
 
     "stats.posts": ({ group = null, account = null, days = 90 } = {}) => {

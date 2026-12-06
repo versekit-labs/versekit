@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS collect_budget (
   PRIMARY KEY (account_id, day)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS account_follower_snapshot (
+  account_id      TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  day             TEXT NOT NULL,
+  captured_at     INTEGER NOT NULL,
+  followers_total INTEGER NOT NULL CHECK (followers_total >= 0),
+  PRIMARY KEY (account_id, day)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS work (
   id         TEXT PRIMARY KEY,
   title      TEXT NOT NULL,

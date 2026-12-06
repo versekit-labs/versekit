@@ -312,6 +312,7 @@ defineCommand({
 | `hifabu publish approve <work>` / `reject <work> --reason` | 审批门禁（可选） | 是 |
 | `hifabu collect [--now] [--platform]` | 立即采集 / 查看下次计划 | `--now` 是 |
 | `hifabu stats works [--range]` / `series <id>` | 数据查询（最新值 / 全部快照） | 否 |
+| `hifabu stats daily [--group <组>] [--account <id>] [--days <1–90>] [--metric fans_delta\|play\|interactions]` | 每日新增与上一段对比，默认当前组、28 天、涨粉 | 是（已配对飞书） |
 | `hifabu runs [--state]` / `events [--since]` | 队列与事件排障 | 是 |
 | `hifabu channel bind feishu` / `test` | 配对 + 探活 | 否 |
 | `hifabu commands [--json]` | 导出注册表（CI 用） | 否 |
@@ -319,6 +320,8 @@ defineCommand({
 | `hifabu event list [--since]` / `replay <id>` | 事件排查 | 是 |
 
 `--json` 是默认，`--human` 才给人看；`--dry-run` 对 `publish` 与 `collect` 都必须可用。
+
+**`stats.daily`（`GET /api/stats/daily`）**返回 `group`（`{ id, name }` 或 `null`）、`days`、`metric`、`current`、`previous` 和 `accounts`。两段各有 `total` 和按日期升序排列的 `points: [{ day, value }]`，本段含今天。缺数据用 `null`，上一段不能合计时还带 `message: "没有上一段"`。账号行包括 `accountId`、`platform`、`state`、最近采到请求指标的 `lastDay`（无则为 `null`）和 `source`（`account_followers` 为账号总粉丝，`post_fans_delta` 为作品涨粉回退，`post_snapshots` 为播放或互动）。粉丝合计按段内实际首尾观测相减，每日值与上一次实际观测相减。互动按赞、评、藏、转四项可比较的增量相加。
 
 **传输端点（不属于命令表）**：Web 有两个只能由浏览器用的端点，它们不是新能力，所以不占命令位：
 

@@ -15,6 +15,7 @@ const { dueAccounts, sweepAccountLists } = await import("../src/scheduler.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
 const { getCollectBudget, recordAccountHealth, recordListPage } = await import("../src/store.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
+const { executeAction } = await import("../src/notify.mjs");
 
 const MINUTE = 60e3;
 const HOUR = 60 * MINUTE;
@@ -236,4 +237,81 @@ test("ACC-data-02 查询作品尊重账号组和天数，状态显示回填、�
   assert.deepEqual(handlers["stats.posts"]({ group: "A", account: "two" }).rows, []);
   assert.equal(matchRoute("GET", "/api/collect/status").command, "collect.status");
   assert.equal(matchRoute("GET", "/api/stats/posts?days=7").command, "stats.posts");
+});
+
+const december = (day) => Date.UTC(2026, 11, day, 12);
+const pointValues = (period) => period.points.map(({ value }) => value);
+
+test("ACC-bi-01 粉丝首尾差、作品涨粉回退、缺日与过期账号、上一段不足", async () => {
+  at = december(8);
+  open().exec("INSERT INTO account_group VALUES ('group-a', 'A', 1), ('group-b', 'B', 2)");
+  account("yt", "youtube", "group-a");
+  account("xhs", "xiaohongshu", "group-a");
+  account("elsewhere", "youtube", "group-b");
+  for (const [day, followersTotal] of [[3, 90], [5, 100], [7, 109]]) {
+    recordListPage("yt", [], { capturedAt: december(day), followersTotal });
+  }
+  recordListPage("yt", [], { capturedAt: december(7) + MINUTE, followersTotal: 110 });
+  recordListPage("yt", [], { capturedAt: december(7), followersTotal: 999 });
+  recordListPage("elsewhere", [], { capturedAt: december(7), followersTotal: 1000 });
+  recordAccountHealth("yt", { state: "expired", last_checked_at: at });
+  for (const [day, fans_delta, play, interactions] of [
+    [3, 1, 20, { like: 1, fav: 10 }],
+    [5, 3, 40, { like: 3 }],
+    [6, 4, 50, { like: 3, fav: 13 }],
+    [8, 4, 55, { like: 3, fav: 13 }],
+  ]) {
+    recordListPage("xhs", [{ ...post("note", december(1)), metrics: { fans_delta, play, ...interactions } }], { capturedAt: december(day) });
+  }
+  const { handlers } = setup([]);
+  const args = { group: "A", days: 4 };
+  const result = handlers["stats.daily"](args);
+  assert.deepEqual(result.group, { id: "group-a", name: "A" });
+  assert.deepEqual(pointValues(result.current), [12, 1, 10, 0]);
+  assert.equal(result.current.total, 13, "账号涨粉取段内首尾差，再加作品回退");
+  assert.deepEqual(result.accounts, [
+    { accountId: "xhs", platform: "xiaohongshu", state: "ok", source: "post_fans_delta", lastDay: "2026-12-08" },
+    { accountId: "yt", platform: "youtube", state: "expired", source: "account_followers", lastDay: "2026-12-07" },
+  ]);
+  assert.deepEqual(result.previous.points.map(({ day }) => day), ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]);
+  assert.deepEqual(pointValues(result.previous), [null, null, null, null]);
+  assert.equal(result.previous.total, null);
+  assert.equal(result.previous.message, "没有上一段");
+  const only = handlers["stats.daily"]({ ...args, account: "yt" });
+  assert.deepEqual(pointValues(only.current), [10, null, 10, null]);
+  assert.equal(only.current.total, 10);
+  assert.deepEqual(handlers["stats.daily"]({ ...args, account: "elsewhere" }).accounts, []);
+
+  const play = handlers["stats.daily"]({ ...args, metric: "play" });
+  assert.deepEqual(pointValues(play.current), [20, 10, null, 5]);
+  assert.equal(play.current.total, 35);
+  const interactions = handlers["stats.daily"]({ ...args, metric: "interactions" });
+  assert.deepEqual(pointValues(interactions.current), [2, 3, null, 0]);
+  assert.equal(interactions.current.total, 5);
+  assert.throws(() => handlers["stats.daily"]({ days: 91 }), { code: "invalid_days" });
+  assert.throws(() => handlers["stats.daily"]({ metric: "toString" }), { code: "invalid_metric" });
+
+  const binding = { external_user_id: "operator" };
+  const card = await executeAction({ action: { cmd: "stats.daily", args, exp: at + MINUTE }, operator: "operator", binding, handlers, now: at });
+  assert.deepEqual(card.result, result);
+  assert.equal(matchRoute("GET", "/api/stats/daily?days=4").command, "stats.daily");
+});
+
+test("ACC-bi-01 新表迁移可重跑，区分缺失与真实零粉丝以及上一段零涨粉", () => {
+  at = december(6);
+  open().exec("DROP TABLE account_follower_snapshot");
+  account("yt", "youtube");
+  recordListPage("yt", [post("old")], { capturedAt: december(1) });
+  migrate();
+  for (const day of [1, 2, 4, 6]) recordListPage("yt", [], { capturedAt: december(day), followersTotal: 0 });
+  recordListPage("yt", [], { capturedAt: december(5) });
+  migrate();
+  assert.equal(open().prepare("SELECT count(*) AS total FROM post_snapshot").get().total, 1);
+  assert.equal(open().prepare("SELECT count(*) AS total FROM account_follower_snapshot").get().total, 4);
+  const { handlers } = setup([]);
+  const { current, previous } = handlers["stats.daily"]({ account: "yt", days: 3 });
+  assert.deepEqual(pointValues(current), [0, null, 0]);
+  assert.equal(current.total, 0);
+  assert.equal(previous.total, 0);
+  assert.equal(previous.message, undefined);
 });
