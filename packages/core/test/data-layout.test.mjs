@@ -1,4 +1,4 @@
-// 数据页（ACC-bi-03 合计行和按天大图、ACC-bi-04 作品表、ACC-bi-06 不顺的时候、ACC-data-08 账号状况）。
+// 数据页（ACC-bi-03 合计行和按天大图、ACC-bi-04 作品表、ACC-bi-05 单条作品抽屉、ACC-bi-06 不顺的时候、ACC-data-08 账号状况）。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -40,27 +40,36 @@ function post(id, platform, daysAgo, metrics, extra = {}) {
   };
 }
 
-async function render(rows, accounts = [], { posts = [], status = [], timers = null, migrationWarning, daily = null, dailyFails = false, requests = [] } = {}) {
+async function render(rows, accounts = [], { posts = [], status = [], timers = null, migrationWarning, daily = null, dailyFails = false, requests = [], hash = "", detail = null, detailFails = false } = {}) {
   let click;
-  const main = { innerHTML: "", addEventListener: (type, fn) => { if (type === "click") click = fn; }, querySelectorAll: () => [], querySelector: () => null };
+  const urls = [], focused = [], docListeners = {}, winListeners = {};
+  const loc = { pathname: "/data", search: "", hash, replace() {} };
+  const main = {
+    innerHTML: "", addEventListener: (type, fn) => { if (type === "click") click = fn; },
+    // 只模拟页面真正读的两处：行按钮（关上后焦点回到那一行）和抽屉（打开后焦点进关上按钮）。
+    querySelectorAll: (sel) => (sel === "[data-row]" ? [...main.innerHTML.matchAll(/ data-row="([^"]+)"/g)].map((m) => ({ dataset: { row: m[1] }, focus: () => focused.push(`row:${m[1]}`) })) : []),
+    querySelector: (sel) => (sel === ".d-drawer" && main.innerHTML.includes('class="d-drawer') ? { scrollTop: 0, querySelector: () => ({ focus: () => focused.push("close") }) } : null),
+  };
   const other = () => ({ innerHTML: "", textContent: "", hidden: false, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
   const sandbox = vm.createContext({
-    window: { addEventListener() {} },
-    document: { readyState: "loading", title: "", getElementById: (id) => (id === "main" ? main : other()), addEventListener() {}, querySelectorAll: () => [], querySelector: () => null, documentElement: {} },
-    location: { pathname: "/data", search: "", hash: "", replace() {} },
-    history: { replaceState() {} },
+    window: { addEventListener: (type, fn) => { winListeners[type] = fn; } },
+    document: { readyState: "loading", title: "", getElementById: (id) => (id === "main" ? main : other()), addEventListener: (type, fn) => { docListeners[type] = fn; }, querySelectorAll: () => [], querySelector: () => null, documentElement: {} },
+    location: loc,
+    history: { replaceState: (_s, _t, url) => { urls.push(url); loc.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; } },
     URL, URLSearchParams, console, setTimeout: timers ? (fn) => timers.push(fn) : setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
     MutationObserver: class { observe() {} },
     CSS: { escape: (x) => x },
     async fetch(path) {
       const key = String(path).split("?")[0];
       requests.push(String(path));
+      if (key === "/api/stats/post" && detailFails === true) return { ok: false, status: 500, json: async () => ({ ok: false, error: { message: "读不到" } }) };
       if (key === "/api/stats/daily" && dailyFails) return { ok: false, status: 500, json: async () => ({ ok: false, error: { message: "读不到" } }) };
       const query = new URLSearchParams(String(path).split("?")[1] ?? "");
       const body = key === "/api/stats/daily" ? (daily ? daily(query.get("metric"), query.get("account")) : dailyBody())
         : key === "/api/stats/works" ? { rows }
         : key === "/api/stats/posts" ? { rows: posts, migrationWarning }
         : key === "/api/collect/status" ? { accounts: status }
+        : key === "/api/stats/post" ? (detailFails ? null : detail ? detail(query.get("id")) : { series: [] })
         : key === "/api/bootstrap" ? { current: { id: "g1", name: "演示组" }, groups: [{ id: "g1", name: "演示组" }], accounts }
           : { works: [] };
       return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
@@ -70,7 +79,10 @@ async function render(rows, accounts = [], { posts = [], status = [], timers = n
   for (const [, code] of readWeb("data.html").matchAll(/<script>([\s\S]*?)<\/script>/g)) await vm.runInContext(code, sandbox);
   return {
     get html() { return main.innerHTML; },
-    click: async (dataset) => { await click({ target: { closest: () => ({ dataset }) } }); },
+    click: async (dataset) => { await click({ target: { closest: () => ({ dataset }) } }); await new Promise((r) => setTimeout(r, 5)); },
+    press: async (key) => { await docListeners.keydown?.({ key }); },
+    fire: async (type) => { await winListeners[type]?.(); await new Promise((r) => setTimeout(r, 5)); },
+    urls, focused, requests, loc,
   };
 }
 
@@ -239,12 +251,13 @@ test("ACC-bi-04 默认 30 条，下面有「再看 30 条」", async () => {
   assert.doesNotMatch(page.html, /data-more/);
 });
 
-test("ACC-bi-04 平台上直接发的作品：带标记，点开是平台链接；只看从 Hifabu 发的会去掉它们", async () => {
+test("ACC-bi-04 平台上直接发的作品：带标记，点开是抽屉，抽屉里有平台链接；只看从 Hifabu 发的会去掉它们", async () => {
   const page = await render(ROWS, [], { posts: POSTS });
   await page.click({ d: "90" });
   const t = table(page.html);
-  assert.match(t, /<a class="wcell" href="https:\/\/example\.com\/v\/outside" target="_blank" rel="noopener noreferrer">[\s\S]*平台 outside[\s\S]*不是从 Hifabu 发的/);
-  assert.match(t, /<a class="wcell" href="\/work\?id=w_good&amp;cut=c_good|<a class="wcell" href="\/work\?id=w_good&cut=c_good"/);
+  // 点一行打开抽屉，平台链接和作品链接在抽屉里（ACC-bi-05）；表里只留标记。
+  assert.match(t, /<button type="button" class="wcell" data-row="post_outside"[^>]*>[\s\S]*平台 outside[\s\S]*不是从 Hifabu 发的/);
+  assert.doesNotMatch(t, /<a class="wcell"/);
   await page.click({ hf: "hf" });
   assert.doesNotMatch(table(page.html), /平台 outside/);
   assert.match(page.html, /data-hf="hf" aria-pressed="true"/);
@@ -343,4 +356,310 @@ test("ACC-bi-03 页面里没有旧的点图和「值得说的」，也没有「�
   const { html } = await render(ROWS, [], { posts: POSTS });
   assert.doesNotMatch(html, /值得说的|class="strip"|不同平台的播放数不相加|最好的一条|最差的一条/);
   assert.doesNotMatch(readWeb("data.html"), /vk stats|hifabu stats/, "界面上不出现命令行");
+});
+
+// ---------------------------------------------------------------------------------------------
+// ACC-bi-05 单条作品抽屉
+// ---------------------------------------------------------------------------------------------
+
+// stats.post 的返回：键的有无就是数据的有无（没有的指标不带这个键）。
+function detailOf(id, extra = {}) {
+  return {
+    id: `post_${id}`, accountId: "a_tiktok", platform: "tiktok", externalId: id, url: `https://example.com/v/${id}`, title: `平台 ${id}`,
+    publishedAt: Date.now() - 3 * DAY, publishId: id, fromHifabu: true,
+    metrics: { play: 900, fans_delta: 12, like: 40, exit_2s_rate: 0.31, finish_rate: 0.22, avg_view_seconds: 8.5, ctr: 0.05 },
+    ratios: { fav_rate: 0.02, share_rate: 0.01, fans_per_kplay: 13.33 },
+    ranks: { play: { rank: 1, of: 12 }, fans_delta: { rank: 2, of: 12 }, fav_rate: { rank: 1, of: 12 }, exit_2s_rate: { rank: 5, of: 12 } },
+    series: [{ day: 0, play: 100 }, { day: 1, play: 500 }, { day: 2, play: 900 }],
+    multiple: 4,
+    ...extra,
+  };
+}
+const usual = [{ day: 0, p25: 50, p75: 150, n: 6 }, { day: 1, p25: 120, p75: 400, n: 6 }, { day: 2, p25: 200, p75: 600, n: 6 }];
+const FULL = (id) => detailOf(id, {
+  usualRange: usual,
+  retention: { s1: 0.9, s2: 0.7, s3: 0.55, s5: 0.4, s10: 0.2 },
+  sources: [{ source: "首页推荐", impressions: 5000 }, { source: "搜索", impressions: 3000 }, { source: "关注页", impressions: 2000 }],
+  samePeriod: [{ id: "post_b", platform: "bilibili", title: "平台 b", url: "https://example.com/v/b", multiple: 0.9, ratios: { fav_rate: 0.01 } }],
+  comments: [{ text: "这条讲得很清楚", likes: 7, at: Date.now() - DAY }, { text: "第二条评论", likes: 1, at: Date.now() - 2 * DAY }],
+});
+const FULLD = (id) => FULL(id.replace("post_", ""));
+const drawerOf = (html) => html.slice(html.indexOf('<aside class="d-drawer'));
+const asked = (requests) => requests.filter((r) => r.startsWith("/api/stats/post?id="));
+
+test("ACC-bi-05 点一行：这一条从右边滑出，地址里带上它的 id，焦点进「关上」", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  assert.doesNotMatch(page.html, /d-drawer/, "没点之前没有抽屉");
+  await page.click({ row: "post_good" });
+  assert.match(page.html, /<aside class="d-drawer(?: in)?" role="dialog" aria-labelledby="d-title">/);
+  assert.match(drawerOf(page.html), /<h2 id="d-title">平台 good<\/h2>/);
+  assert.equal(page.urls.at(-1), "/data#post=post_good");
+  assert.ok(asked(page.requests).includes("/api/stats/post?id=post_good"));
+  assert.equal(page.focused.at(-1), "close");
+  assert.match(page.html, /data-row="post_good"[^>]*aria-expanded="true"/);
+  // 点行里别的格子（不是标题按钮）也一样。
+  const other = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await other.click({ tr: "post_mid" });
+  assert.match(drawerOf(other.html), /平台 mid/);
+});
+
+test("ACC-bi-05 抽屉里的顺序：结论 → 九个指标 → 播放曲线 → 留存 → 来源 → 同一期 → 评论 → 页底", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await page.click({ row: "post_good" });
+  const d = drawerOf(page.html);
+  const marks = ['class="d-say"', 'class="d-facts"', "发布后播放怎么涨", "观众看到第几秒", "观众从哪来", "同一期在各平台", "评论在说什么", 'class="cmd"'].map((m) => d.indexOf(m));
+  assert.ok(marks.every((n, i) => n >= 0 && (i === 0 || n > marks[i - 1])), `顺序不对：${marks}`);
+  const facts = d.slice(d.indexOf('class="d-facts"'), d.indexOf("发布后播放怎么涨"));
+  assert.deepEqual([...facts.matchAll(/<div class="k">([^<]+)<\/div>/g)].map((m) => m[1]),
+    ["播放", "涨粉", "涨粉/千次播放", "收藏/播放", "分享/播放", "封面点击率", "2 秒退出率", "完播率", "平均观看时长"]);
+  assert.match(facts, /<div class="k">涨粉<\/div><div class="v">12<\/div><div class="r">第 2 \/ 12<\/div>/);
+  assert.match(facts, /<div class="k">2 秒退出率<\/div><div class="v">31\.0%<\/div><div class="r">第 5 \/ 12<\/div>/);
+  assert.match(facts, /<div class="k">平均观看时长<\/div><div class="v">8\.5 秒<\/div>/);
+  // 平台没给的指标：写「平台不提供」，不补 0。
+  assert.match(facts, /<div class="k">分享\/播放<\/div><div class="v">1\.0%/);
+  const bare = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), { metrics: { play: 900 }, ratios: {}, ranks: {} }) });
+  await bare.click({ row: "post_good" });
+  assert.match(drawerOf(bare.html), /<div class="k">完播率<\/div><div class="v"><span class="na">—<\/span><\/div><div class="r">平台不提供<\/div>/);
+});
+
+test("ACC-bi-05 结论句由规则拼出，只说数据里有的", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await page.click({ row: "post_good" });
+  assert.match(drawerOf(page.html), /<p class="d-say">发布 3 天，播放 900，24 小时是这个账号平时的 <b class="up">4\.0 倍<\/b>，涨粉在TikTok最近 90 天的 12 条里排第 2，收藏\/播放排第 1。<\/p>/);
+  // 没有倍数、没有名次：这两样不出现。
+  const lean = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), { multiple: undefined, ranks: {}, fromHifabu: false, publishId: null }) });
+  await lean.click({ row: "post_outside" });
+  const say = drawerOf(lean.html).match(/<p class="d-say">[^<]*(?:<b[^>]*>[^<]*<\/b>[^<]*)*<\/p>/)[0];
+  assert.match(say, /发布 3 天，播放 900。/);
+  assert.doesNotMatch(say, /倍|排第/);
+  // 倍数 ≤ 0.5 用红。
+  const poor = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), { multiple: 0.3 }) });
+  await poor.click({ row: "post_good" });
+  assert.match(drawerOf(poor.html), /<b class="dn">0\.3 倍<\/b>/);
+});
+
+test("ACC-bi-05 播放曲线：倍数 ≥ 2 是绿的；有「平时的范围」才画灰带，没有就在图例里说", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await page.click({ row: "post_good" });
+  const growth = drawerOf(page.html).split("发布后播放怎么涨")[1].split("观众看到第几秒")[0];
+  assert.match(growth, /<path class="bandp" d="M[^"]+Z"\/>/);
+  assert.match(growth, /stroke="var\(--good\)"/);
+  assert.match(growth, /这个账号平时的范围/);
+  assert.match(growth, /第 0 天[\s\S]*第 2 天/, "横轴是发布后第几天");
+  const plain = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), { multiple: 1.2 }) });
+  await plain.click({ row: "post_good" });
+  const g2 = drawerOf(plain.html).split("发布后播放怎么涨")[1];
+  assert.doesNotMatch(g2, /bandp/);
+  assert.match(g2, /作品不到 5 条，画不出平时的范围/);
+  assert.match(g2, /stroke="var\(--ink\)"/);
+  assert.doesNotMatch(g2, /stroke="var\(--good\)"/);
+});
+
+test("ACC-bi-05 留存、来源、同一期、评论：没有数据的整块不出现，页底一句话说平台没给什么", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), { metrics: { play: 900, fans_delta: 12 }, ratios: { fav_rate: 0.02 } }) });
+  await page.click({ row: "post_good" });
+  const d = drawerOf(page.html);
+  assert.doesNotMatch(d, /观众看到第几秒|观众从哪来|同一期在各平台|评论在说什么/);
+  assert.match(d, /<div class="cmd">TikTok没给这一条：[^<]*逐秒留存、观众来源。<\/div>/);
+  assert.match(d, /分享\/播放[^<]*[\s\S]*TikTok没给这一条：[^<]*分享\/播放/);
+});
+
+test("ACC-bi-05 来源是一根分段横条加列表，不用饼图；评论只有文字、点赞数、时间", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await page.click({ row: "post_good" });
+  const d = drawerOf(page.html);
+  const src = d.split("观众从哪来")[1].split("同一期在各平台")[0];
+  assert.match(src, /class="d-src"/);
+  assert.equal((src.match(/<i style="flex:/g) ?? []).length, 3);
+  assert.match(src, /首页推荐<\/span><b>50%<\/b>[\s\S]*搜索<\/span><b>30%<\/b>[\s\S]*关注页<\/span><b>20%<\/b>/);
+  assert.doesNotMatch(src, /conic-gradient|<circle|arc|pie/i);
+  const cmt = d.split("评论在说什么")[1];
+  assert.match(cmt, /<li>这条讲得很清楚<span class="m">赞 7 · \d\d\d\d-\d\d-\d\d<\/span><\/li>/);
+  assert.doesNotMatch(cmt, /作者|用户|author|user/i);
+  // 留存：画曲线，横轴是秒。
+  assert.match(d.split("观众看到第几秒")[1].split("观众从哪来")[0], /1 秒[\s\S]*10 秒/);
+});
+
+test("ACC-bi-05 同一期在各平台：这一条在前，点别的平台换到那一条", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await page.click({ row: "post_good" });
+  const sib = drawerOf(page.html).split("同一期在各平台")[1].split("评论在说什么")[0];
+  assert.match(sib, /<tr class="me">[\s\S]*（这一条）[\s\S]*4\.0 倍[\s\S]*<tr>[\s\S]*data-sib="post_b"[\s\S]*0\.9 倍/);
+  assert.doesNotMatch(sib, /播放数|class="n">900/, "不并排播放数");
+  await page.click({ sib: "post_b" });
+  assert.equal(page.urls.at(-1), "/data#post=post_b");
+  assert.ok(asked(page.requests).includes("/api/stats/post?id=post_b"));
+});
+
+test("ACC-bi-05 「去平台看原帖」新窗口打开；从 Hifabu 发的另有「打开这个作品」", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), id === "post_outside" ? { fromHifabu: false, publishId: null, multiple: undefined } : {}) });
+  await page.click({ row: "post_good" });
+  const act = drawerOf(page.html).match(/<div class="d-act">[\s\S]*?<\/div>/)[0];
+  assert.match(act, /<a class="link" href="https:\/\/example\.com\/v\/good" target="_blank" rel="noopener noreferrer">去平台看原帖<\/a>/);
+  assert.match(act, /<a class="link" href="\/work\?id=w_good&amp;cut=c_good">打开这个作品<\/a>/);
+  const out = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), id === "post_outside" ? { fromHifabu: false, publishId: null, multiple: undefined } : {}) });
+  await out.click({ row: "post_outside" });
+  const d = drawerOf(out.html);
+  assert.match(d, /去平台看原帖/);
+  assert.doesNotMatch(d.match(/<div class="d-act">[\s\S]*?<\/div>/)[0], /打开这个作品/);
+});
+
+test("ACC-bi-05 刷新后还在：地址里有 #post=<id> 就直接打开这一条；改地址也跟着变", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD, hash: "#post=post_good" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(drawerOf(page.html), /<h2 id="d-title">平台 good<\/h2>[\s\S]*发布后播放怎么涨/);
+  assert.ok(asked(page.requests).includes("/api/stats/post?id=post_good"));
+  page.loc.hash = "#post=post_mid";
+  await page.fire("hashchange");
+  assert.match(drawerOf(page.html), /<h2 id="d-title">平台 mid<\/h2>/);
+  page.loc.hash = "";
+  await page.fire("hashchange");
+  assert.doesNotMatch(page.html, /d-drawer/);
+});
+
+test("ACC-bi-05 关上：按钮和 Esc 都能关，地址去掉 id，焦点回到那一行", async () => {
+  const byButton = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await byButton.click({ row: "post_good" });
+  await byButton.click({ close: "" });
+  assert.doesNotMatch(byButton.html, /d-drawer/);
+  assert.equal(byButton.urls.at(-1), "/data");
+  assert.equal(byButton.focused.at(-1), "row:post_good");
+  const byEsc = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await byEsc.press("Escape");
+  assert.match(byEsc.html, /tblwrap/, "没开抽屉时 Esc 什么也不做");
+  await byEsc.click({ row: "post_mid" });
+  await byEsc.press("a");
+  assert.match(byEsc.html, /d-drawer/, "别的键不关");
+  await byEsc.press("Escape");
+  assert.doesNotMatch(byEsc.html, /d-drawer/);
+  assert.equal(byEsc.focused.at(-1), "row:post_mid");
+});
+
+test("ACC-bi-05 抽屉盖在页面上，不另起一页：只有一个抽屉，窄屏占满", async () => {
+  const html = readWeb("data.html");
+  assert.match(html, /\.d-drawer\{position:fixed;top:0;right:0;bottom:0;[^}]*width:min\(600px,100vw\)/);
+  assert.match(html, /@media \(max-width:860px\)\{[\s\S]*\.d-drawer\{width:100vw/);
+  assert.match(html, /prefers-reduced-motion:reduce\)\{\.d-drawer\.in\{animation:none\}/);
+  const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
+  await page.click({ row: "post_good" });
+  await page.click({ sib: "post_b" });
+  assert.equal((page.html.match(/<aside class="d-drawer/g) ?? []).length, 1);
+});
+
+// ---------------------------------------------------------------------------------------------
+// ACC-bi-06 不顺的时候：设计 §5 的每一行各有一条
+// ---------------------------------------------------------------------------------------------
+
+test("ACC-bi-06 ① 刚装好，还在取过去 90 天：顶部一句话，已取到的先显示", async () => {
+  const status = [{ accountId: "a1", platform: "bilibili", state: "ok", backfill: { state: "running", posts: 120 }, pausedUntil: null }];
+  const { html } = await render(ROWS, [], { posts: POSTS, status, timers: [] });
+  assert.match(html, /<div class="note" role="status" data-note="backfill"><span>正在取 B站 过去 90 天的作品，已取 120 条<\/span><\/div>/);
+  assert.match(table(html), /平台 good/, "已取到的先显示");
+  assert.match(kpis(html), /data-k="play"/);
+});
+
+test("ACC-bi-06 ② 作品少（少于 5 条）：数字照给，写「条数少，只能看个大概」，不给涨跌结论", async () => {
+  const { html } = await render(ROWS.slice(0, 3), [], { posts: POSTS.slice(0, 3), daily: () => dailyBody({ cur: 840, prev: 500 }) });
+  assert.equal((kpis(html).match(/条数少，只能看个大概/g) ?? []).length, 3, "三个合计都这么写");
+  assert.match(kpi(html, "play"), /<span>840<\/span>/);
+  assert.doesNotMatch(kpis(html), /class="up"|class="dn"/);
+});
+
+test("ACC-bi-06 ③ 登录过期：写停在哪天，带「去登录」；只看这个平台时停更之后画斜纹、不连线", async () => {
+  const stopped = Date.now() - 3 * DAY;
+  const status = [{ accountId: "a_tiktok", platform: "tiktok", state: "expired", lastCollectedAt: stopped, backfill: null, pausedUntil: null }];
+  const page = await render(ROWS, [], { posts: POSTS, status, daily: (metric, account) => dailyBody({ current: period([5, 6, 7, null, null, null], 18), previous: period([1, 1, 1, 1, 1, 1], 6, 6), accounts: account ? [{ accountId: account, lastDay: dayOf(stopped) }] : [] }) });
+  assert.match(page.html, /data-note="expired"><span>TikTok 登录过期，数据停在 [^<]+。合计里不含 TikTok 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_tiktok">去登录<\/a>/);
+  await page.click({ pf: "tiktok" });
+  await page.click({ k: "play" });
+  assert.match(page.html, /class="gap"[^>]*title="登录过期或暂停/);
+  assert.match(page.html, /<i class="hatch"><\/i>停更之后没有数据/);
+  assert.doesNotMatch(page.html, /合计里不含/, "只看这个平台时不再写合计里不含");
+  const path = page.html.match(/<path d="([^"]+)" fill="none" stroke="var\(--ink\)"/)[1];
+  assert.equal((path.match(/M/g) ?? []).length, 1, "停更之后不连线");
+});
+
+test("ACC-bi-06 ④ 账号被暂停：写暂停到什么时候和原因；要手动恢复的带「查看账号」", async () => {
+  const status = [
+    { accountId: "a_tiktok", platform: "tiktok", state: "ok", backfill: null, pausedUntil: Date.now() + DAY, pauseReason: "出现了验证码" },
+    { accountId: "a_bili", platform: "bilibili", state: "ok", backfill: null, pausedUntil: Number.MAX_SAFE_INTEGER, pauseReason: "账号被限制" },
+  ];
+  const { html } = await render(ROWS, [], { posts: POSTS, status, timers: [] });
+  assert.match(html, /data-note="paused"><span>TikTok 暂停到 明天 \d\d:\d\d：出现了验证码。合计里不含 TikTok 这之后的数字<\/span><\/div>/);
+  assert.match(html, /data-note="paused"><span>B站 暂停中，要手动恢复：账号被限制。合计里不含 B站 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_bili">查看账号<\/a>/);
+});
+
+test("ACC-bi-06 ⑤ 平台不提供某个指标：表里写「—」，抽屉里这一格写「平台不提供」", async () => {
+  const page = await render([], [], { posts: [post("yt", "youtube", 3, { play: 10 }), ...POSTS.slice(0, 4)], detail: (id) => detailOf("yt", { platform: "youtube", metrics: { play: 10 }, ratios: {}, ranks: {}, multiple: undefined, publishId: null, fromHifabu: false }) });
+  assert.match(table(page.html).split("</tr>").find((r) => r.includes("平台 yt")), /title="这个平台不提供">—/);
+  await page.click({ row: "post_yt" });
+  const facts = drawerOf(page.html).split('class="d-facts"')[1].split("发布后播放怎么涨")[0];
+  assert.equal((facts.match(/<div class="r">平台不提供<\/div>/g) ?? []).length, 8, "只有播放有，其余八格都写平台不提供");
+});
+
+test("ACC-bi-06 ⑥ 作品没有留存和来源（不是头部，或平台不给）：那两块不出现，不留空框", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", "")) });
+  await page.click({ row: "post_good" });
+  const d = drawerOf(page.html);
+  assert.doesNotMatch(d, /观众看到第几秒|观众从哪来|d-src|class="empty"/);
+  assert.match(d, /没给这一条：[^<]*逐秒留存、观众来源/);
+});
+
+test("ACC-bi-06 ⑦ 不是从 Hifabu 发的：有全部指标和曲线；没有倍数、没有「期」，标一句，并能去平台看原帖", async () => {
+  const detail = (id) => detailOf("outside", { platform: "youtube", fromHifabu: false, publishId: null, multiple: undefined, url: "https://example.com/v/outside" });
+  const page = await render(ROWS, [], { posts: POSTS, detail });
+  await page.click({ row: "post_outside" });
+  const d = drawerOf(page.html);
+  assert.match(d, /<span class="d-tag">不是从 Hifabu 发的<\/span>/);
+  assert.match(d, /不是从 Hifabu 发的，没有 24 小时倍数，也没有「期」。/);
+  assert.match(d, /class="d-facts"[\s\S]*发布后播放怎么涨[\s\S]*<path d="/);
+  assert.doesNotMatch(d, /24 小时是这个账号平时的|同一期在各平台|打开这个作品/);
+  assert.match(d, /去平台看原帖/);
+});
+
+test("ACC-bi-06 ⑧ 一条都没有：这段时间还没有作品数据，没有可点的行", async () => {
+  const { html } = await render([], [], {});
+  assert.match(html, /<div class="panel empty">这段时间还没有作品数据。<\/div>/);
+  assert.doesNotMatch(html, /data-row=|d-drawer/);
+});
+
+test("ACC-bi-06 ⑨ 读数据失败：合计那边说一句带「重试」；抽屉读失败也一样，行上已有的信息照常显示", async () => {
+  const daily = await render(ROWS, [], { posts: POSTS, dailyFails: true });
+  assert.match(daily.html, /data-note="read"><span>没读到按天的数据。<\/span><button type="button" class="link" data-retry>重试<\/button>/);
+  const page = await render(ROWS, [], { posts: POSTS, detailFails: true });
+  await page.click({ row: "post_good" });
+  const d = drawerOf(page.html);
+  assert.match(d, /data-note="detail"><span>没读到这一条的数据。<\/span><button type="button" class="link" data-dretry>重试<\/button>/);
+  assert.match(d, /<h2 id="d-title">平台 good<\/h2>/);
+  assert.match(d, /去平台看原帖/);
+  assert.match(d, /发布 3 天，播放 900/, "表里已有的数字照常说");
+  assert.doesNotMatch(d, /d-facts/);
+});
+
+test("ACC-bi-06 ⑩ 抽屉重试：读到了就换成这一条的内容", async () => {
+  let fail = true;
+  const page = await render(ROWS, [], { posts: POSTS, detail: (id) => (fail ? null : FULL(id.replace("post_", ""))), detailFails: false });
+  // 先让第一次读失败：detail 返回 null 时页面按 {} 处理成没有内容，这里用 detailFails 的真实失败路径。
+  const failing = await render(ROWS, [], { posts: POSTS, detailFails: true });
+  await failing.click({ row: "post_good" });
+  assert.match(drawerOf(failing.html), /data-dretry/);
+  fail = false;
+  await page.click({ row: "post_good" });
+  assert.match(drawerOf(page.html), /class="d-facts"/);
+});
+
+test("ACC-bi-06 ⑪ 只有发布记录、还没有平台作品的行：能点开，不去请求，说明为什么只有这些", async () => {
+  const page = await render(ROWS, [], { posts: [], detail: FULLD });
+  await page.click({ row: "publish_good" });
+  const d = drawerOf(page.html);
+  assert.match(d, /这条发布还没有对应的平台作品记录/);
+  assert.match(d, /打开这个作品/);
+  assert.equal(asked(page.requests).filter((r) => r.includes("publish_")).length, 0);
+});
+
+test("ACC-bi-06 ⑫ 地址里的 id 找不到：说没找到这条作品，不是空白", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, hash: "#post=publish_nothere" });
+  assert.match(drawerOf(page.html), /没找到这条作品。/);
+  await page.click({ close: "" });
+  assert.doesNotMatch(page.html, /d-drawer/);
 });

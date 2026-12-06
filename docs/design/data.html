@@ -55,6 +55,46 @@
 .d-more{display:flex;justify-content:center;margin-top:10px}
 .d-more .link{min-height:36px}
 .d-gone{color:var(--bad)}
+/* 单条作品抽屉（ACC-bi-05）：从右边滑出，窄屏占满；不盖住表格以外的操作。 */
+.d-drawer{position:fixed;top:0;right:0;bottom:0;z-index:30;width:min(600px,100vw);overflow:auto;padding:16px 24px 56px;background:var(--bg);border-left:1px solid var(--line);box-shadow:-12px 0 32px rgba(26,28,31,.08)}
+.d-drawer.in{animation:d-in .18s ease-out}
+@keyframes d-in{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
+@media (prefers-reduced-motion:reduce){.d-drawer.in{animation:none}}
+.d-drawer .d-x{display:inline-flex;align-items:center;min-height:36px;margin:0 0 6px -8px;padding:0 8px;border:0;background:none;color:var(--ink2);font-size:13px}
+.d-drawer .d-x:hover{color:var(--ink)}
+.d-dh{display:flex;gap:14px;align-items:flex-start}
+.d-dh h2{font-size:18px;line-height:1.35;overflow-wrap:anywhere}
+.d-dh .sub{display:block;margin-top:2px}
+.d-act{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:6px}
+.d-act .link{min-height:32px;display:inline-flex;align-items:center}
+.d-say{margin:14px 0 16px;font-size:14px;line-height:1.7}
+.d-say .up{color:var(--good);font-weight:600}.d-say .dn{color:var(--bad);font-weight:600}
+.d-facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line2);overflow:hidden;border-radius:var(--r-lg)}
+.d-facts>div{padding:10px 14px;background:var(--paper)}
+.d-facts .k{font-size:12px;color:var(--ink2)}.d-facts .v{font-size:18px;font-weight:600;line-height:1.3}
+.d-facts .r{font-size:12px;color:var(--ink2)}
+.d-sec{margin-top:22px}
+.d-sec h3{margin-bottom:6px;font-size:14px;font-weight:600}
+.d-drawer .d-plot{height:150px}
+.d-drawer .d-chart{padding:16px 56px 28px 16px}
+.d-drawer .d-lg{padding:0 16px 12px}
+.d-lg i.band{width:18px;height:10px;border:0;background:var(--ctl);opacity:.55}
+.d-plot .bandp{fill:var(--ctl);fill-opacity:.55;stroke:none}
+.d-src{display:flex;height:10px;margin:2px 0 12px;gap:2px;overflow:hidden;border-radius:5px}
+.d-src i{display:block;min-width:2px}
+.d-srcl{display:grid;grid-template-columns:12px minmax(0,1fr) auto auto;gap:6px 12px;align-items:center;font-size:13px}
+.d-srcl i{display:block;width:10px;height:10px;border-radius:3px}
+.d-pad{padding:14px 16px}
+.d-cmt{display:grid;gap:10px;list-style:none}
+.d-cmt li{padding-bottom:10px;border-bottom:1px solid var(--line2);overflow-wrap:anywhere}
+.d-cmt li:last-child{padding-bottom:0;border-bottom:0}
+.d-cmt .m{display:block;font-size:12px;color:var(--ink2)}
+.d-sib button.d-pf{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0;border:0;background:none;font:inherit;text-decoration:underline;text-underline-offset:3px}
+.d-sib tr.me{background:var(--hover)}
+.d-tbl tbody tr[data-tr]{cursor:pointer}
+.d-tbl tbody tr[data-tr]:hover td{background:var(--hover)}
+.d-tbl button.wcell{width:100%;padding:0;border:0;background:none;font:inherit;text-align:left;color:inherit;cursor:pointer}
+.d-tbl button.wcell:hover b{text-decoration:underline;text-underline-offset:3px}
 @media (max-width:860px){
   .d-kpis{grid-template-columns:minmax(0,1fr)}
   .app .d-kpi{border-right:0;border-bottom:1px solid var(--line2);padding:12px 16px}
@@ -65,6 +105,9 @@
   .app .d-filters{flex-wrap:nowrap;overflow-x:auto;padding:4px;margin:24px -4px 6px}
   .app .d-filters .seg{flex:none;flex-wrap:nowrap}
   .d-tbl .wcell{min-width:200px}.d-tbl .wcell b{max-width:150px}
+  .d-drawer{width:100vw;padding:12px 16px 48px;border-left:0}
+  .d-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .d-facts::after{content:"";background:var(--paper)}
 }
 </style></head>
 <body><div class="app">
@@ -80,7 +123,8 @@ initShell();
 // 数据页按 BI 重做（#906，ACC-bi-03、ACC-bi-04）：合计行 → 点开按天大图 → 可排序的作品表。数字是演示用的模拟值；
 // 真实页面（packages/web/public/data.html）读 stats.daily、stats.posts、stats.works。
 const main = document.getElementById('main');
-const V = { days: 28, pf: 'all', hf: 'all', by: 'post', sort: 'play', dir: 'desc', limit: 30, open: null };
+function hashId0() { return (/(?:^|[#&])post=([^&]+)/.exec(location.hash) || [])[1] || null; }
+const V = { post: hashId0(), anim: false, focusDrawer: false, refocus: null, days: 28, pf: 'all', hf: 'all', by: 'post', sort: 'play', dir: 'desc', limit: 30, open: null };
 const METRICS = [['fans', '涨粉'], ['play', '播放'], ['eng', '互动']];
 const COLS = [['play', '播放'], ['fans', '涨粉'], ['favr', '收藏/播放'], ['sharer', '分享/播放'], ['exit2', '2 秒退出率'], ['fin', '完播率'], ['x', '24 小时倍数']];
 const DAYMS = 864e5, T0 = Math.floor(Date.parse(TODAY) / DAYMS), dstr = (i) => new Date(i * DAYMS).toISOString().slice(5, 10);
@@ -134,7 +178,7 @@ const seg = (a, items, on, label) => `<span class="seg" role="group" aria-label=
 function table(rows) {
   const dir = V.dir === 'desc' ? 1 : -1, srt = [...rows].sort((a, b) => (val(a, V.sort) == null) - (val(b, V.sort) == null) || dir * ((val(b, V.sort) ?? 0) - (val(a, V.sort) ?? 0))), top = Math.max(1e-9, ...srt.map((p) => val(p, V.sort) || 0));
   return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n">发布后 14 天</th>${COLS.map(([k, t]) => `<th class="n"${V.sort === k ? ` aria-sort="${V.dir === 'desc' ? 'descending' : 'ascending'}"` : ''}><button type="button" class="d-th" data-sort="${k}">${t}${V.sort === k ? (V.dir === 'desc' ? ' ↓' : ' ↑') : ''}</button></th>`).join('')}</tr></thead><tbody>
-  ${srt.slice(0, V.limit).map((p) => `<tr><td><a class="wcell" href="${p.hifabu ? `work.html#id=${p.w.id}&cut=${p.c.id}${SIMPLE ? '&g=camp' : ''}` : 'https://example.com/demo'}"${p.hifabu ? '' : ' target="_blank" rel="noopener noreferrer"'}><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="48" height="36" alt=""><span><b>${esc(p.title)}</b><span class="sub">${pfn(p.pf)} · ${dstr(p.day)}${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span></a></td>
+  ${srt.slice(0, V.limit).map((p) => `<tr data-tr="${p.id}"><td><button type="button" class="wcell" data-row="${p.id}" aria-haspopup="dialog" aria-expanded="${V.post === p.id}"><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="48" height="36" alt=""><span><b>${esc(p.title)}</b><span class="sub">${pfn(p.pf)} · ${dstr(p.day)}${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span></button></td>
   <td class="n">${spark(Array.from({ length: Math.min(14, T0 - p.day + 1) }, (_, t) => cum(p, p.day + t)))}</td>
   ${COLS.map(([k]) => { const v = val(p, k); return `<td class="n${V.sort === k ? ' srt' : ''}">${show(p, k)}${V.sort === k && v != null && k !== 'x' ? `<i class="mb" style="width:${Math.max(2, (v / top) * 64)}px"></i>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
   ${srt.length > V.limit ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(30, srt.length - V.limit)} 条</button></div>` : ''}<div class="cmd">「—」是这个平台不提供这项数字。24 小时倍数只有从 Hifabu 发、满 24 小时的作品才有。</div>`;
@@ -150,6 +194,52 @@ const NOTES = `<div class="d-notes">
   <div class="note bad" role="status"><span>YouTube 登录过期，数据停在 11-12 周四 14:00。合计里不含 YouTube 这之后的数字</span><a class="link" href="system.html#tab=accounts">去登录</a></div>
   <div class="note" role="status"><span>抖音 暂停到 明天 14:30：平台要求验证，先停下自动操作。合计里不含 抖音 这之后的数字</span></div>
   <div class="note" role="status"><span>正在取 B站 过去 90 天的作品，已取 120 条</span></div></div>`;
+
+// ---- 单条作品抽屉（#907，ACC-bi-05）：点一行从右边滑出；数字是演示用的模拟值。
+const NINE = [['play', '播放'], ['fans', '涨粉'], ['fansk', '涨粉/千次播放'], ['favr', '收藏/播放'], ['sharer', '分享/播放'], ['ctr', '封面点击率'], ['exit2', '2 秒退出率'], ['fin', '完播率'], ['avg', '平均观看时长']];
+const nine = (p, k) => { const v = k === 'fansk' ? (val(p, 'fans') == null ? null : val(p, 'fans') / val(p, 'play') * 1000) : k === 'ctr' ? (has(p, 'exit2') ? 0.03 + p.k * 0.004 : null) : k === 'avg' ? (has(p, 'fin') ? 6 + p.k : null) : val(p, k);
+  return v; };
+const nineText = (v, k) => (['favr', 'sharer', 'exit2', 'fin', 'ctr'].includes(k) ? (v * 100).toFixed(1) + '%' : k === 'avg' ? v.toFixed(1) + ' 秒' : k === 'fansk' ? v.toFixed(2) : fmt(Math.round(v)));
+const LOWER = new Set(['exit2']);
+const rankOf = (p, k) => { const pool = POSTS.filter((o) => o.pf === p.pf && nine(o, k) != null); if (nine(p, k) == null || pool.length < 3) return null; const sg = LOWER.has(k) ? -1 : 1; return { rank: pool.filter((o) => sg * nine(o, k) > sg * nine(p, k)).length + 1, of: pool.length }; };
+function curve({ values, labels, max, color, band, pct, label }) {
+  const n = values.length, at = (i) => (n > 1 ? (i / (n - 1)) * 100 : 0), y = (v) => 100 - (Math.max(0, v) / max) * 100;
+  let poly = '';
+  if (band) { const idx = band[0].map((_, i) => i).filter((i) => band[0][i] != null); if (idx.length > 1) poly = `<path class="bandp" d="M${idx.map((i) => `${at(i)} ${y(band[0][i])}`).join('L')}L${[...idx].reverse().map((i) => `${at(i)} ${y(band[1][i])}`).join('L')}Z"/>`; }
+  const ticks = [0, .5, 1].map((f) => `<span class="gl" style="top:${100 - f * 100}%"></span><span class="yl" style="top:${100 - f * 100}%">${pct ? Math.round(max * f * 100) + '%' : fmt(Math.round(max * f))}</span>`).join('');
+  const shown = n <= 8 ? labels.map((_, i) => i) : [0, Math.round((n - 1) / 2), n - 1];
+  return `<div class="d-chart"><div class="d-plot">${ticks}<svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="${label}">${poly}<path d="${path(values, max)}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>${shown.map((i) => `<span class="xl${i === 0 ? ' first' : i === n - 1 ? ' end' : ''}" style="left:${at(i)}%">${labels[i]}</span>`).join('')}</div></div>`;
+}
+function drawer(p) {
+  const age = T0 - p.day, N = Math.min(28, Math.max(1, age)) + 1, peers = POSTS.filter((o) => o.pf === p.pf && o.id !== p.id && T0 - o.day >= 7);
+  const pc = (t, f) => { const a = peers.filter((o) => T0 - o.day >= t).map((o) => cum(o, o.day + t)).sort((x, y) => x - y); return a.length >= 5 ? a[Math.min(a.length - 1, Math.floor(a.length * f))] : null; };
+  const lo = Array.from({ length: N }, (_, t) => pc(t, .25)), hi = Array.from({ length: N }, (_, t) => pc(t, .75)), band = lo.some((v) => v != null) ? [lo, hi] : null;
+  const values = Array.from({ length: N }, (_, t) => cum(p, p.day + t));
+  const x = p.x, rf = rankOf(p, 'fans'), rk = rankOf(p, 'favr'), good = x != null && x >= 2;
+  const say = [`发布 ${age} 天`, `播放 ${fmt(Math.round(val(p, 'play')))}`, x != null ? `24 小时是这个账号平时的 <b class="${x >= 2 ? 'up' : x <= .5 ? 'dn' : ''}">${x.toFixed(1)} 倍</b>` : '', rf ? `涨粉在${PF[p.pf][1]}最近 90 天的 ${rf.of} 条里排第 ${rf.rank}` : '', rk ? `收藏/播放排第 ${rk.rank}` : ''].filter(Boolean).join('，') + '。';
+  const facts = NINE.map(([k, name]) => { const v = nine(p, k), r = rankOf(p, k); return `<div><div class="k">${name}</div><div class="v">${v == null ? '<span class="na">—</span>' : nineText(v, k)}</div><div class="r">${v == null ? '平台不提供' : r ? `第 ${r.rank} / ${r.of}` : '&nbsp;'}</div></div>`; }).join('');
+  const rich = has(p, 'exit2'), RT = [1, 2, 3, 5, 10, 30];
+  const ret = RT.map((s) => (s <= 2 ? 1 - val(p, 'exit2') * (s / 2) : Math.max(val(p, 'fin'), (1 - val(p, 'exit2')) * Math.exp(-(s - 2) / 12))));
+  const SRC = [['首页推荐', .52, 'var(--ink)'], ['搜索', .24, 'var(--ink2)'], ['关注页', .11, 'var(--ink3)'], ['个人主页', .08, 'var(--ctl)'], ['其他', .05, 'var(--line)']];
+  const sib = p.hifabu ? POSTS.filter((o) => o.hifabu && o.w === p.w && o.c === p.c) : [];
+  const lacks = [...NINE.filter(([k]) => nine(p, k) == null).map(([, n]) => n), ...(rich ? [] : ['逐秒留存']), ...(p.pf === 'xhs' ? [] : ['观众来源'])];
+  return `<aside class="d-drawer${V.anim ? ' in' : ''}" role="dialog" aria-labelledby="d-title"><button type="button" class="d-x" data-close>关上 ✕</button>
+  <div class="d-dh"><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="96" height="72" alt=""><div><h2 id="d-title">${esc(p.title)}</h2><span class="sub">${pfn(p.pf)} · ${dstr(p.day)} 发布${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span>
+    <div class="d-act"><a class="link" href="https://example.com/demo" target="_blank" rel="noopener noreferrer">去平台看原帖</a>${p.hifabu ? `<a class="link" href="work.html#id=${p.w.id}&cut=${p.c.id}${SIMPLE ? '&g=camp' : ''}">打开这个作品</a>` : ''}</div></div></div>
+  <p class="d-say">${say}</p><div class="panel"><div class="d-facts">${facts}</div></div>
+  <section class="d-sec"><h3>发布后播放怎么涨</h3><div class="panel">${curve({ values, labels: values.map((_, i) => `第 ${i} 天`), max: nice(Math.max(...values, ...(band ? hi.map((v) => v || 0) : [0])) * 1.05), color: good ? 'var(--good)' : 'var(--ink)', band, label: '发布后每天的累计播放' })}
+    <div class="d-lg"><span><i${good ? ' style="border-top-color:var(--good)"' : ''}></i>这一条（发布后第几天的累计播放）</span>${band ? '<span><i class="band"></i>这个账号平时的范围（中间一半的作品）</span>' : '<span>作品不到 5 条，画不出平时的范围</span>'}</div></div></section>
+  ${rich ? `<section class="d-sec"><h3>观众看到第几秒</h3><div class="panel">${curve({ values: ret, labels: RT.map((s) => s + ' 秒'), max: 1, pct: true, color: 'var(--ink)', label: '逐秒留存' })}</div></section>` : ''}
+  ${p.pf === 'xhs' ? `<section class="d-sec"><h3>观众从哪来</h3><div class="panel d-pad"><div class="d-src" role="img" aria-label="观众来源占比">${SRC.map((s) => `<i style="flex:${s[1]};background:${s[2]}"></i>`).join('')}</div><div class="d-srcl">${SRC.map((s) => `<i style="background:${s[2]}"></i><span>${s[0]}</span><b>${Math.round(s[1] * 100)}%</b><span class="sub"></span>`).join('')}</div></div></section>` : ''}
+  ${sib.length > 1 ? `<section class="d-sec d-sib"><h3>同一期在各平台</h3><div class="tblwrap"><table><thead><tr><th>平台</th><th class="n">24 小时倍数</th><th class="n">收藏/播放</th><th class="n">分享/播放</th></tr></thead><tbody>${sib.map((o) => `<tr${o === p ? ' class="me"' : ''}><td>${o === p ? `${pfn(o.pf)}（这一条）` : `<button type="button" class="d-pf" data-sib="${o.id}">${pfn(o.pf)}</button>`}</td>${['x', 'favr', 'sharer'].map((k) => `<td class="n">${show(o, k)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>` : ''}
+  <div class="cmd">${p.hifabu ? '' : '不是从 Hifabu 发的，没有 24 小时倍数，也没有「期」。'}${lacks.length ? `${PF[p.pf][1]}没给这一条：${lacks.join('、')}。` : ''}演示数据里没有评论，真实页面有评论时才多一块。</div></aside>`;
+}
+const hashId = () => (/(?:^|[#&])post=([^&]+)/.exec(location.hash) || [])[1] || null;
+const setHash = () => history.replaceState(null, '', location.pathname + (V.post ? '#post=' + encodeURIComponent(V.post) : ''));
+function openPost(id) { if (V.post === id) return; V.post = id; V.anim = true; V.focusDrawer = true; setHash(); draw(); }
+function closePost() { if (!V.post) return; V.refocus = V.post; V.post = null; setHash(); draw(); }
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePost(); });
+window.addEventListener('hashchange', () => { const id = hashId(); id ? openPost(id) : closePost(); });
 function draw() {
   const pfs = [...new Set(POSTS.map((p) => p.pf))], open = METRICS.find(([k]) => k === V.open);
   const rows = live().filter((p) => p.day > T0 - V.days && (V.hf === 'all' || p.hifabu));
@@ -157,9 +247,14 @@ function draw() {
   ${NOTES}
   <div class="panel"><div class="d-kpis">${METRICS.map(kpi).join('')}</div>${open ? big(open[0], open[1]) : '<div class="d-hint">点一个数字，看它每天的变化。</div>'}</div>
   <div class="d-filters">${seg('pf', [['all', '全部平台'], ...pfs.map((k) => [k, PF[k][1]])], V.pf, '按平台筛选')}${seg('hf', [['all', '全部作品'], ['hf', '只看从 Hifabu 发的']], V.hf, '作品范围')}${seg('by', [['post', '按条'], ['period', '按期']], V.by, '排法')}</div>
-  ${rows.length ? (V.by === 'period' ? periods(rows) : table(rows)) : '<div class="panel empty">这段时间还没有作品数据。</div>'}`;
+  ${rows.length ? (V.by === 'period' ? periods(rows) : table(rows)) : '<div class="panel empty">这段时间还没有作品数据。</div>'}${V.post && POSTS.find((p) => p.id === V.post) ? drawer(POSTS.find((p) => p.id === V.post)) : ''}`;
+  V.anim = false;
+  const dr = main.querySelector('.d-drawer');
+  if (V.focusDrawer && dr) { V.focusDrawer = false; dr.querySelector('[data-close]').focus(); }
+  else if (V.refocus) { main.querySelector(`[data-row="${V.refocus}"]`)?.focus(); V.refocus = null; }
 }
-main.addEventListener('click', (e) => { const b = e.target.closest('[data-d],[data-pf],[data-hf],[data-by],[data-sort],[data-k],[data-more]'); if (!b) return; const d = b.dataset;
+main.addEventListener('click', (e) => { const b = e.target.closest('[data-d],[data-pf],[data-hf],[data-by],[data-sort],[data-k],[data-more],[data-row],[data-tr],[data-close],[data-sib]'); if (!b) return; const d = b.dataset;
+  if (d.close !== undefined) return closePost(); if (d.sib) { V.post = null; return openPost(d.sib); } if (d.row || d.tr) return openPost(d.row || d.tr);
   if (d.k) V.open = V.open === d.k ? null : d.k; else if (d.more !== undefined) V.limit += 30;
   else if (d.sort) { V.dir = V.sort === d.sort && V.dir === 'desc' ? 'asc' : 'desc'; V.sort = d.sort; V.limit = 30; }
   else { if (d.d) V.days = +d.d; if (d.pf) V.pf = d.pf; if (d.hf) V.hf = d.hf; if (d.by) V.by = d.by; V.limit = 30; }
