@@ -27,6 +27,7 @@ async function openSystem({
   machine = { online: true, name: "演示发布机" },
   onDelete = null,
   onPost = null,
+  samples = null,
   hash = "",
 } = {}) {
   const requests = [];
@@ -73,6 +74,8 @@ async function openSystem({
       const ok = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
       const fail = (message, status = 400) => ({ ok: false, status, json: async () => ({ ok: false, error: { message } }) });
       if (path === "/api/bootstrap") return ok({ current, groups, accounts: accounts.map((a) => ({ ...a, groupId: a.groupId ?? current?.id })) });
+      if (path === "/api/samples" && samples) return ok(samples);
+      if (method === "DELETE" && path.startsWith("/api/samples/")) return ok({ deleted: true });
       if (path.startsWith("/api/accounts?")) {
         const gid = new URLSearchParams(path.split("?")[1]).get("group");
         return ok({ accounts: accounts.filter((a) => (a.groupId ?? current?.id) === gid) });
@@ -124,7 +127,8 @@ async function openSystem({
       closest: (sel) => {
         if (sel === "[data-accmenu-wrap]") return inWrap ? {} : null;
         if (sel.includes("cover")) return null;
-        return { dataset };
+        const attribute = (name) => `[data-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}]`;
+        return Object.keys(dataset).some((name) => sel.includes(attribute(name))) ? { dataset } : null;
       },
     };
     for (const fn of mainEvents.click ?? []) await fn({ target, stopPropagation() { stopped = true; } });
@@ -303,4 +307,43 @@ test("ACC-layout-07（HTTP 闭环）：真实 daemon 的 DELETE /api/accounts/:i
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("ACC-bi-12：系统页只给支持取样的账号显示入口，能审核、删除或明确发送", async () => {
+  const capturedAt = Date.now();
+  const sample = {
+    id: "sample-one", accountId: "bili", platform: "bilibili", capturedAt, fieldCount: 1, responseCount: 1,
+    responses: [{ request: { method: "GET" }, response: { "<unsafe-key>": "<x>" } }],
+  };
+  const page = await openSystem({
+    accounts: [
+      { id: "bili", platform: "bilibili", state: "ok", last_ok_at: capturedAt },
+      { id: "dy", platform: "douyin", state: "ok", last_ok_at: capturedAt },
+    ],
+    samples: { platforms: [{ platform: "bilibili", purpose: "需要 B 站的数据样本。" }], samples: [] },
+    onPost(path) {
+      if (path === "/api/samples/capture") return { sample };
+      if (path === "/api/samples/sample-one/send") return { id: sample.id, sentAt: Date.now() };
+    },
+  });
+  assert.match(page.html, /data-sample-capture="bili"/);
+  assert.doesNotMatch(page.html, /data-sample-capture="dy"/);
+
+  await page.click({ sampleCapture: "bili" });
+  assert.match(page.html, /取到 1 个接口响应、1 个字段/);
+  assert.match(page.html, /<summary>查看要发送的内容<\/summary>/);
+  assert.match(page.html, /&lt;unsafe-key&gt;/);
+  assert.doesNotMatch(page.html, /<unsafe-key>/);
+  assert.equal(page.requests.filter(({ path }) => path.endsWith("/send")).length, 0);
+
+  await page.click({ sampleDelete: sample.id });
+  assert(!page.html.includes("查看要发送的内容"));
+  assert.match(page.html, /data-sample-capture="bili"/);
+  assert(page.requests.some(({ path, method }) => path === "/api/samples/sample-one" && method === "DELETE"));
+
+  await page.click({ sampleCapture: "bili" });
+  await page.click({ sampleSend: sample.id });
+  assert.match(page.html, /已发送，谢谢/);
+  assert(!page.html.includes("查看要发送的内容"));
+  assert.equal(page.requests.filter(({ path }) => path.endsWith("/send")).length, 1);
 });

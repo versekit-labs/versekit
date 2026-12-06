@@ -14,6 +14,38 @@ const metricKeys = ["play", "like", "comment", "fav", "share", "fans_delta", "im
   "avg_view_seconds", "finish_rate", "exit_2s_rate", "finish_5s_rate"];
 const retentionKeys = ["s1", "s2", "s3", "s5", "s10", "s30", "s60"];
 
+export class SampleUploadError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Uses the same publisher credential as stats, on the explicit sample-send path only. */
+export async function uploadSample(access, sample) {
+  let receipt;
+  try {
+    const publisher = access?.();
+    if (!publisher?.pushSample) {
+      throw new SampleUploadError("samples_hifabu_login_required", "请先在这台发布机登录 Hifabu，再发送样本。");
+    }
+    receipt = await publisher.pushSample(sample);
+  } catch (err) {
+    if (err instanceof SampleUploadError) throw err;
+    if (err?.code === "samples_destination_invalid") {
+      throw new SampleUploadError("samples_destination_invalid", "数据样本只能发送到 Hifabu 账号后台。");
+    }
+    if (err?.code === "device_inactive" || err?.code === "cloud_connection_changed") {
+      throw new SampleUploadError("samples_hifabu_login_required", "请重新登录 Hifabu，再发送样本。");
+    }
+    throw new SampleUploadError("samples_upload_failed", "没能发送到 Hifabu，样本仍在发布机上，可以再试。");
+  }
+  if (receipt?.id !== sample.id || !Number.isSafeInteger(receipt.expiresAt) || receipt.expiresAt <= sample.capturedAt) {
+    throw new SampleUploadError("samples_receipt_invalid", "Hifabu 没有返回有效的发送回执，请再试一次。");
+  }
+  return receipt;
+}
+
 export function platformAccountKey(platform, platformUid, handle) {
   const identity = platformUid || (handle?.startsWith("internal:") ? null : handle?.replace(/^@/, ""));
   return identity ? sha256(`hifabu-account\n${platform}\n${identity}`) : null;

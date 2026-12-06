@@ -6,6 +6,10 @@
 <title>系统 · Hifabu</title>
 <link rel="stylesheet" href="/app.css">
 <style>
+.sample-review{min-width:0;width:100%;display:grid;gap:8px}
+.sample-review summary{min-height:32px;align-content:center;cursor:pointer}
+.sample-review pre{margin:0;max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.sample-review .acts{justify-self:start}
 /* 系统页：账号 / 发布方案 / 这台发布机 / 通知。 */
 .app .tabs{margin:0 0 6px}
 .app .acc-hd{margin:18px 0 12px;align-items:center}
@@ -192,6 +196,7 @@
   const ui = {
     tab: TABS.some(([k]) => k === HASH.tab) ? HASH.tab : (LEGACY_TAB[location.hash.slice(1)] ?? "accounts"),
     accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
+    sampleRequests: [], samples: [], sampleError: "", sampleActions: new Map(), sampleDetails: new Set(),
     // accountId → { step, qr, text, masked }
     login: {},
     menuAcc: null,        // 正在展开「⋯」菜单的账号 id
@@ -288,12 +293,25 @@
       group ? VK.groupAccounts(group.id) : [],
       group ? VK.today().catch(() => null) : null,
       readPlatforms(),
+      loadSamples(group),
     ]);
     ui.accounts = accounts;
     ui.today = today;
     updatePlatformOptions();
     schedulePlatformRetry();
     await loadSections(group);
+  }
+
+  async function loadSamples(group) {
+    if (!group) return;
+    try {
+      const { platforms, samples } = await VK.request("/api/samples");
+      ui.sampleRequests = platforms ?? [];
+      ui.samples = samples ?? [];
+      ui.sampleError = "";
+    } catch (err) {
+      ui.sampleError = err.message;
+    }
   }
 
   /** 发布方案、发布机、更新、中转：都来自 /api。一块读不到不拖垮别的块。 */
@@ -584,7 +602,48 @@
     }
   }
 
-  function accountRow(a) {
+  function sampleRows(a) {
+    const id = esc(a.id);
+    const requests = ui.sampleRequests.find(({ platform }) => platform === a.platform);
+    const samples = ui.samples.filter(({ accountId, sentAt }) => accountId === a.id && (!sentAt || sentAt + 86_400_000 > Date.now()));
+    const pending = samples.filter(({ sentAt }) => !sentAt);
+    const capture = ui.sampleActions.get(a.id);
+    const changedPlace = ui.egress?.accounts?.some(({ accountId, paused }) => accountId === a.id && paused);
+    const paused = a.paused_until > Date.now() || a.state === "banned";
+    const needsLogin = a.state === "expired" || neverLoggedIn(a) || capture?.error?.code === "samples_login_required";
+    const block = paused ? "这个账号已暂停，恢复后才能取样本。"
+      : changedPlace ? "发布机出口位置变了，请先处理位置变化。"
+      : a.identityConflict ? "登录到了别的号，请先换回这个账号。"
+      : needsLogin ? "先去登录，再取样本。"
+      : "";
+    const notice = requests && !samples.length
+      ? accSub(capture?.busy
+        ? `<p role="status">正在取${esc(pfName(a.platform))}样本…</p>`
+        : `<p>${esc(block || capture?.error?.message || (requests.purpose + " 大约 1 分钟，期间请让发布机自己操作。"))}</p>` +
+          (needsLogin && !paused && !changedPlace && !a.identityConflict && !ui.login[a.id]
+            ? B(`data-login="${id}"`, "去登录")
+            : block ? "" : B(`data-sample-capture="${id}"`, capture?.error ? "再试一次" : "取样本")))
+      : "";
+    const reviews = pending.map((sample) => {
+      const { id, platform, capturedAt, responses, fieldCount, responseCount } = sample;
+      const busy = ui.sampleActions.get(id)?.busy;
+      const failure = ui.sampleActions.get(id)?.error;
+      const safeId = esc(id);
+      const raw = esc(JSON.stringify({ id, platform, capturedAt, responses }, null, 2));
+      return accSub(`<div class="sample-review">
+        <p role="status">取到 ${responseCount} 个接口响应、${fieldCount} 个字段。已去掉个人信息，保留字段名和指标数据。</p>
+        <details data-sample-full="${safeId}"${ui.sampleDetails.has(id) ? " open" : ""}><summary>查看要发送的内容</summary><pre tabindex="0">${raw}</pre></details>
+        <p class="sub">发送到 Hifabu 账号后台，保存 30 天。</p>
+        ${failure ? `<p class="say bad" role="status">${esc(failure.message)}</p>` : ""}
+        <span class="acts">${B(`data-sample-delete="${safeId}"`, busy === "delete" ? "正在删除…" : "不发", "link", busy ? " disabled" : "")}
+        ${B(`data-sample-send="${safeId}"`, busy === "send" ? "正在发送…" : "发送", "btn pri", busy || publisherOffline() ? " disabled" : "")}</span>
+      </div>`, "wait");
+    }).join("");
+    const sent = samples.some(({ sentAt }) => sentAt);
+    return notice + reviews + (sent && !pending.length ? accSub('<p role="status">已发送，谢谢。</p>') : "");
+  }
+
+  function accountRow(a, sampleHtml = "") {
     const st = VK.loginState(a);
     const lg = ui.login[a.id];
     const name = a.display_name || "未命名账号";
@@ -641,6 +700,7 @@
     else if (a.identityConflict) {
       sub = accSub(`<p>${esc(a.identityConflict)}</p><span class="acts">${B(`data-logoutyes="${esc(a.id)}"`, "退出登录，换一个号")}</span>`, "bad");
     }
+    sub += sampleHtml;
     return `<div class="acc-item${sub ? " has-sub" : ""}" data-acc="${esc(a.id)}">` +
       `<div class="acc-row">${pfBadge(a.platform)}<div class="grow acct"><div class="t">${esc(pfName(a.platform))}${note ? `<span class="sub">${esc(note)}</span>` : ""}</div><div class="acc-who">${who}${switchedNote}${platformName}</div></div>${statusCell(a, st, lg)}${accountActions(a, st, lg)}${more}</div>` +
       `${sub}</div>`;
@@ -695,9 +755,10 @@
     const addHtml = ui.addOpen ? addRow(group) : "";
     const addPanel = addHtml ? `<div class="panel acc-add" id="addrow">${addHtml}</div>` : "";
     const list = ui.accounts.length
-      ? ui.accounts.map(accountRow).join("")
+      ? ui.accounts.map((account) => accountRow(account, sampleRows(account))).join("")
       : '<div class="empty">还没有接入平台账号，点右上角「接入账号」开始。</div>';
-    return head + platformsNote() + addPanel + `<div class="panel acc-list">${list}</div>` + checktimeRow();
+    const sampleError = ui.sampleError ? `<p class="say bad" role="status">读不到数据样本：${esc(ui.sampleError)}</p>` : "";
+    return head + platformsNote() + sampleError + addPanel + `<div class="panel acc-list">${list}</div>` + checktimeRow();
   }
 
   // ── 画页面：发布方案与平台规则（ACC-layout-14）────────────────────────────
@@ -1294,6 +1355,41 @@
 
   // ── 登录（就地完成，不跳旧页面）──────────────────────────────────────────
   const post = (path, body) => VK.request(path, { method: "POST", body });
+
+  async function sampleAction(action, id) {
+    if (ui.sampleActions.get(id)?.busy) return;
+    ui.sampleActions.set(id, { busy: action });
+    draw();
+    const path = `/api/samples/${encodeURIComponent(id)}`;
+    try {
+      if (action === "capture") {
+        const { sample } = await post("/api/samples/capture", { account: id });
+        ui.samples = [sample, ...ui.samples.filter((row) => row.id !== sample.id)];
+      } else if (action === "send") {
+        const { sentAt } = await post(`${path}/send`);
+        ui.samples = ui.samples.map((sample) => sample.id === id
+          ? { id, accountId: sample.accountId, sentAt }
+          : sample);
+        ui.sampleDetails.delete(id);
+        setTimeout(draw, Math.max(0, sentAt + 86_400_000 - Date.now()));
+      } else {
+        await VK.request(path, { method: "DELETE" });
+        ui.samples = ui.samples.filter((sample) => sample.id !== id);
+        ui.sampleDetails.delete(id);
+      }
+      ui.sampleActions.delete(id);
+    } catch (error) {
+      ui.sampleActions.set(id, { error });
+    }
+    draw();
+  }
+
+  main.addEventListener("toggle", (event) => {
+    const id = event.target.dataset?.sampleFull;
+    if (!id || !main.contains(event.target)) return;
+    if (event.target.open) ui.sampleDetails.add(id);
+    else ui.sampleDetails.delete(id);
+  }, true);
   const acc = (id) => ui.accounts.find((a) => a.id === id);
   const accPath = (id, what) => `/api/accounts/${encodeURIComponent(id)}/${what}`;
 
@@ -1839,7 +1935,8 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]";
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
+    "[data-sample-capture],[data-sample-send],[data-sample-delete]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -1887,6 +1984,12 @@
       }
       ui.fsBusyKind = null;
       await refresh();
+    } else if (d.sampleCapture) {
+      await sampleAction("capture", d.sampleCapture);
+    } else if (d.sampleSend) {
+      await sampleAction("send", d.sampleSend);
+    } else if (d.sampleDelete) {
+      await sampleAction("delete", d.sampleDelete);
     } else if (d.accmenu) {
       e.stopPropagation?.();
       ui.menuAcc = ui.menuAcc === d.accmenu ? null : d.accmenu;
@@ -1968,7 +2071,11 @@
       try { const r = await post("/api/login-check/time", { time: ct.value }); ui.checktime = { time: r.time, value: r.time, busy: false, note: r.note, bad: false }; toast(r.note); }
       catch (err) { ct.busy = false; ct.bad = true; ct.note = err.message; }
       draw();
-    } else if (d.login) { ui.menuAcc = null; startLogin(d.login); }
+    } else if (d.login) {
+      ui.menuAcc = null;
+      if (!ui.sampleActions.get(d.login)?.busy) ui.sampleActions.delete(d.login);
+      startLogin(d.login);
+    }
     else if (d.loginmode) startLogin(d.id, d.loginmode);
     else if (d.smssend) smsSend(d.smssend);
     else if (d.smsresend) smsSend(d.smsresend, true);

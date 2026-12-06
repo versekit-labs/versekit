@@ -472,7 +472,7 @@ async function qrStatus(accountId, account, session, log = () => {}) {
   return { mode: "qr", state: "waiting", qr: session.qr, ...(refreshed ? { refreshed: true } : {}), note: "等待用手机小红书扫码…" };
 }
 
-function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, offline }) {
+function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, offline, publisherStatsAccess }) {
   const core = createCoreHandlers({
     adapters,
     log,
@@ -483,6 +483,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     machineRelay,
     inbox,
     offline,
+    samples: { access: publisherStatsAccess },
   });
   // 登录也按适配器分派：有 login() 的平台自己决定怎么登录（B站=页面扫码），
   // 没有的继续走下面写死的网页登录地址。命令定义不新增，复用 account.login.* / account.reauth。
@@ -1028,7 +1029,7 @@ async function cmdServe() {
       emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
     },
   });
-  const handlers = daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox: () => inbox, offline });
+  const handlers = daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox: () => inbox, offline, publisherStatsAccess });
   if (!offline) {
     inbox = createPublisherInbox({
       stateDir: paths().state, identity: publisherIdentity, refresh: refreshPublisherInbox,
@@ -2158,6 +2159,15 @@ async function cmdPublish() {
   return data;
 }
 
+async function cmdSamples() {
+  const command = findCommand(`samples.${pos[1] ?? ""}`);
+  if (!command) throw new Error(COMMANDS.filter(({ name }) => name.startsWith("samples.")).map(({ cli }) => cli.usage).join("\n"));
+  const [parameter] = Object.keys(command.args);
+  if (pos.length !== (parameter ? 3 : 2)) throw new Error(command.cli.usage);
+  const data = await send(command.name, parameter ? { [parameter]: pos[2] } : {}, { timeout: 100_000 });
+  out(data);
+}
+
 async function cmdCollect() {
   if (pos[1] === "status") {
     const data = await send("collect.status", val("--group") ? { group: val("--group") } : {});
@@ -2551,6 +2561,7 @@ function usage() {
       `  ${findCommand("relay.retry").cli.usage}`,
       `  ${findCommand("inbox.status").cli.usage}`,
       ...COMMANDS.filter(({ name }) => name.startsWith("cloud.")).map(({ cli }) => `  ${cli.usage}`),
+      ...COMMANDS.filter(({ name }) => name.startsWith("samples.")).map(({ cli }) => `  ${cli.usage}`),
       "  hifabu plan show / set / reset                              看、改、恢复默认的发布方案（哪种成片发到哪些平台）",
       "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（待确认，建议时间守平台规则）",
       "  hifabu machine [--group <组>]                               发布机：心跳、排着要发、正在发、等你确认",
@@ -2614,6 +2625,7 @@ try {
   else if (cmd === "publish") await cmdPublish();
   else if (cmd === "cut") await cmdCut();
   else if (cmd === "collect") await cmdCollect();
+  else if (cmd === "samples") await cmdSamples();
   else if (cmd === "stats") await cmdStats();
   else if (cmd === "schedule") await cmdSchedule();
   else if (cmd === "platforms") await cmdPlatforms();
