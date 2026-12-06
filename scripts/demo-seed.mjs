@@ -8,6 +8,7 @@
 //   · 已发布：三条，24 小时播放分别是平时的 4 倍（好）、1 倍（正常）、0.3 倍（差）
 //   · 出问题：一条 failed，带 error_code 与人话
 //   · 账号历史作品：几条不是从 Hifabu 发的；抖音暂停中，YouTube 登录过期
+//   · 近 30 天按天的快照和各账号粉丝总数（数据页的合计、大图、作品表）：12 天前整天缺采，几个账号停在几天前
 // 账号全是假的，且 last_checked_at 都写成「刚刚」——哪怕有人误起了不带 --offline 的服务，
 // 调度器也不会马上给它们排体检。
 //
@@ -133,6 +134,66 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
   listed("youtube", now - 3 * DAY, [["demo_post_y1", "演示·YouTube 上的旧作品", 35, 388]]);
   pauseAccount(accounts.douyin, { until: now + 2 * DAY, reason: "平台要求验证，先停下自动操作", source: "demo" });
   db.prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(accounts.youtube);
+
+  // 5. 按天的快照和账号粉丝总数（#906）：数据页的合计、按天大图和作品表要「随时间多次采」的数据。
+  //    走 recordListPage（和真实采集同一条写入路径），不直接写表。只补比发布晚 31 小时以上的快照，
+  //    避开发布后 24 小时（含前后 6 小时）那一刻，所以上面的倍数（4 倍 / 1 倍 / 0.3 倍）不变。
+  //    再补一批更早的作品（35–75 天前），让「前 28 天」那一段也有数。
+//    故意留缺口：12 天前整天没采；小红书停在 2 天前；抖音停在 1 天前；YouTube 登录过期，停在 3 天前。
+  const SERIES_DAYS = 70;
+  const GAP_DAY = 12;
+  const stoppedAfter = { tiktok: 0, bilibili: 0, xiaohongshu: 2, douyin: 1, youtube: 3 };
+  const followers0 = { tiktok: 640, bilibili: 3110, xiaohongshu: 8420, douyin: 12350, youtube: 412 };
+  const growth = { tiktok: 3, bilibili: 9, xiaohongshu: 26, douyin: 31, youtube: 1 };
+  // 各平台给哪些指标（演示假设）：YouTube 只有播放、赞、评；B 站没有退出率和完播率。
+  const shape = {
+    xiaohongshu: ["like", "comment", "fav", "share", "fans_delta", "impressions", "ctr", "exit_2s_rate", "finish_5s_rate", "finish_rate", "avg_view_seconds"],
+    douyin: ["like", "comment", "fav", "share", "fans_delta", "finish_rate", "avg_view_seconds"],
+    tiktok: ["like", "comment", "fav", "share", "fans_delta", "finish_rate", "avg_view_seconds"],
+    bilibili: ["like", "comment", "fav", "share", "fans_delta", "avg_view_seconds"],
+    youtube: ["like", "comment"],
+  };
+  for (const platform of Object.keys(accounts)) {
+    listed(platform, now - stoppedAfter[platform] * DAY - 2 * HOUR, [[36, 620], [44, 410], [53, 880], [61, 350], [74, 540]].map(([daysAgo, play], i) =>
+      [`demo_old_${platform}_${i}`, `演示·更早的作品 ${platform} ${i + 1}`, daysAgo, play]));
+  }
+  const hash = (text) => [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const grown = (age) => 1 - Math.exp(-age / 4) + 0.02 * age;
+  const platformOf = new Map(Object.entries(accounts).map(([platform, id]) => [id, platform]));
+  const stored = db.prepare(
+    `SELECT p.id, p.account_id AS accountId, p.external_id AS externalId, p.url, p.title, p.published_at AS publishedAt,
+            (SELECT s.captured_at FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS lastAt,
+            (SELECT json_extract(s.metrics_json, '$.play') FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS lastPlay
+       FROM post p WHERE p.published_at IS NOT NULL`,
+  ).all().filter((r) => r.lastPlay != null);
+  const metricsAt = (post, platform, capturedAt) => {
+    const age = (capturedAt - post.publishedAt) / DAY;
+    const play = Math.round(post.lastPlay * grown(age) / grown((post.lastAt - post.publishedAt) / DAY));
+    const h = hash(post.externalId);
+    const unit = (n) => ((h >>> n) % 100) / 100; // 这条作品自己的个性：0–0.99
+    const all = {
+      like: Math.round(play * (0.03 + 0.03 * unit(1))), comment: Math.round(play * (0.003 + 0.006 * unit(2))),
+      fav: Math.round(play * (0.008 + 0.03 * unit(3))), share: Math.round(play * (0.003 + 0.012 * unit(4))),
+      fans_delta: Math.round(play * (0.0008 + 0.005 * unit(5))),
+      impressions: Math.round(play * (4 + 4 * unit(6))), ctr: Math.round((0.045 + 0.07 * unit(7)) * 1000) / 1000,
+      exit_2s_rate: Math.round((0.24 + 0.3 * unit(8)) * 1000) / 1000, finish_5s_rate: Math.round((0.36 + 0.3 * unit(9)) * 1000) / 1000,
+      finish_rate: Math.round((0.08 + 0.25 * unit(10)) * 1000) / 1000, avg_view_seconds: Math.round(14 + 40 * unit(11)),
+    };
+    return { play, ...Object.fromEntries(shape[platform].map((key) => [key, all[key]])) };
+  };
+  for (let k = SERIES_DAYS; k >= 0; k--) {
+    if (k === GAP_DAY) continue;
+    const capturedAt = now - k * DAY - 5 * HOUR;
+    for (const [platform, accountId] of Object.entries(accounts)) {
+      if (k < stoppedAfter[platform]) continue;
+      const posts = stored.filter((r) => r.accountId === accountId && capturedAt >= r.publishedAt + 31 * HOUR).map((r) => ({
+        externalId: r.externalId, title: r.title, url: r.url, publishedAt: r.publishedAt, source: "api", status: "ok",
+        metrics: metricsAt(r, platform, capturedAt),
+      }));
+      const followersTotal = followers0[platform] + (SERIES_DAYS - k) * growth[platform] + (growth[platform] >= 9 ? hash(`${platform}${k}`) % 3 : 0);
+      recordListPage(accountId, posts, { capturedAt, followersTotal });
+    }
+  }
 
   const works = db.prepare("SELECT COUNT(*) n FROM work").get().n;
   const publishes = db.prepare("SELECT COUNT(*) n FROM publish").get().n;

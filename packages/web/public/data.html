@@ -6,57 +6,69 @@
 <title>数据 · Hifabu</title>
 <link rel="stylesheet" href="/app.css">
 <style>
-.d-top{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
-.app .d-card{display:block;min-width:0;padding:14px 16px;color:inherit;text-decoration:none}
-.app a.d-card:hover,.app a.d-item:hover,.d-fold:hover{background:var(--hover)}
-.d-k{font-size:12px;color:var(--ink2)}
-.d-big{display:flex;align-items:center;gap:8px;margin:4px 0;font-size:20px}
-.d-clip{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.d-sec{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:26px 0 8px}
-.d-tip summary{display:inline-flex;align-items:center;min-height:32px;cursor:pointer;list-style:none;font-size:12px;color:var(--ink2)}
-.d-tip summary::-webkit-details-marker{display:none}
-.d-tip[open]{flex-basis:100%}
-.d-tip p{font-size:13px;color:var(--ink2)}
-.d-pf{display:grid;grid-template-columns:112px minmax(0,1fr) 52px;gap:16px;align-items:center;min-height:52px;padding:0 16px;border-bottom:1px solid var(--line2)}
-.d-pf .n{text-align:right;font-size:12px;color:var(--ink2);white-space:nowrap}
-.d-pf .none{grid-column:2/-1;text-align:right;font-size:12px;color:var(--ink2)}
-.d-pf.scale{min-height:30px;border-bottom:0;font-size:12px;color:var(--ink2)}
-.d-pf.scale .axis{grid-column:2}
-.d-pf.scale .axis span:first-child{transform:none}.d-pf.scale .axis span:last-child{transform:translateX(-100%)}
-.app .d-item{display:grid;grid-template-columns:56px minmax(0,1fr) 20px 84px 110px 64px;grid-template-areas:"th t pf num bar x";gap:12px;align-items:center;min-height:56px;padding:12px 16px;border-top:1px solid var(--line2);color:inherit;text-decoration:none}
-.app .d-item:first-child{border-top:0}
-.d-item .cv{grid-area:th}.d-item .t{grid-area:t;min-width:0}.d-item .t b{font-weight:600}.d-item .t .sub{display:block}
-.d-item .pf{grid-area:pf}
-.d-num{grid-area:num;text-align:right;font-weight:600}.d-num small{display:block;font-weight:400;font-size:12px;color:var(--ink2)}
-.d-item .typ{grid-area:bar;width:110px}.d-item .typ u{left:25%}
-.d-item .x{grid-area:x;text-align:right}
-.d-fold{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;min-height:48px;padding:10px 16px;border:0;border-top:1px solid var(--line2);border-radius:0 0 var(--r-lg) var(--r-lg);background:none;font:inherit;font-size:13px;color:var(--ink2);text-align:left;cursor:pointer}
-.d-fold:first-child{border-top:0;border-radius:var(--r-lg)}
-.d-fold:not(:last-child){border-radius:0}
-.d-fold[aria-expanded=true]{border-radius:0}
-.d-missing{border-top:1px solid var(--line2)}
-.d-missing:first-child{border-top:0}
-.d-missing summary::-webkit-details-marker{display:none}
-.d-missing .d-collapse,.d-missing[open] .d-expand{display:none}
-.d-missing[open] .d-collapse{display:inline}
-.d-item a.t{color:inherit;text-decoration:none}
-.d-item a.t:hover b{text-decoration:underline}
-.d-status{grid-column:4/-1;grid-row:1;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:0 8px}
 .d-notes{display:grid;gap:8px;margin-bottom:14px}
 .app .d-notes .note{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0 12px;overflow-wrap:anywhere}
-.d-ext{grid-column:5/-1;grid-row:1;text-align:right;font-size:12px;color:var(--ink2)}
-.app div.d-item:has(.d-ext):hover{background:none}
+/* 合计行 */
+.d-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.app .d-kpi{display:block;width:100%;min-width:0;padding:16px 20px 14px;border:0;border-right:1px solid var(--line2);border-bottom:2px solid transparent;border-radius:0;background:none;text-align:left;color:inherit}
+.d-kpi:last-child{border-right:0}
+.d-kpi:first-child{border-radius:var(--r-lg) 0 0 0}.d-kpi:last-child{border-radius:0 var(--r-lg) 0 0}
+.d-kpi:hover{background:var(--hover)}
+.d-kpi[aria-expanded=true]{border-bottom-color:var(--ink)}
+.d-kpi .k{display:block;font-size:13px;color:var(--ink2)}
+.d-kpi .v{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;font-size:24px;font-weight:600;line-height:1.25;letter-spacing:-.01em}
+.d-kpi .v svg{width:96px;height:28px;flex:none;margin-bottom:5px}
+.d-kpi .dl{display:block;font-size:13px;color:var(--ink2)}
+.d-kpi .dl b{font-weight:600}.d-kpi .dl .up{color:var(--good)}.d-kpi .dl .dn{color:var(--bad)}
+.d-hint{padding:0 20px 12px;font-size:12px;color:var(--ink2)}
+/* 按天大图 */
+.d-big{border-top:1px solid var(--line)}
+.d-chart{position:relative;padding:18px 64px 30px 20px}
+.d-plot{position:relative;height:220px}
+.d-plot svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.d-plot .gl{position:absolute;left:0;right:0;height:1px;background:var(--line2)}
+.d-plot .yl{position:absolute;left:100%;margin-left:10px;transform:translateY(-50%);font-size:12px;color:var(--ink3);white-space:nowrap}
+.d-plot .xl{position:absolute;top:100%;margin-top:8px;font-size:12px;color:var(--ink3);white-space:nowrap;transform:translateX(-50%)}
+.d-plot .xl.first{transform:none}.d-plot .xl.end{transform:translateX(-100%)}
+.d-plot .mk{position:absolute;bottom:-4px;width:7px;height:7px;margin-left:-3.5px;border-radius:50%;background:var(--paper);border:1.5px solid var(--ink2)}
+.d-plot .cur{position:absolute;top:0;bottom:0;width:1px;background:var(--ink3);pointer-events:none}
+.d-plot .hit{position:absolute;inset:0 0 -12px 0;border-radius:4px}
+.d-plot .gap{position:absolute;top:0;bottom:0;right:0;background:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%278%27 height=%278%27%3E%3Cpath d=%27M-1 1l2-2M0 8l8-8M7 9l2-2%27 stroke=%27%23d3d5d1%27 stroke-width=%271%27/%3E%3C/svg%3E")}
+.d-tip{position:absolute;z-index:5;top:8px;min-width:190px;max-width:280px;padding:10px 12px;background:var(--ink);color:#fffffe;border-radius:8px;font-size:12px;line-height:1.55;pointer-events:none}
+.d-tip b{font-size:13px}.d-tip .o{color:var(--ctl)}
+.d-lg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--ink2);padding:0 20px 14px}
+.d-lg i{display:inline-block;width:18px;height:0;border-top:2px solid var(--ink);vertical-align:middle;margin-right:6px}
+.d-lg i.p{border-top:1.5px dashed var(--ink3)}
+.d-lg i.dot{width:7px;height:7px;border:1.5px solid var(--ink2);border-radius:50%}
+.d-lg i.hatch{width:18px;height:10px;border:0;background:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%278%27 height=%278%27%3E%3Cpath d=%27M-1 1l2-2M0 8l8-8M7 9l2-2%27 stroke=%27%23d3d5d1%27 stroke-width=%271%27/%3E%3C/svg%3E")}
+/* 筛选行 */
+.d-filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:28px 0 10px}
+/* 作品表 */
+.d-tbl th .d-th{display:inline-flex;align-items:center;justify-content:flex-end;gap:3px;min-height:32px;min-width:32px;padding:0;border:0;background:none;font:inherit;font-weight:600;color:inherit;cursor:pointer;white-space:nowrap}
+.d-tbl th[aria-sort] .d-th{color:var(--ink)}
+.d-tbl .d-th:hover{color:var(--ink)}
+.d-tbl th:first-child,.d-tbl td:first-child{position:sticky;left:0;z-index:1;background:var(--paper)}
+.d-tbl td.n{white-space:nowrap}
+.d-tbl td.srt{font-weight:700}
+.d-tbl td .mb{display:block;height:3px;margin-top:4px;border-radius:var(--r-xs,3px);background:var(--ink2);margin-left:auto}
+.d-tbl .wcell{min-width:260px}
+.d-tbl .wcell b{max-width:300px}
+.d-tbl td svg{display:block;width:72px;height:22px;margin-left:auto}
+.d-tbl .na{color:var(--ink3)}
+.d-tag{margin-left:6px;padding:0 5px;border:1px solid var(--line);border-radius:5px;font-size:12px;color:var(--ink2);white-space:nowrap}
+.d-more{display:flex;justify-content:center;margin-top:10px}
+.d-more .link{min-height:36px}
+.d-gone{color:var(--bad)}
 @media (max-width:860px){
-  .d-ext{grid-column:3/-1;grid-row:3;text-align:left}
-  .d-top{grid-template-columns:minmax(0,1fr)}
-  .d-pf{grid-template-columns:96px minmax(0,1fr) 40px;gap:10px;padding:0 12px}
-  .app .d-item{grid-template-columns:56px 20px minmax(0,1fr) auto;grid-template-areas:"th t t t" "th pf num x";row-gap:4px;column-gap:10px;padding:12px}
-  .d-num{text-align:left}.d-num small{display:inline;margin-left:6px}
-  .d-status{grid-column:3/-1;grid-row:2;justify-content:flex-start}
-  .d-item .typ{display:none}
+  .d-kpis{grid-template-columns:minmax(0,1fr)}
+  .app .d-kpi{border-right:0;border-bottom:1px solid var(--line2);padding:12px 16px}
+  .d-kpi:first-child,.d-kpi:last-child{border-radius:0}
+  .app .d-kpi[aria-expanded=true]{border-bottom-color:var(--line2);box-shadow:inset 3px 0 0 var(--ink)}
+  .d-chart{padding:14px 52px 30px 14px}
   /* 内边距 4px：横向滚动会裁掉超出的部分，给焦点环留位置。 */
-  .app .dbar .seg:has([data-pf]){flex-wrap:nowrap;overflow-x:auto;padding:4px}
-  .app .seg button[data-pf]{flex:none}
+  .app .d-filters{flex-wrap:nowrap;overflow-x:auto;padding:4px;margin:24px -4px 6px}
+  .app .d-filters .seg{flex:none;flex-wrap:nowrap}
+  .d-tbl .wcell{min-width:200px}.d-tbl .wcell b{max-width:150px}
 }
 </style>
 </head>
@@ -78,22 +90,33 @@
   const main = document.getElementById("main");
   const state = { covers: new Map() };
   const { esc, cover, pfBadge, pfName, when, fmt, ratioText, ratioCls } = window.VKPanel(state);
-  const view = { days: 30, pf: "all", sort: "x", more: false, rows: [], posts: [], accounts: [] };
   const DAY = 864e5;
-
-  // 点的位置：0.25 倍 … 4 倍，对数刻度，平时在正中。倍数本身是内核算好的，这里只换成位置。
-  const pos = (x) => Math.max(0, Math.min(1, (Math.log2(x) + 2) / 4)) * 100;
-  const mult = (r) => r.baseline?.multiple ?? null;
-  const play = (r) => r.baseline?.play24h ?? null;
-  const hasNoData = (r) => play(r) == null && r.latest == null;
+  const PAGE = 30;
+  const view = {
+    days: 28, pf: "all", hf: "all", by: "post", sort: "play", dir: "desc", limit: PAGE, open: null,
+    rows: [], posts: [], accounts: [], daily: new Map(), series: new Map(), pending: false, readError: null, loadedAt: null,
+  };
+  const METRICS = [["fans_delta", "涨粉"], ["play", "播放"], ["interactions", "互动"]];
+  const COLS = [
+    ["play", "播放"], ["fans_delta", "涨粉"], ["fav_rate", "收藏/播放"], ["share_rate", "分享/播放"],
+    ["exit_2s_rate", "2 秒退出率"], ["finish_rate", "完播率"], ["x", "24 小时倍数"],
+  ];
+  const RATE = new Set(["fav_rate", "share_rate", "exit_2s_rate", "finish_rate"]);
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const localDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+  const shortDay = (day) => day.slice(5);
+  const clock = (ms) => { const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
   const workHref = (r) => `/work?id=${encodeURIComponent(r.workId)}${r.cutId ? "&cut=" + encodeURIComponent(r.cutId) : ""}`;
+  const httpUrl = (u) => (/^https?:\/\//i.test(u ?? "") ? u : null);
 
+  // ---------------------------------------------------------------- 读数据
   async function load() {
     const [data, posts, collect] = await Promise.all([VK.stats(), VK.statsPosts(), VK.collectStatus()]);
     view.rows = data.rows ?? [];
     view.posts = posts.rows ?? [];
     view.accounts = collect.accounts ?? [];
     view.migrationWarning = data.migrationWarning ?? posts.migrationWarning;
+    view.loadedAt = Date.now();
     try {
       state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
     } catch {
@@ -101,35 +124,122 @@
     }
   }
 
-  // 最近 90 天的全部作品。经 Hifabu 发的按 publishId 对上 stats.works（倍数、作品链接都在那边）；
-  // 还没有作品记录的平台稿（比如拿不到平台 id 的）照样列出来。
+  // 一个账号的按天结果，缺什么都按「没有数据」处理，不补 0。
+  const normalize = (body) => ({
+    current: { total: body?.current?.total ?? null, points: body?.current?.points ?? [] },
+    previous: { total: body?.previous?.total ?? null, points: body?.previous?.points ?? [] },
+    accounts: body?.accounts ?? [],
+  });
+  // 选了平台时，按这个平台的每个账号分别取，再逐天相加；这一天所有账号都没有就还是空。
+  function combine(parts) {
+    const sum = (list) => (list.every((v) => v == null) ? null : list.reduce((s, v) => s + (v ?? 0), 0));
+    const period = (key) => ({
+      total: sum(parts.map((p) => p[key].total)),
+      points: (parts[0]?.[key].points ?? []).map(({ day }, i) => ({ day, value: sum(parts.map((p) => p[key].points[i]?.value ?? null)) })),
+    });
+    return { current: period("current"), previous: period("previous"), accounts: parts.flatMap((p) => p.accounts) };
+  }
+  const dailyKey = (metric) => `${view.days}|${view.pf}|${metric}`;
+  const daily = (metric) => view.daily.get(dailyKey(metric)) ?? null;
+  async function loadDaily() {
+    const targets = view.pf === "all" ? [null] : view.accounts.filter((a) => a.platform === view.pf).map((a) => a.accountId);
+    await Promise.all(METRICS.map(async ([metric]) => {
+      const key = dailyKey(metric);
+      if (view.daily.has(key)) return;
+      const parts = await Promise.all(targets.map(async (account) => normalize(await VK.statsDaily({ metric, days: view.days, account }))));
+      view.daily.set(key, combine(parts));
+    }));
+  }
+  let reading = 0;
+  async function refreshDaily() {
+    const mine = ++reading;
+    view.pending = true;
+    view.readError = null;
+    draw();
+    try {
+      await loadDaily();
+    } catch {
+      if (mine === reading) view.readError = { at: view.loadedAt };
+    }
+    if (mine !== reading) return;
+    view.pending = false;
+    draw();
+  }
+
+  // ---------------------------------------------------------------- 作品
+  // 最近 90 天的全部作品。经 Hifabu 发的按 publishId 对上 stats.works（倍数、封面、作品链接）；
+  // 还没有作品记录的平台稿也照样列出来。
   function entries(now) {
-    const since = now - 90 * DAY;
     const mine = new Map(view.rows.map((r) => [r.publishId, r]));
     const seen = new Set();
     const list = [];
+    const make = (post, r) => {
+      const metrics = post?.latest?.metrics ?? r?.latest?.metrics ?? {};
+      const at = r?.publishedAt ?? post?.publishedAt;
+      return {
+        id: post?.id ?? `publish_${r.publishId}`, post, r, platform: post?.platform ?? r.platform, at,
+        title: post?.title || r?.title || "", metrics, ratios: post?.ratios ?? {}, hasData: Object.keys(metrics).length > 0,
+        fromHifabu: Boolean(post?.publishId || r), goneAt: post?.goneAt ?? null,
+        multiple: r && at != null && at <= now - DAY ? r.baseline?.multiple ?? null : null,
+      };
+    };
     for (const post of view.posts) {
       const r = post.publishId ? mine.get(post.publishId) : null;
       if (r) seen.add(r.publishId);
-      list.push({ post, r, platform: post.platform, at: r?.publishedAt ?? post.publishedAt });
+      list.push(make(post, r));
     }
-    for (const r of view.rows) {
-      if (!seen.has(r.publishId)) list.push({ post: null, r, platform: r.platform, at: r.publishedAt });
-    }
-    return list.filter((e) => e.at != null && e.at >= since && e.at <= now);
+    for (const r of view.rows) if (!seen.has(r.publishId)) list.push(make(null, r));
+    return list.filter((e) => e.at != null && e.at >= now - 90 * DAY && e.at <= now);
   }
+  const valueOf = (e, key) => {
+    const v = key === "x" ? e.multiple : key in e.ratios ? e.ratios[key] : e.metrics[key];
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  };
+  const showValue = (e, key) => {
+    const v = valueOf(e, key);
+    if (v == null) return `<span class="na" title="${esc(key === "x" ? "只有从 Hifabu 发、满 24 小时的作品才有" : e.hasData ? "这个平台不提供" : "还没采到数据")}">—</span>`;
+    if (key === "x") return `<span class="x ${ratioCls(v)}">${ratioText(v)}</span>`;
+    return RATE.has(key) ? `${(v * 100).toFixed(1)}%` : fmt(v);
+  };
 
-  // 账号状况：没事就什么都不显示。
-  function notes() {
+  // ---------------------------------------------------------------- 图
+  const shortN = (n) => (n >= 10000 ? `${(n / 10000).toFixed(n % 10000 ? 1 : 0)} 万` : fmt(Math.round(n)));
+  const nice = (m) => {
+    if (m <= 0) return 1;
+    const e = 10 ** Math.floor(Math.log10(m)), f = m / e;
+    return (f <= 1 ? 1 : f <= 1.2 ? 1.2 : f <= 1.6 ? 1.6 : f <= 2 ? 2 : f <= 3 ? 3 : f <= 4 ? 4 : f <= 6 ? 6 : f <= 8 ? 8 : 10) * e;
+  };
+  // 没有数据的那天断开，不连线。
+  const pathOf = (values, max) => {
+    const n = values.length;
+    let d = "", pen = false;
+    values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${n > 1 ? (i / (n - 1)) * 100 : 0} ${100 - (Math.max(0, v) / max) * 100}`;
+      pen = true;
+    });
+    return d;
+  };
+  const line = (values, label = "") => {
+    const max = Math.max(1, ...values.map((v) => v ?? 0));
+    return `<svg viewBox="0 -4 100 108" preserveAspectRatio="none" ${label ? `role="img" aria-label="${label}"` : 'aria-hidden="true"'}><path d="${pathOf(values, max)}" fill="none" stroke="var(--ink2)" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`;
+  };
+  const sparkOf = (points) => (points.length < 2 ? "" : line(points, "发布后 14 天的播放"));
+
+  // ---------------------------------------------------------------- 账号提示
+  const labelOf = (a) => {
     const known = VK.snapshot()?.accounts ?? [];
-    const label = (a) => {
-      const twin = view.accounts.filter((o) => o.platform === a.platform).length > 1;
-      const info = known.find((k) => k.id === a.accountId);
-      return pfName(a.platform) + (twin && info ? ` ${info.display_name || info.handle}` : "");
-    };
-    const note = (kind, a, text, link = "", cls = "") =>
-      `<div class="note${cls}" role="status" data-note="${kind}"><span>${esc(label(a))} ${esc(text)}</span>${link}</div>`;
+    const twin = view.accounts.filter((o) => o.platform === a.platform).length > 1;
+    const info = known.find((k) => k.id === a.accountId);
+    return pfName(a.platform) + (twin && info ? ` ${info.display_name || info.handle}` : "");
+  };
+  function notes() {
     const toAccount = (a, text) => `<a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(a.accountId)}">${text}</a>`;
+    const note = (kind, a, text, link = "", cls = "") => {
+      // 看全部平台时，停更的账号不在合计里：说明白（ACC-bi-03）。
+      const tail = view.pf === "all" && (kind === "expired" || kind === "paused") ? `。合计里不含 ${pfName(a.platform)} 这之后的数字` : "";
+      return `<div class="note${cls}" role="status" data-note="${kind}"><span>${esc(labelOf(a))} ${esc(text + tail)}</span>${link}</div>`;
+    };
     const out = [];
     for (const a of view.accounts) {
       if (a.state === "expired") {
@@ -143,132 +253,231 @@
     }
     for (const a of view.accounts) {
       if (a.backfill?.state !== "running") continue;
-      out.push(`<div class="note" role="status" data-note="backfill"><span>正在取 ${esc(label(a))} 过去 90 天的作品，已取 ${fmt(a.backfill.posts)} 条</span></div>`);
+      out.push(`<div class="note" role="status" data-note="backfill"><span>正在取 ${esc(labelOf(a))} 过去 90 天的作品，已取 ${fmt(a.backfill.posts)} 条</span></div>`);
+    }
+    if (view.readError) {
+      const missing = METRICS.some(([m]) => !daily(m));
+      out.push(`<div class="note bad" role="status" data-note="read"><span>${missing ? "没读到按天的数据。" : `没读到数据，已显示上次的结果（${clock(view.readError.at ?? Date.now())}）。`}</span><button type="button" class="link" data-retry>重试</button></div>`);
     }
     return out.length ? `<div class="d-notes">${out.join("")}</div>` : "";
   }
 
+  // 只看一个平台时，停更的账号：停更那天之后不连线、画斜纹。
+  function haltedFrom(points) {
+    if (view.pf === "all") return null;
+    const now = Date.now();
+    const halted = view.accounts.filter((a) => a.platform === view.pf && (a.state === "expired" || a.state === "banned" || (a.pausedUntil && a.pausedUntil > now)));
+    if (!halted.length) return null;
+    const known = daily("play")?.accounts ?? [];
+    const last = halted.map((a) => known.find((k) => k.accountId === a.accountId)?.lastDay ?? (a.lastCollectedAt ? localDay(a.lastCollectedAt) : null)).filter(Boolean).sort()[0];
+    if (!last) return null;
+    const i = points.findIndex((p) => p.day > last);
+    return i < 0 ? null : i;
+  }
+
+  let chart = null; // 鼠标放上去时读这里
+  function bigChart(metric, name, scoped) {
+    const d = daily(metric);
+    chart = null;
+    if (!d || !d.current.points.length) return `<div class="d-big" id="d-chart"><div class="empty">${view.pending ? "正在读…" : "没读到这段时间的数据。"}</div></div>`;
+    const cur = d.current.points, prev = d.previous.points;
+    if (cur.every((p) => p.value == null)) return `<div class="d-big" id="d-chart"><div class="empty">这段时间没有${esc(name)}数据。</div></div>`;
+    const n = cur.length;
+    const max = nice(Math.max(1, ...cur.map((p) => p.value ?? 0), ...prev.map((p) => p.value ?? 0)) * 1.05);
+    const byDay = new Map();
+    for (const e of scoped) {
+      const day = localDay(e.at);
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push(e.title || "（没有标题）");
+    }
+    const marks = cur.map((p, i) => ({ i, titles: byDay.get(p.day) })).filter((m) => m.titles);
+    const gapAt = haltedFrom(cur);
+    chart = { name, cur, prev, marks: new Map(marks.map((m) => [m.i, m.titles])), n, days: view.days };
+    const at = (i) => (n > 1 ? (i / (n - 1)) * 100 : 0);
+    return `<div class="d-big" id="d-chart"><div class="d-chart"><div class="d-plot">
+      ${[0, .5, 1].map((f) => `<span class="gl" style="top:${100 - f * 100}%"></span><span class="yl" style="top:${100 - f * 100}%">${shortN(max * f)}</span>`).join("")}
+      ${gapAt != null ? `<span class="gap" style="left:${at(gapAt)}%" title="登录过期或暂停，这几天没有数据"></span>` : ""}
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        ${prev.length ? `<path d="${pathOf(prev.map((p) => p.value), max)}" fill="none" stroke="var(--ink3)" stroke-width="1.25" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/>` : ""}
+        <path d="${pathOf(cur.map((p) => p.value), max)}" fill="none" stroke="var(--ink)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>
+      ${marks.map((m) => `<span class="mk" style="left:${at(m.i)}%"></span>`).join("")}
+      <span class="xl first" style="left:0">${shortDay(cur[0].day)}</span><span class="xl" style="left:50%">${shortDay(cur[Math.round((n - 1) / 2)].day)}</span><span class="xl end" style="left:100%">${shortDay(cur[n - 1].day)}</span>
+      <div class="hit" tabindex="0" role="group" aria-label="${esc(name)}按天的数字，左右键看每一天"></div>
+    </div></div>
+    <div class="d-lg"><span><i></i>最近 ${view.days} 天，每天新增</span>${prev.length ? `<span><i class="p"></i>前 ${view.days} 天</span>` : ""}<span><i class="dot"></i>这天发了作品</span>${gapAt != null ? '<span><i class="hatch"></i>停更之后没有数据</span>' : ""}</div></div>`;
+  }
+  const clearTip = (plot) => plot?.querySelectorAll(".d-tip,.cur").forEach((x) => x.remove());
+  function showTip(plot, i) {
+    clearTip(plot);
+    if (!chart) return;
+    i = Math.max(0, Math.min(chart.n - 1, i));
+    const v = (x) => (x == null ? "没有数据" : fmt(Math.round(x)));
+    const titles = chart.marks.get(i);
+    const shown = titles ? titles.slice(0, 3).map(esc).join("；") + (titles.length > 3 ? `；等 ${titles.length} 条` : "") : "";
+    const left = chart.n > 1 ? i / (chart.n - 1) : 0;
+    plot.insertAdjacentHTML("beforeend", `<span class="cur" style="left:${left * 100}%"></span><div class="d-tip" style="${left > 0.5 ? "right" : "left"}:${(left > 0.5 ? 1 - left : left) * 100}%;margin:0 12px"><b>${shortDay(chart.cur[i].day)}</b><br>每天新增${esc(chart.name)} ${v(chart.cur[i].value)}${chart.prev[i] ? `<br><span class="o">前 ${chart.days} 天同一天 ${v(chart.prev[i].value)}</span>` : ""}${shown ? `<br><span class="o">这天发了：</span>${shown}` : ""}</div>`);
+  }
+  let cursor = 0;
+  main.addEventListener("mousemove", (e) => {
+    const hit = e.target.closest?.(".hit");
+    if (!hit || !chart) return;
+    const r = hit.getBoundingClientRect();
+    cursor = Math.round(((e.clientX - r.left) / r.width) * (chart.n - 1));
+    showTip(hit.parentElement, cursor);
+  });
+  main.addEventListener("mouseout", (e) => { if (e.target.closest?.(".hit")) clearTip(e.target.closest(".d-plot")); });
+  main.addEventListener("focusout", (e) => { if (e.target.closest?.(".hit")) clearTip(e.target.closest(".d-plot")); });
+  main.addEventListener("keydown", (e) => {
+    const hit = e.target.closest?.(".hit");
+    if (!hit || !chart || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    cursor = e.key === "Home" ? 0 : e.key === "End" ? chart.n - 1 : cursor + (e.key === "ArrowLeft" ? -1 : 1);
+    cursor = Math.max(0, Math.min(chart.n - 1, cursor));
+    showTip(hit.parentElement, cursor);
+  });
+
+  // ---------------------------------------------------------------- 合计行
+  function kpi([metric, name], scoped) {
+    const d = daily(metric);
+    const open = view.open === metric;
+    const label = view.pf === "all" ? `${name} · 各平台合计` : name;
+    let text;
+    if (!d) text = view.pending ? "正在读…" : "没读到数据";
+    else if (scoped.length < 5) text = "条数少，只能看个大概";
+    else if (d.current.total == null) text = "这段时间没有数据";
+    else if (d.previous.total == null) text = "没有上一段";
+    else {
+      const diff = d.current.total - d.previous.total;
+      text = diff === 0 ? `和前 ${view.days} 天一样`
+        : `比前 ${view.days} 天 <b class="${diff > 0 ? "up" : "dn"}">${diff > 0 ? "多" : "少"} ${fmt(Math.abs(diff))}</b>`;
+    }
+    return `<button type="button" class="d-kpi" data-k="${metric}" aria-expanded="${open}"${open ? ' aria-controls="d-chart"' : ""}><span class="k">${esc(label)}</span>` +
+      `<span class="v"><span>${d?.current.total == null ? "—" : fmt(d.current.total)}</span>${d ? line(d.current.points.map((p) => p.value)) : ""}</span><span class="dl">${text}</span></button>`;
+  }
+
+  // ---------------------------------------------------------------- 作品表
+  const sortRows = (rows) => {
+    const key = view.sort, dir = view.dir === "desc" ? 1 : -1;
+    const has = rows.filter((e) => valueOf(e, key) != null).sort((a, b) => dir * (valueOf(b, key) - valueOf(a, key)) || b.at - a.at);
+    return has.concat(rows.filter((e) => valueOf(e, key) == null).sort((a, b) => b.at - a.at));
+  };
+  const titleCell = (e) => {
+    const href = e.r ? workHref(e.r) : httpUrl(e.post?.url);
+    const ext = !e.r && href ? ' target="_blank" rel="noopener noreferrer"' : "";
+    const body = `${cover(e.r ? state.covers.get(e.r.workId) : null, 48, 36)}<span><b>${esc(e.title || "（没有标题）")}</b>` +
+      `<span class="sub">${pfBadge(e.platform)} ${esc(pfName(e.platform))} · ${shortDay(localDay(e.at))}${e.goneAt ? ' · <span class="d-gone">平台上已找不到</span>' : ""}${e.fromHifabu ? "" : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span>`;
+    return href ? `<a class="wcell" href="${esc(href)}"${ext}>${body}</a>` : `<span class="wcell">${body}</span>`;
+  };
+  function postTable(rows) {
+    const sorted = sortRows(rows), shown = sorted.slice(0, view.limit);
+    const top = Math.max(1e-9, ...shown.map((e) => Math.abs(valueOf(e, view.sort) ?? 0)));
+    const th = ([key, name]) => {
+      const on = view.sort === key;
+      return `<th class="n"${on ? ` aria-sort="${view.dir === "desc" ? "descending" : "ascending"}"` : ""}><button type="button" class="d-th" data-sort="${key}" title="按${esc(name)}排序">${esc(name)}${on ? (view.dir === "desc" ? " ↓" : " ↑") : ""}</button></th>`;
+    };
+    const cell = ([key], e) => {
+      const v = valueOf(e, key), on = view.sort === key;
+      return `<td class="n${on ? " srt" : ""}">${showValue(e, key)}${on && v != null && v > 0 && key !== "x" ? `<i class="mb" style="width:${Math.max(2, (Math.abs(v) / top) * 64)}px"></i>` : ""}</td>`;
+    };
+    return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n">发布后 14 天</th>${COLS.map(th).join("")}</tr></thead><tbody>` +
+      shown.map((e) => `<tr><td>${titleCell(e)}</td><td class="n" data-spark="${esc(e.id)}">${view.series.get(e.id) ? sparkOf(view.series.get(e.id)) : ""}</td>${COLS.map((c) => cell(c, e)).join("")}</tr>`).join("") +
+      `</tbody></table></div>` +
+      (sorted.length > shown.length ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(PAGE, sorted.length - shown.length)} 条</button></div>` : "") +
+      '<div class="cmd">「—」是这个平台不提供这项数字。24 小时倍数只有从 Hifabu 发、满 24 小时的作品才有。</div>';
+  }
+  function periodTable(rows, outside) {
+    const groups = new Map();
+    for (const e of rows.filter((x) => x.r)) {
+      const key = `${e.r.workId}/${e.r.cutId ?? ""}`;
+      if (!groups.has(key)) groups.set(key, { r: e.r, list: [] });
+      groups.get(key).list.push(e);
+    }
+    const sum = (list, key) => (list.some((e) => valueOf(e, key) != null) ? list.reduce((s, e) => s + (valueOf(e, key) ?? 0), 0) : null);
+    const pfs = [...new Set(rows.filter((e) => e.r).map((e) => e.platform))];
+    const all = [...groups.values()].map((g) => ({ ...g, play: sum(g.list, "play"), fans: sum(g.list, "fans_delta") })).sort((a, b) => (b.play ?? -1) - (a.play ?? -1));
+    const shown = all.slice(0, view.limit);
+    const tr = (g) => {
+      const first = Math.min(...g.list.map((e) => e.at));
+      const cells = pfs.map((k) => {
+        const e = g.list.find((x) => x.platform === k);
+        return `<td class="n">${e ? showValue(e, "x") : '<span class="na">没发</span>'}</td>`;
+      }).join("");
+      return `<tr><td><a class="wcell" href="${workHref(g.r)}">${cover(state.covers.get(g.r.workId), 48, 36)}<span><b>${esc(g.r.title)}</b><span class="sub">${g.r.cutTitle ? esc(g.r.cutTitle) + " · " : ""}${shortDay(localDay(first))}</span></span></a></td>` +
+        `<td class="n srt">${g.play == null ? '<span class="na" title="还没采到数据">—</span>' : fmt(g.play)}</td><td class="n">${g.fans == null ? '<span class="na" title="这个平台不提供">—</span>' : fmt(g.fans)}</td>${cells}</tr>`;
+    };
+    return `<div class="tblwrap d-tbl"><table><thead><tr><th>期 · ${all.length} 期</th><th class="n">播放合计</th><th class="n">涨粉合计</th>${pfs.map((k) => `<th class="n">${pfBadge(k)} ${esc(pfName(k))}</th>`).join("")}</tr></thead><tbody>${shown.map(tr).join("")}</tbody></table></div>` +
+      (all.length > shown.length ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(PAGE, all.length - shown.length)} 期</button></div>` : "") +
+      `<div class="cmd">每个平台那一格是这条在 24 小时相当于那个账号平时的几倍。${outside ? `另有 ${outside} 条不是从 Hifabu 发的，没有「期」，在「按条」里看。` : ""}</div>`;
+  }
+
+  // ---------------------------------------------------------------- 画页面
+  const seg = (attr, items, on, aria) => `<span class="seg" role="group" aria-label="${aria}">${items.map(([v, t]) => `<button type="button" data-${attr}="${esc(v)}" aria-pressed="${String(v) === String(on)}">${esc(t)}</button>`).join("")}</span>`;
+  const FOCUS = ["k", "d", "pf", "hf", "by", "sort", "more", "retry"];
+
   function draw() {
     const now = Date.now();
-    const since = now - view.days * DAY;
-    const all = view.rows.filter((r) => r.publishedAt != null && r.publishedAt >= since && r.publishedAt <= now - DAY);
-    const measured = all.filter((r) => play(r) != null);
-    const posted = entries(now);
-    const pfs = [...new Set(posted.map((e) => e.platform))];
+    const every = entries(now);
+    const pfs = [...new Set(every.map((e) => e.platform))];
     if (view.pf !== "all" && !pfs.includes(view.pf)) view.pf = "all";
-    const byX = (a, b) => (mult(b) ?? -Infinity) - (mult(a) ?? -Infinity);
-    const multOf = (e) => (e.r && e.at <= now - DAY ? mult(e.r) : null);
-    const entryByT = (a, b) => b.at - a.at;
-    // 按倍数：能比的在前；比不了的（含不是从 Hifabu 发的）按时间接在后面。
-    const entryByX = (a, b) => {
-      const x = multOf(a), y = multOf(b);
-      if (x == null || y == null) return x == null && y == null ? entryByT(a, b) : x == null ? 1 : -1;
-      return y - x;
-    };
-    const ranked = measured.filter((r) => mult(r) != null).sort(byX);
+    const scoped = every.filter((e) => view.pf === "all" || e.platform === view.pf);
+    const rows = scoped.filter((e) => e.at >= now - view.days * DAY && (view.hf === "all" || e.fromHifabu));
 
-    // 成片名只在认不出来时注明：同一个作品在同一个平台发了不止一支。
-    const version = (r) => r.cutTitle && posted.some(({ r: o }) => o && o.workId === r.workId && o.platform === r.platform && o.cutId !== r.cutId)
-      ? ` <span class="sub">${esc(r.cutTitle)}</span>` : "";
-
-    const card = (kind, r, none) => r
-      ? `<a class="panel d-card" href="${workHref(r)}"><div class="d-k">${kind}</div>` +
-        `<div class="d-big">${pfBadge(r.platform)}<span class="x ${ratioCls(mult(r))}">${ratioText(mult(r))}</span></div>` +
-        `<span class="d-clip">${esc(r.title)}${version(r)}</span>` +
-        `<div class="d-k">24 小时 ${fmt(play(r))} 播放，平时 ${fmt(r.baseline.baselineMedian)}</div></a>`
-      : `<div class="panel d-card"><div class="d-k">${kind}</div><div class="sub">${none}</div></div>`;
-    const none = ranked.length ? "能和平时比的只有一条" : "还没有能和平时比的";
-
-    const plot = [...new Set(measured.map((r) => r.platform))].map((k) => {
-      const rs = measured.filter((r) => r.platform === k);
-      const scored = rs.filter((r) => mult(r) != null).sort(byX);
-      const name = `<span class="pfn">${pfBadge(k)}${esc(pfName(k))}</span>`;
-      if (!scored.length) {
-        // 历史够了、但平时就是 0 的，不能说成「发得不够」。
-        const why = rs.some((r) => r.baseline.baselineMedian === 0) ? "平时播放是 0，没法比" : "还不够比，要发满 5 条";
-        return `<div class="d-pf">${name}<span class="none">${why}</span></div>`;
-      }
-      const aria = `${pfName(k)}：${rs.length} 条，最高 ${ratioText(mult(scored[0]))}`;
-      const dots = scored.map((r) => `<i class="${ratioCls(mult(r))}" style="left:${pos(mult(r)).toFixed(1)}%" title="${esc(r.title)} · ${ratioText(mult(r))}"></i>`).join("");
-      return `<div class="d-pf">${name}<div class="strip" role="img" aria-label="${esc(aria)}"><s style="left:25%"></s><s style="left:75%"></s><u></u>${dots}</div>` +
-        `<span class="n">${rs.length} 条</span></div>`;
-    }).join("");
-
-    const itemTitle = (r, gone = false) => `<b class="d-clip">${esc(r.title || "（没有标题）")}</b><span class="sub">${esc(when(r.publishedAt).day)}${version(r)}${gone ? " · 平台上已找不到" : ""}</span>`;
-    // 累计播放和 24 小时播放是两种数，行里写明是哪一种。
-    const total = (post) => {
-      const n = post?.latest?.metrics?.play;
-      return n == null ? '<span class="d-num"><small>没有播放数据</small></span>' : `<span class="d-num">${fmt(n)}<small>累计播放</small></span>`;
-    };
-    const item = (e) => {
-      const r = { ...e.r, publishedAt: e.at };
-      const q = mult(r);
-      const plays = play(r);
-      const head = `<a class="d-item" href="${workHref(r)}">${cover(state.covers.get(r.workId), 56, 32)}` +
-        `<span class="t">${itemTitle(r, e.post?.goneAt)}</span>${pfBadge(r.platform)}`;
-      if (e.at > now - DAY) return head + total(e.post) + '<span class="d-ext">发布不到 24 小时</span></a>';
-      if (plays == null) return head + '<span class="d-status sub">缺少 24 小时播放数据</span></a>';
-      return head +
-        `<span class="d-num">${fmt(plays)}${q == null ? "" : `<small>平时 ${fmt(r.baseline.baselineMedian)}</small>`}</span>` +
-        (q == null ? "" : `<span class="typ ${ratioCls(q)}" role="img" aria-label="${ratioText(q)}，${esc(r.baseline.verdictLabel ?? "")}"><i style="width:${Math.min(100, q * 25)}%"></i><u></u></span>`) +
-        `<span class="x ${ratioCls(q)}"${q == null ? ` title="${esc(r.baseline.reason ?? "还没法比")}"` : ""}>${ratioText(q)}</span></a>`;
-    };
-    // 平台上的作品：封面用占位图（页面不向平台发请求），点开是平台链接。
-    const postItem = (e) => {
-      const url = /^https?:\/\//i.test(e.post.url ?? "") ? e.post.url : null;
-      const body = `${cover(null, 56, 32)}<span class="t">${itemTitle(e.post, e.post.goneAt)}</span>${pfBadge(e.platform)}${total(e.post)}` +
-        // 挂着发布记录的，就算这次没读到那条记录，也不能说成不是从 Hifabu 发的。
-        (e.post.publishId ? "" : '<span class="d-ext">不是从 Hifabu 发的</span>');
-      return url ? `<a class="d-item" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${body}</a>` : `<div class="d-item">${body}</div>`;
-    };
-    const row = (e) => (e.r ? item(e) : postItem(e));
-    const accounts = VK.snapshot()?.accounts ?? [];
-    const missingItem = (e) => {
-      const r = { ...e.r, publishedAt: e.at };
-      // stats.works 对外用平台与 handle 标识账号。
-      const account = accounts.find((a) => a.platform === r.platform && a.handle === r.handle);
-      const action = account?.state === "expired" ? "去登录" : account?.state === "banned" ? "查看账号" : null;
-      const reason = action ? `<span class="d-status sub"><span>${esc(pfName(r.platform))}${esc(VK.loginState(account).label)}</span>` +
-        `<a class="link" href="system.html#tab=accounts&account=${encodeURIComponent(account.id)}">${action}</a></span>` : "";
-      return `<div class="d-item">${cover(state.covers.get(r.workId), 56, 32)}` +
-        `<a class="t" href="${workHref(r)}">${itemTitle(r, e.post?.goneAt)}</a>${pfBadge(r.platform)}${reason}</div>`;
-    };
-    const shown = posted.filter((e) => view.pf === "all" || e.platform === view.pf).sort(view.sort === "x" ? entryByX : entryByT);
-    // 经 Hifabu 发、满 24 小时却比不了或没采到的才折起来；其余都直接列。
-    const settled = (e) => e.r && e.at <= now - DAY;
-    const missing = shown.filter((e) => settled(e) && hasNoData(e.r));
-    const rest = shown.filter((e) => settled(e) && !hasNoData(e.r) && mult(e.r) == null);
-    const listed = shown.filter((e) => !missing.includes(e) && !rest.includes(e));
-    const fold = rest.length
-      ? `<button type="button" class="d-fold" data-more aria-expanded="${view.more}"><span>另有 ${rest.length} 条还不够比</span><span>${view.more ? "收起" : "展开"}</span></button>` +
-        (view.more ? rest.map(row).join("") : "")
-      : "";
-    const missingOpen = main.querySelector(".d-missing")?.open;
-    const missingFold = missing.length ? `<details class="d-missing"${missingOpen ? " open" : ""}>` +
-      `<summary class="d-fold"><span>${missing.length} 条发了但没采到数据</span><span aria-hidden="true"><span class="d-expand">展开</span><span class="d-collapse">收起</span></span></summary>` +
-      missing.map(missingItem).join("") + "</details>" : "";
-
-    const seg = (attr, items, on, aria) => `<span class="seg" role="group" aria-label="${aria}">${items.map(([v, t]) => `<button type="button" data-${attr}="${esc(v)}" aria-pressed="${String(v) === String(on)}">${esc(t)}</button>`).join("")}</span>`;
-
+    const active = main.contains?.(document.activeElement) ? document.activeElement : null;
+    const focusKey = FOCUS.map((a) => [a, active?.dataset?.[a]]).find(([, v]) => v !== undefined);
     // 重画会换掉筛选条，记住它横向滚到哪了。
-    const pfBar = () => main.querySelector('[aria-label="按平台筛选"]');
-    const pfScroll = pfBar()?.scrollLeft;
+    const barOf = () => main.querySelector(".d-filters");
+    const barScroll = barOf()?.scrollLeft;
+    const seen = view.accounts.map((a) => a.lastCollectedAt).filter((t) => t != null);
+    const ago = seen.length ? (() => {
+      const m = Math.max(0, Math.round((now - Math.max(...seen)) / 6e4));
+      return `${m < 1 ? "刚刚" : m < 60 ? `${m} 分钟前` : m < 1440 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`}更新`;
+    })() : "还没有采集";
 
+    const open = METRICS.find(([m]) => m === view.open);
+    const group = VK.current()?.name;
     main.innerHTML =
-      `<div class="hd"><h1>数据</h1><span class="sub">发布满 24 小时的 ${all.length} 条</span>` +
-      `<span class="r">${seg("d", [[7, "最近 7 天"], [30, "最近 30 天"]], view.days, "时间范围")}</span></div>` +
+      `<div class="hd"><h1>数据</h1><span class="sub">${group ? `${esc(group)} · ` : ""}${ago}</span>` +
+      `<span class="r">${seg("d", [[7, "最近 7 天"], [28, "最近 28 天"], [90, "最近 90 天"]], view.days, "时间范围")}</span></div>` +
       (view.migrationWarning ? `<p class="sub" role="status">${esc(view.migrationWarning)}</p>` : "") +
       notes() +
-      (all.length ? `
-      <div class="d-top">${card("最好的一条", ranked[0], none)}${card("最差的一条", ranked.length > 1 ? ranked[ranked.length - 1] : null, none)}</div>
-      ${plot ? `<div class="d-sec"><h2>各平台</h2><details class="d-tip"><summary>和平时比 ⓘ</summary><p>平时 = 这个账号最近 20 条在发布 24 小时的播放中位数。2 倍以上算好，一半以下算差。每个平台只和自己比。</p></details></div>
-      <div class="panel">${plot}<div class="d-pf scale" aria-hidden="true"><div class="axis"><span style="left:0">0.25 倍</span><span style="left:50%">平时</span><span style="left:100%">4 倍</span></div></div></div>` : ""}
-`
-      : '<div class="panel empty">这段时间还没有发布满 24 小时的内容。发布满 24 小时后，每条和平时的对比会出现在这里。</div>') +
-      (posted.length ? `
-      <div class="dbar"><h2>最近 90 天的全部作品 <span class="sub">${posted.length} 条</span></h2>${seg("pf", [["all", "全部"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}${seg("s", [["x", "按倍数"], ["t", "按时间"]], view.sort, "排序")}</div>
-      <div class="panel">${listed.map(row).join("")}${fold}${missingFold}</div>` : "");
-    if (pfScroll) pfBar().scrollLeft = pfScroll;
+      (every.length ? `
+      <div class="panel"><div class="d-kpis">${METRICS.map((m) => kpi(m, scoped)).join("")}</div>${open ? bigChart(open[0], open[1], scoped) : '<div class="d-hint">点一个数字，看它每天的变化。</div>'}</div>
+      <div class="d-filters">${seg("pf", [["all", "全部平台"], ...pfs.map((k) => [k, pfName(k)])], view.pf, "按平台筛选")}` +
+        `${seg("hf", [["all", "全部作品"], ["hf", "只看从 Hifabu 发的"]], view.hf, "作品范围")}${seg("by", [["post", "按条"], ["period", "按期"]], view.by, "排法")}</div>` +
+      (rows.length ? (view.by === "period" ? periodTable(rows, scoped.filter((e) => !e.r && e.at >= now - view.days * DAY).length) : postTable(rows))
+        : '<div class="panel empty">这段时间还没有作品数据。</div>')
+      : '<div class="panel empty">这段时间还没有作品数据。</div>');
+
+    if (barScroll) barOf().scrollLeft = barScroll;
+    if (focusKey) [...main.querySelectorAll(`[data-${focusKey[0]}]`)].find((el) => el.dataset[focusKey[0]] === focusKey[1])?.focus();
+    fetchSparks(view.by === "post" ? sortRows(rows).slice(0, view.limit) : []);
+  }
+
+  // 每行发布后 14 天的小曲线：要一条一条取，只取看得见的，取到哪画到哪。
+  const sparkQueue = [];
+  const sparkAsked = new Set();
+  let sparkRunning = 0;
+  function fetchSparks(shown) {
+    for (const e of shown) {
+      if (!e.post || sparkAsked.has(e.id)) continue;
+      sparkAsked.add(e.id);
+      sparkQueue.push(e);
+    }
+    while (sparkRunning < 4 && sparkQueue.length) {
+      const e = sparkQueue.shift();
+      sparkRunning++;
+      (async () => {
+        let points = [];
+        try {
+          points = ((await VK.statsPost(e.post.id)).series ?? []).filter((p) => p.day <= 13).map((p) => p.play);
+        } catch { /* 没取到就空着 */ }
+        view.series.set(e.id, points);
+        const cell = [...main.querySelectorAll("[data-spark]")].find((c) => c.dataset.spark === e.id);
+        if (cell) cell.innerHTML = sparkOf(points);
+        sparkRunning--;
+        fetchSparks([]);
+      })();
+    }
   }
 
   // 有账号正在回填时隔一会儿重读，取完那句提示自己消失。
@@ -280,27 +489,37 @@
       const before = snapshotOf();
       let lost = false;
       await window.VKShell.retryRead(load, (waitingLong) => { lost = true; window.VKShell.showReconnect(main, "数据", waitingLong); });
-      if (lost || snapshotOf() !== before) draw();
+      if (lost || snapshotOf() !== before) { view.daily.clear(); await refreshDaily(); }
       follow();
     }, 15000);
   }
 
   main.addEventListener("click", (e) => {
-    const b = e.target.closest("[data-d],[data-pf],[data-s],[data-more]");
+    const b = e.target.closest("[data-d],[data-pf],[data-hf],[data-by],[data-sort],[data-k],[data-more],[data-retry]");
     if (!b) return;
     const d = b.dataset;
+    if (d.retry !== undefined) { view.daily.clear(); return refreshDaily(); }
+    if (d.k) { view.open = view.open === d.k ? null : d.k; draw(); return; }
+    if (d.more !== undefined) { view.limit += PAGE; draw(); return; }
+    view.limit = PAGE;
+    if (d.sort) {
+      if (view.sort === d.sort) view.dir = view.dir === "desc" ? "asc" : "desc";
+      else { view.sort = d.sort; view.dir = "desc"; }
+      draw();
+      return;
+    }
+    if (d.hf) { view.hf = d.hf; draw(); return; }
+    if (d.by) { view.by = d.by; draw(); return; }
     if (d.d) view.days = Number(d.d);
-    else if (d.pf) view.pf = d.pf;
-    else if (d.s) view.sort = d.s;
-    else view.more = !view.more;
-    draw();
+    if (d.pf) view.pf = d.pf;
+    return refreshDaily();
   });
 
   await window.VKShell.retryRead(async () => {
     await VK.ready();
     await load();
   }, (waitingLong) => window.VKShell.showReconnect(main, "数据", waitingLong));
-  draw();
+  await refreshDaily();
   follow();
 })();
 </script>

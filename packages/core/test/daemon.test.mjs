@@ -248,13 +248,14 @@ test("v2 四个页面都能打开，侧栏四项顺序与设计稿一致，没�
     assert.equal((nav.match(/aria-current="page"/g) ?? []).length, 1, `${path} 的当前页标记必须正好一处`);
   }
 
-  // 数据页（ACC-v3-fid-02）已做完：不再是占位，读真实的 stats.works，最好最差 / 点图 / 每一条都在页面里。
+  // 数据页（ACC-v3-fid-02、ACC-bi-03/04）已做完：不再是占位，读真实的 stats.works 和 stats.daily，合计行 / 按天大图 / 作品表都在页面里。
   const dataPage = await (await fetch(`${base}/data`)).text();
   assert.doesNotMatch(dataPage, /这一页还没做|vk stats --since/, "/data 不能再是写给开发者的占位面板");
   assert.match(dataPage, /VK\.stats\(\)/, "/data 要读 stats.works");
-  assert.match(dataPage, /最好的一条/);
-  assert.match(dataPage, /最差的一条/);
-  assert.match(dataPage, /最近 90 天的全部作品/);
+  assert.match(dataPage, /VK\.statsDaily\(/, "/data 要读 stats.daily");
+  assert.match(dataPage, /各平台合计/);
+  assert.match(dataPage, /发布后 14 天/);
+  assert.doesNotMatch(dataPage, /最好的一条|这段时间值得说的/, "旧的最好最差卡和「值得说的」已去掉");
   // 系统页（#208）已经做成真的：不再有「还没做」，也不带原型演示数据与旧流程入口卡片。
   const system = await (await fetch(`${base}/system`)).text();
   assert.doesNotMatch(system, /这一页还没做|现在还能用的旧流程|演示数据/, "/system 不能再说「还没做」");
