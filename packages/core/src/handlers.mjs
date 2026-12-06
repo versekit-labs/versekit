@@ -31,6 +31,7 @@ import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
 import * as overview from "./overview.mjs";
+import { RANK_WINDOW_DAYS, postRatios, postValues, rankPosts } from "./baseline.mjs";
 import { checkAccount, loadAdapters, notifyLogin } from "./adapters.mjs";
 import * as updates from "./update.mjs";
 import * as egress from "./egress.mjs";
@@ -2034,10 +2035,28 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
            LEFT JOIN post_snapshot s ON s.id=(SELECT ps.id FROM post_snapshot ps WHERE ps.post_id=p.id ORDER BY ps.captured_at DESC LIMIT 1)
           WHERE p.published_at>=? AND (? IS NULL OR a.group_id=?) AND (? IS NULL OR p.account_id=?)
           ORDER BY p.published_at DESC, p.id`,
-      ).all(collectNow() - days * DAILY_MS, scope?.id ?? null, scope?.id ?? null, account, account);
-      return { group: scope, rows: rows.map(({ capturedAt, source, status, metrics_json, ...row }) => ({
+      ).all(collectNow() - Math.max(days, RANK_WINDOW_DAYS) * DAILY_MS, scope?.id ?? null, scope?.id ?? null, account, account);
+      const parsed = rows.map(({ capturedAt, source, status, metrics_json, ...row }) => ({
         ...row, latest: capturedAt == null ? null : { capturedAt, source, status, metrics: JSON.parse(metrics_json) },
-      })) };
+      }));
+      // 名次在同账号最近 90 天里排，和查询的天数无关（ACC-bi-02）。
+      const rankFrom = collectNow() - RANK_WINDOW_DAYS * DAILY_MS;
+      const ranks = rankPosts(parsed.filter((r) => r.latest && r.publishedAt >= rankFrom)
+        .map((r) => ({ id: r.id, accountId: r.accountId, values: postValues(r.latest.metrics) })));
+      const from = collectNow() - days * DAILY_MS;
+      return { group: scope, rows: parsed.filter((r) => r.publishedAt >= from).map((row) => {
+        if (!row.latest) return row;
+        return { ...row, ratios: postRatios(row.latest.metrics), ranks: ranks.get(row.id) ?? {} };
+      }) };
+    },
+
+    "stats.post": ({ id } = {}) => {
+      if (!id) fail("要给作品 id", "hifabu stats post <作品 id>");
+      const conn = open();
+      if (!store.postStorageReady(conn)) fail(store.postMigrationWarning(conn) ?? "账号作品表还没有初始化");
+      const found = store.postDetailView(id, collectNow());
+      if (!found) fail(`没有这条作品：${id}`, "hifabu stats posts");
+      return found;
     },
 
     "stats.works": ({ range = "all", publishId = null, group = null }) => {

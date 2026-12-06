@@ -984,6 +984,16 @@ export const COMMANDS = [
     audit: "never",
   },
   {
+    name: "stats.post",
+    summary: "看一条作品的详情：发布后按天的播放、账号平时的范围、留存、来源、评论、同一期在其他平台",
+    remote: false,
+    args: { id: "string" },
+    http: { method: "GET", path: "/api/stats/post" },
+    cli: { usage: "hifabu stats post <作品 id>" },
+    card: null,
+    audit: "never",
+  },
+  {
     name: "stats.works",
     summary: "看作品指标（JSON；默认只看当前账号组，--group 指定别的组；每条带 24 小时播放与和平时比的倍数）",
     remote: true,
