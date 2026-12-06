@@ -39,7 +39,7 @@
 .d-lg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--ink2);padding:0 20px 14px}
 .d-lg i{display:inline-block;width:18px;height:0;border-top:2px solid var(--ink);vertical-align:middle;margin-right:6px}
 .d-lg i.p{border-top:1.5px dashed var(--ink3)}
-.d-lg i.dot{width:7px;height:7px;border:1.5px solid var(--ink2);border-radius:50%}
+.d-lg i.dot{box-sizing:border-box;width:7px;height:7px;border:1.5px solid var(--ink2);border-radius:50%;background:var(--paper)}
 .d-lg i.hatch{width:18px;height:10px;border:0;background:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%278%27 height=%278%27%3E%3Cpath d=%27M-1 1l2-2M0 8l8-8M7 9l2-2%27 stroke=%27%23d3d5d1%27 stroke-width=%271%27/%3E%3C/svg%3E")}
 /* 筛选行 */
 .d-filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:28px 0 10px}
@@ -108,7 +108,9 @@
   /* 内边距 4px：横向滚动会裁掉超出的部分，给焦点环留位置。 */
   .app .d-filters{flex-wrap:nowrap;overflow-x:auto;padding:4px;margin:24px -4px 6px}
   .app .d-filters .seg{flex:none;flex-wrap:nowrap}
-  .d-tbl .wcell{min-width:200px}.d-tbl .wcell b{max-width:150px}
+  /* 手机上首列收窄、不画小曲线：当前排序的那一列紧跟标题，首屏就能看到数字。 */
+  .d-tbl .wcell{min-width:150px}.d-tbl .wcell b{max-width:120px}
+  .d-tbl .sp{display:none}
   .d-drawer{width:100vw;padding:12px 16px 48px;border-left:0}
   .d-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
   .d-facts::after{content:"";background:var(--paper)}
@@ -422,8 +424,8 @@
       const v = valueOf(e, key), on = view.sort === key;
       return `<td class="n${on ? " srt" : ""}">${showValue(e, key)}${on && v != null && v > 0 && key !== "x" ? `<i class="mb" style="width:${Math.max(2, (Math.abs(v) / top) * 64)}px"></i>` : ""}</td>`;
     };
-    return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n">发布后 14 天</th>${COLS.map(th).join("")}</tr></thead><tbody>` +
-      shown.map((e) => `<tr data-tr="${esc(e.id)}"><td>${titleCell(e)}</td><td class="n" data-spark="${esc(e.id)}">${view.series.get(e.id) ? sparkOf(view.series.get(e.id)) : ""}</td>${COLS.map((c) => cell(c, e)).join("")}</tr>`).join("") +
+    return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n sp">发布后 14 天</th>${COLS.map(th).join("")}</tr></thead><tbody>` +
+      shown.map((e) => `<tr data-tr="${esc(e.id)}"><td>${titleCell(e)}</td><td class="n sp" data-spark="${esc(e.id)}">${view.series.get(e.id) ? sparkOf(view.series.get(e.id)) : ""}</td>${COLS.map((c) => cell(c, e)).join("")}</tr>`).join("") +
       `</tbody></table></div>` +
       (sorted.length > shown.length ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(PAGE, sorted.length - shown.length)} 条</button></div>` : "") +
       '<div class="cmd">「—」是这个平台不提供这项数字。24 小时倍数只有从 Hifabu 发、满 24 小时的作品才有。</div>';
@@ -501,7 +503,9 @@
     else parts.push("还没采到数据");
     const x = finite(d?.multiple) ?? e?.multiple ?? null;
     if (x != null) parts.push(`24 小时是这个账号平时的 <b class="${ratioCls(x)}">${ratioText(x)}</b>`);
-    const pf = pfName(d?.platform ?? e?.platform);
+    // 平台名是英文（TikTok、YouTube）时，两侧与中文之间留空格；B站、小红书、抖音不加。
+    const pfRaw = pfName(d?.platform ?? e?.platform);
+    const pf = /^[A-Za-z]/.test(pfRaw) ? ` ${pfRaw} ` : pfRaw;
     const fans = d?.ranks?.fans_delta, fav = d?.ranks?.fav_rate;
     if (fans) parts.push(`涨粉在${esc(pf)}最近 90 天的 ${fans.of} 条里排第 ${fans.rank}`);
     if (fav) parts.push(`收藏/播放排第 ${fav.rank}`);
@@ -593,7 +597,7 @@
     // 页底一句话：这个平台没给这一条的哪几项。
     const lacks = [...(hasMetrics ? NINE.filter(([key]) => dv(d, key) == null).map(([, name]) => name) : []),
       ...(ret.length >= 2 ? [] : ["逐秒留存"]), ...(srcs.length ? [] : ["观众来源"])];
-    out += `<div class="cmd">${fromHifabu ? "" : "不是从 Hifabu 发的，没有 24 小时倍数，也没有「期」。"}${lacks.length ? `${esc(pfName(platform))}没给这一条：${esc(lacks.join("、"))}。` : ""}</div>`;
+    out += `<div class="cmd">${fromHifabu ? "" : "不是从 Hifabu 发的，没有 24 小时倍数，也没有「期」。"}${lacks.length ? `${esc(pfName(platform))}${/[A-Za-z]$/.test(pfName(platform)) ? " " : ""}没给这一条：${esc(lacks.join("、"))}。` : ""}</div>`;
     return shell(out);
   }
 

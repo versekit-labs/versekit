@@ -425,7 +425,7 @@ test("ACC-bi-05 抽屉里的顺序：结论 → 九个指标 → 播放曲线 �
 test("ACC-bi-05 结论句由规则拼出，只说数据里有的", async () => {
   const page = await render(ROWS, [], { posts: POSTS, detail: FULLD });
   await page.click({ row: "post_good" });
-  assert.match(drawerOf(page.html), /<p class="d-say">发布 3 天，播放 900，24 小时是这个账号平时的 <b class="up">4\.0 倍<\/b>，涨粉在TikTok最近 90 天的 12 条里排第 2，收藏\/播放排第 1。<\/p>/);
+  assert.match(drawerOf(page.html), /<p class="d-say">发布 3 天，播放 900，24 小时是这个账号平时的 <b class="up">4\.0 倍<\/b>，涨粉在 TikTok 最近 90 天的 12 条里排第 2，收藏\/播放排第 1。<\/p>/);
   // 没有倍数、没有名次：这两样不出现。
   const lean = await render(ROWS, [], { posts: POSTS, detail: (id) => detailOf(id.replace("post_", ""), { multiple: undefined, ranks: {}, fromHifabu: false, publishId: null }) });
   await lean.click({ row: "post_outside" });
@@ -460,8 +460,8 @@ test("ACC-bi-05 留存、来源、同一期、评论：没有数据的整块不�
   await page.click({ row: "post_good" });
   const d = drawerOf(page.html);
   assert.doesNotMatch(d, /观众看到第几秒|观众从哪来|同一期在各平台|评论在说什么/);
-  assert.match(d, /<div class="cmd">TikTok没给这一条：[^<]*逐秒留存、观众来源。<\/div>/);
-  assert.match(d, /分享\/播放[^<]*[\s\S]*TikTok没给这一条：[^<]*分享\/播放/);
+  assert.match(d, /<div class="cmd">TikTok 没给这一条：[^<]*逐秒留存、观众来源。<\/div>/);
+  assert.match(d, /分享\/播放[^<]*[\s\S]*TikTok 没给这一条：[^<]*分享\/播放/);
 });
 
 test("ACC-bi-05 来源是一根分段横条加列表，不用饼图；评论只有文字、点赞数、时间", async () => {
@@ -662,4 +662,14 @@ test("ACC-bi-06 ⑫ 地址里的 id 找不到：说没找到这条作品，不�
   assert.match(drawerOf(page.html), /没找到这条作品。/);
   await page.click({ close: "" });
   assert.doesNotMatch(page.html, /d-drawer/);
+});
+
+test("#916：手机上作品表不画小曲线、首列收窄；图例的圆点是空心圈", () => {
+  for (const html of [readWeb("data.html"), readFileSync(new URL("../../../docs/design/data.html", import.meta.url), "utf8")]) {
+    const mobile = html.slice(html.indexOf("@media (max-width:860px)"));
+    assert.match(mobile, /\.d-tbl \.wcell\{min-width:150px\}/);
+    assert.match(mobile, /\.d-tbl \.sp\{display:none\}/);
+    assert.match(html, /<th class="n sp">发布后 14 天<\/th>/);
+    assert.match(html, /\.d-lg i\.dot\{[^}]*box-sizing:border-box[^}]*background:var\(--paper\)\}/);
+  }
 });

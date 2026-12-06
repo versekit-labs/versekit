@@ -187,12 +187,43 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
     for (const [platform, accountId] of Object.entries(accounts)) {
       if (k < stoppedAfter[platform]) continue;
       const posts = stored.filter((r) => r.accountId === accountId && capturedAt >= r.publishedAt + 31 * HOUR).map((r) => ({
-        externalId: r.externalId, title: r.title, url: r.url, publishedAt: r.publishedAt, source: "api", status: "ok",
+        externalId: r.externalId, title: r.title, url: r.url ?? `https://example.com/demo/${r.externalId}`, publishedAt: r.publishedAt, source: "api", status: "ok",
         metrics: metricsAt(r, platform, capturedAt),
       }));
       const followersTotal = followers0[platform] + (SERIES_DAYS - k) * growth[platform] + (growth[platform] >= 9 ? hash(`${platform}${k}`) % 3 : 0);
       recordListPage(accountId, posts, { capturedAt, followersTotal });
     }
+  }
+
+  // 6. 头部作品的留存、流量来源和评论（#916）：抽屉里这三块只在有数据时才出现。
+  //    表结构与 docs/BLUEPRINT.md 一致；采集器还没落表时由这里按同样的形状补上，已有就不动。
+  db.exec(`CREATE TABLE IF NOT EXISTS post_detail (post_id TEXT, captured_at INTEGER, retention_json TEXT, sources_json TEXT, PRIMARY KEY(post_id, captured_at));
+           CREATE TABLE IF NOT EXISTS post_comment (post_id TEXT, captured_at INTEGER, comments_json TEXT, PRIMARY KEY(post_id, captured_at));`);
+  const star = db.prepare(
+    `SELECT post.id FROM post JOIN publish p ON p.id = post.publish_id
+      WHERE p.work_id = ? ORDER BY post.first_seen_at LIMIT 1`,
+  ).get(good.id);
+  if (star) {
+    const at = now - 2 * HOUR;
+    db.prepare("INSERT OR REPLACE INTO post_detail VALUES (?,?,?,?)").run(
+      star.id, at,
+      JSON.stringify({ s1: 0.92, s2: 0.78, s3: 0.66, s5: 0.51, s10: 0.37, s15: 0.28, s30: 0.15 }),
+      JSON.stringify([
+        { source: "推荐", impressions: 5200 },
+        { source: "关注页", impressions: 2100 },
+        { source: "搜索", impressions: 900 },
+        { source: "主页", impressions: 400 },
+      ]),
+    );
+    db.prepare("INSERT OR REPLACE INTO post_comment VALUES (?,?,?)").run(
+      star.id, at,
+      JSON.stringify([
+        { text: "这期讲得太清楚了，已经转给同事", likes: 48, at: now - 2 * DAY },
+        { text: "想看下一期怎么发布到多个平台", likes: 31, at: now - 2 * DAY },
+        { text: "结尾那个对比图是用什么做的？", likes: 12, at: now - DAY },
+        { text: "字幕有一处错字，第 2 分钟左右", likes: 5, at: now - DAY },
+      ]),
+    );
   }
 
   const works = db.prepare("SELECT COUNT(*) n FROM work").get().n;

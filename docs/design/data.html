@@ -35,7 +35,7 @@
 .d-lg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--ink2);padding:0 20px 14px}
 .d-lg i{display:inline-block;width:18px;height:0;border-top:2px solid var(--ink);vertical-align:middle;margin-right:6px}
 .d-lg i.p{border-top:1.5px dashed var(--ink3)}
-.d-lg i.dot{width:7px;height:7px;border:1.5px solid var(--ink2);border-radius:50%}
+.d-lg i.dot{box-sizing:border-box;width:7px;height:7px;border:1.5px solid var(--ink2);border-radius:50%;background:var(--paper)}
 .d-lg i.hatch{width:18px;height:10px;border:0;background:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%278%27 height=%278%27%3E%3Cpath d=%27M-1 1l2-2M0 8l8-8M7 9l2-2%27 stroke=%27%23d3d5d1%27 stroke-width=%271%27/%3E%3C/svg%3E")}
 /* 筛选行 */
 .d-filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:28px 0 10px}
@@ -104,7 +104,8 @@
   /* 内边距 4px：横向滚动会裁掉超出的部分，给焦点环留位置。 */
   .app .d-filters{flex-wrap:nowrap;overflow-x:auto;padding:4px;margin:24px -4px 6px}
   .app .d-filters .seg{flex:none;flex-wrap:nowrap}
-  .d-tbl .wcell{min-width:200px}.d-tbl .wcell b{max-width:150px}
+  .d-tbl .wcell{min-width:150px}.d-tbl .wcell b{max-width:120px}
+  .d-tbl .sp{display:none}
   .d-drawer{width:100vw;padding:12px 16px 48px;border-left:0}
   .d-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
   .d-facts::after{content:"";background:var(--paper)}
@@ -177,9 +178,9 @@ function big(k, name) {
 const seg = (a, items, on, label) => `<span class="seg" role="group" aria-label="${label}">${items.map(([v, t]) => `<button type="button" data-${a}="${v}" aria-pressed="${String(v) === String(on)}">${t}</button>`).join('')}</span>`;
 function table(rows) {
   const dir = V.dir === 'desc' ? 1 : -1, srt = [...rows].sort((a, b) => (val(a, V.sort) == null) - (val(b, V.sort) == null) || dir * ((val(b, V.sort) ?? 0) - (val(a, V.sort) ?? 0))), top = Math.max(1e-9, ...srt.map((p) => val(p, V.sort) || 0));
-  return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n">发布后 14 天</th>${COLS.map(([k, t]) => `<th class="n"${V.sort === k ? ` aria-sort="${V.dir === 'desc' ? 'descending' : 'ascending'}"` : ''}><button type="button" class="d-th" data-sort="${k}">${t}${V.sort === k ? (V.dir === 'desc' ? ' ↓' : ' ↑') : ''}</button></th>`).join('')}</tr></thead><tbody>
+  return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n sp">发布后 14 天</th>${COLS.map(([k, t]) => `<th class="n"${V.sort === k ? ` aria-sort="${V.dir === 'desc' ? 'descending' : 'ascending'}"` : ''}><button type="button" class="d-th" data-sort="${k}">${t}${V.sort === k ? (V.dir === 'desc' ? ' ↓' : ' ↑') : ''}</button></th>`).join('')}</tr></thead><tbody>
   ${srt.slice(0, V.limit).map((p) => `<tr data-tr="${p.id}"><td><button type="button" class="wcell" data-row="${p.id}" aria-haspopup="dialog" aria-expanded="${V.post === p.id}"><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="48" height="36" alt=""><span><b>${esc(p.title)}</b><span class="sub">${pfn(p.pf)} · ${dstr(p.day)}${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span></button></td>
-  <td class="n">${spark(Array.from({ length: Math.min(14, T0 - p.day + 1) }, (_, t) => cum(p, p.day + t)))}</td>
+  <td class="n sp">${spark(Array.from({ length: Math.min(14, T0 - p.day + 1) }, (_, t) => cum(p, p.day + t)))}</td>
   ${COLS.map(([k]) => { const v = val(p, k); return `<td class="n${V.sort === k ? ' srt' : ''}">${show(p, k)}${V.sort === k && v != null && k !== 'x' ? `<i class="mb" style="width:${Math.max(2, (v / top) * 64)}px"></i>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
   ${srt.length > V.limit ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(30, srt.length - V.limit)} 条</button></div>` : ''}<div class="cmd">「—」是这个平台不提供这项数字。24 小时倍数只有从 Hifabu 发、满 24 小时的作品才有。</div>`;
 }
@@ -216,7 +217,7 @@ function drawer(p) {
   const lo = Array.from({ length: N }, (_, t) => pc(t, .25)), hi = Array.from({ length: N }, (_, t) => pc(t, .75)), band = lo.some((v) => v != null) ? [lo, hi] : null;
   const values = Array.from({ length: N }, (_, t) => cum(p, p.day + t));
   const x = p.x, rf = rankOf(p, 'fans'), rk = rankOf(p, 'favr'), good = x != null && x >= 2;
-  const say = [`发布 ${age} 天`, `播放 ${fmt(Math.round(val(p, 'play')))}`, x != null ? `24 小时是这个账号平时的 <b class="${x >= 2 ? 'up' : x <= .5 ? 'dn' : ''}">${x.toFixed(1)} 倍</b>` : '', rf ? `涨粉在${PF[p.pf][1]}最近 90 天的 ${rf.of} 条里排第 ${rf.rank}` : '', rk ? `收藏/播放排第 ${rk.rank}` : ''].filter(Boolean).join('，') + '。';
+  const say = [`发布 ${age} 天`, `播放 ${fmt(Math.round(val(p, 'play')))}`, x != null ? `24 小时是这个账号平时的 <b class="${x >= 2 ? 'up' : x <= .5 ? 'dn' : ''}">${x.toFixed(1)} 倍</b>` : '', rf ? `涨粉在${/^[A-Za-z]/.test(PF[p.pf][1]) ? ` ${PF[p.pf][1]} ` : PF[p.pf][1]}最近 90 天的 ${rf.of} 条里排第 ${rf.rank}` : '', rk ? `收藏/播放排第 ${rk.rank}` : ''].filter(Boolean).join('，') + '。';
   const facts = NINE.map(([k, name]) => { const v = nine(p, k), r = rankOf(p, k); return `<div><div class="k">${name}</div><div class="v">${v == null ? '<span class="na">—</span>' : nineText(v, k)}</div><div class="r">${v == null ? '平台不提供' : r ? `第 ${r.rank} / ${r.of}` : '&nbsp;'}</div></div>`; }).join('');
   const rich = has(p, 'exit2'), RT = [1, 2, 3, 5, 10, 30];
   const ret = RT.map((s) => (s <= 2 ? 1 - val(p, 'exit2') * (s / 2) : Math.max(val(p, 'fin'), (1 - val(p, 'exit2')) * Math.exp(-(s - 2) / 12))));
@@ -232,7 +233,7 @@ function drawer(p) {
   ${rich ? `<section class="d-sec"><h3>观众看到第几秒</h3><div class="panel">${curve({ values: ret, labels: RT.map((s) => s + ' 秒'), max: 1, pct: true, color: 'var(--ink)', label: '逐秒留存' })}</div></section>` : ''}
   ${p.pf === 'xhs' ? `<section class="d-sec"><h3>观众从哪来</h3><div class="panel d-pad"><div class="d-src" role="img" aria-label="观众来源占比">${SRC.map((s) => `<i style="flex:${s[1]};background:${s[2]}"></i>`).join('')}</div><div class="d-srcl">${SRC.map((s) => `<i style="background:${s[2]}"></i><span>${s[0]}</span><b>${Math.round(s[1] * 100)}%</b><span class="sub"></span>`).join('')}</div></div></section>` : ''}
   ${sib.length > 1 ? `<section class="d-sec d-sib"><h3>同一期在各平台</h3><div class="tblwrap"><table><thead><tr><th>平台</th><th class="n">24 小时倍数</th><th class="n">收藏/播放</th><th class="n">分享/播放</th></tr></thead><tbody>${sib.map((o) => `<tr${o === p ? ' class="me"' : ''}><td>${o === p ? `${pfn(o.pf)}（这一条）` : `<button type="button" class="d-pf" data-sib="${o.id}">${pfn(o.pf)}</button>`}</td>${['x', 'favr', 'sharer'].map((k) => `<td class="n">${show(o, k)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>` : ''}
-  <div class="cmd">${p.hifabu ? '' : '不是从 Hifabu 发的，没有 24 小时倍数，也没有「期」。'}${lacks.length ? `${PF[p.pf][1]}没给这一条：${lacks.join('、')}。` : ''}演示数据里没有评论，真实页面有评论时才多一块。</div></aside>`;
+  <div class="cmd">${p.hifabu ? '' : '不是从 Hifabu 发的，没有 24 小时倍数，也没有「期」。'}${lacks.length ? `${PF[p.pf][1]}${/[A-Za-z]$/.test(PF[p.pf][1]) ? ' ' : ''}没给这一条：${lacks.join('、')}。` : ''}演示数据里没有评论，真实页面有评论时才多一块。</div></aside>`;
 }
 const hashId = () => (/(?:^|[#&])post=([^&]+)/.exec(location.hash) || [])[1] || null;
 const setHash = () => history.replaceState(null, '', location.pathname + (V.post ? '#post=' + encodeURIComponent(V.post) : ''));
