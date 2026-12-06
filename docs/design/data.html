@@ -137,6 +137,10 @@ const POSTS = [
   ...results().map((r, i) => ({ id: 'h' + i, pf: r.x.pf, day: Math.floor(Date.parse(r.x.at.slice(0, 10)) / DAYMS), title: r.w.title, cut: r.c.name, w: r.w, c: r.c, hifabu: true, play24: r.x.n, x: ratio(r.x).x, k: (i % 7) + 1 })),
   ...OUTSIDE.map(([pf, at, title, n], i) => ({ id: 'o' + i, pf, day: Math.floor(Date.parse(at) / DAYMS), title, hifabu: false, play24: n / 3, x: null, k: 2 + i })),
 ].map((p) => ({ ...p, final: p.play24 * 3.2 }));
+function postCover(workCover, coverUrl, w, h) {
+  const src = workCover && workCover !== BLANK ? workCover : coverUrl || BLANK;
+  return `<img class="cv" src="${esc(src)}" width="${w}" height="${h}" alt="" referrerpolicy="no-referrer" loading="lazy">`;
+}
 const cum = (p, D) => (D < p.day ? 0 : p.final * (1 - 0.55 * Math.exp(-(D - p.day + 1) / 1.5) - 0.45 * Math.exp(-(D - p.day + 1) / 14)));
 const has = (p, k) => k === 'play' || (CAP[p.pf] ?? []).includes(k);
 const val = (p, k) => {
@@ -180,7 +184,7 @@ const seg = (a, items, on, label) => `<span class="seg" role="group" aria-label=
 function table(rows) {
   const dir = V.dir === 'desc' ? 1 : -1, srt = [...rows].sort((a, b) => (val(a, V.sort) == null) - (val(b, V.sort) == null) || dir * ((val(b, V.sort) ?? 0) - (val(a, V.sort) ?? 0))), top = Math.max(1e-9, ...srt.map((p) => val(p, V.sort) || 0));
   return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n sp">发布后 14 天</th>${COLS.map(([k, t]) => `<th class="n"${V.sort === k ? ` aria-sort="${V.dir === 'desc' ? 'descending' : 'ascending'}"` : ''}><button type="button" class="d-th" data-sort="${k}">${t}${V.sort === k ? (V.dir === 'desc' ? ' ↓' : ' ↑') : ''}</button></th>`).join('')}</tr></thead><tbody>
-  ${srt.slice(0, V.limit).map((p) => `<tr data-tr="${p.id}"><td><button type="button" class="wcell" data-row="${p.id}" aria-haspopup="dialog" aria-expanded="${V.post === p.id}"><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="48" height="36" alt=""><span><b>${esc(p.title)}</b><span class="sub">${pfn(p.pf)} · ${dstr(p.day)}${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span></button></td>
+  ${srt.slice(0, V.limit).map((p) => `<tr data-tr="${p.id}"><td><button type="button" class="wcell" data-row="${p.id}" aria-haspopup="dialog" aria-expanded="${V.post === p.id}">${postCover(p.w?.cover, p.coverUrl, 48, 36)}<span><b>${esc(p.title)}</b><span class="sub">${pfn(p.pf)} · ${dstr(p.day)}${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span></button></td>
   <td class="n sp">${spark(Array.from({ length: Math.min(14, T0 - p.day + 1) }, (_, t) => cum(p, p.day + t)))}</td>
   ${COLS.map(([k]) => { const v = val(p, k); return `<td class="n${V.sort === k ? ' srt' : ''}">${show(p, k)}${V.sort === k && v != null && k !== 'x' ? `<i class="mb" style="width:${Math.max(2, (v / top) * 64)}px"></i>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
   ${srt.length > V.limit ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(30, srt.length - V.limit)} 条</button></div>` : ''}<div class="cmd">「—」是这个平台不提供这项数字。24 小时倍数只有从 Hifabu 发、满 24 小时的作品才有。</div>`;
@@ -199,7 +203,7 @@ function periods(rows) {
     return `<td class="n" title="${esc(tip)}">${value} <span class="d-period-count">共 ${here.length} 条</span></td>`;
   };
   return `<div class="tblwrap d-tbl"><table><thead><tr><th>期 · ${g.size} 期</th><th class="n">播放合计</th><th class="n">涨粉合计</th>${pfs.map((k) => `<th class="n">${PF[k][1]}</th>`).join('')}</tr></thead><tbody>
-  ${[...g.values()].map(({ w, c, ps }) => `<tr><td><a class="wcell" href="work.html#id=${w.id}${new Set(ps.map((o) => o.c.id)).size > 1 ? '' : '&cut=' + c.id}${SIMPLE ? '&g=camp' : ''}"><img class="cv" src="${w.cover}" width="48" height="36" alt=""><span><b>${esc(w.title)}</b><span class="sub">${new Set(ps.map((o) => o.c.id)).size > 1 ? new Set(ps.map((o) => o.c.id)).size + ' 个成片' : esc(c.name)} · ${dstr(Math.min(...ps.map((o) => o.day)))}</span></span></a></td><td class="n srt">${fmt(Math.round(sum(ps.map((p) => val(p, 'play')))))}</td><td class="n">${fmt(Math.round(sum(ps.map((p) => val(p, 'fans')))))}</td>${pfs.map((k) => platformCell(ps, k)).join('')}</tr>`).join('')}</tbody></table></div>
+  ${[...g.values()].map(({ w, c, ps }) => `<tr><td><a class="wcell" href="work.html#id=${w.id}${new Set(ps.map((o) => o.c.id)).size > 1 ? '' : '&cut=' + c.id}${SIMPLE ? '&g=camp' : ''}">${postCover(w.cover, ps.find((p) => p.coverUrl)?.coverUrl, 48, 36)}<span><b>${esc(w.title)}</b><span class="sub">${new Set(ps.map((o) => o.c.id)).size > 1 ? new Set(ps.map((o) => o.c.id)).size + ' 个成片' : esc(c.name)} · ${dstr(Math.min(...ps.map((o) => o.day)))}</span></span></a></td><td class="n srt">${fmt(Math.round(sum(ps.map((p) => val(p, 'play')))))}</td><td class="n">${fmt(Math.round(sum(ps.map((p) => val(p, 'fans')))))}</td>${pfs.map((k) => platformCell(ps, k)).join('')}</tr>`).join('')}</tbody></table></div>
   <div class="cmd">每个平台那一格是这条在 24 小时相当于那个账号平时的几倍。另有 ${rows.filter((p) => !p.hifabu).length} 条不是从 Hifabu 发的，没有「期」，在「按条」里看。</div>`;
 }
 const NOTES = `<div class="d-notes">
@@ -236,7 +240,7 @@ function drawer(p) {
   const sib = p.hifabu ? POSTS.filter((o) => o.hifabu && o.w === p.w && o.c === p.c) : [];
   const lacks = [...NINE.filter(([k]) => nine(p, k) == null).map(([, n]) => n), ...(rich ? [] : ['逐秒留存']), ...(p.pf === 'xhs' ? [] : ['观众来源'])];
   return `<aside class="d-drawer${V.anim ? ' in' : ''}" role="dialog" aria-labelledby="d-title"><button type="button" class="d-x" data-close>关上 ✕</button>
-  <div class="d-dh"><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="96" height="72" alt=""><div><h2 id="d-title">${esc(p.title)}</h2><span class="sub">${pfn(p.pf)} · ${dstr(p.day)} 发布${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span>
+  <div class="d-dh">${postCover(p.w?.cover, p.coverUrl, 96, 72)}<div><h2 id="d-title">${esc(p.title)}</h2><span class="sub">${pfn(p.pf)} · ${dstr(p.day)} 发布${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span>
     <div class="d-act"><a class="link" href="https://example.com/demo" target="_blank" rel="noopener noreferrer">去平台看原帖</a>${p.hifabu ? `<a class="link" href="work.html#id=${p.w.id}&cut=${p.c.id}${SIMPLE ? '&g=camp' : ''}">打开这个作品</a>` : ''}</div></div></div>
   <p class="d-say">${say}</p><div class="panel"><div class="d-facts">${facts}</div></div>
   <section class="d-sec"><h3>发布后播放怎么涨</h3><div class="panel">${curve({ values, labels: values.map((_, i) => `第 ${i} 天`), max: nice(Math.max(...values, ...(band ? hi.map((v) => v || 0) : [0])) * 1.05), color: good ? 'var(--good)' : 'var(--ink)', band, label: '发布后每天的累计播放' })}

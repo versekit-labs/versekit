@@ -40,12 +40,16 @@ function post(id, platform, daysAgo, metrics, extra = {}) {
   };
 }
 
-async function render(rows, accounts = [], { posts = [], status = [], timers = null, migrationWarning, daily = null, dailyFails = false, requests = [], hash = "", detail = null, detailFails = false } = {}) {
+async function render(rows, accounts = [], { posts = [], works = [], status = [], timers = null, migrationWarning, daily = null, dailyFails = false, requests = [], hash = "", detail = null, detailFails = false } = {}) {
   let click;
+  let coverError;
   const urls = [], focused = [], docListeners = {}, winListeners = {};
   const loc = { pathname: "/data", search: "", hash, replace() {} };
   const main = {
-    innerHTML: "", addEventListener: (type, fn) => { if (type === "click") click = fn; },
+    innerHTML: "", addEventListener: (type, fn, capture) => {
+      if (type === "click") click = fn;
+      if (type === "error" && capture) coverError = fn;
+    },
     // 只模拟页面真正读的两处：行按钮（关上后焦点回到那一行）和抽屉（打开后焦点进关上按钮）。
     querySelectorAll: (sel) => (sel === "[data-row]" ? [...main.innerHTML.matchAll(/ data-row="([^"]+)"/g)].map((m) => ({ dataset: { row: m[1] }, focus: () => focused.push(`row:${m[1]}`) })) : []),
     querySelector: (sel) => (sel === ".d-drawer" && main.innerHTML.includes('class="d-drawer') ? { scrollTop: 0, querySelector: () => ({ focus: () => focused.push("close") }) } : null),
@@ -71,7 +75,7 @@ async function render(rows, accounts = [], { posts = [], status = [], timers = n
         : key === "/api/collect/status" ? { accounts: status }
         : key === "/api/stats/post" ? (detailFails ? null : detail ? detail(query.get("id")) : { series: [] })
         : key === "/api/bootstrap" ? { current: { id: "g1", name: "演示组" }, groups: [{ id: "g1", name: "演示组" }], accounts }
-          : { works: [] };
+          : { works };
       return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
     },
   });
@@ -82,6 +86,7 @@ async function render(rows, accounts = [], { posts = [], status = [], timers = n
     click: async (dataset) => { await click({ target: { closest: () => ({ dataset }) } }); await new Promise((r) => setTimeout(r, 5)); },
     press: async (key) => { await docListeners.keydown?.({ key }); },
     fire: async (type) => { await winListeners[type]?.(); await new Promise((r) => setTimeout(r, 5)); },
+    coverError: (target) => coverError?.({ target }),
     urls, focused, requests, loc,
   };
 }
@@ -261,6 +266,58 @@ test("ACC-bi-04 平台上直接发的作品：带标记，点开是抽屉，抽�
   await page.click({ hf: "hf" });
   assert.doesNotMatch(table(page.html), /平台 outside/);
   assert.match(page.html, /data-hf="hf" aria-pressed="true"/);
+});
+
+test("ACC-bi-04、ACC-bi-05 封面优先用作品封面，其次用帖子封面，没有就用占位", async () => {
+  const rows = [
+    row("mine", "bilibili", 100, 1),
+    row("other", "youtube", 100, 1),
+    row("sibling", "tiktok", 100, 1, { workId: "w_other" }),
+  ];
+  const posts = [
+    post("mine", "bilibili", 2, { play: 100 }, { publishId: "mine", coverUrl: "https://example.com/mine.jpg" }),
+    post("other", "youtube", 2, { play: 100 }, { publishId: "other" }),
+    post("sibling", "tiktok", 2, { play: 80 }, { publishId: "sibling", coverUrl: "https://example.com/period.jpg" }),
+    post("outside", "youtube", 2, { play: 60 }, { coverUrl: "https://example.com/outside.jpg?a=1&b=2" }),
+    post("none", "youtube", 2, { play: 50 }),
+  ];
+  const works = [{ id: "w_mine", coverVersionId: "v_mine", cover: "cover.jpg" }];
+  const page = await render(rows, [], { posts, works });
+  const imageOf = (html) => html.match(/<img [^>]*class="cv"[^>]*>/)?.[0] ?? "";
+  const rowImage = (id) => imageOf(page.html.split("</tr>").find((r) => r.includes(`data-row="${id}"`)) ?? "");
+  const local = /src="\/media\/v_mine\?cover=1"/;
+  const outside = /src="https:\/\/example\.com\/outside\.jpg\?a=1&amp;b=2"/;
+  const blank = /src="data:image\/svg\+xml,/;
+  const imageAttrs = (image) => {
+    assert.match(image, /referrerpolicy="no-referrer"/);
+    assert.match(image, /loading="lazy"/);
+  };
+  assert.match(rowImage("post_mine"), local);
+  assert.match(rowImage("post_outside"), outside);
+  imageAttrs(rowImage("post_outside"));
+  assert.match(rowImage("post_none"), blank);
+
+  for (const [id, src] of [["post_outside", outside], ["post_none", blank], ["post_mine", local]]) {
+    await page.click({ row: id });
+    const image = imageOf(page.html.split('class="d-dh"')[1] ?? "");
+    assert.match(image, src);
+    imageAttrs(image);
+    await page.click({ close: "" });
+  }
+
+  await page.click({ by: "period" });
+  const periodImage = (title) => imageOf(table(page.html).split("</tr>").find((r) => r.includes(`<b>${title}</b>`)) ?? "");
+  assert.match(periodImage("标题 mine"), local);
+  assert.match(periodImage("标题 other"), /src="https:\/\/example\.com\/period\.jpg"/);
+  imageAttrs(periodImage("标题 other"));
+});
+
+test("ACC-bi-04、ACC-bi-05 平台封面加载失败时替换成同尺寸的占位图", async () => {
+  const page = await render([]);
+  const image = { width: 96, height: 72, matches: (selector) => selector === "img[data-post-cover]" };
+  page.coverError(image);
+  assert.match(image.outerHTML ?? "", /src="data:image\/svg\+xml,[^"]+" width="96" height="72"/);
+  assert.doesNotMatch(image.outerHTML, /data-post-cover/);
 });
 
 test("ACC-bi-04 按期：一期一行，每个平台一格 24 小时倍数，没发的写「没发」，表下说明没有期的条数", async () => {
