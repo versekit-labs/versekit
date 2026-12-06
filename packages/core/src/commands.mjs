@@ -1455,6 +1455,31 @@ export const CLOUD_COMMANDS = [
     http: { method: "POST", path: "/api/stats/query" },
     cli: { usage: "vk-cloud stats query（从 stdin 读取 JSON）", bodyFromStdin: true },
   },
+  {
+    name: "samples.push",
+    summary: "发布机上传所有者确认发送的样本",
+    permission: "machine",
+    roles: ["executor"],
+    args: { id: "string", platform: "string", capturedAt: "number", responses: "array" },
+    http: { method: "POST", path: "/api/samples/push" },
+    cli: { usage: "vk-cloud samples push（从 stdin 读取 JSON）", bodyFromStdin: true },
+  },
+  {
+    name: "admin.samples.list",
+    summary: "在账号服务主机上列出指定账号的样本",
+    permission: "owner",
+    args: { accountId: "string" },
+    http: { method: "GET", path: "/api/admin/samples/:accountId" },
+    cli: { usage: "vk-cloud samples list <账号 id>", command: "samples.list", loopbackOnly: true },
+  },
+  {
+    name: "admin.samples.get",
+    summary: "在账号服务主机上取回指定账号的样本",
+    permission: "owner",
+    args: { accountId: "string", id: "string" },
+    http: { method: "GET", path: "/api/admin/samples/:accountId/:id" },
+    cli: { usage: "vk-cloud samples get <账号 id> <样本 id>", command: "samples.get", loopbackOnly: true },
+  },
 ];
 
 /**

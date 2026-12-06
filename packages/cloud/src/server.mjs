@@ -10,6 +10,8 @@ import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
 import { linkPage, loginPage, loginStyleHash } from "./login-page.mjs";
 import { loadMachineSigner } from "./machine-token.mjs";
 import { createRelayControl } from "./relay-control.mjs";
+import { isLoopbackSampleRequest, maxSampleBytes, parseSample, recordSampleFailure, SamplesError } from "./samples-api.mjs";
+import { openSamplesStore } from "./samples-store.mjs";
 import { createStatsApi, StatsError } from "./stats-api.mjs";
 import { openStatsStore } from "./stats-store.mjs";
 import { cloudCommands, cloudRoute, cloudRoutes, cloudTextArgs, isLoopback, publicOrigin } from "./transport.mjs";
@@ -137,10 +139,16 @@ export function createCloudServer({
   const log = createActivityLog({ directory: join(dataDir, "logs"), retentionDays: logRetentionDays, clock });
   let store;
   let stats;
+  let samples;
   try {
-    store = openControlStore(join(dataDir, "control.db"), { clock });
+    const controlPath = join(dataDir, "control.db");
+    store = openControlStore(controlPath, { clock });
     stats = openStatsStore(join(dataDir, "stats.db"), { clock, onCleanupError: () => log.record("stats_cleanup_failed") });
+    samples = openSamplesStore(controlPath, {
+      clock, onCleanupError: () => recordSampleFailure(new SamplesError("samples_cleanup_failed")),
+    });
   } catch (error) {
+    stats?.close();
     store?.close();
     log.close();
     throw error;
@@ -172,6 +180,28 @@ export function createCloudServer({
   const isOwner = (session) => Boolean(session && session.email === ownerEmail);
   const sessionFor = (req) => store.session(readCookie(req, sessionCookieName));
   const wantsHtml = (req) => req.headers.accept?.includes("text/html");
+
+  function samplePublisher(req, command) {
+    const machine = store.activeMachine(deviceCredential(req));
+    if (!machine) throw new DeviceFlowError("device_inactive", 401);
+    if (isDeleting(machine.userId)) throw new DeviceFlowError("account_delete_in_progress", 409);
+    if (!command.roles.includes(machine.role)) throw new DeviceFlowError("device_role_required", 403);
+    return machine;
+  }
+
+  async function pushSample(req, res, command) {
+    samplePublisher(req, command);
+    const contentType = req.headers["content-type"]?.split(";")[0].trim().toLowerCase();
+    const encoding = req.headers["content-encoding"]?.trim().toLowerCase() ?? "identity";
+    if (contentType !== "application/json" || encoding !== "identity") throw new SamplesError("samples_request_invalid");
+    const raw = await readSmallBody(req, () => new SamplesError("samples_too_large"), maxSampleBytes);
+    const sample = parseSample(command, raw);
+    // The machine can be revoked or its account deleted while the upload is in flight.
+    const { userId } = samplePublisher(req, command);
+    const receipt = samples.save(userId, sample);
+    if (!receipt) throw new SamplesError("samples_id_conflict");
+    json(res, 200, receipt);
+  }
 
   function accountFailure(req, res, status, code, session, back, confirmUser) {
     if (!wantsHtml(req)) return fail(res, status, code);
@@ -325,6 +355,17 @@ export function createCloudServer({
   };
 
   const accountActions = {
+    "admin.samples.list"(req, res, { accountId }) {
+      if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
+      if (!store.findUser(accountId)) return fail(res, 404, "account_not_found");
+      json(res, 200, { samples: samples.list(accountId) });
+    },
+    "admin.samples.get"(req, res, { accountId, id }) {
+      if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
+      const sample = samples.get(accountId, id);
+      if (!sample) throw new SamplesError("samples_not_found");
+      json(res, 200, sample);
+    },
     async "relay.grant.status"(req, res, args, session) {
       json(res, 200, await grantFor(session.id));
     },
@@ -388,7 +429,10 @@ export function createCloudServer({
       }
       const route = matchRoute(req.method, url.pathname, cloudRoutes);
       if (route) {
-        const { permission } = cloudCommands.get(route.command);
+        const command = cloudCommands.get(route.command);
+        const { permission } = command;
+        if (command.cli.loopbackOnly && !isLoopbackSampleRequest(req)) throw new SamplesError("samples_not_found");
+        if (route.command === "samples.push") return await pushSample(req, res, command);
         if (permission === "machine") return await statsApi(req, res, route.command);
         const sessionNeeded = permission === "session" || permission === "owner";
         let session = sessionNeeded ? sessionFor(req) : null;
@@ -449,6 +493,10 @@ export function createCloudServer({
       json(res, 404, { error_code: "not_found", message: "找不到这一页。" });
     } catch (error) {
       if (error instanceof GoogleLoginError) return fail(res, 400, error.code);
+      if (error instanceof SamplesError) {
+        recordSampleFailure(error);
+        return json(res, error.status, { error_code: error.code, message: error.message });
+      }
       if (error instanceof StatsError) {
         log.record(error.code);
         if (error.details.retryAfter) res.setHeader("Retry-After", String(error.details.retryAfter));
@@ -466,6 +514,7 @@ export function createCloudServer({
     }
   });
   server.once("close", () => {
+    samples.close();
     stats.close();
     store.close();
     log.close();

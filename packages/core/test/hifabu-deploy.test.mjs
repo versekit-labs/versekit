@@ -42,14 +42,20 @@ test("ACC-deploy-cloud-01 nginx 仅增加账号服务路径，重复渲染结果
   assert.throws(() => renderNginx(rendered.replace("# <<< Hifabu", "# missing"), snippet), /标记/);
 
   const route = new RegExp(/^\s*location ~ (\^.+\$) \{/m.exec(snippet)[1]);
+  const exact = [...snippet.matchAll(/^\s*location = (\/\S+) \{/gm)].map(([, path]) => path);
+  const isProxied = (path) => route.test(path) || exact.includes(path);
+  const commandPath = (cmd) => cmd.http.path.replace(/:\w+/g, "test-id");
   for (const path of ["/login", "/login/google/callback", "/account", "/admin", "/link",
-    "/.well-known/hifabu-machine-key.pem", ...CLOUD_COMMANDS.map((cmd) => cmd.http.path.replace(/:\w+/g, "test-id"))]) {
-    assert.match(path, route);
+    "/.well-known/hifabu-machine-key.pem"]) {
+    assert.ok(isProxied(path), path);
   }
+  for (const cmd of CLOUD_COMMANDS) assert.equal(isProxied(commandPath(cmd)), !cmd.cli.loopbackOnly, cmd.name);
   for (const path of ["/", "/download/index.html", "/admin.html", "/login/other",
-    "/api/anything-else", "/api/devices/test-id/unrelated", "/api/devices/inbox/unrelated", "/.well-known/another.pem"]) {
-    assert.doesNotMatch(path, route);
+    "/api/anything-else", "/api/devices/test-id/unrelated", "/api/devices/inbox/unrelated", "/.well-known/another.pem",
+    "/api/samples/push/other"]) {
+    assert.ok(!isProxied(path), path);
   }
+  assert.match(snippet, /location = \/api\/samples\/push \{[^}]*client_max_body_size 2m;[^}]*proxy_pass http:\/\/127\.0\.0\.1:8791;/);
   assert.match(snippet, /proxy_pass http:\/\/127\.0\.0\.1:8791;/);
 });
 
