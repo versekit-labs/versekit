@@ -433,7 +433,8 @@
   function periodTable(rows, outside) {
     const groups = new Map();
     for (const e of rows.filter((x) => x.r)) {
-      const key = `${e.r.workId}/${e.r.cutId ?? ""}`;
+      // 一期 = 一个作品：同一作品的几个成片、几个平台并成一行。
+      const key = e.r.workId;
       if (!groups.has(key)) groups.set(key, { r: e.r, list: [] });
       groups.get(key).list.push(e);
     }
@@ -443,11 +444,16 @@
     const shown = all.slice(0, view.limit);
     const tr = (g) => {
       const first = Math.min(...g.list.map((e) => e.at));
+      const cuts = new Set(g.list.map((e) => e.r.cutId ?? ""));
+      const sub = cuts.size > 1 ? `${cuts.size} 个成片` : g.r.cutTitle ?? "";
       const cells = pfs.map((k) => {
-        const e = g.list.find((x) => x.platform === k);
-        return `<td class="n">${e ? showValue(e, "x") : '<span class="na">没发</span>'}</td>`;
+        const here = g.list.filter((x) => x.platform === k);
+        // 一个平台发了几条：显示倍数最高的那条，放上去说明。
+        const e = here.reduce((best, x) => (best == null || (valueOf(x, "x") ?? -1) > (valueOf(best, "x") ?? -1) ? x : best), null);
+        const tip = here.length > 1 ? ` title="这个平台发了 ${here.length} 条，显示最高的一条"` : "";
+        return `<td class="n"${tip}>${e ? showValue(e, "x") : '<span class="na">没发</span>'}</td>`;
       }).join("");
-      return `<tr><td><a class="wcell" href="${workHref(g.r)}">${cover(state.covers.get(g.r.workId), 48, 36)}<span><b>${esc(g.r.title)}</b><span class="sub">${g.r.cutTitle ? esc(g.r.cutTitle) + " · " : ""}${shortDay(localDay(first))}</span></span></a></td>` +
+      return `<tr><td><a class="wcell" href="${workHref(cuts.size > 1 ? { workId: g.r.workId } : g.r)}">${cover(state.covers.get(g.r.workId), 48, 36)}<span><b>${esc(g.r.title)}</b><span class="sub">${sub ? esc(sub) + " · " : ""}${shortDay(localDay(first))}</span></span></a></td>` +
         `<td class="n srt">${g.play == null ? '<span class="na" title="还没采到数据">—</span>' : fmt(g.play)}</td><td class="n">${g.fans == null ? '<span class="na" title="这个平台不提供">—</span>' : fmt(g.fans)}</td>${cells}</tr>`;
     };
     return `<div class="tblwrap d-tbl"><table><thead><tr><th>期 · ${all.length} 期</th><th class="n">播放合计</th><th class="n">涨粉合计</th>${pfs.map((k) => `<th class="n">${pfBadge(k)} ${esc(pfName(k))}</th>`).join("")}</tr></thead><tbody>${shown.map(tr).join("")}</tbody></table></div>` +
