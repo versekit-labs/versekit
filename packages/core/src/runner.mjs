@@ -11,8 +11,8 @@
 import { enqueue, emit, open, newId, transitionPublish, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
 import { pausedAccountIds } from "./egress.mjs";
-import { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, recordAccountHealth, recordCollectSession, reserveCollectPage } from "./store.mjs";
-import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, isListKind, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
+import { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, recordAccountHealth, recordCollectSession, reserveCollectDetail, reserveCollectPage } from "./store.mjs";
+import { collectWindow, dailyCollectDetails, dailyCollectPages, DAILY_COLLECT_SESSIONS, isListKind, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
@@ -145,9 +145,13 @@ export function createRunner({
     if (!account) return undefined;
     const { platform } = account;
     const limit = dailyCollectPages(platform);
+    const detailLimit = isListKind(run.kind) ? dailyCollectDetails(platform) : 0;
     return {
       pagesLeft: () => limit - getCollectBudget(run.lane, collectBudgetDay(platform, now())).pages,
       beforePage: () => reserveCollectPage(run.lane, collectBudgetDay(platform, now()), limit),
+      ...(detailLimit && {
+        beforeDetail: () => reserveCollectDetail(run.lane, collectBudgetDay(platform, now()), limit, detailLimit),
+      }),
       holdPages: (count) => {
         const day = collectBudgetDay(platform, now());
         const update = db().prepare("UPDATE collect_budget SET pages=pages+? WHERE account_id=? AND day=? AND pages+?<=?");

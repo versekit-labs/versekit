@@ -9,7 +9,7 @@ import { join } from "node:path";
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-collect-"));
 
 const core = await import("../src/index.mjs");
-const { nextCollectAt, COLLECT_WINDOW_MS } = await import("../src/collect-plan.mjs");
+const { nextCollectAt, COLLECT_WINDOW_MS, planCollectDetails } = await import("../src/collect-plan.mjs");
 const { applyPublishResult } = await import("../src/publish-flow.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
@@ -24,6 +24,19 @@ let n = 0;
 const T0 = 1_700_000_000_000;
 const nextFrom = (ageMs) => nextCollectAt(T0, T0 + ageMs);
 const offsetOf = (ageMs) => nextFrom(ageMs) - T0;
+
+test("ACC-bi-11 已关联新作品的详情在 24h、3d、7d、30d 到期，可在后续会话补采", () => {
+  const row = { externalId: "new", publishedAt: T0, linked: true, play: 10, detailAt: null };
+  for (const day of [1, 3, 7, 30]) {
+    const checkpoint = T0 + day * D;
+    assert.deepEqual(planCollectDetails([row], checkpoint - 1, T0), []);
+    assert.deepEqual(planCollectDetails([row], checkpoint, T0), ["new"]);
+    const later = checkpoint + 2 * H;
+    assert.deepEqual(planCollectDetails([row], later, T0), ["new"]);
+    row.detailAt = later;
+    assert.deepEqual(planCollectDetails([row], later, T0), []);
+  }
+});
 
 test("刚发布：第一个采集点在一小时后", () => {
   assert.equal(offsetOf(0), 1 * H);

@@ -1,0 +1,27 @@
+{
+  "twoSeconds": {
+    "success": true,
+    "data": {
+      "exit_view2s_rate": 35.2,
+      "finish5s_rate": "62.5%",
+      "full_view_rate": 0.8,
+      "increase_fans_count": "12",
+      "read_count": 104
+    }
+  },
+  "threeSeconds": {
+    "success": true,
+    "data": {
+      "videoExit3sPercent": "40.5"
+    }
+  },
+  "both": {
+    "success": true,
+    "data": {
+      "exit_view2s_rate": 0,
+      "early_exit_3s_rate": 100,
+      "finish5s_rate": "--",
+      "full_view_rate": null
+    }
+  }
+}

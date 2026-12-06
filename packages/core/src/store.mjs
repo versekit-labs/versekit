@@ -11,7 +11,7 @@ import { queueCollect, queuePublish } from "./runner.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
-import { collectWindow, DAILY_MS, isScheduledList } from "./collect-plan.mjs";
+import { collectWindow, DAILY_MS, isScheduledList, planCollectDetails } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
@@ -536,6 +536,18 @@ export function reserveCollectPage(accountId, day, limit) {
     `INSERT INTO collect_budget (account_id, day, sessions, pages) VALUES (?, ?, 0, 1)
      ON CONFLICT(account_id, day) DO UPDATE SET pages=pages+1 WHERE pages < ?`,
   ).run(accountId, day, limit).changes === 1;
+}
+
+/** Charge a detail against both limits before the page triggers its request. */
+export function reserveCollectDetail(accountId, day, pageLimit, detailLimit) {
+  const key = `collect.detail_budget:${accountId}`;
+  return inTransaction(() => {
+    const previous = readMeta(key);
+    const details = previous?.day === day ? previous.details : 0;
+    if (details >= detailLimit || !reserveCollectPage(accountId, day, pageLimit)) return false;
+    putMeta(key, { day, details: details + 1 });
+    return true;
+  }, { immediate: true });
 }
 
 const followerRequestKey = (accountId) => `collect.followers_requested:${accountId}`;
@@ -1627,9 +1639,15 @@ const POST_METRIC_KEYS = {
   avg_view_seconds: ["人均观看秒"],
   finish_rate: ["完播率"],
   exit_2s_rate: ["2秒退出率"],
+  exit_3s_rate: [],
   finish_5s_rate: ["5秒完播率"],
   watch_minutes: [],
 };
+const DETAIL_RATES = ["exit_2s_rate", "exit_3s_rate", "finish_5s_rate", "finish_rate"];
+
+function withoutDetailRates(metrics) {
+  return Object.fromEntries(Object.entries(metrics).filter(([key]) => !DETAIL_RATES.includes(key)));
+}
 
 function normalisePostMetrics(metrics) {
   if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) throw new Error("快照缺少有效的 metrics");
@@ -1781,16 +1799,25 @@ export function recordPublishedPost(conn, publishId) {
   return linkPost(conn, post, matches.map(({ id }) => id)) ? post : null;
 }
 
-function capturePost(conn, post, { capturedAt, source, status, metrics }, legacy = false) {
-  const json = normalisePostMetrics(metrics);
-  const play = JSON.parse(json).play;
+function capturePost(conn, post, { capturedAt, source, status, metrics }, { legacy = false, recordCheckpoint = true, carryDetailRates = false } = {}) {
+  let json = normalisePostMetrics(metrics);
   const previous = conn.prepare(
     `SELECT captured_at, metrics_json FROM post_snapshot WHERE post_id = ? AND captured_at <= ?
        ORDER BY captured_at DESC LIMIT 1`,
   ).get(post.id, capturedAt);
   if (previous?.captured_at === capturedAt) return { id: null, capturedAt, duplicate: true };
+  const observed = JSON.parse(json);
+  if (carryDetailRates && previous) {
+    // List pages carry the last sampled rates until the detail endpoint refreshes them.
+    const lastMetrics = JSON.parse(previous.metrics_json);
+    for (const key of DETAIL_RATES) {
+      if (observed[key] == null && lastMetrics[key] != null) observed[key] = lastMetrics[key];
+    }
+    json = normalisePostMetrics(observed);
+  }
+  const { play } = observed;
 
-  if (post.publish_id) {
+  if (recordCheckpoint && post.publish_id) {
     const { published_at: publishedAt } = conn.prepare("SELECT published_at FROM publish WHERE id = ?").get(post.publish_id);
     const window = play24hWindow(publishedAt);
     if (window && capturedAt >= window.from && capturedAt <= window.to) {
@@ -1819,7 +1846,7 @@ export function recordCollectedSnapshot(input) {
     const post = conn.prepare("SELECT * FROM post WHERE publish_id = ?").get(publishId) ?? recordPublishedPost(conn, publishId);
     if (!post) return null;
     // recordPublishedPost returns the receipt as read before attaching it.
-    const result = capturePost(conn, { ...post, publish_id: publishId }, input, true);
+    const result = capturePost(conn, { ...post, publish_id: publishId }, input, { legacy: true });
     conn.prepare("UPDATE post SET last_seen_at = MAX(last_seen_at, ?), last_checked_at = MAX(last_checked_at, ?) WHERE id = ?")
       .run(capturedAt, capturedAt, post.id);
     bumpCollection(conn, post.account_id, capturedAt);
@@ -1920,7 +1947,7 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
       const post = get.get(accountId, externalId);
       if (publishIds.some((id) => postsByPublish.get(id).size > 1)) postLinkConflict(accountId, externalId, publishIds);
       else if (linkPost(conn, post, publishIds)) post.publish_id = publishIds[0];
-      if (capturePost(conn, post, { capturedAt, source, metrics, status }).id) {
+      if (capturePost(conn, post, { capturedAt, source, metrics, status }, { carryDetailRates: account.platform === "xiaohongshu" }).id) {
         snapshots += 1;
       }
     }
@@ -1946,6 +1973,49 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
         .run(completeKey, String(capturedAt));
     }
     return { posts: posts.length, snapshots };
+  }, { immediate: true });
+}
+
+const detailSeenKey = (postId) => `collect.detail_seen:${postId}`;
+
+export function collectDetailCandidates(accountId, at) {
+  const conn = open();
+  const key = `collect.detail_started:${accountId}`;
+  conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(key, String(at));
+  const rows = conn.prepare(
+    `SELECT p.external_id AS externalId, COALESCE(pub.published_at, p.published_at) AS publishedAt,
+            p.publish_id IS NOT NULL AS linked, CAST(d.value AS INTEGER) AS detailAt,
+            (SELECT json_extract(s.metrics_json, '$.play') FROM post_snapshot s
+              WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS play
+       FROM post p LEFT JOIN publish pub ON pub.id = p.publish_id
+       LEFT JOIN meta d ON d.key = 'collect.detail_seen:' || p.id
+      WHERE p.account_id = ? AND p.gone_at IS NULL`,
+  ).all(accountId);
+  return planCollectDetails(rows, at, readMeta(key));
+}
+
+export function recordListPostDetail(accountId, externalId, { capturedAt, metrics, fields }) {
+  const conn = open();
+  return inTransaction(() => {
+    const post = conn.prepare("SELECT * FROM post WHERE account_id = ? AND external_id = ? AND gone_at IS NULL").get(accountId, externalId);
+    if (!post) throw coded("post_unlinked", "没有对应的小红书作品，无法保存详情数据");
+    const last = conn.prepare(
+      "SELECT id, captured_at, metrics_json FROM post_snapshot WHERE post_id = ? AND captured_at <= ? ORDER BY captured_at DESC LIMIT 1",
+    ).get(post.id, capturedAt);
+    const observed = withoutDetailRates(last ? JSON.parse(last.metrics_json) : {});
+    const merged = { ...observed, ...metrics };
+    if (last?.captured_at === capturedAt) {
+      conn.prepare("UPDATE post_snapshot SET metrics_json = ? WHERE id = ?").run(normalisePostMetrics(merged), last.id);
+    } else {
+      capturePost(conn, post, { capturedAt, source: "intercept", metrics: merged }, { recordCheckpoint: false });
+    }
+    const key = detailSeenKey(post.id);
+    if (capturedAt > (readMeta(key) ?? -1)) putMeta(key, capturedAt);
+    emit({
+      type: "collect.detail_fields",
+      payload: { accountId, fields },
+      dedupeKey: `collect.detail_fields:${accountId}`,
+    });
   }, { immediate: true });
 }
 

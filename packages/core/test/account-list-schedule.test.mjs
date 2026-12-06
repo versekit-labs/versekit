@@ -242,6 +242,104 @@ test("ACC-data-02 查询作品尊重账号组和天数，状态显示回填、�
 const december = (day) => Date.UTC(2026, 11, day, 12);
 const pointValues = (period) => period.points.map(({ value }) => value);
 
+test("ACC-bi-11 先取检查点、再补 90 天内播放前 30，详情和列表共用持久账本", async () => {
+  account("xhs", "xiaohongshu");
+  const recent = "1".repeat(24);
+  publish("recent", "xhs", at - DAY - MINUTE);
+  open().prepare("UPDATE publish SET external_id=? WHERE id='recent'").run(recent);
+  const history = Array.from({ length: 31 }, (_, index) => ({
+    ...post(`history-${index}`, at - 40 * DAY), metrics: { play: index + 1 },
+  }));
+  const posts = [
+    ...history, post(recent, at - DAY - MINUTE),
+    { ...post("old-top", at - 91 * DAY), metrics: { play: 500 } },
+  ];
+  open().prepare("INSERT INTO collect_budget VALUES ('xhs', '2026-12-05', 0, 7)").run();
+  const attempts = [];
+  const firstAt = at;
+  let session = 0;
+  const list = async ({ beforePage, onPage, detail }) => {
+    assert.equal(await beforePage(), true);
+    onPage(posts);
+    const candidates = detail.candidates();
+    detail.onMissingEntry("history-1");
+    if (session++ === 0) {
+      assert.deepEqual(candidates, [recent, ...history.slice(1).reverse().map(({ externalId }) => externalId)]);
+    }
+    for (const id of candidates) {
+      if (!(await detail.beforeRequest())) break;
+      attempts.push(id);
+      detail.onResult(id, id === recent
+        ? { metrics: { exit_3s_rate: 0.40 }, fields: ["videoExit3sPercent"] }
+        : { metrics: { finish_rate: 0.55 }, fields: ["full_view_rate"] });
+    }
+    return { ...empty, posts };
+  };
+  const clock = { wait: async (ms) => { at += ms; } };
+  const run = async () => {
+    const id = enqueue({ kind: "list", targetType: "account", targetId: "xhs" });
+    assert.equal(await setup([adapter("xiaohongshu", "web", list)], clock).runner.tick(), 1);
+    assert.equal(open().prepare("SELECT state FROM run WHERE id=?").get(id).state, "done");
+  };
+  await run();
+  assert.deepEqual(attempts.splice(0), [recent, "history-30", "history-29"]);
+  assert.equal(getCollectBudget("xhs", "2026-12-05").pages, 11);
+
+  const latest = (id) => open().prepare(
+    `SELECT s.captured_at, s.metrics_json FROM post_snapshot s JOIN post p ON s.post_id=p.id
+      WHERE p.account_id='xhs' AND p.external_id=? ORDER BY s.captured_at DESC LIMIT 1`,
+  ).get(id);
+  assert.equal(latest(recent).captured_at, firstAt + 4000);
+  assert.deepEqual(JSON.parse(latest(recent).metrics_json), { play: 41, exit_3s_rate: 0.4 });
+  const fields = () => open().prepare("SELECT payload_json FROM event WHERE type='collect.detail_fields'").all()
+    .map(({ payload_json }) => JSON.parse(payload_json));
+  assert.deepEqual(fields(), [{ accountId: "xhs", fields: ["videoExit3sPercent"] }]);
+
+  at += MINUTE;
+  await run();
+  assert.deepEqual(attempts, []);
+  assert.equal(getCollectBudget("xhs", "2026-12-05").pages, 12);
+  assert.deepEqual(JSON.parse(latest(recent).metrics_json), { play: 41, exit_3s_rate: 0.4 });
+
+  at = firstAt + DAY;
+  await run();
+  assert.deepEqual(attempts.splice(0), ["history-28", "history-27", "history-26"]);
+  assert.equal(getCollectBudget("xhs", "2026-12-06").pages, 4);
+  assert.deepEqual(fields(), [{ accountId: "xhs", fields: ["videoExit3sPercent"] }]);
+  const missed = open().prepare("SELECT payload_json FROM event WHERE type='collect.detail_entry_missing'").all();
+  assert.equal(missed.length, 1);
+  assert.deepEqual(JSON.parse(missed[0].payload_json), {
+    accountId: "xhs", externalId: "history-1", error_code: "detail_entry_missing",
+    message: "小红书作品列表未找到可识别的数据详情入口，本次已跳过",
+  });
+});
+
+test("ACC-bi-11 详情风控留下已取列表、连续停账号三天且不重试", async () => {
+  account("xhs", "xiaohongshu");
+  const row = post("top");
+  const { runner } = setup([adapter("xiaohongshu", "web", async ({ beforePage, onPage, detail }) => {
+    assert.equal(await beforePage(), true);
+    onPage([row]);
+    assert.deepEqual(detail.candidates(), [row.externalId]);
+    assert.equal(await detail.beforeRequest(), true);
+    throw Object.assign(new AdapterError("platform_reject", "小红书操作频繁"), { platformCode: "xiaohongshu_risk_control" });
+  })], { wait: async () => {} });
+  const list = enqueue({ kind: "list", targetType: "account", targetId: "xhs" });
+  const check = enqueue({ kind: "check", targetType: "account", targetId: "xhs" });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(runner.claim(), undefined);
+  const deadline = at + 3 * DAY;
+  assert.equal(open().prepare("SELECT paused_until FROM account WHERE id='xhs'").get().paused_until, deadline);
+  assert.equal(getCollectBudget("xhs", "2026-12-05").pages, 2);
+  assert.equal(open().prepare("SELECT COUNT(*) AS count FROM post_snapshot").get().count, 1);
+  const failed = open().prepare("SELECT state, attempts FROM run WHERE id=?").get(list);
+  assert.deepEqual({ ...failed }, { state: "failed", attempts: 1 });
+  const { payload_json } = open().prepare("SELECT payload_json FROM event WHERE type='run.failed'").get();
+  assert.equal(JSON.parse(payload_json).platform_error, "xiaohongshu_risk_control");
+  at = deadline;
+  assert.equal(runner.claim()?.id, check);
+});
+
 test("ACC-bi-01 粉丝首尾差、作品涨粉回退、缺日与过期账号、上一段不足", async () => {
   at = december(8);
   open().exec("INSERT INTO account_group VALUES ('group-a', 'A', 1), ('group-b', 'B', 2)");

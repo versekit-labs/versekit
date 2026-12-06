@@ -278,6 +278,28 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     pagesCollected++;
     save(posts, { followersTotal: meta?.followersTotal });
   };
+  const detail = budget.beforeDetail && {
+    candidates: () => store.collectDetailCandidates(account.id, now()).filter((id) => saved.has(id)),
+    beforeRequest: async () => {
+      if (signal.aborted || now() >= deadline || budget.publishDue()) return false;
+      await wait(4000 + Math.floor(random() * 5001), undefined, { signal });
+      if (signal.aborted || now() >= deadline || budget.publishDue()) return false;
+      return budget.beforeDetail();
+    },
+    onResult: (externalId, data) => {
+      if (!signal.aborted) store.recordListPostDetail(account.id, externalId, { ...data, capturedAt: now() });
+    },
+    onMissingEntry: (externalId) => {
+      emit({
+        type: "collect.detail_entry_missing", severity: "warn",
+        payload: {
+          accountId: account.id, externalId, error_code: "detail_entry_missing",
+          message: "小红书作品列表未找到可识别的数据详情入口，本次已跳过",
+        },
+        dedupeKey: `collect.detail_entry_missing:${account.id}:${externalId}`,
+      });
+    },
+  };
 
   let timer;
   try {
@@ -289,7 +311,10 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
       }, Math.max(0, deadline - now()));
     });
     const result = await Promise.race([
-      Promise.resolve().then(() => adapter.adapter.list({ accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal })),
+      Promise.resolve().then(() => adapter.adapter.list({
+        accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal,
+        ...(detail && { detail }),
+      })),
       timeout,
     ]);
     if (!Array.isArray(result?.posts) || !Number.isSafeInteger(result.pages) || result.pages < 0 || result.pages > pageBudget) {
