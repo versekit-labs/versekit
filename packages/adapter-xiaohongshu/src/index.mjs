@@ -685,6 +685,33 @@ function listMetric(value) {
   return number.endsWith("%") ? Number(number.slice(0, -1)) / 100 : Number(number);
 }
 
+export function parseNoteDetail(body) {
+  const data = body?.data;
+  if (body?.success !== true || !data || typeof data !== "object" || Array.isArray(data)) return null;
+  const fields = Object.keys(data).sort();
+  const metrics = {};
+  const exit3sFields = fields.filter((field) => /exit/i.test(field) && /3s/i.test(field));
+  for (const [key, candidates] of [
+    ["exit_2s_rate", ["exit_view2s_rate"]],
+    ["exit_3s_rate", exit3sFields],
+    ["finish_5s_rate", ["finish5s_rate"]],
+    ["finish_rate", ["full_view_rate"]],
+  ]) {
+    for (const field of candidates) {
+      const value = listMetric(data[field]);
+      if (value == null) continue;
+      // The base API reports percentage points, including values below one percent.
+      const rate = typeof data[field] === "string" && data[field].trim().endsWith("%") ? value : value / 100;
+      if (rate < 0 || rate > 1) continue;
+      metrics[key] = rate;
+      break;
+    }
+  }
+  const fans = listMetric(data.increase_fans_count);
+  if (Number.isSafeInteger(fans)) metrics.fans_delta = fans;
+  return { fields, metrics };
+}
+
 function parseNotePage(body, url, page) {
   const { searchParams } = new URL(url);
   if (searchParams.has("page_num") && Number(searchParams.get("page_num")) !== page) return null;
@@ -738,8 +765,84 @@ async function nextNotePage(tab) {
   return button.disabled ? null : () => tab.click(button.point);
 }
 
+// This runs in the dashboard. Link targets must already be present in the page.
+function noteDetailEntries(ids, linksOnly) {
+  const entries = [];
+  for (const control of document.querySelectorAll("a[href], button, [role=button]")) {
+    if (!control.getClientRects().length || control.matches(":disabled, [aria-disabled=true]")) continue;
+    const label = (control.getAttribute("aria-label") || control.title || control.textContent).trim();
+    if (!/^(?:数据详情|查看数据|数据分析)$/.test(label)) continue;
+    if (control.matches("a[href]")) {
+      const url = new URL(control.href);
+      const externalId = url.searchParams.get("note_id");
+      if (url.origin === location.origin && /^\/(?!\/|api\/)/.test(url.pathname) && ids.includes(externalId)) {
+        entries.push({ externalId, path: url.pathname + url.search + url.hash });
+      }
+    } else if (!linksOnly) {
+      const row = control.closest("[data-note-id]");
+      const externalId = row?.getAttribute("data-note-id");
+      if (!ids.includes(externalId)) continue;
+      control.scrollIntoView({ block: "center", behavior: "instant" });
+      const { x, y, width, height } = control.getBoundingClientRect();
+      return [{ externalId, point: [x + width / 2, y + height / 2] }];
+    }
+  }
+  return entries;
+}
+
+async function collectNoteDetails(tab, { checkPage, checkResponse, timeout }, links, detail, signal) {
+  for (const externalId of detail.candidates()) {
+    signal?.throwIfAborted();
+    await checkPage();
+    const path = links.get(externalId);
+    const entry = path ? { path } : (await tab.eval(noteDetailEntries, [externalId], false))[0];
+    if (!entry) {
+      await detail.onMissingEntry?.(externalId);
+      continue;
+    }
+    if (!(await detail.beforeRequest())) return;
+    await checkPage();
+    const detailUrl = entry.path && new URL(entry.path, DATA);
+    const match = {
+      test(value) {
+        const url = new URL(value);
+        return url.origin === new URL(DATA).origin && (
+          url.pathname === `${API}/base` || (detailUrl && url.pathname === detailUrl.pathname && url.search === detailUrl.search)
+        );
+      },
+    };
+    let data;
+    let checked = 0;
+    await tab.collectJson(match, async () => {
+      if (detailUrl) {
+        await tab.goto(detailUrl.href, { waitUntil: "domcontentloaded", timeout: timeout(), tolerateTimeout: true });
+      } else {
+        const [current] = await tab.eval(noteDetailEntries, [externalId], false);
+        if (!current?.point) throw new AdapterError("flaky_ui", "小红书作品的数据详情按钮已不可用");
+        await tab.click(current.point);
+      }
+    }, {
+      includeStatus: true, signal, timeout: timeout(),
+      until: async (responses) => {
+        for (const response of responses.slice(checked)) {
+          checkResponse(response);
+          const url = new URL(response.url);
+          if (url.pathname !== `${API}/base` || url.searchParams.get("note_id") !== externalId) continue;
+          data ??= parseNoteDetail(response.body);
+          if (!data) throw new AdapterError("flaky_ui", "小红书作品详情响应缺少可读的数据");
+        }
+        checked = responses.length;
+        await checkPage();
+        return Boolean(data);
+      },
+    });
+    if (!data) throw new AdapterError("flaky_ui", "小红书页面没有返回对应作品的数据详情");
+    await detail.onResult(externalId, data);
+  }
+}
+
 export function createXiaohongshuList(driver) {
-  return createWebList({
+  const list = createWebList({
     platform: "xiaohongshu",
     label: "小红书",
     url: DATA,
@@ -750,6 +853,20 @@ export function createXiaohongshuList(driver) {
     maxPages: 10,
     riskStatuses: [412, 429, 461, 471],
   }, driver);
+  return (options = {}) => {
+    if (!options.detail) return list(options);
+    const links = new Map();
+    return list({
+      ...options,
+      onTabPage: async (tab, posts) => {
+        if (!posts.length) return;
+        for (const { externalId, path } of await tab.eval(noteDetailEntries, posts.map((post) => post.externalId), true)) {
+          links.set(externalId, path);
+        }
+      },
+      onTabEnd: (tab, checks) => collectNoteDetails(tab, checks, links, options.detail, options.signal),
+    });
+  };
 }
 
 async function collect({ publishId } = {}) {

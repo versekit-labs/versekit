@@ -9,7 +9,7 @@ import tiktok, { createTikTokList } from "../../adapter-tiktok/src/index.mjs";
 import xiaohongshu, { createXiaohongshuList } from "../../adapter-xiaohongshu/src/index.mjs";
 import { normaliseCapabilities } from "../../core/src/contract.mjs";
 import { closeAllAccounts, findChrome, openAccount } from "../src/index.mjs";
-import { fixtureResponse, SINCE, TIKTOK_LIST, XHS_LIST } from "./fixtures/list-pages.mjs";
+import { fixtureResponse, SINCE, TIKTOK_LIST, XHS_DETAIL, XHS_LIST } from "./fixtures/list-pages.mjs";
 
 const chrome = findChrome();
 
@@ -37,6 +37,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     const url = new URL(req.url, "http://fixture.invalid");
     const fixture = fixtureResponse(url, mode);
     if (fixture.page) requests.push([url.pathname, fixture.page]);
+    if (fixture.detail) requests.push([url.pathname, fixture.detail]);
     if (fixture.hold) return;
     if (fixture.redirect) {
       res.writeHead(302, { location: fixture.redirect }).end();
@@ -159,6 +160,50 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       });
       assert.equal(saved.length, pages);
       assert.equal(requests.length, expectedRequests);
+    });
+  }
+
+  const [first, second, missing, last] = [0, 1, 2, 10].map((index) => dashboardResult.posts[index].externalId);
+  await t.test("ACC-bi-11 列表原有标签拦截按钮和前页链接触发的详情", async () => {
+    mode = "detail";
+    requests.length = 0;
+    const saved = [];
+    const skipped = [];
+    const charges = [];
+    await dashboard({
+      accountId, pageBudget: 3, deadline: Date.now() + 15e3,
+      detail: {
+        candidates: () => [missing, last, first, second],
+        beforeRequest: () => { charges.push(requests.length); return true; },
+        onResult: (id, { metrics }) => saved.push([id, metrics]),
+        onMissingEntry: (id) => skipped.push(id),
+      },
+    });
+    assert.deepEqual(charges, [2, 3, 4]);
+    assert.deepEqual(skipped, [missing]);
+    assert.deepEqual(requests, [[XHS_LIST, 1], [XHS_LIST, 2], [XHS_DETAIL, last], [XHS_DETAIL, first], [XHS_DETAIL, second]]);
+    assert.deepEqual(saved, [
+      [last, { exit_2s_rate: 0, exit_3s_rate: 1 }],
+      [first, { exit_2s_rate: 35.2 / 100, finish_5s_rate: 0.625, finish_rate: 0.008, fans_delta: 12 }],
+      [second, { exit_3s_rate: 0.405 }],
+    ]);
+  });
+
+  for (const fixture of ["detail-captcha", "detail-slider", "detail-risk-page", "detail-frequency", "detail-http-risk"]) {
+    await t.test(`ACC-bi-11 ${fixture} 立即停止本轮详情`, async () => {
+      mode = fixture;
+      requests.length = 0;
+      let charges = 0;
+      await assert.rejects(dashboard({
+        accountId, pageBudget: 1, deadline: Date.now() + 15e3,
+        detail: {
+          candidates: () => [first, second],
+          beforeRequest: () => { charges++; return true; },
+          onResult: () => assert.fail("风控结果不能写成详情快照"),
+        },
+      }), { code: "platform_reject", platformCode: "xiaohongshu_risk_control" });
+      assert.equal(charges, 1);
+      assert.ok(requests.length <= 2);
     });
   }
 

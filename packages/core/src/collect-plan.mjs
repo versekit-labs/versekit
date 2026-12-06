@@ -42,6 +42,37 @@ export const LIST_WINDOW_MS = 10 * 60e3;
 export const LIST_HEAD_INTERVAL_MS = 30 * 60e3;
 export const DAILY_COLLECT_SESSIONS = 3;
 export const dailyCollectPages = (platform) => platform === "xiaohongshu" ? 12 : 30;
+export const dailyCollectDetails = (platform) => platform === "xiaohongshu" ? 3 : 0;
+const DETAIL_CHECKPOINTS = [1, 3, 7, 30];
+const DETAIL_HISTORY_MS = 90 * DAILY_MS;
+const DETAIL_HISTORY_LIMIT = 30;
+
+/** The latest due checkpoint also covers earlier missed points when a session catches up. */
+export function dueDetailCheckpoint(publishedAt, at) {
+  if (!Number.isFinite(publishedAt)) return null;
+  const days = DETAIL_CHECKPOINTS.findLast((day) => publishedAt + day * DAILY_MS <= at);
+  return days == null ? null : publishedAt + days * DAILY_MS;
+}
+
+export function planCollectDetails(posts, at, startedAt) {
+  const checkpoints = [];
+  const history = [];
+  for (const post of posts) {
+    if (!Number.isFinite(post.publishedAt) || post.publishedAt < at - DETAIL_HISTORY_MS || post.publishedAt > at) continue;
+    // Notes whose last checkpoint pre-dates detail collection join the historical backfill.
+    if (post.linked && post.publishedAt + COLLECT_WINDOW_MS >= startedAt) {
+      const due = dueDetailCheckpoint(post.publishedAt, at);
+      if (due != null && (post.detailAt == null || post.detailAt < due)) checkpoints.push({ ...post, due });
+    } else if (Number.isFinite(post.play)) {
+      history.push(post);
+    }
+  }
+  checkpoints.sort((a, b) => a.due - b.due || a.externalId.localeCompare(b.externalId));
+  history.sort((a, b) => b.play - a.play || a.externalId.localeCompare(b.externalId));
+  const backfill = history.slice(0, DETAIL_HISTORY_LIMIT).filter((post) => post.detailAt == null);
+  return [...checkpoints, ...backfill].map((post) => post.externalId);
+}
+
 export const isListKind = (kind) => kind === "list" || kind === "list_head";
 export const LIST_DAILY = "collect_daily";
 export const LIST_DEEP = "collect_deep";

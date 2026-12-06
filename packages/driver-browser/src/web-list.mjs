@@ -39,7 +39,7 @@ export function listTimestamp(value) {
 
 /** Drive pagination through a platform's own page and report each captured page to core. */
 export function createWebList({ platform, label, url, responsePattern, parsePage, nextPage, loginDetail, maxPages = Infinity, riskStatuses = [412, 429] }, { open = openAccount } = {}) {
-  return async function list({ accountId, since, pageBudget = 1, deadline = Infinity, shouldYield, beforePage, onPage, signal } = {}) {
+  return async function list({ accountId, since, pageBudget = 1, deadline = Infinity, shouldYield, beforePage, onPage, signal, onTabPage, onTabEnd } = {}) {
     if (typeof accountId !== "string" || !accountId.trim()) throw new AdapterError("unknown", "list 需要 accountId");
     const budget = Math.min(pageBudget, maxPages);
     if (!Number.isSafeInteger(budget) || budget < 0) throw new AdapterError("unknown", "list 需要有效的 pageBudget");
@@ -53,6 +53,12 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
     const close = () => (closing ??= tab?.close().catch(() => {}));
     const timeout = () => Math.max(1, Math.min(RESPONSE_TIMEOUT, deadline - Date.now()));
     const risk = () => Object.assign(new AdapterError("platform_reject", `${label}要求安全验证或限制了访问，已停止采集`), { platformCode: `${platform}_risk_control` });
+    const checkResponse = ({ body, status }) => {
+      if (riskStatuses.includes(status)) throw risk();
+      if (status === 401) throw new AdapterError("auth", loginDetail);
+      const messages = [body?.message, body?.msg, body?.status_msg];
+      if (messages.some((message) => typeof message === "string" && (RISK_TEXT.test(message.trim()) || CODE_PROMPT.test(message.trim())))) throw risk();
+    };
     const checkPage = async () => {
       // Navigation can destroy the previous document's execution context.
       const state = await tab.eval(listPageState, RISK_TEXT.source, CODE_PROMPT.source).catch(() => null);
@@ -60,6 +66,12 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
       if (state === "auth") throw new AdapterError("auth", loginDetail);
     };
     const stop = async () => expired() ? "deadline" : await shouldYield?.() ? "yield" : null;
+    const finish = async (reason, complete) => {
+      if (pages && !expired()) {
+        await onTabEnd?.(tab, { checkPage, checkResponse, timeout });
+      }
+      return result(reason, complete);
+    };
 
     try {
       let reason = await stop();
@@ -70,7 +82,7 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
 
       while (pages < budget) {
         if (expired()) return result("deadline");
-        if (await beforePage?.() === false) return result(await stop() ?? "budget");
+        if (await beforePage?.() === false) return await finish(await stop() ?? "budget");
         if (expired()) return result("deadline");
         let page;
         let checked = 0;
@@ -79,12 +91,9 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
           signal,
           timeout: timeout(),
           until: async (found) => {
-            for (const { url: responseUrl, body, status } of found.slice(checked)) {
-              if (riskStatuses.includes(status)) throw risk();
-              if (status === 401) throw new AdapterError("auth", loginDetail);
-              const messages = [body?.message, body?.msg, body?.status_msg];
-              if (messages.some((message) => typeof message === "string" && (RISK_TEXT.test(message.trim()) || CODE_PROMPT.test(message.trim())))) throw risk();
-              page ??= parsePage(body, responseUrl, pages + 1);
+            for (const response of found.slice(checked)) {
+              checkResponse(response);
+              page ??= parsePage(response.body, response.url, pages + 1);
             }
             checked = found.length;
             if (!expired()) await checkPage();
@@ -103,14 +112,15 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
         }
         pages++;
         await onPage?.(fresh);
-        if (listSinceReached(posts.values(), since)) return result("since", true);
-        if (page.hasMore === false) return result(null, true);
-        if (pages === budget) return result("budget");
+        await onTabPage?.(tab, fresh);
+        if (listSinceReached(posts.values(), since)) return await finish("since", true);
+        if (page.hasMore === false) return await finish(null, true);
+        if (pages === budget) return await finish("budget");
         reason = await stop();
         if (reason) return result(reason);
         await checkPage();
         advance = await nextPage(tab);
-        if (!advance) return result(null, true);
+        if (!advance) return await finish(null, true);
       }
     } catch (cause) {
       if (expired()) return result("deadline");

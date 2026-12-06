@@ -1,7 +1,12 @@
+import { readFileSync } from "node:fs";
+
 export const TIKTOK_CONTENT = "/tiktokstudio/content";
 export const TIKTOK_LIST = "/api/post/item_list/";
 export const XHS_CONTENT = "/statistics/data-analysis";
 export const XHS_LIST = "/api/galaxy/creator/datacenter/note/analyze/list";
+export const XHS_DETAIL = "/api/galaxy/creator/datacenter/note/base";
+const XHS_DETAIL_PAGE = "/statistics/note-detail";
+const noteDetails = JSON.parse(readFileSync(new URL("../../../adapter-xiaohongshu/test/fixtures/note-base.json", import.meta.url)));
 
 const studio = `<!doctype html><meta charset="utf-8"><title>TikTok Studio</title>
 <main style="height: 300px; overflow: auto">
@@ -43,6 +48,24 @@ const notes = [
   [note(10, -100)],
 ];
 
+function detailDashboard() {
+  const anchors = notes[0].slice(0, 2)
+    .map(({ noteId }) => `<a href="${XHS_DETAIL_PAGE}?note_id=${noteId}" target="_blank">数据详情</a>`).join("");
+  const { noteId } = notes[1][0];
+  return `<!doctype html><meta charset="utf-8"><title>数据看板</title>
+  <section id="entries">${anchors}</section>
+  <button id="next" type="button" aria-label="下一页">›</button>
+  <script>
+    const request = (page) => fetch("${XHS_LIST}?type=0&page_size=10&page_num=" + page);
+    request(1);
+    document.querySelector("#next").addEventListener("click", () => {
+      document.querySelector("#entries").innerHTML = '<div data-note-id="${noteId}"><button>查看数据</button></div>';
+      document.querySelector("#entries button").addEventListener("click", () => fetch("${XHS_DETAIL}?note_id=${noteId}"));
+      request(2);
+    }, { once: true });
+  </script>`;
+}
+
 export function fixtureResponse(url, mode) {
   if (url.pathname === TIKTOK_CONTENT) return { html: studio };
   if (url.pathname === XHS_CONTENT) {
@@ -51,7 +74,23 @@ export function fixtureResponse(url, mode) {
     if (mode === "operation-frequency-page") return { html: "<h1>操作频繁，请稍后再试</h1>" };
     if (mode === "slider-page") return { html: "<h1>请向右滑动滑块完成拼图</h1>" };
     if (mode === "captcha-page") return { html: "<h1>请输入验证码</h1>" };
+    if (mode?.startsWith("detail")) return { html: detailDashboard() };
     return { html: dashboard };
+  }
+  if (url.pathname === XHS_DETAIL_PAGE) {
+    const noteId = url.searchParams.get("note_id");
+    if (mode === "detail-captcha") return { html: "<h1>请输入验证码</h1>" };
+    if (mode === "detail-slider") return { html: "<h1>请滑动滑块完成验证</h1>" };
+    if (mode === "detail-risk-page") return { redirect: "/challenge" };
+    return { html: `<!doctype html><script>fetch(${JSON.stringify(`${XHS_DETAIL}?note_id=${noteId}`)})</script>` };
+  }
+  if (url.pathname === "/challenge") return { html: "<h1>风控拦截</h1>" };
+  if (url.pathname === XHS_DETAIL) {
+    const detail = url.searchParams.get("note_id");
+    if (mode === "detail-frequency") return { detail, json: { success: false, msg: "操作频繁" } };
+    if (mode === "detail-http-risk") return { detail, status: 429, html: "Rate limited" };
+    const sample = detail === notes[0][0].noteId ? "twoSeconds" : detail === notes[0][1].noteId ? "threeSeconds" : "both";
+    return { detail, json: noteDetails[sample] };
   }
   if (url.pathname === "/login") {
     if (mode === "operation-frequency-login") return { html: "<h1>操作频繁，请稍后再试</h1>" };
