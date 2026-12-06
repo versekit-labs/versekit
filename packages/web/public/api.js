@@ -421,6 +421,11 @@
   const statsPosts = () => request("/api/stats/posts?days=90");
   /** 数据页顶部的账号状况：回填进度、暂停、登录过期、最近采集时间（命令 collect.status）。 */
   const collectStatus = () => request("/api/collect/status");
+  /** 数据页的合计和大图：账号组（或某个账号）最近 N 天按天的新增，连同上一段（命令 stats.daily）。 */
+  const statsDaily = ({ metric = "fans_delta", days = 28, account = null } = {}) =>
+    request(`/api/stats/daily?metric=${encodeURIComponent(metric)}&days=${encodeURIComponent(days)}${account ? `&account=${encodeURIComponent(account)}` : ""}`);
+  /** 数据页每行发布后的播放曲线（命令 stats.post），按行需要才取。 */
+  const statsPost = (id) => request(`/api/stats/post?id=${encodeURIComponent(id)}`);
   const work = (workId) => {
     if (!workId) throw new Error("先指定一个作品");
     return request(`/api/works/${encodeURIComponent(workId)}`);
@@ -563,6 +568,8 @@
   VK.works = works;
   VK.stats = stats;
   VK.statsPosts = statsPosts;
+  VK.statsDaily = statsDaily;
+  VK.statsPost = statsPost;
   VK.collectStatus = collectStatus;
   VK.work = work;
   VK.approveCut = approveCut;

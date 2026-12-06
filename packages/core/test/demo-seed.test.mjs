@@ -76,3 +76,24 @@ test("#900：hifabu init → demo seed → init 成功，发布均有关联成�
     db.close();
   }
 });
+
+test("#906：演示数据带近 70 天按天的快照和粉丝总数，留着缺口，倍数不变", async () => {
+  process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-demo-daily-"));
+  await seedDemoAsync();
+  const core = await import("../src/index.mjs");
+  const { dailyStats } = await import("../src/store.mjs");
+  const db = core.open();
+  assert.ok(db.prepare("SELECT COUNT(DISTINCT account_id) n FROM account_follower_snapshot").get().n >= 5, "每个演示账号都有粉丝总数");
+  const plays = dailyStats({ days: 28, metric: "play", now: Date.now() });
+  assert.ok(plays.current.total > 0 && plays.previous.total > 0, "这一段和上一段都有数");
+  assert.ok(plays.current.points.some((p) => p.value == null), "有一天整天没采到，是空的不是 0");
+  assert.ok(plays.current.points.filter((p) => p.value != null).length >= 20);
+  const fans = dailyStats({ days: 28, metric: "fans_delta", now: Date.now() });
+  assert.ok(fans.current.total > 0);
+  const youtube = plays.accounts.find((a) => a.platform === "youtube");
+  assert.equal(youtube.state, "expired");
+  assert.ok(youtube.lastDay < plays.current.points.at(-1).day, "登录过期的账号数据停在几天前");
+  const stats = core.open().prepare("SELECT COUNT(*) n FROM post_snapshot WHERE post_id IN (SELECT id FROM post WHERE publish_id IN ('demo_pub_19','demo_pub_20','demo_pub_21'))").get().n;
+  assert.ok(stats > 3, "好、平、差三条也有后续快照");
+  core.close();
+});

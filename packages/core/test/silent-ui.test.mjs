@@ -1075,7 +1075,7 @@ for (const resultAt of [300_000, 610_000]) {
 
 const reconnectCases = [
   ["today", "/api/today", () => ({ awaiting: [], problems: [] }), /今天没有要你处理的/],
-  ["data", "/api/stats/works", () => ({ rows: [] }), /还没有发布满 24 小时的内容/],
+  ["data", "/api/stats/works", () => ({ rows: [] }), /这段时间还没有作品数据/],
   ["system", "/api/accounts?group=g1", systemRoutes().routes["/api/accounts?group=g1"], /演示账号/],
 ];
 for (const [page, path, response, rendered] of reconnectCases) {

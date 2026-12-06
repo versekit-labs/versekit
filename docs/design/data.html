@@ -2,25 +2,70 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>数据 · Hifabu</title>
 <link rel="stylesheet" href="app.css">
 <style>
-.pl{padding:6px 18px 14px}
-.plr{display:grid;grid-template-columns:96px minmax(0,1fr) 150px;gap:16px;align-items:center;min-height:40px;border-bottom:1px solid var(--line2)}
-.plr:last-child{border-bottom:0}
-.plr.head{min-height:30px;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink2);font-weight:600}
-.strip{position:relative;height:28px}
-.strip::before{content:"";position:absolute;left:0;right:0;top:50%;height:1px;background:var(--line)}
-.strip u{position:absolute;top:2px;bottom:2px;width:2px;margin-left:-1px;left:50%;background:var(--ink)}
-.strip s{position:absolute;top:8px;bottom:8px;width:1px;background:var(--ctl)}
-.strip i{position:absolute;top:50%;width:11px;height:11px;margin:-5.5px 0 0 -5.5px;border-radius:50%;background:#8d9399;border:1.5px solid var(--paper)}
-.strip i.up{background:var(--good)}.strip i.dn{background:var(--bad)}
-.axis{position:relative;height:18px}
-.axis span{position:absolute;transform:translateX(-50%);white-space:nowrap}
-.plr .m{text-align:right;font-size:13px}
-.bar{display:flex;gap:12px;align-items:center;margin:34px 0 8px;flex-wrap:wrap}
-.bar h2{margin-right:auto}
-.notes{display:grid;gap:8px;margin-bottom:20px}
-.notes .note{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0 12px}
-.says{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
-@media (max-width:860px){.says{grid-template-columns:minmax(0,1fr)}.plr{grid-template-columns:72px minmax(0,1fr)}.plr .m{display:none}}
+.d-notes{display:grid;gap:8px;margin-bottom:14px}
+.app .d-notes .note{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0 12px;overflow-wrap:anywhere}
+/* 合计行 */
+.d-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.app .d-kpi{display:block;width:100%;min-width:0;padding:16px 20px 14px;border:0;border-right:1px solid var(--line2);border-bottom:2px solid transparent;border-radius:0;background:none;text-align:left;color:inherit}
+.d-kpi:last-child{border-right:0}
+.d-kpi:first-child{border-radius:var(--r-lg) 0 0 0}.d-kpi:last-child{border-radius:0 var(--r-lg) 0 0}
+.d-kpi:hover{background:var(--hover)}
+.d-kpi[aria-expanded=true]{border-bottom-color:var(--ink)}
+.d-kpi .k{display:block;font-size:13px;color:var(--ink2)}
+.d-kpi .v{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;font-size:24px;font-weight:600;line-height:1.25;letter-spacing:-.01em}
+.d-kpi .v svg{width:96px;height:28px;flex:none;margin-bottom:5px}
+.d-kpi .dl{display:block;font-size:13px;color:var(--ink2)}
+.d-kpi .dl b{font-weight:600}.d-kpi .dl .up{color:var(--good)}.d-kpi .dl .dn{color:var(--bad)}
+.d-hint{padding:0 20px 12px;font-size:12px;color:var(--ink2)}
+/* 按天大图 */
+.d-big{border-top:1px solid var(--line)}
+.d-chart{position:relative;padding:18px 64px 30px 20px}
+.d-plot{position:relative;height:220px}
+.d-plot svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.d-plot .gl{position:absolute;left:0;right:0;height:1px;background:var(--line2)}
+.d-plot .yl{position:absolute;left:100%;margin-left:10px;transform:translateY(-50%);font-size:12px;color:var(--ink3);white-space:nowrap}
+.d-plot .xl{position:absolute;top:100%;margin-top:8px;font-size:12px;color:var(--ink3);white-space:nowrap;transform:translateX(-50%)}
+.d-plot .xl.first{transform:none}.d-plot .xl.end{transform:translateX(-100%)}
+.d-plot .mk{position:absolute;bottom:-4px;width:7px;height:7px;margin-left:-3.5px;border-radius:50%;background:var(--paper);border:1.5px solid var(--ink2)}
+.d-plot .cur{position:absolute;top:0;bottom:0;width:1px;background:var(--ink3);pointer-events:none}
+.d-plot .hit{position:absolute;inset:0 0 -12px 0;border-radius:4px}
+.d-plot .gap{position:absolute;top:0;bottom:0;right:0;background:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%278%27 height=%278%27%3E%3Cpath d=%27M-1 1l2-2M0 8l8-8M7 9l2-2%27 stroke=%27%23d3d5d1%27 stroke-width=%271%27/%3E%3C/svg%3E")}
+.d-tip{position:absolute;z-index:5;top:8px;min-width:190px;max-width:280px;padding:10px 12px;background:var(--ink);color:#fffffe;border-radius:8px;font-size:12px;line-height:1.55;pointer-events:none}
+.d-tip b{font-size:13px}.d-tip .o{color:var(--ctl)}
+.d-lg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--ink2);padding:0 20px 14px}
+.d-lg i{display:inline-block;width:18px;height:0;border-top:2px solid var(--ink);vertical-align:middle;margin-right:6px}
+.d-lg i.p{border-top:1.5px dashed var(--ink3)}
+.d-lg i.dot{width:7px;height:7px;border:1.5px solid var(--ink2);border-radius:50%}
+.d-lg i.hatch{width:18px;height:10px;border:0;background:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%278%27 height=%278%27%3E%3Cpath d=%27M-1 1l2-2M0 8l8-8M7 9l2-2%27 stroke=%27%23d3d5d1%27 stroke-width=%271%27/%3E%3C/svg%3E")}
+/* 筛选行 */
+.d-filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:28px 0 10px}
+/* 作品表 */
+.d-tbl th .d-th{display:inline-flex;align-items:center;justify-content:flex-end;gap:3px;min-height:32px;min-width:32px;padding:0;border:0;background:none;font:inherit;font-weight:600;color:inherit;cursor:pointer;white-space:nowrap}
+.d-tbl th[aria-sort] .d-th{color:var(--ink)}
+.d-tbl .d-th:hover{color:var(--ink)}
+.d-tbl th:first-child,.d-tbl td:first-child{position:sticky;left:0;z-index:1;background:var(--paper)}
+.d-tbl td.n{white-space:nowrap}
+.d-tbl td.srt{font-weight:700}
+.d-tbl td .mb{display:block;height:3px;margin-top:4px;border-radius:var(--r-xs,3px);background:var(--ink2);margin-left:auto}
+.d-tbl .wcell{min-width:260px}
+.d-tbl .wcell b{max-width:300px}
+.d-tbl td svg{display:block;width:72px;height:22px;margin-left:auto}
+.d-tbl .na{color:var(--ink3)}
+.d-tag{margin-left:6px;padding:0 5px;border:1px solid var(--line);border-radius:5px;font-size:12px;color:var(--ink2);white-space:nowrap}
+.d-more{display:flex;justify-content:center;margin-top:10px}
+.d-more .link{min-height:36px}
+.d-gone{color:var(--bad)}
+@media (max-width:860px){
+  .d-kpis{grid-template-columns:minmax(0,1fr)}
+  .app .d-kpi{border-right:0;border-bottom:1px solid var(--line2);padding:12px 16px}
+  .d-kpi:first-child,.d-kpi:last-child{border-radius:0}
+  .app .d-kpi[aria-expanded=true]{border-bottom-color:var(--line2);box-shadow:inset 3px 0 0 var(--ink)}
+  .d-chart{padding:14px 52px 30px 14px}
+  /* 内边距 4px：横向滚动会裁掉超出的部分，给焦点环留位置。 */
+  .app .d-filters{flex-wrap:nowrap;overflow-x:auto;padding:4px;margin:24px -4px 6px}
+  .app .d-filters .seg{flex:none;flex-wrap:nowrap}
+  .d-tbl .wcell{min-width:200px}.d-tbl .wcell b{max-width:150px}
+}
 </style></head>
 <body><div class="app">
 <nav class="nav" aria-label="主导航"><div class="brand"><i></i>Hifabu</div>
@@ -32,56 +77,92 @@
 <script src="app.js"></script>
 <script>
 initShell();
-const main = document.getElementById('main'); let days = 30, onlyPf = 'all', sort = 'x';
-const pos = (x) => Math.max(0, Math.min(1, (Math.log2(x) + 2) / 4)) * 100; // 0.25 倍 … 4 倍，对数刻度，平时在正中
-// 账号历史作品（#860）：账号里不是从 Hifabu 发的几条（演示数据），数字是累计播放。
-const OUTSIDE = [
-  { pf: 'bili', at: '2026-11-08', title: '直接在 B 站发的开箱', n: 1830 },
-  { pf: 'tk', at: '2026-10-21', title: 'Behind the scenes, posted from the phone', n: 912 },
-  { pf: 'yt', at: '2026-09-02', title: 'An older upload from before Hifabu', n: 388 },
-];
-const NOTES = `<div class="notes">
-  <div class="note bad" role="status"><span>YouTube 登录过期，数据停在 11-12 周四 14:00</span><a class="link" href="system.html#tab=accounts">去登录</a></div>
-  <div class="note" role="status">抖音 暂停到 明天 14:30：平台要求验证，先停下自动操作</div>
-  <div class="note" role="status">正在取 B站 过去 90 天的作品，已取 120 条</div>
-</div>`;
-const median = (a) => { const s = [...a].sort((p, q) => p - q); const m = s.length >> 1; return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2); };
-function draw() {
-  const since = new Date(new Date(TODAY) - days * 864e5).toISOString().slice(0, 10);
-  const all = results().filter((r) => r.x.at >= since);
-  const pfs = Object.keys(PF).filter((k) => all.some((r) => r.x.pf === k));
-  // 列表固定是最近 90 天的全部作品，上面的时间范围只管和平时比的部分。
-  const from90 = new Date(new Date(TODAY) - 90 * 864e5).toISOString().slice(0, 10);
-  const mine = results().filter((r) => r.x.at >= from90);
-  const every = [...mine, ...OUTSIDE.map((o) => ({ x: o, outside: true }))];
-  const listPfs = Object.keys(PF).filter((k) => every.some((r) => r.x.pf === k));
-  const score = (r) => (r.outside ? -1 : ratio(r.x).x);
-  const rows = every.filter((r) => onlyPf === 'all' || r.x.pf === onlyPf).sort((a, b) => (sort === 'x' && score(b) - score(a)) || b.x.at.localeCompare(a.x.at));
-  const outsideRow = (r) => `<tr><td><a class="wcell" href="https://example.com/demo" target="_blank" rel="noopener noreferrer"><img class="cv" src="${BLANK}" width="48" height="36" alt=""><span><b>${esc(r.x.title)}</b></span></a></td><td>${pfn(r.x.pf)}</td><td class="sub">${when(r.x.at).day}</td><td class="n">${fmt(r.x.n)}<div class="sub">累计播放</div></td><td></td><td></td><td class="n sub">不是从 Hifabu 发的</td></tr>`;
-  const ranked = [...all].sort((a, b) => ratio(b.x).x - ratio(a.x).x); const top = ranked[0], low = ranked[ranked.length - 1];
-  const name = (r) => `${esc(r.w.title)}${r.w.cuts.length > 1 ? '（' + esc(r.c.name) + '）' : ''}`;
-  main.innerHTML = `
-  <div class="hd"><h1>数据</h1><span class="sub">${GROUP.name} · ${all.length} 条发布满 24 小时</span><span class="r"><span class="demo">演示数据</span><span class="seg" role="group" aria-label="时间范围">${[[7, '最近 7 天'], [30, '最近 30 天']].map(([n, t]) => `<button data-d="${n}" aria-pressed="${n === days}">${t}</button>`).join('')}</span></span></div>
-  ${NOTES}
-  ${all.length ? `
-  <h2 style="margin-bottom:8px">各平台 · 一个点是一条，位置是它相当于这个账号平时的几倍</h2>
-  <div class="panel pl">
-    <div class="plr head"><span>平台</span><div class="axis"><span style="left:0;transform:none">0.25 倍</span><span style="left:25%">0.5 倍</span><span style="left:50%;color:var(--ink)">平时</span><span style="left:75%">2 倍</span><span style="left:100%;transform:translateX(-100%)">4 倍</span></div><span class="m">条数 · 这段时间的中位数</span></div>
-    ${pfs.map((k) => { const rs = all.filter((r) => r.x.pf === k);
-      return `<div class="plr">${pfn(k)}<div class="strip" role="img" aria-label="${PF[k][1]}：${rs.length} 条，最高 ${ratio(rs.reduce((a, b) => ratio(a.x).x > ratio(b.x).x ? a : b).x).txt}"><s style="left:25%"></s><s style="left:75%"></s><u></u>${rs.map((r) => { const q = ratio(r.x); return `<i class="${q.cls}" style="left:${pos(q.x).toFixed(1)}%" title="${esc(r.w.title)} · ${q.txt}"></i>`; }).join('')}</div><span class="m">${rs.length} 条 · ${fmt(median(rs.map((r) => r.x.n)))}${rs.length < 5 ? '<div class="sub">条数少，只能看个大概</div>' : ''}</span></div>`; }).join('')}
-  </div>
-  <div class="cmd">不同平台的播放数不相加，也不互相比较；每个平台只和自己比。</div>
-  <h2 class="sec">这段时间值得说的</h2>
-  <div class="says">
-    ${ratio(top.x).x >= 2 ? `<div class="note"><b>最好：${PF[top.x.pf][1]} · <span class="x up">${ratio(top.x).txt}</span></b><div>${name(top)}，24 小时 ${fmt(top.x.n)} 播放，平时 ${fmt(BASE[top.x.pf])}。${top.w.insight ? esc(top.w.insight) : ''}</div><a class="link" href="work.html#id=${top.w.id}&cut=${top.c.id}${SIMPLE ? '&g=camp' : ''}">打开这个作品</a></div>` : '<div class="note">这段时间没有哪条明显好过平时（2 倍以上）。</div>'}
-    ${ratio(low.x).x <= 0.5 ? `<div class="note"><b>最差：${PF[low.x.pf][1]} · <span class="x dn">${ratio(low.x).txt}</span></b><div>${name(low)}，24 小时 ${fmt(low.x.n)} 播放，平时 ${fmt(BASE[low.x.pf])}。同一支成片在别的平台和平时差不多，原因还看不出来。</div><a class="link" href="work.html#id=${low.w.id}&cut=${low.c.id}${SIMPLE ? '&g=camp' : ''}">打开这个作品</a></div>` : '<div class="note">这段时间没有哪条明显差过平时（一半以下）。</div>'}
-  </div>
-  <div class="cmd">"平时"= 这个账号最近 20 条在发布 24 小时的播放中位数；2 倍以上算好，一半以下算差。</div>`
-  : '<div class="panel empty">这段时间还没有发布满 24 小时的内容。</div>'}
-  <div class="bar"><h2>最近 90 天的全部作品 <span class="sub">${every.length} 条</span></h2><span class="seg" role="group" aria-label="按平台筛选"><button data-pf="all" aria-pressed="${onlyPf === 'all'}">全部</button>${listPfs.map((k) => `<button data-pf="${k}" aria-pressed="${onlyPf === k}">${PF[k][1]}</button>`).join('')}</span><span class="seg" role="group" aria-label="排序"><button data-s="x" aria-pressed="${sort === 'x'}">按倍数</button><button data-s="t" aria-pressed="${sort === 't'}">按时间</button></span></div>
-  <div class="tblwrap"><table><thead><tr><th>作品</th><th>平台</th><th>发布</th><th class="n">播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${rows.map((r) => { if (r.outside) return outsideRow(r); const q = ratio(r.x); return `<tr><td><a class="wcell" href="work.html#id=${r.w.id}&cut=${r.c.id}${SIMPLE ? '&g=camp' : ''}"><img class="cv" src="${r.w.cover}" width="48" height="36" alt=""><span><b>${esc(r.w.title)}</b>${r.w.cuts.length > 1 ? `<span class="sub">${esc(r.c.name)}</span>` : ''}</span></a></td><td>${pfn(r.x.pf)}</td><td class="sub">${when(r.x.at).day}</td><td class="n">${fmt(r.x.n)}<div class="sub">24 小时</div></td><td class="n sub">${fmt(BASE[r.x.pf])}</td><td>${typ(r.x)}</td><td class="n"><span class="x ${q.cls}">${q.txt}</span></td></tr>`; }).join('')}</tbody></table></div>`;
+// 数据页按 BI 重做（#906，ACC-bi-03、ACC-bi-04）：合计行 → 点开按天大图 → 可排序的作品表。数字是演示用的模拟值；
+// 真实页面（packages/web/public/data.html）读 stats.daily、stats.posts、stats.works。
+const main = document.getElementById('main');
+const V = { days: 28, pf: 'all', hf: 'all', by: 'post', sort: 'play', dir: 'desc', limit: 30, open: null };
+const METRICS = [['fans', '涨粉'], ['play', '播放'], ['eng', '互动']];
+const COLS = [['play', '播放'], ['fans', '涨粉'], ['favr', '收藏/播放'], ['sharer', '分享/播放'], ['exit2', '2 秒退出率'], ['fin', '完播率'], ['x', '24 小时倍数']];
+const DAYMS = 864e5, T0 = Math.floor(Date.parse(TODAY) / DAYMS), dstr = (i) => new Date(i * DAYMS).toISOString().slice(5, 10);
+// 各平台给哪些指标：演示假设（小红书最全，抖音有完播没有来源，YouTube 只有播放）
+const CAP = { xhs: ['fans', 'favr', 'sharer', 'exit2', 'fin'], dy: ['fans', 'favr', 'sharer', 'exit2', 'fin'], sph: ['fans', 'fin'], bili: ['fans', 'favr', 'sharer'], tk: ['fans', 'favr', 'sharer', 'fin'], yt: [] };
+const OUTSIDE = [['bili', '2026-11-08', '直接在 B 站发的开箱', 1830], ['tk', '2026-10-21', 'Behind the scenes, posted from the phone', 912], ['yt', '2026-09-02', 'An older upload from before Hifabu', 388]];
+const POSTS = [
+  ...results().map((r, i) => ({ id: 'h' + i, pf: r.x.pf, day: Math.floor(Date.parse(r.x.at.slice(0, 10)) / DAYMS), title: r.w.title, cut: r.c.name, w: r.w, c: r.c, hifabu: true, play24: r.x.n, x: ratio(r.x).x, k: (i % 7) + 1 })),
+  ...OUTSIDE.map(([pf, at, title, n], i) => ({ id: 'o' + i, pf, day: Math.floor(Date.parse(at) / DAYMS), title, hifabu: false, play24: n / 3, x: null, k: 2 + i })),
+].map((p) => ({ ...p, final: p.play24 * 3.2 }));
+const cum = (p, D) => (D < p.day ? 0 : p.final * (1 - 0.55 * Math.exp(-(D - p.day + 1) / 1.5) - 0.45 * Math.exp(-(D - p.day + 1) / 14)));
+const has = (p, k) => k === 'play' || (CAP[p.pf] ?? []).includes(k);
+const val = (p, k) => {
+  if (!has(p, k)) return null;
+  const t = cum(p, T0);
+  return { play: t, fans: t * p.k / 1000, favr: 0.008 + p.k * 0.003, sharer: 0.003 + p.k * 0.0015, exit2: 0.55 - p.k * 0.04, fin: 0.1 + p.k * 0.03, x: p.x }[k] ?? null;
+};
+const pcts = new Set(['favr', 'sharer', 'exit2', 'fin']);
+const show = (p, k) => { const v = val(p, k); if (v == null) return '<span class="na" title="这个平台不提供">—</span>';
+  if (k === 'x') return `<span class="x ${v >= 2 ? 'up' : v <= .5 ? 'dn' : ''}">${v.toFixed(1)} 倍</span>`; return pcts.has(k) ? (v * 100).toFixed(1) + '%' : fmt(Math.round(v)); };
+const live = () => POSTS.filter((p) => V.pf === 'all' || p.pf === V.pf);
+// 按天序列：这一天所有作品的新增；有一天没采到，是空的、不连线
+function series(k, from, to) {
+  const out = [];
+  for (let D = from; D <= to; D++) {
+    let s = 0;
+    for (const p of live()) { const f = k === 'play' ? 1 : k === 'fans' ? p.k / 1000 : 0.06; if (has(p, k)) s += (cum(p, D) - cum(p, D - 1)) * f; }
+    out.push(D === T0 - 11 ? null : Math.round(s + (k === 'fans' ? 18 + (D % 5) : 0)));
+  }
+  return out;
 }
-main.addEventListener('click', (e) => { const b = e.target.closest('[data-d],[data-pf],[data-s]'); if (!b) return; const ds = b.dataset;
-  if (ds.d) days = +ds.d; else if (ds.pf) onlyPf = ds.pf; else sort = ds.s; draw(); });
+const sum = (a) => a.reduce((x, y) => x + (y || 0), 0);
+const path = (a, max) => { let d = '', pen = false; a.forEach((v, i) => { if (v == null) { pen = false; return; } d += `${pen ? 'L' : 'M'}${(i / (a.length - 1)) * 100} ${100 - (v / max) * 100}`; pen = true; }); return d; };
+const spark = (a) => `<svg viewBox="0 -4 100 108" preserveAspectRatio="none" aria-hidden="true"><path d="${path(a, Math.max(1, ...a.map((v) => v || 0)))}" fill="none" stroke="var(--ink2)" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>`;
+const nice = (m) => { const e = 10 ** Math.floor(Math.log10(m)), f = m / e; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * e; };
+function kpi([k, name]) {
+  const cur = series(k, T0 - V.days + 1, T0), prev = series(k, T0 - 2 * V.days + 1, T0 - V.days), d = Math.round(sum(cur) - sum(prev));
+  const line = live().length < 5 ? '条数少，只能看个大概' : d === 0 ? `和前 ${V.days} 天一样` : `比前 ${V.days} 天 <b class="${d > 0 ? 'up' : 'dn'}">${d > 0 ? '多' : '少'} ${fmt(Math.abs(d))}</b>`;
+  return `<button type="button" class="d-kpi" data-k="${k}" aria-expanded="${V.open === k}"><span class="k">${name}${V.pf === 'all' ? ' · 各平台合计' : ''}</span><span class="v"><span>${fmt(sum(cur))}</span>${spark(cur)}</span><span class="dl">${line}</span></button>`;
+}
+function big(k, name) {
+  const cur = series(k, T0 - V.days + 1, T0), prev = series(k, T0 - 2 * V.days + 1, T0 - V.days), max = nice(Math.max(1, ...cur.map((v) => v || 0), ...prev.map((v) => v || 0)) * 1.05), n = cur.length;
+  const marks = [...new Set(live().filter((p) => p.day > T0 - V.days && p.day <= T0).map((p) => p.day))];
+  return `<div class="d-big"><div class="d-chart"><div class="d-plot">${[0, .5, 1].map((f) => `<span class="gl" style="top:${100 - f * 100}%"></span><span class="yl" style="top:${100 - f * 100}%">${fmt(Math.round(max * f))}</span>`).join('')}
+    <svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="${name}按天的曲线"><path d="${path(prev, max)}" fill="none" stroke="var(--ink3)" stroke-width="1.25" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/><path d="${path(cur, max)}" fill="none" stroke="var(--ink)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+    ${marks.map((D) => `<span class="mk" style="left:${((D - (T0 - V.days + 1)) / (n - 1)) * 100}%" title="${dstr(D)} 这天发了作品"></span>`).join('')}
+    <span class="xl first" style="left:0">${dstr(T0 - V.days + 1)}</span><span class="xl end" style="left:100%">${dstr(T0)}</span></div></div>
+    <div class="d-lg"><span><i></i>最近 ${V.days} 天，每天新增</span><span><i class="p"></i>前 ${V.days} 天</span><span><i class="dot"></i>这天发了作品</span></div></div>`;
+}
+const seg = (a, items, on, label) => `<span class="seg" role="group" aria-label="${label}">${items.map(([v, t]) => `<button type="button" data-${a}="${v}" aria-pressed="${String(v) === String(on)}">${t}</button>`).join('')}</span>`;
+function table(rows) {
+  const dir = V.dir === 'desc' ? 1 : -1, srt = [...rows].sort((a, b) => (val(a, V.sort) == null) - (val(b, V.sort) == null) || dir * ((val(b, V.sort) ?? 0) - (val(a, V.sort) ?? 0))), top = Math.max(1e-9, ...srt.map((p) => val(p, V.sort) || 0));
+  return `<div class="tblwrap d-tbl"><table><thead><tr><th>作品 · ${rows.length} 条</th><th class="n">发布后 14 天</th>${COLS.map(([k, t]) => `<th class="n"${V.sort === k ? ` aria-sort="${V.dir === 'desc' ? 'descending' : 'ascending'}"` : ''}><button type="button" class="d-th" data-sort="${k}">${t}${V.sort === k ? (V.dir === 'desc' ? ' ↓' : ' ↑') : ''}</button></th>`).join('')}</tr></thead><tbody>
+  ${srt.slice(0, V.limit).map((p) => `<tr><td><a class="wcell" href="${p.hifabu ? `work.html#id=${p.w.id}&cut=${p.c.id}${SIMPLE ? '&g=camp' : ''}` : 'https://example.com/demo'}"${p.hifabu ? '' : ' target="_blank" rel="noopener noreferrer"'}><img class="cv" src="${p.hifabu ? p.w.cover : BLANK}" width="48" height="36" alt=""><span><b>${esc(p.title)}</b><span class="sub">${pfn(p.pf)} · ${dstr(p.day)}${p.hifabu ? '' : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span></a></td>
+  <td class="n">${spark(Array.from({ length: Math.min(14, T0 - p.day + 1) }, (_, t) => cum(p, p.day + t)))}</td>
+  ${COLS.map(([k]) => { const v = val(p, k); return `<td class="n${V.sort === k ? ' srt' : ''}">${show(p, k)}${V.sort === k && v != null && k !== 'x' ? `<i class="mb" style="width:${Math.max(2, (v / top) * 64)}px"></i>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
+  ${srt.length > V.limit ? `<div class="d-more"><button type="button" class="link" data-more>再看 ${Math.min(30, srt.length - V.limit)} 条</button></div>` : ''}<div class="cmd">「—」是这个平台不提供这项数字。24 小时倍数只有从 Hifabu 发、满 24 小时的作品才有。</div>`;
+}
+function periods(rows) {
+  const g = new Map(); rows.filter((p) => p.hifabu).forEach((p) => { const k = p.w.id + p.c.id; (g.get(k) || g.set(k, { w: p.w, c: p.c, ps: [] }).get(k)).ps.push(p); });
+  const pfs = [...new Set(rows.filter((p) => p.hifabu).map((p) => p.pf))];
+  return `<div class="tblwrap d-tbl"><table><thead><tr><th>期 · ${g.size} 期</th><th class="n">播放合计</th><th class="n">涨粉合计</th>${pfs.map((k) => `<th class="n">${PF[k][1]}</th>`).join('')}</tr></thead><tbody>
+  ${[...g.values()].map(({ w, c, ps }) => `<tr><td><a class="wcell" href="work.html#id=${w.id}&cut=${c.id}${SIMPLE ? '&g=camp' : ''}"><img class="cv" src="${w.cover}" width="48" height="36" alt=""><span><b>${esc(w.title)}</b><span class="sub">${esc(c.name)}</span></span></a></td><td class="n srt">${fmt(Math.round(sum(ps.map((p) => val(p, 'play')))))}</td><td class="n">${fmt(Math.round(sum(ps.map((p) => val(p, 'fans')))))}</td>${pfs.map((k) => { const p = ps.find((o) => o.pf === k); return `<td class="n">${p ? show(p, 'x') : '<span class="na">没发</span>'}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>
+  <div class="cmd">每个平台那一格是这条在 24 小时相当于那个账号平时的几倍。另有 ${rows.filter((p) => !p.hifabu).length} 条不是从 Hifabu 发的，没有「期」，在「按条」里看。</div>`;
+}
+const NOTES = `<div class="d-notes">
+  <div class="note bad" role="status"><span>YouTube 登录过期，数据停在 11-12 周四 14:00。合计里不含 YouTube 这之后的数字</span><a class="link" href="system.html#tab=accounts">去登录</a></div>
+  <div class="note" role="status"><span>抖音 暂停到 明天 14:30：平台要求验证，先停下自动操作。合计里不含 抖音 这之后的数字</span></div>
+  <div class="note" role="status"><span>正在取 B站 过去 90 天的作品，已取 120 条</span></div></div>`;
+function draw() {
+  const pfs = [...new Set(POSTS.map((p) => p.pf))], open = METRICS.find(([k]) => k === V.open);
+  const rows = live().filter((p) => p.day > T0 - V.days && (V.hf === 'all' || p.hifabu));
+  main.innerHTML = `<div class="hd"><h1>数据</h1><span class="sub">${GROUP.name} · 3 小时前更新</span><span class="r"><span class="demo">演示数据</span>${seg('d', [[7, '最近 7 天'], [28, '最近 28 天'], [90, '最近 90 天']], V.days, '时间范围')}</span></div>
+  ${NOTES}
+  <div class="panel"><div class="d-kpis">${METRICS.map(kpi).join('')}</div>${open ? big(open[0], open[1]) : '<div class="d-hint">点一个数字，看它每天的变化。</div>'}</div>
+  <div class="d-filters">${seg('pf', [['all', '全部平台'], ...pfs.map((k) => [k, PF[k][1]])], V.pf, '按平台筛选')}${seg('hf', [['all', '全部作品'], ['hf', '只看从 Hifabu 发的']], V.hf, '作品范围')}${seg('by', [['post', '按条'], ['period', '按期']], V.by, '排法')}</div>
+  ${rows.length ? (V.by === 'period' ? periods(rows) : table(rows)) : '<div class="panel empty">这段时间还没有作品数据。</div>'}`;
+}
+main.addEventListener('click', (e) => { const b = e.target.closest('[data-d],[data-pf],[data-hf],[data-by],[data-sort],[data-k],[data-more]'); if (!b) return; const d = b.dataset;
+  if (d.k) V.open = V.open === d.k ? null : d.k; else if (d.more !== undefined) V.limit += 30;
+  else if (d.sort) { V.dir = V.sort === d.sort && V.dir === 'desc' ? 'asc' : 'desc'; V.sort = d.sort; V.limit = 30; }
+  else { if (d.d) V.days = +d.d; if (d.pf) V.pf = d.pf; if (d.hf) V.hf = d.hf; if (d.by) V.by = d.by; V.limit = 30; }
+  draw(); });
 draw();
 </script></body></html>

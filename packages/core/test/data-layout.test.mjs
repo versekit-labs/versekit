@@ -1,4 +1,4 @@
-// 数据页版面（ACC-layout-13）：先看最好和最差，各平台一行，没法比的折起来。
+// 数据页（ACC-bi-03 合计行和按天大图、ACC-bi-04 作品表、ACC-bi-06 不顺的时候、ACC-data-08 账号状况）。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -6,24 +6,41 @@ import vm from "node:vm";
 
 const readWeb = (file) => readFileSync(new URL(`../../web/public/${file}`, import.meta.url), "utf8");
 const DAY = 864e5;
-// new1 / new2 各取 Date.now() 会跨毫秒、排序翻转；固定先后。
 const NOW = Date.now();
+
+const dayOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+
+// 按天的响应：points 从 days 天前到今天，每天一个值（null 表示这天没采到）。
+function period(values, total, endDaysAgo = 0) {
+  return { total, points: values.map((value, i) => ({ day: dayOf(NOW - (endDaysAgo + values.length - 1 - i) * DAY), value })) };
+}
+function dailyBody({ cur = 340, prev = 0, accounts = [], current = null, previous = null, days = 28 } = {}) {
+  const flat = (v) => Array.from({ length: days }, () => v);
+  return {
+    current: current ?? period(flat(Math.round(cur / days)), cur),
+    previous: previous ?? (prev == null ? { ...period(flat(null), null, days), message: "没有上一段" } : period(flat(Math.round(prev / days)), prev, days)),
+    accounts,
+  };
+}
 
 function row(id, platform, play, multiple, extra = {}) {
   const verdict = multiple == null ? null : multiple >= 2 ? "better" : multiple <= 0.5 ? "worse" : "normal";
   return {
     publishId: id, workId: `w_${id}`, cutId: `c_${id}`, title: `标题 ${id}`, cutTitle: "中文竖屏", platform,
     publishedAt: Date.now() - 2 * DAY,
-    baseline: {
-      play24h: play, multiple, verdict, verdictLabel: verdict,
-      baselineMedian: multiple == null ? null : 100,
-      reason: multiple == null ? "这个账号历史不足 5 条（现在 1 条），先不比" : null,
-    },
+    baseline: { play24h: play, multiple, verdict, verdictLabel: verdict, baselineMedian: multiple == null ? null : 100, reason: null },
     ...extra,
   };
 }
+function post(id, platform, daysAgo, metrics, extra = {}) {
+  return {
+    id: `post_${id}`, accountId: `a_${platform}`, platform, externalId: id, url: `https://example.com/v/${id}`, title: `平台 ${id}`,
+    publishedAt: Date.now() - daysAgo * DAY, publishId: null, goneAt: null,
+    latest: metrics == null ? null : { capturedAt: Date.now(), metrics }, ratios: {}, ...extra,
+  };
+}
 
-async function render(rows, accounts = [], { posts = [], status = [], timers = null, migrationWarning } = {}) {
+async function render(rows, accounts = [], { posts = [], status = [], timers = null, migrationWarning, daily = null, dailyFails = false, requests = [] } = {}) {
   let click;
   const main = { innerHTML: "", addEventListener: (type, fn) => { if (type === "click") click = fn; }, querySelectorAll: () => [], querySelector: () => null };
   const other = () => ({ innerHTML: "", textContent: "", hidden: false, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
@@ -37,7 +54,11 @@ async function render(rows, accounts = [], { posts = [], status = [], timers = n
     CSS: { escape: (x) => x },
     async fetch(path) {
       const key = String(path).split("?")[0];
-      const body = key === "/api/stats/works" ? { rows }
+      requests.push(String(path));
+      if (key === "/api/stats/daily" && dailyFails) return { ok: false, status: 500, json: async () => ({ ok: false, error: { message: "读不到" } }) };
+      const query = new URLSearchParams(String(path).split("?")[1] ?? "");
+      const body = key === "/api/stats/daily" ? (daily ? daily(query.get("metric"), query.get("account")) : dailyBody())
+        : key === "/api/stats/works" ? { rows }
         : key === "/api/stats/posts" ? { rows: posts, migrationWarning }
         : key === "/api/collect/status" ? { accounts: status }
         : key === "/api/bootstrap" ? { current: { id: "g1", name: "演示组" }, groups: [{ id: "g1", name: "演示组" }], accounts }
@@ -49,177 +70,238 @@ async function render(rows, accounts = [], { posts = [], status = [], timers = n
   for (const [, code] of readWeb("data.html").matchAll(/<script>([\s\S]*?)<\/script>/g)) await vm.runInContext(code, sandbox);
   return {
     get html() { return main.innerHTML; },
-    click: (dataset) => click({ target: { closest: () => ({ dataset }) } }),
+    click: async (dataset) => { await click({ target: { closest: () => ({ dataset }) } }); },
   };
 }
 
-const cards = (html) => html.slice(html.indexOf('class="d-top"'), html.indexOf('class="d-sec"'));
-const list = (html) => html.slice(html.indexOf('class="dbar"'));
-const titles = (html) => [...html.matchAll(/<b class="d-clip">([^<]*)<\/b>/g)].map((m) => m[1]);
+const kpis = (html) => html.slice(html.indexOf('class="d-kpis"'), html.indexOf('class="d-filters"'));
+const table = (html) => html.slice(html.indexOf('class="tblwrap d-tbl"'));
+const titles = (html) => [...html.matchAll(/<b>([^<]*)<\/b><span class="sub">/g)].map((m) => m[1]);
+const kpi = (html, key) => html.match(new RegExp(`<button type="button" class="d-kpi" data-k="${key}"[\\s\\S]*?</button>`))[0];
 
+// 五条发布满 24 小时的作品，各个平台都有：够 5 条，合计行才给「多了少了」。
 const ROWS = [
-  row("good", "tiktok", 400, 4, { publishedAt: Date.now() - 3 * DAY }),
+  row("good", "tiktok", 400, 4, { publishedAt: NOW - 3 * DAY }),
   row("mid", "bilibili", 100, 1),
-  row("poor", "xiaohongshu", 30, 0.3, { publishedAt: Date.now() - 4 * DAY }),
-  row("new1", "youtube", 12, null, { publishedAt: NOW - 2 * DAY }),
-  row("new2", "bilibili", 15, null, { publishedAt: NOW - 2 * DAY - 60_000 }),
-  row("old", "tiktok", 900, 9, { publishedAt: Date.now() - 40 * DAY }),
+  row("poor", "xiaohongshu", 30, 0.3, { publishedAt: NOW - 4 * DAY }),
+  row("a", "tiktok", 120, 1.2, { publishedAt: NOW - 5 * DAY }),
+  row("b", "bilibili", 90, 0.9, { publishedAt: NOW - 6 * DAY }),
+];
+const POSTS = [
+  post("good", "tiktok", 3, { play: 900, like: 40, fav: 18, share: 9, fans_delta: 12, exit_2s_rate: 0.31, finish_rate: 0.22 }, { publishId: "good", ratios: { fav_rate: 0.02, share_rate: 0.01, fans_per_kplay: 13.3 } }),
+  post("mid", "bilibili", 2, { play: 300, fans_delta: 2 }, { publishId: "mid" }),
+  post("poor", "xiaohongshu", 4, { play: 60, fans_delta: 0, exit_2s_rate: 0.5 }, { publishId: "poor" }),
+  post("a", "tiktok", 5, { play: 500, fans_delta: 5 }, { publishId: "a" }),
+  post("b", "bilibili", 6, { play: 200 }, { publishId: "b" }),
+  post("outside", "youtube", 9, { play: 1234 }),
 ];
 
-test("ACC-layout-13 顶部是最好和最差两张卡，点了进作品页", async () => {
-  const { html } = await render(ROWS);
-  assert.match(html, /<h1>数据<\/h1><span class="sub">发布满 24 小时的 5 条<\/span>/);
-  const top = cards(html);
-  assert.match(top, /href="\/work\?id=w_good&cut=c_good"><div class="d-k">最好的一条<\/div>[\s\S]*data-logo="tiktok"[\s\S]*class="x up">4\.0 倍[\s\S]*标题 good[\s\S]*24 小时 400 播放，平时 100/);
-  assert.match(top, /href="\/work\?id=w_poor&cut=c_poor"><div class="d-k">最差的一条<\/div>[\s\S]*data-logo="xiaohongshu"[\s\S]*class="x dn">0\.3 倍[\s\S]*24 小时 30 播放，平时 100/);
-  assert.ok(html.indexOf('class="d-top"') < html.indexOf("各平台"), "两张卡在最上面");
+test("ACC-bi-03 首屏：标题行、合计行三项、筛选行、作品表，从上到下", async () => {
+  const { html } = await render(ROWS, [], { posts: POSTS });
+  const order = [html.indexOf("<h1>数据</h1>"), html.indexOf('class="d-kpis"'), html.indexOf('class="d-filters"'), html.indexOf('class="tblwrap d-tbl"')];
+  assert.ok(order.every((n, i) => n >= 0 && (i === 0 || n > order[i - 1])), `顺序不对：${order}`);
+  assert.match(html, /<h1>数据<\/h1><span class="sub">演示组 · [^<]*<\/span>/);
+  assert.match(html, /data-d="28" aria-pressed="true"/, "默认 28 天");
+  assert.deepEqual([...kpis(html).matchAll(/data-k="(\w+)"/g)].map((m) => m[1]), ["fans_delta", "play", "interactions"]);
+  assert.match(kpi(html, "fans_delta"), /涨粉 · 各平台合计/);
+  assert.match(kpi(html, "play"), /播放 · 各平台合计/);
+  assert.match(kpi(html, "interactions"), /互动 · 各平台合计/);
+  assert.match(html, /<span class="d-hint|class="d-hint"/, "没点合计时不画大图");
+  assert.doesNotMatch(html, /id="d-chart"/);
 });
 
-test("ACC-layout-13 各平台一行；历史不够的写一句话、不画点", async () => {
-  const { html } = await render(ROWS);
-  const plats = html.slice(html.indexOf('class="d-sec"'), html.indexOf('class="dbar"'));
-  const lines = plats.split('<div class="d-pf').slice(1, -1);
-  assert.equal(lines.length, 4);
-  const youtube = lines.find((l) => l.includes('data-logo="youtube"'));
-  assert.match(youtube, /还不够比，要发满 5 条/);
-  assert.doesNotMatch(youtube, /class="strip"/);
-  const bili = lines.find((l) => l.includes('data-logo="bilibili"'));
-  assert.match(bili, /class="strip"[\s\S]*<span class="n">2 条<\/span>/);
-  assert.doesNotMatch(html, /历史不够，没画|中位数是|这段时间值得说的/);
-  assert.match(plats, /0\.25 倍[\s\S]*平时[\s\S]*4 倍/);
+test("ACC-bi-03 和上一段比：写「多 340」「少 12」「和前 28 天一样」；没有上一段就明说", async () => {
+  const more = (await render(ROWS, [], { posts: POSTS, daily: () => dailyBody({ cur: 840, prev: 500 }) })).html;
+  assert.match(kpi(more, "play"), /<span>840<\/span>[\s\S]*比前 28 天 <b class="up">多 340<\/b>/);
+  const less = (await render(ROWS, [], { posts: POSTS, daily: () => dailyBody({ cur: 488, prev: 500 }) })).html;
+  assert.match(kpi(less, "play"), /比前 28 天 <b class="dn">少 12<\/b>/);
+  const same = (await render(ROWS, [], { posts: POSTS, daily: () => dailyBody({ cur: 500, prev: 500 }) })).html;
+  assert.match(kpi(same, "play"), /和前 28 天一样/);
+  assert.doesNotMatch(kpi(same, "play"), /class="up"|class="dn"/);
+  const none = (await render(ROWS, [], { posts: POSTS, daily: () => dailyBody({ cur: 500, prev: null }) })).html;
+  assert.match(kpi(none, "play"), /没有上一段/);
+  assert.doesNotMatch(kpi(none, "play"), /多|少/);
 });
 
-test("ACC-layout-13 口径说明只在「和平时比」的提示里出现一次", async () => {
-  const { html } = await render(ROWS);
-  assert.equal(html.match(/中位数/g).length, 1);
-  assert.match(html, /<summary>和平时比 ⓘ<\/summary><p>平时 = 这个账号最近 20 条在发布 24 小时的播放中位数/);
+test("ACC-bi-03 作品少于 5 条：照给数字，写「条数少，只能看个大概」，不给多少", async () => {
+  const { html } = await render(ROWS.slice(0, 2), [], { posts: POSTS.slice(0, 2), daily: () => dailyBody({ cur: 840, prev: 500 }) });
+  assert.match(kpi(html, "play"), /<span>840<\/span>/);
+  assert.match(kpi(html, "play"), /条数少，只能看个大概/);
+  assert.doesNotMatch(kpis(html), /class="up"|class="dn"|多 \d|少 \d/);
 });
 
-test("ACC-layout-13 每一条默认只列能比的，其余折成一行并能展开收起", async () => {
-  const page = await render(ROWS);
-  assert.deepEqual(titles(list(page.html)), ["标题 old", "标题 good", "标题 mid", "标题 poor"]);
-  assert.match(page.html, /aria-expanded="false"><span>另有 2 条还不够比<\/span><span>展开/);
-  page.click({ more: "" });
-  assert.deepEqual(titles(list(page.html)), ["标题 old", "标题 good", "标题 mid", "标题 poor", "标题 new1", "标题 new2"]);
-  assert.match(page.html, /aria-expanded="true"/);
-  page.click({ more: "" });
-  assert.equal(titles(list(page.html)).length, 4);
+test("ACC-bi-03 点合计展开按天大图，再点收起，点另一个换图；aria-expanded 跟着变", async () => {
+  const page = await render(ROWS, [], { posts: POSTS });
+  assert.match(kpi(page.html, "play"), /aria-expanded="false"/);
+  await page.click({ k: "play" });
+  assert.match(kpi(page.html, "play"), /aria-expanded="true" aria-controls="d-chart"/);
+  assert.match(kpi(page.html, "fans_delta"), /aria-expanded="false"/);
+  assert.match(page.html, /id="d-chart"/);
+  // 纵轴从 0 起、只留三条刻度线；实线 + 虚线 + 发了作品那天的圆点。
+  const chart = page.html.slice(page.html.indexOf('id="d-chart"'));
+  assert.equal((chart.match(/class="gl"/g) ?? []).length, 3);
+  assert.match(chart, /<span class="yl" style="top:100%">0<\/span>/);
+  assert.match(chart, /stroke-dasharray/);
+  assert.ok((chart.match(/class="mk"/g) ?? []).length >= 4, "发了作品的那几天有圆点");
+  assert.match(chart, /最近 28 天，每天新增[\s\S]*前 28 天[\s\S]*这天发了作品/);
+  await page.click({ k: "interactions" });
+  assert.match(kpi(page.html, "interactions"), /aria-expanded="true"/);
+  assert.match(kpi(page.html, "play"), /aria-expanded="false"/);
+  await page.click({ k: "interactions" });
+  assert.doesNotMatch(page.html, /id="d-chart"/);
 });
 
-test("ACC-layout-13 平台筛选、排序和时间范围照旧可用", async () => {
-  const page = await render(ROWS);
-  page.click({ s: "t" });
-  assert.deepEqual(titles(list(page.html)), ["标题 mid", "标题 good", "标题 poor", "标题 old"]);
-  page.click({ pf: "bilibili" });
-  assert.deepEqual(titles(list(page.html)), ["标题 mid"]);
-  assert.match(page.html, /另有 1 条还不够比/);
-  assert.match(cards(page.html), /标题 good/, "筛选只管「每一条」");
-  page.click({ d: "7" });
-  assert.match(page.html, /data-pf="bilibili" aria-pressed="true"/, "时间范围只管和平时比的部分，列表固定 90 天");
+test("ACC-bi-03 没有快照的那天断开，不是 0", async () => {
+  const cur = period([5, 6, null, 7, 8], 26);
+  const page = await render(ROWS, [], { posts: POSTS, daily: () => dailyBody({ current: cur, previous: period([1, 2, 3, 4, 5], 15, 5) }) });
+  await page.click({ k: "play" });
+  const path = page.html.match(/<path d="([^"]+)" fill="none" stroke="var\(--ink\)"/)[1];
+  assert.equal((path.match(/M/g) ?? []).length, 2, "缺的那天把线断成两段");
 });
 
-test("ACC-layout-13 能比的不足两条时不硬凑；平时是 0 时不说成发得不够", async () => {
-  const one = (await render([row("good", "tiktok", 400, 4)])).html;
-  assert.match(cards(one), /最差的一条<\/div><div class="sub">能和平时比的只有一条/);
-  assert.doesNotMatch(one, /class="d-fold"/);
-  const zero = row("z", "youtube", 5, null);
-  zero.baseline.baselineMedian = 0;
-  const html = (await render([zero])).html;
-  assert.match(cards(html), /还没有能和平时比的/);
-  assert.match(html, /平时播放是 0，没法比/);
+test("ACC-bi-03 选了平台：合计只算这个平台（按账号取再相加），名字后面不再写「合计」", async () => {
+  const requests = [];
+  const status = [
+    { accountId: "a_tiktok", platform: "tiktok", state: "ok", lastCollectedAt: NOW },
+    { accountId: "a_tiktok2", platform: "tiktok", state: "ok", lastCollectedAt: NOW },
+    { accountId: "a_bilibili", platform: "bilibili", state: "ok", lastCollectedAt: NOW },
+  ];
+  const daily = (metric, account) => dailyBody({ cur: account === "a_tiktok" ? 100 : account === "a_tiktok2" ? 40 : 7000, prev: account === "a_tiktok" ? 60 : 30 });
+  const tiktokMore = [post("t1", "tiktok", 6, { play: 5 }), post("t2", "tiktok", 7, { play: 5 }), post("t3", "tiktok", 8, { play: 5 })];
+  const page = await render(ROWS, [], { posts: [...POSTS, ...tiktokMore], status, daily, requests });
+  assert.match(kpi(page.html, "play"), /<span>7,000<\/span>/, "全部平台：不带账号取一次");
+  await page.click({ pf: "tiktok" });
+  const html = page.html;
+  assert.match(kpi(html, "play"), /<span>140<\/span>/);
+  assert.match(kpi(html, "play"), /多 50/);
+  assert.doesNotMatch(kpis(html), /合计/);
+  assert.ok(requests.some((r) => /metric=play/.test(r) && /account=a_tiktok2/.test(r)));
+  assert.equal(requests.filter((r) => /account=a_bilibili/.test(r)).length, 0);
+  assert.match(html, /data-pf="tiktok" aria-pressed="true"/);
+  assert.match(html, /发布后 14 天/);
+  assert.doesNotMatch(table(html), /平台 mid/, "表格跟着换成这个平台的");
+  assert.match(table(html), /平台 good/);
 });
 
-test("ACC-layout-13 成片名只在同一个作品同一平台发了两支时注明", async () => {
-  assert.doesNotMatch((await render(ROWS)).html, /中文竖屏/);
-  const two = [row("a", "tiktok", 400, 4, { workId: "w", cutId: "c1" }), row("b", "tiktok", 100, 1, { workId: "w", cutId: "c2", cutTitle: "英文横屏" })];
-  assert.match((await render(two)).html, /英文横屏/);
+test("ACC-bi-03 登录过期：看全部时写明合计里不含它；只看它时停更之后画斜纹", async () => {
+  const lastDay = dayOf(NOW - 3 * DAY);
+  const status = [{ accountId: "a_youtube", platform: "youtube", state: "expired", lastCollectedAt: NOW - 3 * DAY, backfill: null, pausedUntil: null }];
+  const accounts = [{ accountId: "a_youtube", platform: "youtube", state: "expired", lastDay }];
+  const cur = period(Array.from({ length: 28 }, (_, i) => (i < 25 ? 10 : null)), 250);
+  const daily = () => dailyBody({ current: cur, accounts });
+  const page = await render(ROWS, [], { posts: POSTS, status, daily });
+  assert.match(page.html, /YouTube 登录过期，数据停在 [^<]+。合计里不含 YouTube 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_youtube">去登录/);
+  await page.click({ k: "play" });
+  assert.doesNotMatch(page.html, /class="gap"/, "看全部时不画斜纹");
+  await page.click({ pf: "youtube" });
+  assert.doesNotMatch(page.html, /合计里不含/);
+  assert.match(page.html, /class="gap" style="left:[\d.]+%"/);
+  assert.match(page.html, /停更之后没有数据/);
 });
 
-test("ACC-datafix-01 三条发布满 24 小时却都没采到数据，显示可展开的三条与已知登录问题", async () => {
+test("ACC-bi-04 作品表：列、默认按播放降序、当前列加粗并带横条", async () => {
+  const { html } = await render(ROWS, [], { posts: POSTS });
+  const t = table(html);
+  const heads = [...t.matchAll(/<th[^>]*>(?:<button[^>]*>)?([^<]*?)(?: [↓↑])?(?:<\/button>)?<\/th>/g)].map((m) => m[1]);
+  assert.deepEqual(heads, ["作品 · 6 条", "发布后 14 天", "播放", "涨粉", "收藏/播放", "分享/播放", "2 秒退出率", "完播率", "24 小时倍数"]);
+  assert.match(t, /<th class="n" aria-sort="descending"><button type="button" class="d-th" data-sort="play"[^>]*>播放 ↓/);
+  assert.deepEqual(titles(t), ["平台 outside", "平台 good", "平台 a", "平台 mid", "平台 b", "平台 poor"]);
+  assert.match(t, /<td class="n srt">1,234<i class="mb" style="width:64px"><\/i><\/td>[\s\S]*<td class="n srt">900<i class="mb" style="width:46\.\d+px"><\/i><\/td>/);
+  assert.match(t, /4\.0 倍/);
+  assert.match(t, /2\.0%/, "收藏/播放 是比率");
+  assert.equal((html.match(/不是从 Hifabu 发的/g) ?? []).length, 1, "平台上直接发的那一条带标记");
+});
+
+test("ACC-bi-04 点表头按这一列降序，再点升序；平台不提供的格子写「—」，排序时排最后", async () => {
+  const page = await render(ROWS, [], { posts: POSTS });
+  await page.click({ sort: "fans_delta" });
+  assert.deepEqual(titles(table(page.html)), ["平台 good", "平台 a", "平台 mid", "平台 poor", "平台 b", "平台 outside"], "没有涨粉的排最后，之间按发布时间");
+  assert.match(page.html, /aria-sort="descending"><button type="button" class="d-th" data-sort="fans_delta"/);
+  await page.click({ sort: "fans_delta" });
+  assert.deepEqual(titles(table(page.html)), ["平台 poor", "平台 mid", "平台 a", "平台 good", "平台 b", "平台 outside"], "升序，没有数的仍在最后");
+  assert.match(page.html, /aria-sort="ascending"><button type="button" class="d-th" data-sort="fans_delta"[^>]*>涨粉 ↑/);
+  const b = table(page.html).split("</tr>").find((r) => r.includes("平台 b</b>"));
+  assert.match(b, /<span class="na" title="这个平台不提供">—<\/span>/);
+  await page.click({ sort: "x" });
+  assert.deepEqual(titles(table(page.html)).slice(0, 2), ["平台 good", "平台 a"]);
+});
+
+test("ACC-bi-04 默认 30 条，下面有「再看 30 条」", async () => {
+  const posts = Array.from({ length: 70 }, (_, i) => post(`p${i}`, "bilibili", 1 + (i % 20), { play: 1000 - i }));
+  const page = await render([], [], { posts });
+  assert.equal(titles(table(page.html)).length, 30);
+  assert.match(page.html, /<button type="button" class="link" data-more>再看 30 条<\/button>/);
+  await page.click({ more: "" });
+  assert.equal(titles(table(page.html)).length, 60);
+  assert.match(page.html, /再看 10 条/);
+  await page.click({ more: "" });
+  assert.equal(titles(table(page.html)).length, 70);
+  assert.doesNotMatch(page.html, /data-more/);
+});
+
+test("ACC-bi-04 平台上直接发的作品：带标记，点开是平台链接；只看从 Hifabu 发的会去掉它们", async () => {
+  const page = await render(ROWS, [], { posts: POSTS });
+  await page.click({ d: "90" });
+  const t = table(page.html);
+  assert.match(t, /<a class="wcell" href="https:\/\/example\.com\/v\/outside" target="_blank" rel="noopener noreferrer">[\s\S]*平台 outside[\s\S]*不是从 Hifabu 发的/);
+  assert.match(t, /<a class="wcell" href="\/work\?id=w_good&amp;cut=c_good|<a class="wcell" href="\/work\?id=w_good&cut=c_good"/);
+  await page.click({ hf: "hf" });
+  assert.doesNotMatch(table(page.html), /平台 outside/);
+  assert.match(page.html, /data-hf="hf" aria-pressed="true"/);
+});
+
+test("ACC-bi-04 按期：一期一行，每个平台一格 24 小时倍数，没发的写「没发」，表下说明没有期的条数", async () => {
   const rows = [
-    row("miss-bili", "bilibili", null, null, { handle: "bili", latest: null }),
-    row("miss-yt", "youtube", null, null, { handle: "yt", latest: null }),
-    row("miss-tt", "tiktok", null, null, { handle: "tt", latest: null, publishedAt: Date.now() - DAY }),
+    row("g1", "tiktok", 400, 4, { workId: "w1", cutId: "c1", title: "一期" }),
+    row("g2", "bilibili", 100, 1, { workId: "w1", cutId: "c1", title: "一期" }),
+    row("g3", "tiktok", 30, 0.3, { workId: "w2", cutId: "c1", title: "二期" }),
   ];
-  const accounts = [
-    { id: "bili/real", platform: "bilibili", handle: "bili", groupId: "g1", state: "expired" },
-    { id: "bili-other", platform: "bilibili", handle: "other", groupId: "g2", state: "banned" },
-    { id: "yt", platform: "youtube", handle: "yt", groupId: "g1", state: "ok" },
+  const posts = [
+    post("g1", "tiktok", 2, { play: 900, fans_delta: 10 }, { publishId: "g1" }),
+    post("g2", "bilibili", 2, { play: 300, fans_delta: 2 }, { publishId: "g2" }),
+    post("g3", "tiktok", 3, { play: 50 }, { publishId: "g3" }),
+    post("o1", "youtube", 4, { play: 7 }), post("o2", "youtube", 5, { play: 7 }),
   ];
-  const { html } = await render(rows, accounts);
-  assert.match(html, /发布满 24 小时的 3 条/);
-  assert.doesNotMatch(html, /还没有发布满 24 小时的内容|还不够比|被平台限制/);
-  assert.match(list(html), /<details class="d-missing"><summary class="d-fold"><span>3 条发了但没采到数据<\/span>/);
-  assert.deepEqual(titles(list(html)), ["标题 miss-tt", "标题 miss-bili", "标题 miss-yt"], "折起来的按时间排");
-  assert.match(html, /href="\/work\?id=w_miss-bili&cut=c_miss-bili"/);
-  assert.match(html, /B站要重新登录<\/span><a class="link" href="system\.html#tab=accounts&account=bili%2Freal">去登录<\/a>/);
-  assert.equal((html.match(/>去登录</g) ?? []).length, 1);
+  const page = await render(rows, [], { posts });
+  await page.click({ by: "period" });
+  const t = table(page.html);
+  assert.match(t, /期 · 2 期<\/th><th class="n">播放合计<\/th><th class="n">涨粉合计<\/th>[\s\S]*TikTok[\s\S]*B站/);
+  const first = t.split("<tr>").find((r) => r.includes("一期"));
+  assert.match(first, /1,200<\/td><td class="n">12<\/td><td class="n"><span class="x up">4\.0 倍[\s\S]*1\.0 倍/);
+  const second = t.split("<tr>").find((r) => r.includes("二期"));
+  assert.match(second, /<td class="n">—<\/td>|class="na" title="这个平台不提供">—/, "没有涨粉数据写「—」");
+  assert.match(second, /没发/);
+  assert.match(page.html, /另有 2 条不是从 Hifabu 发的，没有「期」，在「按条」里看/);
+  await page.click({ by: "post" });
+  assert.match(page.html, /发布后 14 天/);
 });
 
-test("ACC-datafix-01 缺少 24 小时播放和没有快照分别显示，播放为 0 照样算有数据", async () => {
-  const page = await render([
-    row("zero", "tiktok", 0, 0),
-    row("partial", "bilibili", null, null, { latest: { metrics: { likes: 12 } } }),
-    row("missing", "bilibili", null, null, { latest: null }),
-    row("last-week", "youtube", null, null, { latest: null, publishedAt: Date.now() - 8 * DAY }),
-  ]);
-  assert.match(page.html, /发布满 24 小时的 4 条/);
-  assert.match(list(page.html), /标题 zero[\s\S]*另有 1 条还不够比[\s\S]*2 条发了但没采到数据/);
-  assert.doesNotMatch(page.html, /标题 partial|还不够比，要发满 5 条/);
-  page.click({ more: "" });
-  assert.match(list(page.html), /标题 partial[\s\S]*缺少 24 小时播放数据/);
-  page.click({ pf: "youtube" });
-  assert.match(list(page.html), /1 条发了但没采到数据[\s\S]*标题 last-week/);
-  assert.doesNotMatch(list(page.html), /标题 partial|标题 missing/);
-  page.click({ d: "7" });
-  assert.match(page.html, /发布满 24 小时的 3 条/);
-  assert.match(list(page.html), /标题 last-week/, "列表不随时间范围变");
+test("ACC-bi-04 每行发布后 14 天的曲线按需取，只取看得见的行", async () => {
+  const requests = [];
+  await render([], [], { posts: Array.from({ length: 40 }, (_, i) => post(`p${i}`, "bilibili", 1 + (i % 20), { play: 1000 - i })), requests });
+  await new Promise((r) => setTimeout(r, 20));
+  const asked = requests.filter((r) => r.startsWith("/api/stats/post?"));
+  assert.equal(asked.length, 30, "默认只取前 30 条");
 });
 
-test("ACC-datafix-01 对比部分的空状态只看时间范围内有没有发满 24 小时的条目", async () => {
-  const { html } = await render([
-    row("unpublished", "bilibili", null, null, { publishedAt: null }),
-    row("recent", "tiktok", 1, null, { publishedAt: Date.now() - DAY + 60_000 }),
-    row("out-of-range", "youtube", null, null, { publishedAt: Date.now() - 31 * DAY }),
-  ]);
-  assert.match(html, /发布满 24 小时的 0 条/);
-  assert.match(html, /这段时间还没有发布满 24 小时的内容/);
-  assert.match(list(html), /标题 recent[\s\S]*发布不到 24 小时[\s\S]*1 条发了但没采到数据[\s\S]*标题 out-of-range/);
-  assert.doesNotMatch(html, /标题 unpublished/);
+test("ACC-bi-06 一条都没有：这段时间还没有作品数据", async () => {
+  const { html } = await render([], [], {});
+  assert.match(html, /<div class="panel empty">这段时间还没有作品数据。<\/div>/);
+  assert.doesNotMatch(html, /class="d-kpis"/);
 });
 
-function post(id, platform, daysAgo, play, extra = {}) {
-  return {
-    id: `post_${id}`, accountId: `a_${platform}`, platform, externalId: id, url: `https://example.com/v/${id}`, title: `平台 ${id}`,
-    publishedAt: Date.now() - daysAgo * DAY, publishId: null, goneAt: null,
-    latest: play == null ? null : { capturedAt: Date.now(), metrics: { play } }, ...extra,
-  };
-}
-
-test("ACC-data-08 列表是账号组最近 90 天的全部作品：经 Hifabu 发的进作品页，其余标明并开平台链接", async () => {
-  const page = await render([row("good", "tiktok", 400, 4)], [], { posts: [
-    post("good-post", "tiktok", 2, 500, { publishId: "good" }),
-    post("outside", "bilibili", 60, 1234),
-    post("no-url", "bilibili", 61, null, { url: null }),
-    post("bad-url", "youtube", 62, 1, { url: "javascript:alert(1)", title: "<img src=x>", coverUrl: "https://cdn.example.com/c.jpg" }),
-    post("ancient", "youtube", 91, 1),
-  ] });
-  const l = list(page.html);
-  assert.match(l, /最近 90 天的全部作品 <span class="sub">4 条/);
-  assert.equal((l.match(/标题 good/g) ?? []).length, 1, "同一条不重复列");
-  assert.match(l, /href="\/work\?id=w_good&cut=c_good"/);
-  assert.match(l, /<a class="d-item" href="https:\/\/example\.com\/v\/outside" target="_blank" rel="noopener noreferrer">[\s\S]*平台 outside[\s\S]*1,234<small>累计播放<\/small>[\s\S]*不是从 Hifabu 发的/);
-  assert.match(l, /<div class="d-item">(?:(?!<\/div>)[\s\S])*平台 no-url[\s\S]*没有播放数据/);
-  assert.doesNotMatch(page.html, /javascript:|<img src=x>|cdn\.example\.com|平台 ancient/);
-  assert.equal((l.match(/不是从 Hifabu 发的/g) ?? []).length, 3);
-  page.click({ pf: "bilibili" });
-  assert.deepEqual(titles(list(page.html)), ["平台 outside", "平台 no-url"]);
+test("ACC-bi-06 读按天的数据失败：说一句，带重试，别的部分照常显示", async () => {
+  const page = await render(ROWS, [], { posts: POSTS, dailyFails: true });
+  assert.match(page.html, /data-note="read"><span>没读到按天的数据。<\/span><button type="button" class="link" data-retry>重试<\/button>/);
+  assert.match(kpi(page.html, "play"), /<span>—<\/span>[\s\S]*没读到数据/);
+  assert.match(table(page.html), /平台 good/);
 });
 
-test("ACC-data-08 一条经 Hifabu 发的都没有时，列表照样出来", async () => {
-  const { html } = await render([], [], { posts: [post("only", "youtube", 40, 7)] });
-  assert.match(html, /还没有发布满 24 小时的内容/);
-  assert.match(list(html), /平台 only/);
+test("ACC-bi-06 平台不提供的指标：格子是「—」，放上去说这个平台不提供", async () => {
+  const { html } = await render([], [], { posts: [post("yt", "youtube", 3, { play: 10 }), ...POSTS.slice(0, 4)] });
+  const yt = table(html).split("</tr>").find((r) => r.includes("平台 yt"));
+  assert.equal((yt.match(/title="这个平台不提供">—/g) ?? []).length, 5, "涨粉、两个比率、退出率、完播率");
+  assert.match(yt, /title="只有从 Hifabu 发、满 24 小时的作品才有">—/);
 });
 
 test("ACC-data-08 回填、暂停、登录过期在顶部说清楚；没事就不显示", async () => {
@@ -232,11 +314,11 @@ test("ACC-data-08 回填、暂停、登录过期在顶部说清楚；没事就�
   ];
   const { html } = await render([], [], { status, timers: [] });
   assert.match(html, /正在取 B站 过去 90 天的作品，已取 120 条/);
-  assert.match(html, /小红书 暂停到 明天 \d\d:\d\d：出现了验证码/);
-  assert.match(html, /YouTube 登录过期，数据停在 [^<]+<\/span><a class="link" href="system\.html#tab=accounts&account=a3">去登录/);
+  assert.match(html, /小红书 暂停到 明天 \d\d:\d\d：出现了验证码。合计里不含 小红书 这之后的数字/);
+  assert.match(html, /YouTube 登录过期，数据停在 [^<]+。合计里不含 YouTube 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a3">去登录/);
   assert.match(html, /TikTok 暂停中，要手动恢复：账号被限制/);
   assert.equal((html.match(/data-note=/g) ?? []).length, 4);
-  assert.doesNotMatch((await render(ROWS)).html, /data-note=/);
+  assert.doesNotMatch((await render(ROWS, [], { posts: POSTS })).html, /data-note=/);
 });
 
 test("ACC-data-08 回填取完后页面自己重读，提示消失", async () => {
@@ -252,7 +334,13 @@ test("ACC-data-08 回填取完后页面自己重读，提示消失", async () =>
 });
 
 test("ACC-data-08 数据升级没完成时只加原有那一句，经 Hifabu 发的照常列出", async () => {
-  const { html } = await render([row("good", "tiktok", 400, 4)], [], { migrationWarning: "数据升级没完成，已记录" });
+  const { html } = await render(ROWS, [], { migrationWarning: "数据升级没完成，已记录" });
   assert.match(html, /<p class="sub" role="status">数据升级没完成，已记录<\/p>/);
-  assert.match(list(html), /标题 good/);
+  assert.match(table(html), /标题 good/);
+});
+
+test("ACC-bi-03 页面里没有旧的点图和「值得说的」，也没有「不同平台播放不相加」", async () => {
+  const { html } = await render(ROWS, [], { posts: POSTS });
+  assert.doesNotMatch(html, /值得说的|class="strip"|不同平台的播放数不相加|最好的一条|最差的一条/);
+  assert.doesNotMatch(readWeb("data.html"), /vk stats|hifabu stats/, "界面上不出现命令行");
 });
