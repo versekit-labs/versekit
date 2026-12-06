@@ -199,7 +199,8 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   // 通知分段的每个步骤和「登录 Hifabu」各有自己的主按钮。平台登录需要操作时，Hifabu 登录按钮改用描边。
   // 「这台发布机」每条提示一个主按钮（ACC-layout-08）。
   const publisherInk = ["现在更新", "现在再收一次", "重新登录 Hifabu", "再查一次", "再试一次", "再试一次", "安装", "重新下载"];
-  assert.deepEqual(sysInk, ["保存", "发验证码", "登录", "接入", "接入账号", "接飞书", "接飞书", "恢复飞书", "扫码接上", "去飞书里开通", "再发一张试试", "登录 Hifabu", ...publisherInk].sort());
+  // 样本审核的主按钮是「发送」，「不发」保持为次操作。
+  assert.deepEqual(sysInk, ["保存", "发验证码", "登录", "接入", "接入账号", "接飞书", "接飞书", "恢复飞书", "扫码接上", "去飞书里开通", "再发一张试试", "登录 Hifabu", "发送", ...publisherInk].sort());
   assert.match(system, /B\(`data-done="\$\{id\}"`, WINDOW_DONE, "btn pri"/);
   assert.deepEqual(inkOn(system).sort(), ["去飞书里开通", "打开 ${esc(platform)} 授权页"].sort());
   assert.match(system, /B\(`data-login="\$\{esc\(a\.id\)\}"`, label, "btn pri"/, "ACC-layout-07：要重新登录的主按钮用墨色");
