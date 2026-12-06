@@ -127,7 +127,8 @@ async function openSystem({
       closest: (sel) => {
         if (sel === "[data-accmenu-wrap]") return inWrap ? {} : null;
         if (sel.includes("cover")) return null;
-        return { dataset };
+        const attribute = (name) => `[data-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}]`;
+        return Object.keys(dataset).some((name) => sel.includes(attribute(name))) ? { dataset } : null;
       },
     };
     for (const fn of mainEvents.click ?? []) await fn({ target, stopPropagation() { stopped = true; } });
