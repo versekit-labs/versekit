@@ -289,6 +289,33 @@ test("ACC-bi-04 按期：一期一行，每个平台一格 24 小时倍数，没
   assert.match(page.html, /发布后 14 天/);
 });
 
+test("ACC-bi-04 按期：同一作品的几个成片合成一行，合计是整期相加；同一平台两条显示较高的倍数（#918）", async () => {
+  const cut = (id, cutId, platform, play, multiple, cutTitle) => row(id, platform, play, multiple, { workId: "w1", cutId, cutTitle, title: "一期" });
+  const rows = [
+    cut("v1", "cv", "tiktok", 100, 1.5, "中文竖屏"),
+    cut("h1", "ch", "bilibili", 100, 2, "中文横屏"),
+    cut("h2", "ch", "tiktok", 100, 3, "中文横屏"),
+  ];
+  const posts = [
+    post("v1", "tiktok", 3, { play: 100, fans_delta: 1 }, { publishId: "v1" }),
+    post("h1", "bilibili", 2, { play: 200, fans_delta: 2 }, { publishId: "h1" }),
+    post("h2", "tiktok", 2, { play: 300, fans_delta: 3 }, { publishId: "h2" }),
+  ];
+  const page = await render(rows, [], { posts });
+  await page.click({ by: "period" });
+  const t = table(page.html);
+  assert.match(t, /期 · 1 期</);
+  assert.equal(t.split("<tr>").filter((r) => r.includes("一期")).length, 1, "只出一行");
+  const line = t.split("<tr>").find((r) => r.includes("一期"));
+  assert.match(line, /2 个成片 · /);
+  assert.match(line, /href="\/work\?id=w_v1"|href="\/work\?id=w1"/);
+  assert.doesNotMatch(line, /&amp;cut=|&cut=/);
+  assert.match(line, />600<\/td><td class="n">6<\/td>/, "播放、涨粉是三条相加");
+  assert.match(line, /title="这个平台发了 2 条，显示最高的一条"[^>]*><span class="x [a-z]+">3\.0 倍/);
+  assert.match(line, /2\.0 倍/);
+  assert.doesNotMatch(line, /1\.5 倍/);
+});
+
 test("ACC-bi-04 每行发布后 14 天的曲线按需取，只取看得见的行", async () => {
   const requests = [];
   await render([], [], { posts: Array.from({ length: 40 }, (_, i) => post(`p${i}`, "bilibili", 1 + (i % 20), { play: 1000 - i })), requests });

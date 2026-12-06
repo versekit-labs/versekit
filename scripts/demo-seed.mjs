@@ -108,6 +108,14 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
   insertPublish({ workId: normal.id, cut: normal.work.cuts[0], accountId: accounts.bilibili, state: "published", publishedAt: now - 3 * DAY, play: 100 });
   insertPublish({ workId: poor.id, cut: poor.work.cuts[0], accountId: accounts.xiaohongshu, state: "published", publishedAt: now - 3 * DAY, play: 30 });
 
+  // 一期带多个成片、发到不同平台（#918 数据页「按期」合成一行）：竖屏发抖音系的 TikTok 和小红书，横屏发 B 站和 TikTok。
+  const multi = addWork("演示·一期多成片", [["中文竖屏", "multi-v.mp4"], ["中文横屏", "multi-h.mp4"]]);
+  const [vertical, horizontal] = multi.work.cuts;
+  insertPublish({ workId: multi.id, cut: vertical, accountId: accounts.tiktok, state: "published", publishedAt: now - 4 * DAY, play: 250 });
+  insertPublish({ workId: multi.id, cut: vertical, accountId: accounts.xiaohongshu, state: "published", publishedAt: now - 4 * DAY, play: 60 });
+  insertPublish({ workId: multi.id, cut: horizontal, accountId: accounts.bilibili, state: "published", publishedAt: now - 4 * DAY, play: 180 });
+  insertPublish({ workId: multi.id, cut: horizontal, accountId: accounts.tiktok, state: "published", publishedAt: now - 4 * DAY, play: 120 });
+
   // 3. 出问题。
   const broken = addWork("演示·发布失败", [["失败稿", "broken.mp4"]]);
   insertPublish({
