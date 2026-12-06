@@ -8,6 +8,13 @@ import { callCloud, cloudTextArgs, publicOrigin } from "./transport.mjs";
 const args = process.argv.slice(2);
 // The registry remains the source for arguments. This CLI presents the new executable name.
 const usage = (cli) => cli.usage.replace(/^vk-cloud\b/, "hifabu-cloud");
+const invocation = (command) => command.cli.command ?? command.name;
+
+function loopbackOrigin() {
+  const port = Number(process.env.HIFABU_PORT ?? 8791);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Hifabu 本地服务端口格式不正确。");
+  return `http://127.0.0.1:${port}`;
+}
 
 function stdinArgs() {
   try {
@@ -25,13 +32,16 @@ try {
   } else if (args.length === 1 && args[0] === "serve") {
     await import("./serve.mjs");
   } else {
-    const command = CLOUD_COMMANDS.find(({ name }) => name === args.slice(0, name.split(".").length).join("."));
+    const command = CLOUD_COMMANDS.find((candidate) => {
+      const name = invocation(candidate);
+      return name === args.slice(0, name.split(".").length).join(".");
+    });
     if (!command) throw new Error("未知 Hifabu 命令。请运行 hifabu-cloud --help。");
-    const values = args.slice(command.name.split(".").length);
+    const values = args.slice(invocation(command).split(".").length);
     const keys = Object.keys(command.args);
-    const { browserPath, bodyFromStdin } = command.cli;
+    const { browserPath, bodyFromStdin, loopbackOnly } = command.cli;
     if (values.length > keys.length || ((browserPath || bodyFromStdin) && values.length)) throw new Error(usage(command.cli));
-    const origin = publicOrigin(process.env.HIFABU_ORIGIN);
+    const origin = loopbackOnly ? loopbackOrigin() : publicOrigin(process.env.HIFABU_ORIGIN);
     if (browserPath) {
       console.log(JSON.stringify({ loginUrl: new URL(browserPath, origin).href }));
     } else {
