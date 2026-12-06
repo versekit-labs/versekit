@@ -289,10 +289,10 @@ test("ACC-bi-04 按期：一期一行，每个平台一格 24 小时倍数，没
   assert.match(page.html, /发布后 14 天/);
 });
 
-test("ACC-bi-04 按期：同一作品的几个成片合成一行，合计是整期相加；同一平台两条显示较高的倍数（#918）", async () => {
+test("ACC-bi-04 按期：一期合计所有成片，同一平台多条显示最高倍数和条数，悬停列出各条成片和倍数", async () => {
   const cut = (id, cutId, platform, play, multiple, cutTitle) => row(id, platform, play, multiple, { workId: "w1", cutId, cutTitle, title: "一期" });
   const rows = [
-    cut("v1", "cv", "tiktok", 100, 1.5, "中文竖屏"),
+    cut("v1", "cv", "tiktok", 100, 1.5, '中文竖屏 "A&B"'),
     cut("h1", "ch", "bilibili", 100, 2, "中文横屏"),
     cut("h2", "ch", "tiktok", 100, 3, "中文横屏"),
   ];
@@ -311,9 +311,15 @@ test("ACC-bi-04 按期：同一作品的几个成片合成一行，合计是整�
   assert.match(line, /href="\/work\?id=w_v1"|href="\/work\?id=w1"/);
   assert.doesNotMatch(line, /&amp;cut=|&cut=/);
   assert.match(line, />600<\/td><td class="n">6<\/td>/, "播放、涨粉是三条相加");
-  assert.match(line, /title="这个平台发了 2 条，显示最高的一条"[^>]*><span class="x [a-z]+">3\.0 倍/);
-  assert.match(line, /2\.0 倍/);
-  assert.doesNotMatch(line, /1\.5 倍/);
+  const platformCells = line.match(/<td class="n" title="([^"]+)">(.*?)<\/td><td class="n">(.*?)<\/td>/s);
+  assert.ok(platformCells, "多条的平台有悬停说明，单条的平台无悬停说明");
+  const [, tip, multiple, single] = platformCells;
+  assert.match(tip, /中文竖屏 &quot;A&amp;B&quot;：1\.5 倍/);
+  assert.match(tip, /中文横屏：3\.0 倍/);
+  assert.match(multiple, /<span class="x up">3\.0 倍<\/span> <span class="[^"]+">共 2 条<\/span>/);
+  assert.doesNotMatch(multiple, /1\.5 倍/);
+  assert.match(single, /2\.0 倍/);
+  assert.doesNotMatch(single, /共/);
 });
 
 test("ACC-bi-04 每行发布后 14 天的曲线按需取，只取看得见的行", async () => {
