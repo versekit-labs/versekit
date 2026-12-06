@@ -55,6 +55,7 @@
 .d-tbl .wcell b{max-width:300px}
 .d-tbl td svg{display:block;width:72px;height:22px;margin-left:auto}
 .d-tbl .na{color:var(--ink3)}
+.d-tbl .d-period-count{font-size:12px;color:var(--ink2)}
 .d-tag{margin-left:6px;padding:0 5px;border:1px solid var(--line);border-radius:5px;font-size:12px;color:var(--ink2);white-space:nowrap}
 .d-more{display:flex;justify-content:center;margin-top:10px}
 .d-more .link{min-height:36px}
@@ -448,10 +449,12 @@
       const sub = cuts.size > 1 ? `${cuts.size} 个成片` : g.r.cutTitle ?? "";
       const cells = pfs.map((k) => {
         const here = g.list.filter((x) => x.platform === k);
-        // 一个平台发了几条：显示倍数最高的那条，放上去说明。
-        const e = here.reduce((best, x) => (best == null || (valueOf(x, "x") ?? -1) > (valueOf(best, "x") ?? -1) ? x : best), null);
-        const tip = here.length > 1 ? ` title="这个平台发了 ${here.length} 条，显示最高的一条"` : "";
-        return `<td class="n"${tip}>${e ? showValue(e, "x") : '<span class="na">没发</span>'}</td>`;
+        if (!here.length) return '<td class="n"><span class="na">没发</span></td>';
+        if (here.length === 1) return `<td class="n">${showValue(here[0], "x")}</td>`;
+        const best = here.reduce((best, x) => (valueOf(x, "x") ?? -1) > (valueOf(best, "x") ?? -1) ? x : best);
+        const tip = here.map((x) => `${x.r.cutTitle || "（未命名成片）"}：${ratioText(valueOf(x, "x"))}`).join("\n");
+        const value = valueOf(best, "x") == null ? '<span class="na">—</span>' : showValue(best, "x");
+        return `<td class="n" title="${esc(tip)}">${value} <span class="d-period-count">共 ${here.length} 条</span></td>`;
       }).join("");
       return `<tr><td><a class="wcell" href="${workHref(cuts.size > 1 ? { workId: g.r.workId } : g.r)}">${cover(state.covers.get(g.r.workId), 48, 36)}<span><b>${esc(g.r.title)}</b><span class="sub">${sub ? esc(sub) + " · " : ""}${shortDay(localDay(first))}</span></span></a></td>` +
         `<td class="n srt">${g.play == null ? '<span class="na" title="还没采到数据">—</span>' : fmt(g.play)}</td><td class="n">${g.fans == null ? '<span class="na" title="这个平台不提供">—</span>' : fmt(g.fans)}</td>${cells}</tr>`;
