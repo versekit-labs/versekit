@@ -195,7 +195,7 @@ test("ACC-bi-03 选了平台：合计只算这个平台（按账号取再相加�
   assert.ok(requests.some((r) => /metric=play/.test(r) && /account=a_tiktok2/.test(r)));
   assert.equal(requests.filter((r) => /account=a_bilibili/.test(r)).length, 0);
   assert.match(html, /data-pf="tiktok" aria-pressed="true"/);
-  assert.match(html, /发布后 14 天/);
+  assert.match(html, /class="d-posts"/);
   assert.doesNotMatch(table(html), /平台 mid/, "表格跟着换成这个平台的");
   assert.match(table(html), /平台 good/);
 });
@@ -220,7 +220,7 @@ test("ACC-bi-04 作品表：列、默认按播放降序、当前列加粗并带�
   const { html } = await render(ROWS, [], { posts: POSTS });
   const t = table(html);
   const heads = [...t.matchAll(/<th[^>]*>(?:<button[^>]*>)?([^<]*?)(?: [↓↑])?(?:<\/button>)?<\/th>/g)].map((m) => m[1]);
-  assert.deepEqual(heads, ["作品 · 6 条", "发布后 14 天", "播放", "涨粉", "收藏/播放", "分享/播放", "2 秒退出率", "完播率", "24 小时倍数"]);
+  assert.deepEqual(heads, ["作品 · 6 条", "播放", "涨粉", "收藏/播放", "分享/播放", "2 秒退出率", "完播率", "24 小时倍数"]);
   assert.match(t, /<th class="n" aria-sort="descending"><button type="button" class="d-th" data-sort="play"[^>]*>播放 ↓/);
   assert.deepEqual(titles(t), ["平台 outside", "平台 good", "平台 a", "平台 mid", "平台 b", "平台 poor"]);
   assert.match(t, /<td class="n srt">1,234<i class="mb" style="width:64px"><\/i><\/td>[\s\S]*<td class="n srt">900<i class="mb" style="width:46\.\d+px"><\/i><\/td>/);
@@ -343,7 +343,7 @@ test("ACC-bi-04 按期：一期一行，每个平台一格 24 小时倍数，没
   assert.match(second, /没发/);
   assert.match(page.html, /另有 2 条不是从 Hifabu 发的，没有「期」，在「按条」里看/);
   await page.click({ by: "post" });
-  assert.match(page.html, /发布后 14 天/);
+  assert.match(page.html, /class="d-posts"/);
 });
 
 test("ACC-bi-04 按期：一期合计所有成片，同一平台多条显示最高倍数和条数，悬停列出各条成片和倍数", async () => {
@@ -379,10 +379,14 @@ test("ACC-bi-04 按期：一期合计所有成片，同一平台多条显示最�
   assert.doesNotMatch(single, /共/);
 });
 
-test("ACC-bi-04 每行发布后 14 天的曲线按需取，只取看得见的行", async () => {
+test("ACC-bi-08 首屏有够三天的小曲线时，只取默认显示的 30 条", async () => {
   const requests = [];
-  await render([], [], { posts: Array.from({ length: 40 }, (_, i) => post(`p${i}`, "bilibili", 1 + (i % 20), { play: 1000 - i })), requests });
-  await new Promise((r) => setTimeout(r, 20));
+  await render([], [], {
+    posts: Array.from({ length: 40 }, (_, i) => post(`p${i}`, "bilibili", 8, { play: 1000 - i })),
+    detail: () => ({ series: [{ day: 0, play: 0 }, { day: 1, play: 10 }, { day: 2, play: 20 }] }),
+    requests,
+  });
+  await new Promise(setImmediate);
   const asked = requests.filter((r) => r.startsWith("/api/stats/post?"));
   assert.equal(asked.length, 30, "默认只取前 30 条");
 });
@@ -401,10 +405,18 @@ test("ACC-bi-06 读按天的数据失败：说一句，带重试，别的部分�
 });
 
 test("ACC-bi-06 平台不提供的指标：格子是「—」，放上去说这个平台不提供", async () => {
-  const { html } = await render([], [], { posts: [post("yt", "youtube", 3, { play: 10 }), ...POSTS.slice(0, 4)] });
+  const { html } = await render(ROWS, [], { posts: [post("yt", "youtube", 3, { play: 10 }), ...POSTS.slice(0, 4)] });
   const yt = table(html).split("</tr>").find((r) => r.includes("平台 yt"));
   assert.equal((yt.match(/title="这个平台不提供">—/g) ?? []).length, 5, "涨粉、两个比率、退出率、完播率");
-  assert.match(yt, /title="只有从 Hifabu 发、满 24 小时的作品才有">—/);
+  assert.match(yt, /title="发布后 24 小时内没有采到数字，算不出">—/);
+});
+
+test("ACC-bi-08 只看历史作品时没有 24 小时倍数列", async () => {
+  const page = await render(ROWS, [], { posts: POSTS });
+  await page.click({ sort: "x" });
+  await page.click({ pf: "youtube" });
+  assert.deepEqual(sortKeys(page.html), ["play"]);
+  assert.match(page.html, /这段时间的作品都没有[^<]*24 小时倍数/);
 });
 
 test("ACC-data-08 回填、暂停、登录过期在顶部说清楚；没事就不显示", async () => {
@@ -684,7 +696,7 @@ test("ACC-bi-06 ⑤ 平台不提供某个指标：表里写「—」，抽屉里
   assert.match(table(page.html).split("</tr>").find((r) => r.includes("平台 yt")), /title="这个平台不提供">—/);
   await page.click({ row: "post_yt" });
   const facts = drawerOf(page.html).split('class="d-facts"')[1].split("发布后播放怎么涨")[0];
-  assert.equal((facts.match(/<div class="r">平台不提供<\/div>/g) ?? []).length, 8, "只有播放有，其余八格都写平台不提供");
+  assert.equal((facts.match(/<div class="r">平台不提供<\/div>/g) ?? []).length, 7, "没有退出率就不画这两格");
 });
 
 test("ACC-bi-06 ⑥ 作品没有留存和来源（不是头部，或平台不给）：那两块不出现，不留空框", async () => {
@@ -758,8 +770,91 @@ test("#916：手机上作品表不画小曲线、首列收窄；图例的圆点�
   for (const html of [readWeb("data.html"), readFileSync(new URL("../../../docs/design/data.html", import.meta.url), "utf8")]) {
     const mobile = html.slice(html.indexOf("@media (max-width:860px)"));
     assert.match(mobile, /\.d-tbl \.wcell\{min-width:150px\}/);
-    assert.match(mobile, /\.d-tbl \.sp\{display:none\}/);
+    assert.match(mobile, /\.d-posts th\.n:not\(\[aria-sort\]\),\.d-posts td\.n:not\(\.srt\)\{display:none\}/);
     assert.match(html, /<th class="n sp">发布后 14 天<\/th>/);
     assert.match(html, /\.d-lg i\.dot\{[^}]*box-sizing:border-box[^}]*background:var\(--paper\)\}/);
   }
+});
+
+const sortKeys = (html) => [...table(html).matchAll(/data-sort="([^"]+)"/g)].map(([, key]) => key);
+
+test("ACC-bi-08 列看整个筛选范围，零也算有数，隐藏当前排序后回到播放降序", async () => {
+  const page = await render([], [], { posts: [
+    post("recent", "bilibili", 3, { play: 7, exit_2s_rate: 0 }),
+    post("older", "xiaohongshu", 12, { play: 900, exit_3s_rate: 0.31, finish_rate: 0.12 }),
+  ] });
+  assert.deepEqual(sortKeys(page.html), ["play", "exit_2s_rate", "exit_3s_rate", "finish_rate"]);
+  assert.match(table(page.html), /<td class="n">0\.0%<\/td>/);
+  await page.click({ sort: "exit_3s_rate" });
+  await page.click({ d: "7" });
+  assert.deepEqual(sortKeys(page.html), ["play", "exit_2s_rate"]);
+  assert.match(page.html, /aria-sort="descending"><button[^>]*data-sort="play"/);
+  assert.match(page.html, /这段时间的作品都没有[^<]*3 秒退出率、完播率[^<]*B站 的作品列表/);
+  await page.click({ d: "28" });
+  await page.click({ sort: "exit_2s_rate" });
+  await page.click({ pf: "xiaohongshu" });
+  assert.deepEqual(sortKeys(page.html), ["play", "exit_3s_rate", "finish_rate"]);
+  assert.match(page.html, /aria-sort="descending"><button[^>]*data-sort="play"/);
+});
+
+test("ACC-bi-08 候选指标依序取七列，翻页前也计入后面的作品", async () => {
+  const rows = [row("rich", "bilibili", 90, 1)];
+  const posts = Array.from({ length: 30 }, (_, i) => post(`p${i}`, "bilibili", 3, { play: 1000 - i }));
+  posts.push(post("rich", "bilibili", 3, {
+    play: 1, fans_delta: 0, ctr: 0.05, avg_view_seconds: 9, exit_2s_rate: 0.2, exit_3s_rate: 0.4, finish_rate: 0.3,
+  }, { publishId: "rich", ratios: { fav_rate: 0.05, share_rate: 0.01 } }));
+  const page = await render(rows, [], { posts });
+  assert.deepEqual(sortKeys(page.html), ["play", "fans_delta", "fav_rate", "share_rate", "ctr", "avg_view_seconds", "exit_2s_rate"]);
+  assert.match(page.html, /这次省略了 3 秒退出率、完播率、24 小时倍数/);
+  assert.doesNotMatch(page.html, /这段时间的作品都没有|data-row="post_rich"/);
+  await page.click({ more: "" });
+  assert.match(table(page.html), /5\.0%<\/td><td class="n">9\.0 秒<\/td><td class="n">20\.0%/);
+});
+
+test("ACC-bi-08 曲线看发布后 14 天的有效日点，只有后页够三天也画列", async () => {
+  const posts = Array.from({ length: 31 }, (_, i) => post(`p${i}`, i === 30 ? "bilibili" : "youtube", 20, { play: 1000 - i }));
+  const page = await render([], [], { posts, detail: (id) => ({
+    series: [{ day: 1, play: 0 }, { day: 2, play: 10 }, { day: 3, play: id === "post_p30" ? 20 : null }, { day: 14, play: 30 }],
+  }) });
+  await new Promise(setImmediate);
+  assert.match(page.html, /<th class="n sp">发布后 14 天<\/th>/);
+  assert.match(page.html, /data-spark="post_p0"><\/td>/);
+  await page.click({ more: "" });
+  assert.match(page.html, /data-spark="post_p30"><svg[^>]*aria-label="发布后 14 天的播放"/);
+  await page.click({ pf: "youtube" });
+  assert.doesNotMatch(page.html, /发布后 14 天|data-spark/);
+});
+
+test("ACC-bi-09 账号没有作品也能筛选，未接采集的提示随平台变化", async () => {
+  const status = [
+    { accountId: "dy", platform: "douyin", backfill: null },
+    { accountId: "sph", platform: "shipinhao", backfill: null },
+    { accountId: "bili", platform: "bilibili", backfill: { state: "pending" } },
+    { accountId: "tt", platform: "tiktok", backfill: { state: "pending" } },
+  ];
+  const page = await render([], [], { status });
+  assert.match(page.html, /data-pf="douyin"[^>]*>抖音<\/button><button[^>]*data-pf="shipinhao"[^>]*>视频号/);
+  assert.match(page.html, /抖音、视频号还没有接上数据采集，接上后自动出现。/);
+  await page.click({ pf: "shipinhao" });
+  assert.match(page.html, /这段时间还没有作品数据。<\/div><div class="cmd">视频号还没有接上数据采集/);
+  await page.click({ pf: "tiktok" });
+  assert.doesNotMatch(page.html, /没有接上数据采集/);
+});
+
+test("ACC-bi-08 抽屉单独显示 3 秒退出率或并排列出两项，3 秒越低名次越靠前", async () => {
+  const posts = [
+    post("a1", "tiktok", 3, { play: 40, exit_3s_rate: 0.3 }),
+    post("a2", "tiktok", 4, { play: 30, exit_3s_rate: 0.2 }),
+    post("a3", "tiktok", 5, { play: 20, exit_3s_rate: 0.3 }),
+    post("b1", "bilibili", 3, { play: 40, exit_3s_rate: 0.1 }),
+  ];
+  const detail = (id) => detailOf(id.slice(5), { metrics: id === "post_a1"
+    ? { play: 40, exit_3s_rate: 0.3 }
+    : { play: 30, exit_2s_rate: 0.1, exit_3s_rate: 0.2 } });
+  const page = await render([], [], { posts, detail });
+  await page.click({ row: "post_a1" });
+  assert.doesNotMatch(drawerOf(page.html), /2 秒退出率/);
+  assert.match(drawerOf(page.html), /3 秒退出率<\/div><div class="v">30\.0%<\/div><div class="r">第 2 \/ 3/);
+  await page.click({ row: "post_a2" });
+  assert.match(drawerOf(page.html), /2 秒退出率<\/div><div class="v">10\.0%[\s\S]*3 秒退出率<\/div><div class="v">20\.0%<\/div><div class="r">第 1 \/ 3/);
 });
