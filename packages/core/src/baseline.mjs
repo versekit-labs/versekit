@@ -156,3 +156,107 @@ export function withBaselines(rows) {
     baseline: baselineFor(row, { config, history: historyOf(row.accountId) }),
   }));
 }
+
+// ---- 作品的比率、账号内名次、「平时的范围」（ACC-bi-02）
+//
+//  · 名次只在同一个账号最近 90 天的作品里排；该指标有数的作品少于 3 条不给名次。
+//  · 越低越好的指标（2 秒退出率）倒着排；并列取同一名次（并列者里最靠前的）。
+//  · 平台不给的指标（没有这个键）既不进名次，也不出现在输出里，不补 0。
+
+export const RANK_MIN_POSTS = 3;
+export const RANGE_MIN_POSTS = 5;
+export const RANGE_DAYS = 28;
+export const RANK_WINDOW_DAYS = 90;
+export const RANGE_MATURE_DAYS = 7;
+/** 排名用的指标：已有的全部指标键 + 三个比率。 */
+export const RANKED_METRICS = ["impressions", "play", "ctr", "exit_2s_rate", "finish_5s_rate", "finish_rate",
+  "avg_view_seconds", "like", "comment", "fav", "share", "fans_delta", "fav_rate", "share_rate", "fans_per_kplay"];
+export const LOWER_IS_BETTER = new Set(["exit_2s_rate"]);
+
+const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const round4 = (n) => Math.round(n * 10000) / 10000;
+
+/** 三个比率；分母（播放）没有或为 0 就不给。涨粉/千次播放 = 涨粉 ÷ 播放 × 1000。 */
+export function postRatios(metrics) {
+  const play = num(metrics?.play);
+  const out = {};
+  if (!(play > 0)) return out;
+  if (num(metrics.fav) != null) out.fav_rate = round4(metrics.fav / play);
+  if (num(metrics.share) != null) out.share_rate = round4(metrics.share / play);
+  if (num(metrics.fans_delta) != null) out.fans_per_kplay = round4((metrics.fans_delta / play) * 1000);
+  return out;
+}
+
+/** 一条作品全部可用的指标值（原始指标 + 比率）。 */
+export function postValues(metrics) {
+  const out = {};
+  for (const key of RANKED_METRICS) if (num(metrics?.[key]) != null) out[key] = metrics[key];
+  return { ...out, ...postRatios(metrics) };
+}
+
+/**
+ * entries: [{ id, accountId, values }]，必须已限定在最近 90 天。
+ * 返回 Map<id, { [metric]: { rank, of } }>；rank 1 = 最好。
+ */
+export function rankPosts(entries) {
+  const result = new Map(entries.map((e) => [e.id, {}]));
+  const byAccount = new Map();
+  for (const e of entries) {
+    if (!byAccount.has(e.accountId)) byAccount.set(e.accountId, []);
+    byAccount.get(e.accountId).push(e);
+  }
+  for (const group of byAccount.values()) {
+    for (const key of RANKED_METRICS) {
+      const having = group.filter((e) => num(e.values[key]) != null);
+      if (having.length < RANK_MIN_POSTS) continue;
+      const sign = LOWER_IS_BETTER.has(key) ? -1 : 1;
+      for (const e of having) {
+        const better = having.filter((o) => sign * o.values[key] > sign * e.values[key]).length;
+        result.get(e.id)[key] = { rank: better + 1, of: having.length };
+      }
+    }
+  }
+  return result;
+}
+
+/** 线性插值的百分位（p 取 0–1）。 */
+export function percentile(values, p) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pos = (sorted.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/**
+ * 按天累计播放序列：snapshots 为 [{ capturedAt, play }]。第 d 天 = 发布后第 d 天结束前最后一张快照，
+ * 不外推到最后一张快照之后。返回 [{ day, play }]，最多 RANGE_DAYS 天。
+ */
+export function dailyCumulative(publishedAt, snapshots, maxDays = RANGE_DAYS) {
+  if (!Number.isFinite(publishedAt)) return [];
+  const sorted = snapshots.filter((s) => num(s.play) != null && s.capturedAt >= publishedAt)
+    .sort((a, b) => a.capturedAt - b.capturedAt);
+  if (!sorted.length) return [];
+  const lastDay = Math.floor((sorted.at(-1).capturedAt - publishedAt) / DAY_MS);
+  const out = [];
+  for (let day = 0; day <= Math.min(lastDay, maxDays - 1); day++) {
+    const end = publishedAt + (day + 1) * DAY_MS;
+    let play = null;
+    for (const s of sorted) if (s.capturedAt < end) play = s.play;
+    if (play != null) out.push({ day, play });
+  }
+  return out;
+}
+
+/** 同账号其他作品（发布满 7 天）每一天累计播放的第 25、75 百分位；某天不足 5 条就没有那一天，一天都没有就返回 null。 */
+export function usualRange(peerSeries) {
+  const days = [];
+  for (let day = 0; day < RANGE_DAYS; day++) {
+    const values = peerSeries.map((s) => s.find((p) => p.day === day)?.play).filter((v) => v != null);
+    if (values.length >= RANGE_MIN_POSTS) {
+      days.push({ day, p25: Math.round(percentile(values, 0.25)), p75: Math.round(percentile(values, 0.75)), n: values.length });
+    }
+  }
+  return days.length ? days : null;
+}

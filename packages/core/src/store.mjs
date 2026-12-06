@@ -8,7 +8,9 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
-import { play24hWindow, withBaselines } from "./baseline.mjs";
+import {
+  RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
+} from "./baseline.mjs";
 import { collectWindow, DAILY_MS, isScheduledList } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
@@ -2128,6 +2130,109 @@ export function statsPushPosts(accountIds, now) {
     row.multiple = baselines.get(row.publish_id)?.multiple;
   }
   return rows;
+}
+
+/** 一条作品的 play（没有就用 views），没有数返回 null。 */
+const snapshotPlay = (m) => (Number.isFinite(m?.play) ? m.play : Number.isFinite(m?.views) ? m.views : null);
+const parseJson = (text, fallback = null) => {
+  try { return text == null ? fallback : JSON.parse(text); } catch { return fallback; }
+};
+
+/**
+ * 单条作品详情（ACC-bi-02 `stats.post`）。找不到返回 null。
+ * 留存、来源、评论、同一期、平时的范围：没有数据的键整个不出现，不补 0、不给空数组。
+ */
+export function postDetailView(id, now) {
+  const conn = open();
+  const row = conn.prepare(
+    `SELECT p.id, p.account_id AS accountId, a.platform, p.external_id AS externalId, p.url, p.title,
+            p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, p.publish_id AS publishId,
+            pub.work_id AS workId, pub.cut_id AS cutId, pub.published_at AS sentAt
+       FROM post p JOIN account a ON a.id = p.account_id LEFT JOIN publish pub ON pub.id = p.publish_id
+      WHERE p.id = ?`,
+  ).get(id);
+  if (!row) return null;
+  const snapshots = conn.prepare(
+    "SELECT captured_at AS capturedAt, metrics_json FROM post_snapshot WHERE post_id = ? ORDER BY captured_at",
+  );
+  const own = snapshots.all(id).map((s) => ({ capturedAt: s.capturedAt, metrics: parseJson(s.metrics_json, {}) }));
+  const latest = own.at(-1)?.metrics ?? null;
+  const out = {
+    id: row.id, accountId: row.accountId, platform: row.platform, externalId: row.externalId, url: row.url,
+    title: row.title, publishedAt: row.publishedAt, durationS: row.durationS, coverUrl: row.coverUrl,
+    publishId: row.publishId, fromHifabu: row.publishId != null,
+  };
+  if (latest) {
+    out.metrics = latest;
+    out.ratios = postRatios(latest);
+    const from = now - RANK_WINDOW_DAYS * DAILY_MS;
+    const pool = conn.prepare(
+      `SELECT p.id, p.account_id AS accountId,
+              (SELECT metrics_json FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS metrics_json
+         FROM post p WHERE p.account_id = ? AND p.published_at >= ?`,
+    ).all(row.accountId, from).filter((r) => r.metrics_json)
+      .map((r) => ({ id: r.id, accountId: r.accountId, values: postValues(parseJson(r.metrics_json, {})) }));
+    out.ranks = rankPosts(pool).get(id) ?? {};
+  }
+  if (row.publishedAt != null) {
+    out.series = dailyCumulative(row.publishedAt, own.map((s) => ({ capturedAt: s.capturedAt, play: snapshotPlay(s.metrics) })));
+    // 平时的范围：同账号、发布满 7 天的其他作品。
+    const peers = conn.prepare(
+      "SELECT id, published_at FROM post WHERE account_id = ? AND id != ? AND published_at IS NOT NULL AND published_at <= ?",
+    ).all(row.accountId, id, now - RANGE_MATURE_DAYS * DAILY_MS);
+    const series = peers.map((peer) => dailyCumulative(peer.published_at, snapshots.all(peer.id)
+      .map((s) => ({ capturedAt: s.capturedAt, play: snapshotPlay(parseJson(s.metrics_json, {})) })), RANGE_DAYS))
+      .filter((s) => s.length);
+    const usual = usualRange(series);
+    if (usual) out.usualRange = usual;
+  }
+  const tables = new Set(conn.prepare(
+    "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('post_detail', 'post_comment')",
+  ).all().map(({ name }) => name));
+  if (tables.has("post_detail")) {
+    const d = conn.prepare(
+      "SELECT captured_at, retention_json, sources_json FROM post_detail WHERE post_id = ? ORDER BY captured_at DESC LIMIT 1",
+    ).get(id);
+    const retention = parseJson(d?.retention_json);
+    if (retention && Object.keys(retention).length) out.retention = retention;
+    const sources = parseJson(d?.sources_json);
+    if (Array.isArray(sources) && sources.length) out.sources = sources;
+  }
+  if (tables.has("post_comment")) {
+    const c = conn.prepare(
+      "SELECT comments_json FROM post_comment WHERE post_id = ? ORDER BY captured_at DESC LIMIT 1",
+    ).get(id);
+    const comments = parseJson(c?.comments_json);
+    if (Array.isArray(comments) && comments.length) {
+      out.comments = comments.map(({ text, likes, at }) => ({ text, likes, at }));
+    }
+  }
+  if (row.workId) {
+    const siblings = conn.prepare(
+      `SELECT p.id, a.platform, p.title, p.url, p.publish_id AS publishId, pub.published_at AS sentAt, a.id AS accountId,
+              (SELECT metrics_json FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS metrics_json
+         FROM post p JOIN publish pub ON pub.id = p.publish_id JOIN account a ON a.id = p.account_id
+        WHERE pub.work_id = ? AND COALESCE(pub.cut_id, '') = COALESCE(?, '') AND p.id != ? AND a.id != ?`,
+    ).all(row.workId, row.cutId, id, row.accountId);
+    if (siblings.length) {
+      const baselines = new Map(withBaselines(siblings.map((r) => ({ publishId: r.publishId, accountId: r.accountId, publishedAt: r.sentAt })))
+        .map((r) => [r.publishId, r.baseline]));
+      out.samePeriod = siblings.map((r) => {
+        const metrics = parseJson(r.metrics_json);
+        const multiple = baselines.get(r.publishId)?.multiple;
+        return {
+          id: r.id, platform: r.platform, title: r.title, url: r.url,
+          ...(metrics && { ratios: postRatios(metrics) }),
+          ...(multiple != null && { multiple }),
+        };
+      });
+    }
+  }
+  if (row.publishId && row.sentAt != null) {
+    const base = withBaselines([{ publishId: row.publishId, accountId: row.accountId, publishedAt: row.sentAt }])[0].baseline;
+    if (base.multiple != null) out.multiple = base.multiple;
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ 列表（Web / CLI 共用）
