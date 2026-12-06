@@ -536,6 +536,14 @@ export function reserveCollectPage(accountId, day, limit) {
   ).run(accountId, day, limit).changes === 1;
 }
 
+const followerRequestKey = (accountId) => `collect.followers_requested:${accountId}`;
+
+export const followerRequestDay = (accountId) => readMeta(followerRequestKey(accountId));
+
+export function recordFollowerRequest(accountId, day) {
+  putMeta(followerRequestKey(accountId), day);
+}
+
 export function setAccountState(accountId, state) {
   const allowed = ["ok", "expiring", "expired", "banned", "manual"];
   if (!allowed.includes(state)) fail(`账号状态只能是 ${allowed.join(" / ")}`);
@@ -1867,8 +1875,11 @@ function listPublishMatches(conn, accountId, platform) {
 }
 
 /** Commit one page. All pages of a round share capturedAt, including any final empty page. */
-export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null } = {}) {
+export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null } = {}) {
   if (!Array.isArray(posts) || !Number.isSafeInteger(capturedAt) || capturedAt < 0) throw coded("invalid_list_page", "作品列表页或采集时间无效");
+  if (followersTotal != null && (!Number.isSafeInteger(followersTotal) || followersTotal < 0)) {
+    throw coded("invalid_followers_total", "适配器返回了无效的账号粉丝总数");
+  }
   const conn = open();
   return inTransaction(() => {
     if (!postStorageReady(conn)) throw coded("post_storage_unavailable", postMigrationWarning(conn) ?? "账号作品表还没有初始化");
@@ -1911,6 +1922,13 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
         snapshots += 1;
       }
     }
+    if (followersTotal != null) {
+      conn.prepare(
+        `INSERT INTO account_follower_snapshot (account_id, day, captured_at, followers_total) VALUES (?, ?, ?, ?)
+           ON CONFLICT (account_id, day) DO UPDATE SET captured_at = excluded.captured_at, followers_total = excluded.followers_total
+           WHERE excluded.captured_at > account_follower_snapshot.captured_at`,
+      ).run(accountId, collectBudgetDay(account.platform, capturedAt), capturedAt, followersTotal);
+    }
     bumpCollection(conn, accountId, capturedAt, true);
     const completeKey = `collect.list_complete:${accountId}`;
     const previous = conn.prepare("SELECT value FROM meta WHERE key = ?").get(completeKey);
@@ -1927,6 +1945,121 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
     }
     return { posts: posts.length, snapshots };
   }, { immediate: true });
+}
+
+const DAILY_METRICS = {
+  fans_delta: ["fans_delta"],
+  play: ["play"],
+  interactions: ["like", "comment", "fav", "share"],
+};
+
+function addDailyValue(values, day, value) {
+  values.set(day, (values.get(day) ?? 0) + value);
+}
+
+function followerDays(conn, accountId, from, through) {
+  const prior = conn.prepare(
+    `SELECT day, followers_total AS value FROM account_follower_snapshot
+      WHERE account_id = ? AND day < ? AND captured_at <= ? ORDER BY day DESC LIMIT 1`,
+  ).get(accountId, from, through);
+  const totals = new Map(conn.prepare(
+    `SELECT day, followers_total AS value FROM account_follower_snapshot
+      WHERE account_id = ? AND day >= ? AND captured_at <= ? ORDER BY day`,
+  ).all(accountId, from, through).map(({ day, value }) => [day, value]));
+  if (!prior && !totals.size) return null;
+  const values = new Map();
+  let previous = prior?.value;
+  let lastDay = prior?.day;
+  for (const [day, value] of totals) {
+    if (previous !== undefined) values.set(day, value - previous);
+    previous = value;
+    lastDay = day;
+  }
+  return { values, observed: totals, lastDay, source: "account_followers" };
+}
+
+function postMetricDays(conn, account, fields, from, through) {
+  const values = new Map();
+  const observed = new Set();
+  let lastDay = null;
+  // Include each post's last observation before the window, even when snapshots were sparse.
+  // Read the fields independently so a partial snapshot cannot replace another metric with zero.
+  if (!postStorageReady(conn) || through == null) return { values, observed, lastDay };
+  const samples = conn.prepare(
+    `SELECT p.id AS postId, s.captured_at AS at, json_extract(s.metrics_json, :path) AS value
+       FROM post p JOIN post_snapshot s ON s.post_id = p.id
+      WHERE p.account_id = :id AND s.captured_at BETWEEN :from AND :through
+        AND json_extract(s.metrics_json, :path) IS NOT NULL
+      UNION ALL
+     SELECT p.id, s.captured_at, json_extract(s.metrics_json, :path)
+       FROM post p JOIN post_snapshot s ON s.id = (
+         SELECT prior.id FROM post_snapshot prior WHERE prior.post_id = p.id AND prior.captured_at < :from
+          AND prior.captured_at <= :through AND json_extract(prior.metrics_json, :path) IS NOT NULL
+          ORDER BY prior.captured_at DESC LIMIT 1
+       ) WHERE p.account_id = :id
+      ORDER BY postId, at`,
+  );
+  for (const field of fields) {
+    const byPost = new Map();
+    for (const { postId, at, value } of samples.iterate({ id: account.id, from, through, path: `$.${field}` })) {
+      const day = collectBudgetDay(account.platform, at);
+      if (!lastDay || day > lastDay) lastDay = day;
+      if (!byPost.has(postId)) byPost.set(postId, new Map());
+      byPost.get(postId).set(day, value);
+    }
+    for (const totals of byPost.values()) {
+      let previous;
+      for (const [day, value] of totals) {
+        observed.add(day);
+        if (previous !== undefined) addDailyValue(values, day, value - previous);
+        previous = value;
+      }
+    }
+  }
+  return { values, observed, lastDay };
+}
+
+function dailyPeriod(days, series, { comparison = false } = {}) {
+  const values = new Map();
+  let total = null;
+  for (const { values: accountValues, observed, source } of series) {
+    const samples = days.filter((day) => observed.has(day));
+    const deltas = days.filter((day) => accountValues.has(day));
+    for (const day of deltas) addDailyValue(values, day, accountValues.get(day));
+    if (comparison && samples.length < 2) continue;
+    if (source === "account_followers") {
+      if (samples.length >= 2) total = (total ?? 0) + observed.get(samples.at(-1)) - observed.get(samples[0]);
+    } else if (deltas.length) {
+      total = deltas.reduce((sum, day) => sum + accountValues.get(day), total ?? 0);
+    }
+  }
+  return { total, points: days.map((day) => ({ day, value: values.get(day) ?? null })) };
+}
+
+export function dailyStats({ groupId = null, accountId = null, days, metric, now }) {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 90) throw coded("invalid_days", "天数必须是 1 到 90 的整数");
+  if (!Object.hasOwn(DAILY_METRICS, metric)) throw coded("invalid_metric", "指标必须是 fans_delta、play 或 interactions");
+  const conn = open();
+  const accounts = listAccounts({ groupId }).filter(({ id }) => accountId == null || accountId === id);
+  const today = new Date(now);
+  const end = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  const start = end - (2 * days - 1) * DAILY_MS;
+  const dates = Array.from({ length: 2 * days }, (_, i) => new Date(start + i * DAILY_MS).toISOString().slice(0, 10));
+  const series = accounts.map((account) => {
+    const { id, platform, state, last_collected_at: lastCollectedAt } = account;
+    const through = UNUSABLE_ACCOUNT_STATES.includes(state) && lastCollectedAt != null ? Math.min(now, lastCollectedAt) : now;
+    const followers = metric === "fans_delta" && followerDays(conn, id, dates[0], through);
+    // Allow for time zone offsets before bucketing by each platform's collection calendar.
+    const data = followers || postMetricDays(conn, account, DAILY_METRICS[metric], start - DAILY_MS, through);
+    return { accountId: id, platform, state, source: metric === "fans_delta" ? "post_fans_delta" : "post_snapshots", ...data };
+  });
+  const previous = dailyPeriod(dates.slice(0, days), series, { comparison: true });
+  return {
+    metric, days,
+    current: dailyPeriod(dates.slice(days), series),
+    previous: { ...previous, ...(previous.total == null && { message: "没有上一段" }) },
+    accounts: series.map(({ accountId, platform, state, source, lastDay }) => ({ accountId, platform, state, source, lastDay })),
+  };
 }
 
 /** "7d" / "24h" / "all" → a cutoff timestamp. Unknown values are rejected rather than ignored. */

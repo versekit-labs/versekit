@@ -11,6 +11,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { open } from "../../core/src/index.mjs";
+import { getAccount } from "../../core/src/store.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
@@ -20,6 +21,7 @@ import { login, loginStatus, clearCredentials } from "./login.mjs";
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
 const ARCHIVES = "https://member.bilibili.com/x/web/archives";
+const RELATION_STATS = "https://api.bilibili.com/x/relation/stat";
 
 /** 平台怪癖写在这里，不进业务逻辑：延时发布必须 ≥4 小时，否则立即发。 */
 const MIN_SCHEDULE_MS = 4.2 * 3600e3;
@@ -72,6 +74,7 @@ function cookiesOf(credentialRef) {
     header: list.map((c) => `${c.name}=${c.value}`).join("; "),
     sessdata: pair("SESSDATA"),
     biliJct: pair("bili_jct"),
+    mid: pair("DedeUserID"),
   };
 }
 
@@ -166,9 +169,9 @@ function archivesRiskError(code) {
   return error;
 }
 
-async function fetchArchivePage(cookies, pn, { status, signal } = {}) {
+async function fetchCollectJson(url, cookies, signal) {
   const timeout = AbortSignal.timeout(30_000);
-  const res = await fetch(`${ARCHIVES}?status=${status}&pn=${pn}&ps=50`, {
+  const res = await fetch(url, {
     headers: { "User-Agent": UA, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
@@ -179,8 +182,22 @@ async function fetchArchivePage(cookies, pn, { status, signal } = {}) {
   }
   const json = await res.json();
   if ([-412, -352].includes(Number(json.code))) throw archivesRiskError(json.code);
-  if (json.code !== 0) throw new Error(`bilibili archives: ${json.code} ${json.message}`);
-  return json.data?.arc_audits ?? [];
+  if (json.code !== 0) throw new Error(`bilibili ${new URL(url).pathname}: ${json.code} ${json.message}`);
+  return json.data;
+}
+
+async function fetchArchivePage(cookies, pn, { status, signal } = {}) {
+  const data = await fetchCollectJson(`${ARCHIVES}?status=${status}&pn=${pn}&ps=50`, cookies, signal);
+  return data?.arc_audits ?? [];
+}
+
+async function fetchFollowers(cookies, signal) {
+  const data = await fetchCollectJson(`${RELATION_STATS}?vmid=${cookies.mid}`, cookies, signal);
+  if (data?.mid != null && String(data.mid) !== String(cookies.mid)) {
+    throw new AdapterError("flaky_ui", "B 站返回的粉丝数与当前账号不匹配");
+  }
+  const count = data?.follower;
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 async function fetchArchives(cookies, { pages = 20, budget, externalId } = {}) {
@@ -230,14 +247,24 @@ function postFrom({ Archive: archive, stat }) {
  * 账号的已发布稿件，从第 1 页翻起。`beforePage` 在每次请求前扣账（返回 false 就不请求），
  * `onPage` 让 core 当场保存收到的页；间隔与总账本由 core 管。
  */
-async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, beforePage, onPage, signal } = {}) {
-  const row = open().prepare("SELECT credential_ref FROM account WHERE id = ?").get(accountId);
+async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal } = {}) {
+  const row = getAccount(accountId);
   if (!row) throw new AdapterError("unknown", `没有这个账号：${accountId}`);
   const cookies = cookiesForCollect(row.credential_ref);
   const posts = [];
   let pages = 0;
   let complete = false;
   let stopReason = "budget";
+  const request = async (fn) => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (signal?.aborted) throw new AdapterError("timeout", "B 站作品列表采集已到时限", { cause: err });
+      const failure = archivesFailure(err);
+      if (failure.platformCode) failure.platformCode = "bilibili_risk_control";
+      throw failure;
+    }
+  };
 
   while (pages < pageBudget) {
     if (signal?.aborted || Date.now() >= deadline) {
@@ -245,15 +272,7 @@ async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, 
       break;
     }
     if (beforePage && !(await beforePage())) break;
-    let page;
-    try {
-      page = await fetchArchivePage(cookies, pages + 1, { status: "pubed", signal });
-    } catch (err) {
-      if (signal?.aborted) throw new AdapterError("timeout", "B 站作品列表采集已到时限", { cause: err });
-      const failure = archivesFailure(err);
-      if (failure.platformCode) failure.platformCode = "bilibili_risk_control";
-      throw failure;
-    }
+    const page = await request(() => fetchArchivePage(cookies, pages + 1, { status: "pubed", signal }));
     pages++;
     const found = page.map(postFrom);
     posts.push(...found);
@@ -269,8 +288,15 @@ async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, 
     }
   }
 
+  let followersTotal;
+  if (complete && pages < pageBudget && /^[1-9]\d*$/.test(String(cookies.mid)) && await beforeFollowers?.()) {
+    followersTotal = await request(() => fetchFollowers(cookies, signal));
+  }
   const times = posts.map((p) => p.publishedAt).filter(Number.isFinite);
-  return { posts, pages, complete, oldestSeenAt: times.length ? Math.min(...times) : null, stopReason };
+  return {
+    posts, pages, complete, oldestSeenAt: times.length ? Math.min(...times) : null, stopReason,
+    ...(followersTotal !== undefined && { followersTotal }),
+  };
 }
 
 // ------------------------------------------------------------------ 单条指标

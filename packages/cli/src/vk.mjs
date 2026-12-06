@@ -47,6 +47,7 @@ VALUE_FLAGS.add("--when");
 VALUE_FLAGS.add("--followup-kind");
 VALUE_FLAGS.add("--account");
 VALUE_FLAGS.add("--days");
+VALUE_FLAGS.add("--metric");
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -2388,8 +2389,8 @@ async function cmdChannel() {
 
 async function cmdStats() {
   const sub = pos[1];
-  if (sub === "feedback") {
-    const command = findCommand("stats.feedback");
+  if (sub === "feedback" || sub === "daily") {
+    const command = findCommand(`stats.${sub}`);
     if (pos.length > 2) throw new Error(command.cli.usage);
     const args = {};
     for (const [name, type] of Object.entries(command.args)) {
@@ -2399,10 +2400,16 @@ async function cmdStats() {
       else if (val(flag) === undefined) throw new Error(command.cli.usage);
       else args[name] = type === "number?" ? Number(val(flag)) : val(flag);
     }
-    const data = await send("stats.feedback", args);
-    // 默认给短表，--json 才给完整记录。
-    if (has("--json")) process.stdout.write(JSON.stringify(data, null, 2) + "\n");
-    else console.log(formatFeedback(data).join("\n"));
+    const data = await send(command.name, args);
+    if (sub === "feedback") {
+      // 默认给短表，--json 才给完整记录。
+      if (has("--json")) process.stdout.write(JSON.stringify(data, null, 2) + "\n");
+      else console.log(formatFeedback(data).join("\n"));
+    } else if (human) {
+      console.log(`${data.group?.name ?? "全部账号"} · ${data.metric} · 最近 ${data.days} 天`);
+      console.log(`合计 ${data.current.total ?? "暂无数据"} · ${data.previous.message ?? `上一段 ${data.previous.total}`}`);
+      for (const { day, value } of data.current.points) console.log(`${day}  ${value ?? "—"}`);
+    } else out(data);
     return data;
   }
   if (sub === "posts") {
@@ -2430,7 +2437,7 @@ async function cmdStats() {
     } else out(data);
     return data;
   }
-  if (sub !== "works") throw new Error("用法：hifabu stats works|series|posts|feedback …");
+  if (sub !== "works") throw new Error("用法：hifabu stats works|series|posts|daily|feedback …");
   const data = await send("stats.works", {
     range: val("--range") ?? "all",
     ...(val("--publish") ? { publishId: val("--publish") } : {}),
@@ -2561,6 +2568,7 @@ function usage() {
       `  ${findCommand("collect.status").cli.usage}`,
       "  hifabu stats works [--range 7d] [--group <组>] | series <publishId>",
       `  ${findCommand("stats.posts").cli.usage}`,
+      `  ${findCommand("stats.daily").cli.usage}`,
       `  ${findCommand("stats.feedback").cli.usage}`,
       "  hifabu publish list [--state failed] [--platform tiktok]",
       "  hifabu schedule list [--group <g>] [--from <日期>] [--to <日期>] | move <workId> --at <时间> [--force] | cancel <workId>",

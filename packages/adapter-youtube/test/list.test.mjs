@@ -75,6 +75,20 @@ test("ACC-data-03 YouTube 深翻：uploads 播放列表逐页取详情，翻到 
   assert.equal(store.recordListPage("a1", result.posts, { capturedAt: Date.now(), complete: true, oldestSeenAt: result.oldestSeenAt, stopReason: "since" }).snapshots, 6);
 });
 
+test("ACC-bi-01 YouTube 在同一个频道请求取订阅数，隐藏或缺失时省略", async (t) => {
+  const channel = library.channels.items[0];
+  t.after(() => delete channel.statistics);
+  channel.statistics = { subscriberCount: "0", hiddenSubscriberCount: false };
+  assert.equal((await deep()).followersTotal, 0);
+  assert.deepEqual(paths(), ["channels", "playlistItems", "videos", "playlistItems", "videos"]);
+  assert.equal(mock.state.requests[0].query.part, "contentDetails,statistics");
+
+  for (const statistics of [{ subscriberCount: "100", hiddenSubscriberCount: true }, {}, { subscriberCount: "" }]) {
+    channel.statistics = statistics;
+    assert.equal(Object.hasOwn(await deep(), "followersTotal"), false);
+  }
+});
+
 test("ACC-data-03 YouTube 日常：播放列表只拉第 1 页，其余已知作品按 id 每 50 个批量取", async () => {
   seed(["vidNew00002", "vidMid00003", ...Array.from({ length: 50 }, (_, i) => `vidGone${i}`)]);
   // 第 1 页没翻到 7 天前（fixture 里只有一条更早）：批量照取，这一轮不算完整。
@@ -126,7 +140,10 @@ test("ACC-data-03 YouTube list：没有授权抛 auth", async () => {
   await assert.rejects(deep(), (err) => err.code === "auth");
 });
 
-test("ACC-data-03 YouTube list 经 core 排程：逐页扣账、当场入库", async () => {
+test("ACC-data-03 YouTube list 经 core 排程：逐页扣账、当场入库", async (t) => {
+  const channel = library.channels.items[0];
+  t.after(() => delete channel.statistics);
+  channel.statistics = { subscriberCount: "42" };
   db().exec("DELETE FROM run; DELETE FROM collect_budget;");
   core.enqueue({ kind: "list", targetType: "collect_manual", targetId: "list_manual:a1", lane: "a1", runAfter: Date.now() });
   const handlers = createCoreHandlers({ adapters: [validateAdapter(adapter)], collectClock: { wait: async () => {} } });
@@ -134,4 +151,5 @@ test("ACC-data-03 YouTube list 经 core 排程：逐页扣账、当场入库", a
   assert.equal(db().prepare("SELECT state FROM run").get().state, "done");
   assert.equal(db().prepare("SELECT COUNT(*) n FROM post").get().n, 6);
   assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 2);
+  assert.equal(db().prepare("SELECT followers_total FROM account_follower_snapshot WHERE account_id='a1'").get().followers_total, 42);
 });

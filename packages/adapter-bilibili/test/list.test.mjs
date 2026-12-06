@@ -115,11 +115,11 @@ test("ACC-data-03 B 站 list 经 core 排程：逐页扣账、当场入库", asy
   assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 2);
 });
 
-async function runList(accountId) {
+async function runList(accountId, now = Date.now) {
   db().exec("DELETE FROM run; DELETE FROM collect_budget;");
-  core.enqueue({ kind: "list", targetType: "collect_manual", targetId: `list_manual:${accountId}`, lane: accountId, runAfter: Date.now() });
-  const handlers = createCoreHandlers({ adapters: [validateAdapter(adapter)], collectClock: { wait: async () => {} } });
-  assert.equal(await createRunner({ handlers, heldLanes: () => [] }).tick(), 1);
+  core.enqueue({ kind: "list", targetType: "collect_manual", targetId: `list_manual:${accountId}`, lane: accountId, runAfter: now() });
+  const handlers = createCoreHandlers({ adapters: [validateAdapter(adapter)], collectClock: { now, wait: async () => {} } });
+  assert.equal(await createRunner({ handlers, now, heldLanes: () => [] }).tick(), 1);
 }
 
 test("ACC-data-03 B 站 list 经 core 排程：风控暂停账号三天，任务不重试", async (t) => {
@@ -130,3 +130,53 @@ test("ACC-data-03 B 站 list 经 core 排程：风控暂停账号三天，任务
   assert.equal(db().prepare("SELECT state FROM run").get().state, "failed");
   assert.ok(db().prepare("SELECT paused_until FROM account").get().paused_until >= started + 3 * 864e5);
 });
+
+function withAccountMid(t) {
+  const previous = readFileSync(credential);
+  t.after(() => writeFileSync(credential, previous));
+  writeFileSync(credential, JSON.stringify({ cookies: [{ name: "SESSDATA", value: "x" }, { name: "DedeUserID", value: "123" }] }));
+  db().exec("DELETE FROM meta WHERE key = 'collect.followers_requested:a1'");
+}
+
+test("ACC-bi-01 B 站先扣账，每个账号每天最多取一次粉丝总数", async (t) => {
+  withAccountMid(t);
+  let at = Date.UTC(2026, 11, 5, 8);
+  t.mock.timers.enable({ apis: ["Date"], now: at });
+  const now = () => at;
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const request = new URL(url);
+    if (request.pathname === "/x/web/archives") return Response.json(fixture);
+    assert.equal(request.pathname, "/x/relation/stat");
+    assert.equal(request.searchParams.get("vmid"), "123");
+    assert.equal(store.getCollectBudget("a1", store.collectBudgetDay("bilibili", at)).pages, 2);
+    return Response.json({ code: 0, data: { mid: 123, follower: requests++ === 0 ? 42 : 0 } });
+  });
+  const budgeted = await adapter.list({ accountId: "a1", since: 0, pageBudget: 1, beforeFollowers: () => assert.fail("没额度不能取粉丝") });
+  assert.equal(Object.hasOwn(budgeted, "followersTotal"), false);
+  await runList("a1", now);
+  await runList("a1", now);
+  assert.equal(requests, 1);
+  assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 1);
+  at += DAY;
+  t.mock.timers.setTime(at);
+  await runList("a1", now);
+  assert.equal(requests, 2);
+  assert.deepEqual(db().prepare("SELECT followers_total FROM account_follower_snapshot ORDER BY day").all().map((row) => row.followers_total), [42, 0]);
+});
+
+for (const code of [-412, -352]) {
+  test(`ACC-bi-01 B 站粉丝接口风控 ${code} 走列表暂停，保留已取作品`, async (t) => {
+    withAccountMid(t);
+    t.mock.method(globalThis, "fetch", async (url) => new URL(url).pathname === "/x/relation/stat"
+      ? Response.json({ code })
+      : Response.json(fixture));
+    const started = Date.now();
+    await runList("a1");
+    assert.equal(db().prepare("SELECT state FROM run").get().state, "failed");
+    assert.ok(store.getAccount("a1").paused_until >= started + 3 * DAY);
+    assert.equal(db().prepare("SELECT COUNT(*) AS total FROM post").get().total, 2);
+    assert.equal(db().prepare("SELECT COUNT(*) AS total FROM account_follower_snapshot").get().total, 0);
+    assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 2);
+  });
+}

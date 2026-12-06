@@ -653,6 +653,7 @@ async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, 
   const posts = [];
   let pages = 0;
   let stopReason = null;
+  let followersTotal;
 
   const assertQuota = () => {
     const until = quota.pausedUntil(clientId);
@@ -688,7 +689,7 @@ async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, 
     const found = await fetchPosts();
     pages++;
     posts.push(...found);
-    onPage?.(found);
+    onPage?.(found, pages === 1 && followersTotal !== undefined ? { followersTotal } : undefined);
     return true;
   };
 
@@ -701,9 +702,14 @@ async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, 
   do {
     const more = await turn(async () => {
       if (!uploads) {
-        const channel = await request("/channels", { part: "contentDetails", mine: "true" });
-        uploads = channel.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+        const data = await request("/channels", { part: "contentDetails,statistics", mine: "true" });
+        const channel = data.items?.[0];
+        uploads = channel?.contentDetails?.relatedPlaylists?.uploads;
         if (!uploads) throw new AdapterError("platform_reject", "这个 Google 账号下读不到 YouTube 频道的上传列表：到 YouTube 确认频道还在");
+        const { subscriberCount, hiddenSubscriberCount } = channel.statistics ?? {};
+        if (!hiddenSubscriberCount && /^\d+$/.test(String(subscriberCount)) && Number.isSafeInteger(Number(subscriberCount))) {
+          followersTotal = Number(subscriberCount);
+        }
       }
       const data = await request("/playlistItems", { part: "contentDetails", playlistId: uploads, maxResults: String(LIST_PAGE_SIZE), ...(pageToken ? { pageToken } : {}) });
       pageToken = data.nextPageToken ?? null;
@@ -724,7 +730,11 @@ async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, 
   const complete = covered && !stopReason;
   const times = posts.map((p) => p.publishedAt).filter(Number.isFinite);
   // 日常第 1 页没翻到 since（一周内上传超过一页）：这一轮不算完整。
-  return { posts, pages, complete, oldestSeenAt: times.length ? Math.min(...times) : null, stopReason: stopReason ?? (complete ? "since" : "budget") };
+  return {
+    posts, pages, complete, oldestSeenAt: times.length ? Math.min(...times) : null,
+    stopReason: stopReason ?? (complete ? "since" : "budget"),
+    ...(followersTotal !== undefined && { followersTotal }),
+  };
 }
 
 // ------------------------------------------------------------------ 导出

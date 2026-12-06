@@ -974,6 +974,16 @@ export const COMMANDS = [
     audit: "never",
   },
   {
+    name: "stats.daily",
+    summary: "看账号组每日新增及上一段对比",
+    remote: true,
+    args: { group: "string?", account: "string?", days: "number?", metric: "string?" },
+    http: { method: "GET", path: "/api/stats/daily" },
+    cli: { usage: "hifabu stats daily [--group <组>] [--account <id>] [--days <1–90>] [--metric fans_delta|play|interactions]" },
+    card: { label: "看每日数据", style: "default", confirm: false },
+    audit: "never",
+  },
+  {
     name: "stats.posts",
     summary: "看账号组最近 N 天的作品，包括从平台直接发布的作品",
     remote: false,
