@@ -156,6 +156,21 @@
   const workHref = (r) => `/work?id=${encodeURIComponent(r.workId)}${r.cutId ? "&cut=" + encodeURIComponent(r.cutId) : ""}`;
   const httpUrl = (u) => (/^https?:\/\//i.test(u ?? "") ? u : null);
 
+  function postCover(workId, coverUrl, w, h) {
+    const versionId = state.covers.get(workId);
+    const url = httpUrl(coverUrl);
+    const image = !versionId && url
+      ? `<img class="cv" src="${esc(url)}" width="${w}" height="${h}" alt="" data-post-cover>`
+      : cover(versionId, w, h);
+    return image.replace("<img ", '<img referrerpolicy="no-referrer" loading="lazy" ');
+  }
+  // 图片的 error 不冒泡，捕获后换成与作品封面共用的占位。
+  main.addEventListener("error", ({ target }) => {
+    if (target.matches?.("img[data-post-cover]")) {
+      target.outerHTML = postCover(null, null, target.width, target.height);
+    }
+  }, true);
+
   // ---------------------------------------------------------------- 读数据
   async function load() {
     const [data, posts, collect] = await Promise.all([VK.stats(), VK.statsPosts(), VK.collectStatus()]);
@@ -410,7 +425,7 @@
   };
   // 点一行打开这一条的抽屉（ACC-bi-05）；去平台、打开作品的链接都在抽屉里。
   const titleCell = (e) => {
-    const body = `${cover(e.r ? state.covers.get(e.r.workId) : null, 48, 36)}<span><b>${esc(e.title || "（没有标题）")}</b>` +
+    const body = `${postCover(e.r?.workId, e.post?.coverUrl, 48, 36)}<span><b>${esc(e.title || "（没有标题）")}</b>` +
       `<span class="sub">${pfBadge(e.platform)} ${esc(pfName(e.platform))} · ${shortDay(localDay(e.at))}${e.goneAt ? ' · <span class="d-gone">平台上已找不到</span>' : ""}${e.fromHifabu ? "" : '<span class="d-tag">不是从 Hifabu 发的</span>'}</span></span>`;
     return `<button type="button" class="wcell" data-row="${esc(e.id)}" aria-haspopup="dialog" aria-expanded="${view.post === e.id}">${body}</button>`;
   };
@@ -456,7 +471,8 @@
         const value = valueOf(best, "x") == null ? '<span class="na">—</span>' : showValue(best, "x");
         return `<td class="n" title="${esc(tip)}">${value} <span class="d-period-count">共 ${here.length} 条</span></td>`;
       }).join("");
-      return `<tr><td><a class="wcell" href="${workHref(cuts.size > 1 ? { workId: g.r.workId } : g.r)}">${cover(state.covers.get(g.r.workId), 48, 36)}<span><b>${esc(g.r.title)}</b><span class="sub">${sub ? esc(sub) + " · " : ""}${shortDay(localDay(first))}</span></span></a></td>` +
+      const coverUrl = g.list.find((e) => httpUrl(e.post?.coverUrl))?.post.coverUrl;
+      return `<tr><td><a class="wcell" href="${workHref(cuts.size > 1 ? { workId: g.r.workId } : g.r)}">${postCover(g.r.workId, coverUrl, 48, 36)}<span><b>${esc(g.r.title)}</b><span class="sub">${sub ? esc(sub) + " · " : ""}${shortDay(localDay(first))}</span></span></a></td>` +
         `<td class="n srt">${g.play == null ? '<span class="na" title="还没采到数据">—</span>' : fmt(g.play)}</td><td class="n">${g.fans == null ? '<span class="na" title="这个平台不提供">—</span>' : fmt(g.fans)}</td>${cells}</tr>`;
     };
     return `<div class="tblwrap d-tbl"><table><thead><tr><th>期 · ${all.length} 期</th><th class="n">播放合计</th><th class="n">涨粉合计</th>${pfs.map((k) => `<th class="n">${pfBadge(k)} ${esc(pfName(k))}</th>`).join("")}</tr></thead><tbody>${shown.map(tr).join("")}</tbody></table></div>` +
@@ -535,9 +551,8 @@
     const title = d?.title || e?.title || "";
     const fromHifabu = d ? d.fromHifabu : e?.fromHifabu;
     const url = httpUrl(d?.url ?? e?.post?.url);
-    const coverId = e?.r ? state.covers.get(e.r.workId) : null;
     const head = `<button type="button" class="d-x" data-close>关上 ✕</button>` +
-      `<div class="d-dh">${cover(coverId, 96, 72)}<div><h2 id="d-title">${esc(title || "（没有标题）")}</h2>` +
+      `<div class="d-dh">${postCover(e?.r?.workId, d?.coverUrl ?? e?.post?.coverUrl, 96, 72)}<div><h2 id="d-title">${esc(title || "（没有标题）")}</h2>` +
       `<span class="sub">${platform ? `${pfBadge(platform)} ${esc(pfName(platform))}` : ""}${at != null ? ` · ${localDay(at)} 发布` : ""}${fromHifabu ? "" : '<span class="d-tag">不是从 Hifabu 发的</span>'}${e?.goneAt ? ' · <span class="d-gone">平台上已找不到</span>' : ""}</span>` +
       `<div class="d-act">${url ? `<a class="link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">去平台看原帖</a>` : ""}${e?.r ? `<a class="link" href="${esc(workHref(e.r))}">打开这个作品</a>` : ""}</div></div></div>`;
     const shell = (inner) => `<aside class="d-drawer${view.anim ? " in" : ""}" role="dialog" aria-labelledby="d-title">${head}${inner}</aside>`;
