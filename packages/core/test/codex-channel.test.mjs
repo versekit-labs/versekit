@@ -1,4 +1,4 @@
-// ACC-harness-codex-01/03/04：model:codex 通道。
+// ACC-harness-route-08：默认通道、返工切换与独立验收。
 // 全部离线：假 codex / 假 claude / 假 orca / 假 agentctl，不联网、不花 token、不碰 ~/.codex 与 ~/.claude。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,7 +16,14 @@ function sandbox({ codex = 'ok' } = {}) {
   const exe = (name, body) => { writeFileSync(join(dir, 'bin', name), `#!/usr/bin/env bash\n${body}\n`); chmodSync(join(dir, 'bin', name), 0o755); };
   // worker-channel 通过相邻路径调用 dsh-model.sh，在同一沙箱提供替身以隔离探测和缓存。
   copyFileSync(join(ROOT, 'bin/worker-channel.sh'), join(dir, 'bin', 'worker-channel.sh'));
-  exe('dsh-model.sh', '[ -n "$FIXTURE_DSH_CHANNEL" ] || exit 1\nprintf "%s\\n" "$FIXTURE_DSH_CHANNEL"');
+  exe('dsh-model.sh', `
+if [[ ",$FIXTURE_DSH_CHANNEL," == *,volc,* ]] && [ -n "$ARKCLI_CODING_PLAN_API_KEY" ]; then
+  echo volc
+elif [[ ",$FIXTURE_DSH_CHANNEL," == *,qwen,* ]] && [ -n "$QWEN_TOKEN_PLAN_CN_API_KEY" ]; then
+  echo qwen
+else
+  exit 1
+fi`);
   // 假 claude：被调用就留痕；codex 通道全程不该调用它。
   exe('claude', `echo "$*" >> "${dir}/claude.calls"; echo '{"is_error":false,"result":"ok"}'`);
   if (codex !== 'missing') {
@@ -33,7 +40,7 @@ const envFor = (dir, extra = {}) => ({
   // 只留系统基本目录 + 沙箱 bin：保证「PATH 里没有 codex」是真的。
   PATH: `${join(dir, 'bin')}:/usr/bin:/bin:/usr/sbin:/sbin:${dirname(process.execPath)}`,
   STATE_DIR: join(dir, 'state'), LOCK_DIR: join(dir, 'locks'),
-  CLAUDE_PROBE: '0', FIXTURE_DSH_CHANNEL: '', ARKCLI_CODING_PLAN_API_KEY: '', QWEN_TOKEN_PLAN_CN_API_KEY: '', ...extra,
+  CLAUDE_PROBE: '0', FIXTURE_DSH_CHANNEL: '', ARKCLI_CODING_PLAN_API_KEY: 'fixture', QWEN_TOKEN_PLAN_CN_API_KEY: 'fixture', ...extra,
 });
 const channel = (dir, args, extra) => spawnSync('bash', [join(dir, 'bin', 'worker-channel.sh'), ...args],
   { encoding: 'utf8', env: envFor(dir, extra) });
@@ -48,54 +55,11 @@ test('codex-01：model:codex → codex|gpt-6.2-sol，不调用 claude、不跑 c
   assert.equal(calls(dir, 'codex.calls').trim(), 'login status'); // 只有登录状态，没有 exec
 });
 
-test('codex-01：CODEX_MODEL 可改；验收不走 codex', () => {
+test('CODEX_MODEL 可改，探测只查登录状态', () => {
   const dir = sandbox();
-  let r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex'], { CODEX_MODEL: 'gpt-x' });
+  const r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex'], { CODEX_MODEL: 'gpt-x' });
   assert.match(r.stdout, /^codex\|gpt-x\|/);
-  r = channel(dir, ['--role', 'engineer', '--labels', 's:ready']);
-  assert.match(r.stdout, /^codex\|gpt-6\.2-sol\|默认先用 Codex/); // 2026-11-24 起默认 Codex
-  assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/);
-  r = channel(dir, ['--role', 'acceptance', '--labels', 'model:codex']);
-  assert.doesNotMatch(r.stdout, /^codex\|/);
-});
-
-test('codex-03：返工 round 1 仍 Codex，round 2 升 Sonnet 且写明原因；Opus 优先', () => {
-  const dir = sandbox();
-  let r = channel(dir, ['--role', 'rework', '--labels', 'model:codex', '--round', '1']);
-  assert.match(r.stdout, /^codex\|gpt-6\.2-sol\|/);
-  r = channel(dir, ['--role', 'rework', '--labels', 'model:codex', '--round', '2']);
-  assert.match(r.stdout, /^claude\|sonnet\|.*Codex 第 2 轮仍未过 → 升 Sonnet/);
-  r = channel(dir, ['--role', 'rework', '--labels', 'model:codex', '--round', '3']);
-  assert.match(r.stdout, /^claude\|sonnet\|/); // 不自动升 Opus
-  r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex,model:opus']);
-  assert.match(r.stdout, /^claude\|opus\|/);
-  assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/);
-});
-
-test('codex-04：没有 codex 命令 → 改派 Sonnet，日志写原因', () => {
-  const dir = sandbox({ codex: 'missing' });
-  const r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex']);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^claude\|sonnet\|.*Codex 不可用（找不到 codex 命令）→ 改派 Sonnet/);
-});
-
-test('codex-04：codex login status 未登录 → 改派 Sonnet；不打印凭据', () => {
-  const dir = sandbox({ codex: 'loggedout' });
-  const r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex']);
-  assert.match(r.stdout, /^claude\|sonnet\|.*Codex 不可用（Codex 未登录）→ 改派 Sonnet/);
   assert.equal(calls(dir, 'codex.calls').trim(), 'login status');
-});
-
-test('codex-04：冷却期内改派 Sonnet，到点自动恢复 Codex', () => {
-  const dir = sandbox();
-  const f = join(dir, 'state', 'codex-exhausted');
-  writeFileSync(f, `${Math.floor(Date.now() / 1000) + 3600}\t2099-01-01 00:00:00 +0800\n`);
-  let r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex']);
-  assert.match(r.stdout, /^claude\|sonnet\|.*Codex 额度用完，到 2099-01-01 00:00:00 \+0800 为止/);
-  assert.equal(calls(dir, 'codex.calls'), ''); // 冷却期内连 login status 都不问
-  writeFileSync(f, `${Math.floor(Date.now() / 1000) - 5}\t过去\n`);
-  r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex']);
-  assert.match(r.stdout, /^codex\|gpt-6\.2-sol\|/);
 });
 
 // ---- cycle.sh：原生启动把 codex 展开成 --agent codex --model <CODEX_MODEL> ----
@@ -181,106 +145,137 @@ function withAgy(dir) {
   chmodSync(join(dir, 'bin', 'agy'), 0o755);
 }
 
-test('route-01：没有 model label / model:codex 默认 Codex；返工 round 1 Codex、round >= 2 Sonnet', () => {
-  const dir = sandbox();
-  for (const labels of ['', 's:ready', 'model:codex']) {
-    const r = channel(dir, ['--role', 'engineer', ...(labels ? ['--labels', labels] : [])]);
-    assert.match(r.stdout, /^codex\|gpt-6\.2-sol\|/, labels);
-  }
-  let r = channel(dir, ['--role', 'rework', '--round', '1']);
-  assert.match(r.stdout, /^codex\|/);
-  r = channel(dir, ['--role', 'rework', '--round', '2']);
-  assert.match(r.stdout, /^claude\|sonnet\|.*Codex 第 2 轮仍未过 → 升 Sonnet/);
-  assert.equal(calls(dir, 'claude.calls'), '');
-  assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/); // 探测不花 token
-});
+function cooldown(dir, agent, seconds = 3600) {
+  writeFileSync(join(dir, 'state', `${agent}-exhausted`),
+    `${Math.floor(Date.now() / 1000) + seconds}\t2099-01-01 00:00:00\n`);
+}
 
-test('route-01：Codex 没装 / 未登录 / 冷却期内，默认单改派 Sonnet 并写明原因', () => {
-  let dir = sandbox({ codex: 'missing' });
-  assert.match(channel(dir, ['--role', 'engineer']).stdout, /^claude\|sonnet\|.*Codex 不可用（找不到 codex 命令）→ 改派 Sonnet/);
-  dir = sandbox({ codex: 'loggedout' });
-  assert.match(channel(dir, ['--role', 'engineer']).stdout, /^claude\|sonnet\|.*Codex 不可用（Codex 未登录）→ 改派 Sonnet/);
-  dir = sandbox();
-  writeFileSync(join(dir, 'state', 'codex-exhausted'), `${Math.floor(Date.now() / 1000) + 3600}\t2099-01-01 00:00:00\n`);
-  assert.match(channel(dir, ['--role', 'rework', '--round', '1']).stdout, /^claude\|sonnet\|.*Codex 额度用完，到 2099-01-01 00:00:00 为止/);
-});
-
-test('route-01：model:sonnet 强制 Sonnet；model:opus 优先；model:deepseek 行为不变；验收仍 DeepSeek', () => {
-  const dir = sandbox();
-  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:sonnet']).stdout, /^claude\|sonnet\|.*model:sonnet/);
-  assert.equal(calls(dir, 'codex.calls'), ''); // 强制 Sonnet 不碰 Codex
-  assert.match(channel(dir, ['--role', 'rework', '--round', '1', '--labels', 'model:sonnet']).stdout, /^claude\|sonnet\|/);
-  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:sonnet,model:opus']).stdout, /^claude\|opus\|/);
-  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:opus,model:codex']).stdout, /^claude\|opus\|/);
-  const dsh = { FIXTURE_DSH_CHANNEL: 'volc' };
-  const ds = channel(dir, ['--role', 'engineer', '--labels', 'model:deepseek'], dsh);
-  assert.match(ds.stdout, /^volc\|deepseek-v4\.1-flash\|/);
-  assert.equal(calls(dir, 'claude.calls'), '');
-  assert.match(channel(dir, ['--role', 'acceptance'], dsh).stdout, /^volc\|deepseek-v4\.1-flash\|/);
-});
-
-test('route-03：model:neon → antigravity|gemini-4-neon-high；NEON_MODEL 可改；round 2 升 Sonnet；不碰 codex、不发请求', () => {
+test('route-08(a)：实现和首轮返工默认先用 Codex，设计单先用 Neon', () => {
   const dir = sandbox();
   withAgy(dir);
-  let r = channel(dir, ['--role', 'engineer', '--labels', 'model:neon']);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout.trim(), /^antigravity\|gemini-4-neon-high\|issue 带 model:neon label → Neon/);
-  assert.match(channel(dir, ['--role', 'rework', '--round', '1', '--labels', 'model:neon']).stdout, /^antigravity\|/);
-  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:neon'], { NEON_MODEL: 'neon-x' }).stdout, /^antigravity\|neon-x\|/);
-  assert.match(channel(dir, ['--role', 'rework', '--round', '2', '--labels', 'model:neon']).stdout, /^claude\|sonnet\|.*Neon 第 2 轮仍未过 → 升 Sonnet/);
-  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:neon,model:opus']).stdout, /^claude\|opus\|/);
-  assert.equal(calls(dir, 'agy.calls'), ''); // 只看 command -v，agy 一次都没被执行
-  assert.equal(calls(dir, 'codex.calls'), '');
-  assert.doesNotMatch(channel(dir, ['--role', 'acceptance', '--labels', 'model:neon']).stdout, /^antigravity\|/);
-});
-
-test('route-03：agy 不在 PATH 里 → 改派 Sonnet，原因写明', () => {
-  const dir = sandbox();
-  const r = channel(dir, ['--role', 'engineer', '--labels', 'model:neon']);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^claude\|sonnet\|.*Neon 不可用（找不到 agy 命令）→ 改派 Sonnet/);
-});
-
-test('route-05 / 07：DeepSeek 不可用时验收改用 Neon；实现方是 Neon 或 agy 没有时改用 Sonnet', () => {
-  const dir = sandbox();
-  withAgy(dir);
-  let r = channel(dir, ['--role', 'acceptance']);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout.trim(), /^antigravity\|gemini-4-neon-high\|DeepSeek 不可用 → 验收改用 Neon/);
-  r = channel(dir, ['--role', 'acceptance', '--labels', 'model:neon']);
-  assert.match(r.stdout.trim(), /^claude\|sonnet\|DeepSeek 不可用，实现方是 Neon → 验收改用 Sonnet/);
-  assert.equal(calls(dir, 'agy.calls'), ''); // 只看 command -v，不执行 agy
-  const bare = sandbox();
-  r = channel(bare, ['--role', 'acceptance']);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout.trim(), /^claude\|sonnet\|.*找不到 agy 命令.*验收改用 Sonnet/);
-});
-
-test('route-07：冷却期内实现、首轮返工及备用验收都改用 Sonnet，到期恢复 Neon', () => {
-  const dir = sandbox();
-  withAgy(dir);
-  const cooldown = join(dir, 'state', 'neon-exhausted');
-  writeFileSync(cooldown, `${Math.floor(Date.now() / 1000) + 3600}\t2099-01-01 00:00:00\n`);
-  const roles = [
-    ['--role', 'acceptance'],
-    ['--role', 'engineer', '--labels', 'model:neon'],
-    ['--role', 'rework', '--round', '1', '--labels', 'model:neon'],
-  ];
-  for (const args of roles) {
-    const r = channel(dir, args);
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /^claude\|sonnet\|.*Neon 额度用完，到 2099-01-01 00:00:00 为止/);
+  for (const args of [['--role', 'engineer'], ['--role', 'rework', '--round', '1']]) {
+    for (const labels of ['', 's:ready', 'model:codex']) {
+      assert.match(channel(dir, [...args, '--labels', labels]).stdout, /^codex\|gpt-6\.2-sol\|/, labels);
+    }
   }
-  const deepseek = channel(dir, ['--role', 'acceptance', '--labels', 'model:neon'], {
-    FIXTURE_DSH_CHANNEL: 'volc',
-  });
-  assert.match(deepseek.stdout, /^volc\|deepseek-v4\.1-flash\|/);
-  writeFileSync(cooldown, `${Math.floor(Date.now() / 1000) - 5}\t过去\n`);
-  for (const args of roles) {
-    const r = channel(dir, args);
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /^antigravity\|gemini-4-neon-high\|/);
-  }
+  const design = ['--labels', 'model:neon'];
+  assert.match(channel(dir, ['--role', 'engineer', ...design]).stdout, /^antigravity\|gemini-4-neon-high\|issue 带 model:neon label/);
+  assert.match(channel(dir, ['--role', 'rework', '--round', '1', ...design]).stdout, /^antigravity\|/);
+  assert.match(channel(dir, ['--role', 'engineer', ...design], { NEON_MODEL: 'neon-x' }).stdout, /^antigravity\|neon-x\|/);
   assert.equal(calls(dir, 'agy.calls'), '');
   assert.equal(calls(dir, 'claude.calls'), '');
+  assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/);
+});
+
+test('route-08(a)：Codex 缺失、未登录或冷却时先试 Neon，再兜底 Sonnet', () => {
+  for (const [codex, reason] of [
+    ['missing', /找不到 codex 命令/], ['loggedout', /Codex 未登录/], ['ok', /Codex 额度用完，到 2099-01-01 00:00:00 为止/],
+  ]) {
+    const dir = sandbox({ codex });
+    withAgy(dir);
+    if (codex === 'ok') cooldown(dir, 'codex');
+    const initial = channel(dir, ['--role', 'engineer']);
+    assert.match(initial.stdout, /^antigravity\|gemini-4-neon-high\|.*改派 Neon/);
+    assert.match(initial.stdout, reason);
+    cooldown(dir, 'neon');
+    const fallback = channel(dir, ['--role', 'rework', '--round', '1']);
+    assert.match(fallback.stdout, /^claude\|sonnet\|.*Neon 额度用完.*改派 Sonnet/);
+    assert.match(fallback.stdout, reason);
+    if (codex === 'loggedout') assert.equal(calls(dir, 'codex.calls').trim(), 'login status\nlogin status');
+    if (codex === 'ok') {
+      assert.equal(calls(dir, 'codex.calls'), '');
+      cooldown(dir, 'codex', -5);
+      assert.match(channel(dir, ['--role', 'engineer']).stdout, /^codex\|/);
+    }
+  }
+});
+
+test('route-08(a)：Neon 缺失或冷却时先试 Codex，再兜底 Sonnet', () => {
+  const dir = sandbox();
+  const design = ['--labels', 'model:neon'];
+  assert.match(channel(dir, ['--role', 'engineer', ...design]).stdout, /^codex\|gpt-6\.2-sol\|.*找不到 agy 命令.*改派 Codex/);
+  withAgy(dir);
+  cooldown(dir, 'neon');
+  const rework = ['--role', 'rework', '--round', '1', ...design];
+  assert.match(channel(dir, rework).stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*改派 Codex/);
+  cooldown(dir, 'codex');
+  assert.match(channel(dir, rework).stdout, /^claude\|sonnet\|.*改派 Sonnet/);
+  cooldown(dir, 'neon', -5);
+  assert.match(channel(dir, rework).stdout, /^antigravity\|/);
+});
+
+test('route-08(b)：返工第 2 轮起按上一轮实际通道双向切换，切换不了才用 Sonnet', () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const rework = (round, previous, labels = '') => channel(dir, ['--role', 'rework', '--round', round,
+    '--previous-agent', previous, '--labels', labels]).stdout;
+  // 实际交活的通道可能与原 label 所选的通道不同。
+  assert.match(rework('2', 'codex', 'model:neon'), /^antigravity\|.*上一轮用 Codex → 换 Neon/);
+  assert.match(rework('3', 'antigravity'), /^codex\|.*上一轮用 Neon → 换 Codex/);
+  assert.match(rework('2', ''), /^antigravity\|/);
+  assert.match(rework('2', '', 'model:neon'), /^codex\|/);
+  cooldown(dir, 'neon');
+  assert.match(rework('2', 'codex'), /^claude\|sonnet\|.*Neon 额度用完.*改派 Sonnet/);
+  cooldown(dir, 'neon', -5);
+  cooldown(dir, 'codex');
+  assert.match(rework('3', 'antigravity'), /^claude\|sonnet\|.*Codex 额度用完.*改派 Sonnet/);
+});
+
+test('route-08(d)：验收 DeepSeek → Neon → Codex → Sonnet，跳过实际交活模型', () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const both = { FIXTURE_DSH_CHANNEL: 'volc,qwen' };
+  const review = (args = [], env) => channel(dir, ['--role', 'acceptance', ...args], env);
+  assert.match(review([], both).stdout, /^volc\|deepseek-v4\.1-flash\|/);
+  assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'volc/deepseek-v4.1-flash'], both).stdout, /^qwen\|deepseek-v4\.1-flash-1017\|/);
+  assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'deepseek-v4.1-flash-1017'], both).stdout, /^volc\|deepseek-v4\.1-flash\|/);
+  assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'deepseek-v4.1-flash'], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^antigravity\|/);
+  assert.match(review().stdout, /^antigravity\|gemini-4-neon-high\|.*验收改用 Neon/);
+  assert.match(review(['--previous-agent', 'antigravity']).stdout, /^codex\|gpt-6\.2-sol\|.*实现方使用 Neon/);
+  assert.match(review(['--labels', 'model:neon', '--previous-agent', 'codex']).stdout, /^antigravity\|/);
+  assert.match(review(['--labels', 'model:neon']).stdout, /^codex\|/);
+  cooldown(dir, 'neon');
+  assert.match(review().stdout, /^codex\|.*Neon 额度用完/);
+  assert.match(review(['--previous-agent', 'codex']).stdout, /^claude\|sonnet\|.*实现方使用 Codex/);
+  cooldown(dir, 'codex');
+  assert.match(review().stdout, /^claude\|sonnet\|.*Codex 额度用完/);
+  const blocked = review(['--previous-agent', 'claude', '--previous-model', 'sonnet']);
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, '');
+  assert.match(blocked.stderr, /Sonnet 与实现方相同，本轮不派验收/);
+  assert.match(review(['--previous-agent', 'claude', '--previous-model', 'opus']).stdout, /^claude\|sonnet\|/);
+  assert.equal(calls(dir, 'agy.calls'), '');
+});
+
+test('route-08(c)：在跑的验收改派也排除实际交活模型', () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const retry = (replacing, previous, model = '') => channel(dir, ['--role', 'acceptance',
+    '--replacing-agent', replacing, '--previous-agent', previous, '--previous-model', model]);
+  assert.match(retry('codex', 'claude', 'sonnet').stdout, /^antigravity\|/);
+  assert.match(retry('antigravity', 'claude', 'sonnet').stdout, /^codex\|/);
+  assert.match(retry('codex', 'antigravity').stdout, /^claude\|sonnet\|.*实现方使用 Neon/);
+  assert.match(retry('antigravity', 'codex').stdout, /^claude\|sonnet\|.*实现方使用 Codex/);
+  cooldown(dir, 'codex');
+  const blocked = retry('antigravity', 'claude', 'sonnet');
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /Codex 额度用完.*Sonnet 与实现方相同，本轮不派验收/);
+});
+
+test('route-08(e)：显式 Sonnet、Opus、DeepSeek 与覆盖参数行为一致', () => {
+  const dir = sandbox();
+  withAgy(dir);
+  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:sonnet']).stdout, /^claude\|sonnet\|.*model:sonnet/);
+  assert.match(channel(dir, ['--role', 'rework', '--round', '2', '--labels', 'model:sonnet']).stdout, /^claude\|sonnet\|/);
+  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:sonnet,model:opus']).stdout, /^claude\|opus\|/);
+  assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:neon,model:opus']).stdout, /^claude\|opus\|/);
+  const dsh = ['--labels', 'model:deepseek'];
+  assert.match(channel(dir, ['--role', 'engineer', ...dsh], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|deepseek-v4\.1-flash\|/);
+  assert.match(channel(dir, ['--role', 'rework', '--round', '1', ...dsh], { FIXTURE_DSH_CHANNEL: 'qwen' }).stdout, /^qwen\|deepseek-v4\.1-flash-1017\|/);
+  assert.match(channel(dir, ['--role', 'rework', '--round', '2', ...dsh]).stdout, /^claude\|sonnet\|.*DeepSeek 第 2 轮/);
+  assert.equal(channel(dir, ['--role', 'engineer', ...dsh]).status, 1);
+  assert.match(channel(dir, ['--role', 'engineer'], { IMPL_MODEL: 'sonnet' }).stdout, /^claude\|sonnet\|.*IMPL_MODEL=sonnet/);
+  assert.match(channel(dir, ['--role', 'engineer'], { IMPL_CHANNEL: 'dsh', FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|.*IMPL_CHANNEL=dsh/);
+  assert.equal(calls(dir, 'codex.calls'), '');
+  assert.equal(calls(dir, 'agy.calls'), '');
 });
