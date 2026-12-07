@@ -216,7 +216,7 @@ async function liveLoginTab(accountId, session) {
   if (!hasLiveBrowser(accountId)) return null;
   try {
     // 复用已有窗口里的登录页；找不到就只在这个实例里新开一个标签，不另起浏览器。
-    return await openAccount({ accountId, headless: true, reuse: "passport.bilibili.com" });
+    return await openAccount({ accountId, headless: true, reuse: "passport.bilibili.com", network: "direct", platformLabel: "B 站" });
   } catch {
     return null;
   }
@@ -245,7 +245,7 @@ export async function login({ accountId, headless = false, openTab = openAccount
 
 async function openLoginTab({ accountId, headless, openTab, session, previous }) {
   await previous?.tab?.close().catch(() => {});
-  const tab = await openTab({ accountId, headless, url: LOGIN_URL, loginWindow: true, clearCookiesFor: "bilibili.com" });
+  const tab = await openTab({ accountId, headless, url: LOGIN_URL, loginWindow: true, clearCookiesFor: "bilibili.com", network: "direct", platformLabel: "B 站" });
   session.tab = tab;
   // 页面加载失败也把窗口留着：人可以在窗口里刷新，登录结果仍然能读到。
   await tab.waitFor("document.readyState === 'complete'", [], { timeout: 20e3, every: 250, what: "B站登录页" }).catch(() => {});

@@ -18,7 +18,7 @@ const ROOT = `document.querySelector('wujie-app')?.shadowRoot`;
 /** 页面在哪：login（二维码页）/ home（已登录首页）/ ''（还没渲染）。 */
 export const LOGIN_PROBE = `location.pathname.includes('login') ? 'login' : (${ROOT}?.querySelector('body')?.innerText.includes('视频号ID') ? 'home' : '')`;
 
-/** 打开只读页面判断登录态。拿不准（超时、网络）抛 flaky_ui，不冒充过期也不冒充正常。 */
+/** 打开只读页面判断登录态。导航失败保留网络错误，无法识别页面时抛 flaky_ui。 */
 export async function probeLogin(tab) {
   await tab.goto(HOME, { waitUntil: "domcontentloaded" });
   let where;
@@ -77,7 +77,10 @@ export async function readQr(tab) {
 }
 
 /** 开始（或换一个）扫码：旧会话先收掉。二维码由发布机取回，登录数据只留在它的浏览器资料里。 */
-const defaultTabFor = async (accountId) => ({ ownsBrowser: !hasLiveBrowser(accountId), tab: await openAccount({ accountId, headless: true }) });
+const defaultTabFor = async (accountId) => ({
+  ownsBrowser: !hasLiveBrowser(accountId),
+  tab: await openAccount({ accountId, headless: true, network: "direct", platformLabel: "视频号" }),
+});
 
 export async function startQrLogin({ accountId, tabFor = defaultTabFor }) {
   if (typeof accountId !== "string" || !accountId.trim()) throw new AdapterError("unknown", "取二维码需要 accountId");
@@ -92,6 +95,7 @@ export async function startQrLogin({ accountId, tabFor = defaultTabFor }) {
     await tab.waitFor(`!!document.querySelector('img, canvas, iframe') || !location.pathname.includes('login')`, [], { timeout: 30e3, every: 300, what: "视频号助手登录页" });
   } catch (err) {
     if (tab) await endSession(accountId, { tab, ownsBrowser });
+    if (err instanceof AdapterError) throw err;
     throw new AdapterError("flaky_ui", `打不开视频号助手登录页：${err.message}`);
   }
   const session = { tab, ownsBrowser, startedAt: Date.now(), qr: null };

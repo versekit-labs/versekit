@@ -28,6 +28,7 @@ import { probeLogin, startQrLogin, qrLoginStatus, EXPIRED_DETAIL } from "./login
 export { planDraft, checkShortTitle, checkDescription, shipinhaoParams } from "./copy.mjs";
 
 const text = (v) => (v == null ? "" : String(v).trim());
+const openCreatorTab = (options) => openAccount({ ...options, network: "direct", platformLabel: "视频号" });
 
 /** 每张封面卡片优先用对应比例的图，否则用通用封面。 */
 function coversOf(plan) {
@@ -92,7 +93,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (!tab) {
-      tab = await openAccount({ accountId });
+      tab = await openCreatorTab({ accountId });
       await tab.goto(CREATE);
     }
     const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, { step, dryRun: dryRun === "form", signal, ...fillOptions });
@@ -136,7 +137,7 @@ async function check(ctx = {}) {
   // 人正开着登录窗口时，既不能关它，也不能把它的页面跳走。
   const reusedVisible = !tab && hasLiveBrowser(accountId);
   try {
-    tab ??= await openAccount({ accountId, headless: true });
+    tab ??= await openCreatorTab({ accountId, headless: true });
     const state = await probeLogin(tab);
     if (state === "ok") {
       if (reusedVisible) closeLoginWindow(accountId, { cookieUrl: "https://channels.weixin.qq.com" }).catch(() => {});
@@ -175,7 +176,7 @@ export default {
   check,
   preflight,
   publish,
-  sample: createBrowserSample({ platform: "shipinhao", label: "视频号", loginDetail: EXPIRED_DETAIL }),
+  sample: createBrowserSample({ platform: "shipinhao", label: "视频号", loginDetail: EXPIRED_DETAIL }, { open: openCreatorTab }),
   /** 网页扫码（ACC-v3-login-01 的做法）：vk 的 account.login.qr / login.status 委托到这两个。 */
   loginQr: startQrLogin,
   loginStatus: qrLoginStatus,

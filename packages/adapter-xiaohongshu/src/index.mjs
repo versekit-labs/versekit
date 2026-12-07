@@ -32,6 +32,7 @@ const LOGIN_DETAIL = "小红书未登录：在账号自己的 Chrome 里打开�
 const MAX_TITLE = 20;
 const MAX_BODY = 1000;
 const MAX_TAGS = 10;
+const openCreatorTab = (options, open = openAccount) => open({ ...options, network: "direct", platformLabel: "小红书" });
 
 // 标题、正文、话题由 core 按平台稿解析后传入（ACC-v2-copy-03），这里不再 JOIN work 表。
 function load(publishId, copy = resolvePublishCopy(publishId)) {
@@ -369,7 +370,7 @@ async function verifyInNoteManager(tab, title, sinceMs, { strict = false } = {})
 }
 
 async function verifyPublish({ accountId, copy, sinceMs }) {
-  const tab = await openAccount({ accountId });
+  const tab = await openCreatorTab({ accountId });
   try {
     const id = await verifyInNoteManager(tab, text(copy.title), sinceMs, { strict: true });
     return id ? { id, url: `https://www.xiaohongshu.com/explore/${id}` } : null;
@@ -510,7 +511,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
 
     step("打开创作服务平台");
-    tab = injectedTab ?? await openAccount({ accountId });
+    tab = injectedTab ?? await openCreatorTab({ accountId });
     await openPublishForm(tab);
 
     if (imagePlan) {
@@ -852,7 +853,7 @@ export function createXiaohongshuList(driver) {
     loginDetail: LOGIN_DETAIL,
     maxPages: 10,
     riskStatuses: [412, 429, 461, 471],
-  }, driver);
+  }, { ...driver, open: (options) => openCreatorTab(options, driver?.open) });
   return (options = {}) => {
     if (!options.detail) return list(options);
     const links = new Map();
@@ -877,7 +878,7 @@ async function collect({ publishId } = {}) {
     const row = load(publishId);
     accountId = row.account_id;
     const title = text(row.work_title);
-    tab = await openAccount({ accountId });
+    tab = await openCreatorTab({ accountId });
     await tab.goto(DATA);
     await tab.waitFor(`typeof window._webmsxyw === "function"`, [], { timeout: 60e3, every: 500, what: "小红书数据看板（是否已登录？）" });
 
@@ -944,8 +945,8 @@ async function check(ctx = {}) {
   // 用户可能正开着登录窗口：这时候既不能关它，也不能把它的页面跳走。
   const reusedVisible = hasLiveBrowser(accountId);
   try {
-    tab = await openAccount({ accountId, headless: true });
-    // 有活窗口时 openAccount 会**新开一个空白标签**（不碰用户正在登录的那一页），
+    tab = await openCreatorTab({ accountId, headless: true });
+    // 有活窗口时会新开一个空白标签，不碰用户正在登录的那一页，
     // 所以这里导航的是我们自己这个标签；cookie 跟着 profile 走，结论同样有效。
     await tab.goto(CHECK_URL, { waitUntil: "domcontentloaded" });
 

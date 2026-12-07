@@ -11,6 +11,8 @@ const port = Number(arg("remote-debugging-port"));
 const pages = JSON.parse(process.env.FAKE_CHROME_PAGES ?? '["about:blank"]');
 const pageError = process.env.FAKE_CHROME_PAGE_ERROR;
 const cdpLog = process.env.FAKE_CHROME_CDP_LOG;
+const argsLog = process.env.FAKE_CHROME_ARGS_LOG;
+if (argsLog) appendFileSync(argsLog, `${JSON.stringify(process.argv.slice(2))}\n`);
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url.startsWith("/json/version")) return res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/x` }));
@@ -38,7 +40,13 @@ server.on("upgrade", (req, socket) => {
     const failNav = msg.method === "Page.navigate" && String(msg.params?.url).includes(".invalid");
     let result = {};
     if (browser && msg.method === "Target.createTarget") result = { targetId: "background-tab" };
-    if (failNav) result = { errorText: "net::ERR_NAME_NOT_RESOLVED" };
+    if (msg.method === "Page.navigate") {
+      const errorText = process.env.FAKE_CHROME_NAV_ERROR
+        ?? new URL(msg.params.url).searchParams.get("navError")
+        ?? (failNav ? "net::ERR_NAME_NOT_RESOLVED" : undefined);
+      if (errorText) result = { errorText };
+    }
+    if (msg.method === "Storage.getCookies") result = { cookies: [] };
     if (msg.method === "Page.getFrameTree") {
       result = { frameTree: { frame: pageError ? { url: "chrome-error://chromewebdata/", unreachableUrl: pages[0] } : { url: pages[0] } } };
     }

@@ -18,6 +18,7 @@ import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary } from "../../core/src/components.mjs";
 import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
+import { openAccount } from "../../driver-browser/src/index.mjs";
 import { login, loginStatus, clearCredentials } from "./login.mjs";
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
@@ -201,7 +202,7 @@ function latestArchiveDataLink() {
   return null;
 }
 
-export function createBilibiliSample(options) {
+export function createBilibiliSample({ open = openAccount, ...options } = {}) {
   return createBrowserSample({
     platform: "bilibili",
     label: "B 站",
@@ -213,7 +214,7 @@ export function createBilibiliSample(options) {
       if ([-412, -352].includes(code)) throw archivesRiskError(code);
       if (code === -101) throw new AdapterError("auth", "B 站登录过期，请重新扫码");
     },
-  }, options);
+  }, { ...options, open: (opts) => open({ ...opts, network: "direct", platformLabel: "B 站" }) });
 }
 
 async function fetchArchivePage(cookies, pn, { status, signal } = {}) {

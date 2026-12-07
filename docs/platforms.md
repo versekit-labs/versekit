@@ -50,6 +50,8 @@
 
 ## 2. 逐平台
 
+抖音、小红书、B 站和视频号的账号 Chrome 默认直连，排障时可设置 `HIFABU_DOMESTIC_PROXY=system` 恢复使用系统代理。
+
 ### YouTube — 🟢 官方 API（`packages/adapter-youtube`，platform = `youtube`）
 
 移植自视频工厂 `trustbridge@1f9c92f videos/factory/publishers/youtube.mjs`；工厂里为某个频道写死的东西（播放列表名与简介、类目 28、只发英文版、AI 合成声明、话题过滤与 `#Shorts`、目录约定、`~/.config/assurelane` 凭证）全部剥掉，改成平台稿参数或 core 传入的文案与素材。

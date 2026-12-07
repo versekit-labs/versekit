@@ -59,6 +59,7 @@ const clickRecorded = () => unconfirmed("这条之前已经点过发布，结果
  * 默认导出的适配器用真实 driver-browser。流程只有这一份，测试跑的就是生产代码。
  */
 export function createAdapter({ driver = realDriver, sleep = driver.sleep, now = Date.now, env = process.env } = {}) {
+  const open = (options) => driver.openAccount({ ...options, network: "direct", platformLabel: "抖音" });
   // ---------------------------------------------------------------- 取证与错误
 
   async function capture(tab, accountId, tag) {
@@ -346,7 +347,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   }
 
   async function verifyPublish({ accountId, copy, sinceMs }) {
-    const tab = await driver.openAccount({ accountId });
+    const tab = await open({ accountId });
     try {
       return await readPublishedWork(ctxOf(tab, accountId), planDraft(copy).title, sinceMs ?? Number.MAX_SAFE_INTEGER);
     } catch (error) {
@@ -476,7 +477,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         // 真实站点上 dry-run 只出计划：打开发布页上传视频就已经是对平台的动作了。
         // 本机模拟页（回环地址 / file://）上才真的走一遍，停在「发布」前并截图。
         if (!page.isLocalBase(base) || !accountId) return plain;
-        tab = await driver.openAccount({ accountId });
+        tab = await open({ accountId });
         signal?.addEventListener("abort", closeOnAbort, { once: true });
         const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, dryRun });
         return { ...plain, rehearsed: true, steps: out.steps, ...(notes.length ? { notes } : {}), ...(out.evidence ? { evidence: out.evidence } : {}) };
@@ -484,7 +485,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
       if (!publishId || !accountId) throw new AdapterError("unknown", "publish 需要 publishId");
 
-      tab = await driver.openAccount({ accountId });
+      tab = await open({ accountId });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
       const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, publishId, dryRun });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
@@ -511,7 +512,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     if (typeof accountId !== "string" || !accountId.trim()) throw new AdapterError("unknown", "check 需要 accountId");
     let tab = null;
     try {
-      tab = await driver.openAccount({ accountId });
+      tab = await open({ accountId });
       await uiStep("打开抖音创作者中心", () => tab.goto(page.urls(page.baseUrl(env)).home));
       let state = "";
       try {
@@ -583,7 +584,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       loginDetail: LOGIN_DETAIL,
       loginNotice: "手机号登录|扫码登录|scan to log in",
       riskError: () => riskError("需要验证", "作品管理页"),
-    }, { open: driver.openAccount }),
+    }, { open }),
   };
 }
 

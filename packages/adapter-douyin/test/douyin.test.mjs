@@ -33,6 +33,7 @@ const { applyApproval, signApproval } = await import("../../core/src/approval.mj
 const { planRules, describeRules } = await import("../../core/src/schedule-rules.mjs");
 const { createSim } = await import("./sim-page.mjs");
 const { startFixtureServer } = await import("../fixtures/serve.mjs");
+const { createTikTokList } = await import("../../adapter-tiktok/src/index.mjs");
 const browser = await import("../../driver-browser/src/index.mjs");
 const skipNoChrome = browser.browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
 
@@ -297,6 +298,53 @@ test("ACC-douyin-pub-02 点完没出现在作品列表，或未收到成功结�
     await rejects(adapter.publish(input()), "result_unconfirmed");
     assert.equal(sim.site.log.filter((line) => line === "upload video").length, 1);
   }
+});
+
+test("ACC-net-02：抖音发布前断网会重试，体检失败不改账号状态，已点发布则等待核对", async () => {
+  const { acc, pub, sim, input } = setup();
+  let failAt = "before";
+  const offline = (url) => new AdapterError("network_unreachable", `抖音：打不开 ${url}：net::ERR_TIMED_OUT`);
+  const adapter = createAdapter({
+    now: sim.now,
+    driver: {
+      ...sim.driver,
+      async openAccount(options) {
+        const tab = await sim.driver.openAccount(options);
+        return {
+          ...tab,
+          async goto(url, opts) {
+            if ((failAt === "before" && /\/(?:upload|home)$/.test(url)) || (failAt === "after" && url.includes("/manage"))) {
+              throw offline(url);
+            }
+            return tab.goto(url, opts);
+          },
+        };
+      },
+    },
+  });
+  const adapters = [validateAdapter(adapter)];
+  await rejects(checkAccount(adapters, acc), "network_unreachable");
+  assert.equal(db.prepare("SELECT state FROM account WHERE id = ?").get(acc).state, "ok");
+
+  const id = core.enqueue({ kind: "publish", targetType: "publish", targetId: pub });
+  const runner = createRunner({ handlers: buildHandlers(adapters), heldLanes: () => [] });
+  assert.equal(await runner.tick(), 1);
+  const retry = db.prepare("SELECT state, attempts, run_after FROM run WHERE id = ?").get(id);
+  assert.equal(retry.state, "queued");
+  assert.equal(retry.attempts, 1);
+  assert.ok(retry.run_after > Date.now());
+  assert.equal(rowOf(pub).error_code, "network_unreachable");
+  assert.equal(state.hasPublishClick(pub), false);
+
+  failAt = "after";
+  db.prepare("UPDATE run SET run_after = ? WHERE id = ?").run(Date.now() - 1, id);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(rowOf(pub).state, "notify_pending");
+  assert.equal(rowOf(pub).error_code, "result_unconfirmed");
+  assert.match(rowOf(pub).error_message, /net::ERR_TIMED_OUT/);
+  assert.equal(db.prepare("SELECT state FROM run WHERE id = ?").get(id).state, "done");
+  await rejects(adapter.publish(input()), "result_unconfirmed");
+  assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 1);
 });
 
 test("ACC-douyin-pub-01 无作品标签时仍读取列表，拒绝旧同名作品", async () => {
@@ -920,7 +968,7 @@ test("ACC-douyin-pub-01/02 Chrome 跑回环模拟页，回读新作品并拒绝�
     assert.equal(out.notes, undefined);
     assert.equal(out.url, `${fixture.url}/video/${out.id}`);
 
-    const tab = await driver.openAccount({ accountId: first.acc, url: page.urls(fixture.url).manage });
+    const tab = await driver.openAccount({ accountId: first.acc, network: "direct", url: page.urls(fixture.url).manage });
     try {
       const [stored] = await tab.eval(() => JSON.parse(localStorage.getItem("sim.works")));
       assert.match(stored.body, /第一行正文\s*第二行正文\s*#AI工具\s+#效率/);
@@ -944,6 +992,62 @@ test("ACC-douyin-pub-01/02 Chrome 跑回环模拟页，回读新作品并拒绝�
     await browser.closeAccount(first.acc);
     await fixture.close();
   }
+});
+
+test("ACC-net-03：Chrome 遇到坏代理，抖音直连发布并回读，TikTok 报网络错误", {
+  skip: skipNoChrome,
+  timeout: 60_000,
+}, async (t) => {
+  const reserved = createServer();
+  await new Promise((resolve, reject) => reserved.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const { port } = reserved.address();
+  await new Promise((resolve) => reserved.close(resolve));
+  const proxy = `http://127.0.0.1:${port}`;
+  const restoreArgs = process.env.HIFABU_TEST_CHROME_ARGS;
+  const restoreNetwork = process.env.HIFABU_DOMESTIC_PROXY;
+  process.env.HIFABU_TEST_CHROME_ARGS = JSON.stringify([
+    `--proxy-server=${proxy}`,
+    "--proxy-bypass-list=<-loopback>",
+    "--disable-background-networking",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+  ]);
+  delete process.env.HIFABU_DOMESTIC_PROXY;
+  t.after(() => {
+    if (restoreArgs === undefined) delete process.env.HIFABU_TEST_CHROME_ARGS;
+    else process.env.HIFABU_TEST_CHROME_ARGS = restoreArgs;
+    if (restoreNetwork === undefined) delete process.env.HIFABU_DOMESTIC_PROXY;
+    else process.env.HIFABU_DOMESTIC_PROXY = restoreNetwork;
+  });
+
+  const douyin = setup({ cover: COVER });
+  const tiktokAccount = "acc_tiktok_bad_proxy";
+  const fixture = await startFixtureServer();
+  t.after(async () => {
+    try {
+      await Promise.all([douyin.acc, tiktokAccount].map((id) => browser.closeAccount(id)));
+    } finally {
+      await fixture.close();
+    }
+  });
+  const adapter = createAdapter({
+    driver: { ...browser, openAccount: (options) => browser.openAccount({ ...options, headless: true }) },
+    env: { HIFABU_DOUYIN_BASE: fixture.url },
+  });
+  const result = await adapter.publish(douyin.input());
+  assert.equal(result.state, "published");
+  assert.ok(result.id);
+  assert.equal(result.url, `${fixture.url}/video/${result.id}`);
+  t.diagnostic(`Chrome 坏代理 ${proxy}：抖音 ${result.state}，回读作品 ${result.url}`);
+
+  const tiktokList = createTikTokList({
+    async open(options) {
+      const tab = await browser.openAccount({ ...options, platformLabel: "TikTok" });
+      return { ...tab, goto: (_url, opts) => tab.goto(page.urls(fixture.url).manage, opts) };
+    },
+  });
+  const error = await rejects(tiktokList({ accountId: tiktokAccount }), "network_unreachable");
+  assert.match(error.message, /net::ERR_PROXY_CONNECTION_FAILED.*请确认代理软件开着/);
+  t.diagnostic(`同一代理：${error.code}，${error.message}`);
 });
 
 test("isLocalBase / baseUrl：只有回环地址和 file:// 算本机模拟页", () => {
