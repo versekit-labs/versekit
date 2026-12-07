@@ -146,6 +146,38 @@ export function reusableTerminal(state, issue) {
   return rows[0] ?? null; // worker-list 新的在前
 }
 
+/** 选路看最新交活的实现 / 返工 Dispatch，终端回收后也能查到实际模型。 */
+function latestBuildProvider(state, issue) {
+  const buildTasks = new Map(state.tasks.filter((task) => {
+    const meta = parseTaskTitle(task.task_title);
+    return meta?.issue === issue && meta.kind !== "accept";
+  }).map((task) => [task.id, task]));
+  const w = state.workers.find((row) => row.dispatchStatus === "completed" && buildTasks.has(row.taskId));
+  if (!w) return undefined;
+  const provider = w.projection?.provider;
+  if (provider?.id && (provider.id !== "opencode" || provider.model)) return provider;
+
+  // opencode 的启动参数不携带 --model，选中的 DeepSeek 模型随 Orca Task 显示名保留。
+  const recordedModel = /（opencode\/([^）]+)）$/.exec(buildTasks.get(w.taskId).display_name ?? "")?.[1];
+  if (recordedModel && (!provider?.id || provider.id === "opencode")) return { id: "opencode", model: recordedModel };
+
+  // Orca 回收终端后会清空 projection.provider，但仍保留该 Dispatch 的启动参数。
+  let launch;
+  if (!provider?.id) {
+    try {
+      launch = orca(["orchestration", "worker-show", "--dispatch", w.dispatchId]).worker?.startOptions?.launch?.effective;
+    } catch (err) {
+      log(`  · #${issue} 读取交活模型失败（${err.message.slice(0, 200)}）`);
+    }
+  }
+  const id = provider?.id ?? launch?.agent;
+  return id ? { id, model: provider?.model ?? launch?.model } : undefined;
+}
+
+function buildDisplay(display, channel) {
+  return channel?.agent === "opencode" ? `${display}（opencode/${channel.model}）` : display;
+}
+
 /**
  * 返工放在哪：复用原终端时也要带上本单 worktree——只带 --terminal，Orca 会按 --from（Run 所有者终端）
  * 所在的目录核对，报 terminal_worktree_mismatch（ACC-harness-orca-13）。新 agent 有本单目录就用，没有就新建 issue-N。
@@ -812,56 +844,9 @@ function readWorkerTail(dispatchId) {
   }
 }
 
-/**
- * 每轮读在跑的 Codex 实现 / 返工 worker 的屏幕：认出用量上限就写 codex-exhausted、停掉它，
- * 同一轮在原 worktree 里改派 Sonnet 接着做（不丢已有提交与改动）。返回改派清单。
- * io 可注入（测试用）：{ read, stop, choose, createTask, start, link }。
- */
-export function rerouteExhaustedCodex(state, ctx, { dryRun = false, now = Date.now(), stateDir = STATE_DIR, io = {} } = {}) {
-  const f = {
-    read: readWorkerTail,
-    stop: (id) => orca(["orchestration", "worker-stop", "--dispatch", id]),
-    choose: chooseChannel,
-    createTask,
-    start: startWorker,
-    link: linkWorktree,
-    ...io,
-  };
-  const byTask = new Map(state.tasks.map((t) => [t.id, t]));
-  const out = [];
-  for (const w of state.workers) {
-    const task = byTask.get(w.taskId);
-    const meta = parseTaskTitle(task?.task_title);
-    if (!meta || meta.kind === "accept" || !isActive(w) || w.projection?.provider?.id !== "codex") continue;
-    const ex = codexExhaustion(f.read(w.dispatchId), now);
-    if (!ex) continue;
-    const n = meta.issue;
-    if (dryRun) {
-      log(`  [dry-run] Codex 额度用完，到 ${ex.text} 为止 → #${n} 改派 Sonnet`);
-      continue;
-    }
-    try {
-      const keep = codexCooldown(stateDir, now);
-      if (!keep || keep.until < ex.until) {
-        mkdirSync(stateDir, { recursive: true });
-        writeFileSync(join(stateDir, "codex-exhausted"), `${ex.until}\t${ex.text}\n`);
-      }
-      f.stop(w.dispatchId);
-      let channel = f.choose(meta.kind === "rework" ? "rework" : "engineer", (state.board?.rows ?? []).find((i) => i.number === n)?.labels ?? [], meta.kind === "rework" ? String(parseInt(meta.extra.replace(/^r/, ""), 10) || 1) : "");
-      if (channel.agent !== "claude") channel = { agent: "claude", model: "sonnet", reason: "Codex 额度用完，强制 Sonnet", channel: "claude" };
-      log(`  ⚠ Codex 额度用完，到 ${ex.text} 为止 → #${n} 改派 Sonnet（${channel.channel}/${channel.model}），原 worktree 接着做`);
-      const spec = `${task.spec ?? ""}\n\n【改派说明】上一个 worker（Codex）因额度用完被停掉。本 worktree 里已有它的提交与未提交改动：先 git status / git log 看进度，接着做，不要重做、不要丢弃。`;
-      const title = taskTitle(meta.kind, n, meta.kind === "rework" ? `${meta.extra || "r1"}-sonnet` : "sonnet");
-      const taskId = f.createTask(ctx, { title, display: `#${n} ${KINDS[meta.kind]}（改派 Sonnet）`, spec, dryRun });
-      const worktreeId = w.resource?.worktreeId ?? null;
-      const started = f.start(ctx, { taskId, placement: worktreeId ? { worktreeId } : { name: `issue-${n}` }, channel, label: `改派 #${n}`, dryRun });
-      f.link(started.worktreeId, { issue: n, status: "in-progress", comment: "Codex 额度用完，改派 Sonnet" }, dryRun);
-      out.push({ issue: n, kind: meta.kind, dispatchId: started.dispatchId, from: w.dispatchId });
-    } catch (err) {
-      log(`  ✗ #${n} Codex 额度用完后的改派失败：${err.message.slice(0, 300)}（下一轮再试）`);
-    }
-  }
-  return out;
+/** 检查 Codex 的用量上限；io 参数供离线测试注入。 */
+export function rerouteExhaustedCodex(state, ctx, options = {}) {
+  return rerouteQuotaWorkers(state, ctx, { ...options, agents: ["codex"] }).replacements;
 }
 
 // ------------------------------------------------------------------ Neon 额度（ACC-harness-route-07）
@@ -921,61 +906,127 @@ function neonStalledAtPrompt(w, lines, now) {
   return commit.code === 0 && now - committedAt > NEON_IDLE_MS;
 }
 
-function rerouteExhaustedNeon(state, ctx, report, { dryRun, now = Date.now() }) {
-  const stateDir = process.env.STATE_DIR ?? STATE_DIR;
+function quotaSignal(w, task, tail, now) {
+  if (w.projection.provider.id === "codex") {
+    const cooldown = codexExhaustion(tail, now);
+    return cooldown && { file: "codex-exhausted", cooldown, reason: "额度用完" };
+  }
+  const lines = stripVTControlCharacters(tail).split("\n").map((line) => line.trim()).filter(Boolean).slice(-40);
+  // Neon 的空提示符上方可能有一整行界面分隔线，保留它上方的错误或活动状态作为判断依据。
+  if (lines.at(-1) === ">" && /^─{2,}$/.test(lines.at(-2) ?? "")) lines.splice(-2, 1);
+  const cooldown = neonExhaustion(lines, now);
+  if (cooldown) return { file: NEON_EXHAUSTED, cooldown, reason: "额度用完" };
+  if (!task.spec || !neonStalledAtPrompt(w, lines, now)) return null;
+  return { file: NEON_EXHAUSTED, cooldown: neonCooldown("", now, 1), reason: "停住不动（空提示符、超过 15 分钟无 Git 进展且未发 heartbeat）" };
+}
+
+function rerouteQuotaWorkers(state, ctx, {
+  dryRun = false, now = Date.now(), stateDir = process.env.STATE_DIR ?? STATE_DIR,
+  agents = ["codex", "antigravity"], io = {}, report,
+} = {}) {
+  const f = {
+    read: readWorkerTail,
+    stop: (id) => orca(["orchestration", "worker-stop", "--dispatch", id]),
+    choose: chooseChannel,
+    createTask, start: startWorker, link: linkWorktree,
+    ...io,
+  };
   const byTask = new Map(state.tasks.map((t) => [t.id, t]));
+  const pending = [];
+  const cooldowns = new Map();
+  const replacements = [];
+  const stoppedAccepts = new Set();
   let stopped = false;
+  function failed(issue, message, err) {
+    const detail = `#${issue} ${message}（${err.message.slice(0, 300)}）`;
+    if (report) {
+      report.errors.push(err.message);
+      coordinatorNotice(report, issue, detail);
+    } else {
+      log(`  ✗ ${detail}`);
+    }
+  }
+
+  // 先记录本轮所有冷却，再为每张单选通道。两个通道同时耗尽时直接兜底。
   for (const w of state.workers) {
-    if (!isActive(w) || w.projection?.provider?.id !== "antigravity") continue;
+    const agent = w.projection?.provider?.id;
+    if (!isActive(w) || !agents.includes(agent)) continue;
     const task = byTask.get(w.taskId);
     const meta = parseTaskTitle(task?.task_title);
     if (!meta) continue;
-    const lines = stripVTControlCharacters(readWorkerTail(w.dispatchId)).split("\n").map((line) => line.trim()).filter(Boolean).slice(-40);
-    // Neon 的空提示符上方可能有一整行界面分隔线，保留它上方的错误或活动状态作为判断依据。
-    if (lines.at(-1) === ">" && /^─{2,}$/.test(lines.at(-2) ?? "")) lines.splice(-2, 1);
-    const exhaustion = neonExhaustion(lines, now);
-    if (!exhaustion && (!task.spec || !neonStalledAtPrompt(w, lines, now))) continue;
-    const ex = exhaustion ?? neonCooldown("", now, 1);
-    const reason = exhaustion ? "额度用完" : "停住不动（空提示符、超过 15 分钟无 Git 进展且未发 heartbeat）";
-    const { issue: n, kind } = meta;
-    const keep = quotaCooldown(stateDir, NEON_EXHAUSTED, now);
-    const cooldown = keep && keep.until >= ex.until ? keep : ex;
-    const detail = `Neon ${reason}，到 ${cooldown.text} 为止 → #${n} 改派 Sonnet`;
+    const signal = quotaSignal(w, task, f.read(w.dispatchId), now);
+    if (!signal) continue;
+    const { file, cooldown, reason } = signal;
+    try {
+      const keep = cooldowns.get(file) ?? quotaCooldown(stateDir, file, now);
+      if (!keep || keep.until < cooldown.until) {
+        if (!dryRun) {
+          mkdirSync(stateDir, { recursive: true });
+          writeFileSync(join(stateDir, file), `${cooldown.until}\t${cooldown.text}\n`);
+        }
+        cooldowns.set(file, cooldown);
+      } else {
+        cooldowns.set(file, keep);
+      }
+      pending.push({ w, task, meta, agent, file, reason });
+    } catch (err) {
+      failed(meta.issue, `${STARTUP_CHANNEL[agent]} 冷却记录写入失败`, err);
+    }
+  }
+
+  for (const { w, task, meta, agent, file, reason } of pending) {
+    const { issue, kind } = meta;
+    const source = STARTUP_CHANNEL[agent];
+    const cooldown = cooldowns.get(file);
+    const detail = `${source} ${reason}，到 ${cooldown.text} 为止`;
     if (dryRun) {
-      log(`  [dry-run] ${detail}`);
+      log(`  [dry-run] ${detail} → #${issue} 将尝试改派 ${agent === "codex" ? "Neon" : "Codex"}，不可用时尝试 Sonnet`);
       continue;
     }
     try {
-      if (cooldown === ex) {
-        mkdirSync(stateDir, { recursive: true });
-        writeFileSync(join(stateDir, NEON_EXHAUSTED), `${ex.until}\t${ex.text}\n`);
-      }
       const worktreeId = w.resource?.worktreeId;
       if (!worktreeId || !task.spec) throw new Error("找不到原 worktree 或任务书");
-      orca(["orchestration", "worker-stop", "--dispatch", w.dispatchId]);
+      f.stop(w.dispatchId);
       stopped = true;
-      log(`  ⚠ ${detail}，原 worktree 接着做`);
-      // Orca 停掉的旧 Task 会变成 blocked。复制标题和验收任务书，保留 head 与验收去重键。
-      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（Neon）因${reason}被停掉。先用 git status / git log 查看已有改动与提交，再接着做。`;
-      const taskId = createTask(ctx, { title: task.task_title, display: `#${n} ${KINDS[kind]}（改派 Sonnet）`, spec, deps: task.deps, dryRun });
-      const started = startWorker(ctx, { taskId, placement: { worktreeId }, channel: SONNET, label: `改派 #${n}`, dryRun });
-      report.dispatched.push({ issue: n, kind, dispatchId: started.dispatchId, rerouted: true });
-      if (kind === "rework") replaceReworkDispatch(n, w.dispatchId, started.dispatchId);
+      if (kind === "accept") stoppedAccepts.add(issue);
+      const role = kind === "accept" ? "acceptance" : kind === "rework" ? "rework" : "engineer";
+      const round = kind === "rework" ? /^r(\d+)/.exec(meta.extra)?.[1] ?? "1" : "";
+      const labels = (state.board?.rows ?? []).find((i) => i.number === issue)?.labels ?? [];
+      const previous = kind === "accept" ? latestBuildProvider(state, issue) : undefined;
+      const channel = f.choose(role, labels, round, {
+        stateDir, replacingAgent: agent, previousAgent: previous?.id, previousModel: previous?.model,
+      });
+      const target = STARTUP_CHANNEL[channel.agent];
+      log(`  ⚠ ${detail} → #${issue} 改派 ${target}（${channel.channel}/${channel.model}），原 worktree 接着做`);
+      // 验收的原任务书与标题保留 head 和去重键。改派说明随任务显示名及日志记录。
+      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（${source}）因${reason}被停掉，本次改派 ${target}。本 worktree 里已有它的提交与未提交改动：先 git status / git log 看进度，接着做，不要重做、不要丢弃。`;
+      const title = agent === "codex" && kind !== "accept"
+        ? taskTitle(kind, issue, `${kind === "rework" ? `r${round}-` : ""}${target.toLowerCase()}`)
+        : task.task_title;
+      const taskId = f.createTask(ctx, { title, display: `#${issue} ${KINDS[kind]}（改派 ${target}）`, spec, deps: task.deps, dryRun });
+      const started = f.start(ctx, { taskId, placement: { worktreeId }, channel, label: `改派 #${issue}`, dryRun });
+      if (kind !== "accept") f.link(started.worktreeId, { issue, status: "in-progress", comment: `${source} ${reason}，改派 ${target}` }, dryRun);
+      if (kind === "rework") replaceReworkDispatch(issue, w.dispatchId, started.dispatchId);
+      replacements.push({ issue, kind, dispatchId: started.dispatchId, from: w.dispatchId });
     } catch (err) {
-      report.errors.push(err.message);
-      coordinatorNotice(report, n, `#${n} Neon ${reason}后的改派失败（${err.message.slice(0, 300)}）`);
+      failed(issue, `${source} ${reason}后的改派失败`, err);
     }
   }
-  return stopped;
+  return { stopped, stoppedAccepts, replacements };
 }
 
 /** 选通道：沿用 bin/worker-channel.sh 的规则，验收优先 DeepSeek。 */
-export function chooseChannel(role, labels = [], round = "", { dryRun = false } = {}) {
+export function chooseChannel(role, labels = [], round = "", {
+  dryRun = false, previousAgent, previousModel, replacingAgent, stateDir = process.env.STATE_DIR ?? STATE_DIR,
+} = {}) {
   const args = ["--role", role];
   if (labels.length) args.push("--labels", labels.join(","));
   if (round !== "") args.push("--round", String(round));
+  if (previousAgent) args.push("--previous-agent", previousAgent);
+  if (previousModel) args.push("--previous-model", previousModel);
+  if (replacingAgent) args.push("--replacing-agent", replacingAgent);
   // 冷却文件与 orca-flow 写的是同一个目录（别的项目各用自己的 <项目>-state）。
-  const r = run(join(ROOT, "bin/worker-channel.sh"), args, { env: { ...process.env, STATE_DIR: process.env.STATE_DIR ?? STATE_DIR } });
+  const r = run(join(ROOT, "bin/worker-channel.sh"), args, { env: { ...process.env, STATE_DIR: stateDir } });
   if (r.code !== 0) throw new Error(`没有可用通道（${role}）：${r.stderr.trim().slice(0, 300)}`);
   const [ch, model, reason] = r.stdout.trim().split("|");
   if (ch === "claude") return { agent: "claude", model, reason, channel: ch };
@@ -1279,13 +1330,10 @@ export async function tick({ dryRun = false } = {}) {
   if (!dryRun) state = snapshot(ctx);
   if (startup.recoverExisting(state) && !dryRun) state = snapshot(ctx);
   reworkCheck(state, dryRun, startup.requeue);
-  // Codex 额度用完：写冷却、停掉、同一轮改派 Sonnet（ACC-harness-route-02）。改派的 worker 占原来的名额。
-  {
-    const rerouted = rerouteExhaustedCodex(state, ctx, { dryRun });
-    report.dispatched.push(...rerouted.map((r) => ({ issue: r.issue, kind: r.kind, dispatchId: r.dispatchId, rerouted: true })));
-    if (rerouted.length) state = snapshot(ctx);
-  }
-  if (rerouteExhaustedNeon(state, ctx, report, { dryRun })) state = snapshot(ctx);
+  // 额度用尽的 worker 同一轮在原 worktree 改派，占用原来的名额（ACC-harness-route-08）。
+  const { stopped, stoppedAccepts, replacements } = rerouteQuotaWorkers(state, ctx, { dryRun, report });
+  report.dispatched.push(...replacements.map(({ issue, kind, dispatchId }) => ({ issue, kind, dispatchId, rerouted: true })));
+  if (stopped) state = snapshot(ctx);
   reportOrphanedIssues(state, report, startup);
   if (flowConfig().cleanup) cleanupWorktrees(state, dryRun);
 
@@ -1308,7 +1356,7 @@ export async function tick({ dryRun = false } = {}) {
     for (const q of queue) {
       if (free.freeAccept <= 0) break;
       const head7 = String(q.head ?? "").slice(0, 7);
-      if (!q.head || hasAcceptTask(state, q.number, head7)) continue;
+      if (!q.head || stoppedAccepts.has(q.number) || hasAcceptTask(state, q.number, head7)) continue;
       if (buildingIssues(state).has(q.number)) {
         log(`  · #${q.number} 跳过验收：实现 / 返工 worker 还在跑，等它交活`);
         continue;
@@ -1331,8 +1379,11 @@ export async function tick({ dryRun = false } = {}) {
         const comments = (pr.comments ?? []).map((c) => ({ ...c, id: c.url?.match(/#issuecomment-(\d+)$/)?.[1] ?? c.id })).reverse();
         const previousVerdict = latestVerdict(comments);
         const round = Math.max(1 + effectiveFailCount(comments), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
-        const channel = chooseChannel("acceptance", (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [], "", { dryRun });
-        log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}）`);
+        const previous = latestBuildProvider(state, q.number);
+        const channel = chooseChannel("acceptance", (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [], "", {
+          dryRun, previousAgent: previous?.id, previousModel: previous?.model,
+        });
+        log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}，${channel.reason}）`);
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
           display: `#${q.number} 验收`,
@@ -1353,7 +1404,7 @@ export async function tick({ dryRun = false } = {}) {
     }
   }
 
-  // 5. 返工：s:changes → s:doing；优先复用同一个实现 agent 的终端。
+  // 5. 返工：s:changes → s:doing；已选模型有可复用的终端时沿用。
   //    by:coordinator 的单由协调器自己返工：不认领，只提醒一次（ACC-harness-orca-08）。
   const selfOwned = Object.entries(state.issues).filter(([n, st]) => st === "changes" && hasLabel(state, Number(n), "by:coordinator"));
   for (const [n] of selfOwned) log(`  ⚠ #${n} 验收打回，是协调器自己实现的单（by:coordinator）：不派返工 agent，等协调器自己改`);
@@ -1364,23 +1415,23 @@ export async function tick({ dryRun = false } = {}) {
     if (!c) break;
     try {
       const spec = reworkSpec({ number: c.number, title: c.title, pull: c.pull, branch: c.branch, round: c.round, commentUrl: c.commentUrl, commentBody: c.commentBody, body: c.body ?? "", notes: c.reasonComments ? "" : fetchNotes(c.number, c.commentCreatedAt), reason: reasonText(c.reasonComments), lastVerdict: c.lastVerdict ?? "" });
-      const taskId = createTask(ctx, { title: taskTitle("rework", c.number, `r${c.round}`), display: `#${c.number} 返工 r${c.round}`, spec, dryRun });
-      let reuse = reusableTerminal(state, c.number);
-      // 原终端是 Codex、而 Codex 正在冷却：复用只会立刻再撞上限，直接起新 agent（走 Sonnet）。
-      if (reuse?.projection?.provider?.id === "codex" && codexCooldown()) {
-        log(`  · #${c.number} 原终端是 Codex，额度冷却中，不复用`);
-        reuse = null;
-      }
-      if (reuse?.projection?.provider?.id === "antigravity" && quotaCooldown(process.env.STATE_DIR ?? STATE_DIR, NEON_EXHAUSTED, Date.now())) {
-        log(`  · #${c.number} 原终端是 Neon，额度冷却中，不复用`);
-        reuse = null;
-      }
+      const retained = reusableTerminal(state, c.number);
+      const previous = latestBuildProvider(state, c.number) ?? retained?.projection?.provider;
+      const labels = (state.board.rows ?? []).find((i) => i.number === c.number)?.labels ?? [];
+      const selected = chooseChannel("rework", labels, c.round, { dryRun, previousAgent: previous?.id });
+      const channel = startup.routeNew(c.number, selected, "changes");
+      const taskId = channel && createTask(ctx, {
+        title: taskTitle("rework", c.number, `r${c.round}`), display: buildDisplay(`#${c.number} 返工 r${c.round}`, channel), spec, dryRun,
+      });
+      const provider = retained?.projection?.provider;
+      const reuse = channel && provider?.id === channel.agent &&
+        (!provider.model || provider.model === channel.model) ? retained : null;
       const wt = worktreeFor(c.number, c.branch);
       let started;
       if (reuse) {
         log(`  → 返工 #${c.number} round ${c.round}：复用原 agent 终端（${reuse.dispatchId}）`);
         try {
-          started = startup.start(c.number, { taskId, placement: reworkPlacement(reuse, wt, c.number), channel: reuse.projection?.provider ?? {}, label: `返工 #${c.number}`, dryRun });
+          started = startup.start(c.number, { taskId, placement: reworkPlacement(reuse, wt, c.number), channel, label: `返工 #${c.number}`, dryRun });
         } catch (err) {
           // 复用不成（终端已不在本单目录、已退出等）：回收它，同一轮改派新 agent，不把单子来回迁移（ACC-harness-orca-13）。
           log(`  ⚠ 复用 #${c.number} 原终端失败（${err.message.slice(0, 200)}），回收它，改派新 agent`);
@@ -1393,13 +1444,9 @@ export async function tick({ dryRun = false } = {}) {
           }
         }
       }
-      if (started === undefined) {
-        const selected = chooseChannel("rework", (state.board.rows ?? []).find((i) => i.number === c.number)?.labels ?? [], c.round, { dryRun });
-        const channel = startup.routeNew(c.number, selected, "changes");
-        if (channel) {
-          log(`  → 返工 #${c.number} round ${c.round}：新 agent（${channel.channel}/${channel.model}）`);
-          started = startup.start(c.number, { taskId, placement: reworkPlacement(null, wt, c.number), channel, label: `返工 #${c.number}`, dryRun });
-        }
+      if (started === undefined && channel) {
+        log(`  → 返工 #${c.number} round ${c.round}：新 agent（${channel.channel}/${channel.model}，${channel.reason ?? "本轮备用"}）`);
+        started = startup.start(c.number, { taskId, placement: reworkPlacement(null, wt, c.number), channel, label: `返工 #${c.number}`, dryRun });
       }
       if (started) {
         linkWorktree(started.worktreeId, { issue: c.number, pr: c.pull, status: "in-progress", comment: `返工 round ${c.round}` }, dryRun);
@@ -1427,8 +1474,8 @@ export async function tick({ dryRun = false } = {}) {
       const channel = startup.routeNew(c.number, selected, "ready");
       if (channel) {
         const branch = `issue-${c.number}`;
-        log(`  → 实现 #${c.number} ${c.title}（${channel.channel}/${channel.model}，口径 ${(c.acc ?? c.ids ?? []).join(", ")}）`);
-        const taskId = createTask(ctx, { title: taskTitle("impl", c.number), display: `#${c.number} 实现`, spec: implSpec({ number: c.number, title: c.title, body: c.body ?? "", branch }), dryRun });
+        log(`  → 实现 #${c.number} ${c.title}（${channel.channel}/${channel.model}，${channel.reason ?? "本轮备用"}，口径 ${(c.acc ?? c.ids ?? []).join(", ")}）`);
+        const taskId = createTask(ctx, { title: taskTitle("impl", c.number), display: buildDisplay(`#${c.number} 实现`, channel), spec: implSpec({ number: c.number, title: c.title, body: c.body ?? "", branch }), dryRun });
         const wt = worktreeFor(c.number, branch);
         const started = startup.start(c.number, { taskId, placement: wt ? { worktreeId: wt.id } : { name: branch }, channel, label: `实现 #${c.number}`, dryRun });
         if (started) {

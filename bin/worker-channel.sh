@@ -2,13 +2,14 @@
 # 选 worker 的通道与模型（issue #87 / ACC-harness-claude-01..05）。
 #
 # 口径：
-#   - 2026-11-24 起：实现 / 返工 worker **默认先走 Codex**（没有 model label 也一样，ACC-harness-route-01）；
-#     Codex 不可用（没装 / 未登录 / 冷却期内）→ 改派 Sonnet；返工 round >= 2 升 Sonnet。
-#     额度用完由 bin/orca-flow.mjs 每轮从在跑的 Codex worker 屏幕认出、自动写 codex-exhausted、同一轮改派 Sonnet。
+#   - 实现与首轮返工默认按 Codex → Neon → Sonnet 选路（ACC-harness-route-08）。
+#     model:neon 的单按 Neon → Codex → Sonnet 选路。
+#     第 2 轮返工起，上一轮用 Codex 就换 Neon，上一轮用 Neon 就换 Codex，切换不了就用 Sonnet。
+#     bin/orca-flow.mjs 在运行中识别额度用尽，写冷却文件并在原 worktree 改派。
 #   - model:sonnet label：强制 Sonnet（claude 通道），不碰 Codex。
 #   - model:neon label（设计稿、页面视觉、出图）：实现与返工 round 1 走 antigravity 通道
-#     （Orca 原生 --agent antigravity --model ${NEON_MODEL}，默认 gemini-4-neon-high）；返工 round >= 2 升 Sonnet。
-#     agy 不可用或 neon-exhausted 未到期 → 改派 Sonnet。探测只读冷却文件与 `command -v agy`，不发请求。
+#     （Orca 原生 --agent antigravity --model ${NEON_MODEL}，默认 gemini-4-neon-high）。
+#     探测只读冷却文件与 `command -v agy`，不发请求。
 #   - Opus **只认显式 model:opus label**（额度原因，2026-11-14）；返工轮次不再自动升 Opus。
 #   - issue 带 model:deepseek label（简单活）：实现与返工 round 1 直接走 DeepSeek 通道
 #     （bin/dsh-model.sh：volc 优先、qwen 兜底），**不探测、不调用 claude**；
@@ -18,12 +19,9 @@
 #   - model:codex label 仍然认，效果和默认一样（旧写法）。
 #     Codex 通道（ACC-harness-codex-01/03/04）：
 #     实现与返工 round 1 走 codex 通道（Orca 原生 --agent codex --model ${CODEX_MODEL}，默认 gpt-6.2-sol）；
-#     返工 round >= 2 升 Sonnet；同时带 model:opus 时 Opus 优先；优先于 model:deepseek。
-#     Codex 不可用（没有 codex 命令 / codex login status 显示未登录 / 冷却期内额度用完）→ 本单改派 Sonnet。
 #     探测只看 `command -v codex` 与 `codex login status`，**不跑 codex exec**（一次最小请求就约 1.2 万 token）。
 #     额度用完由 orca-flow 写 $STATE_DIR/codex-exhausted（到期 epoch 秒<TAB>到期时间文本），到点自动恢复。
-#   - 验收 worker 优先走 DeepSeek（bin/dsh-model.sh：volc 优先、qwen 兜底），再试 Neon。
-#     Neon 不可用或实现方使用 Neon（model:neon）时改用 Sonnet。
+#   - 验收按 DeepSeek（volc、qwen）、Neon、Codex、Sonnet 的顺序选择，跳过最近一次交活的模型。
 #   - claude 不可用（命令不存在 / 额度用尽 / 限流 / 网络不通）时，实现 worker 自动降级到
 #     DeepSeek 通道照常派工；探测只做一次低成本请求，只输出判断结论，不打印任何凭据。
 #   - IMPL_CHANNEL / IMPL_MODEL 显式覆盖照旧生效（优先于 label），便于演练与紧急回退。
@@ -36,7 +34,8 @@
 #
 # 用法：
 #   bin/worker-channel.sh --role engineer|rework|acceptance [--labels a,b] [--round N]
-#                         [--no-probe] [--force-probe]
+#                         [--previous-agent AGENT] [--previous-model MODEL]
+#                         [--replacing-agent codex|antigravity] [--no-probe] [--force-probe]
 #
 # 环境变量：
 #   IMPL_CHANNEL=claude|dsh   强制实现 worker 的通道（显式 claude 时跳过探测）
@@ -61,6 +60,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROLE=""
 LABELS=""
 ROUND=""
+PREVIOUS_AGENT=""
+PREVIOUS_MODEL=""
+REPLACING_AGENT=""
 NO_PROBE=0
 FORCE_PROBE=0
 
@@ -69,6 +71,9 @@ while [ $# -gt 0 ]; do
     --role) ROLE="${2:-}"; shift 2 ;;
     --labels) LABELS="${2:-}"; shift 2 ;;
     --round) ROUND="${2:-}"; shift 2 ;;
+    --previous-agent) PREVIOUS_AGENT="${2:-}"; shift 2 ;;
+    --previous-model) PREVIOUS_MODEL="${2:-}"; shift 2 ;;
+    --replacing-agent) REPLACING_AGENT="${2:-}"; shift 2 ;;
     --no-probe) NO_PROBE=1; shift ;;
     --force-probe) FORCE_PROBE=1; shift ;;
     *) printf 'worker-channel: 未知参数 %s\n' "$1" >&2; exit 1 ;;
@@ -177,6 +182,25 @@ probe_codex() {
     return 1
   fi
   return 0
+}
+
+# 优先通道的名称、模型和探测理由供实现、返工与验收共用。
+try_preferred_agent() {
+  case "$1" in
+    codex)
+      ROUTE_NAME="Codex"
+      ROUTE_MODEL="$CODEX_MODEL"
+      probe_codex && return 0
+      ROUTE_FAILURE="Codex 不可用（${CODEX_REASON}）"
+      ;;
+    antigravity)
+      ROUTE_NAME="Neon"
+      ROUTE_MODEL="$NEON_MODEL"
+      probe_neon && return 0
+      ROUTE_FAILURE="Neon 不可用（${NEON_REASON}）"
+      ;;
+  esac
+  return 1
 }
 
 # 用现有 DeepSeek 选路：volc 优先，qwen 兜底。结果写 DSH_CHANNEL / DSH_MODEL。
@@ -349,37 +373,82 @@ cache_write() {
   printf '%s\n' "$value" > "$CACHE" 2>/dev/null || true
 }
 
-# ---------------------------------------------------------------- 验收：优先 DeepSeek
-if [ "$ROLE" = "acceptance" ]; then
-  if dsh_choice; then
-    printf '%s|%s|%s\n' "$DSH_CHANNEL" "$DSH_MODEL" "验收固定 DeepSeek（与实现模型独立）"
-    exit 0
-  fi
-  if ! probe_neon; then
-    printf 'claude|sonnet|DeepSeek 不可用，Neon 不可用（%s）→ 验收改用 Sonnet\n' "$NEON_REASON"
-    exit 0
-  fi
-  # 实现方是 Neon 时，验收使用 Sonnet（ACC-harness-route-05）。
-  if labels_has_neon; then
-    printf 'claude|sonnet|DeepSeek 不可用，实现方是 Neon → 验收改用 Sonnet\n'
-    exit 0
-  fi
-  printf 'antigravity|%s|%s\n' "$NEON_MODEL" "DeepSeek 不可用 → 验收改用 Neon（agy）"
-  exit 0
-fi
-
 case "$ROLE" in
-  engineer|rework) ;;
+  engineer|rework|acceptance) ;;
   *) printf 'worker-channel: 未知角色 %s（只支持 engineer / rework / acceptance）\n' "$ROLE" >&2; exit 1 ;;
 esac
+
+# Orca 优先提供实际交活模型。旧任务缺少记录时，用显式 label 推断。
+if [ "$ROLE" = "acceptance" ] && [ -z "$PREVIOUS_AGENT$PREVIOUS_MODEL" ]; then
+  if labels_has_opus; then
+    PREVIOUS_AGENT="claude"; PREVIOUS_MODEL="opus"
+  elif labels_has_sonnet; then
+    PREVIOUS_AGENT="claude"; PREVIOUS_MODEL="sonnet"
+  elif labels_has_neon; then
+    PREVIOUS_AGENT="antigravity"
+  elif labels_has_deepseek; then
+    PREVIOUS_AGENT="opencode"
+  elif labels_has_codex; then
+    PREVIOUS_AGENT="codex"
+  fi
+fi
+
+# 显式停用同模型对应的 DeepSeek 通道，复用 dsh-model 已有的备用探测。
+acceptance_deepseek() {
+  case "${PREVIOUS_MODEL##*/}" in
+    deepseek-v4.1-flash) ARKCLI_CODING_PLAN_API_KEY='' dsh_choice ;;
+    deepseek-v4.1-flash-1017) QWEN_TOKEN_PLAN_CN_API_KEY='' dsh_choice ;;
+    '') [ "$PREVIOUS_AGENT" != "opencode" ] && dsh_choice ;;
+    *) dsh_choice ;;
+  esac
+}
+
+if [ "$ROLE" = "acceptance" ] || [ -n "$REPLACING_AGENT" ]; then
+  case "$REPLACING_AGENT" in
+    codex) candidates=(antigravity); reason="Codex 额度不可用" ;;
+    antigravity) candidates=(codex); reason="Neon 额度不可用" ;;
+    '')
+      if acceptance_deepseek; then
+        printf '%s|%s|%s\n' "$DSH_CHANNEL" "$DSH_MODEL" "验收用 DeepSeek"
+        exit 0
+      fi
+      candidates=(antigravity codex)
+      reason="DeepSeek 验收候选不可用"
+      ;;
+    *) printf 'worker-channel: 未知改派来源 %s\n' "$REPLACING_AGENT" >&2; exit 1 ;;
+  esac
+  for candidate in "${candidates[@]}"; do
+    if [ "$ROLE" = "acceptance" ] && [ "$candidate" = "$PREVIOUS_AGENT" ]; then
+      case "$candidate" in codex) name="Codex" ;; antigravity) name="Neon" ;; esac
+      reason="${reason}，实现方使用 ${name}"
+    elif try_preferred_agent "$candidate"; then
+      action="改派"
+      [ "$ROLE" != "acceptance" ] || action="验收改用"
+      printf '%s|%s|%s\n' "$candidate" "$ROUTE_MODEL" "${reason} → ${action} ${ROUTE_NAME}"
+      exit 0
+    else
+      reason="${reason}，${ROUTE_FAILURE}"
+    fi
+  done
+  action="改派"
+  if [ "$ROLE" = "acceptance" ]; then
+    action="验收改用"
+    case "${PREVIOUS_AGENT}/${PREVIOUS_MODEL##*/}" in
+      claude/|*/sonnet|*/claude-sonnet-*|*/claude-*-sonnet*)
+        printf 'worker-channel: %s，Sonnet 与实现方相同，本轮不派验收\n' "$reason" >&2
+        exit 1
+        ;;
+    esac
+  fi
+  printf 'claude|sonnet|%s → %s Sonnet\n' "$reason" "$action"
+  exit 0
+fi
 
 # ---------------------------------------------------------------- 实现/返工：模型
 MODEL="sonnet"
 MODEL_REASON="默认 Sonnet"
 DEEPSEEK_LABEL=0   # 1 = 按 model:deepseek label 走 DeepSeek 通道（不碰 claude）
-CODEX_LABEL=0      # 1 = 先试 Codex 通道（默认；model:codex 同义；不可用则改派 Sonnet）
-NEON_LABEL=0       # 1 = 按 model:neon label 先试 antigravity 通道（不可用则改派 Sonnet）
-CODEX_DEFAULT=0    # 1 = 没有任何 model label，走的是默认 Codex
+PREFERRED=()
 local_round=0
 case "$ROUND" in
   ''|*[!0-9]*) ;;
@@ -398,12 +467,8 @@ else
     MODEL="sonnet"
     MODEL_REASON="issue 带 model:sonnet label"
   elif labels_has_neon; then
-    if [ "$ROLE" = "rework" ] && [ "$local_round" -ge 2 ]; then
-      MODEL="sonnet"
-      MODEL_REASON="Neon 第 ${local_round} 轮仍未过 → 升 Sonnet"
-    else
-      NEON_LABEL=1
-    fi
+    PREFERRED=(antigravity codex)
+    MODEL_REASON="issue 带 model:neon label → Neon（agy）"
   elif labels_has_deepseek; then
     if [ "$ROLE" = "rework" ] && [ "$local_round" -ge 2 ]; then
       MODEL="sonnet"
@@ -412,14 +477,17 @@ else
       DEEPSEEK_LABEL=1
     fi
   else
-    # 没有 model label，或带旧写法 model:codex：默认 Codex。
-    if [ "$ROLE" = "rework" ] && [ "$local_round" -ge 2 ]; then
-      MODEL="sonnet"
-      MODEL_REASON="Codex 第 ${local_round} 轮仍未过 → 升 Sonnet"
-    else
-      CODEX_LABEL=1
-      labels_has_codex || CODEX_DEFAULT=1
+    PREFERRED=(codex antigravity)
+    MODEL_REASON="默认先用 Codex"
+    if labels_has_codex; then
+      MODEL_REASON="issue 带 model:codex label → Codex"
     fi
+  fi
+  if [ "${#PREFERRED[@]}" -gt 0 ] && [ "$ROLE" = "rework" ] && [ "$local_round" -ge 2 ]; then
+    case "${PREVIOUS_AGENT:-${PREFERRED[0]}}" in
+      codex) PREFERRED=(antigravity); MODEL_REASON="返工第 ${local_round} 轮，上一轮用 Codex → 换 Neon" ;;
+      antigravity) PREFERRED=(codex); MODEL_REASON="返工第 ${local_round} 轮，上一轮用 Neon → 换 Codex" ;;
+    esac
   fi
 fi
 
@@ -433,25 +501,17 @@ if [ -n "${IMPL_CHANNEL:-}" ]; then
     dsh|deepseek) CHANNEL="dsh"; CHANNEL_FORCED=1; FORCE_REASON="IMPL_CHANNEL=${IMPL_CHANNEL} 强制" ;;
     *) printf 'worker-channel: IMPL_CHANNEL 只支持 claude|dsh\n' >&2; exit 1 ;;
   esac
-elif [ "$NEON_LABEL" = "1" ]; then
-  if probe_neon; then
-    printf 'antigravity|%s|%s\n' "$NEON_MODEL" "issue 带 model:neon label → Neon（agy）"
-    exit 0
-  fi
-  MODEL="sonnet"
-  MODEL_REASON="Neon 不可用（${NEON_REASON}）→ 改派 Sonnet"
-elif [ "$CODEX_LABEL" = "1" ]; then
-  if probe_codex; then
-    if [ "$CODEX_DEFAULT" = "1" ]; then
-      printf 'codex|%s|%s\n' "$CODEX_MODEL" "默认先用 Codex"
-    else
-      printf 'codex|%s|%s\n' "$CODEX_MODEL" "issue 带 model:codex label → Codex"
+elif [ "${#PREFERRED[@]}" -gt 0 ]; then
+  unavailable=""
+  for candidate in "${PREFERRED[@]}"; do
+    if try_preferred_agent "$candidate"; then
+      [ -z "$unavailable" ] || MODEL_REASON="${unavailable} → 改派 ${ROUTE_NAME}"
+      printf '%s|%s|%s\n' "$candidate" "$ROUTE_MODEL" "$MODEL_REASON"
+      exit 0
     fi
-    exit 0
-  fi
-  # Codex 不可用：本单改派 Sonnet，走下面 claude 通道的常规探测与降级。
-  MODEL="sonnet"
-  MODEL_REASON="Codex 不可用（${CODEX_REASON}）→ 改派 Sonnet"
+    unavailable="${unavailable:+${unavailable}，}${ROUTE_FAILURE}"
+  done
+  MODEL_REASON="${unavailable} → 改派 Sonnet"
 elif [ "$DEEPSEEK_LABEL" = "1" ]; then
   # 简单活直走 DeepSeek：不进入 claude 分支，所以不会探测、不会调用 claude。
   CHANNEL="dsh"
