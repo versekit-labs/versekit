@@ -2,7 +2,7 @@
 //
 // ported from trustbridge/videos/factory/publishers/browser.mjs（生产验证过的版本）。
 // 它固化的规则不是风格问题，见 docs/adapter-contract.md §3：
-//   · 复用持久化 profile（登录态、代理、扩展、语言都在里面）
+//   · 复用持久化 profile（登录态、扩展、语言都在里面）
 //   · 后台窗口的定时器不许被节流，否则上传/发布会卡死
 //   · 点击必须用真实鼠标事件（有些站点忽略 element.click()）
 //   · 量坐标之前先 scrollIntoView({behavior:'instant'})（平滑滚动会让坐标错位）
@@ -13,6 +13,7 @@
 // 兼容壳 PROFILE / PORT / openTab() 固定走 default 账号，旧调用方一行都不用改。
 
 import { readEnv } from "../../core/src/env.mjs";
+import { AdapterError } from "../../core/src/errors.mjs";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -148,12 +149,22 @@ export function mockKeychainEnabled(env = process.env) {
   return readEnv("HIFABU_CHROME_MOCK_KEYCHAIN", env) !== "0";
 }
 
-export function chromeArgs({ port, profile, headless = false }, env = process.env) {
+function browserNetwork(requested) {
+  return requested === "direct" && process.env.HIFABU_DOMESTIC_PROXY !== "system" ? "direct" : "system";
+}
+
+export function chromeArgs({ port, profile, headless = false, network }, env = process.env) {
+  // 只给 node --test 的测试入口注入坏代理等启动参数。
+  const testRunner = process.env.NODE_TEST_CONTEXT === "child-v8" && process.argv[1]?.endsWith(".test.mjs");
+  const testArgs = testRunner && env.HIFABU_TEST_CHROME_ARGS
+    ? JSON.parse(env.HIFABU_TEST_CHROME_ARGS)
+    : [];
   return [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--no-default-browser-check",
+    ...(network === "direct" ? ["--no-proxy-server"] : []),
     ...(mockKeychainEnabled(env) ? ["--use-mock-keychain"] : []),
     ...(headless
       ? [
@@ -169,6 +180,7 @@ export function chromeArgs({ port, profile, headless = false }, env = process.en
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling",
+    ...testArgs,
   ];
 }
 
@@ -391,14 +403,14 @@ async function pickPort(accountId, profile, rejectedPorts) {
   throw new Error(`账号 ${accountId} 没有可用端口（从 ${preferred} 起探测了 64 个）`);
 }
 
-async function startChrome({ accountId, port, profile, headless, deadline }) {
+async function startChrome({ accountId, port, profile, headless, network, deadline }) {
   checkNotShuttingDown();
   const configured = readEnv("HIFABU_CHROME_BIN");
   const chrome = configured ?? findChrome();
   if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
   if (configured && !existsSync(chrome)) throw new Error(`HIFABU_CHROME_BIN 不存在：${chrome}`);
 
-  const child = spawn(chrome, chromeArgs({ port, profile, headless }), {
+  const child = spawn(chrome, chromeArgs({ port, profile, headless, network }), {
     detached: true, stdio: ["ignore", "ignore", "pipe"],
   });
   child.unref();
@@ -461,7 +473,7 @@ async function startChrome({ accountId, port, profile, headless, deadline }) {
   }
 }
 
-async function startInstance(accountId, { headless = false, background = false } = {}) {
+async function startInstance(accountId, { headless = false, background = false, network } = {}) {
   const profile = accountProfile(accountId);
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   try {
@@ -470,8 +482,13 @@ async function startInstance(accountId, { headless = false, background = false }
     /* 非 POSIX 文件系统上尽力而为 */
   }
 
+  const marker = readMarker(profile);
+  // 没有网络方式的旧标记对应升级前启动的系统代理实例。
+  if (marker?.accountId === accountId && (marker.network ?? "system") !== network) {
+    await closeAccount(accountId);
+  }
   await acquireSlot();
-  const instance = { accountId, profile, port: null, pid: null, tabs: new Set(), slotHeld: true, headless };
+  const instance = { accountId, profile, port: null, pid: null, tabs: new Set(), slotHeld: true, headless, network };
 
   try {
     checkNotShuttingDown();
@@ -488,7 +505,7 @@ async function startInstance(accountId, { headless = false, background = false }
         instance.headless = picked.headless === true;
         break;
       }
-      const child = await startChrome({ accountId, port, profile, headless, deadline });
+      const child = await startChrome({ accountId, port, profile, headless, network, deadline });
       if (!child) {
         claimedPorts.delete(port);
         rejectedPorts.add(port);
@@ -498,7 +515,7 @@ async function startInstance(accountId, { headless = false, background = false }
       instance.child = child;
       instance.pid = child.pid;
       if (background) instance.idleLimit = 2 * 60e3;
-      writeMarker(profile, { accountId, port, pid: instance.pid, startedAt: Date.now(), headless });
+      writeMarker(profile, { accountId, port, pid: instance.pid, startedAt: Date.now(), headless, network });
       break;
     }
 
@@ -536,13 +553,20 @@ async function ensureInstance(accountId, opts = {}) {
   checkNotShuttingDown();
   const shutdown = closing.get(accountId);
   if (shutdown) await shutdown;
+  const pending = starting.get(accountId);
+  if (pending) {
+    const instance = await pending;
+    if (instance.network !== opts.network) return ensureInstance(accountId, opts);
+    return instance;
+  }
   const live = instances.get(accountId);
   if (live) {
     // 想看得见（headless:false）却只有一个无头实例时，必须换：否则用户点了
     // 「打开登录窗口」，屏幕上什么都不会出现。
     const wantsVisible = opts.headless === false;
-    if (wantsVisible && live.headless) {
+    if ((wantsVisible && live.headless) || live.network !== opts.network) {
       await closeAccount(accountId);
+      return ensureInstance(accountId, opts);
     } else {
       const ready = await up(live.port);
       checkNotShuttingDown();
@@ -555,8 +579,6 @@ async function ensureInstance(accountId, opts = {}) {
     }
   }
   checkNotShuttingDown();
-  const pending = starting.get(accountId);
-  if (pending) return pending;
   const task = startInstance(accountId, opts).finally(() => starting.delete(accountId));
   starting.set(accountId, task);
   return task;
@@ -743,7 +765,10 @@ async function createForegroundTarget(port) {
   return res.json();
 }
 
-async function newTab(instance, { background }) {
+const NETWORK_ERROR = /^net::ERR_(?:PROXY_\w+|TUNNEL_CONNECTION_FAILED|TIMED_OUT|CONNECTION_\w+|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE)$/;
+const PROXY_ERROR = /^net::ERR_(?:PROXY_|TUNNEL_CONNECTION_FAILED$)/;
+
+async function newTab(instance, { background, platformLabel }) {
   clearTimeout(instance.idleTimer);
   instance.idleTimer = null;
   const target = await (background ? createBackgroundTarget(instance.port) : createForegroundTarget(instance.port));
@@ -829,21 +854,24 @@ async function newTab(instance, { background }) {
     });
 
   /** 等一个 CDP 事件；goto 用它把「导航」和「load 完成」分成两件事。 */
-  function waitEvent(method, { timeout = 30e3, what = method } = {}) {
-    return new Promise((resolveEvent, rejectEvent) => {
-      const on = (d) => {
-        if (d.method !== method) return;
-        clearTimeout(timer);
-        listeners.delete(on);
-        resolveEvent(d.params);
-      };
-      const timer = setTimeout(() => {
-        listeners.delete(on);
-        rejectEvent(new Error(`等不到${what}`));
-      }, timeout);
-      timer.unref?.();
-      listeners.add(on);
-    });
+  function waitEvent(method, timeout, timeoutError) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const on = (d) => {
+      if (d.method !== method) return;
+      cancel();
+      resolve(d.params);
+    };
+    const timer = setTimeout(() => {
+      cancel();
+      reject(timeoutError());
+    }, timeout);
+    const cancel = () => {
+      clearTimeout(timer);
+      listeners.delete(on);
+    };
+    timer.unref?.();
+    listeners.add(on);
+    return { promise, cancel };
   }
 
   const tab = {
@@ -1194,15 +1222,30 @@ async function newTab(instance, { background }) {
         await tab.eval("document.readyState");
       }
       const loadedEvent = waitUntil === "domcontentloaded" ? "Page.domContentEventFired" : "Page.loadEventFired";
-      const loaded = waitEvent(loadedEvent, { timeout, what: `页面加载（${url}）` });
-      loaded.catch(() => {}); // 下面若因 errorText 提前抛出，别留下未处理的 rejection
-      const res = await send("Page.navigate", { url });
-      if (res?.errorText) throw new Error(`打不开 ${url}：${res.errorText}`);
+      const prefix = platformLabel ? `${platformLabel}：` : "";
+      const timeoutError = () => new AdapterError("network_unreachable", `${prefix}等不到页面加载（${url}）`);
+      const loaded = waitEvent(loadedEvent, timeout, timeoutError);
+      const navigate = send("Page.navigate", { url }, tolerateTimeout ? undefined : timeout).then((res) => {
+        const errorText = res?.errorText;
+        if (!errorText) return;
+        const detail = `${prefix}打不开 ${url}：${errorText}`;
+        if (!NETWORK_ERROR.test(errorText)) throw new Error(detail);
+        let hint = "";
+        if (PROXY_ERROR.test(errorText)) {
+          hint = instance.network === "direct"
+            ? "。Hifabu 已让它直连，仍出现请更新到最新版"
+            : "。请确认代理软件开着";
+        }
+        throw new AdapterError("network_unreachable", detail + hint);
+      });
       try {
-        await loaded;
+        // 登录窗口保留重页面的容错，导航自己返回的网络错误仍会抛出。
+        await Promise.all([navigate, tolerateTimeout ? loaded.promise.catch(() => {}) : loaded.promise]);
       } catch (err) {
-        // 登录窗口：页面没触发事件不等于没打开，交给登录态轮询；导航失败（上面）仍然抛。
-        if (!tolerateTimeout) throw err;
+        if (err.message === "Page.navigate 超时") throw timeoutError();
+        throw err;
+      } finally {
+        loaded.cancel();
       }
     },
 
@@ -1268,7 +1311,7 @@ async function newTab(instance, { background }) {
  */
 export async function openAccount(options = {}) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
-  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor } = options;
+  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
   const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: true, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
   const id = requireAccountId(accountId);
@@ -1283,7 +1326,7 @@ export async function openAccount(options = {}) {
     if (!["http:", "https:", "about:"].includes(parsed.protocol)) throw new TypeError(`url 只支持 http/https：${url}`);
   }
 
-  const instance = await ensureInstance(id, { headless, background });
+  const instance = await ensureInstance(id, { headless, background, network: browserNetwork(network) });
   // reuse：复用已有标签页。传字符串时按 URL 匹配，避免拿到 about:blank
   // 这种空页（会把「已登录」误判成未登录）。
   let existing = null;
@@ -1302,13 +1345,14 @@ export async function openAccount(options = {}) {
     try {
       if (url) await existing.goto(url, gotoOpts);
       return existing;
-    } catch {
+    } catch (err) {
+      if (err?.code === "network_unreachable") throw err;
       /* 旧的废了就开新的 */
     }
   }
   let tab;
   try {
-    tab = await newTab(instance, { background });
+    tab = await newTab(instance, { background, platformLabel });
     if (clearCookiesFor) await tab.clearSiteCookies(clearCookiesFor);
     if (url) await tab.goto(url, gotoOpts);
   } catch (err) {
@@ -1444,7 +1488,7 @@ export async function adoptOrphanAccounts() {
       removeMarker(profile); // 端口被别的 profile 的 Chrome 占着：标记过期，不认领
       continue;
     }
-    const instance = { accountId: name, profile, port, pid: marker.pid ?? null, tabs: new Set(), slotHeld: false, headless: marker.headless === true };
+    const instance = { accountId: name, profile, port, pid: marker.pid ?? null, tabs: new Set(), slotHeld: false, headless: marker.headless === true, network: marker.network ?? "system" };
     if (activeInstances < POOL_LIMIT) {
       activeInstances += 1;
       instance.slotHeld = true;

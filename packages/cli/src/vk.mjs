@@ -187,6 +187,13 @@ const LOGIN_SITE = {
   douyin: "douyin.com",
   youtube: "youtube.com",
 };
+const LOGIN_BROWSER = {
+  douyin: { network: "direct", platformLabel: "抖音" },
+  xiaohongshu: { network: "direct", platformLabel: "小红书" },
+  tiktok: { network: "system", platformLabel: "TikTok" },
+  youtube: { network: "system", platformLabel: "YouTube" },
+};
+const openLoginBrowser = (platform, options) => openAccount({ ...options, ...LOGIN_BROWSER[platform] });
 
 let subscriptionCache = null;
 let probing = false;
@@ -272,7 +279,7 @@ function activeLogins() {
 
 /** 创作平台的登录页（所有登录动作都在这个域名下；www.xiaohongshu.com 的扫码会话进不了这里）。 */
 async function creatorLoginTab(accountId, { fresh = false } = {}) {
-  const tab = await openAccount({
+  const tab = await openLoginBrowser("xiaohongshu", {
     accountId,
     headless: true,
     reuse: fresh ? false : "creator.xiaohongshu.com",
@@ -297,7 +304,7 @@ async function creatorLoginTab(accountId, { fresh = false } = {}) {
  */
 async function creatorLoggedIn(accountId, knownTab = null) {
   try {
-    const tab = knownTab ?? (await openAccount({ accountId, headless: true, reuse: "creator.xiaohongshu.com" }));
+    const tab = knownTab ?? (await openLoginBrowser("xiaohongshu", { accountId, headless: true, reuse: "creator.xiaohongshu.com" }));
     return await pageLoggedIn(tab);
   } catch {
     return false;
@@ -557,7 +564,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!url) throw new Error(`${account.platform} 没有网页登录地址`);
 
       // 有头浏览器：人能看见、能操作。登录成功后这个实例保持运行，发布直接复用。
-      await openAccount({ accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+      await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
       rememberLogin(account);
       return {
         opened: true,
@@ -614,7 +621,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       const ownsBrowser = !hasLiveBrowser(accountId);
       let tab;
       try {
-        tab = await openAccount({ accountId, headless: true });
+        tab = await openLoginBrowser("xiaohongshu", { accountId, headless: true });
         await tab.clearSiteCookies(LOGIN_SITE.xiaohongshu);
         await tab.goto(XHS_LOGIN, { waitUntil: "domcontentloaded" });
         // 登录页是 SPA：等卡片渲染出来（短信或扫码任一），或者已经被跳走（本来就登录着）。
@@ -714,7 +721,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       // 只认页面：人在窗口里登录成功后，这里自然变成 ok，不依赖任何内存会话。
       if (await creatorLoggedIn(accountId)) {
         loginSessions.delete(accountId);
-        const identity = await bindXhsIdentity(accountId, await openAccount({ accountId, headless: true, reuse: "creator.xiaohongshu.com" }), log).catch(() => ({ ok: true }));
+        const identity = await bindXhsIdentity(accountId, await openLoginBrowser("xiaohongshu", { accountId, headless: true, reuse: "creator.xiaohongshu.com" }), log).catch(() => ({ ok: true }));
         if (!identity.ok) return { state: "failed", mode: "manual", reason: "identity_conflict", note: identity.message, conflict: true };
         await recordConfirmedLogin(accountId, account.state);
         closeLoginWindow(accountId, { cookieUrl: "https://creator.xiaohongshu.com" }).catch(() => {});
@@ -942,7 +949,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       }
       const url = LOGIN_URL[account.platform];
       if (!url) return core["account.reauth"]({ accountId });
-      await openAccount({ accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+      await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
       rememberLogin(account);
       log(`[reauth] 打开 ${account.platform} 登录页（账号 ${accountId}）`);
       return {

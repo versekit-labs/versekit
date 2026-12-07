@@ -84,7 +84,9 @@ function mockBrowser(pages) {
   return {
     actions, listeners,
     async open(opts) {
-      assert.deepEqual(opts, { accountId, background: true });
+      assert.equal(opts.accountId, accountId);
+      assert.equal(opts.background, true);
+      if (opts.platformLabel) assert.equal(opts.network, "direct");
       actions.push(["open", "sample-tab"]);
       return tab;
     },

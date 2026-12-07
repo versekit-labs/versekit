@@ -60,12 +60,17 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   await once(server, "listening");
   const origin = `http://127.0.0.1:${server.address().port}`;
   const accountId = "list-fixture";
-  const loginTab = await openAccount({ accountId, headless: true, url: `${origin}/login` });
+  const loginTabs = await Promise.all(["system", "direct"].map((network) => openAccount({
+    accountId: `${accountId}-${network}`, network, headless: true, url: `${origin}/login`,
+  })));
 
   const offlineDriver = (platformOrigin) => ({
     async open(options) {
-      assert.deepEqual(options, { accountId, background: true });
-      const tab = await openAccount(options);
+      assert.equal(options.accountId, accountId);
+      assert.equal(options.background, true);
+      const network = platformOrigin.includes("xiaohongshu.com") ? "direct" : "system";
+      assert.equal(options.network ?? "system", network);
+      const tab = await openAccount({ ...options, accountId: `${accountId}-${network}` });
       return {
         ...tab,
         goto(url, options) {
@@ -207,7 +212,9 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     });
   }
 
-  assert.equal(await loginTab.url(), `${origin}/login`);
-  const targets = await (await fetch(`http://127.0.0.1:${loginTab.port}/json/list`)).json();
-  assert.deepEqual(targets.filter((target) => target.type === "page").map((target) => target.url), [`${origin}/login`]);
+  for (const loginTab of loginTabs) {
+    assert.equal(await loginTab.url(), `${origin}/login`);
+    const targets = await (await fetch(`http://127.0.0.1:${loginTab.port}/json/list`)).json();
+    assert.deepEqual(targets.filter((target) => target.type === "page").map((target) => target.url), [`${origin}/login`]);
+  }
 });
