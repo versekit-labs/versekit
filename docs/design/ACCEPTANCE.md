@@ -1264,3 +1264,12 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 所有者 12-08：抖音稿点了「不发了」后再也恢复不了，而 TikTok 的「先不发」旁边有「恢复」。两种「不发」对人来说是一回事，都应该能反悔。
 
 - [ACC-restore-01] 没发出去过的 `canceled` 平台稿（没有 `external_id` / `external_url`，也没有已发出的记录）可以恢复：`PUBLISH_TRANSITIONS.canceled` 加上 `pending_confirm`，只允许经新命令 `publish.restore`（CLI `hifabu publish restore <publishId>`，HTTP `POST /api/publishes/:publishId/restore`，在 `commands.mjs` 里定义一次）走；恢复后清掉 `error_code` / `error_message`，按当前文案和素材重新算阻断，留事件。已发出过的 `canceled` 行（有外部 id 或链接）不给恢复，命令报错说人话。作品页和「今天」里「不发了」那一行和「先不发」一样显示「不发了 · 恢复」。如果这条被取消前是「结果待确认」（`result_unconfirmed`），恢复后行上加一句「上次可能已经发出去了，先到<平台>里看一眼再确认」。测试：抖音稿 `result_unconfirmed` → `publish.drop` → `publish.restore` → 回到 `pending_confirm`，带这句提示，确认后能进队列；带 `external_id` 的 `canceled` 行恢复时报错；页面上有「恢复」按钮且点了调用该命令。
+### 小红书视频封面按 2026-12 改版的真实页面设置（2026-12-08）
+
+所有者 12-08：发布机上小红书报「封面没设上：等不到封面上传入口」，这条还成了「结果待确认」。协调器用所有者给的测试号在本机真实站点复现，查清了页面现在的样子：
+
+1. 发布页「设置封面」现在是一个区块的标题（`.cover-plugin-preview .cover-plugin-title` 里的 `span`），点它什么也不会打开。真正打开编辑框的是鼠标移到封面缩略图（`.cover-plugin-preview` 里带 `background-image` 的 `.default`）上才出现的「编辑封面」按钮。
+2. 页面上还有一个 `role=dialog`、`aria-label="PK封面新功能引导"`、class `pk-cover-guide-popover` 的引导浮层。它含「封面」字样和按钮，旧代码把它当成了封面编辑框，于是在它里面一直找不到上传入口。
+3. 真正的编辑框是 `.d-modal.cover-modal.main-cover-editor-modal`，标题「设置封面」，里面有可见的 `input[type=file][accept*=image]`（class `upload-input`），旁边有「上传」字样（`span.upload-label`）；确认按钮是「完成」。把封面文件塞进这个 input 后点「完成」，编辑框关闭，缩略图的 `background-image` 换成新地址，页面出现「封面效果评估通过」。
+
+- [ACC-xhs-cover-01] 小红书适配器设置视频封面时：(a) 先把鼠标移到封面缩略图上，点「编辑封面」（找不到再退回点缩略图本身），不点「设置封面」标题；(b) 认封面编辑框时排除引导浮层（`aria-label` 含「引导」或 class 含 `guide` / `popover` 的不算），优先认 `.main-cover-editor-modal`；(c) 在编辑框里用 `input[type=file][accept*=image]` 上传，点「完成」。核对照旧按 ACC-cover-08：只看缩略图 `background-image` 地址变了不算设上，要确认新缩略图就是上传的那张（按像素比对，或与上传后编辑框里核对过像素的那张图地址相同）；换成首帧截图时仍判为没设上。改版后缩略图从 `img` 变成了 CSS `background-image`，取图和比对要跟着改，ACC-cover-08 的要求本身不放宽。(d) 测试里的模拟页面（现有 `test/xiaohongshu.test.mjs` 的模拟结构，按它现在的做法扩展，不要求另起 HTTP 模拟站）照真实结构改：发布页有区块标题「设置封面」、只在悬停时出现的「编辑封面」、一个 `PK封面新功能引导` 浮层，以及上面的编辑框；用例在这个结构下设好封面、发出笔记，没有 `cover_not_set`；ACC-cover-08 (e) 的首帧用例在新结构下照样判为没设上。修复前的代码在同一用例上失败，报「等不到封面上传入口」。(e) PR 里写明协调器用测试号在真实站点上设好封面、发成功的笔记 id。
