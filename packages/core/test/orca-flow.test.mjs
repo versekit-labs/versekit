@@ -474,7 +474,7 @@ function fakeOrca() {
       const taskId = arg("--task");
       const issue = Number(/#(\d+)/.exec(state.tasks.find((row) => row.id === taskId).task_title)[1]);
       const agent = arg("--agent");
-      const model = arg("--model");
+      const model = args.includes("--model") ? arg("--model") : null;
       const retryOf = args.includes("--retry-of") ? arg("--retry-of") : null;
       const dispatchId = `start-${state.starts.length + 1}`;
       const worktree = arg("--worktree");
@@ -506,7 +506,7 @@ function fakeOrca() {
 
 async function offlineTick(t, {
   issues, pulls = [], prViews = {}, comments = {}, tasks = [], workers = [], worktrees = [],
-  fail = {}, lanes = 2, acceptMax = 0,
+  fail = {}, lanes = 2, acceptMax = 0, deepSeek = [],
 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
@@ -517,6 +517,16 @@ async function offlineTick(t, {
   writeFileSync(join(dir, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
   writeFileSync(join(dir, "codex"), "#!/bin/sh\necho 'Logged in'\n", { mode: 0o755 });
   writeFileSync(join(dir, "agy"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+  writeFileSync(join(dir, "opencode"), "#!/bin/sh\nprintf '%s\\n' 'Alibaba Token Plan (China)'\n", { mode: 0o755 });
+  writeFileSync(join(dir, "curl"), `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const url = new URL(process.argv.at(-1));
+const channels = { 'ark.cn-beijing.volces.com': 'volc', 'token-plan.cn-beijing.maas.aliyuncs.com': 'qwen' };
+const channel = channels[url.hostname];
+if (!channel) process.exit(87);
+appendFileSync(process.env.FIXTURE_DEEPSEEK_LOG, channel + '\\n');
+console.log('{}\\n' + (${JSON.stringify(deepSeek)}.includes(channel) ? 200 : 401));
+`, { mode: 0o755 });
   // CI 的 HEAD 可能是 detached。测试让协调器钩子看到分支，并拦住任何真实 fetch / checkout。
   writeFileSync(join(dir, "git"), `#!/bin/sh
 case "$1" in
@@ -574,7 +584,9 @@ esac
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.url", GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
     GIT_ALLOW_PROTOCOL: "file", GH_TOKEN: "fixture", AGENTCTL_API_BASE: `http://127.0.0.1:${server.address().port}`,
     CLAUDE_PROBE: "0", CODEX_BIN: "codex", AGY_BIN: "agy", IMPL_CHANNEL: "", IMPL_MODEL: "",
-    ARKCLI_CODING_PLAN_API_KEY: "", QWEN_TOKEN_PLAN_CN_API_KEY: "",
+    ARKCLI_CODING_PLAN_API_KEY: deepSeek.includes("volc") ? "fixture" : "",
+    QWEN_TOKEN_PLAN_CN_API_KEY: deepSeek.includes("qwen") ? "fixture" : "",
+    FIXTURE_DEEPSEEK_LOG: join(dir, "deepseek-probes"), OPENCODE_CONFIG_FILE: join(dir, "opencode-config.json"),
   };
   return {
     dir,
@@ -705,6 +717,89 @@ test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实
   assert.equal(replacement.spec, spec);
   assert.equal(replacement.task_title, title);
   assert.match(result.log, /Codex 额度用完.*#542 改派 Sonnet/);
+});
+
+test("ACC-harness-route-09：12-08 火山额度报错按 +0800 写冷却，在原 head 改派独立验收", async (t) => {
+  const issue = 549;
+  const spec = `原验收任务书\nhead_sha: ${testHead}`;
+  const title = taskTitle("accept", issue, testHead.slice(0, 7));
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(issue, "review")], acceptMax: 1, deepSeek: ["volc", "qwen"],
+    tasks: [{ ...task("accept", title), spec }, task("impl", taskTitle("impl", issue), "completed")],
+    workers: [
+      neonWorker("volc-limit", "accept", issue, [
+        "Error: You have exceeded the 5-hour usage quota. It will reset at 2026-12-08 23:57:01 +0800 CST",
+        "❯",
+      ], "opencode"),
+      completedBuild("impl", "antigravity", "gemini-4-neon-high"),
+    ],
+  });
+  // 固定 dsh-model.sh 的时钟，避免旧实况的冷却记录在测试检查前被正常清理。
+  const reset = Date.parse("2026-12-08T15:57:01Z") / 1000;
+  writeFileSync(join(runner.dir, "date"), `#!/bin/sh\necho ${reset - 60}\n`, { mode: 0o755 });
+
+  const result = await runner.tick();
+  assert.equal(readFileSync(join(runner.dir, "volc-exhausted"), "utf8"), `${reset}\t2026-12-08 23:57:01 +0800\n`);
+  assert.equal(existsSync(join(runner.dir, "qwen-exhausted")), false);
+  assert.equal(existsSync(join(runner.dir, "deepseek-probes")), false);
+  assert.deepEqual(result.stops, ["volc-limit"]);
+  assert.deepEqual(result.starts.map(({ agent, model, worktree }) => [agent, model, worktree]),
+    [["codex", "gpt-6.2-sol", `id:repo::/wt/issue-${issue}`]]);
+  const replacement = result.tasks.find((row) => row.id === result.starts[0].taskId);
+  assert.equal(replacement.spec, spec);
+  assert.equal(replacement.task_title, title);
+  assert.match(result.log, /DeepSeek（火山） 额度用完，到 2026-12-08 23:57:01 \+0800 为止 → #549 改派 Codex/);
+});
+
+test("ACC-harness-route-09：千问两种额度报错都改派，无法解析恢复时间时冷却一小时", async (t) => {
+  const cases = [
+    { issue: 550, id: "qwen-code", notice: '\x1b[31mError: {"code":"AccountQuotaExceeded"}\x1b[0m' },
+    { issue: 551, id: "qwen-message", notice: "Error: quota exceeded. It will reset at unknown" },
+  ];
+  const runner = await offlineTick(t, {
+    issues: cases.map(({ issue }) => boardIssue(issue, "review")), acceptMax: cases.length,
+    tasks: cases.map(({ issue, id }) => ({
+      ...task(id, taskTitle("accept", issue, testHead.slice(0, 7))),
+      display_name: `#${issue} 验收（opencode/deepseek-v4.1-flash-1017）`, spec: "原验收任务书",
+    })),
+    workers: cases.map(({ issue, id, notice }) => neonWorker(id, id, issue, [notice, "❯"], "opencode")),
+  });
+
+  const start = Math.floor(Date.now() / 1000);
+  const result = await runner.tick();
+  const [until] = readFileSync(join(runner.dir, "qwen-exhausted"), "utf8").trim().split("\t");
+  assert.ok(Number(until) >= start + 3600 && Number(until) <= Math.floor(Date.now() / 1000) + 3600, until);
+  assert.equal(existsSync(join(runner.dir, "volc-exhausted")), false);
+  assert.deepEqual(result.stops, cases.map(({ id }) => id));
+  assert.deepEqual(result.starts.map(({ issue, agent }) => [issue, agent]), [[550, "antigravity"], [551, "antigravity"]]);
+  assert.match(result.log, /DeepSeek（千问） 额度用完.*#551 改派 Neon/);
+});
+
+test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷却时改派 Codex", async (t) => {
+  const issue = 552;
+  const doing = boardIssue(issue, "doing");
+  doing.labels.push({ name: "model:deepseek" });
+  const impl = { ...task("impl", taskTitle("impl", issue)), spec: "原实现任务书" };
+  const worker = neonWorker("volc-limit", "impl", issue, ["Error: quota exceeded"], "opencode");
+  const options = { issues: [doing], tasks: [impl], workers: [worker], deepSeek: ["volc", "qwen"] };
+  const alternate = await offlineTick(t, options);
+  const fallback = await offlineTick(t, options);
+  const until = Math.floor(Date.now() / 1000) + 3600;
+  writeFileSync(join(fallback.dir, "qwen-exhausted"), `${until}\tfixture\n`);
+
+  const switched = await alternate.tick();
+  assert.deepEqual(switched.stops, ["volc-limit"]);
+  assert.deepEqual(switched.starts.map(({ agent, worktree }) => [agent, worktree]),
+    [["opencode", `id:repo::/wt/issue-${issue}`]]);
+  assert.equal(readFileSync(join(alternate.dir, "deepseek-probes"), "utf8"), "qwen\n");
+  assert.match(switched.tasks[0].display_name, /（opencode\/deepseek-v4\.1-flash-1017）$/);
+  assert.match(switched.log, /#552 改派 DeepSeek（qwen\/deepseek-v4\.1-flash-1017）/);
+
+  const rerouted = await fallback.tick();
+  assert.deepEqual(rerouted.stops, ["volc-limit"]);
+  assert.deepEqual(rerouted.starts.map(({ agent, worktree }) => [agent, worktree]),
+    [["codex", `id:repo::/wt/issue-${issue}`]]);
+  assert.equal(existsSync(join(fallback.dir, "deepseek-probes")), false);
 });
 
 test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立模型则本轮停派", async (t) => {

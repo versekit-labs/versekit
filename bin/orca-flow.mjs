@@ -158,7 +158,7 @@ function latestBuildProvider(state, issue) {
   if (provider?.id && (provider.id !== "opencode" || provider.model)) return provider;
 
   // opencode 的启动参数不携带 --model，选中的 DeepSeek 模型随 Orca Task 显示名保留。
-  const recordedModel = /（opencode\/([^）]+)）$/.exec(buildTasks.get(w.taskId).display_name ?? "")?.[1];
+  const recordedModel = recordedOpencodeModel(buildTasks.get(w.taskId));
   if (recordedModel && (!provider?.id || provider.id === "opencode")) return { id: "opencode", model: recordedModel };
 
   // Orca 回收终端后会清空 projection.provider，但仍保留该 Dispatch 的启动参数。
@@ -176,6 +176,10 @@ function latestBuildProvider(state, issue) {
 
 function buildDisplay(display, channel) {
   return channel?.agent === "opencode" ? `${display}（opencode/${channel.model}）` : display;
+}
+
+function recordedOpencodeModel(task) {
+  return /（opencode\/([^）]+)）$/.exec(task.display_name ?? "")?.[1];
 }
 
 /**
@@ -906,12 +910,40 @@ function neonStalledAtPrompt(w, lines, now) {
   return commit.code === 0 && now - committedAt > NEON_IDLE_MS;
 }
 
+const VOLC_EXHAUSTED = "volc-exhausted";
+const QWEN_EXHAUSTED = "qwen-exhausted";
+
+function opencodeExhaustion(w, task, lines, now) {
+  const notice = /\b(?:exceeded\s+the\s+.*?\s+usage\s+quota|AccountQuotaExceeded|quota\s+exceeded)\b/i;
+  const last = lines.findLastIndex((line) => notice.test(line));
+  if (last === -1) return null;
+
+  // 数字偏移足够确定时区，终端里的 CST 等缩写可能有歧义。
+  const message = lines.slice(last, last + 3).join(" ");
+  const reset = /\bIt will reset at\s+(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:\s*(Z|[+-]\d{2}:?\d{2}|UTC|GMT))?(?=$|[\s.。"')\]}])/i.exec(message);
+  const zone = reset?.[3]?.replace(/^(?:UTC|GMT)$/i, "Z") ?? "";
+  const parsed = reset ? Date.parse(`${reset[1]}T${reset[2]}${zone}`) : NaN;
+  const until = Number.isFinite(parsed) ? parsed : now + 3600 * 1000;
+  // 旧验收任务没有记录模型，终端仍可能显示所用的 DeepSeek 模型。
+  const model = w.projection.provider.model || recordedOpencodeModel(task) || lines.join(" ");
+  const qwen = /\b(?:qwen|alibaba-token-plan-cn|deepseek-v4\.1-flash-1017)\b|千问/i.test(model);
+  const text = Number.isFinite(parsed)
+    ? [reset[1], reset[2], reset[3]].filter(Boolean).join(" ")
+    : fmtLocal(new Date(until));
+  return {
+    file: qwen ? QWEN_EXHAUSTED : VOLC_EXHAUSTED,
+    source: `DeepSeek（${qwen ? "千问" : "火山"}）`, reason: "额度用完",
+    cooldown: { until: Math.floor(until / 1000), text },
+  };
+}
+
 function quotaSignal(w, task, tail, now) {
   if (w.projection.provider.id === "codex") {
     const cooldown = codexExhaustion(tail, now);
     return cooldown && { file: "codex-exhausted", cooldown, reason: "额度用完" };
   }
   const lines = stripVTControlCharacters(tail).split("\n").map((line) => line.trim()).filter(Boolean).slice(-40);
+  if (w.projection.provider.id === "opencode") return opencodeExhaustion(w, task, lines, now);
   // Neon 的空提示符上方可能有一整行界面分隔线，保留它上方的错误或活动状态作为判断依据。
   if (lines.at(-1) === ">" && /^─{2,}$/.test(lines.at(-2) ?? "")) lines.splice(-2, 1);
   const cooldown = neonExhaustion(lines, now);
@@ -922,7 +954,7 @@ function quotaSignal(w, task, tail, now) {
 
 function rerouteQuotaWorkers(state, ctx, {
   dryRun = false, now = Date.now(), stateDir = process.env.STATE_DIR ?? STATE_DIR,
-  agents = ["codex", "antigravity"], io = {}, report,
+  agents = ["codex", "antigravity", "opencode"], io = {}, report,
 } = {}) {
   const f = {
     read: readWorkerTail,
@@ -947,7 +979,7 @@ function rerouteQuotaWorkers(state, ctx, {
     }
   }
 
-  // 先记录本轮所有冷却，再为每张单选通道。两个通道同时耗尽时直接兜底。
+  // 先记录本轮所有冷却，再为每张单选通道。同轮耗尽的通道一律跳过。
   for (const w of state.workers) {
     const agent = w.projection?.provider?.id;
     if (!isActive(w) || !agents.includes(agent)) continue;
@@ -956,7 +988,7 @@ function rerouteQuotaWorkers(state, ctx, {
     if (!meta) continue;
     const signal = quotaSignal(w, task, f.read(w.dispatchId), now);
     if (!signal) continue;
-    const { file, cooldown, reason } = signal;
+    const { file, cooldown, reason, source = STARTUP_CHANNEL[agent] } = signal;
     try {
       const keep = cooldowns.get(file) ?? quotaCooldown(stateDir, file, now);
       if (!keep || keep.until < cooldown.until) {
@@ -968,19 +1000,21 @@ function rerouteQuotaWorkers(state, ctx, {
       } else {
         cooldowns.set(file, keep);
       }
-      pending.push({ w, task, meta, agent, file, reason });
+      pending.push({ w, task, meta, agent, file, reason, source });
     } catch (err) {
-      failed(meta.issue, `${STARTUP_CHANNEL[agent]} 冷却记录写入失败`, err);
+      failed(meta.issue, `${source} 冷却记录写入失败`, err);
     }
   }
 
-  for (const { w, task, meta, agent, file, reason } of pending) {
+  for (const { w, task, meta, agent, file, reason, source } of pending) {
     const { issue, kind } = meta;
-    const source = STARTUP_CHANNEL[agent];
     const cooldown = cooldowns.get(file);
     const detail = `${source} ${reason}，到 ${cooldown.text} 为止`;
     if (dryRun) {
-      log(`  [dry-run] ${detail} → #${issue} 将尝试改派 ${agent === "codex" ? "Neon" : "Codex"}，不可用时尝试 Sonnet`);
+      const candidates = agent === "opencode"
+        ? kind === "accept" ? "Neon → Codex → Sonnet" : "备用 DeepSeek → Codex → Neon → Sonnet"
+        : agent === "codex" ? "Neon → Sonnet" : "Codex → Sonnet";
+      log(`  [dry-run] ${detail} → #${issue} 将尝试改派 ${candidates}`);
       continue;
     }
     try {
@@ -994,16 +1028,17 @@ function rerouteQuotaWorkers(state, ctx, {
       const labels = (state.board?.rows ?? []).find((i) => i.number === issue)?.labels ?? [];
       const previous = kind === "accept" ? latestBuildProvider(state, issue) : undefined;
       const channel = f.choose(role, labels, round, {
-        stateDir, replacingAgent: agent, previousAgent: previous?.id, previousModel: previous?.model,
+        stateDir, replacingAgent: agent, previousAgent: previous?.id, previousModel: previous?.model, exhaustedFile: file,
       });
-      const target = STARTUP_CHANNEL[channel.agent];
+      const target = channel.agent === "opencode" ? "DeepSeek" : STARTUP_CHANNEL[channel.agent];
       log(`  ⚠ ${detail} → #${issue} 改派 ${target}（${channel.channel}/${channel.model}），原 worktree 接着做`);
       // 验收的原任务书与标题保留 head 和去重键。改派说明随任务显示名及日志记录。
       const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（${source}）因${reason}被停掉，本次改派 ${target}。本 worktree 里已有它的提交与未提交改动：先 git status / git log 看进度，接着做，不要重做、不要丢弃。`;
       const title = agent === "codex" && kind !== "accept"
         ? taskTitle(kind, issue, `${kind === "rework" ? `r${round}-` : ""}${target.toLowerCase()}`)
         : task.task_title;
-      const taskId = f.createTask(ctx, { title, display: `#${issue} ${KINDS[kind]}（改派 ${target}）`, spec, deps: task.deps, dryRun });
+      const display = buildDisplay(`#${issue} ${KINDS[kind]}（改派 ${target}）`, channel);
+      const taskId = f.createTask(ctx, { title, display, spec, deps: task.deps, dryRun });
       const started = f.start(ctx, { taskId, placement: { worktreeId }, channel, label: `改派 #${issue}`, dryRun });
       if (kind !== "accept") f.link(started.worktreeId, { issue, status: "in-progress", comment: `${source} ${reason}，改派 ${target}` }, dryRun);
       if (kind === "rework") replaceReworkDispatch(issue, w.dispatchId, started.dispatchId);
@@ -1017,18 +1052,45 @@ function rerouteQuotaWorkers(state, ctx, {
 
 /** 选通道：沿用 bin/worker-channel.sh 的规则，验收优先 DeepSeek。 */
 export function chooseChannel(role, labels = [], round = "", {
-  dryRun = false, previousAgent, previousModel, replacingAgent, stateDir = process.env.STATE_DIR ?? STATE_DIR,
+  dryRun = false, previousAgent, previousModel, replacingAgent, exhaustedFile,
+  stateDir = process.env.STATE_DIR ?? STATE_DIR,
 } = {}) {
-  const args = ["--role", role];
-  if (labels.length) args.push("--labels", labels.join(","));
-  if (round !== "") args.push("--round", String(round));
+  const env = { ...process.env, STATE_DIR: stateDir };
+  if (quotaCooldown(stateDir, QWEN_EXHAUSTED, Date.now())) env.QWEN_TOKEN_PLAN_CN_API_KEY = "";
+  const replacingDeepSeek = replacingAgent === "opencode";
+  const replacingBuild = replacingDeepSeek && role !== "acceptance";
+  const selector = join(ROOT, "bin/worker-channel.sh");
+  if (replacingBuild) {
+    // 先按现有 DeepSeek 选路试备用通道，明确停用本次报错的通道。
+    const exhaustedKey = exhaustedFile === QWEN_EXHAUSTED ? "QWEN_TOKEN_PLAN_CN_API_KEY" : "ARKCLI_CODING_PLAN_API_KEY";
+    const alternate = run(selector, ["--role", "engineer"], {
+      env: { ...env, IMPL_CHANNEL: "dsh", IMPL_MODEL: "", [exhaustedKey]: "" },
+    });
+    if (alternate.code === 0) {
+      try {
+        return selectedChannel(alternate.stdout, dryRun);
+      } catch (err) {
+        log(`  · DeepSeek 备用通道不可用（${err.message}）`);
+      }
+    }
+    env.IMPL_CHANNEL = env.IMPL_MODEL = "";
+  }
+  if (replacingDeepSeek) env.ARKCLI_CODING_PLAN_API_KEY = env.QWEN_TOKEN_PLAN_CN_API_KEY = "";
+
+  const args = ["--role", replacingBuild ? "engineer" : role];
+  if (!replacingBuild && labels.length) args.push("--labels", labels.join(","));
+  if (!replacingBuild && round !== "") args.push("--round", String(round));
   if (previousAgent) args.push("--previous-agent", previousAgent);
   if (previousModel) args.push("--previous-model", previousModel);
-  if (replacingAgent) args.push("--replacing-agent", replacingAgent);
+  if (replacingAgent && !replacingDeepSeek) args.push("--replacing-agent", replacingAgent);
   // 冷却文件与 orca-flow 写的是同一个目录（别的项目各用自己的 <项目>-state）。
-  const r = run(join(ROOT, "bin/worker-channel.sh"), args, { env: { ...process.env, STATE_DIR: stateDir } });
+  const r = run(selector, args, { env });
   if (r.code !== 0) throw new Error(`没有可用通道（${role}）：${r.stderr.trim().slice(0, 300)}`);
-  const [ch, model, reason] = r.stdout.trim().split("|");
+  return selectedChannel(r.stdout, dryRun);
+}
+
+function selectedChannel(stdout, dryRun) {
+  const [ch, model, reason] = stdout.trim().split("|");
   if (ch === "claude") return { agent: "claude", model, reason, channel: ch };
   if (ch === "codex") return { agent: "codex", model, reason, channel: ch };
   if (ch === "antigravity") return { agent: "antigravity", model, reason, channel: ch };
@@ -1386,7 +1448,7 @@ export async function tick({ dryRun = false } = {}) {
         log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}，${channel.reason}）`);
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
-          display: `#${q.number} 验收`,
+          display: buildDisplay(`#${q.number} 验收`, channel),
           spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict }),
           dryRun,
         });
