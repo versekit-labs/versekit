@@ -308,16 +308,12 @@ test("ACC-edit-15 旧版已退回稿的确认卡与编辑表单使用当前文�
   const unchanged = ch.updates().at(-1).card;
   assert.match(text(unchanged), /没有改动/);
 
-  const remove = unchanged.body.elements.find((el) => el.text?.content === "删掉链接");
-  assert.ok(remove);
-  await click(ch, unchanged, "publish.edit", { value: remove.behaviors[0].value });
-  const ready = ch.updates().at(-1).card;
-  assert.doesNotMatch(text(ready), /B站不能放链接/);
-  await click(ch, ready, "publish.approve");
+  assert.doesNotMatch(text(unchanged), /不能放链接|删掉链接/);
+  await click(ch, unchanged, "publish.approve");
   assert.equal(stateOf(publishId), "queued");
   const { copy } = publishInputFor(publishId);
   assert.equal(copy.title, title);
-  assert.equal(copy.body, "第二版正文");
+  assert.equal(copy.body, body);
   assert.deepEqual(copy.tags, ["新话题"]);
 });
 
@@ -412,29 +408,28 @@ test("ACC-v2-card-02 平台规则（#151）拒绝的改动：留在表单里，�
   assert.ok(ch.updates().at(-1).card.body.elements.some((e) => e.tag === "form"));
 });
 
-test("ACC-card-05 删除文案里的链接并原地重画，正文可以改或清空", async () => {
+test("ACC-card-05 / ACC-nolink-01 确认卡不提示删链接，旧按钮只刷新，正文仍可改或清空", async () => {
   const f = fixture();
   const ch = fakeChannel();
   const publishId = f.pubs["0:douyin"];
   const copy = { title: "看这里 www.example.com", body: "开头\nhttps://example.org/guide\n结尾", tags: ["露营", "example.net"] };
   db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(copy), publishId);
   const first = await deliverNewWork(f, ch);
-  assert.match(text(first), /抖音不能放链接/);
-  const remove = first.body.elements.find((el) => el.text?.content === "删掉链接");
-  assert.ok(remove);
-  assert.equal(remove.behaviors[0].value.cmd, "publish.edit");
-  assert.equal((await click(ch, first, "publish.edit", { messageId: "om_1" })).ok, true);
-  assert.deepEqual(JSON.parse(store.getPublish(publishId).overrides_json), { title: "看这里", body: "开头\n\n结尾", tags: ["露营"] });
+  assert.doesNotMatch(text(first), /不能放链接|删掉链接/);
+  assert.ok(cb(first, "publish.approve"));
+  const oldButton = { ...cb(first, "publish.approve"), cmd: "publish.edit", args: { publishId, stripLinks: true } };
+  assert.equal((await click(ch, first, "publish.edit", { messageId: "om_1", value: oldButton })).ok, true);
+  assert.deepEqual(JSON.parse(store.getPublish(publishId).overrides_json), copy);
   const confirm = ch.updates().at(-1).card;
   assert.equal(ch.updates().at(-1).messageId, "om_1");
-  assert.doesNotMatch(text(confirm), /example\./);
-  assert.ok(!cb(confirm, "publish.edit"), "没有链接时不再显示删链接按钮");
+  assert.match(text(confirm), /https:\/\/example\.org\/guide/);
+  assert.ok(!cb(confirm, "publish.edit"));
 
   await click(ch, confirm, "card.edit", { messageId: "om_1" });
   const edit = ch.updates().at(-1).card;
   const form = edit.body.elements.find((el) => el.tag === "form");
   const body = form.elements.find((el) => el.name === "body_douyin");
-  assert.equal(body.default_value, "开头\n\n结尾");
+  assert.equal(body.default_value, copy.body);
   assert.equal(body.input_type, "multiline_text");
   await click(ch, edit, "publish.edit", { messageId: "om_1", form: { body_douyin: "改过的正文\n还有第二行" } });
   assert.match(text(ch.updates().at(-1).card), /改过的正文/);

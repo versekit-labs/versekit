@@ -11,7 +11,7 @@
 
 import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
-import { copyFieldLabel, copyLabel, copyPlatformOf } from "./plan-rules.mjs";
+import { copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
 import { pausedAccountIds, view as egressView } from "./egress.mjs";
@@ -520,7 +520,7 @@ function problemRows(rows) {
     if (covered.has(row.id)) return [];
     const edits = publishedEditStatus(row);
     const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private" || resultUnconfirmed(row);
-    return existing || edits.pendingEdit || edits.publishedLinks.length ? [{ row, ...edits }] : [];
+    return existing || edits.pendingEdit ? [{ row, ...edits }] : [];
   });
 }
 
@@ -530,7 +530,7 @@ function todayRows(conn, groupId) {
       `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt,
               p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId, p.overrides_json,
               p.account_id AS accountId, a.platform, a.handle, a.state AS accountState, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
-              w.title AS workTitle, c.title AS cutTitle, w.meta_json AS work_meta, v.meta_json AS version_meta, v.language
+              w.title AS workTitle, c.title AS cutTitle, v.language
          FROM publish p
          JOIN account a ON a.id = p.account_id
          JOIN work w ON w.id = p.work_id
@@ -609,24 +609,20 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     if (count) arrivals.push({ workId: work.workId, count, message: relayArrivalMessage(work.title, count) });
   }
 
-  const problems = problemRows(rows).map(({ row, pendingEdit, publishedLinks }) => {
+  const problems = problemRows(rows).map(({ row, pendingEdit }) => {
     const error = row.error_code ? { code: row.error_code, message: row.error_message } : null;
-    if (!pendingEdit && !publishedLinks.length) return { ...item(row), error };
+    if (!pendingEdit) return { ...item(row), error };
 
     const platform = copyLabel(row.platform);
-    const linkedFields = publishedLinks.map(({ field, matches }) => `${copyFieldLabel(field)}里有链接（${matches.join("、")}）`);
-    const editError = linkedFields.length
-      ? { code: "copy_has_link", message: `${platform}不能放链接，只有 YouTube 可以。已发出的${linkedFields.join("、")}，去${platform}里删掉。` }
-      : { code: "published_copy_changed", message: `已发出的和最新文案不一样，请在${platform}里编辑。` };
+    const editError = { code: "published_copy_changed", message: `已发出的和最新文案不一样，请在${platform}里编辑。` };
     const args = { publishId: row.id };
     return {
       ...item(row), error: error ?? editError, url: row.url,
-      ...(pendingEdit ? { pendingEdit } : {}),
-      ...(publishedLinks.length ? { publishedLinks } : {}),
+      pendingEdit,
       actions: [
         ...(row.url ? [{ label: "打开这条", url: row.url }] : []),
-        { label: pendingEdit ? "我已在平台上改好" : "我已改好", command: "publish.markEdited", args },
-        ...(pendingEdit ? [{ label: "不改了", command: "publish.discardEdit", args }] : []),
+        { label: "我已在平台上改好", command: "publish.markEdited", args },
+        { label: "不改了", command: "publish.discardEdit", args },
       ],
     };
   });

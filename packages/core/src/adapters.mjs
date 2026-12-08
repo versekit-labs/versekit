@@ -10,8 +10,7 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, resolvePublishCopy } from "./publish-flow.mjs";
-import { publishCopyLinkBlockers } from "./blockers.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
@@ -325,15 +324,6 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         return { state: getPublishRow(publishId)?.state, error: recorded.code };
       }
 
-      const copy = resolvePublishCopy(publishId);
-      const links = publishCopyLinkBlockers(row.platform, copy, copy.overridesJson);
-      if (links.length) {
-        const errorCode = "copy_has_link";
-        const message = `${links.map((issue) => issue.message).join("；")}。删掉链接后再重试。`;
-        transitionPublish(publishId, "blocked", { reason: errorCode, patch: { error_code: errorCode, error_message: message } });
-        return { state: "blocked", error: errorCode };
-      }
-
       // 暂停中的账号不再发（#143）：TikTok 判了 spam_risk_* / 活跃用户上限后，账号已被暂停；
       // 队列里同账号的其他平台稿不能绕过暂停继续往外发。不静默：转「待人处理」并留事件。
       if (adapter.adapter.respectsPause) resumeLapsedPauses(adapter);
@@ -403,7 +393,7 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
           onStep: (step) => {
             if (step) progress.step = String(step).slice(0, 80);
           },
-        }, copy, adapter.cover ?? null);
+        }, undefined, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
       const deadline = new Promise((_, reject) => {

@@ -14,6 +14,7 @@ import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLi
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
+import { copyFieldLabel, copyLabel, copyPlatformOf } from "../../core/src/plan-rules.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createMakerInbox, directRetryDelay, publisherQueued, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
@@ -30,6 +31,31 @@ const projectIdPattern = /^[A-Za-z0-9_-]{1,100}$/;
 const isRecord = (value) => value != null && typeof value === "object" && !Array.isArray(value);
 const heartbeatMs = 2000;
 const leaseMs = 60_000;
+
+const LINK_PREFIX = /^(?:https?:\/\/|www\.)/i;
+const LINK_TEXT = /(?:https?:\/\/|www\.)[^\s<>"'`()[\]{}，。！？；：、（）【】《》“”‘’]*|(?<![a-z\d-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+(?:com|net|org|ai|io|cn|co|app|dev|me|tv|ly|gg|xyz|info)(?![a-z\d-]|\.[a-z\d-])/gi;
+
+function trimLink(link) {
+  const prefix = LINK_PREFIX.exec(link)?.[0] ?? "";
+  return prefix + link.slice(prefix.length).replace(/[.?!;:,]+$/, "");
+}
+
+// 制作机的交付预检按字段报告链接，供用户决定是否在交付前改文案。
+function copyLinkAdvisories(platform, { title, body, tags }) {
+  if (["youtube", "web"].includes(copyPlatformOf(platform))) return [];
+  const label = copyLabel(platform);
+  const advisories = [];
+  for (const [field, values] of Object.entries({ title: [title], body: [body], tags })) {
+    const matches = [...new Set(values.flatMap((value) => String(value ?? "").match(LINK_TEXT) ?? []).map(trimLink))];
+    if (!matches.length) continue;
+    advisories.push({
+      code: "copy_has_link", field, matches, blocksConfirm: false,
+      message: `${label}不能放链接，只有 YouTube 可以（${copyFieldLabel(field)}：${matches.join("、")}）`,
+      nextStep: "删掉链接",
+    });
+  }
+  return advisories;
+}
 
 function statIfPresent(path) {
   return statSync(path, { throwIfNoEntry: false });
@@ -897,7 +923,8 @@ try {
       const handlers = {
         ...cloud,
         ...createDeliveryHandlers({
-          makerConnection, state, uploadQueue, directDelivery, defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
+          makerConnection, state, uploadQueue, directDelivery, copyAdvisories: copyLinkAdvisories,
+          defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
         }),
         scan: scanProject,
         async "group.list"() {

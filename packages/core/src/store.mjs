@@ -13,7 +13,7 @@ import {
 } from "./baseline.mjs";
 import { collectWindow, DAILY_MS, isScheduledList, planCollectDetails } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
-import { copyBlockers, publishCopyLinkBlockers } from "./blockers.mjs";
+import { copyBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
@@ -1100,13 +1100,8 @@ export const copyRowFields = (copy) => ({ work_title: copy.title, meta_json: cop
 
 const PUBLISHED_STATES = new Set(["published", "published_limited"]);
 
-export function publishedEditStatus(row, copy = null) {
-  if (!PUBLISHED_STATES.has(row.state)) return { pendingEdit: null, publishedLinks: [] };
-  const overrides = asObject(row.overrides_json);
-  const issues = publishCopyLinkBlockers(row.platform, copy ?? effectiveCopyOfRow(row), row.overrides_json);
-  const cleared = overrides.publishedLinksCleared ?? {};
-  const publishedLinks = issues.filter(({ field, matches }) => JSON.stringify(cleared[field]) !== JSON.stringify(matches));
-  return { pendingEdit: overrides.pendingEdit ?? null, publishedLinks };
+export function publishedEditStatus(row) {
+  return { pendingEdit: PUBLISHED_STATES.has(row.state) ? asObject(row.overrides_json).pendingEdit ?? null : null };
 }
 
 /**
@@ -1308,7 +1303,7 @@ function workView(work, coverAdapters, preflightDraft) {
         publishedAt: p.published_at ?? null,
         accountId: p.account_id,
         // 现算：文案、账号与适配器预检的阻断和提醒。
-        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ id: p.id, platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy, overrides: p.overrides_json }, preflightDraft) : [],
+        blockers: CONFIRMABLE_STATES.includes(p.state) ? blockersFor({ id: p.id, platform: p.platform, accountId: p.account_id, accountState: p.account_state, lastOkAt: p.account_last_ok_at, copy }, preflightDraft) : [],
         // 点过「现在发」却被平台规则挡住、至今仍挡着的：原因和最近能发的时间留在行上，刷新后还在（ACC-confirm-fb-08）。
         ...nowBlockField(p.id, p.state),
         };
@@ -2835,9 +2830,9 @@ export function missingPlatformSettings(row) {
  * 一条待确认平台稿的阻断或提醒：每次读取时现算，不存库。
  * blocksConfirm 为 false 的项目只提示，文案问题另带 field。
  */
-export function blockersFor({ id, platform, accountId = null, accountState, lastOkAt = null, copy, overrides }, preflightDraft) {
+export function blockersFor({ id, platform, accountId = null, accountState, lastOkAt = null, copy }, preflightDraft) {
   const name = platformName(platform);
-  const out = copyBlockers(platform, copy, overrides);
+  const out = copyBlockers(platform, copy);
   const preflight = preflightDraft?.({ id, platform });
   if (preflight) out.push(preflight);
   if (accountState === "banned") out.push({ code: "account_banned", blocksConfirm: true, message: `${name}账号被平台封禁`, nextStep: "换号或申诉解封", accountId });
@@ -2864,7 +2859,7 @@ export function publishBlockers(ids, preflightDraft) {
     .all(...ids);
   for (const r of rows) {
     const copy = effectiveCopyOfRow(r);
-    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ id: r.id, platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy, overrides: r.overrides_json }, preflightDraft) : [];
+    out[r.id] = CONFIRMABLE_STATES.includes(r.state) ? blockersFor({ id: r.id, platform: r.platform, accountId: r.account_id, accountState: r.account_state, lastOkAt: r.last_ok_at, copy }, preflightDraft) : [];
   }
   return out;
 }
@@ -2877,7 +2872,6 @@ const PLATFORM_ORDER = ["xiaohongshu", "douyin", "shipinhao", "bilibili", "tikto
 export function blockedSentences(rows) {
   const kinds = [
     [(b) => b.code === "copy_too_long", "的文案要先改短"],
-    [(b) => b.code === "copy_has_link", "的文案要先删掉链接"],
     [(b) => b.code === "preflight_failed", "的文案要先改"],
     [(b) => b.code === "account_banned", "的账号被封禁，要先换号或申诉"],
   ];
@@ -3077,29 +3071,19 @@ export function markPublishEdited({ publishId }) {
   return inTransaction(() => {
     const row = requirePublishedForEdit(publishId);
     const overrides = asObject(row.overrides_json);
-    const { pendingEdit, publishedLinks } = publishedEditStatus(row, resolvePublishCopy(publishId));
+    const { pendingEdit } = overrides;
     const result = { publishId, state: row.state };
-    if (!pendingEdit && !publishedLinks.length) return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
+    if (!pendingEdit) return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
 
     const conn = open();
-    const fields = pendingEdit ? Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => Object.hasOwn(pendingEdit, field)) : [];
-    let message;
-    if (pendingEdit) {
-      const before = overrides.relayPublishedV1 ?? publishedSnapshot(conn, row);
-      overrides.relayPublishedV1 = { ...before, ...Object.fromEntries(fields.map((field) => [field, pendingEdit[field]])) };
-      if (fields.includes("cover") && Object.hasOwn(pendingEdit, "covers")) overrides.relayPublishedV1.covers = pendingEdit.covers;
-      delete overrides.pendingEdit;
-      if (overrides.publishedLinksCleared) {
-        for (const field of fields) delete overrides.publishedLinksCleared[field];
-      }
-      message = `你在平台上改好了：${fields.map(copyFieldLabel).join("、")}`;
-    } else {
-      const cleared = Object.fromEntries(publishedLinks.map(({ field, matches }) => [field, matches]));
-      overrides.publishedLinksCleared = { ...overrides.publishedLinksCleared, ...cleared };
-      message = "你已确认在平台上删掉链接";
-    }
+    const fields = Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => Object.hasOwn(pendingEdit, field));
+    const before = overrides.relayPublishedV1 ?? publishedSnapshot(conn, row);
+    overrides.relayPublishedV1 = { ...before, ...Object.fromEntries(fields.map((field) => [field, pendingEdit[field]])) };
+    if (fields.includes("cover") && Object.hasOwn(pendingEdit, "covers")) overrides.relayPublishedV1.covers = pendingEdit.covers;
+    delete overrides.pendingEdit;
+    const message = `你在平台上改好了：${fields.map(copyFieldLabel).join("、")}`;
     conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
-    const payload = pendingEdit ? { fields, deliveryId: pendingEdit.deliveryId } : { linksCleared: true };
+    const payload = { fields, deliveryId: pendingEdit.deliveryId };
     emit({ type: "publish.edited", publishId, payload: { via: "publish.markEdited", ...payload, message } });
     return { ...result, ...payload, message };
   });
@@ -3588,31 +3572,21 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
 
   // 只拦这次新出现的超限（入库时就超的不拦无关的保存）。
   const problems = [];
-  const links = [];
-  for (const [id, { row, overrides, changes }] of after) {
+  for (const [id, { row, overrides }] of after) {
     const ctx = { workMeta: work.meta_json, cutTitle: cut.title, workTitle: work.title };
     const was = effectiveCopy({ overrides: effectiveOverrides(row.overrides_json, row.state), versionMeta: row.version_meta, ...ctx });
     const editsGeneric = version?.id === row.version_id;
-    const draft = {
+    const next = effectiveCopy({
       overrides,
       versionMeta: editsGeneric ? nextMeta : row.version_meta,
       ...ctx,
-    };
-    const next = effectiveCopy(draft);
+    });
     const had = copyViolations(row.platform, was);
     for (const message of copyViolations(row.platform, next)) if (!had.includes(message)) problems.push({ publishId: id, platform: row.platform, message });
-    if (row.state === "queued" && (editsGeneric || COPY_FIELDS.some((field) => Object.hasOwn(changes, field)))) {
-      // 校验这次要写入的文案，即使这条稿的实际发布仍用已冻结的快照。
-      const copy = effectiveCopy({ ...draft, overrides: effectiveOverrides(overrides, "pending_confirm") });
-      for (const issue of publishCopyLinkBlockers(row.platform, copy, JSON.stringify(overrides))) {
-        links.push({ ...issue, publishId: id, platform: row.platform });
-      }
-    }
   }
   if (problems.length) {
     throw coded("E_COPY_LIMIT", `${problems.map((p) => p.message).join("；")}（超限不会自动截断，请改短，或给该平台单独写一份）`, { problems });
   }
-  if (links.length) throw coded("copy_has_link", links.map(({ message }) => message).join("；"), { problems: links });
 
   return inTransaction(() => {
     const bumped = conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ? AND rev = ?").run(cut.id, rev);

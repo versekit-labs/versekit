@@ -654,8 +654,8 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     device: { name: "离线发布机" }, reportedAt: Date.now() - 1000,
     groups: [{ name: group, default: true, accounts: [{ platform: "xiaohongshu", name: "离线账号" }] }],
   };
-  const pull = () => listDeliveries({
-    url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], groupSnapshot: snapshot,
+  const pull = (groupSnapshot = snapshot) => listDeliveries({
+    url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], groupSnapshot,
   });
   await pull();
   const miniGroups = JSON.parse((await runMaker("group", "list", "--json")).stdout);
@@ -974,60 +974,61 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     }
   });
 
-  await t.test("ACC-edit-03/04: both CLIs preview and deliver per-cut link problems and fallback warnings", async () => {
+  await t.test("ACC-nolink-03: maker plugin reports Bilibili links in preview and delivery without blocking", async (t) => {
+    t.after(() => pull({ ...snapshot, reportedAt: Date.now() }));
     const pullTargeted = () => listDeliveries({
       url, token: executor.machineToken, accepts: ["hifabu.delivery/1"], features: ["cut-targets"],
       groupSnapshot: { ...snapshot, reportedAt: Date.now(), groups: [{ name: group, accounts: [
-        { platform: "xiaohongshu", name: "短片账号" }, { platform: "youtube", name: "英文账号" },
+        { platform: "bilibili", name: "B站账号" }, { platform: "youtube", name: "英文账号" },
       ] }] },
     });
     await pullTargeted();
     const doc = JSON.parse(readFileSync(manifest, "utf8"));
-    const body = "消息来源 assurelane.ai。" + "这是用于测试文案回退预览长度的正文。".repeat(3);
-    const copy = { default: { body, tags: ["中转"] }, xiaohongshu: { title: "小红书标题" } };
+    const link = "https://ec.europa.eu/example";
+    const body = `消息来源 ${link}。` + "这是用于测试文案回退预览长度的正文。".repeat(3);
+    const copy = { default: { body, tags: ["中转"] }, bilibili: { title: "B站标题" } };
     const { video } = doc.cuts[0];
     doc.cuts = [
       { title: "英文版", language: "en", platforms: ["youtube"], video, copy },
-      { title: "小红书版", language: "zh", platforms: ["xiaohongshu"], video, copy },
-      { title: "小红书独立版", language: "zh", platforms: ["xiaohongshu"], video, copy: {
-        ...copy, xiaohongshu: { title: "完整文案", body: "独立正文", tags: ["独立话题"] },
+      { title: "B站版", language: "zh", platforms: ["bilibili"], video, copy },
+      { title: "B站独立版", language: "zh", platforms: ["bilibili"], video, copy: {
+        ...copy, bilibili: { title: "完整文案", body: "独立正文", tags: ["独立话题"] },
       } },
     ];
     const path = join(directory, "copy-checks.json");
     writeFileSync(path, JSON.stringify(doc));
     const args = ["work", "push", path];
-    const previewFull = await runFull(...args, "--dry-run", "--json");
-    assert.equal((await runMaker(...args, "--dry-run", "--json")).stdout, previewFull.stdout);
-    const preview = JSON.parse(previewFull.stdout);
+    const preview = JSON.parse((await runMaker(...args, "--dry-run", "--json")).stdout);
     const { problems, warnings } = preview;
     assert.deepEqual(preview.rejected, []);
-    assert.deepEqual(problems.map(({ code, cut, platform, field, matches }) => ({ code, cut, platform, field, matches })), [{
-      code: "copy_has_link", cut: "小红书版", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"],
+    assert.deepEqual(problems.map(({ code, cut, platform, field, matches, blocksConfirm }) =>
+      ({ code, cut, platform, field, matches, blocksConfirm })), [{
+      code: "copy_has_link", cut: "B站版", platform: "bilibili", field: "body", matches: [link], blocksConfirm: false,
     }]);
-    assert.match(problems[0].reason, /^小红书不能放链接，只有 YouTube 可以.*正文.*assurelane\.ai/);
-    assert.equal(problems[0].blocksConfirm, true);
-    assert.equal(preview.confirmBlocked, 1);
+    assert.equal(problems[0].reason, `B站不能放链接，只有 YouTube 可以（正文：${link}）`);
+    assert.equal(preview.confirmBlocked, 0);
     assert.deepEqual(warnings.map(({ code, cut, platform, fields, bodyPreview }) => ({ code, cut, platform, fields, bodyPreview })), [{
-      code: "copy_fallback", cut: "小红书版", platform: "xiaohongshu", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
+      code: "copy_fallback", cut: "B站版", platform: "bilibili", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
     }]);
     assert.equal(warnings[0].blocksConfirm, false);
     const human = (await runMaker(...args, "--dry-run", "--human")).stdout;
-    assert.match(human, /^能交，但有 1 条到了发布机也确认不了，先改再交更省事。/);
-    assert.doesNotMatch(human, /官网/);
-    assert.match(human, /删掉链接后才能确认/);
-    assert.match(human, /小红书沿用了通用正文/);
-    assert.doesNotMatch(human, /通用正文前 30 字/);
+    assert.ok(human.includes(problems[0].reason));
+    assert.doesNotMatch(human, /确认不了|删掉链接后才能确认|官网|通用正文前 30 字/);
+    assert.match(human, /B站沿用了通用正文/);
 
-    for (const run of [runFull, runMaker]) {
-      const submitted = JSON.parse((await run(...args, "--json")).stdout);
-      assert.equal(submitted.ok, true);
-      assert.equal(submitted.confirmBlocked, 1);
-      assert.match(submitted.message, /^能交，但有 1 条到了发布机也确认不了，先改再交更省事。/);
-      assert.deepEqual(submitted.problems, problems);
-      assert.deepEqual(submitted.warnings, warnings);
-      const queued = await eventually(async () => (await pullTargeted()).find(({ id }) => id === submitted.id));
-      assert.equal(queued.manifest.cuts[1].copy.default.body, body, "检测只报告原文");
-    }
+    const fullPreview = JSON.parse((await runFull(...args, "--dry-run", "--json")).stdout);
+    assert.deepEqual(fullPreview.problems ?? [], []);
+    assert.deepEqual(fullPreview.warnings, warnings);
+    assert.equal(fullPreview.confirmBlocked, 0);
+
+    const submitted = JSON.parse((await runMaker(...args, "--json")).stdout);
+    assert.equal(submitted.ok, true);
+    assert.equal(submitted.confirmBlocked, 0);
+    assert.doesNotMatch(submitted.message, /确认不了/);
+    assert.deepEqual(submitted.problems, problems);
+    assert.deepEqual(submitted.warnings, warnings);
+    const queued = await eventually(async () => (await pullTargeted()).find(({ id }) => id === submitted.id));
+    assert.equal(queued.manifest.cuts[1].copy.default.body, body, "检测只报告原文");
   });
 
   await t.test("ACC-edit-11: both CLIs preview published changes from the latest ingested delivery of the same work", async () => {

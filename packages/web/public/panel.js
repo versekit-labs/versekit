@@ -181,7 +181,7 @@ window.VKPanel = function createPanel(state) {
       ? `<div class="tags">${p.tags.map((t) => `<span class="tag">#${esc(t)}</span>`).join("")}</div>`
       : '<div class="bd"><span class="none">没有话题</span></div>'}</div>${detCover(p)}</div>`;
   const isOpen = (id) => Boolean(state.opened?.has(id));
-  const isCopyBlocker = (b) => b.code === "copy_has_link" || b.code === "copy_too_long" || b.code === "preflight_failed";
+  const isCopyBlocker = (b) => b.code === "copy_too_long" || b.code === "preflight_failed";
   const hardBlockers = (p) => (p?.blockers ?? []).filter((b) => b.blocksConfirm !== false);
   const loginAdvisory = (p) => (p.blockers ?? []).find((b) => b.blocksConfirm === false && ["account_logged_out", "account_expired"].includes(b.code));
   const loginAccountId = (p) => p.reloginAccountId ?? loginAdvisory(p)?.accountId;
@@ -197,9 +197,6 @@ window.VKPanel = function createPanel(state) {
     return blockers.map((b) => {
       const text = `<span class="why">${esc(b.message)}</span>`;
       if (p.platform !== "tiktok-api" && isCopyBlocker(b) && b !== firstCopyBlocker) return text;
-      if (b.code === "copy_has_link") {
-        return `${text} <button class="link" type="button" data-ed="fix-link" data-arg="${esc(p.id)}" data-field="${esc(b.field)}">改</button>`;
-      }
       if (isCopyBlocker(b)) {
         return p.platform === "tiktok-api" ? `${text} <span class="sub">在下面的说明里改短</span>`
           : `${text} <button class="link" type="button" data-ed="fix" data-arg="${esc(p.id)}" data-field="${esc(b.field ?? "title")}">${esc(b.nextStep)}</button>`;
@@ -573,8 +570,8 @@ window.VKPanel = function createPanel(state) {
     return out;
   }
 
-  function makeEdit(work, cut, focusId, fixLink = false) {
-    const rows = cut.publishes.filter((p) => isEditable(p) || (fixLink && p.id === focusId && p.state === "pending_confirm"));
+  function makeEdit(work, cut, focusId) {
+    const rows = editableOf(cut);
     if (!rows.length) return;
     const versions = cut.versions ?? [];
     const focus = focusId ? rows.find((p) => p.id === focusId) : null;
@@ -594,12 +591,12 @@ window.VKPanel = function createPanel(state) {
     return {
       cutId: cut.id, workId: work.id, rev: cut.rev ?? 0, vid, open: new Set(focus ? [focus.id] : []), ask: false,
       common, base: JSON.parse(JSON.stringify(common)), versions, pubs, srv: new Map(), timeErr: new Map(),
-      conflicts: new Map(), error: "", fixId: fixLink ? focusId : null,
+      conflicts: new Map(), error: "",
     };
   }
 
-  function startEdit(work, cut, focusId, fixLink = false) {
-    const ed = makeEdit(work, cut, focusId, fixLink);
+  function startEdit(work, cut, focusId) {
+    const ed = makeEdit(work, cut, focusId);
     if (ed) state.ed = ed;
   }
 
@@ -829,7 +826,7 @@ window.VKPanel = function createPanel(state) {
   async function rebaseEdit(ed) {
     const { work } = await VK.work(ed.workId);
     const cut = work.cuts.find((c) => c.id === ed.cutId);
-    const latest = cut && makeEdit(work, cut, ed.fixId, Boolean(ed.fixId));
+    const latest = cut && makeEdit(work, cut);
     if (!latest) throw new Error("这支成片的状态已变，暂时不能再改。");
     if (latest.common[ed.vid]) latest.vid = ed.vid;
     latest.open = new Set([...ed.open].filter((id) => latest.pubs.has(id)));
@@ -991,19 +988,13 @@ window.VKPanel = function createPanel(state) {
       document.querySelector(d.arg ? `[data-ed="open"][data-arg="${CSS.escape(d.arg)}"]` : '[data-edf="c"][data-f="title"]')?.focus();
       return;
     }
-    if (d.ed === "fix" || d.ed === "fix-link") {
-      // 文案问题打开命中的字段，TikTok 官方接口额外填写的文案在自己的表单里改。
+    if (d.ed === "fix") {
       const f = d.field || "title";
-      if (f === "caption") {
-        document.querySelector(`[data-tk="${CSS.escape(d.arg)}"] [data-tk-caption]`)?.focus();
-        return;
-      }
       const cur = ctx?.current();
       const targetCut = cutForArg(cur, d.arg);
       if (!targetCut) return;
       if (state.ed && dirtyCount(state.ed) && state.ed.cutId !== targetCut.id) return void guard();
-      const fixLink = d.ed === "fix-link";
-      startEdit(cur.work, targetCut, d.arg, fixLink);
+      startEdit(cur.work, targetCut, d.arg);
       const e2 = state.ed;
       const entry = e2?.pubs.get(d.arg);
       if (entry && entry.own[f] == null) {

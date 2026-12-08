@@ -18,10 +18,10 @@ process.env.HIFABU_HOME = HOME;
 const core = await import("../src/index.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { publishBlockers } = await import("../src/store.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { applyTerminalFailure, sweepStuckPublishes, getPublishRow } = await import("../src/publish-flow.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
-const { buildToday } = await import("../src/overview.mjs");
 const { publishTimeoutMs, DEFAULT_PUBLISH_TIMEOUT_MS } = await import("../src/config.mjs");
 
 const db = () => core.open();
@@ -65,31 +65,48 @@ const adapterThatNeverReturns = (hooks = {}) => [
   },
 ];
 
-test("ACC-edit-02：旧定时稿领取后因正文带链接进入今天要处理，不启动 driver 或调用平台", async () => {
-  const driver = { launches: 0, requests: 0 };
-  const adapters = adapterThatNeverReturns();
-  adapters[0].adapter.publish = async () => {
-    driver.launches++;
-    driver.requests++;
-    throw new Error("不可执行");
-  };
-  const runner = createRunner({ handlers: buildHandlers(adapters), log: () => {} });
-  for (const state of ["queued", "auto_running", "draft_running"]) {
-    const { publishId, accountId } = seed({ state });
-    db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ body: "介绍：assurelane.ai" }), publishId);
-    core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
-    await runner.tick();
+const linkedBody = "资料来源：https://ec.europa.eu/example";
 
-    const row = getPublishRow(publishId);
-    assert.equal(row.state, "blocked");
-    assert.equal(row.error_code, "copy_has_link");
-    assert.match(row.error_message, /^小红书不能放链接，只有 YouTube 可以（正文：assurelane\.ai）.*删掉链接/);
-    const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").get(publishId);
-    assert.deepEqual(JSON.parse(event.payload_json), { from: state, to: "blocked", reason: "copy_has_link" });
-    assert.deepEqual(buildToday().problems.find((p) => p.publishId === publishId).error,
-      { code: "copy_has_link", message: row.error_message });
-  }
-  assert.deepEqual(driver, { launches: 0, requests: 0 });
+function linkedBilibiliDraft(state) {
+  const { publishId } = seed({ state, platform: "bilibili" });
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ body: linkedBody }), publishId);
+  const [stub] = adapterThatNeverReturns();
+  const copies = [];
+  const adapters = [{
+    ...stub,
+    platform: "bilibili",
+    adapter: {
+      ...stub.adapter,
+      platform: "bilibili",
+      async publish({ copy }) {
+        copies.push(copy.body);
+        return { id: "bili1", url: "https://example.invalid/bili1", visibility: "public", state: "published", followups: [] };
+      },
+    },
+  }];
+  const commands = createCoreHandlers({ adapters, log: () => {} });
+  const runner = createRunner({ handlers: buildHandlers(adapters), log: () => {} });
+  return { publishId, commands, runner, copies };
+}
+
+test("ACC-nolink-02(a) 带链接的 B 站待确认稿可以排队并发布", async () => {
+  const { publishId, commands, runner, copies } = linkedBilibiliDraft("pending_confirm");
+  assert.deepEqual(publishBlockers([publishId])[publishId], []);
+  assert.equal(commands["publish.approve"]({ publishId, when: "now" }).approved[0].state, "queued");
+  await runner.tick();
+  assert.equal(getPublishRow(publishId).state, "published");
+  assert.deepEqual(copies, [linkedBody]);
+});
+
+test("ACC-nolink-02(b) 曾被链接阻断的 B 站稿重试后可以排队并发布", async () => {
+  const { publishId, commands, runner, copies } = linkedBilibiliDraft("blocked");
+  db().prepare("UPDATE publish SET error_code = ?, error_message = ? WHERE id = ?")
+    .run("copy_has_link", "B站不能放链接", publishId);
+  assert.equal(commands["publish.retry"]({ publishId }).state, "queued");
+  assert.equal(getPublishRow(publishId).state, "queued");
+  await runner.tick();
+  assert.equal(getPublishRow(publishId).state, "published");
+  assert.deepEqual(copies, [linkedBody]);
 });
 
 // ---------------------------------------------------------------- ACC-publish-05

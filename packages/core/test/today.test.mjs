@@ -448,10 +448,10 @@ test("ACC-douyin-pub-03 飞书结果待确认卡片在重试前要求先到抖�
   assert.ok(!actions.some((action) => action.url));
 });
 
-test("ACC-edit-01/14、ACC-partial-01 文案或预检有问题时打开编辑并聚焦命中的字段", () => {
+test("ACC-edit-14、ACC-partial-01 文案或预检有问题时打开编辑并聚焦命中的字段", () => {
   const source = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
-  for (const [platform, field, code = "copy_has_link"] of [
-    ["xiaohongshu", "title"], ["xiaohongshu", "body"], ["tiktok-api", "tags"], ["douyin", "title", "copy_too_long"],
+  for (const [platform, field, code] of [
+    ["douyin", "title", "copy_too_long"],
     ["shipinhao", "title", "preflight_failed"], ["shipinhao", "body", "preflight_failed"],
   ]) {
     const clicks = [];
@@ -472,7 +472,7 @@ test("ACC-edit-01/14、ACC-partial-01 文案或预检有问题时打开编辑并
     const publish = {
       id: "p_link", platform, title: "参见 assurelane.ai", body: "更多见 assurelane.ai", tags: ["assurelane.ai"],
       versionId: "v1", state: "pending_confirm",
-      blockers: [{ code, field, message: "文案需要修改", nextStep: { copy_has_link: "删掉链接", copy_too_long: "改短", preflight_failed: "改" }[code] }],
+      blockers: [{ code, field, message: "文案需要修改", nextStep: { copy_too_long: "改短", preflight_failed: "改" }[code] }],
     };
     const cut = { id: "c1", title: "成片", versions: [{ id: "v1", generic: {} }], publishes: [publish] };
     const work = { id: "w1", title: "作品", cuts: [cut] };
@@ -494,7 +494,7 @@ test("ACC-edit-01/14、ACC-partial-01 文案或预检有问题时打开编辑并
   }
 });
 
-test("ACC-edit-13/14 平台稿行仅保留一个文案修改入口，底栏只汇总平台", async () => {
+test("ACC-edit-14 / ACC-nolink-01 底栏只汇总受阻平台，带链接的 B 站稿照常可确认", async () => {
   const { copyBlockers } = await import("../src/blockers.mjs");
   const source = readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8");
   const win = { VK: { request: async () => ({}), media: () => "/media/v1" }, addEventListener() {} };
@@ -515,15 +515,15 @@ test("ACC-edit-13/14 平台稿行仅保留一个文案修改入口，底栏只�
   const render = () => panel.confirmPanel(work, cut);
   const row = (html, id) => html.split('<div class="prow ').find((part) => part.includes(`data-more="${id}"`));
   const html = render();
-  assert.match(html, /有 2 条要先改才能发：B站、抖音/);
-  assert.doesNotMatch(html, /官网/);
-  assert.equal([...html.matchAll(/B站不能放链接，只有 YouTube 可以（正文：assurelane\.ai）/g)].length, 1);
-  for (const [id, action, field] of [["bilibili", "fix-link", "body"], ["douyin", "fix", "title"]]) {
-    const line = row(html, id);
-    assert.equal([...line.matchAll(new RegExp(`data-ed="[^"]+" data-arg="${id}"`, "g"))].length, 1);
-    assert.match(line, new RegExp(`data-ed="${action}" data-arg="${id}" data-field="${field}"`));
-    assert.equal([...line.matchAll(new RegExp(`data-skip-pub="${id}"`, "g"))].length, 1);
-  }
+  assert.match(html, /有 1 条要先改才能发：抖音/);
+  assert.doesNotMatch(html, /不能放链接|删掉链接/);
+  const biliRow = row(html, "bilibili");
+  assert.match(biliRow, /data-ed="start" data-arg="bilibili"/);
+  assert.ok(panel.batchOf(cut).includes(publishes[0]));
+  const douyinRow = row(html, "douyin");
+  assert.equal([...douyinRow.matchAll(/data-ed="[^"]+" data-arg="douyin"/g)].length, 1);
+  assert.match(douyinRow, /data-ed="fix" data-arg="douyin" data-field="title"/);
+  assert.equal([...douyinRow.matchAll(/data-skip-pub="douyin"/g)].length, 1);
   publishes[2].accountId = "acc-xhs";
   publishes[2].blockers = [{ code: "account_expired", message: "小红书登录过期了", nextStep: "重新登录", accountId: "acc-xhs", blocksConfirm: false }];
   const accountRow = row(render(), "xiaohongshu");
