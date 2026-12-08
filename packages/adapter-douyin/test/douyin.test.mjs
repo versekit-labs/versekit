@@ -1070,6 +1070,38 @@ test("ACC-net-04：2026-12 改版页面上（标题和描述包在 mention-wrapp
   t.diagnostic(`改版页面：抖音 ${result.state}，作品 ${result.id}`);
 });
 
+test("ACC-net-05：Chrome 上传页有挂起的图片，抖音照样发布并回读作品", {
+  skip: skipNoChrome,
+  timeout: 60_000,
+}, async (t) => {
+  const dy = setup();
+  const fixture = await startFixtureServer({ mode: "hanging-upload-resource" });
+  t.after(async () => {
+    try { await browser.closeAccount(dy.acc); } finally { await fixture.close(); }
+  });
+  const adapter = createAdapter({
+    driver: {
+      ...browser,
+      async openAccount(options) {
+        const tab = await browser.openAccount({ ...options, headless: true });
+        return {
+          ...tab,
+          async upload(...args) {
+            assert.equal(await tab.eval("document.readyState"), "interactive", "选文件时上传页的 load 仍未触发");
+            return tab.upload(...args);
+          },
+        };
+      },
+    },
+    env: { HIFABU_DOUYIN_BASE: fixture.url },
+  });
+  const result = await adapter.publish(dy.input());
+  assert.equal(result.state, "published");
+  assert.match(result.id, /^[0-9]+$/);
+  assert.equal(result.url, `${fixture.url}/video/${result.id}`);
+  t.diagnostic(`上传页的 load 尚未触发，发布结果 ${result.state}，回读作品 ${result.url}`);
+});
+
 test("ACC-net-04：workFromList 只认标题对得上、点击后发出的唯一一条", () => {
   const at = Date.UTC(2026, 11, 8, 0, 0, 0);
   const item = (id, title, sec, extra = {}) => ({ aweme_id: id, item_title: title, desc: `${title} 正文`, create_time: sec, ...extra });

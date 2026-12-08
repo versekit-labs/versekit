@@ -110,7 +110,7 @@ test("ACC-net-01: 旧标记和正在运行的实例换模式时重启，排障�
   await system.close();
 });
 
-test("ACC-net-02: Chrome 导航错误和加载超时归为 network_unreachable", async (t) => {
+test("ACC-net-02/05: Chrome 导航错误和加载超时归为 network_unreachable", async (t) => {
   const accountId = "acc_net_failures";
   t.after(() => browser.closeAccount(accountId));
   const tab = await browser.openAccount({ accountId, network: "direct", platformLabel: "抖音", headless: true });
@@ -129,6 +129,9 @@ test("ACC-net-02: Chrome 导航错误和加载超时归为 network_unreachable",
   }
   await assert.rejects(tab.goto(local, { timeout: 50 }), {
     code: "network_unreachable", message: `抖音：等不到页面加载（${local}）`,
+  });
+  await assert.rejects(tab.goto(local, { timeout: 50, waitUntil: "domcontentloaded" }), {
+    code: "network_unreachable", message: `抖音：打不开 ${local}，网络不通或很慢`,
   });
   await assert.rejects(tab.goto(`${local}?navError=net::ERR_ABORTED`), { name: "Error" });
 });
