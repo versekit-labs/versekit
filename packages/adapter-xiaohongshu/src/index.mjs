@@ -142,33 +142,28 @@ async function clickOn(tab, find, what) {
   await sleep(600);
 }
 
-const COVER_EDIT = ["设置封面", "编辑封面", "Set cover", "Edit cover"];
-const COVER_UPLOAD = ["上传封面", "上传图片", "本地上传", "Upload cover", "Upload image"];
-const COVER_SAVE = ["确定", "确认", "完成", "保存", "应用", "Confirm", "Done", "Save", "Apply"];
+const COVER_EDIT = ["编辑封面", "Edit cover"];
+const COVER_SAVE = ["完成", "Done"];
 const COVER_CANCEL = ["取消", "关闭", "Cancel", "Close"];
+const coverArea = "(R) => R.querySelector('.cover-plugin-preview')";
+const coverThumbnail = "(R) => R.querySelector('.cover-plugin-preview .default')";
 const coverDialog = `(R) => {
-  const isEditor = (e) => e.getClientRects().length && /封面|cover/i.test(e.innerText ?? '') && e.querySelector('button, input[type=file]');
+  const isDialog = (e) => e.getClientRects().length &&
+    !(e.getAttribute('aria-label') ?? '').includes('引导') && !/guide|popover/i.test(e.getAttribute('class') ?? '');
+  const main = [...R.querySelectorAll('.main-cover-editor-modal')].find(isDialog);
+  if (main) return main;
+  const isEditor = (e) => isDialog(e) && /封面|cover/i.test(e.innerText ?? '') && e.querySelector('button, input[type=file]');
   return [...R.querySelectorAll('[role=dialog]')].find(isEditor) ?? [...R.querySelectorAll('[class*=modal], [class*=dialog]')].find(isEditor);
 }`;
 const coverControl = (labels, root = "(R) => R", selector = "button, label, [role=button], div, span") => `(R) => [...((${root})(R)?.querySelectorAll(${JSON.stringify(selector)}) ?? [])].reverse()
-  .find((e) => e.getClientRects().length && !e.disabled && e.getAttribute('aria-disabled') !== 'true' &&
-    ${JSON.stringify(labels)}.includes((e.innerText || e.getAttribute('aria-label') || e.value || '').trim()))`;
-const COVER_INPUT = `(() => {
-  const dialog = (${coverDialog})(document);
-  return [...(dialog?.querySelectorAll('input[type=file]') ?? [])].find((e) => /image|\\.(png|jpe?g|webp)/i.test(e.accept));
-})()`;
-const COVER_PREVIEW = `(() => {
-  const edit = (${coverControl(COVER_EDIT)})(document);
-  for (let area = edit; area && area !== document.body; area = area.parentElement) {
-    if (!/cover/i.test(String(area.className))) continue;
-    const image = area.querySelector('img');
-    const background = area.querySelector('[style*=background-image]')?.style.backgroundImage;
-    const source = image?.currentSrc || image?.src || area.querySelector('video[poster]')?.poster ||
-      background?.replace(/^url\\(["']?|["']?\\)$/g, '');
-    if (source) return { source, image };
-  }
-  return null;
-})()`;
+  .find((e) => {
+    if (!e.getClientRects().length || e.disabled || e.getAttribute('aria-disabled') === 'true' ||
+      !${JSON.stringify(labels)}.includes((e.innerText || e.getAttribute('aria-label') || e.value || '').trim())) return false;
+    const { visibility, opacity } = getComputedStyle(e);
+    return visibility === 'visible' && opacity !== '0';
+  })`;
+const COVER_INPUT = `(${coverDialog})(document)?.querySelector('input[type=file][accept*=image]')`;
+const COVER_PREVIEW = `(${coverPreviewSource})((${coverThumbnail})(document))`;
 const COVER_CLOSED = `!(${coverDialog})(document)`;
 const COVER_DOM_LIMIT = 8192;
 const COVER_DOM = `(${coverDialog})(document)?.outerHTML.slice(0, ${COVER_DOM_LIMIT}) ?? ''`;
@@ -220,8 +215,28 @@ function sameCover(actual, expected) {
   return total <= 4 * actual.pixels.length;
 }
 
+function coverPreviewSource(thumbnail) {
+  return thumbnail ? getComputedStyle(thumbnail).backgroundImage.match(/^url\("(.+)"\)$/)?.[1] ?? "" : "";
+}
+
+async function loadCoverImage(source) {
+  const image = new Image();
+  image.crossOrigin = "anonymous";
+  image.src = source;
+  // Bound each decode so a slow image request cannot stall the polling deadline.
+  let timer;
+  try {
+    return await Promise.race([
+      image.decode().then(() => image, () => null),
+      new Promise((resolve) => { timer = setTimeout(resolve, 1500, null); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function setVideoCover(tab, cover, rememberDialog) {
-  const before = await tab.eval(`(${COVER_PREVIEW})?.source ?? ''`);
+  const before = await tab.eval(COVER_PREVIEW);
   const expected = await tab.eval(`async (encoded) => {
     const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
     const bitmap = await createImageBitmap(new Blob([bytes]));
@@ -230,11 +245,15 @@ async function setVideoCover(tab, cover, rememberDialog) {
   }`, readFileSync(cover).toString("base64"));
   if (!expected) throw new AdapterError("asset_invalid", "无法读取要上传的封面图片");
 
-  await clickOn(tab, coverControl(COVER_EDIT), "设置封面");
+  const thumbnail = await at(tab, coverThumbnail);
+  if (!thumbnail) throw new AdapterError("flaky_ui", "小红书发表页上找不到封面缩略图");
+  const [x, y] = thumbnail;
+  await tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  const edit = coverControl(COVER_EDIT, coverArea);
+  await tab.waitFor(`!!(${edit})(document)`, [], { timeout: 1500, every: 100, what: "编辑封面按钮" }).catch(() => null);
+  await tab.click((await at(tab, edit)) ?? thumbnail);
+  await tab.waitFor(`!!(${COVER_INPUT})`, [], { timeout: 15e3, what: "封面上传入口" });
   rememberDialog(await coverDialogDom(tab));
-  const upload = coverControl(COVER_UPLOAD, coverDialog);
-  const mode = await tab.waitFor(`(${upload})(document) ? 'upload' : (${COVER_INPUT}) ? 'input' : ''`, [], { timeout: 15e3, what: "封面上传入口" });
-  if (mode === "upload") await clickOn(tab, upload, "上传封面");
   await tab.upload(COVER_INPUT, [cover]);
   const save = coverControl(COVER_SAVE, coverDialog, "button, [role=button], input[type=button], input[type=submit]");
   await tab.waitFor(`!!(${save})(document)`, [], { timeout: 15e3, what: "封面确认按钮可用" });
@@ -248,10 +267,12 @@ async function setVideoCover(tab, cover, rememberDialog) {
   rememberDialog(await coverDialogDom(tab));
   await clickOn(tab, save, "确认封面");
   await tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "封面编辑框关闭" });
-  await tab.waitFor(`(() => {
-    const preview = ${COVER_PREVIEW};
-    return !!preview && preview.source !== ${JSON.stringify(before)} &&
-      (preview.source === ${JSON.stringify(uploadedSource)} || (${sampleMatch})(preview.image));
+  await tab.waitFor(`(async () => {
+    const source = ${COVER_PREVIEW};
+    if (!source || source === ${JSON.stringify(before)}) return false;
+    if (source === ${JSON.stringify(uploadedSource)}) return true;
+    const image = await (${loadCoverImage})(source);
+    return source === ${COVER_PREVIEW} && (${sampleMatch})(image);
   })()`, [], { timeout: 10e3, what: "发布页预览与上传的封面一致" });
 }
 
