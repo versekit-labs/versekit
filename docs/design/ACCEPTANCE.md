@@ -1258,3 +1258,9 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 所有者 12-08 在发布机（国内网络，0.4.14）上再试：「抖音：等不到页面加载（https://creator.douyin.com/creator-micro/content/upload）」。协调器在英国测试机上同一页 0.4 秒就 load，复现不了；发布机上 30 秒等不到 `load` 事件，多半是页面里某个外部资源迟迟不结束。适配器下一步本来就会等上传控件出现（60 秒），等整页 `load` 没有必要。
 
 - [ACC-net-05] 抖音适配器打开上传页和创作者中心首页时，`tab.goto` 用 `waitUntil: "domcontentloaded"`（和小红书、视频号一样），之后照旧等上传控件 / 登录守卫。测试：在模拟页的上传页挂一个永远不结束的资源（`serve.mjs` 加一个挂起的图片或脚本请求，`load` 不触发），真浏览器用例照样发完；修复前的代码在同一用例上失败，报「等不到页面加载」。`driver-browser` 的超时人话里区分两种情况：DOM 都没到写「打不开 <地址>，网络不通或很慢」；仍为 `network_unreachable`。
+
+### 「不发了」也能恢复（2026-12-08）
+
+所有者 12-08：抖音稿点了「不发了」后再也恢复不了，而 TikTok 的「先不发」旁边有「恢复」。两种「不发」对人来说是一回事，都应该能反悔。
+
+- [ACC-restore-01] 没发出去过的 `canceled` 平台稿（没有 `external_id` / `external_url`，也没有已发出的记录）可以恢复：`PUBLISH_TRANSITIONS.canceled` 加上 `pending_confirm`，只允许经新命令 `publish.restore`（CLI `hifabu publish restore <publishId>`，HTTP `POST /api/publishes/:publishId/restore`，在 `commands.mjs` 里定义一次）走；恢复后清掉 `error_code` / `error_message`，按当前文案和素材重新算阻断，留事件。已发出过的 `canceled` 行（有外部 id 或链接）不给恢复，命令报错说人话。作品页和「今天」里「不发了」那一行和「先不发」一样显示「不发了 · 恢复」。如果这条被取消前是「结果待确认」（`result_unconfirmed`），恢复后行上加一句「上次可能已经发出去了，先到<平台>里看一眼再确认」。测试：抖音稿 `result_unconfirmed` → `publish.drop` → `publish.restore` → 回到 `pending_confirm`，带这句提示，确认后能进队列；带 `external_id` 的 `canceled` 行恢复时报错；页面上有「恢复」按钮且点了调用该命令。
