@@ -26,7 +26,23 @@ function showWorks() {
     return row;
   }));
 }
-tab.addEventListener("click", showWorks);
+// card-manage：2026-12 改版后的内容管理页。行里没有作品链接，作品 id 只在 work_list 接口里。
+async function showCards() {
+  const works = JSON.parse(localStorage.getItem("sim.works") || "[]");
+  const res = await fetch("/janus/douyin/creator/pc/work_list?status=0&count=12", { method: "POST", body: JSON.stringify(works) });
+  const { aweme_list } = await res.json();
+  document.getElementById("list").replaceChildren(...aweme_list.map((item) => {
+    const row = document.createElement("li");
+    const title = document.createElement("button");
+    title.type = "button";
+    title.className = "creator-work-card__title-WeP6g5";
+    title.textContent = item.desc;
+    row.append(title);
+    return row;
+  }));
+}
+if (cfg.mode === "card-manage") { tab.setAttribute("aria-selected", "true"); await showCards(); }
+else tab.addEventListener("click", showWorks);
 if (cfg.mode === "no-works-tab") {
   tab.remove();
   showWorks();
