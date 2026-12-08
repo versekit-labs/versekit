@@ -791,6 +791,17 @@ export const COMMANDS = [
     audit: "always",
   },
   {
+    name: "publish.restore",
+    summary: "把一条不发了且未发出过的平台稿恢复为待确认",
+    permission: "local",
+    remote: false,
+    args: { publishId: "string" },
+    http: { method: "POST", path: "/api/publishes/:publishId/restore" },
+    cli: { usage: "hifabu publish restore <publishId>" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "publish.ack",
     summary: "标记已知晓平台稿被锁成私享，或关闭指定提醒",
     remote: true,

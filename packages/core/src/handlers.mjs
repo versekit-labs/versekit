@@ -1438,13 +1438,23 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // 等确认的平台稿带 blockers、成片带 missing（ACC-confirm-fb-02/04）：现算，页面只展示。
       const found = store.publishBlockers(today.awaiting.flatMap((w) => w.cuts.flatMap((c) => c.publishes.map((p) => p.publishId))), preflightDraft);
       const slotHeld = store.slotBlocks(Object.keys(found));
+      const conn = open();
       return {
         ...today,
+        canceled: store.listDroppedPublishes(groupId),
         awaiting: today.awaiting.map((w) => ({
           ...w,
           cuts: w.cuts.map((c) => ({
             ...c,
-            publishes: c.publishes.map((p) => ({ ...p, blockers: found[p.publishId] ?? [], ...(slotHeld[p.publishId] ? { nowBlock: slotHeld[p.publishId] } : {}) })),
+            publishes: c.publishes.map((p) => {
+              const reason = p.state === "pending_confirm" && !p.reconfirmReason ? store.restoredReviewReason(conn, p.publishId, p.platform) : null;
+              return {
+                ...p,
+                blockers: found[p.publishId] ?? [],
+                ...(slotHeld[p.publishId] ? { nowBlock: slotHeld[p.publishId] } : {}),
+                ...(reason ? { reconfirmReason: reason } : {}),
+              };
+            }),
             missing: c.cutId ? missingFor(c.cutId, groupId) : [],
           })),
         })),
@@ -1927,6 +1937,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       retryReady.delete(args.publishId);
       return result;
     },
+
+    "publish.restore": (args) => store.restorePublish(args, preflightDraft),
 
     "publish.ack": store.ackPublish,
 

@@ -189,7 +189,8 @@ window.VKPanel = function createPanel(state) {
   const reloginLink = (accountId, cls = "link") => accountId
     ? `<a class="${cls}" href="system.html#tab=accounts&account=${encodeURIComponent(accountId)}">重新登录</a>` : "";
   const pendingLoginHtml = (p) => `<span class="sub">可以先确认，重新登录${esc(pfName(p.platform))}后发</span> ${reloginLink(loginAccountId(p))}`;
-  const reconfirmReason = (p) => p.state === "pending_confirm" && p.error?.code === "missed_while_logged_out" ? p.error.message : "";
+  const reconfirmReason = (p) => p.state === "pending_confirm"
+    ? p.reconfirmReason ?? (p.error?.code === "missed_while_logged_out" ? p.error.message : "") : "";
   /** 一条平台稿的问题和动作：文案超限「改短」打开这个平台的编辑；账号问题到系统页的账号（ACC-confirm-fb-05）。 */
   const blockerHtml = (p) => {
     const blockers = hardBlockers(p);
@@ -392,6 +393,8 @@ window.VKPanel = function createPanel(state) {
 
   const skipButton = (p, label = "不发") => `<button class="link" type="button" data-skip-pub="${esc(p.id)}">${label}</button>`;
   const skippedRow = (p) => `<span class="sub">不发 · <button class="link" type="button" data-unskip-pub="${esc(p.id)}">恢复</button></span>`;
+  const canceledRow = (p) => `<span class="sub">不发了${p.restorable
+    ? ` · <button class="link" type="button" data-restore-pub="${esc(p.id ?? p.publishId)}">恢复</button>` : ""}</span>`;
   const duplicateNotes = (p) => (p.notes ?? []).filter((n) => n.code === "duplicate_pending");
   const duplicateHint = (p, hasCopyFix = false) => duplicateNotes(p).map((n) =>
     `<div class="sub" style="grid-column:1/-1;overflow-wrap:anywhere">${esc(n.message)}${hasCopyFix ? "" : " " + skipButton(p, "这条不发")}</div>`).join("");
@@ -409,7 +412,7 @@ window.VKPanel = function createPanel(state) {
     if (legacyDouyinDraft(p)) return '<span class="st wait">抖音旧草稿</span>';
     if (p.state === "draft_pending") return '<span class="st wait">已送到草稿箱，去手机上发</span>';
     if (p.state === "skipped") return skippedRow(p);
-    if (p.state === "canceled") return '<span class="st">不发了</span>';
+    if (p.state === "canceled") return canceledRow(p);
     if (canDrop(p)) return p.coveredBy ? '<span class="st">已用另一支发</span>' : '<span class="st bad">出了问题</span>';
     // 已发布的行自己写结果：和这个账号平时比的倍数；满 24 小时但基线不足写「还没法比」。
     const q = p.multiple;
@@ -1076,6 +1079,11 @@ window.VKPanel = function createPanel(state) {
 
   function bindEdit() {
     document.addEventListener("click", (e) => {
+      const restore = e.target.closest?.("[data-restore-pub]");
+      if (restore && ctx) {
+        ctx.act(() => VK.restorePublish(restore.dataset.restorePub), "已恢复为待确认", { keepCut: true });
+        return;
+      }
       const choice = e.target.closest?.("[data-skip-pub],[data-unskip-pub]");
       if (choice && ctx) {
         const { skipPub, unskipPub } = choice.dataset;
@@ -1274,7 +1282,7 @@ window.VKPanel = function createPanel(state) {
     if (resultUnconfirmed({ state, error: err })) return ["bad", reviewMessage, reviewActions(p)];
     if (state === "notify_pending") return ["bad", "需要你处理，没有自动发。", esc(err?.message ?? "")];
     if (state === "skipped") return ["", skippedRow(p), ""];
-    if (state === "canceled") return ["", "不发了", ""];
+    if (state === "canceled") return ["", canceledRow(p), ""];
     return null;
   }
 
@@ -1282,7 +1290,7 @@ window.VKPanel = function createPanel(state) {
     const t = tkOf(p.id);
     t.workId = work.id;
     if (t.caption == null) t.caption = p.title ?? "";
-    if (p.state === "pending_confirm" && reconfirmReason(p)) t.live = null;
+    if (p.state === "canceled" || (p.state === "pending_confirm" && (t.live?.state === "canceled" || reconfirmReason(p)))) t.live = null;
     if (!t.polling && TK_RUNNING.has(p.state)) t.live = { state: p.state, error: p.error, url: p.url, waitingForLogin: Boolean(p.waitingForLogin), accountId: loginAccountId(p) };
     const status = tkStatus(p, t);
     const account = findTkAccount(VK.snapshot?.()?.accounts ?? [], p.handle);
@@ -1489,7 +1497,7 @@ window.VKPanel = function createPanel(state) {
     pending, batchOf, blockedBatchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote,
     resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
-    nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, duplicateNotes, duplicateHint,
+    nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
     reloginText, reloginLink,
   };

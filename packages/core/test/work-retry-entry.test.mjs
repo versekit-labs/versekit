@@ -36,7 +36,11 @@ async function renderWork(work, commands = {}, page = "work") {
     const event = { target: { closest: (selector) => selector.includes("[data-withdraw]") ? { dataset: { withdraw: publishId } } : null } };
     for (const listener of documentListeners.click) await listener(event);
   };
-  return { main, click, reviewClick, submit, withdraw, toasts, window };
+  const restore = async (publishId) => {
+    const event = { target: { closest: (selector) => selector.includes("[data-restore-pub]") ? { dataset: { restorePub: publishId } } : null } };
+    for (const listener of documentListeners.click) await listener(event);
+  };
+  return { main, click, reviewClick, submit, withdraw, restore, toasts, window };
 }
 
 test("作品页保留其他待人工处理稿的重试入口", async () => {
@@ -263,4 +267,26 @@ test("ACC-problems-12/15 和 ACC-xhs-confirm-03 小红书在普通行中计数�
   assert.match(main.innerHTML, /小红书会发两条同一个作品/);
   assert.match(main.innerHTML, /data-arg="now">现在发这 3 条/);
   assert.match(main.innerHTML, /class="solo tkset"/);
+});
+
+test("ACC-restore-01 作品平台行恢复抖音稿，已发出过的取消稿不显示恢复", async () => {
+  const publish = { id: "dropped", title: "抖音稿", platform: "douyin", state: "canceled", restorable: true };
+  const sent = { ...publish, id: "sent", restorable: false };
+  const note = "上次可能已经发出去了，先到抖音里看一眼再确认";
+  const calls = [];
+  const { main, restore } = await renderWork({
+    id: "w", title: "作品", cuts: [{ id: "c", title: "成片", versions: [], publishes: [publish, sent] }],
+  }, {
+    async restorePublish(id) {
+      calls.push(id);
+      Object.assign(publish, { state: "pending_confirm", reconfirmReason: note });
+    },
+  });
+  assert.match(main.innerHTML, /不发了 · <button[^>]*data-restore-pub="dropped">恢复/);
+  assert.doesNotMatch(main.innerHTML, /data-restore-pub="sent"/);
+  await restore(publish.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [publish.id]);
+  assert.match(main.innerHTML, new RegExp(note));
+  assert.doesNotMatch(main.innerHTML, /data-restore-pub/);
 });

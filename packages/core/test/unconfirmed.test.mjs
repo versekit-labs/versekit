@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,7 +24,7 @@ after(() => {
 });
 
 let sequence = 0;
-function fixture({ platform = "xiaohongshu", verify, offline = false } = {}) {
+function fixture({ platform = "xiaohongshu", verify, preflight, offline = false } = {}) {
   const groupId = addGroup({ name: `测试组 ${++sequence}` }).id;
   const accountId = addAccount({ groupId, platform, handle: `test${sequence}` }).id;
   const title = `测试作品 ${sequence}`;
@@ -36,6 +36,7 @@ function fixture({ platform = "xiaohongshu", verify, offline = false } = {}) {
     platform,
     capabilities: { publish: "web", collect: "none", ...(verify ? { verifyPublish: true } : {}) },
     ready: () => null,
+    ...(preflight ? { preflight } : {}),
     async verifyPublish(input) {
       calls.verify.push(input);
       return verify?.(input);
@@ -48,7 +49,7 @@ function fixture({ platform = "xiaohongshu", verify, offline = false } = {}) {
   const handlers = createCoreHandlers({ adapters: [adapter], offline });
   const runner = createRunner({ handlers: buildHandlers([adapter]) });
   transitionPublish(publishId, "queued");
-  return { publishId, accountId, title, calls, url, handlers, runner,
+  return { publishId, accountId, groupId, workId: work.id, title, calls, url, handlers, runner,
     retry: (args) => handlers["publish.retry"]({ publishId, ...args }),
     row: () => getPublish(publishId),
     runs: () => open().prepare("SELECT state FROM run WHERE kind = 'publish' AND target_id = ?").all(publishId).map((row) => row.state),
@@ -137,4 +138,70 @@ test("ACC-unconfirmed-03 离线模式不碰适配器，核对失败留原因和�
   const event = open().prepare("SELECT payload_json FROM event WHERE dedupe_key LIKE ?").get(`publish:${f.publishId}:verify:%`);
   assert.deepEqual(JSON.parse(event.payload_json), { error_code: "auth", message: "没能核对小红书上的发布结果：账号需要重新登录" });
   assert.deepEqual(f.runs(), []);
+});
+
+test("ACC-restore-01 抖音结果待确认稿恢复后清掉旧错误、按当前素材现算阻断，仍要确认才排队", () => {
+  const currentAsset = join(home, "replaced-clip.mp4");
+  const f = fixture({ platform: "douyin", preflight: () => {
+    if (!existsSync(currentAsset)) throw new Error("当前素材不存在");
+  } });
+  const { publishId, groupId, workId, handlers } = f;
+  const today = (group = groupId) => handlers.today({ group });
+  const show = () => handlers["work.show"]({ workId, group: groupId }).work.cuts[0].publishes[0];
+  f.unclear();
+  handlers["publish.drop"]({ publishId });
+  assert.equal(f.row().error_code, "result_unconfirmed");
+  assert.throws(() => transitionPublish(publishId, "pending_confirm"), /非法状态迁移/);
+  assert.equal(show().restorable, true);
+  assert.equal(today().canceled.find((row) => row.publishId === publishId).restorable, true);
+  const otherGroup = addGroup({ name: "恢复测试的另一个账号组" }).id;
+  assert.deepEqual(today(otherGroup).canceled, []);
+
+  const restored = handlers["publish.restore"]({ publishId });
+  const notice = "上次可能已经发出去了，先到抖音里看一眼再确认";
+  assert.equal(restored.reconfirmReason, notice);
+  assert.equal(restored.state, "pending_confirm");
+  assert.deepEqual(restored.blockers.map(({ message }) => message), ["当前素材不存在"]);
+  assert.equal(f.row().error_code, null);
+  assert.equal(f.row().error_message, null);
+  assert.deepEqual(f.runs(), []);
+  assert.equal(show().reconfirmReason, notice);
+  assert.deepEqual(today().canceled, []);
+  const pending = () => today().awaiting.find((work) => work.workId === workId).cuts[0].publishes[0];
+  assert.equal(pending().reconfirmReason, notice);
+  const event = open().prepare(`SELECT payload_json FROM event WHERE publish_id = ?
+    AND json_extract(payload_json, '$.from') = 'canceled'`).get(publishId);
+  assert.deepEqual(JSON.parse(event.payload_json), {
+    from: "canceled", to: "pending_confirm", reason: "restored_by_operator", restoredAfterUnconfirmed: true,
+  });
+
+  writeFileSync(currentAsset, "current fixture");
+  assert.deepEqual(pending().blockers, []);
+  assert.throws(() => handlers["publish.restore"]({ publishId }), { code: "not_restorable" });
+  assert.equal(handlers["publish.approve"]({ publishId }).approved[0].state, "queued");
+  assert.deepEqual(f.runs(), ["queued"]);
+  assert.equal(show().reconfirmReason, undefined);
+  assert.deepEqual(f.calls.publish, []);
+});
+
+test("ACC-restore-01 有外部 id、链接、发布时间或发布事件的取消稿不能恢复", () => {
+  const sent = [
+    ["external_id", "123456"],
+    ["external_url", "https://example.test/published"],
+    ["published_at", Date.now()],
+  ];
+  for (const [column, value] of sent) {
+    const { handlers, publishId, row } = fixture({ platform: "douyin" });
+    handlers["publish.drop"]({ publishId });
+    open().prepare(`UPDATE publish SET ${column} = ? WHERE id = ?`).run(value, publishId);
+    assert.throws(() => handlers["publish.restore"]({ publishId }), {
+      code: "publish_already_sent", message: /抖音这条稿有已发出的记录/,
+    });
+    assert.equal(row().state, "canceled");
+  }
+  const { handlers, publishId } = fixture({ platform: "douyin" });
+  transitionPublish(publishId, "auto_running");
+  transitionPublish(publishId, "published");
+  open().prepare("UPDATE publish SET state = 'canceled' WHERE id = ?").run(publishId);
+  assert.throws(() => handlers["publish.restore"]({ publishId }), { code: "publish_already_sent" });
 });
