@@ -18,7 +18,7 @@ process.env.HIFABU_HOME = HOME;
 delete process.env.HIFABU_DOUYIN_BASE;
 
 const core = await import("../../core/src/index.mjs");
-const { createAdapter, planDraft, MAX_TITLE_CHARS, MAX_TOPICS } = await import("../src/index.mjs");
+const { createAdapter, planDraft, MAX_TITLE_CHARS, MAX_TOPICS, workFromList } = await import("../src/index.mjs");
 const { default: realAdapter } = await import("../src/index.mjs");
 const page = await import("../src/page.mjs");
 const state = await import("../src/state.mjs");
@@ -1048,6 +1048,37 @@ test("ACC-net-03：Chrome 遇到坏代理，抖音直连发布并回读，TikTok
   const error = await rejects(tiktokList({ accountId: tiktokAccount }), "network_unreachable");
   assert.match(error.message, /net::ERR_PROXY_CONNECTION_FAILED.*请确认代理软件开着/);
   t.diagnostic(`同一代理：${error.code}，${error.message}`);
+});
+
+test("ACC-net-04：2026-12 改版页面上（标题和描述包在 mention-wrapper 里、列表没有作品链接）照样发完并认出作品", {
+  skip: skipNoChrome,
+  timeout: 60_000,
+}, async (t) => {
+  const dy = setup({ title: "改版页面：卡片列表", body: "正文一行", tags: ["测试"] });
+  const fixture = await startFixtureServer({ mode: "card-manage" });
+  t.after(async () => {
+    try { await browser.closeAccount(dy.acc); } finally { await fixture.close(); }
+  });
+  const adapter = createAdapter({
+    driver: { ...browser, openAccount: (options) => browser.openAccount({ ...options, headless: true }) },
+    env: { HIFABU_DOUYIN_BASE: fixture.url },
+  });
+  const result = await adapter.publish(dy.input());
+  assert.equal(result.state, "published");
+  assert.match(result.id, /^[0-9]+$/);
+  assert.equal(result.url, `https://www.douyin.com/video/${result.id}`);
+  t.diagnostic(`改版页面：抖音 ${result.state}，作品 ${result.id}`);
+});
+
+test("ACC-net-04：workFromList 只认标题对得上、点击后发出的唯一一条", () => {
+  const at = Date.UTC(2026, 11, 8, 0, 0, 0);
+  const item = (id, title, sec, extra = {}) => ({ aweme_id: id, item_title: title, desc: `${title} 正文`, create_time: sec, ...extra });
+  const body = { aweme_list: [item("1", "新作品", at / 1000 + 5), item("2", "旧作品", at / 1000 - 3600)] };
+  assert.deepEqual(workFromList([body], "新作品", at), { id: "1", url: "https://www.douyin.com/video/1" });
+  assert.equal(workFromList([body], "旧作品", at), null, "点击之前就有的同名作品不算");
+  assert.equal(workFromList([{ aweme_list: [item("3", "重名", at / 1000 + 1), item("4", "重名", at / 1000 + 2)] }], "重名", at), null, "两条都像就留给人核对");
+  assert.deepEqual(workFromList([{ aweme_list: [{ aweme_id: "5", desc: "只在描述里 #话题", create_time: at / 1000 }] }], "只在描述里", at)?.id, "5");
+  assert.equal(workFromList([{ status_code: 0 }], "新作品", at), null);
 });
 
 test("isLocalBase / baseUrl：只有回环地址和 file:// 算本机模拟页", () => {

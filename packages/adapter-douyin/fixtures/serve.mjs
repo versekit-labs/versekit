@@ -3,7 +3,7 @@
 // 它不是抖音：没有任何抖音资源，也不连任何外网。用法：
 //   node packages/adapter-douyin/fixtures/serve.mjs [--port=8099] [--mode=ok]
 //   HIFABU_DOUYIN_BASE=http://127.0.0.1:8099 vk publish --platform douyin --dry-run ...
-// 模式（页面启动时读 /__config）：ok | login | risk | limited | risk-on-publish | risk-on-manage | cover-required | publish-lost | publish-timeout | toast-only | no-works-tab | old-manage
+// 模式（页面启动时读 /__config）：ok | login | risk | limited | risk-on-publish | risk-on-manage | cover-required | publish-lost | publish-timeout | toast-only | no-works-tab | old-manage | card-manage
 
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
@@ -31,6 +31,25 @@ export function startFixtureServer({ port = 0, mode = "ok", uploadMs = 900 } = {
     if (url.pathname === "/__mode") {
       state.mode = url.searchParams.get("set") ?? "ok";
       return res.end("ok");
+    }
+    if (url.pathname === "/janus/douyin/creator/pc/work_list") {
+      // 把页面带来的模拟作品原样转成抖音接口的形状：aweme_id、desc、item_title、create_time（秒）。
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", () => {
+        const works = JSON.parse(raw || "[]");
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({
+          status_code: 0,
+          aweme_list: works.map((w) => ({
+            aweme_id: String(w.at),
+            item_title: w.title,
+            desc: [w.title, w.body].filter(Boolean).join(" "),
+            create_time: Math.floor(w.at / 1000),
+          })),
+        }));
+      });
+      return;
     }
     const file = PAGES[url.pathname];
     if (!file) {

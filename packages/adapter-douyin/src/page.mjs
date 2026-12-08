@@ -185,8 +185,12 @@ export function descriptionEditor(action = "element") {
 
 /** 清掉会拦截点击的新手引导和话题下拉浮层（SAU 的做法）。 */
 export function removeOverlays() {
+  // 只删浮在页面上的层：抖音 2026-12 改版后，包着标题和作品描述的正常区块也叫 publish-mention-wrapper-*，
+  // 按 class 一删就把表单删没了。所以带输入框 / 编辑器的元素一律不删，非浮层（static / relative）也不删。
   const sel = '.shepherd-element, .shepherd-modal-overlay-container, [class*="mention-wrapper"]';
-  const list = document.querySelectorAll(sel);
+  const list = [...document.querySelectorAll(sel)].filter((e) =>
+    !e.querySelector('input, textarea, [contenteditable="true"], [contenteditable=""]') &&
+    (e.className.toString().includes("shepherd") || ["fixed", "absolute"].includes(getComputedStyle(e).position)));
   list.forEach((e) => e.remove());
   return list.length;
 }

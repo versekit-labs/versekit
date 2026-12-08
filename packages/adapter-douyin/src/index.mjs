@@ -43,6 +43,32 @@ export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3
 /** 话题输入后等建议列表稳定再打空格（规则 8）；动画级过渡等待（driver-api §4 允许）。 */
 export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000 });
 
+/** 内容管理页拉作品列表的接口（2026-12 改版后列表行里没有作品链接，只能从接口认作品）。 */
+export const WORK_LIST_API = /\/janus\/douyin\/creator\/pc\/work_list/;
+
+/**
+ * 在 work_list 接口的返回里找刚发的那条：标题对得上（item_title 等于标题，或 desc 以标题开头），
+ * 发布时间（create_time，秒）不早于点击时刻减 60 秒（两边时钟差）。只认唯一一条，多条或没有都返回 null。
+ * 这是 Node 侧的纯函数，不进页面。
+ */
+export function workFromList(bodies, title, clickedAt) {
+  const compact = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
+  const want = compact(title);
+  if (!want) return null;
+  const since = Math.floor(clickedAt / 1000) - 60;
+  const hits = new Map();
+  for (const body of bodies ?? []) {
+    for (const item of body?.aweme_list ?? []) {
+      const id = String(item?.aweme_id ?? item?.status?.aweme_id ?? "");
+      if (!/^[0-9]+$/.test(id)) continue;
+      const named = compact(item.item_title) === want || compact(item.desc).startsWith(want);
+      if (!named || !(Number(item.create_time) >= since)) continue;
+      hits.set(id, { id, url: `https://www.douyin.com/video/${id}` });
+    }
+  }
+  return hits.size === 1 ? hits.values().next().value : null;
+}
+
 function unconfirmed(detail, cause) {
   const err = new AdapterError("result_unconfirmed", `${detail}。${CHECK_WORKS}，核对前别重发。`, { cause });
   if (cause?.pause) {
@@ -338,7 +364,30 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   async function readPublishedWork(ctx, title, sinceMs, signal, missing) {
     const { tab } = ctx;
-    await tab.goto(page.urls(page.baseUrl(env)).manage);
+    const manage = page.urls(page.baseUrl(env)).manage;
+    // 先读作品列表接口：2026-12 改版后列表行里没有作品链接，只有接口里有作品 id。
+    // 刚发的作品可能要过一会儿才进列表，所以最多重开三次内容管理页。
+    if (typeof tab.collectJson === "function") {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        checkAbort(signal);
+        let frames = [];
+        try {
+          frames = await tab.collectJson(WORK_LIST_API, () => tab.goto(manage, { waitUntil: "domcontentloaded" }), {
+            timeout: 10e3,
+            signal,
+            until: (found) => Boolean(workFromList(found.map(({ body }) => body), title, sinceMs)),
+          });
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+        await guard(ctx, "内容管理");
+        const hit = workFromList(frames.map(({ body }) => body), title, sinceMs);
+        if (hit) return hit;
+        if (!frames.length) break; // 页面没调这个接口（旧版或模拟页），改用页面上的作品链接
+        await sleep(SETTLE.pollMs);
+      }
+    }
+    await tab.goto(manage);
     await guard(ctx, "内容管理");
     const works = await pointOrNull(tab, page.findWorksTab, page.T);
     if (works) await tab.click(works);

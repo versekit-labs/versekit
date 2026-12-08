@@ -13,8 +13,12 @@
 </style></head>
 <body>
 <h1>发布视频</h1>
+<!-- 2026-12 改版：标题和作品描述包在一个普通区块里，class 也叫 publish-mention-wrapper-*（不是浮层，删了表单就没了）。 -->
+<div class="publish-mention-wrapper-LWv5ed">
 <div class="row"><label>作品标题</label><br><input id="title" style="width:420px" placeholder="填写作品标题，会展示在作品的上方"></div>
 <div class="row"><label>作品简介</label><div id="desc" class="zone-container" contenteditable="true"></div></div>
+</div>
+<div class="mention-wrapper-popup" style="position:absolute;top:0;left:0" hidden>话题建议浮层</div>
 <div class="row"><div class="cover-sim" id="coverArea"><img id="coverImg" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="><span id="coverEdit">编辑封面</span></div></div>
 <div class="row" id="recommend" hidden><div class="recommendCover-1" id="rec1">推荐封面 1</div></div>
 <div class="row"><div class="long-card-sim"><div id="status">上传中 12%</div></div></div>
