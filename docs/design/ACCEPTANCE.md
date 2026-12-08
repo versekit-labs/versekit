@@ -1252,3 +1252,9 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-nolink-01] 发布机（`packages/core`、`packages/web`、`packages/cli` 发布机这边）不再产生 `copy_has_link`：平台稿的 `blockers` 里没有它，确认不被它挡；发布开始前不再查链接转 `blocked`（`adapters.mjs`）；`cut.edit` / `publish.edit` 存带链接的文案不报错（`store.mjs`）；「今天」和概览里不再出现「已发出的文案里有链接」的要处理（`overview.mjs`）；飞书卡片和通知里没有「删掉链接」按钮和对应原因。字面检查：`packages/core/src`、`packages/web/public` 里不再出现 `copy_has_link` 和「不能放链接」。删掉随之不用的代码和测试，不留开关。
 - [ACC-nolink-02] 升级后老数据照常走：(a) 以前因为带链接一直「去改」的待确认稿，升级后直接可以确认；(b) 以前已经被转成 `blocked`、`error_code = copy_has_link` 的稿，「再试一次」能正常进队列发出，不会再被挡。测试：B 站稿正文带 `https://ec.europa.eu/...`，确认 → 排队 → 用 stub 适配器发出，状态到 `published`；另造一条 `blocked` + `copy_has_link` 的老行，重试后进队列。
 - [ACC-nolink-03] 制作机插件照旧查：`hifabu work push --dry-run` 和正式交付回报里，发 B 站的成片正文带链接时仍报 `copy_has_link`，人话「B站不能放链接，只有 YouTube 可以（正文：…）」，`blocksConfirm` 改为 `false`（发布机已不挡），`confirmBlocked` 不再把它算进去；技能 `references/copy.md` 那句照旧（先告诉用户、同意后改清单重跑预览）。插件已有测试相应更新并通过。
+
+### 抖音打开页面只等 DOM，不等整页 load（2026-12-08，接 ACC-net-04）
+
+所有者 12-08 在发布机（国内网络，0.4.14）上再试：「抖音：等不到页面加载（https://creator.douyin.com/creator-micro/content/upload）」。协调器在英国测试机上同一页 0.4 秒就 load，复现不了；发布机上 30 秒等不到 `load` 事件，多半是页面里某个外部资源迟迟不结束。适配器下一步本来就会等上传控件出现（60 秒），等整页 `load` 没有必要。
+
+- [ACC-net-05] 抖音适配器打开上传页和创作者中心首页时，`tab.goto` 用 `waitUntil: "domcontentloaded"`（和小红书、视频号一样），之后照旧等上传控件 / 登录守卫。测试：在模拟页的上传页挂一个永远不结束的资源（`serve.mjs` 加一个挂起的图片或脚本请求，`load` 不触发），真浏览器用例照样发完；修复前的代码在同一用例上失败，报「等不到页面加载」。`driver-browser` 的超时人话里区分两种情况：DOM 都没到写「打不开 <地址>，网络不通或很慢」；仍为 `network_unreachable`。
