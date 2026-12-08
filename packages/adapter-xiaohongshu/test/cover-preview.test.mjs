@@ -1,34 +1,37 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { promisify } from "node:util";
-import { findChrome } from "../../driver-browser/src/index.mjs";
+import { findChrome, openAccount, closeAccount } from "../../driver-browser/src/index.mjs";
 
 const chrome = findChrome();
-const exec = promisify(execFile);
 
-test("ACC-cover-08 用真实 Canvas 核对缩放后的照片，拒绝同为 3:4 的另一张", {
+test("ACC-xhs-cover-01 用真实 CSS 背景图和 Canvas 核对封面，拒绝同为 3:4 的另一张", {
   skip: chrome ? false : "Chrome/Chromium is not installed",
+  timeout: 30_000,
 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vk-xhs-cover-"));
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
-  const page = join(dir, "covers.html");
+  process.env.HIFABU_HOME = dir;
+  process.env.HIFABU_CHROME_MOCK_KEYCHAIN = "1";
+  process.env.HIFABU_TEST_CHROME_ARGS = JSON.stringify([
+    "--no-sandbox", "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND",
+  ]);
+  const accountId = `xhs-cover-${process.pid}`;
+  t.after(async () => {
+    await closeAccount(accountId);
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
   const source = await readFile(new URL("../src/index.mjs", import.meta.url), "utf8");
-  // The adapter serializes these two functions into the page. Exercise the same code in Chrome.
+  // Exercise the same CSS source reader and pixel comparison that the adapter sends to Chrome.
   const compare = source.match(/function coverSample\([\s\S]+?(?=\nasync function setVideoCover)/)?.[0];
   assert.ok(compare, "cover matching functions are available to the offline page");
   const photos = await Promise.all(["1068", "c166"].map(async (name) => {
     const photo = new URL(`../../../.claude/skills/design-taste-frontend/assets/layout/img/photo-${name}.jpg`, import.meta.url);
-    return `<img src="data:image/jpeg;base64,${(await readFile(photo)).toString("base64")}">`;
+    return `data:image/jpeg;base64,${(await readFile(photo)).toString("base64")}`;
   }));
-  await writeFile(page, `<!doctype html><meta charset="utf-8">
-    ${photos.join("\n")}
-    <output id="verdict">pending</output>
-    <script>
+  const tab = await openAccount({ accountId, headless: true, url: "about:blank" });
+  const verdict = await tab.eval(`async (photos) => {
     ${compare}
     function resize(image, width, height) {
       const canvas = document.createElement("canvas");
@@ -42,21 +45,23 @@ test("ACC-cover-08 用真实 Canvas 核对缩放后的照片，拒绝同为 3:4 
       context.drawImage(image, (width - w) / 2, (height - h) / 2, w, h);
       return canvas;
     }
-    window.addEventListener("load", () => {
-      const [photo, other] = document.images;
-      const original = resize(photo, 1080, 1440);
-      const expected = coverSample(original);
-      const matches = [720, 360, 180].map((width) =>
-        sameCover(coverSample(resize(original, width, width * 4 / 3)), expected));
-      matches.push(sameCover(coverSample(resize(other, 720, 960)), expected));
-      document.getElementById("verdict").textContent = JSON.stringify(matches);
-    });
-    </script>`);
-  const { stdout } = await exec(chrome, [
-    "--headless", "--no-sandbox", "--no-first-run", "--use-mock-keychain",
-    "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND",
-    `--user-data-dir=${dir}`, "--dump-dom", pathToFileURL(page).href,
-  ], { timeout: 30000 });
-  const verdict = stdout.match(/<output id="verdict">([^<]+)<\/output>/)?.[1];
-  assert.equal(verdict, "[true,true,true,false]");
+    const [photo, other] = await Promise.all(photos.map(loadCoverImage));
+    const original = resize(photo, 1080, 1440);
+    const expected = coverSample(original);
+    document.body.innerHTML = '<div class="cover-plugin-preview"><div class="default"></div></div>';
+    const thumbnail = document.querySelector(".cover-plugin-preview .default");
+    async function matchesThumbnail(canvas) {
+      thumbnail.style.backgroundImage = 'url("' + canvas.toDataURL("image/jpeg", 0.9) + '")';
+      const image = await loadCoverImage(coverPreviewSource(thumbnail));
+      if (!image) throw new Error("CSS background image could not be decoded");
+      return sameCover(coverSample(image), expected);
+    }
+    const matches = [];
+    for (const width of [720, 360, 180]) {
+      matches.push(await matchesThumbnail(resize(original, width, width * 4 / 3)));
+    }
+    matches.push(await matchesThumbnail(resize(other, 720, 960)));
+    return matches;
+  }`, photos);
+  assert.deepEqual(verdict, [true, true, true, false]);
 });
