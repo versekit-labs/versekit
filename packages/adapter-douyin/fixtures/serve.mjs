@@ -3,7 +3,7 @@
 // 它不是抖音：没有任何抖音资源，也不连任何外网。用法：
 //   node packages/adapter-douyin/fixtures/serve.mjs [--port=8099] [--mode=ok]
 //   HIFABU_DOUYIN_BASE=http://127.0.0.1:8099 vk publish --platform douyin --dry-run ...
-// 模式（页面启动时读 /__config）：ok | login | risk | limited | risk-on-publish | risk-on-manage | cover-required | publish-lost | publish-timeout | toast-only | no-works-tab | old-manage | card-manage
+// 模式（页面启动时读 /__config）：ok | login | risk | limited | risk-on-publish | risk-on-manage | cover-required | publish-lost | publish-timeout | toast-only | no-works-tab | old-manage | card-manage | hanging-upload-resource
 
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
@@ -32,6 +32,10 @@ export function startFixtureServer({ port = 0, mode = "ok", uploadMs = 900 } = {
       state.mode = url.searchParams.get("set") ?? "ok";
       return res.end("ok");
     }
+    if (url.pathname === "/__hanging-upload-image.png") {
+      res.writeHead(200, { "content-type": "image/png" }).flushHeaders();
+      return; // 请求保持挂起，上传页可触发 DOMContentLoaded，但不会触发 load。
+    }
     if (url.pathname === "/janus/douyin/creator/pc/work_list") {
       // 把页面带来的模拟作品原样转成抖音接口的形状：aweme_id、desc、item_title、create_time（秒）。
       let raw = "";
@@ -57,14 +61,21 @@ export function startFixtureServer({ port = 0, mode = "ok", uploadMs = 900 } = {
       return res.end("not found");
     }
     res.setHeader("content-type", "text/html; charset=utf-8");
-    res.end(readFileSync(join(HERE, file)));
+    const html = readFileSync(join(HERE, file), "utf8");
+    if (file === "upload.html" && state.mode === "hanging-upload-resource") {
+      return res.end(html.replace("</body>", '<img src="/__hanging-upload-image.png" alt="" hidden>\n</body>'));
+    }
+    res.end(html);
   });
   return new Promise((resolve) =>
     server.listen(port, "127.0.0.1", () =>
       resolve({
         url: `http://127.0.0.1:${server.address().port}`,
         setMode: (m) => (state.mode = m),
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () => new Promise((resolve) => {
+          server.close(resolve);
+          server.closeAllConnections();
+        }),
       }),
     ),
   );

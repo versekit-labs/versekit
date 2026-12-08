@@ -1201,7 +1201,7 @@ async function newTab(instance, { background, platformLabel }) {
       return Buffer.from((await send("Page.captureScreenshot")).data, "base64");
     },
 
-    /** 导航并等 load；返回时页面已经稳定，而不是「navigate 发出去就算完」。 */
+    /** 导航并等待 load 或 DOMContentLoaded。 */
     async goto(url, { timeout = 30e3, waitUntil = "load", tolerateTimeout = false } = {}) {
       if (typeof url !== "string" || !url.trim()) throw new TypeError("goto 需要 URL 字符串");
 
@@ -1216,14 +1216,16 @@ async function newTab(instance, { background, platformLabel }) {
       }
 
       await send("Page.enable");
-      if (waitUntil === "domcontentloaded") {
+      const domOnly = waitUntil === "domcontentloaded";
+      if (domOnly) {
         // 重页面（小红书登录页 4 秒才 load）只要 DOM 就绪就能继续：
         // 二维码是页面自己的异步请求，跟 load 事件没有先后关系。
         await tab.eval("document.readyState");
       }
-      const loadedEvent = waitUntil === "domcontentloaded" ? "Page.domContentEventFired" : "Page.loadEventFired";
+      const loadedEvent = domOnly ? "Page.domContentEventFired" : "Page.loadEventFired";
       const prefix = platformLabel ? `${platformLabel}：` : "";
-      const timeoutError = () => new AdapterError("network_unreachable", `${prefix}等不到页面加载（${url}）`);
+      const timeoutMessage = domOnly ? `打不开 ${url}，网络不通或很慢` : `等不到页面加载（${url}）`;
+      const timeoutError = () => new AdapterError("network_unreachable", prefix + timeoutMessage);
       const loaded = waitEvent(loadedEvent, timeout, timeoutError);
       const navigate = send("Page.navigate", { url }, tolerateTimeout ? undefined : timeout).then((res) => {
         const errorText = res?.errorText;

@@ -190,7 +190,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   async function uploadVideo(ctx, asset, signal) {
     const { tab } = ctx;
     const links = page.urls(page.baseUrl(env));
-    await uiStep("打开抖音上传页", () => tab.goto(links.upload));
+    await uiStep("打开抖音上传页", () => tab.goto(links.upload, { waitUntil: "domcontentloaded" }));
     await guard(ctx, "上传页");
     try {
       await tab.waitFor(page.uploadInputReady, [], { timeout: 60e3, what: "抖音上传页的文件控件" });
@@ -387,7 +387,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         await sleep(SETTLE.pollMs);
       }
     }
-    await tab.goto(manage);
+    await tab.goto(manage, { waitUntil: "domcontentloaded" });
     await guard(ctx, "内容管理");
     const works = await pointOrNull(tab, page.findWorksTab, page.T);
     if (works) await tab.click(works);
@@ -562,7 +562,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     let tab = null;
     try {
       tab = await open({ accountId });
-      await uiStep("打开抖音创作者中心", () => tab.goto(page.urls(page.baseUrl(env)).home));
+      await uiStep("打开抖音创作者中心", () => tab.goto(page.urls(page.baseUrl(env)).home, { waitUntil: "domcontentloaded" }));
       let state = "";
       try {
         state = await tab.waitFor(page.homeState, [page.T.login, page.LIMITED_PATTERNS, page.RISK_PATTERNS], { timeout: 20e3, every: 500, what: "创作者中心首页" });
