@@ -1244,3 +1244,11 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 - [ACC-cloud-09] 邮箱验证码登录：验证码 6 位数字，10 分钟有效，输错 5 次作废；按邮箱和按 IP 分别限速；库里只存哈希。发信方式写在配置里（SMTP，或某家发信服务的 HTTP 接口），不引入任何 SDK。登录页的状态包括：验证码已发、码不对、码过期、试太多次。同一个邮箱，用 Google 登录和用验证码登录进的是同一个账号。测试用本地的假发信服务。QQ 邮箱、163 邮箱能不能收到信要实测，列为待人工。
 - [ACC-cloud-10] 官网各页都有账号入口。首页、下载页、插件页、隐私、条款这些页面的页头导航，最右边一项都是「登录」（英文页写 Sign in），链到 `/login`；已经登录的人点进去，直接跳到「我的 Hifabu」`/account`。下载页、插件页由发布脚本生成，模板里也要有这一项。手机宽度下照样能看见、能点，不横向溢出，触控区域至少 32px。（所有者 2026-11-27：「首页也没有账号登陆入口」）
+
+### 发布机不再查链接，只在制作机插件查（2026-12-08）
+
+所有者 12-08：B 站「不能放链接」的提示在发布机上反复去不掉，决定发布机这边不再查链接，只在制作机的插件里查（`plugins/hifabu/lib/hifabu.mjs` 的交付预检，ACC-edit-03、ACC-edit-12、ACC-edit-13 中插件那部分照旧）。本节取代 ACC-edit-01、ACC-edit-02、ACC-edit-06、ACC-edit-14 中关于 `copy_has_link` 的部分、ACC-edit-15 (b)、ACC-card-05 的「删掉链接」，以及 ACC-edit-13 中发布机那部分；与本节冲突处以本节为准。
+
+- [ACC-nolink-01] 发布机（`packages/core`、`packages/web`、`packages/cli` 发布机这边）不再产生 `copy_has_link`：平台稿的 `blockers` 里没有它，确认不被它挡；发布开始前不再查链接转 `blocked`（`adapters.mjs`）；`cut.edit` / `publish.edit` 存带链接的文案不报错（`store.mjs`）；「今天」和概览里不再出现「已发出的文案里有链接」的要处理（`overview.mjs`）；飞书卡片和通知里没有「删掉链接」按钮和对应原因。字面检查：`packages/core/src`、`packages/web/public` 里不再出现 `copy_has_link` 和「不能放链接」。删掉随之不用的代码和测试，不留开关。
+- [ACC-nolink-02] 升级后老数据照常走：(a) 以前因为带链接一直「去改」的待确认稿，升级后直接可以确认；(b) 以前已经被转成 `blocked`、`error_code = copy_has_link` 的稿，「再试一次」能正常进队列发出，不会再被挡。测试：B 站稿正文带 `https://ec.europa.eu/...`，确认 → 排队 → 用 stub 适配器发出，状态到 `published`；另造一条 `blocked` + `copy_has_link` 的老行，重试后进队列。
+- [ACC-nolink-03] 制作机插件照旧查：`hifabu work push --dry-run` 和正式交付回报里，发 B 站的成片正文带链接时仍报 `copy_has_link`，人话「B站不能放链接，只有 YouTube 可以（正文：…）」，`blocksConfirm` 改为 `false`（发布机已不挡），`confirmBlocked` 不再把它算进去；技能 `references/copy.md` 那句照旧（先告诉用户、同意后改清单重跑预览）。插件已有测试相应更新并通过。
