@@ -384,6 +384,7 @@ export function emit({ type, severity = "info", publishId = null, payload = null
  */
 export const MISSED_WHILE_LOGGED_OUT = "missed_while_logged_out";
 export const WAITING_FOR_QUOTA_RESET = "waiting_for_quota_reset";
+export const RESTORED_BY_OPERATOR = "restored_by_operator";
 
 export const PUBLISH_TRANSITIONS = {
   queued: ["auto_running", "draft_running", "notify_pending", "failed", "canceled", "blocked", "pending_confirm"],
@@ -396,7 +397,7 @@ export const PUBLISH_TRANSITIONS = {
   failed: ["queued", "notify_pending", "canceled"],
   blocked: ["queued", "canceled"],
   expired: ["queued", "canceled"],
-  canceled: [],
+  canceled: ["pending_confirm"],
   // 发布前人确认（#146，ACC-v2-confirm-*）。平台稿生成后先停在 pending_confirm；只有人确认的命令
   // （publish.approve / now / manual）能把它推进去，任何调度或队列代码都不会。
   pending_confirm: ["queued", "notify_pending", "skipped", "canceled"],
@@ -416,6 +417,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   if (row.state === "auto_running" && (reason !== WAITING_FOR_QUOTA_RESET || row.error_code !== "quota" || row.external_id != null || row.published_at != null)) {
     allowed = transitions.filter((state) => state !== "queued");
   }
+  if (row.state === "canceled" && reason !== RESTORED_BY_OPERATOR) allowed = [];
   if (!allowed.includes(to)) {
     throw new Error(`非法状态迁移：${row.state} → ${to}（允许：${allowed.join(", ") || "无"}）`);
   }
@@ -437,7 +439,10 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
     type: event.type,
     severity: event.severity,
     publishId,
-    payload: { from: row.state, to, reason },
+    payload: {
+      from: row.state, to, reason,
+      ...(row.state === "canceled" && row.error_code === "result_unconfirmed" ? { restoredAfterUnconfirmed: true } : {}),
+    },
     dedupeKey: `${publishId}:${row.state}->${to}:${row.updated_at}`,
   });
   if (to === "published" || to === "published_limited") recordPublishedPost(conn, publishId);

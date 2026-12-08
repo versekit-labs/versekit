@@ -216,3 +216,25 @@ test("ACC-layout-12 最近发的只列 2 倍以上或一半以下的，最多 3 
   assert.match(section, /class="say bad">0\.3 倍，比平时差/);
   assert.match(section, /href="data\.html">看全部数据/);
 });
+
+test("ACC-restore-01 今天可以恢复没发出过的取消稿，恢复后在待确认行提示核对", async () => {
+  const note = "上次可能已经发出去了，先到抖音里看一眼再确认";
+  const base = { state: "canceled", platform: "douyin", workId: "w", workTitle: "抖音作品", cutId: "c" };
+  const dropped = { ...base, publishId: "dropped", restorable: true };
+  const sent = { ...base, publishId: "sent", restorable: false };
+  let restored = false;
+  const ui = await openToday(() => ({
+    canceled: restored ? [sent] : [dropped, sent],
+    awaiting: restored ? [awaitingWork("w", "抖音作品", [
+      { cutId: "c", title: "成片", publishes: [pending(dropped.publishId, "douyin", null, { reconfirmReason: note })] },
+    ])] : [],
+  }), {
+    "/api/publishes/dropped/restore": () => { restored = true; return { state: "pending_confirm" }; },
+  });
+  assert.match(ui.main.innerHTML, /不发了 · <button[^>]*data-restore-pub="dropped">恢复/);
+  assert.doesNotMatch(ui.main.innerHTML, /data-restore-pub="sent"/);
+  await ui.shared("data-restore-pub", { restorePub: "dropped" });
+  assert.deepEqual(ui.posts(), [{ method: "POST", path: "/api/publishes/dropped/restore", args: { publishId: "dropped" } }]);
+  assert.match(blockOf(ui.main.innerHTML, "w"), new RegExp(note));
+  assert.doesNotMatch(ui.main.innerHTML, /data-restore-pub/);
+});

@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
+import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, RESTORED_BY_OPERATOR } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
@@ -854,6 +854,36 @@ export const PUBLISH_STATE_GROUP = {
 };
 export const DROPPABLE_PUBLISH_STATES = new Set(["failed", "blocked", "expired"]);
 export const resultUnconfirmed = (row) => row.state === "notify_pending" && row.error_code === "result_unconfirmed";
+
+function hasPublishedRecord(conn, row) {
+  if (row.external_id != null || row.external_url != null || row.published_at != null) return true;
+  return Boolean(conn.prepare("SELECT 1 FROM post WHERE publish_id = ?").get(row.id) ||
+    conn.prepare(`SELECT 1 FROM event WHERE publish_id = ?
+      AND (type = 'publish.published' OR
+        (type = 'publish.state_changed' AND json_extract(payload_json, '$.to') IN ('published', 'published_limited')))
+      LIMIT 1`).get(row.id));
+}
+
+const restoredReviewMessage = (platform) => `上次可能已经发出去了，先到${platformName(platform)}里看一眼再确认`;
+
+const droppedAtSql = `SELECT CASE WHEN json_extract(e.payload_json, '$.reason') = '你选了不发了' THEN e.created_at END
+  FROM event e
+  WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
+    AND json_extract(e.payload_json, '$.to') = 'canceled'
+  ORDER BY e.rowid DESC LIMIT 1`;
+
+// 跳过后再恢复时也保留核对提示，直到有一笔新的待确认原因。
+export function restoredReviewReason(conn, publishId, platform) {
+  const transition = conn.prepare(
+    `SELECT json_extract(payload_json, '$.restoredAfterUnconfirmed') AS uncertain
+       FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
+        AND json_extract(payload_json, '$.to') = 'pending_confirm'
+        AND json_extract(payload_json, '$.from') != 'skipped'
+       ORDER BY rowid DESC LIMIT 1`,
+  ).get(publishId);
+  return transition?.uncertain ? restoredReviewMessage(platform) : null;
+}
+
 const COVERING_STATES = ["published", "published_limited", "queued", "auto_running", "draft_running", "draft_pending", "notify_pending"];
 export const isForcedPrivate = (p) => p.state === "published_limited" && (p.error?.code ?? p.error_code) === "visibility_forced_private";
 
@@ -1245,16 +1275,10 @@ function workView(work, coverAdapters, preflightDraft) {
       });
     const publishes = conn
       .prepare(
-        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
+        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
-                CASE WHEN p.state = 'canceled' THEN (
-                  SELECT e.created_at FROM event e
-                   WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
-                     AND json_extract(e.payload_json, '$.to') = 'canceled'
-                     AND json_extract(e.payload_json, '$.reason') = '你选了不发了'
-                   ORDER BY e.created_at DESC LIMIT 1
-                ) END AS dropped_at
+                CASE WHEN p.state = 'canceled' THEN (${droppedAtSql}) END AS dropped_at
            FROM publish p
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
@@ -1269,6 +1293,7 @@ function workView(work, coverAdapters, preflightDraft) {
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
         const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
+        const reconfirmReason = p.state === "pending_confirm" ? restoredReviewReason(conn, p.id, p.platform) : null;
         return {
         id: p.id,
         platform: p.platform,
@@ -1298,6 +1323,8 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(covered.has(p.id) ? { coveredBy: covered.get(p.id) } : {}),
         ...(p.acked_at != null ? { ackedAt: p.acked_at } : {}),
         ...(p.dropped_at != null ? { droppedAt: p.dropped_at } : {}),
+        ...(p.state === "canceled" ? { restorable: !hasPublishedRecord(conn, p) } : {}),
+        ...(reconfirmReason ? { reconfirmReason } : {}),
         ...(p.state === "skipped" && p.skipped_individually ? { skippedIndividually: true } : {}),
         ...(notes.has(p.id) ? { notes: notes.get(p.id) } : {}),
         publishedAt: p.published_at ?? null,
@@ -3018,6 +3045,44 @@ export function dropPublish({ publishId }) {
     cancelQueuedPublishRuns(open(), publishId);
     return { publishId, state: "canceled" };
   });
+}
+
+export function restorePublish({ publishId }, preflightDraft) {
+  const conn = open();
+  return inTransaction(() => {
+    const row = getPublish(publishId);
+    if (!row) throw coded("publish_not_found", `没有这条平台稿：${publishId}`);
+    if (row.state !== "canceled") throw coded("not_restorable", `${publishStateMessage(row)}，现在不能恢复为待确认`);
+    if (hasPublishedRecord(conn, row)) {
+      throw coded("publish_already_sent", `${platformName(row.platform)}这条稿有已发出的记录，不能恢复为待确认`);
+    }
+    transitionPublish(publishId, "pending_confirm", {
+      reason: RESTORED_BY_OPERATOR,
+      patch: { error_code: null, error_message: null, approved_now: 0, fallback_reason: null, skipped_individually: 0 },
+    });
+    const reconfirmReason = row.error_code === "result_unconfirmed" ? restoredReviewMessage(row.platform) : null;
+    return {
+      publishId, state: "pending_confirm",
+      blockers: publishBlockers([publishId], preflightDraft)[publishId],
+      ...(reconfirmReason ? { reconfirmReason } : {}),
+    };
+  }, { immediate: true });
+}
+
+/** 今天只展示人点过「不发了」的稿，账号换版等自动取消仍从作品查。 */
+export function listDroppedPublishes(groupId) {
+  const conn = open();
+  return conn.prepare(
+    `SELECT p.id, p.work_id AS workId, p.cut_id AS cutId, p.external_id, p.external_url, p.published_at,
+            a.platform, w.title AS workTitle, (${droppedAtSql}) AS droppedAt
+       FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
+      WHERE p.state = 'canceled' AND (? IS NULL OR a.group_id = ?)
+     ORDER BY droppedAt DESC, p.id`,
+  ).all(groupId, groupId).filter((row) => row.droppedAt != null).map((row) => ({
+    publishId: row.id, state: "canceled", platform: row.platform,
+    workId: row.workId, workTitle: row.workTitle, cutId: row.cutId,
+    restorable: !hasPublishedRecord(conn, row),
+  }));
 }
 
 function ackBilibiliFollowup(row, followupKind) {

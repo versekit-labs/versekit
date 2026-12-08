@@ -584,6 +584,7 @@
   VK.editPublish = editPublish;
   VK.retryPublish = (id, { again = false } = {}) => publishAction(id, "retry", again ? { again } : {});
   VK.dropPublish = (id) => publishAction(id, "drop");
+  VK.restorePublish = (id) => publishAction(id, "restore");
   VK.ackPublish = (id, { followupKind } = {}) => publishAction(id, "ack", followupKind ? { followupKind } : {});
   VK.markPublishEdited = (id) => publishAction(id, "mark-edited");
   VK.discardPublishEdit = (id) => publishAction(id, "discard-edit");

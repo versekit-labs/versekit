@@ -187,7 +187,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     resultUnconfirmed, reviewMessage, reviewActions, reviewText,
     fallback, confirmButtons, editHtml, tkHtml, mediaBox, chosenVersion,
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
-    nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, duplicateNotes, duplicateHint, pausedOf,
+    nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic,
     detHtml, reloginText, reloginLink,
   } = panel;
@@ -615,7 +615,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       } else if (p.state === "skipped") {
         statusHtml = skippedRow(p);
       } else if (p.state === "canceled") {
-        statusHtml = `<span class="say">不发了</span>`;
+        statusHtml = canceledRow(p);
       } else if (legacyDouyinDraft(p)) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>抖音旧草稿</span>`;
         actsHtml = `<button class="btn sm" type="button" data-drop="${esc(p.id)}">取消</button>`;

@@ -88,6 +88,7 @@
   const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
   const { legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewText, draftText } = panel;
   const { canDrop, forcedPrivate, dropMessage, openPublished, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
+  const { canceledRow } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
@@ -372,6 +373,15 @@
     }).join("")}</div></section>`;
   }
 
+  function canceledSection(list) {
+    if (!list.length) return "";
+    return `<section aria-label="不发了" data-canceled><div class="panel">${list.map((p) =>
+      `<div class="row recent" data-row="${esc(p.publishId)}">${pfBadge(p.platform)}` +
+      `<a class="grow link-title" href="${esc(workUrl(p.workId, { cutId: p.cutId, publishId: p.publishId }))}"><span>${esc(p.workTitle)}</span></a>` +
+      `${canceledRow(p)}</div>`,
+    ).join("")}</div></section>`;
+  }
+
   /** 最近发的：只列和平时差得多的（2 倍以上或一半以下），最多 3 行。 */
   function recentSection(results) {
     const list = results.filter((r) => ratioCls(r.multiple)).slice(0, 3);
@@ -399,6 +409,7 @@
       tasks.map((task) => taskBlock(task, task.workId === primary)).join("") +
       waitingSections(waiting) +
       upcomingSection(data.scheduled ?? []) +
+      canceledSection(data.canceled ?? []) +
       recentSection(data.results ?? []));
   }
 
@@ -525,7 +536,7 @@
   shell.watchPublishes({
     displayed: () => [
       ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
-      ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.results ?? []),
+      ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.canceled ?? []), ...(state.data.results ?? []),
     ],
     editing: () => Boolean(main.querySelector("[data-review-form], [data-action-controls]:disabled")),
     refresh: (canDraw) => shell.retryRead(async () => {
