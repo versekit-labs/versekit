@@ -387,7 +387,6 @@ export const TIKTOK_PRIVACY_GUIDE = "TikTok 要先选谁能看到，这一项在
 export const TIKTOK_REVIEW_GUIDE = "TikTok 官方接口的平台稿要在发布机的作品页逐条确认。";
 
 function blockerGuidance(blocker, platform) {
-  if (blocker.code === "copy_has_link" && ["title", "body", "tags"].includes(blocker.field)) return "删掉链接";
   if (["copy_too_long", "preflight_failed"].includes(blocker.code) && ["title", "body"].includes(blocker.field)) return "改标题、正文或时间";
   if (["account_logged_out", "account_expired"].includes(blocker.code)) return accountReauthGuide(platform);
   if (blocker.code === "account_banned") return "到平台申诉，或到发布机的系统页换号。";
@@ -413,9 +412,6 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
     const visibilityLabel = r.platform === "douyin" ? "公开发布" : r.platform === "youtube" && r.visibility !== "public" ? YOUTUBE_VISIBILITY[r.visibility] : null;
     const visibility = visibilityLabel ? `\n${grey(visibilityLabel)}` : "";
     lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${login}${reconfirm}${visibility}\n${copyLines(r)}`));
-    if (r.blockers?.some((b) => b.code === "copy_has_link" && ["title", "body", "tags"].includes(b.field))) {
-      lines.push(cardButton("删掉链接", commandButton("publish.edit", { publishId: r.publishId, stripLinks: true, when }, { key: `${cardKey}:strip:${r.publishId}`, now })));
-    }
   });
   for (const r of perItem) {
     if (lines.length) lines.push({ tag: "hr" });
@@ -661,7 +657,7 @@ export function cardActions(card) {
 export function sampleCards(now = 1_800_000_000_000) {
   const cut = { id: "cut_sample", title: "样例成片" };
   const rows = [
-    { publishId: "pub_a", platform: "douyin", title: "抖音标题", at: now + 3600e3, blockers: [{ code: "copy_has_link", field: "body", message: "抖音不能放链接" }] },
+    { publishId: "pub_a", platform: "douyin", title: "抖音标题", at: now + 3600e3, blockers: [{ code: "copy_too_long", field: "body", message: "抖音正文太长" }] },
     { publishId: "pub_b", platform: "bilibili", title: "B站标题", at: now + 7200e3 },
   ];
   const ev = (type, payload = {}) => ({ id: `evt_${type}`, type, severity: "warn", payload });

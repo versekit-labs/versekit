@@ -327,7 +327,7 @@ async function estimateTransfer(cfg, files, details) {
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
-export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, log = () => {} }) {
+export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, log = () => {} }) {
   const uploading = new Map();
   const sameMaker = (row, cfg) => directDelivery ? directDelivery.owns(row, cfg)
     : row.url === cfg.url && (row.connectionKey ? row.connectionKey === relayConnectionKey(cfg) : !cfg.accountId);
@@ -498,7 +498,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         const context = { cut: cut.title, language: version.language };
         for (const platform of deliveryPlatforms ?? copyPlatforms ?? Object.keys(entries ?? {}).filter((key) => key !== "default")) {
           const copy = effectiveCopy({ overrides: { copy: entries?.[copyPlatformOf(platform)] }, versionMeta: version.meta, cutTitle: cut.title });
-          for (const { message, ...issue } of copyBlockers(platform, copy)) {
+          for (const { message, ...issue } of [...(copyAdvisories?.(platform, copy) ?? []), ...copyBlockers(platform, copy)]) {
             problems.push({ ...context, platform, ...issue, reason: message });
           }
           const warning = copyFallbackWarning(entries, platform);

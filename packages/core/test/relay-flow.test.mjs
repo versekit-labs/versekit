@@ -881,12 +881,8 @@ test("ACC-edit-05/07/08 已发稿再交按字段和封面内容比较，CLI 与 
     await submit([makeCut(titles[0], originalCover, "旧链接 assurelane.ai")], [originalCover]);
     assert.deepEqual((await post(body.id, "mark-edited")).fields, ["body"]);
     await submit([makeCut(titles[0], newCover, "旧链接 assurelane.ai")], [newCover]);
-    assert.equal(problems().length, 1, "链接与待改封面合并成一条待办");
-    assert.ok(problems()[0].pendingEdit && problems()[0].publishedLinks.length);
+    assert.deepEqual(problems().map(({ publishId, error }) => [publishId, error.code]), [[body.id, "published_copy_changed"]]);
     assert.deepEqual((await post(body.id, "mark-edited")).fields, ["cover"]);
-    assert.equal(problems()[0].pendingEdit, undefined);
-    assert.equal(problems()[0].publishedLinks[0].field, "body");
-    assert.equal((await post(body.id, "mark-edited")).linksCleared, true);
     assert.deepEqual(problems(), []);
     assert.equal(core.open().prepare("SELECT COUNT(*) AS n FROM run WHERE target_id IN (?, ?, ?)").get(...ids).n, 0);
   } finally {
@@ -894,33 +890,20 @@ test("ACC-edit-05/07/08 已发稿再交按字段和封面内容比较，CLI 与 
   }
 });
 
-test("ACC-edit-06 已发的小红书外链进今天，确认已删除后消失，YouTube 不报", (t) => {
+test("ACC-nolink-01 已发出的小红书稿带链接时无需在今天处理", (t) => {
   as(join(ROOT, "old-links"));
   t.after(() => { core.close(); as(PUBLISHER); });
   core.migrate();
   const group = store.addGroup({ name: "已发外链" });
-  const work = store.createWork({ title: "旧稿", assetPath: video("edit-links.mp4", "old video"), meta: { body: "去 assurelane.ai 看全文" } });
-  const [xhs, youtube] = ["xiaohongshu", "youtube"].map((platform) => {
-    const account = store.addAccount({ platform, handle: "旧稿账号", groupId: group.id });
-    const { id } = store.createPublish({ workId: work.id, accountId: account.id });
-    core.transitionPublish(id, "notify_pending");
-    core.transitionPublish(id, "published", { patch: { external_url: "https://example.invalid/old", published_at: Date.now() } });
-    return id;
-  });
-  const problems = () => publisher["today"]({ group: group.name }).problems;
-  const [problem] = problems();
-  assert.deepEqual(problems().map(({ publishId }) => publishId), [xhs]);
-  assert.deepEqual(problem.publishedLinks.map(({ field, matches }) => ({ field, matches })), [{ field: "body", matches: ["assurelane.ai"] }]);
-  assert.match(problem.error.message, /^小红书不能放链接，只有 YouTube 可以。已发出的正文里有链接（assurelane\.ai）/);
-  assert.deepEqual(problem.actions, [
-    { label: "打开这条", url: "https://example.invalid/old" },
-    { label: "我已改好", command: "publish.markEdited", args: { publishId: xhs } },
-  ]);
-  assert.equal(publisher["publish.markEdited"]({ publishId: youtube }).already, true);
-  assert.equal(publisher["publish.markEdited"]({ publishId: xhs }).linksCleared, true);
-  assert.deepEqual(problems(), []);
-  assert.equal(resolvePublishCopy(xhs).body, "去 assurelane.ai 看全文");
-  assert.equal(store.listEvents().find(({ type, publish_id }) => type === "publish.edited" && publish_id === xhs).payload.linksCleared, true);
+  const body = "去 https://ec.europa.eu/example 看全文";
+  const work = store.createWork({ title: "旧稿", assetPath: video("edit-links.mp4", "old video"), meta: { body } });
+  const account = store.addAccount({ platform: "xiaohongshu", handle: "旧稿账号", groupId: group.id });
+  const { id: publishId } = store.createPublish({ workId: work.id, accountId: account.id });
+  core.transitionPublish(publishId, "notify_pending");
+  core.transitionPublish(publishId, "published", { patch: { external_url: "https://example.invalid/old", published_at: Date.now() } });
+  assert.equal(resolvePublishCopy(publishId).body, body);
+  assert.deepEqual(publisher["today"]({ group: group.name }).problems, []);
+  assert.equal(publisher["publish.markEdited"]({ publishId }).already, true);
 });
 
 test("ACC-plugin-fb-14/16 重交复用收件目录和当前素材，哈希不符才下载", async () => {
@@ -1763,7 +1746,7 @@ test("ACC-partial-02 发布机接收完整的超长专属标题，报告超量�
   }
 });
 
-test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提醒，修正后清零", async () => {
+test("ACC-edit-04/12 / ACC-nolink-01 发布机回报字数超限和文案回退，修正后清零", async () => {
   as(PUBLISHER);
   const group = store.addGroup({ name: "文案检查组" });
   for (const platform of ["xiaohongshu", "youtube"]) store.addAccount({ platform, handle: `@${platform}-copy`, groupId: group.id });
@@ -1777,16 +1760,12 @@ test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提�
   const first = await deliver(doc);
   assert.equal(first.summary.created.length, 3);
   assert.deepEqual(first.summary.rejected, []);
-  assert.deepEqual(first.summary.problems.map(({ code, platform, field, matches, blocksConfirm }) => ({ code, platform, field, matches, blocksConfirm })), [
-    { code: "copy_has_link", platform: "xiaohongshu", field: "body", matches: ["assurelane.ai"], blocksConfirm: true },
-    { code: "copy_too_long", platform: "xiaohongshu", field: "title", matches: undefined, blocksConfirm: true },
+  assert.deepEqual(first.summary.problems.map(({ code, platform, field, blocksConfirm }) => ({ code, platform, field, blocksConfirm })), [
+    { code: "copy_too_long", platform: "xiaohongshu", field: "title", blocksConfirm: true },
   ]);
-  assert.equal(first.confirmBlocked, 2);
-  assert.equal(first.summary.confirmBlocked, 2);
-  assert.match(first.message, /^能交，但有 2 条到了发布机也确认不了，先改再交更省事。/);
-  assert.match(first.summary.problems[0].reason, /^小红书不能放链接，只有 YouTube 可以.*assurelane\.ai/);
-  assert.doesNotMatch(JSON.stringify(first.summary), /官网/);
-  assert.match(first.message, /小红书的文案要先删掉链接/);
+  assert.equal(first.confirmBlocked, 1);
+  assert.equal(first.summary.confirmBlocked, 1);
+  assert.match(first.message, /^能交，但有 1 条到了发布机也确认不了，先改再交更省事。/);
   const warnings = first.summary.warnings;
   assert.deepEqual(warnings.map(({ code, cut, platform, fields, bodyPreview }) => ({ code, cut, platform, fields, bodyPreview })), [{
     code: "copy_fallback", cut: "小红书版", platform: "xiaohongshu", fields: ["body", "tags"], bodyPreview: [...body].slice(0, 30).join(""),
@@ -1801,7 +1780,7 @@ test("ACC-edit-03/04/12/13 入库回报区分链接、超限阻断及回退提�
   assert.deepEqual(second.summary.warnings ?? [], []);
 });
 
-test("ACC-edit-15 旧版带链接的 B 站排队稿错过排期后，网页改正文会清掉阻断并使用新素材", async (t) => {
+test("ACC-edit-15 / ACC-nolink-01 B 站排队稿错过排期后，网页改正文使用新素材", async (t) => {
   as(MAKER);
   updateConfig({ relay: { url, push_token: PUSH } });
   as(PUBLISHER);
@@ -1824,13 +1803,10 @@ test("ACC-edit-15 旧版带链接的 B 站排队稿错过排期后，网页改�
   assert.ok(scheduledAt > Date.now());
   const linked = "旧文案的链接 assurelane.ai";
   const edit = (body) => ({ platforms: { [publishId]: { body } } });
-  assert.throws(() => publisher["cut.edit"]({ cutId: cut.id, rev: cut.rev, ...edit(linked) }), (error) =>
-    error.code === "copy_has_link" && error.problems[0].field === "body");
-  assert.equal(resolvePublishCopy(publishId).body, "正文");
+  publisher["cut.edit"]({ cutId: cut.id, rev: cut.rev, ...edit(linked) });
+  assert.equal(resolvePublishCopy(publishId).body, linked);
 
-  // 模拟修复前已经写入队列的正文。新版的 cut.edit 已经拒绝这一步。
   const conn = core.open();
-  conn.prepare("UPDATE publish SET overrides_json = json_set(COALESCE(overrides_json, '{}'), '$.body', ?) WHERE id = ?").run(linked, publishId);
   const redelivery = manifest("v2");
   redelivery.cuts[0].copy.default.title = "再交的标题";
   await deliver(redelivery);
@@ -1858,7 +1834,8 @@ test("ACC-edit-15 旧版带链接的 B 站排队稿错过排期后，网页改�
     const workView = async () => (await (await fetch(`${base}/api/works/${workId}?group=${group.id}`)).json()).work.cuts[0];
     const before = await workView();
     assert.equal(before.publishes[0].title, "再交的标题");
-    assert.match(before.publishes[0].blockers[0].message, /B站不能放链接.*assurelane\.ai/);
+    assert.equal(before.publishes[0].body, linked);
+    assert.deepEqual(before.publishes[0].blockers, []);
     const body = "发布机改好的正文";
     const response = await fetch(`${base}/api/cuts/${cut.id}/edit`, {
       method: "POST",

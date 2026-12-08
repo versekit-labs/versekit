@@ -628,19 +628,20 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     return gate;
   }
 
-  if (gate.code === "expired" && Number.isFinite(gate.parsed.exp)) {
+  // 旧卡上的已移除操作只刷新卡片，避免修改用户文案。
+  const removedAction = gate.ok && isStripLinks(cmd, gate.parsed.args);
+  if (removedAction || (gate.code === "expired" && Number.isFinite(gate.parsed.exp))) {
     const card = refreshExpiredCard({ parsed: gate.parsed, channel, evt, handlers, now });
     const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "卡片已过期", lines: [OLD_CARD_GUIDE] }), log);
     const message = card && updated ? REFRESHED_CARD_GUIDE : OLD_CARD_GUIDE;
     log(`[channel] ${message}`);
-    return { ok: false, code: gate.code, message };
+    return { ok: Boolean(removedAction && card && updated), ...(gate.code ? { code: gate.code } : {}), message };
   }
 
   if (gate.ok) {
     const parsed = gate.parsed;
     const context = { parsed, evt, channel, binding, handlers, log, now };
     if (cmd === "plan.apply") return fillMissingDrafts(context);
-    if (isStripLinks(cmd, parsed.args)) return stripDraftLinks(context);
     if (cmd === "publish.unskip" && Array.isArray(parsed.args?.publishIds)) return undoSkip(context);
     if (cmd === "collect.now" && typeof parsed.args?.publishId === "string" && evt.message_id) return collectForCard(context);
   }
@@ -833,31 +834,6 @@ async function fillMissingDrafts({ parsed, evt, channel, binding, handlers, log,
     title: created ? "已补稿，等你确认" : "没有补上平台稿", lines: [message], ok: created,
   }), log);
   log(`[card] 补稿：${message}`);
-  return res;
-}
-
-async function stripDraftLinks({ parsed, evt, channel, binding, handlers, log, now }) {
-  const { publishId } = parsed.args;
-  const cutId = cutOfPublish(publishId)?.cut_id;
-  const row = cutId && loadCut(cutId).batch.find((r) => r.publish_id === publishId);
-  if (!row) return { ok: false, message: "这条平台稿已经不能修改。" };
-  const copy = effectiveCopyOfRow(row);
-  const links = publishBlockers([publishId])[publishId]?.filter((b) => b.code === "copy_has_link") ?? [];
-  const changes = { publishId };
-  for (const { field, matches } of links) {
-    if (!["title", "body", "tags"].includes(field)) continue;
-    const ordered = [...matches].sort((a, b) => b.length - a.length);
-    const strip = (value) => ordered.reduce((text, match) => text.replaceAll(match, ""), value).trim();
-    changes[field] = field === "tags" ? copy.tags.map(strip).filter(Boolean) : strip(copy[field]);
-  }
-  const when = whenOf(parsed.args);
-  const hasLinks = Object.keys(changes).length > 1;
-  const res = hasLinks
-    ? await executeAction({ action: { ...parsed, args: changes }, operator: evt.operator_id, binding, handlers, now })
-    : { ok: true, message: "这条平台稿已经没有链接。" };
-  if (res.duplicate) return res;
-  const note = res.ok ? { text: hasLinks ? "已删掉链接。" : res.message } : { error: true, text: cardGuidance(res.message, WORK_PAGE_GUIDE) };
-  await updateCard(channel, evt, res.ok ? renderConfirm(cutId, { handlers, now, when, note }) : renderEdit(cutId, { now, when, note }), log);
   return res;
 }
 

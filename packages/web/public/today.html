@@ -264,23 +264,19 @@
     if (resultUnconfirmed(p)) {
       return row(task, p, { words: say("wait", reviewMessage), actions: reviewActions(p, { compact: true }) });
     }
-    if (p.pendingEdit || p.publishedLinks?.length) {
-      const links = p.publishedLinks ?? [];
+    if (p.pendingEdit) {
       const account = [p.cutTitle, p.accountName].filter(Boolean).map(esc).join(" · ");
-      const edit = p.pendingEdit ? (p.error?.code === "published_copy_changed" ? p.error.message : `已发出的和最新文案不一样，请在${name}里编辑。`) : "";
-      const linkNotes = p.error?.code === "copy_has_link" ? [p.error.message] : links.map((link) => link.message);
-      const messages = [...linkNotes, edit].filter(Boolean);
+      const edit = p.error?.code === "published_copy_changed" ? p.error.message : `已发出的和最新文案不一样，请在${name}里编辑。`;
       const actions = (p.actions ?? []).map(({ label, url: href, command, args }) => {
         if (href) return openPublished(href, label);
         if (!Object.hasOwn(editCommands, command) || args?.publishId !== p.publishId) return "";
         return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
       }).join("");
-      const bad = links.length > 0 || Boolean(privateActions);
       return row(task, p, {
         // 成片和账号写在下面一行，名字旁不再重复版本。
-        bad, note: "", attrs: ` data-published-todo="${esc(p.publishId)}"`,
+        bad: Boolean(privateActions), note: "", attrs: ` data-published-todo="${esc(p.publishId)}"`,
         words: (account ? `<div class="say">${account}</div>` : "") +
-          messages.map((message) => say(links.length ? "bad" : "wait", esc(message))).join("") +
+          say("wait", esc(edit)) +
           (privateActions ? say("bad", esc(p.error.message)) : "") +
           (privateDone ? '<div class="say" role="status">已标为改好</div>' : ""),
         actions: privateActions + actions + historyMenu,

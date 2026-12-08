@@ -40,7 +40,7 @@ async function openPage(page, routes) {
   return { main, click, requests, clipboard, toasts };
 }
 
-test("ACC-edit-06/08 今天显示每条已发稿的动作，确认与放弃后按服务端刷新", async () => {
+test("ACC-edit-08 今天显示已发稿的待改动作，确认与放弃后按服务端刷新", async () => {
   const row = (publishId, fields) => ({
     publishId, workId: "w1", cutId: "c1", workTitle: "线下测试作品", cutTitle: "横屏", platform: "xiaohongshu",
     accountName: "@test", state: "published", ...fields,
@@ -55,14 +55,7 @@ test("ACC-edit-06/08 今天显示每条已发稿的动作，确认与放弃后�
       action("不改了", "discardEdit", publishId),
     ],
   });
-  const problems = [
-    row("link", {
-      publishedLinks: [{ field: "body", matches: ["example.invalid"] }],
-      error: { code: "copy_has_link", message: "小红书已经发出，但正文里有链接（example.invalid）。去小红书里删掉。" },
-      actions: [{ label: "打开这条", url: platformUrl }, action("我已改好", "markEdited", "link")],
-    }),
-    pending("mark"), pending("discard"),
-  ];
+  const problems = [pending("mark"), pending("discard")];
   const remove = ({ publishId }) => {
     problems.splice(problems.findIndex((p) => p.publishId === publishId), 1);
     return { message: "已记下" };
@@ -70,7 +63,6 @@ test("ACC-edit-06/08 今天显示每条已发稿的动作，确认与放弃后�
   const { main, click, requests } = await openPage("today", {
     "/api/today": () => ({ problems }),
     "/api/works": () => ({ works: [] }),
-    "/api/publishes/link/mark-edited": remove,
     "/api/publishes/mark/mark-edited": remove,
     "/api/publishes/discard/discard-edit": remove,
   });
@@ -78,20 +70,18 @@ test("ACC-edit-06/08 今天显示每条已发稿的动作，确认与放弃后�
   assert.match(main.innerHTML, /data-task="w1"/);
   assert.doesNotMatch(main.innerHTML, /今天没有要你处理的/);
   assert.match(main.innerHTML, /href="https:\/\/example\.invalid\/post" target="_blank" rel="noopener noreferrer">打开这条/);
-  assert.match(main.innerHTML, /正文里有链接（example\.invalid）/);
-  assert.match(main.innerHTML, /data-publish-id="link">我已改好/);
+  assert.match(main.innerHTML, /已发出的和最新文案不一样，请在小红书里编辑。/);
   assert.match(main.innerHTML, /data-publish-id="mark">我已在平台上改好/);
   assert.match(main.innerHTML, /data-publish-id="discard">不改了/);
-  assert.deepEqual([...main.innerHTML.matchAll(/data-published-todo="([^"]+)"/g)].map((m) => m[1]), ["link", "mark", "discard"]);
+  assert.deepEqual([...main.innerHTML.matchAll(/data-published-todo="([^"]+)"/g)].map((m) => m[1]), ["mark", "discard"]);
 
-  for (const [publishId, editCommand] of [["link", "publish.markEdited"], ["mark", "publish.markEdited"], ["discard", "publish.discardEdit"]]) {
+  for (const [publishId, editCommand] of [["mark", "publish.markEdited"], ["discard", "publish.discardEdit"]]) {
     click({ publishId, editCommand });
     await settle();
     assert.ok(!main.innerHTML.includes(`data-published-todo="${publishId}"`));
   }
   assert.match(main.innerHTML, /今天没有要你处理的/);
   assert.deepEqual(requests.filter(({ method }) => method === "POST"), [
-    { method: "POST", path: "/api/publishes/link/mark-edited", args: { publishId: "link" } },
     { method: "POST", path: "/api/publishes/mark/mark-edited", args: { publishId: "mark" } },
     { method: "POST", path: "/api/publishes/discard/discard-edit", args: { publishId: "discard" } },
   ]);

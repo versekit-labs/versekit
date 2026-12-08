@@ -117,53 +117,14 @@ export const COPY_LIMITS = Object.freeze({
 const COPY_ALIASES = { "tiktok-api": "tiktok", xhs: "xiaohongshu", bili: "bilibili" };
 export const copyPlatformOf = (platform) => Object.hasOwn(COPY_ALIASES, platform) ? COPY_ALIASES[platform] : String(platform);
 
-export const COPY_LINK_POLICY = Object.freeze({
-  bilibili: false,
-  xiaohongshu: false,
-  douyin: false,
-  shipinhao: false,
-  tiktok: false,
-  "tiktok-api": false,
-  gongzhonghao: false,
-  youtube: true,
-  web: true,
-});
-
 const COPY_FIELDS = { title: "标题", body: "正文", tags: "话题" };
-const LINK_FIELDS = { ...COPY_FIELDS, caption: "发布文案" };
 export const PUBLISHED_EDIT_FIELDS = { ...COPY_FIELDS, cover: "封面" };
-export const copyFieldLabel = (field) => PUBLISHED_EDIT_FIELDS[field] ?? LINK_FIELDS[field] ?? field;
+export const copyFieldLabel = (field) => PUBLISHED_EDIT_FIELDS[field] ?? field;
 const COPY_LABELS = { shipinhao: "视频号", gongzhonghao: "公众号", web: "官网" };
 export const copyLabel = (platform) => {
   const key = copyPlatformOf(platform);
   return COPY_LIMITS[key]?.label ?? (Object.hasOwn(COPY_LABELS, key) ? COPY_LABELS[key] : key);
 };
-
-const LINK_PREFIX = /^(?:https?:\/\/|www\.)/i;
-const LINK_TEXT = /(?:https?:\/\/|www\.)[^\s<>"'`()[\]{}，。！？；：、（）【】《》“”‘’]*|(?<![a-z\d-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+(?:com|net|org|ai|io|cn|co|app|dev|me|tv|ly|gg|xyz|info)(?![a-z\d-]|\.[a-z\d-])/gi;
-
-const trimLink = (link) => {
-  const prefix = LINK_PREFIX.exec(link)?.[0] ?? "";
-  return prefix + link.slice(prefix.length).replace(/[.?!;:,]+$/, "");
-};
-
-/** 文案里命中的链接，按字段汇报。发布机和制作机使用同一规则。 */
-export function copyLinkBlockers(platform, copy) {
-  if (COPY_LINK_POLICY[copyPlatformOf(platform)] === true) return [];
-  const { title, body, tags, caption } = copy ?? {};
-  const label = copyLabel(platform);
-  const out = [];
-  for (const [field, values] of Object.entries({ title: [title], body: [body], tags: tags ?? [], caption: [caption] })) {
-    const matches = [...new Set(values.flatMap((value) => String(value ?? "").match(LINK_TEXT) ?? []).map(trimLink))];
-    if (!matches.length) continue;
-    out.push({
-      code: "copy_has_link", field, matches, blocksConfirm: true,
-      message: `${label}不能放链接，只有 YouTube 可以（${LINK_FIELDS[field]}：${matches.join("、")}）`,
-      nextStep: "删掉链接",
-    });
-  }
-  return out;
-}
 
 /** 只有写了平台专属文案、且有字段确实取了通用文案时才提示。 */
 export function copyFallbackWarning(copy, platform) {

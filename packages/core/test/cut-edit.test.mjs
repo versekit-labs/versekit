@@ -178,25 +178,26 @@ test("ACC-v3-edit-06：已确认、还没发的（按时间发的）也能改，
   assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.bilibili]: { title: "晚了" } } }), { message: "B站这条已经发出去了，不能改" });
 });
 
-test("ACC-edit-15：排队时校验通用和专属文案，冻结的稿也拒绝新增链接", () => {
+test("ACC-nolink-01：排队时能保存带链接的通用和专属文案，已冻结的发布快照照旧", () => {
   const f = fixture();
   const publishId = f.pub.bilibili;
   const approved = h["publish.approve"]({ publishId }).approved[0];
   const { rev, id: cutId } = f.cut();
-  const edit = (change) => h["cut.edit"]({ cutId, rev, ...change });
-  const link = "assurelane.ai";
-  const rejectsLink = (field) => (error) => error.code === "copy_has_link"
-    && error.problems.some((issue) => issue.publishId === publishId && issue.field === field && issue.matches.includes(link));
-  assert.throws(() => edit({ generic: { body: link } }), rejectsLink("body"));
+  const link = "https://ec.europa.eu/example";
+  h["cut.edit"]({ cutId, rev, generic: { body: link } });
+  assert.equal(f.copyOf("bilibili").body, link);
 
   const db = core.open();
   const copy = f.copyOf("bilibili");
-  const frozen = JSON.stringify({ ...JSON.parse(copy.overridesJson), relayPublishedV1: { title: copy.title, body: copy.body, tags: copy.tags } });
-  db.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(frozen, publishId);
-  assert.throws(() => edit({ platforms: { [publishId]: { tags: [link] } } }), rejectsLink("tags"));
+  const frozen = { title: copy.title, body: copy.body, tags: copy.tags };
+  db.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
+    .run(JSON.stringify({ ...JSON.parse(copy.overridesJson), relayPublishedV1: frozen }), publishId);
+  h["cut.edit"]({ cutId, rev: f.cut().rev, platforms: { [publishId]: { tags: [link] } } });
   assert.throws(() => h["publish.edit"]({ publishId, body: link }), /不在等确认/);
-  assert.equal(f.cut().rev, rev);
-  assert.equal(store.getPublish(publishId).overrides_json, frozen);
+  const saved = JSON.parse(store.getPublish(publishId).overrides_json);
+  assert.deepEqual(saved.tags, [link]);
+  assert.deepEqual(saved.relayPublishedV1, frozen);
+  assert.deepEqual(f.copyOf("bilibili").tags, frozen.tags);
   const run = db.prepare("SELECT state, run_after FROM run WHERE id = ?").get(approved.runId);
   assert.equal(run.state, "queued");
   assert.equal(run.run_after, approved.scheduledAt);
