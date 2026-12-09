@@ -7,6 +7,12 @@
   .cover-sim { position: relative; display: inline-block; width: 160px; height: 90px; background: #eee; }
   .cover-sim img { width: 100%; height: 100%; object-fit: cover; }
   .dy-creator-content-modal { position: fixed; inset: 10% 20%; background: #fff; border: 2px solid #333; padding: 16px; z-index: 10; }
+  .cover-heading { display: flex; align-items: center; justify-content: space-between; }
+  .cover-heading svg { width: 20px; height: 20px; }
+  .cover-heading > div:last-child { display: flex; cursor: pointer; }
+  .cover-editor { display: flex; gap: 12px; margin: 12px 0; }
+  .cloudImage-sim, .bg-sim { background-color: #eee; }
+  .bg-sim { width: 140px; min-height: 48px; background-size: cover; }
   .semi-button { padding: 6px 14px; }
   .semi-button-disabled { opacity: .4; }
   [hidden] { display: none !important; }
@@ -27,14 +33,26 @@
 <div role="status" id="publishStatus" hidden>发布成功</div>
 
 <div class="dy-creator-content-modal" id="modal" hidden>
-  <div>
-    <button type="button" id="tabPortrait">设置竖封面</button>
-    <button type="button" id="tabLandscape">设置横封面</button>
+  <div class="cover-heading">
+    <div><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor"/></svg> 设置封面</div>
+    <div id="coverCloseIcon"><svg viewBox="0 0 20 20"><path d="M5 5l10 10m0-10L5 15" stroke="currentColor"/></svg></div>
   </div>
-  <!-- 左边是「AI 参考图」上传，右边才是封面上传：SAU 踩过的坑，两个控件都在，选错了「完成」会一直灰着 -->
-  <div class="semi-upload"><div class="semi-upload-drag-area-custom">+</div><input type="file" accept="image/*" class="semi-upload-hidden-input" id="aiRef"></div>
-  <div class="semi-upload"><div class="semi-upload-drag-area-main-text">点击上传文件或拖拽文件到此处</div><input type="file" accept="image/*" class="semi-upload-hidden-input" id="coverFile"></div>
+  <div class="cover-editor">
+    <aside aria-busy="true">为你推荐<div id="aiPreview" class="bg-sim">生成中</div>
+      <div class="semi-upload"><div class="semi-upload-drag-area-custom">+</div><input type="file" accept="image/*" class="semi-upload-hidden-input" id="aiRef"></div>
+    </aside>
+    <div class="cloudImage-sim"><canvas class="lower-canvas" width="360" height="220"></canvas></div>
+    <canvas id="modalPreview" width="62" height="84"></canvas>
+  </div>
+  <div class="slider-preview-sim"><div id="sliderFrame" class="bg-sim">视频抽帧</div></div>
+  <div class="semi-upload">
+    <div class="bg-sim semi-upload-drag-area-main-text" id="coverTile">上传封面<span id="coverProcessing" hidden>上传中</span></div>
+    <input type="file" accept="image/*" class="semi-upload-hidden-input" id="coverFile">
+  </div>
+  <button type="button">封面检测</button>
   <button type="button" class="semi-button semi-button-disabled" id="coverDone">完成</button>
+  <button type="button" id="tabPortrait">设置竖封面</button>
+  <button type="button" id="tabLandscape">设置横封面</button>
 </div>
 
 <script type="module">
@@ -55,18 +73,36 @@ setTimeout(() => { q("#status").textContent = "重新上传"; }, cfg.uploadMs ??
 // 真实的富文本编辑器自己处理回车；普通 contenteditable 收不到合成的 Enter 键，这里模拟编辑器的行为
 q("#desc").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); document.execCommand("insertLineBreak"); } });
 q("#coverEdit").addEventListener("click", () => { q("#modal").hidden = false; });
+let uploadedCover = "";
 q("#coverFile").addEventListener("change", (e) => {
   const f = e.target.files[0];
   if (!f) return;
+  // 「完成」可能先解禁，封面预览仍在处理。
+  q("#coverDone").classList.remove("semi-button-disabled");
+  q("#coverProcessing").hidden = false;
   const r = new FileReader();
-  r.onload = () => { q("#modal").dataset.cover = r.result; setTimeout(() => q("#coverDone").classList.remove("semi-button-disabled"), 300); };
+  r.onload = () => setTimeout(async () => {
+    const bitmap = await createImageBitmap(f);
+    const tile = document.createElement("canvas");
+    tile.width = bitmap.width;
+    tile.height = bitmap.height;
+    tile.getContext("2d").drawImage(bitmap, 0, 0);
+    q("#coverTile").style.backgroundImage = `url("${tile.toDataURL("image/jpeg")}")`;
+    for (const canvas of [q(".lower-canvas"), q("#modalPreview")]) {
+      canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    }
+    bitmap.close();
+    uploadedCover = r.result;
+    q("#coverProcessing").hidden = true;
+  }, 1000);
   r.readAsDataURL(f);
 });
 q("#coverDone").addEventListener("click", () => {
-  if (q("#coverDone").classList.contains("semi-button-disabled")) return;
-  q("#coverImg").setAttribute("src", q("#modal").dataset.cover);
-  q("#modal").remove();
+  if (q("#coverDone").classList.contains("semi-button-disabled") || !q("#coverProcessing").hidden) return;
+  q("#modal").hidden = true;
+  setTimeout(() => { q("#coverImg").src = uploadedCover; }, 2000);
 });
+q("#coverCloseIcon").addEventListener("click", () => { q("#modal").hidden = true; });
 q("#rec1").addEventListener("click", () => { q("#coverImg").setAttribute("src", "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="); });
 
 q("#publishBtn").addEventListener("click", () => {

@@ -28,6 +28,7 @@ const { publishInputFor, sweepStuckPublishesWithBrowser } = await import("../../
 const { buildHandlers, checkAccount } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { createDispatcher } = await import("../../core/src/daemon.mjs");
+const { showWork } = await import("../../core/src/store.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
 const { applyApproval, signApproval } = await import("../../core/src/approval.mjs");
 const { planRules, describeRules } = await import("../../core/src/schedule-rules.mjs");
@@ -43,7 +44,7 @@ const EVIDENCE = join(core.paths().state, "evidence");
 const ASSET = join(HOME, "成片.mp4");
 const COVER = join(HOME, "封面.png");
 writeFileSync(ASSET, "stub video");
-writeFileSync(COVER, "stub cover");
+writeFileSync(COVER, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEElEQVR4nGP4UKsBRAwoFABocAl/U0/8fAAAAABJRU5ErkJggg==", "base64"));
 
 let seq = 0;
 
@@ -377,8 +378,7 @@ test("ACC-cover-01 封面文件丢失或抖音没应用封面，照常发布并�
   for (const [cover, faults, reason] of [
     [join(HOME, "missing.png"), {}, /不存在/],
     [COVER, { noCoverEntry: true, coverRequired: true }, /封面弹窗打不开/],
-    [COVER, { coverNeverCloses: true }, /页面上的封面没有变/],
-    [COVER, { coverNeverCloses: true, coverNeverDismisses: true }, /点了「完成」仍没有关闭/],
+    [COVER, { coverNeverCloses: true, coverDismissWith: "escape" }, /点了「完成」仍没有关闭/],
   ]) {
     const s = setup({ cover, faults });
     const out = await s.adapter.publish(s.input());
@@ -386,11 +386,85 @@ test("ACC-cover-01 封面文件丢失或抖音没应用封面，照常发布并�
     assert.match(out.notes[0], /^封面没设上/);
     assert.match(out.notes[0], reason);
     assert.equal(s.sim.site.works.length, 1);
-    if (faults.coverNeverDismisses) assert.equal(s.sim.site.log.filter((l) => l === "click PUBLISH").length, 1);
   }
   const copy = { title: "封面优先级", metaJson: { cover: COVER, douyin: { cover: "platform.png" } }, overridesJson: { cover: "override.png" } };
   assert.equal(planDraft(copy).cover, "override.png");
   assert.equal(planDraft({ ...copy, overridesJson: null }).cover, "platform.png");
+});
+
+test("ACC-dy-cover-01 等弹窗预览就绪、重试完成、轮询发布页封面", async (t) => {
+  const scenarios = [
+    { name: "完成按钮立即可点，预览 1 秒后才变", faults: {}, clicks: 1, minimumDelay: 1500 },
+    { name: "预览先变，仍要等上传中字样消失", faults: { coverProcessingDelay: 2000 }, clicks: 1, minimumDelay: 2500 },
+    { name: "第一次点击被忽略", faults: { ignoredCoverClicks: 1 }, clicks: 2, minimumDelay: 1500 },
+    { name: "二次确认留在封面弹窗内", faults: { coverNeedsConfirm: true }, clicks: 1, minimumDelay: 1500 },
+    { name: "弹窗关闭 2 秒后发布页才显示重新编码的封面", faults: { formCoverDelay: 2000, reencodedCover: true }, clicks: 1, minimumDelay: 1500 },
+  ];
+  for (const { name, faults, clicks, minimumDelay } of scenarios) {
+    await t.test(name, async () => {
+      const { adapter, sim, input, pub } = setup({ cover: COVER, faults });
+      const out = await adapter.publish(input());
+      assert.equal(out.state, "published");
+      assert.equal(out.notes, undefined);
+      const { site } = sim;
+      assert.equal(site.coverDoneClicks.length, clicks);
+      assert.ok(site.coverDoneClicks[0] - site.coverUploadedAt >= minimumDelay);
+      if (clicks > 1) assert.ok(site.coverDoneClicks[1] - site.coverDoneClicks[0] >= 10_000);
+      if (faults.coverNeedsConfirm) assert.ok(site.log.includes("confirm"));
+      assert.ok(site.works[0].at - site.coverClosedAt >= (faults.formCoverDelay ?? 0));
+      assert.equal(site.form.coverSrc, faults.reencodedCover ? "data:reencoded-cover" : `file:${COVER}`);
+      const outcomes = events(pub).filter((event) => ["publish.cover_set", "publish.cover_not_set"].includes(event.type));
+      assert.deepEqual(outcomes.map((event) => [event.type, event.payload.filename]), [["publish.cover_set", "封面.png"]]);
+    });
+  }
+});
+
+test("ACC-dy-cover-02 依次取消、关闭、点图标和 Esc 仍关不掉，留现场并停止发布", async () => {
+  const { adapter, sim, pub } = setup({ cover: COVER, faults: { coverNeverCloses: true } });
+  const err = await rejects(buildHandlers([validateAdapter(adapter)]).publish({ id: `run_${pub}`, target_id: pub }), "flaky_ui");
+  assert.equal(err.message, "抖音封面弹窗关不掉，没有发布");
+  assert.ok(hasShot(err));
+  const { log, coverDoneClicks } = sim.site;
+  assert.equal(coverDoneClicks.length, 3);
+  assert.deepEqual(log.filter((line) => line.startsWith("dismiss cover:")), [
+    "dismiss cover: cancel", "dismiss cover: close", "dismiss cover: icon", "dismiss cover: escape",
+  ]);
+  assert.equal(log.filter((line) => line.endsWith("/content/upload")).length, 1);
+  assert.equal(log.filter((line) => line === "upload video").length, 1);
+  assert.ok(!log.includes("click PUBLISH"));
+  assert.equal(state.hasPublishClick(pub), false);
+  const failure = events(pub).find((event) => event.type === "publish.attempt_failed");
+  assert.equal(failure.payload.message, err.message);
+});
+
+test("ACC-dy-cover-02 没有文字按钮时用关闭图标，继续使用同一张发布表单", async () => {
+  const { adapter, sim, input } = setup({ cover: COVER, faults: {
+    coverNeverCloses: true, coverIconOnly: true, coverDismissWith: "icon",
+  } });
+  const out = await adapter.publish(input());
+  assert.equal(out.state, "published");
+  assert.match(out.notes[0], /^封面没设上/);
+  assert.deepEqual(sim.site.log.filter((line) => line.startsWith("dismiss cover:")), ["dismiss cover: icon"]);
+  assert.equal(sim.site.log.filter((line) => line.endsWith("/content/upload")).length, 1);
+  assert.equal(sim.site.log.filter((line) => line === "upload video").length, 1);
+});
+
+test("ACC-cover-08 发布页换成同一比例的首帧时，作品保留封面没设上的原因和现场", async () => {
+  const { adapter, sim, pub } = setup({ cover: COVER, faults: { coverFirstFrame: true } });
+  await buildHandlers([validateAdapter(adapter)]).publish({ id: `run_${pub}`, target_id: pub });
+  assert.equal(rowOf(pub).state, "published");
+  assert.equal(sim.site.form.coverSrc, "data:first-frame");
+  const outcomes = events(pub).filter((event) => ["publish.cover_set", "publish.cover_not_set"].includes(event.type));
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].type, "publish.cover_not_set");
+  const { message, evidence } = outcomes[0].payload;
+  assert.match(message, /^封面没设上：.*没有换成上传的图/);
+  assert.ok(existsSync(evidence.screenshot));
+  assert.match(readFileSync(evidence.dialog, "utf8"), /dy-creator-content-modal/);
+  const work = showWork(rowOf(pub).work_id);
+  const [publish] = work.cuts[0].publishes;
+  assert.equal(publish.coverWarning.message, message);
+  assert.equal(publish.coverSet, undefined);
 });
 
 test("[03] 找不到「发布」按钮 / 上传页没有文件控件 / 标题框一直不出现 → flaky_ui + 截图", async () => {
@@ -960,6 +1034,65 @@ test("ACC-douyin-pub-07 Chrome 离线页清空描述框并回读正文和话题"
   } finally {
     await tab.close();
     await browser.closeAccount(accountId);
+  }
+});
+
+test("ACC-dy-cover-01/02 Chrome 回环封面弹窗识别上传格、画布与无标签的关闭图标", {
+  skip: skipNoChrome,
+  timeout: 20_000,
+}, async () => {
+  const accountId = "acc_cover_fixture";
+  const fixture = await startFixtureServer();
+  let tab;
+  try {
+    tab = await browser.openAccount({ accountId, headless: true, url: `${fixture.url}/creator-micro/content/post/video` });
+    await tab.waitFor(page.uploadState, [page.T.reupload, page.T.uploadFailed], { timeout: 5000 });
+    await tab.click(await tab.point(page.findLeaf, page.T.coverEdit));
+    assert.equal(await tab.eval(() => document.querySelectorAll("#modal img").length), 0);
+    const initial = await tab.eval(page.coverEditorState);
+    assert.deepEqual(initial.sources, [], "空画布没有预览");
+    const ready = (previousSources = initial.sources) => tab.eval(page.coverEditorState, { doneTexts: page.T.coverDone, previousSources });
+    await tab.eval(() => {
+      const image = document.createElement("canvas").toDataURL("image/jpeg");
+      for (const id of ["sliderFrame", "aiPreview"]) document.getElementById(id).style.backgroundImage = `url("${image}")`;
+      document.getElementById("coverDone").classList.remove("semi-button-disabled");
+    });
+    assert.equal(await ready(), null, "抽帧和 AI 推荐都不能让完成提前可点");
+    await tab.eval(() => {
+      const tile = document.getElementById("coverTile");
+      tile.style.backgroundImage = document.getElementById("sliderFrame").style.backgroundImage;
+      document.getElementById("coverProcessing").hidden = false;
+    });
+    assert.equal(await ready(), null, "上传格正在处理");
+    await tab.eval(() => {
+      document.getElementById("coverProcessing").hidden = true;
+      document.getElementById("coverDone").disabled = true;
+    });
+    assert.equal(await ready(), null, "完成按钮被禁用");
+    await tab.eval(() => { document.getElementById("coverDone").disabled = false; });
+    const uploaded = await ready();
+    assert.match(uploaded.sources[0], /^data:image\/jpeg;base64,/);
+    assert.equal(await ready(uploaded.sources), null, "上传格的源和上传前相同");
+
+    await tab.eval(() => {
+      document.getElementById("coverTile").style.backgroundImage = "none";
+      const context = document.querySelector("canvas.lower-canvas").getContext("2d");
+      context.fillRect(0, 0, 10, 10);
+    });
+    const drawn = await ready();
+    assert.match(drawn.sources[0], /^data:image\/png;base64,/);
+    assert.equal(await ready(drawn.sources), null, "编辑画布和上传前相同");
+
+    assert.equal(await tab.point(page.findCoverControl, { texts: page.T.coverCancel }), null);
+    assert.equal(await tab.point(page.findCoverControl, { texts: page.T.coverClose }), null);
+    const point = await tab.point(page.findCoverControl, { texts: page.T.coverClose, icon: true });
+    assert.ok(point, "标题栏右上角没有标签的 SVG 可定位");
+    await tab.click(point);
+    assert.equal(await tab.eval(page.coverModalGone), true);
+  } finally {
+    await tab?.close();
+    await browser.closeAccount(accountId);
+    await fixture.close();
   }
 });
 

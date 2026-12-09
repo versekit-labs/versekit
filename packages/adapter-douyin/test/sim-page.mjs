@@ -17,6 +17,8 @@ const PATH = {
   home: "/creator-micro/home",
   login: "/login",
 };
+const COVER_SAMPLE = { ratio: 2 / 3, pixels: [240, 125, 40, 255] };
+const FIRST_FRAME_SAMPLE = { ratio: 2 / 3, pixels: [32, 64, 220, 255] };
 
 export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } = {}) {
   const clock = { t: clockStart };
@@ -24,8 +26,12 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     path: "/",
     works: [],
     worksOpen: false,
-    form: { title: "", desc: "", coverSrc: "", selected: false, focus: null },
+    form: null,
     modal: null,
+    pendingCover: null,
+    coverUploadedAt: null,
+    coverClosedAt: null,
+    coverDoneClicks: [],
     uploadedAt: null,
     uploadedFile: null,
     published: false,
@@ -49,8 +55,9 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     site.path = mode() === "login" && u.pathname !== PATH.login ? PATH.login : u.pathname;
     if (site.path === PATH.manage) site.worksOpen = site.faults.noWorksTab === true;
     if (site.path === PATH.upload) {
-      site.form = { title: "", desc: "", coverSrc: "", selected: false, focus: null };
+      site.form = { title: "", desc: "", coverSrc: site.faults.coverRequired ? "" : "data:default", selected: false, focus: null };
       site.modal = null;
+      site.pendingCover = null;
     }
   };
 
@@ -66,6 +73,17 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
 
   const uploadDone = () => site.uploadedAt != null && clock.t >= site.uploadedAt + (site.faults.uploadMs ?? 30e3);
   const hasDescriptionEditor = () => site.path === PATH.publish && !site.faults.noDescriptionEditor;
+  const modalPreview = () => site.modal?.file && clock.t >= site.modal.previewAt ? `file:${site.modal.file}` : "data:old-preview";
+  const dismiss = (control) => {
+    log(`dismiss cover: ${control}`);
+    if (site.faults.coverDismissWith === control) site.modal = null;
+  };
+  const closeWithCover = () => {
+    const source = site.faults.coverFirstFrame ? "data:first-frame" : site.faults.reencodedCover ? "data:reencoded-cover" : modalPreview();
+    site.pendingCover = { source, at: clock.t + (site.faults.formCoverDelay ?? 0) };
+    site.coverClosedAt = clock.t;
+    site.modal = null;
+  };
 
   // 每个页面函数一个模拟实现；键 = 函数名。
   const evalTable = {
@@ -93,10 +111,24 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
       return action === "ready" ? true : site.form.desc;
     },
     removeOverlays: () => 0,
-    coverImageSrc: () => site.form.coverSrc,
+    coverImageSrc: () => {
+      if (site.pendingCover && clock.t >= site.pendingCover.at) {
+        site.form.coverSrc = site.pendingCover.source;
+        site.pendingCover = null;
+      }
+      return site.form.coverSrc;
+    },
     coverModalOpen: () => Boolean(site.modal),
     coverModalGone: () => !site.modal,
-    coverDoneReady: () => Boolean(site.modal) && site.modal.file != null && clock.t >= site.modal.readyAt,
+    coverEditorState: ({ doneTexts, previousSources } = {}) => {
+      if (!site.modal) return doneTexts ? { closed: true } : null;
+      const source = modalPreview();
+      if (!doneTexts) return { sources: [source], dom: '<div class="dy-creator-content-modal">封面预览</div>' };
+      if (clock.t < site.modal.readyAt || clock.t < site.modal.processingUntil || previousSources.includes(source)) return null;
+      return { sources: [source] };
+    },
+    coverImageSample: ({ encoded, source }) => encoded || source?.startsWith("file:") || source === "data:reencoded-cover"
+      ? COVER_SAMPLE : FIRST_FRAME_SAMPLE,
     textVisible: () => false,
     publishOutcome: () => site.path === PATH.manage || (site.published && site.faults.toastOnly === true),
     publishedWork: (title, at) => {
@@ -117,8 +149,15 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     findTitleInput: () => (site.path === PATH.publish ? "title" : null),
     descriptionEditor: () => (hasDescriptionEditor() ? "desc" : null),
     findCoverArea: () => (site.path === PATH.publish && site.faults.noCoverEntry !== true ? "coverArea" : null),
-    findCoverDone: () => (site.modal ? "coverDone" : null),
-    findModalButton: () => (site.modal ? "confirm" : null),
+    findCoverControl: ({ texts, icon }) => {
+      if (!site.modal) return null;
+      if (texts.includes("完成")) return clock.t >= site.modal.readyAt ? "coverDone" : null;
+      if (texts.includes("确定")) return site.modal.awaitingConfirmation ? "confirm" : null;
+      if (icon) return "coverCloseIcon";
+      if (site.faults.coverIconOnly) return null;
+      return texts.includes("取消") ? "coverCancel" : "coverClose";
+    },
+    findModalButton: () => null,
     findRecommendCover: () => (site.faults.coverRequired ? "recommend" : null),
     findButton: (texts) => {
       if (site.path !== PATH.publish) return null;
@@ -133,7 +172,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
       log("open works");
     },
     coverEdit: () => {
-      site.modal = { file: null, readyAt: Infinity };
+      site.modal = { file: null, readyAt: Infinity, previewAt: Infinity, processingUntil: Infinity };
       log("open cover modal");
     },
     coverArea: () => clickTable.coverEdit(),
@@ -147,14 +186,19 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     coverDone: () => {
       if (!site.modal || site.modal.file == null || clock.t < site.modal.readyAt) return;
       log("cover done");
-      if (site.faults.coverNeverCloses) return;
-      site.form.coverSrc = `file:${site.modal.file}`;
-      site.modal = null;
+      site.coverDoneClicks.push(clock.t);
+      if (site.faults.coverNeverCloses || site.coverDoneClicks.length <= (site.faults.ignoredCoverClicks ?? 0)) return;
+      if (modalPreview() === "data:old-preview" || clock.t < site.modal.processingUntil) return;
+      if (site.faults.coverNeedsConfirm) site.modal.awaitingConfirmation = true;
+      else closeWithCover();
     },
     confirm: () => {
       log("confirm");
-      if (site.faults.coverNeverCloses && !site.faults.coverNeverDismisses) site.modal = null;
+      closeWithCover();
     },
+    coverCancel: () => dismiss("cancel"),
+    coverClose: () => dismiss("close"),
+    coverCloseIcon: () => dismiss("icon"),
     recommend: () => {
       log("recommend cover");
       site.form.coverSrc = "data:recommended";
@@ -218,6 +262,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
         log(`type ${f}`);
       },
       key: async (key) => {
+        if (key === "Escape" && site.modal) dismiss("escape");
         if (key === "Enter" && site.form.focus === "desc") site.form.desc += "\n";
         if (key === "Backspace" && site.form.selected) {
           if (site.form.focus === "title") site.form.title = "";
@@ -242,8 +287,11 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
           log("upload video");
           goto(`https://sim.local${PATH.publish}`);
         } else if (expr === page.COVER_INPUT_EXPR) {
+          site.coverUploadedAt = clock.t;
           site.modal.file = files[0];
-          site.modal.readyAt = clock.t + 3000;
+          site.modal.readyAt = clock.t + (site.faults.coverButtonDelay ?? 0);
+          site.modal.previewAt = clock.t + (site.faults.modalPreviewDelay ?? 1000);
+          site.modal.processingUntil = clock.t + (site.faults.coverProcessingDelay ?? 0);
           log("upload cover");
         } else throw new Error("未知的上传控件表达式");
       },
