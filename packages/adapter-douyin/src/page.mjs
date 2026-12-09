@@ -48,7 +48,8 @@ export const T = {
   coverEdit: ["编辑封面", "选择封面", "设置封面", "Edit cover", "Select cover", "Set cover"],
   coverPortrait: ["设置竖封面", "Portrait cover"],
   coverDone: ["完成", "Done"],
-  coverCancel: ["取消", "关闭", "Cancel", "Close"],
+  coverCancel: ["取消", "Cancel"],
+  coverClose: ["关闭", "Close"],
   coverConfirm: ["是否确认应用此封面？", "Apply this cover?"],
   confirm: ["确定", "确认", "OK", "Confirm"],
   publish: ["发布", "Publish", "Post"],
@@ -219,31 +220,43 @@ export function findCoverArea() {
 }
 
 export function coverImageSrc() {
-  const area = [...document.querySelectorAll('[class*="cover-"]')].find((e) => e.querySelector("img"));
-  return area ? area.querySelector("img").getAttribute("src") || "" : "";
+  const image = [...document.querySelectorAll('[class*="cover-"] img')]
+    .find((e) => e.getClientRects().length && !e.closest(".dy-creator-content-modal"));
+  return image?.currentSrc || image?.getAttribute("src") || "";
 }
 
 export function coverModalOpen() {
-  return Boolean(document.querySelector("div.dy-creator-content-modal"));
+  return Boolean(document.querySelector("div.dy-creator-content-modal")?.getClientRects().length);
 }
 
 export function coverModalGone() {
-  return !document.querySelector("div.dy-creator-content-modal");
+  return !document.querySelector("div.dy-creator-content-modal")?.getClientRects().length;
 }
 
-/** 封面弹窗里的「完成」：处理中是 semi-button-disabled，点了无效，要等它解禁。 */
-export function coverDoneState(texts) {
+export function coverModalSnapshot() {
   const modal = document.querySelector("div.dy-creator-content-modal");
-  if (!modal) return "gone";
-  const btn = [...modal.querySelectorAll("button")].find((b) => texts.includes((b.innerText || "").trim()));
-  if (!btn) return "missing";
-  return (btn.className || "").includes("semi-button-disabled") ? "disabled" : "ready";
+  if (!modal?.getClientRects().length) return null;
+  return {
+    sources: [...modal.querySelectorAll("img")].map((image) => image.currentSrc || image.src).filter(Boolean),
+    dom: modal.outerHTML.slice(0, 8192),
+  };
 }
 
-export function findCoverDone(texts) {
+export function findCoverControl({ texts, icon = false }) {
   const modal = document.querySelector("div.dy-creator-content-modal");
-  if (!modal) return undefined;
-  return [...modal.querySelectorAll("button")].find((b) => texts.includes((b.innerText || "").trim()));
+  if (!modal?.getClientRects().length) return null;
+  const dialog = modal.closest('.semi-modal-content, [role="dialog"]') ?? modal;
+  const selector = icon ? '.semi-modal-close, [aria-label], [title]' : 'button, [role="button"]';
+  return [...dialog.querySelectorAll(selector)].find((element) => {
+    if (!element.getClientRects().length || element.matches(':disabled, [aria-disabled="true"], .semi-button-disabled')) return false;
+    const style = getComputedStyle(element);
+    if (style.visibility !== "visible" || style.pointerEvents === "none") return false;
+    if (icon) {
+      return element.matches('.semi-modal-close') || [element.getAttribute("aria-label"), element.title]
+        .some((label) => texts.some((text) => text.toLowerCase() === label?.trim().toLowerCase()));
+    }
+    return texts.includes(element.innerText?.trim());
+  });
 }
 
 export function findModalButton(texts) {
@@ -263,11 +276,63 @@ export function titleEmpty(hints) {
   return Boolean(input) && input.value === "";
 }
 
-export function coverDoneReady(texts) {
+/** 预览必须已经解码，上传期间即便「完成」解禁也继续等。 */
+export function coverDoneReady(texts, previousSources) {
   const modal = document.querySelector("div.dy-creator-content-modal");
-  if (!modal) return false;
-  const btn = [...modal.querySelectorAll("button")].find((b) => texts.includes((b.innerText || "").trim()));
-  return Boolean(btn) && !(btn.className || "").includes("semi-button-disabled");
+  if (!modal?.getClientRects().length) return { closed: true };
+  if (/处理中|上传中|\b(?:processing|uploading)\b/i.test(modal.innerText) || modal.getAttribute("aria-busy") === "true" ||
+    [...modal.querySelectorAll('[aria-busy="true"]')].some((element) => element.getClientRects().length)) return null;
+  const button = [...modal.querySelectorAll('button, [role="button"]')].find((element) =>
+    texts.includes(element.innerText?.trim()) && element.getClientRects().length &&
+    !element.matches(':disabled, [aria-disabled="true"], .semi-button-disabled'));
+  if (!button) return null;
+  const sources = [...modal.querySelectorAll("img")]
+    .filter((image) => image.getClientRects().length && image.complete && image.naturalWidth)
+    .map((image) => image.currentSrc || image.src)
+    .filter((source) => source && !previousSources.includes(source));
+  return sources.length ? { sources } : null;
+}
+
+/** 统一缩略图尺寸后比对颜色与比例，允许重新编码带来的小幅色差。 */
+export async function coverImageSample({ encoded, source }) {
+  let bitmap;
+  const sample = (image) => {
+    const width = image.naturalWidth ?? image.width;
+    const height = image.naturalHeight ?? image.height;
+    if (!width || !height) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 16;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.imageSmoothingQuality = "high";
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return { ratio: width / height, pixels: [...context.getImageData(0, 0, canvas.width, canvas.height).data] };
+  };
+  try {
+    if (encoded) {
+      bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))]));
+      return sample(bitmap);
+    }
+    const rendered = [...document.images].find((image) => image.currentSrc === source && image.complete && image.naturalWidth);
+    if (rendered) {
+      try { return sample(rendered); } catch { /* CDN 图片可尝试匿名加载以读取像素。 */ }
+    }
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    image.src = source;
+    let timer;
+    try {
+      return await Promise.race([
+        image.decode().then(() => sample(image)),
+        new Promise((resolve) => { timer = setTimeout(resolve, 750, null); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  } finally {
+    bitmap?.close();
+  }
 }
 
 /** 发布页跳走或出现成功提示后，仍须从作品列表回读。 */

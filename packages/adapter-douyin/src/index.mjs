@@ -13,7 +13,9 @@
 //   2. 封面弹窗里有两个上传控件，传错那个封面就不会生效，「完成」还会一直灰着；
 //   3. 风控页面（验证码 / 滑块 / 操作太频繁）一旦出现必须立即停手，不能重试。
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { emit, newId } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { getAccount, getPublish } from "../../core/src/store.mjs";
@@ -40,9 +42,9 @@ const LOGIN_DETAIL = "抖音登录过期：到系统页点「在发布机上打�
 const CHECK_WORKS = "请到抖音「内容管理 → 作品」核对这条是否已发出";
 
 /** 独立调用的视频上传上限 20 分钟，进发布页和发布判定各 3 分钟。 */
-export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, publish: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3 });
+export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, publish: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3, coverClose: 10e3, coverPreview: 10e3 });
 /** 话题输入后等建议列表稳定再打空格（规则 8）；动画级过渡等待（driver-api §4 允许）。 */
-export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000 });
+export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000, coverPollMs: 500 });
 
 /** 内容管理页拉作品列表的接口（2026-12 改版后列表行里没有作品链接，只能从接口认作品）。 */
 export const WORK_LIST_API = /\/janus\/douyin\/creator\/pc\/work_list/;
@@ -81,6 +83,21 @@ function unconfirmed(detail, cause) {
 
 const clickRecorded = () => unconfirmed("这条之前已经点过发布，结果没确认到");
 
+function sameCover(actual, expected) {
+  if (!actual || Math.abs(actual.ratio / expected.ratio - 1) > 0.02) return false;
+  const differences = actual.pixels.map((pixel, index) => Math.abs(pixel - expected.pixels[index]));
+  return differences.every((value) => value <= 32) &&
+    differences.reduce((sum, value) => sum + value, 0) <= 4 * differences.length;
+}
+
+function recordCoverOutcome(publishId, outcome, payload) {
+  const type = `publish.${outcome}`;
+  const event = { type, publishId, payload, severity: outcome === "cover_not_set" ? "warn" : "info" };
+  // core 会从 notes 再记一条摘要。首条复用同一个键，后续重试保留各自的现场。
+  const dedupeKey = `publish:${publishId}:${outcome}`;
+  if (!emit({ ...event, dedupeKey })) emit({ ...event, dedupeKey: `${dedupeKey}:${newId("attempt")}` });
+}
+
 /**
  * 工厂函数：driver 与 sleep / now 可注入，离线测试用 stub driver 替换真实 Chrome，
  * 默认导出的适配器用真实 driver-browser。流程只有这一份，测试跑的就是生产代码。
@@ -103,6 +120,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   async function withEvidence(tab, accountId, tag, err) {
     const wrapped = toAdapterError(err);
+    if (wrapped.evidence?.screenshot) return wrapped;
     const shot = await capture(tab, accountId, tag);
     if (shot) wrapped.evidence = { ...(wrapped.evidence ?? {}), ...shot };
     return wrapped;
@@ -120,6 +138,22 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       // 保留原始错误；发布的外层仍会尝试截图。
     }
     return wrapped;
+  }
+
+  async function captureCoverFailure({ tab, accountId }, previousDom) {
+    const evidence = await capture(tab, accountId, "douyin-cover-failed") ?? {};
+    const snapshot = await tab.eval(page.coverModalSnapshot).catch(() => null);
+    const dom = snapshot?.dom || previousDom;
+    if (dom) {
+      try {
+        const path = driver.evidencePath(accountId, "douyin-cover-dialog").replace(/\.png$/, ".txt");
+        writeFileSync(path, dom, { mode: 0o600 });
+        evidence.dialog = path;
+      } catch {
+        // 截图或 DOM 取证失败时，事件仍保留原始封面错误。
+      }
+    }
+    return evidence;
   }
 
   /** 驱动抛的普通 Error 翻成 flaky_ui：「页面没按预期走」不能被记成未知错误。 */
@@ -299,12 +333,47 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     }
   }
 
-  async function setCover(ctx, cover) {
+  async function waitForCoverDone({ tab }, previousSources, signal, readySources = []) {
+    const end = now() + TIMEOUTS.coverDone;
+    for (;;) {
+      checkAbort(signal);
+      const state = await tab.eval(page.coverDoneReady, page.T.coverDone, previousSources);
+      if (state?.closed || state?.sources.some((source) => readySources.includes(source))) return state;
+      if (now() >= end) throw new AdapterError("flaky_ui", "抖音封面预览和「完成」按钮没有就绪");
+      readySources = state?.sources ?? [];
+      await sleep(SETTLE.coverPollMs); // 预览换上且按钮可用后，留 500 ms 给页面处理，再复查。
+    }
+  }
+
+  async function waitForCoverClose(ctx, signal) {
+    const { tab } = ctx;
+    const end = now() + TIMEOUTS.coverClose;
+    let confirmed = false;
+    for (;;) {
+      checkAbort(signal);
+      if (await tab.eval(page.coverModalGone)) return true;
+      if (now() >= end) return false;
+      // 有些页面在「完成」后还会要求二次确认，仍在封面弹窗的范围内找。
+      if (!confirmed) {
+        const point = await pointOrNull(tab, page.findCoverControl, { texts: page.T.confirm });
+        if (point) {
+          await tab.click(point);
+          confirmed = true;
+        }
+      }
+      await sleep(SETTLE.coverPollMs);
+    }
+  }
+
+  async function setCover(ctx, cover, signal, rememberDialog) {
     const { tab } = ctx;
     const before = await tab.eval(page.coverImageSrc);
+    const expected = await tab.eval(page.coverImageSample, { encoded: readFileSync(cover).toString("base64") });
+    if (!expected) throw new AdapterError("asset_invalid", "无法读取要上传的抖音封面图片");
     await tab.eval(page.removeOverlays).catch(() => 0); // 新手引导浮层会拦截封面点击
     let opened = false;
     for (let attempt = 0; attempt < 5 && !opened; attempt++) {
+      checkAbort(signal);
       const point = (await pointOrNull(tab, page.findLeaf, page.T.coverEdit)) ?? (await pointOrNull(tab, page.findCoverArea));
       if (!point) {
         await sleep(SETTLE.afterClickMs);
@@ -320,21 +389,72 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       await tab.click(portrait);
       await sleep(SETTLE.afterClickMs);
     }
+    const snapshot = await tab.eval(page.coverModalSnapshot);
+    if (!snapshot) throw new AdapterError("flaky_ui", "上传封面前抖音封面弹窗已关闭");
+    rememberDialog(snapshot.dom);
     await uiStep("上传封面", () => tab.upload(page.COVER_INPUT_EXPR, [cover]));
-    await uiStep("等封面处理完（「完成」解禁）", () => tab.waitFor(page.coverDoneReady, [page.T.coverDone], { timeout: TIMEOUTS.coverDone, every: 500, what: "封面「完成」按钮解禁" }));
-    await clickOn(tab, page.findCoverDone, page.T.coverDone, "封面「完成」");
-
-    let closed = await tab.waitFor(page.coverModalGone, [], { timeout: TIMEOUTS.coverDone, what: "封面弹窗关闭" }).then(() => true, () => false);
-    if (!closed) {
-      // 点「完成」后偶尔还有二次确认：点确认，再不行才 Esc；仍然关不掉就报错，不带着浮层往下点。
-      const confirm = await pointOrNull(tab, page.findModalButton, page.T.confirm);
-      if (confirm) await tab.click(confirm);
-      closed = await tab.waitFor(page.coverModalGone, [], { timeout: TIMEOUTS.coverModal, what: "封面弹窗关闭" }).then(() => true, () => false);
+    const verifiedSources = new Set();
+    let closed = false;
+    for (let attempt = 0; attempt < 3 && !closed; attempt++) {
+      const ready = await waitForCoverDone(ctx, snapshot.sources, signal);
+      if (ready.closed) {
+        closed = true;
+        break;
+      }
+      rememberDialog((await tab.eval(page.coverModalSnapshot))?.dom);
+      for (const source of ready.sources) {
+        if (!verifiedSources.has(source) && sameCover(await tab.eval(page.coverImageSample, { source }), expected)) {
+          verifiedSources.add(source);
+        }
+      }
+      checkAbort(signal);
+      await guard(ctx, "设置封面");
+      const current = await waitForCoverDone(ctx, snapshot.sources, signal, ready.sources);
+      if (current.closed) {
+        closed = true;
+        break;
+      }
+      const point = await pointOrNull(tab, page.findCoverControl, { texts: page.T.coverDone });
+      if (point) await tab.click(point);
+      else if (!(await tab.eval(page.coverModalGone))) {
+        throw new AdapterError("flaky_ui", "抖音封面弹窗的「完成」按钮已不可用");
+      }
+      closed = await waitForCoverClose(ctx, signal);
     }
     if (!closed) throw new AdapterError("flaky_ui", "抖音封面弹窗点了「完成」仍没有关闭：封面可能没设上");
 
-    const after = await tab.eval(page.coverImageSrc);
-    if (!after || after === before) throw new AdapterError("flaky_ui", "封面弹窗关了，但页面上的封面没有变：入库封面没有设上");
+    const end = now() + TIMEOUTS.coverPreview;
+    for (;;) {
+      checkAbort(signal);
+      const source = await tab.eval(page.coverImageSrc);
+      if (source && source !== before) {
+        const verified = verifiedSources.has(source) || sameCover(await tab.eval(page.coverImageSample, { source }), expected);
+        if (verified && source === await tab.eval(page.coverImageSrc) && now() <= end) return;
+      }
+      const remaining = end - now();
+      if (remaining <= 0) throw new AdapterError("flaky_ui", "封面弹窗关了，但页面上的封面没有换成上传的图");
+      await sleep(Math.min(SETTLE.coverPollMs, remaining));
+    }
+  }
+
+  async function dismissCover(ctx, signal) {
+    const { tab } = ctx;
+    const controls = [{ texts: page.T.coverCancel }, { texts: page.T.coverClose }, { texts: page.T.coverClose, icon: true }];
+    for (const control of [...controls, null]) {
+      checkAbort(signal);
+      if (await tab.eval(page.coverModalGone)) return true;
+      if (control) {
+        const point = await pointOrNull(tab, page.findCoverControl, control);
+        if (!point) continue;
+        await tab.click(point).catch(() => {}); // 元素重绘时接着试下一个关闭方式。
+      } else {
+        await tab.key("Escape", "Escape", 27).catch(() => {});
+      }
+      const closed = await tab.waitFor(page.coverModalGone, [], { timeout: TIMEOUTS.coverModal, what: "取消封面编辑" }).catch(() => false);
+      if (closed) return true;
+      await guard(ctx, "取消封面编辑");
+    }
+    return false;
   }
 
   /** 没有选定的封面时，使用平台已有的默认封面或推荐封面。 */
@@ -460,25 +580,30 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     await waitUploadDone(ctx, signal, onUploadProgress);
     if (cover) {
       step("设置封面");
+      let dialogDom = "";
+      let coverSet = false;
       try {
-        await setCover(ctx, cover);
+        await setCover(ctx, cover, signal, (dom) => { if (dom) dialogDom = dom; });
+        coverSet = true;
       } catch (err) {
         checkAbort(signal);
         await guard(ctx, "设置封面");
-        notes.push(`封面没设上：${err.message}`);
-        if (await tab.eval(page.coverModalOpen)) {
-          const cancel = await pointOrNull(tab, page.findModalButton, page.T.coverCancel);
-          if (cancel) await tab.click(cancel);
-          else await tab.key("Escape", "Escape", 27);
-          const dismissed = await tab.waitFor(page.coverModalGone, [], { timeout: TIMEOUTS.coverModal, what: "取消封面编辑" }).catch(() => false);
-          if (!dismissed) {
-            checkAbort(signal);
-            await guard(ctx, "取消封面编辑");
-            // 重开表单，用默认封面走完一次。
-            const retry = await run({ tab, accountId, plan, asset, cover: null, notes, signal, onStep, onUploadProgress, publishId, dryRun });
-            return dryRun ? { ...retry, steps: [...steps, ...retry.steps] } : retry;
-          }
+        const evidence = await captureCoverFailure(ctx, dialogDom);
+        const message = `封面没设上：${err.message}`;
+        if (!dryRun) recordCoverOutcome(publishId, "cover_not_set", { code: "cover_not_set", platform: PLATFORM, message, evidence });
+        notes.push(message);
+        if (!(await dismissCover(ctx, signal))) {
+          checkAbort(signal);
+          const blocked = new AdapterError("flaky_ui", "抖音封面弹窗关不掉，没有发布", { cause: err, evidence });
+          if (!dryRun) emit({
+            type: "publish.attempt_failed", severity: "warn", publishId,
+            payload: { error_code: blocked.code, message: blocked.message, evidence },
+          });
+          throw blocked;
         }
+      }
+      if (coverSet && !dryRun) {
+        recordCoverOutcome(publishId, "cover_set", { filename: basename(cover) });
       }
     }
     await applyDefaultCover(ctx);
