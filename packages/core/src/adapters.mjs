@@ -234,8 +234,8 @@ function recordNotice(publishId, notice) {
     .run(notice.code, notice.code, String(notice.message).slice(0, 500), Date.now(), publishId);
 }
 
-/** 发布成功时，封面、字幕、播放列表等尽力而为的步骤要单独留痕。 */
-function recordNotes(publishId, platform, notes) {
+/** 发布中的提示单独留痕，重试时也能记录新的提示。 */
+function recordNotes(publishId, platform, notes, run) {
   const isCoverNote = (note) => typeof note === "string" && note.startsWith("封面没设上：");
   const coverNotes = notes.filter(isCoverNote);
   const otherNotes = notes.filter((note) => !isCoverNote(note));
@@ -254,7 +254,7 @@ function recordNotes(publishId, platform, notes) {
     severity: "warn",
     publishId,
     payload: { kind: "notes", platform, hint: otherNotes.join("；").slice(0, 500) },
-    dedupeKey: `publish:${publishId}:notes`,
+    dedupeKey: run.id ? `publish:${publishId}:notes:${run.id}:${run.attempts ?? 0}` : null,
   });
 }
 
@@ -386,6 +386,7 @@ export function buildHandlers(adapters, {
       let step;
       let idleTimer;
       let finished = false;
+      const notes = new Set();
       const deadline = Promise.withResolvers();
       const expire = (absolute) => {
         if (finished) return;
@@ -417,6 +418,9 @@ export function buildHandlers(adapters, {
             reportProgress();
           },
           onUploadProgress: reportProgress,
+          onNote: (note) => {
+            if (!finished && typeof note === "string" && note) notes.add(note);
+          },
         }, undefined, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
@@ -426,8 +430,8 @@ export function buildHandlers(adapters, {
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
         const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
         if (result?.notice?.code) recordNotice(publishId, result.notice);
-        const notes = [...(input?.coverNotes ?? []), ...(Array.isArray(result?.notes) ? result.notes : [])];
-        if (notes.length) recordNotes(publishId, adapter.platform, notes);
+        for (const note of input?.coverNotes ?? []) notes.add(note);
+        if (Array.isArray(result?.notes)) for (const note of result.notes) notes.add(note);
         // 选了「送草稿箱」不是失败也不是降级：说清楚下一步在 TikTok 收件箱里发。
         if (result?.state === "draft_pending" && result.note) {
           emit({
@@ -438,6 +442,7 @@ export function buildHandlers(adapters, {
             dedupeKey: `publish:${publishId}:draft_sent`,
           });
         }
+        if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
         return applied;
       } catch (err) {
         const paused = recordPublishPause(publishId, row, err);
@@ -450,13 +455,21 @@ export function buildHandlers(adapters, {
           recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
         }
         const disposition = applyPublishError(publishId, err);
-        if (err?.evidence?.kind === "douyin_description") {
-          const { screenshot, description } = err.evidence;
+        const evidence = err?.evidence?.kind === "douyin_description"
+          ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
+          : null;
+        if (evidence || notes.size) {
           emit({
             type: "publish.attempt_failed",
             severity: "warn",
             publishId,
-            payload: { error_code: disposition.code, message: String(err.message).slice(0, 500), evidence: { screenshot, description } },
+            payload: {
+              error_code: disposition.code,
+              message: String(err.message).slice(0, 500),
+              ...(evidence ? { evidence } : {}),
+              // 内部失败事件保留提示，避免发出「稿件已经发出」的提醒卡。
+              ...(notes.size ? { kind: "notes", hint: [...notes].join("；").slice(0, 500) } : {}),
+            },
           });
         }
         // 适配器给了平台自己的错误码（uploadLimitExceeded、视频被拒、预估配额不够……）：留一条带原码的事件，

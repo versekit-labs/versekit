@@ -12,7 +12,10 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-adapter-"));
 
 const core = await import("../src/index.mjs");
 const { loadAdapters, buildHandlers } = await import("../src/adapters.mjs");
+const { validateAdapter } = await import("../src/contract.mjs");
+const { AdapterError } = await import("../src/errors.mjs");
 const { createRunner } = await import("../src/runner.mjs");
+const { showWork } = await import("../src/store.mjs");
 
 function fakePackage(root, name, source) {
   const dir = join(root, name);
@@ -97,4 +100,84 @@ test("a publish with no installed adapter fails with a readable reason", async (
   const row = db.prepare("SELECT state, last_error FROM run WHERE target_id='p8'").get();
   assert.equal(row.state, "queued", "第一次失败应退避重试，而不是直接判死");
   assert.match(row.last_error, /没有 douyin 适配器/);
+});
+
+const leaveNote = "页面问是否离开，已离开";
+const coverNote = "已把封面居中裁成 4:3";
+
+function noteFixture(publish, timeoutOptions) {
+  core.migrate();
+  const db = core.open();
+  const accountId = core.newId("acc");
+  const workId = core.newId("work");
+  const publishId = core.newId("pub");
+  db.prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?, 'fake', ?, 1)").run(accountId, accountId);
+  db.prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?, '提示测试', '/tmp/a.mp4', 1)").run(workId);
+  db.prepare("INSERT INTO publish (id, work_id, account_id, created_at, updated_at) VALUES (?, ?, ?, 1, 1)").run(publishId, workId, accountId);
+  attachVersion(db, publishId);
+  const adapter = validateAdapter({ platform: "fake", capabilities: { publish: "web" }, ready: () => null, publish });
+  const handlers = buildHandlers([adapter], timeoutOptions);
+  const run = { id: core.newId("run"), target_id: publishId, attempts: 0 };
+  return {
+    run,
+    publish: () => handlers.publish(run),
+    notes: () => showWork(workId).cuts[0].publishes[0].notes,
+    events: () => db.prepare(`SELECT type, created_at, payload_json FROM event
+      WHERE publish_id = ? AND type IN ('publish.needs_followup', 'publish.attempt_failed') ORDER BY created_at, rowid`).all(publishId),
+  };
+}
+
+const resultWithNotes = (...notes) => ({ id: "note1", url: "https://example.test/note1", visibility: "public", state: "published", notes });
+
+test("ACC-nav-dialog-02 合并回调和适配器结果提示，同一句只记一次", async () => {
+  const fixture = noteFixture(async ({ onNote }) => {
+    onNote(leaveNote);
+    onNote(leaveNote);
+    return resultWithNotes(leaveNote, coverNote);
+  });
+  await fixture.publish();
+  const [event] = fixture.events();
+  assert.equal(event.type, "publish.needs_followup");
+  assert.deepEqual(fixture.notes(), [{ at: event.created_at, hint: `${leaveNote}；${coverNote}` }]);
+});
+
+test("ACC-nav-dialog-02 抛错后保留提示，同一 run 重试仍能记录新的提示", async () => {
+  const fixture = noteFixture(async ({ onNote }) => {
+    if (fixture.run.attempts === 0) {
+      onNote(leaveNote);
+      onNote(leaveNote);
+      throw new AdapterError("network_unreachable", "离线测试：发布中断");
+    }
+    return resultWithNotes(coverNote);
+  });
+  await assert.rejects(fixture.publish(), { code: "network_unreachable" });
+  const [first] = fixture.events();
+  assert.equal(first.type, "publish.attempt_failed");
+  assert.deepEqual(JSON.parse(first.payload_json), {
+    error_code: "network_unreachable",
+    message: "离线测试：发布中断",
+    kind: "notes",
+    hint: leaveNote,
+  });
+
+  fixture.run.attempts++;
+  await fixture.publish();
+  const [failed, retried] = fixture.events();
+  assert.deepEqual(fixture.notes(), [
+    { at: failed.created_at, hint: leaveNote },
+    { at: retried.created_at, hint: coverNote },
+  ]);
+});
+
+test("ACC-nav-dialog-02 超时仍保留中止前的提示", async () => {
+  const fixture = noteFixture(async ({ onNote, signal }) => {
+    onNote(leaveNote);
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    onNote("已中止后的提示");
+  }, { publishTimeoutMs: 25 });
+  await assert.rejects(fixture.publish(), { code: "timeout" });
+  const [event] = fixture.events();
+  assert.equal(event.type, "publish.attempt_failed");
+  assert.equal(JSON.parse(event.payload_json).hint, leaveNote);
+  assert.deepEqual(fixture.notes(), [{ at: event.created_at, hint: leaveNote }]);
 });

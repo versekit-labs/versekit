@@ -8,6 +8,7 @@ import { mkdtempSync, writeFileSync, readdirSync, readFileSync, statSync } from 
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-sph-"));
 
@@ -31,6 +32,14 @@ const plan = (extra = {}) => ({ file: VIDEO, shortTitle: "三分钟看懂汇率"
 const run = (page, p = plan(), opts = {}) => fillDraft(fakeTab(page), p, { listTimeoutMs: 200, ...opts });
 
 before(() => core.migrate());
+
+test("ACC-nav-dialog-02 视频号把 onNote 原样传给 openAccount", async () => {
+  const onNote = () => {};
+  const options = await capturePublishOpen(new URL("../src/index.mjs", import.meta.url), {
+    publishId: "p_on_note", asset: VIDEO, copy: { title: "视频号测试" }, fillOptions: { accountId: "a_on_note" }, onNote,
+  });
+  assert.equal(options.onNote, onNote);
+});
 
 // ---------------------------------------------------------------- ACC-shipinhao-01 契约与移植
 

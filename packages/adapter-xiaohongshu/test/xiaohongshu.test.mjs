@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
+import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-xhs-"));
 
@@ -58,6 +59,14 @@ beforeEach(() => {
 
 test("能力声明：小红书支持视频与图文", () => {
   assert.deepEqual(adapter.capabilities.assetTypes, ["video", "image"], "声明出来，发布台才能在创建前拦住发不了的素材");
+});
+
+test("ACC-nav-dialog-02 小红书把 onNote 原样传给 openAccount", async () => {
+  const asset = join(imageDir("publish-on-note", ["clip.mp4"]), "clip.mp4");
+  const publishId = fixture(asset);
+  const onNote = () => {};
+  const options = await capturePublishOpen(new URL("../src/index.mjs", import.meta.url), { publishId, onNote });
+  assert.equal(options.onNote, onNote);
 });
 
 test("ACC-xhscol-01 小红书发布成功后不排指标采集", async () => {

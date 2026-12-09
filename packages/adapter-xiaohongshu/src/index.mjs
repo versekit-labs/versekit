@@ -527,7 +527,7 @@ async function uploadVideo(tab, file, step, { signal, onUploadProgress }) {
   signal?.throwIfAborted();
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, tab: injectedTab = null } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -604,7 +604,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
 
     step("打开创作服务平台");
-    tab = injectedTab ?? await openCreatorTab({ accountId });
+    tab = injectedTab ?? await openCreatorTab({ accountId, onNote });
     await openPublishForm(tab);
 
     if (imagePlan) {

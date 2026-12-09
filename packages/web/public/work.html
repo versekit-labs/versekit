@@ -684,7 +684,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     return panelHtml + soloBlocks;
   }
 
-  /** 经过：整部作品按时间顺序记着的事（入库、已发布、已确认、核对、失败、不发、封面警告）。 */
+  /** 经过：整部作品按时间顺序记着的事（入库、已发布、已确认、核对、失败、不发、封面警告、发布提示）。 */
   function events(work) {
     const ev = [[work.createdAt, `Claude 送到${work.cuts.length > 1 ? `，${work.cuts.length} 支成片` : ""}`, false]];
     for (const { p } of allEntries(work)) {
@@ -705,6 +705,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         ev.push([at, `${name}${attempt}${message ?? `封面已设为 ${filename}`}`, false]);
       }
       for (const failure of p.failureEvidence ?? []) ev.push([failure.at, `${name} ${failure.message}`, true, failure]);
+      for (const { at, hint } of p.notes ?? []) if (hint) ev.push([at, `${name} ${hint}`, false]);
     }
     return ev.sort((a, b) => a[0] - b[0]);
   }

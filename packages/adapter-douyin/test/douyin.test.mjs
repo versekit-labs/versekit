@@ -89,6 +89,27 @@ async function rejects(promise, code) {
 
 const hasShot = (err) => Boolean(err.evidence?.screenshot) && existsSync(err.evidence.screenshot);
 
+test("ACC-nav-dialog-02 抖音把 onNote 原样传给 openAccount", async () => {
+  const { acc, input, sim } = setup();
+  const onNote = () => {};
+  const calls = [];
+  const adapter = createAdapter({
+    sleep: sim.sleep,
+    now: sim.now,
+    driver: {
+      ...sim.driver,
+      openAccount(options) {
+        calls.push(options);
+        return sim.driver.openAccount(options);
+      },
+    },
+  });
+  await adapter.publish(input({ onNote }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].accountId, acc);
+  assert.equal(calls[0].onNote, onNote);
+});
+
 // ------------------------------------------------------------------ ACC-douyin-01 许可与移植
 
 test("[01] THIRD_PARTY_NOTICES.md 收录 MIT 全文、版本 3847fff 和移植的文件", () => {
