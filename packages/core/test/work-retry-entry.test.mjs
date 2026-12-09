@@ -97,7 +97,7 @@ test("ACC-aigc-04 作品页只收起点过的 B 站提醒", async () => {
 });
 
 const reviewDraft = (platform) => ({ id: `p_${platform}`, platform, state: "notify_pending", title: `${platform} 测试稿`,
-  error: { code: "result_unconfirmed", message: "没有发出去" } });
+  error: { code: "result_unconfirmed", message: "未读到发布回执" } });
 
 test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个出口并逐步核对", async () => {
   const publishes = ["xiaohongshu", "youtube", "douyin"].map(reviewDraft);
@@ -126,7 +126,7 @@ test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个�
   });
   assert.match(main.innerHTML, /3 条要你核对/);
   for (const { id } of publishes) {
-    assert.match(main.innerHTML, new RegExp(`可能已经发出去了，结果没确认到<\/span><div class="acts"><div data-review-id="${id}"[^>]*>[^]*?已经发出去了[^]*?没发出去，重发[^]*?不发了`));
+    assert.match(main.innerHTML, new RegExp(`data-publish-id="${id}"[^]*?可能已经发出去了，结果没确认到[^]*?<div class="acts"><div data-review-id="${id}"[^>]*>[^]*?已经发出去了[^]*?没发出去，重发[^]*?不发了`));
   }
   assert.doesNotMatch(main.innerHTML, /没有发出去|再试一次|0 条等你确认/);
   await reviewClick(matched.id, "retry");

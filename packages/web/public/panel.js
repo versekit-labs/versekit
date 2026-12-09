@@ -235,6 +235,11 @@ window.VKPanel = function createPanel(state) {
   const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
   const resultUnconfirmed = (p) => p.state === "notify_pending" && p.error?.code === "result_unconfirmed";
   const reviewMessage = "可能已经发出去了，结果没确认到";
+  function reviewReason(p) {
+    const first = String(p.error?.message ?? "").split(/\r?\n/, 1)[0].trim();
+    const reason = first.replace(/^已点击发布、未确认结果，请到笔记管理核对(?:（[^）]*）)?：\s*/, "");
+    return [...reason].slice(0, 60).join("");
+  }
   const needsAttention = (p) => resultUnconfirmed(p) || (canDrop(p) && !p.coveredBy) || (forcedPrivate(p) && p.ackedAt == null);
   const reviewsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter(resultUnconfirmed);
   const reviewText = (n) => n ? `${n} 条要你核对` : "";
@@ -450,7 +455,7 @@ window.VKPanel = function createPanel(state) {
   const reviews = new Map();
   const reviewButton = (action, label, className = "btn") => `<button class="${className}" type="button" data-review-action="${action}">${label}</button>`;
 
-  function reviewActions(p, { compact = false } = {}) {
+  function reviewActions(p, { compact = false, historyItem = "" } = {}) {
     const id = p.id ?? p.publishId;
     const review = reviews.get(id);
     const cancel = reviewButton("cancel", "算了", "link");
@@ -465,8 +470,8 @@ window.VKPanel = function createPanel(state) {
       content = `<div role="status">${esc(review.message)}</div>${reviewButton("resend", "重发", cls)}${cancel}`;
     } else if (compact) {
       content = reviewButton("confirm", "已经发出去了", cls) + reviewButton("retry", "没发出去，重发", cls) +
-        `<details class="more-menu"><summary class="more" aria-label="更多：不发了">⋯</summary>` +
-        `<div class="more-pop"><button class="more-item" type="button" data-review-action="drop">不发了</button></div></details>`;
+        `<details class="more-menu"><summary class="more" aria-label="更多：${historyItem ? "看经过、" : ""}不发了">⋯</summary>` +
+        `<div class="more-pop">${historyItem}${reviewButton("drop", "不发了", "more-item")}</div></details>`;
     } else {
       content = reviewButton("confirm", "已经发出去了") + reviewButton("retry", "没发出去，重发") + reviewButton("drop", "不发了");
     }
@@ -1506,7 +1511,7 @@ window.VKPanel = function createPanel(state) {
     actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, ORDER, orderOf, PER_ITEM, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
     pending, batchOf, blockedBatchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote,
-    resultUnconfirmed, reviewMessage, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
+    resultUnconfirmed, reviewMessage, reviewReason, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,

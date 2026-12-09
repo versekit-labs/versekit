@@ -90,6 +90,7 @@
 .plat-row .say.bad{color:var(--bad);font-weight:600}
 .plat-row .say .dot{margin-right:0}
 .plat-row .say.pbk{max-width:360px;font-weight:400;justify-content:flex-end;text-align:right}
+.plat-row .review-reason{color:var(--ink2);font-size:13px;max-width:360px;overflow-wrap:anywhere}
 .plat-row .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .plat-row .btn.sm{height:32px;min-height:32px;padding:0 10px;font-size:12px}
 .plat-row .row-extra{flex:1 1 100%;padding-left:84px;display:grid;gap:6px;font-size:13px}
@@ -130,6 +131,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 .tl b{font-weight:600;white-space:nowrap}
 .tl span{overflow-wrap:anywhere}
 .tl .bad{color:var(--bad)}
+.tl .review-reason{display:block;white-space:pre-line}
 .tl .evidence-links{display:flex;flex-wrap:wrap;gap:4px 8px;margin:4px 0}
 
 @media (max-width:860px){
@@ -185,7 +187,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     esc, BLANK, pfBadge, pfName, when, fmt, ratioText, ratioCls,
     ORDER, orderOf, PER_ITEM, pending, batchOf, blockedBatchOf, soloOf, cutHasPending,
     draftsOf, draftText, legacyDouyinDraft, legacyDraftNote,
-    resultUnconfirmed, reviewMessage, reviewActions, reviewText,
+    resultUnconfirmed, reviewMessage, reviewReason, reviewActions, reviewText,
     fallback, confirmButtons, editHtml, tkHtml, mediaBox, chosenVersion,
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
@@ -202,6 +204,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const allEntries = (work) => (work?.cuts ?? []).flatMap((cut, cutIndex) =>
     (cut.publishes ?? []).map((p) => ({ p, cut, cutIndex })));
   const allPubs = (work) => allEntries(work).map((x) => x.p);
+  const historyLink = (cls) => `<a class="${cls}" data-open-history="1" href="#history">看经过</a>`;
 
   /** 成片在页面上的显示名：与作品标题相同时不再重复写一遍标题（ACC-layout-03）。 */
   function cutLabel(work, cut, cutIndex = 0) {
@@ -542,7 +545,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   /** 一行一个平台（方案 C）。 */
   function platformRowsSection(work, enTitle) {
     const entries = allEntries(work);
-    const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state));
+    const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p));
     const restEntries = entries.filter((x) => !soloEntries.includes(x));
     const pfCounts = new Map();
     for (const { p } of restEntries) pfCounts.set(p.platform, (pfCounts.get(p.platform) ?? 0) + 1);
@@ -573,7 +576,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
       if (resultUnconfirmed(p)) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${reviewMessage}</span>`;
-        actsHtml = reviewActions(p, { compact: true });
+        const reason = reviewReason(p);
+        if (reason) statusHtml = `<div>${statusHtml}<div class="review-reason">${esc(reason)}</div></div>`;
+        actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") });
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;
         actsHtml = (isEditable(p) ? editBtn : "") +
@@ -686,7 +691,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const name = pfName(p.platform);
       if (PUBLISHED.has(p.state) && p.publishedAt != null) ev.push([p.publishedAt, `${name} 已发布`, false]);
       else if (p.state === "queued" && p.scheduledAt != null) ev.push([p.scheduledAt, p.scheduledAt <= Date.now() ? `${name} 已确认，正在发` : `${name} 已确认，到时间发`, false]);
-      else if (resultUnconfirmed(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} ${reviewMessage}`, false]);
+      else if (resultUnconfirmed(p)) {
+        const history = p.unconfirmedHistory;
+        const reason = String(history?.message ?? p.error?.message ?? "").split(/\r?\n/)
+          .filter((line) => !/^\s*页面截图：/.test(line)).join("\n").trim();
+        ev.push([history?.at ?? p.scheduledAt ?? work.createdAt, `${name} ${reviewMessage}`, false, history, reason]);
+      }
       else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
       const covers = p.coverHistory ?? [p.coverWarning, p.coverSet].filter(Boolean);
@@ -699,10 +709,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     return ev.sort((a, b) => a[0] - b[0]);
   }
 
-  function historyEvidence(failure) {
+  function historyEvidence(failure, screenshotLabel = "查看截图") {
     if (!failure?.screenshot && !failure?.description) return "";
     const link = (url, label) => url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">${label}</a>` : "";
-    return `<span class="evidence-links">${link(failure.screenshot, "查看截图")}${link(failure.description, "查看编辑器现场")}</span>`;
+    return `<span class="evidence-links">${link(failure.screenshot, screenshotLabel)}${link(failure.description, "查看编辑器现场")}</span>`;
   }
 
   function resultsTable(work) {
@@ -738,7 +748,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       ? "另一支成片" : `「${covered?.cutTitle}」`;
     const detail = covered ? `这个作品的${name}已经用${coveredCut}${PUBLISHED.has(covered.state) ? "发了" : "安排发布了"}。`
       : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
-    const history = '<a class="btn" data-open-history="1" href="#history">看经过</a>';
+    const history = historyLink("btn");
     const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
     const retry = `<button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
     const buttons = acked ? "" : locked
@@ -857,7 +867,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const edits = ps.filter(hasEdit);
     const historyHtml = `<details class="panel hist" id="history"${state.historyOpen ? " open" : ""}>` +
       `<summary>看经过</summary><div class="hist-body"><div class="tl">` +
-      `${events(work).map(([at, t, bad, failure]) => `<b>${esc(when(at).text)}</b><span class="${bad ? "bad" : ""}">${esc(t)}${historyEvidence(failure)}</span>`).join("")}` +
+      events(work).map(([at, text, bad, evidence, reason]) =>
+        `<b>${esc(when(at).text)}</b><span class="${bad ? "bad" : ""}">${esc(text)}` +
+        (reason ? `<span class="review-reason">${esc(reason)}</span>` : "") +
+        historyEvidence(evidence, reason !== undefined ? "看截图" : undefined) + "</span>").join("") +
       `</div></div></details>`;
 
     main.innerHTML = panel.actionContent(

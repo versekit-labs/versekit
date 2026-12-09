@@ -1,16 +1,18 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const home = mkdtempSync(join(tmpdir(), "vk-review-"));
 process.env.HIFABU_HOME = home;
-const { close, migrate, open, transitionPublish } = await import("../src/index.mjs");
-const { addAccount, addGroup, createWork, createPublish, getPublish } = await import("../src/store.mjs");
+const { close, emit, migrate, open, paths, transitionPublish } = await import("../src/index.mjs");
+const { addAccount, addGroup, createWork, createPublish, getPublish, publishAttemptEvidenceFile, showWork } = await import("../src/store.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
+const { AdapterError } = await import("../src/errors.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { applyPublishError } = await import("../src/publish-flow.mjs");
 const { createRunner, queuePublish } = await import("../src/runner.mjs");
 
 const assetPath = join(home, "clip.mp4");
@@ -204,4 +206,51 @@ test("ACC-restore-01 有外部 id、链接、发布时间或发布事件的取�
   transitionPublish(publishId, "published");
   open().prepare("UPDATE publish SET state = 'canceled' WHERE id = ?").run(publishId);
   assert.throws(() => handlers["publish.restore"]({ publishId }), { code: "publish_already_sent" });
+});
+
+test("ACC-unconf-01 保留完整原因，按待核对事件读取新旧稿的账号目录 PNG", () => {
+  function evidenceFixture() {
+    const f = fixture();
+    transitionPublish(f.publishId, "auto_running");
+    const dir = join(paths().state, "evidence", f.accountId);
+    mkdirSync(dir, { recursive: true });
+    return { ...f, dir, history: () => showWork(f.workId).cuts[0].publishes[0].unconfirmedHistory };
+  }
+
+  const current = evidenceFixture();
+  const png = join(current.dir, "xiaohongshu-publish-1.png");
+  writeFileSync(png, "截图");
+  const reason = "发布响应未返回笔记编号。\n" + "笔记管理未读到这条稿。".repeat(60);
+  applyPublishError(current.publishId, new AdapterError("result_unconfirmed", reason, { evidence: png }));
+  const history = current.history();
+  assert.equal(history.message, reason);
+  assert.equal(publishAttemptEvidenceFile(history.screenshot.split("/")[3], "screenshot"), realpathSync(png));
+
+  // 模拟旧事件只记迁移原因，截图路径留在平台稿的错误文字里。
+  function legacy(f, file) {
+    transitionPublish(f.publishId, "notify_pending", {
+      patch: { error_code: "result_unconfirmed", error_message: `未读到回执\n页面截图：${file}` },
+    });
+    return emit({ type: "publish.needs_human", publishId: f.publishId,
+      payload: { from: "auto_running", to: "notify_pending", reason: "result_unconfirmed" } });
+  }
+  const owner = evidenceFixture();
+  const oldPng = join(owner.dir, "xiaohongshu-publish-2.png");
+  writeFileSync(oldPng, "旧截图");
+  const eventId = legacy(owner, oldPng);
+  assert.equal(owner.history().screenshot, `/media/publish-attempt/${eventId}/screenshot`);
+  assert.equal(publishAttemptEvidenceFile(eventId, "screenshot"), realpathSync(oldPng));
+  assert.equal(publishAttemptEvidenceFile(eventId, "description"), null);
+
+  const other = evidenceFixture();
+  const badType = evidenceFixture();
+  const alias = join(other.dir, "xiaohongshu-publish-3.png");
+  const nonPng = join(badType.dir, "screenshot.txt");
+  symlinkSync(png, alias);
+  writeFileSync(nonPng, "非截图");
+  for (const [f, file] of [[evidenceFixture(), png], [other, alias], [badType, nonPng]]) {
+    const invalid = legacy(f, file);
+    assert.equal(f.history().screenshot, undefined);
+    assert.equal(publishAttemptEvidenceFile(invalid, "screenshot"), null);
+  }
 });
