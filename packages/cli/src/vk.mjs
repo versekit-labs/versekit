@@ -1528,7 +1528,7 @@ async function cmdToday() {
 async function cmdWork() {
   const sub = pos[1];
   const log = (m) => human && console.log(m);
-  const usage = "用法：hifabu work list [--group <组>] | show <workId> | ai-generated <workId> <true|false> | add <视频文件或图片目录> [--title <标题>] | add <清单.json> | push <清单.json> [--group <组名>] [--dry-run]";
+  const usage = "用法：hifabu work list [--group <组>] | show <workId> | settle <workId> | ai-generated <workId> <true|false> | add <视频文件或图片目录> [--title <标题>] | add <清单.json> | push <清单.json> [--group <组名>] [--dry-run]";
   if (sub === "push") {
     const target = pos[2];
     if (!target || (Object.hasOwn(flags, "--group") && !val("--group"))) throw new Error(usage);
@@ -1567,6 +1567,16 @@ async function cmdWork() {
           console.log(`      话题：${p.empty?.includes("tags") ? "（没有话题）" : p.tags.map((t) => `#${t}`).join(" ")}`);
         }
       }
+    } else out(data);
+    return data;
+  }
+  if (sub === "settle") {
+    const workId = pos[2];
+    if (!workId) throw new Error(`用法：${findCommand("work.settle").cli.usage}`);
+    const data = await send("work.settle", { workId }, { log });
+    if (human) {
+      console.log(`已收起 ${data.canceled.length + data.editsCleared.length} 条，作品页里可以逐条恢复`);
+      for (const row of data.running) console.log(row.message);
     } else out(data);
     return data;
   }
@@ -2561,6 +2571,7 @@ function usage() {
       `  ${findCommand("account.youtube.use-builtin").cli.usage}`,
       "  hifabu today [--group <组>] [--human]   # 现在要我做什么：等确认 / 出问题 / 等时间 / 满 24 小时的结果",
       "  hifabu work list [--group <组>] | show <workId> [--group <组>] | add <视频文件或图片目录> [--title <标题>] | add <清单.json>",
+      `  ${findCommand("work.settle").cli.usage}`,
       "  hifabu work push <清单.json> [--group <组名>] [--dry-run]   制作机：校验预览或把成片交给发布机",
       "  hifabu delivery list | show <投递号>                       查看交付进度和发布机回报",
       "  hifabu relay serve [--port 8790] [--data <目录>]            云端中转（只存文件和投递清单；只监听 127.0.0.1，HTTPS 由反代提供）",

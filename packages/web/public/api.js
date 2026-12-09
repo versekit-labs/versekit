@@ -572,6 +572,7 @@
   VK.statsPost = statsPost;
   VK.collectStatus = collectStatus;
   VK.work = work;
+  VK.settleWork = (workId) => request(`/api/works/${encodeURIComponent(workId)}/settle`, { method: "POST" });
   VK.approveCut = approveCut;
   VK.applyPlan = applyPlan;
   VK.editCut = editCut;

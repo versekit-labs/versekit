@@ -1430,6 +1430,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       });
     },
 
+    "work.settle": store.settleWork,
     "work.aiGenerated": ({ workId, ai_generated }) => store.setWorkAiGenerated(workId, ai_generated),
 
     "today": ({ group = null } = {}) => {

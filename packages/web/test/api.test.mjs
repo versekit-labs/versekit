@@ -15,6 +15,17 @@ function loadApi(fetch) {
   return { api: window.VK, context };
 }
 
+test("ACC-done-02 作品操作用同一个 POST，并读取收起和未收起的回执", async () => {
+  const requests = [];
+  const result = { canceled: ["p1"], editsCleared: ["p2"], running: [{ publishId: "p3", platform: "douyin", message: "抖音正在发，没收" }] };
+  const { api } = loadApi(async (path, options) => {
+    requests.push([path, options.method]);
+    return Response.json(result);
+  });
+  assert.deepEqual(await api.settleWork("作品/a"), result);
+  assert.deepEqual(requests, [["/api/works/%E4%BD%9C%E5%93%81%2Fa/settle", "POST"]]);
+});
+
 test("ACC-words-04 断网和网关报错统一文案，写操作只发送一次", async () => {
   const failures = [
     () => { throw new TypeError("Failed to fetch"); },

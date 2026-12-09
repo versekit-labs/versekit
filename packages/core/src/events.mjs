@@ -56,6 +56,7 @@ export const EVENTS = {
   // 一个作品出现第一条待确认平台稿时发一次（#150，dedupe_key=work:<id>:awaiting_confirm）。
   // 卡片里的成片数、平台稿数在投递那一刻按当前状态算，不读 payload：为了等一批平台稿建完，通道会晚一点再发。
   "work.awaiting_confirm": { severity: "info", required: false, card: "work" },
+  "work.settled": { severity: "info", required: false, internal: true },
   "delivery.failed": { severity: "warn", required: false, internal: true },
   "inbox.failed": { severity: "warn", required: false, internal: true },
   "relay.publisher_update_required": { severity: "warn", required: false, card: "system" },

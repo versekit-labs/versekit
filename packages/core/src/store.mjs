@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, RESTORED_BY_OPERATOR } from "./index.mjs";
+import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, RESTORED_BY_OPERATOR, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
@@ -940,7 +940,7 @@ export function duplicatePublishNotes(rows) {
 
 function workPublishRows(workId) {
   return open().prepare(
-    `SELECT p.id, p.state, p.account_id AS accountId, p.work_id AS workId, p.cut_id AS cutId, a.platform,
+    `SELECT p.id, p.state, p.overrides_json, p.account_id AS accountId, p.work_id AS workId, p.cut_id AS cutId, a.platform,
             COALESCE(c.title, w.title) AS cutTitle
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
        LEFT JOIN cut c ON c.id = p.cut_id
@@ -3047,6 +3047,34 @@ export function dropPublish({ publishId }) {
   });
 }
 
+export function settleWork({ workId }) {
+  const conn = open();
+  return inTransaction(() => {
+    if (!getWork(workId)) throw coded("work_not_found", `没有这个作品：${workId}`);
+    const canceled = [];
+    const editsCleared = [];
+    const running = [];
+    const published = [];
+    for (const row of workPublishRows(workId)) {
+      if (row.state === "auto_running" || row.state === "draft_running") {
+        running.push({ publishId: row.id, platform: row.platform, message: `${platformName(row.platform)}正在发，没收` });
+      } else if (PUBLISHED_STATES.has(row.state)) {
+        published.push(row.id);
+        if (!discardPendingEdit(row).already) editsCleared.push(row.id);
+      } else if (PUBLISH_TRANSITIONS[row.state]?.includes("canceled")) {
+        transitionPublish(row.id, "canceled", { reason: "你标了这个作品都处理完了" });
+        if (row.state === "queued") cancelQueuedPublishRuns(conn, row.id);
+        canceled.push(row.id);
+      }
+    }
+    emit({
+      type: "work.settled",
+      payload: { workId, canceled, editsCleared, running: running.map((row) => row.publishId), published },
+    });
+    return { canceled, editsCleared, running };
+  }, { immediate: true });
+}
+
 export function restorePublish({ publishId }, preflightDraft) {
   const conn = open();
   return inTransaction(() => {
@@ -3155,18 +3183,20 @@ export function markPublishEdited({ publishId }) {
 }
 
 export function discardPublishEdit({ publishId }) {
-  return inTransaction(() => {
-    const row = requirePublishedForEdit(publishId);
-    const overrides = asObject(row.overrides_json);
-    const pendingEdit = overrides.pendingEdit;
-    const result = { publishId, state: row.state };
-    if (!pendingEdit) return { ...result, already: true, message: "这条稿没有待放弃的平台修改" };
-    delete overrides.pendingEdit;
-    open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
-    const message = "你选了不改了";
-    emit({ type: "publish.edit_discarded", publishId, payload: { deliveryId: pendingEdit.deliveryId, message } });
-    return { ...result, message };
-  });
+  return inTransaction(() => discardPendingEdit(requirePublishedForEdit(publishId)));
+}
+
+function discardPendingEdit(row) {
+  const publishId = row.id;
+  const overrides = asObject(row.overrides_json);
+  const { pendingEdit } = overrides;
+  const result = { publishId, state: row.state };
+  if (!pendingEdit) return { ...result, already: true, message: "这条稿没有待放弃的平台修改" };
+  delete overrides.pendingEdit;
+  open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
+  const message = "你选了不改了";
+  emit({ type: "publish.edit_discarded", publishId, payload: { deliveryId: pendingEdit.deliveryId, message } });
+  return { ...result, message };
 }
 
 function admitOne(publishId, now, when, preflightDraft, { acceptQueued = false } = {}) {

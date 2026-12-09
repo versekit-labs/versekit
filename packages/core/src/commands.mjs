@@ -254,6 +254,18 @@ export const COMMANDS = [
     audit: "never",
   },
   {
+    name: "work.settle",
+    summary: "收起作品剩下的平台稿，正在发布的稿继续发",
+    remote: false,
+    localOnly: true,
+    permission: "local",
+    args: { workId: "string" },
+    http: { method: "POST", path: "/api/works/:workId/settle" },
+    cli: { usage: "hifabu work settle <workId>" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "work.aiGenerated",
     summary: "修改作品的 AI 生成标记，用于还没发出的平台稿",
     remote: false,

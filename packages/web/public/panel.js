@@ -395,6 +395,17 @@ window.VKPanel = function createPanel(state) {
   const skippedRow = (p) => `<span class="sub">不发 · <button class="link" type="button" data-unskip-pub="${esc(p.id)}">恢复</button></span>`;
   const canceledRow = (p) => `<span class="sub">不发了${p.restorable
     ? ` · <button class="link" type="button" data-restore-pub="${esc(p.id ?? p.publishId)}">恢复</button>` : ""}</span>`;
+  const settleWorkButton = (workId) => `<button class="more-item" type="button" data-settle-work="${esc(workId)}">都处理完了</button>`;
+
+  async function settleWork(workId) {
+    const { canceled, editsCleared, running } = await VK.settleWork(workId);
+    const count = canceled.length + editsCleared.length;
+    window.VKShell?.toast([
+      `已收起 ${count} 条，作品页里可以逐条恢复`,
+      ...new Set(running.map((row) => row.message)),
+    ].join("。"));
+  }
+
   const duplicateNotes = (p) => (p.notes ?? []).filter((n) => n.code === "duplicate_pending");
   const duplicateHint = (p, hasCopyFix = false) => duplicateNotes(p).map((n) =>
     `<div class="sub" style="grid-column:1/-1;overflow-wrap:anywhere">${esc(n.message)}${hasCopyFix ? "" : " " + skipButton(p, "这条不发")}</div>`).join("");
@@ -1499,6 +1510,6 @@ window.VKPanel = function createPanel(state) {
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
-    reloginText, reloginLink,
+    reloginText, reloginLink, settleWorkButton, settleWork,
   };
 };
