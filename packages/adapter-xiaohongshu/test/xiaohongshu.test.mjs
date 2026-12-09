@@ -165,18 +165,25 @@ const COVER_EDITOR_DOM = /^<div class="d-modal cover-modal main-cover-editor-mod
 function simulatedVideoPage(scenario, uploadText = "") {
   const uploads = [];
   const clicks = [];
+  const keys = [];
+  const navigations = [];
   let guideVisible = true;
   let hovered = false;
   let opened = false;
   let previewSrc = "blob:default";
   let uploaded = false;
+  let uploadElapsed = 0;
   let title = "";
   const control = (innerText, x) => ({
     innerText, getAttribute: () => null, getClientRects: () => [1], scrollIntoView() {},
-    getBoundingClientRect: () => ({ x, y: 0, width: 0, height: 0 }),
+    getBoundingClientRect: () => ({ x: x - 0.5, y: -0.5, width: 1, height: 1 }),
+    contains(element) { return element === this; },
   });
   const edit = control("编辑封面", 1);
   const save = control("完成", 2);
+  Object.defineProperty(save, "disabled", {
+    get: () => scenario === "auto-close" || (scenario === "delayed-save" && uploadElapsed < 3000),
+  });
   const unrelatedSave = control("完成", 3);
   const decorativeLabel = control("完成", 4);
   const heading = control("设置封面", 6);
@@ -215,6 +222,7 @@ function simulatedVideoPage(scenario, uploadText = "") {
   heading.parentElement = edit.parentElement = area;
   const document = {
     body: { innerText: uploadText },
+    elementFromPoint: () => opened ? save : null,
     querySelector(selector) {
       if (selector === ".cover-plugin-preview") return area;
       if (selector === ".cover-plugin-preview .default") return thumbnail;
@@ -242,6 +250,7 @@ function simulatedVideoPage(scenario, uploadText = "") {
       backgroundImage: element === thumbnail ? `url("${previewSrc}")` : "none",
       visibility: "visible",
       opacity: "1",
+      pointerEvents: element === save && ["stuck-save", "escape-recovers"].includes(scenario) ? "none" : "auto",
     }),
     Image: class {
       naturalWidth = 300;
@@ -258,18 +267,25 @@ function simulatedVideoPage(scenario, uploadText = "") {
   });
   const run = (expr, args = []) => runInContext(args.length ? `(${expr})(...${JSON.stringify(args)})` : expr, context);
   const tab = {
-    async goto() {},
+    async goto(url) { navigations.push(url); },
     async eval(expr, ...args) {
       if (expr.includes("?.value")) return title;
       if (expr.includes("publish/success") || expr.includes("upload-input") || expr.includes("activeElement")) return true;
       if (expr.includes("scrollIntoView") && expr.includes("placeholder")) return [5, 0];
       return run(expr, args);
     },
-    async waitFor(expr, args, { what }) {
+    async waitFor(expr, args, { what, timeout = 30e3, every = 500 }) {
       if (!/封面/.test(what) && what !== "取消封面编辑") return true;
-      const result = await run(expr, args);
-      if (!result) throw new Error(`等不到${what}`);
-      return result;
+      for (let elapsed = 0; ; elapsed += every) {
+        const result = await run(expr, args);
+        if (result) return result;
+        if (!uploaded || elapsed + every > timeout) throw new Error(`等不到${what}`);
+        uploadElapsed += every;
+        if (scenario === "auto-close" && opened && uploadElapsed >= 500) {
+          opened = false;
+          previewSrc = "blob:reencoded-cover";
+        }
+      }
     },
     async upload(expr, files) {
       uploads.push(...files);
@@ -289,12 +305,21 @@ function simulatedVideoPage(scenario, uploadText = "") {
       clicks.push(x);
       if ((x === 1 && hovered) || (x === 7 && scenario === "fallback")) opened = true;
       if (x === 2) {
+        assert.equal(save.disabled, false, "a disabled button must not be clicked");
+        assert.equal(context.getComputedStyle(save).pointerEvents, "auto", "an unclickable button must not be clicked");
+        if (scenario === "rerender-save" && clicks.filter((click) => click === 2).length === 1) return;
         opened = false;
-        if (scenario === "ok") previewSrc = "blob:reencoded-cover";
+        if (["ok", "delayed-save", "rerender-save"].includes(scenario)) previewSrc = "blob:reencoded-cover";
         if (scenario === "fallback") previewSrc = "blob:uploaded";
       }
     },
-    async key(key) { if (key === "Escape") guideVisible = false; },
+    async key(key) {
+      keys.push(key);
+      if (key === "Escape") {
+        guideVisible = false;
+        if (scenario === "escape-recovers" && keys.filter((key) => key === "Escape").length === 2) opened = false;
+      }
+    },
     async type(value) { if (clicks.at(-1) === 5) title = value; },
     async clickInShadow(host, label) { clicks.push(label); },
     async collectJson(match, run) {
@@ -303,7 +328,61 @@ function simulatedVideoPage(scenario, uploadText = "") {
     },
     async screenshot() { return Buffer.from("offline screenshot"); },
   };
-  return { tab, uploads, clicks };
+  return { tab, uploads, clicks, keys, navigations };
+}
+
+for (const [scenario, saveClicks] of [["delayed-save", 1], ["auto-close", 0], ["rerender-save", 2]]) {
+  test(`ACC-xhs-cover-02 封面确认 ${scenario} 后核对通过`, async () => {
+    const dir = imageDir(`cover-${scenario}`, ["clip.mp4", "version.jpg"]);
+    const video = join(dir, "clip.mp4");
+    const cover = join(dir, "version.jpg");
+    const publishId = fixture(video);
+    const { tab, uploads, clicks, navigations } = simulatedVideoPage(scenario);
+    const result = await adapter.publish({ publishId, tab, covers: { "3:4": cover } });
+
+    assert.equal(result.id, "xhs_cover");
+    assert.equal(result.notes, null, result.notes?.join("\n"));
+    assert.deepEqual(uploads, [video, cover]);
+    assert.equal(navigations.length, 1);
+    assert.equal(clicks.filter((click) => click === 2).length, saveClicks);
+    const events = db().prepare("SELECT type, payload_json FROM event WHERE publish_id = ? AND type LIKE 'publish.cover_%'").all(publishId);
+    assert.deepEqual(events.map(({ type, payload_json }) => [type, JSON.parse(payload_json).filename]), [["publish.cover_set", "version.jpg"]]);
+  });
+}
+
+for (const scenario of ["stuck-save", "escape-recovers"]) {
+  test(`ACC-xhs-cover-02 完成一直点不了，按两次 Escape，${scenario === "stuck-save" ? "关不掉就停止发布" : "关掉后继续发布"}`, async () => {
+    const dir = imageDir(`cover-${scenario}`, ["clip.mp4", "version.jpg"]);
+    const video = join(dir, "clip.mp4");
+    const cover = join(dir, "version.jpg");
+    const publishId = fixture(video);
+    const { tab, uploads, clicks, keys, navigations } = simulatedVideoPage(scenario);
+    const publish = adapter.publish({ publishId, tab, covers: { "3:4": cover } });
+    const warning = "封面没设上：封面编辑框里的「完成」一直点不了";
+    if (scenario === "stuck-save") {
+      await assert.rejects(publish, (error) => {
+        assert.equal(error.code, "flaky_ui");
+        assert.ok(error.message.includes(warning), error.message);
+        return true;
+      });
+    } else {
+      const result = await publish;
+      assert.equal(result.id, "xhs_cover");
+      assert.deepEqual(result.notes, [warning]);
+    }
+    assert.deepEqual(uploads, [video, cover]);
+    assert.equal(navigations.length, 1);
+    assert.equal(clicks.includes(2), false);
+    assert.equal(clicks.includes("发布"), scenario === "escape-recovers");
+    assert.deepEqual(keys, ["Escape", "Escape"]);
+    const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_not_set'").get(publishId);
+    const { message, evidence } = JSON.parse(event.payload_json);
+    assert.equal(message, warning);
+    assert.equal(readFileSync(evidence.screenshot, "utf8"), "offline screenshot");
+    const dom = readFileSync(evidence.dialog, "utf8");
+    assert.match(dom, COVER_EDITOR_DOM);
+    assert.equal(dom.length, 8192);
+  });
 }
 
 test("ACC-pubtimeout-01 小红书从发布页读百分比，上传等待可被中止", async () => {

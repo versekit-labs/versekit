@@ -235,6 +235,41 @@ async function loadCoverImage(source) {
   }
 }
 
+async function confirmVideoCover(tab, sampleMatch, rememberDialog) {
+  const save = coverControl(COVER_SAVE, "(R) => R", "button, [role=button], input[type=button], input[type=submit]");
+  const ready = `(() => {
+    const dialog = (${coverDialog})(document);
+    if (!dialog) return { closed: true };
+    const button = (${save})(dialog);
+    if (!button || getComputedStyle(button).pointerEvents === 'none') return null;
+    button.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const { x, y, width, height } = button.getBoundingClientRect();
+    const point = [x + width / 2, y + height / 2];
+    if (!width || !height || !button.contains(document.elementFromPoint(...point))) return null;
+    const image = [...dialog.querySelectorAll('img')].find(${sampleMatch});
+    return { point, uploadedSource: image?.currentSrc || image?.src || '', dom: dialog.outerHTML.slice(0, ${COVER_DOM_LIMIT}) };
+  })()`;
+  const end = Date.now() + 15e3;
+  const message = "封面编辑框里的「完成」一直点不了";
+  let uploadedSource = "";
+  while (Date.now() < end) {
+    const state = await tab.waitFor(ready, [], { timeout: Math.max(0, end - Date.now()), every: 250, what: "封面确认按钮可用" })
+      .catch((cause) => { throw new AdapterError("flaky_ui", message, { cause }); });
+    if (state.closed) return uploadedSource;
+    if (Date.now() >= end) break;
+    rememberDialog(state.dom);
+    // A verified dialog image may share its URL with a preview that cannot expose its pixels.
+    if (state.uploadedSource) uploadedSource = state.uploadedSource;
+    await tab.click(state.point);
+    // The editor can rerender between locating the button and dispatching the mouse click.
+    const closed = await tab.waitFor(COVER_CLOSED, [], {
+      timeout: Math.min(600, Math.max(0, end - Date.now())), every: 200, what: "封面编辑框关闭",
+    }).catch(() => false);
+    if (closed) return uploadedSource;
+  }
+  throw new AdapterError("flaky_ui", message);
+}
+
 async function setVideoCover(tab, cover, rememberDialog) {
   const before = await tab.eval(COVER_PREVIEW);
   const expected = await tab.eval(`async (encoded) => {
@@ -255,18 +290,8 @@ async function setVideoCover(tab, cover, rememberDialog) {
   await tab.waitFor(`!!(${COVER_INPUT})`, [], { timeout: 15e3, what: "封面上传入口" });
   rememberDialog(await coverDialogDom(tab));
   await tab.upload(COVER_INPUT, [cover]);
-  const save = coverControl(COVER_SAVE, coverDialog, "button, [role=button], input[type=button], input[type=submit]");
-  await tab.waitFor(`!!(${save})(document)`, [], { timeout: 15e3, what: "封面确认按钮可用" });
   const sampleMatch = `(image) => (${sameCover})((${coverSample})(image), ${JSON.stringify(expected)})`;
-  // Keep a verified source for previews that reuse the dialog URL but cannot be read as pixels.
-  const uploadedSource = await tab.eval(`(() => {
-    const dialog = (${coverDialog})(document);
-    const image = [...(dialog?.querySelectorAll('img') ?? [])].find(${sampleMatch});
-    return image?.currentSrc || image?.src || '';
-  })()`);
-  rememberDialog(await coverDialogDom(tab));
-  await clickOn(tab, save, "确认封面");
-  await tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "封面编辑框关闭" });
+  const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog);
   await tab.waitFor(`(async () => {
     const source = ${COVER_PREVIEW};
     if (!source || source === ${JSON.stringify(before)}) return false;
@@ -593,13 +618,17 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         notes.push(message);
         if (!(await tab.eval(COVER_CLOSED))) {
           const cancel = await at(tab, coverControl(COVER_CANCEL, coverDialog));
-          if (cancel) await tab.click(cancel);
-          else await tab.key("Escape", "Escape", 27);
-          const dismissed = await tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "取消封面编辑" }).catch(() => false);
-          if (!dismissed) {
+          const escape = () => tab.key("Escape", "Escape", 27);
+          const dismiss = async (action) => {
+            await action();
+            return tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "取消封面编辑" });
+          };
+          if (!(await dismiss(cancel ? () => tab.click(cancel) : escape).catch(() => false))) {
             signal?.throwIfAborted();
-            await openPublishForm(tab);
-            await uploadVideo(tab, set.files[0], step, { signal, onUploadProgress });
+            if (!(await dismiss(escape).catch(() => false))) {
+              signal?.throwIfAborted();
+              throw new AdapterError("flaky_ui", `${message}；封面编辑框关不掉，已停止发布`, { cause: err, evidence: evidence.screenshot });
+            }
           }
         }
       }
