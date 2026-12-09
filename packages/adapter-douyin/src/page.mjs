@@ -135,6 +135,12 @@ export function uploadState(doneTexts, failTexts) {
   return fail ? "failed" : "";
 }
 
+export function uploadProgressText() {
+  const progress = [...document.querySelectorAll('.progress-div, [class^="long-card"]')]
+    .find((e) => e.offsetParent && /上传中|正在上传|处理中|正在处理|\buploading\b|\d\s*[%％]/i.test(e.innerText || ""));
+  return progress?.innerText ?? "";
+}
+
 export function findTitleInput(hints) {
   return [...document.querySelectorAll("input")].find((e) => e.offsetParent && hints.some((h) => (e.placeholder || "").includes(h)));
 }

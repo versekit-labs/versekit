@@ -6,13 +6,14 @@
 //
 // 搬过来的踩坑知识（别当成多余的）：
 //   · 点之前 scrollIntoView({behavior:'instant'})：页面平滑滚动，量到的坐标会指向别的元素；
-//   · 上传完成 = 封面卡片出现「编辑」且页面没有 上传中/生成中/正在处理/百分比，最多等 20 分钟；
+//   · 上传完成 = 封面卡片出现「编辑」且页面没有 上传中/生成中/正在处理/百分比；
 //   · 9:16 的成片一张封面卡片、16:9 的两张；只点看得见的「编辑」，关着的对话框里也有「编辑」，点了没反应；
 //   · 封面编辑框第一次常常点不开，最多点三次；另一张卡片已有图时会先弹「直接编辑」；
 //   · 封面上传中「确认」会变成转圈并吞掉点击，等它回来再点。
 
 import { statSync } from "node:fs";
 import { AdapterError } from "../../core/src/errors.mjs";
+import { waitForVideoUpload } from "../../core/src/publish-flow.mjs";
 
 export const CREATE = "https://channels.weixin.qq.com/platform/post/create";
 export const DRAFT_LIST = "https://channels.weixin.qq.com/platform/post/list";
@@ -98,7 +99,7 @@ async function uploadCover(tab, nth, img) {
 /**
  * 填表并（非 dry-run 时）点「保存草稿」。
  * plan: { file, shortTitle, description, location, aiMark, covers: { profile?, share? } | null }
- * hooks: { step, dryRun, uploadTimeoutMs, listTimeoutMs }
+ * hooks: { step, dryRun, signal, onUploadProgress, uploadTimeoutMs, listTimeoutMs }
  * 返回 { dryRun: true, form } 或 { saved: true, form }。
  */
 export async function fillDraft(tab, plan, options = {}) {
@@ -112,22 +113,28 @@ export async function fillDraft(tab, plan, options = {}) {
 }
 
 async function fillDraftSteps(tab, plan, options) {
-  const { step = () => {}, dryRun = false, signal, uploadTimeoutMs = UPLOAD_TIMEOUT_MS, listTimeoutMs = 60e3 } = options;
+  const { step = () => {}, dryRun = false, signal, onUploadProgress, uploadTimeoutMs = UPLOAD_TIMEOUT_MS, listTimeoutMs = 60e3 } = options;
   step("打开视频号助手发表页");
   const where = await tab.waitFor(WHERE, [], { timeout: 90e3, every: 1000, what: "视频号助手发表页" });
   if (where === "login") throw new AdapterError("auth", EXPIRED);
 
+  signal?.throwIfAborted();
   step("上传成片");
   await tab.upload(`${R}.querySelector('input[type=file][accept*=video]')`, [plan.file]);
   step("等视频上传和处理完成");
-  // 等的这二十分钟里登录掉了，页面会被送去二维码页：不能干等到超时。
-  const uploaded = await tab.waitFor(
-    `(() => { if (${ON_LOGIN}) return 'login'; const R = ${R}; const t = R.querySelector('body').innerText; return R.querySelectorAll('.edit-btn').length >= 1 && !/上传中|生成中|正在处理|\\d+%/.test(t); })()`,
-    [],
-    { timeout: uploadTimeoutMs, every: 2000, what: "视频上传完成" },
+  // 等待期间也检查登录状态，跳到二维码页时立即报错。
+  const uploaded = await waitForVideoUpload(tab,
+    `(() => {
+      if (${ON_LOGIN}) return { login: true };
+      const R = ${R};
+      if (!R?.querySelector('body')) return null;
+      return { ready: R.querySelectorAll('.edit-btn').length >= 1, text: R.querySelector('body').innerText };
+    })()`,
+    { timeoutMs: uploadTimeoutMs, signal, onUploadProgress, pause: sleep },
   );
   if (uploaded === "login") throw new AdapterError("auth", EXPIRED);
   await sleep(1500);
+  signal?.throwIfAborted();
 
   const covers = plan.covers;
   const notes = [];

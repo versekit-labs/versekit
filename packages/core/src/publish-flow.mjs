@@ -6,6 +6,7 @@
 // "never silently fail" guarantee becomes five different guarantees.
 
 import { open, transitionPublish, emit, enqueue, newId } from "./index.mjs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
@@ -83,6 +84,59 @@ export function publishInputFor(publishId, extra = {}, copy, coverCapability) {
     input.coverNotes = choices.map(({ reason }) => reason).filter((reason) => reason?.startsWith("封面没设上："));
   }
   return assertPublishInput(input, `publish ${publishId}`);
+}
+
+/** 上传进度的可见数字，支持整数、小数和全角百分号。 */
+export function uploadPercent(text) {
+  const match = String(text ?? "").match(/(?:^|[^\d.])(\d+(?:\.\d+)?)\s*[%％]/);
+  const value = Number(match?.[1]);
+  return value >= 0 && value <= 100 ? value : null;
+}
+
+/** undefined 表示无法确认正在上传，null 表示正在上传但没有百分比。 */
+export function uploadProgressReporter(onUploadProgress, now = Date.now) {
+  let lastPercent;
+  let withoutPercentSince;
+  return (percent) => {
+    if (!onUploadProgress) return;
+    if (percent !== null) {
+      withoutPercentSince = undefined;
+      if (percent === undefined || percent === lastPercent) return;
+      lastPercent = percent;
+      onUploadProgress(percent);
+      return;
+    }
+    const at = now();
+    withoutPercentSince ??= at;
+    if (at - withoutPercentSince >= 60e3) {
+      withoutPercentSince = at;
+      onUploadProgress(null);
+    }
+  };
+}
+
+/** 小红书、视频号共用的轮询。队列内由 core 控制实际时限，独立调用沿用适配器的时限。 */
+export async function waitForVideoUpload(tab, expression, { timeoutMs, signal, onUploadProgress, pause = sleep }) {
+  const end = signal && onUploadProgress ? Infinity : Date.now() + timeoutMs;
+  const report = uploadProgressReporter(onUploadProgress);
+  for (;;) {
+    signal?.throwIfAborted();
+    let status;
+    let lastError;
+    try {
+      status = await tab.eval(expression);
+    } catch (err) {
+      lastError = err;
+    }
+    signal?.throwIfAborted();
+    if (status?.login) return "login";
+    const percent = uploadPercent(status?.text);
+    const uploading = percent !== null || /上传中|正在上传|处理中|正在处理|生成中/.test(status?.text ?? "");
+    if (status?.ready && !uploading) return "done";
+    report(uploading ? percent : undefined);
+    if (Date.now() > end) throw new Error(`等不到视频上传完成${lastError ? `（最后一次错误：${lastError.message}）` : ""}`);
+    await pause(2000, undefined, { signal });
+  }
 }
 
 /** One row per capture; the caller supplies what it knows and `status` says how complete it is. */
@@ -267,7 +321,7 @@ export function applyTerminalFailure(publishId, err) {
 }
 
 /**
- * 总时限的第二道保险（ACC-publish-05）：handler 里的定时器只管「适配器还在手上」的那一次；
+ * 超时的第二道保险（ACC-publish-05）：handler 里的定时器只管「适配器还在手上」的那一次；
  * 进程崩过、run 丢了、租约卡住的行没人管，就会永久停在 auto_running。
  *
  * 只处理**没有活 run** 的行：有活 run 时超时由 handler 的定时器负责，fallback 扫到同一行

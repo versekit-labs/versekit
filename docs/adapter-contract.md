@@ -40,8 +40,9 @@ interface PublishInput {
   publishId: string;
   covers?: Partial<Record<CoverRatio, string>>; // core 为这条平台稿选好的本地文件路径
   dryRun?: boolean;
-  signal?: AbortSignal;                    // 内核到总时限时 abort；适配器据此关掉浏览器
-  onStep?: (step: string) => void;         // 报「现在停在哪一步」，超时人话里要用
+  signal?: AbortSignal;                   // 内核判超时后 abort；适配器据此停止轮询并关闭浏览器或子进程
+  onStep?: (step: string) => void;         // 进入新步骤时上报，供空闲计时与超时提示使用
+  onUploadProgress?: (percent: number | null) => void; // 上传百分比变化或无百分比时的上传中信号
 }
 
 interface PublishVerificationInput {
@@ -100,12 +101,15 @@ interface Followup {
 
 core 按 `COVER_SPECS` 和适配器实际支持的比例挑封面。`PublishInput.covers` 有值时，适配器使用对应比例的路径。某比例缺失时使用平台默认。`COVER_SPECS` 中有但适配器尚未支持的比例会提示用户，例如 B 站已支持 4:3，16:9 暂时传不上去。
 
+发布空闲时限默认 5 分钟，可用 `publish.timeout_ms` 或 `HIFABU_PUBLISH_TIMEOUT_MS` 配置。`onStep` 和 `onUploadProgress` 每次上报都重新计算空闲时限。绝对上限自发布尝试开始计时，默认 60 分钟，可用 `publish.max_ms` 或 `HIFABU_PUBLISH_MAX_MS` 配置。两个时限均以环境变量优先，超时提示使用最后一次 `onStep` 上报的步骤。
+
+读取视频上传状态时，百分比变化才上报数字（0–100）。页面持续显示正在上传或处理、但没有数字时，每分钟上报一次 `null`。页面状态不明或百分比停在同一个值时不报告进展。B 站使用 biliup 子进程，默认非交互输出没有百分比时，仅在执行上传命令期间上报 `null`。适配器同时收到 `signal` 和 `onUploadProgress` 时，视频上传等待由内核控制时限，收到中止信号后应停止后续动作。
+
 `verifyPublish` 为结果待确认的稿提供一次只读核对。仅在能力声明为 `true` 时由 core 调用。用 core 提供的账号、文案和本轮时间识别平台作品。明确命中时返回平台 ID 和链接，未找到唯一匹配时返回 `null`，核对失败时抛 `AdapterError`。该方法不提交、编辑或重发作品，也不迁移发布状态。
 
 **错误约定**：适配器只抛 `AdapterError(code, detail)`（`core/src/errors.mjs`），`code` 只能是
 `auth` / `platform_reject` / `quota` / `flaky_ui` / `asset_invalid` / `timeout` / `unknown` 之一。
-人话、重试策略、卡片按钮由核心按这张表生成——适配器拼文案是反模式。`timeout` 由内核在总时限
-到达时产生（不要求适配器自己发），适配器要做的是响应 `signal`、把浏览器关掉。
+人话、重试策略、卡片按钮由核心按这张表生成——适配器拼文案是反模式。`timeout` 由内核在空闲时限或绝对上限到达时产生，适配器响应 `signal` 并关闭浏览器或上传子进程。
 普通 `Error` 会被归为 `unknown` 并保留原文，不会丢失。
 
 **可执行版本**：上面的形状不是靠文档自觉，`core/src/contract.mjs` 是唯一校验实现，

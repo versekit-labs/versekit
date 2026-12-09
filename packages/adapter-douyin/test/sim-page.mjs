@@ -75,6 +75,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     uploadInputReady: () => site.path === PATH.upload && site.faults.noUploadInput !== true,
     onPublishPage: () => site.path === PATH.publish,
     uploadState: () => (site.path !== PATH.publish ? "" : site.faults.uploadFail ? "failed" : uploadDone() ? "done" : ""),
+    uploadProgressText: () => site.faults.uploadProgressText?.(clock.t - site.uploadedAt) ?? "上传中",
     titleInputReady: () => site.path === PATH.publish && site.faults.noTitleInput !== true,
     titleValue: () => (site.path === PATH.publish ? site.form.title : null),
     titleEmpty: () => site.form.title === "",

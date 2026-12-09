@@ -34,12 +34,17 @@ function fakeBiliup() {
 const args = process.argv.slice(2);
 const mode = process.env.STYLE || "ok";
 if (mode === "auth") { console.error("请先登录：cookie 已失效"); process.exit(1); }
-if (mode === "cover" && args.includes("--cover")) { console.error("Error: cover_up error"); process.exit(1); }
-if (mode === "submit" && args.includes("upload")) { console.error("Error: 投稿结果未知"); process.exit(1); }
-if (mode === "nobv" && args.includes("list")) { console.log("BV1xx411c7mD  固定标题"); process.exit(0); }
-if (mode === "nobv") { console.log("上传完成"); process.exit(0); }
-if (args.includes("list")) { console.log("BV1zz411c7mE  标题"); process.exit(0); }
-console.log(JSON.stringify({ argv: args, id: "BV1yy411c7mF" }));
+if (mode === "stalled" && args.includes("upload")) {
+  setInterval(() => {}, 1000);
+} else {
+  if (mode === "progress" && args.includes("upload")) console.error("上传中 12%\\r上传中 12%\\r上传中 40%\\nUpload completed: clip.mp4");
+  if (mode === "cover" && args.includes("--cover")) { console.error("Error: cover_up error"); process.exit(1); }
+  if (mode === "submit" && args.includes("upload")) { console.error("Error: 投稿结果未知"); process.exit(1); }
+  if (mode === "nobv" && args.includes("list")) { console.log("BV1xx411c7mD  固定标题"); process.exit(0); }
+  if (mode === "nobv") { console.log("上传完成"); process.exit(0); }
+  if (args.includes("list")) { console.log("BV1zz411c7mE  标题"); process.exit(0); }
+  console.log(JSON.stringify({ argv: args, id: "BV1yy411c7mF" }));
+}
 `,
   );
   chmodSync(bin, 0o755);
@@ -213,6 +218,43 @@ test("输出里没有 BV 号时回退到 biliup list 找", async () => {
   const { publishId } = seed({ title: "固定标题" });
   const res = await adapter.publish({ publishId });
   assert.equal(res.id, "BV1xx411c7mD");
+});
+
+test("ACC-pubtimeout-01 B 站只在上传子进程的百分比变化时上报", async () => {
+  process.env.STYLE = "progress";
+  const { publishId } = seed();
+  const progress = [];
+  const steps = [];
+  const result = await adapter.publish({ publishId, onStep: (step) => steps.push(step), onUploadProgress: (value) => progress.push(value) });
+  assert.equal(result.state, "published");
+  assert.deepEqual(progress, [12, 40]);
+  assert.equal(steps.at(-1), "向 B 站提交稿件");
+});
+
+test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中止后停止上报", { timeout: 5000 }, async (t) => {
+  process.env.STYLE = "stalled";
+  const { publishId } = seed();
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  const started = Promise.withResolvers();
+  const progress = [];
+  const result = adapter.publish({
+    publishId, signal: controller.signal,
+    onStep: (step) => { if (step === "等待视频上传完成") started.resolve(); },
+    onUploadProgress: (value) => progress.push(value),
+  });
+  const stopped = assert.rejects(result, /aborted/i);
+  await started.promise;
+  t.mock.timers.tick(59e3);
+  assert.deepEqual(progress, []);
+  t.mock.timers.tick(1e3);
+  t.mock.timers.tick(60e3);
+  assert.deepEqual(progress, [null, null]);
+  controller.abort();
+  await stopped;
+  t.mock.timers.tick(60e3);
+  assert.deepEqual(progress, [null, null]);
 });
 
 test("登录失效抛 auth，交给 core 去 block 和过期账号", async () => {

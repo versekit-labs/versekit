@@ -62,7 +62,7 @@ async function withEvidence(tab, accountId, tag, err) {
   return e;
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, tab: injectedTab = null, fillOptions = {} } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, tab: injectedTab = null, fillOptions = {} } = {}) {
   if (typeof publishId !== "string" || !publishId.trim()) throw new AdapterError("unknown", "publishId 必须是非空字符串");
   const step = (label) => {
     try {
@@ -96,7 +96,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       tab = await openCreatorTab({ accountId });
       await tab.goto(CREATE);
     }
-    const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, { step, dryRun: dryRun === "form", signal, ...fillOptions });
+    const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, { step, dryRun: dryRun === "form", signal, onUploadProgress, ...fillOptions });
     if (result.dryRun) {
       const shot = await capture(tab, accountId, "dry-run");
       return { dryRun: true, target, form: result.form, screenshot: shot, ...(result.notes.length ? { notes: result.notes } : {}) };

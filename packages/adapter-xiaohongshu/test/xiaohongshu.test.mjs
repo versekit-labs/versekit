@@ -162,7 +162,7 @@ test("ACC-cover-01 小红书计划使用版本封面，平台专属值优先", a
 // The first frame is also 3:4, so changing URL and matching the ratio are insufficient.
 const COVER_EDITOR_DOM = /^<div class="d-modal cover-modal main-cover-editor-modal">设置封面/;
 
-function simulatedVideoPage(scenario) {
+function simulatedVideoPage(scenario, uploadText = "") {
   const uploads = [];
   const clicks = [];
   let guideVisible = true;
@@ -214,7 +214,7 @@ function simulatedVideoPage(scenario) {
   };
   heading.parentElement = edit.parentElement = area;
   const document = {
-    body: {},
+    body: { innerText: uploadText },
     querySelector(selector) {
       if (selector === ".cover-plugin-preview") return area;
       if (selector === ".cover-plugin-preview .default") return thumbnail;
@@ -237,7 +237,7 @@ function simulatedVideoPage(scenario) {
     },
   };
   const context = createContext({
-    document, atob, Blob, setTimeout, clearTimeout,
+    document, atob, Blob, setTimeout, clearTimeout, location: { pathname: "/publish/publish" },
     getComputedStyle: (element) => ({
       backgroundImage: element === thumbnail ? `url("${previewSrc}")` : "none",
       visibility: "visible",
@@ -262,7 +262,6 @@ function simulatedVideoPage(scenario) {
     async eval(expr, ...args) {
       if (expr.includes("?.value")) return title;
       if (expr.includes("publish/success") || expr.includes("upload-input") || expr.includes("activeElement")) return true;
-      if (expr.includes("includes('/login')")) return false;
       if (expr.includes("scrollIntoView") && expr.includes("placeholder")) return [5, 0];
       return run(expr, args);
     },
@@ -306,6 +305,22 @@ function simulatedVideoPage(scenario) {
   };
   return { tab, uploads, clicks };
 }
+
+test("ACC-pubtimeout-01 小红书从发布页读百分比，上传等待可被中止", async () => {
+  const publishId = fixture(join(imageDir("video-upload-progress", ["clip.mp4"]), "clip.mp4"));
+  const { tab, clicks } = simulatedVideoPage("ok", "正在上传 12.5％");
+  const controller = new AbortController();
+  const progress = [];
+  await assert.rejects(adapter.publish({
+    publishId, tab, signal: controller.signal,
+    onUploadProgress(percent) {
+      progress.push(percent);
+      controller.abort();
+    },
+  }));
+  assert.deepEqual(progress, [12.5]);
+  assert.ok(!clicks.includes("发布"));
+});
 
 async function renderWork(work) {
   let click;

@@ -415,6 +415,26 @@ test("[03] 视频上传失败 → flaky_ui + 截图", async () => {
   assert.ok(hasShot(err));
 });
 
+test("ACC-pubtimeout-01 抖音只在百分比变化时上报，只有上传中提示时每分钟报一次", async () => {
+  const s = setup({ faults: {
+    uploadMs: 150e3,
+    uploadProgressText: (elapsed) => elapsed < 10e3 ? "上传中 0%" : elapsed < 20e3 ? "上传中 25%" : "上传中",
+  } });
+  const progress = [];
+  const result = await s.adapter.publish(s.input({ onUploadProgress: (value) => progress.push(value) }));
+  assert.equal(result.state, "published");
+  assert.deepEqual(progress, [0, 25, null, null]);
+});
+
+test("ACC-pubtimeout-01 队列管理的抖音上传可等超过原来的 20 分钟", async () => {
+  const s = setup({ faults: { uploadMs: 21 * 60e3 } });
+  const controller = new AbortController();
+  const progress = [];
+  const result = await s.adapter.publish(s.input({ signal: controller.signal, onUploadProgress: (value) => progress.push(value) }));
+  assert.equal(result.state, "published");
+  assert.equal(progress.length, 20);
+});
+
 test("[03] 驱动抛的普通 Error（Chrome 起不来）不丢：归 unknown 并保留原文", async () => {
   const s = setup({ faults: { openFails: true } });
   const err = await rejects(s.adapter.publish(s.input()), "unknown");
