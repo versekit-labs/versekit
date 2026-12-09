@@ -442,6 +442,7 @@ export function buildHandlers(adapters, {
             dedupeKey: `publish:${publishId}:draft_sent`,
           });
         }
+        if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
         return applied;
       } catch (err) {
         const paused = recordPublishPause(publishId, row, err);
@@ -454,13 +455,21 @@ export function buildHandlers(adapters, {
           recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
         }
         const disposition = applyPublishError(publishId, err);
-        if (err?.evidence?.kind === "douyin_description") {
-          const { screenshot, description } = err.evidence;
+        const evidence = err?.evidence?.kind === "douyin_description"
+          ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
+          : null;
+        if (evidence || notes.size) {
           emit({
             type: "publish.attempt_failed",
             severity: "warn",
             publishId,
-            payload: { error_code: disposition.code, message: String(err.message).slice(0, 500), evidence: { screenshot, description } },
+            payload: {
+              error_code: disposition.code,
+              message: String(err.message).slice(0, 500),
+              ...(evidence ? { evidence } : {}),
+              // 内部失败事件保留提示，避免发出「稿件已经发出」的提醒卡。
+              ...(notes.size ? { kind: "notes", hint: [...notes].join("；").slice(0, 500) } : {}),
+            },
           });
         }
         // 适配器给了平台自己的错误码（uploadLimitExceeded、视频被拒、预估配额不够……）：留一条带原码的事件，
@@ -487,7 +496,6 @@ export function buildHandlers(adapters, {
         clearTimeout(maxTimer);
         // 超时后适配器可能还在收尾；它的 rejection 不能在别处冒成 unhandled。
         runAdapter.catch(() => {});
-        if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
       }
     };
   }

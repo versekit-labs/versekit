@@ -122,7 +122,8 @@ function noteFixture(publish, timeoutOptions) {
     run,
     publish: () => handlers.publish(run),
     notes: () => showWork(workId).cuts[0].publishes[0].notes,
-    events: () => db.prepare("SELECT created_at, payload_json FROM event WHERE publish_id = ? AND type = 'publish.needs_followup' ORDER BY created_at, rowid").all(publishId),
+    events: () => db.prepare(`SELECT type, created_at, payload_json FROM event
+      WHERE publish_id = ? AND type IN ('publish.needs_followup', 'publish.attempt_failed') ORDER BY created_at, rowid`).all(publishId),
   };
 }
 
@@ -136,6 +137,7 @@ test("ACC-nav-dialog-02 合并回调和适配器结果提示，同一句只记�
   });
   await fixture.publish();
   const [event] = fixture.events();
+  assert.equal(event.type, "publish.needs_followup");
   assert.deepEqual(fixture.notes(), [{ at: event.created_at, hint: `${leaveNote}；${coverNote}` }]);
 });
 
@@ -143,12 +145,20 @@ test("ACC-nav-dialog-02 抛错后保留提示，同一 run 重试仍能记录新
   const fixture = noteFixture(async ({ onNote }) => {
     if (fixture.run.attempts === 0) {
       onNote(leaveNote);
+      onNote(leaveNote);
       throw new AdapterError("network_unreachable", "离线测试：发布中断");
     }
     return resultWithNotes(coverNote);
   });
   await assert.rejects(fixture.publish(), { code: "network_unreachable" });
-  assert.equal(JSON.parse(fixture.events()[0].payload_json).hint, leaveNote);
+  const [first] = fixture.events();
+  assert.equal(first.type, "publish.attempt_failed");
+  assert.deepEqual(JSON.parse(first.payload_json), {
+    error_code: "network_unreachable",
+    message: "离线测试：发布中断",
+    kind: "notes",
+    hint: leaveNote,
+  });
 
   fixture.run.attempts++;
   await fixture.publish();
@@ -167,6 +177,7 @@ test("ACC-nav-dialog-02 超时仍保留中止前的提示", async () => {
   }, { publishTimeoutMs: 25 });
   await assert.rejects(fixture.publish(), { code: "timeout" });
   const [event] = fixture.events();
+  assert.equal(event.type, "publish.attempt_failed");
   assert.equal(JSON.parse(event.payload_json).hint, leaveNote);
   assert.deepEqual(fixture.notes(), [{ at: event.created_at, hint: leaveNote }]);
 });

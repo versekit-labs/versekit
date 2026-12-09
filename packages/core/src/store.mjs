@@ -1453,7 +1453,10 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
     for (const row of attempts.all(publish.id)) {
       const { message, evidence, filename, kind, hint } = asObject(row.payload_json);
       const at = row.created_at;
-      if (row.type === "publish.attempt_failed") {
+      if (["publish.attempt_failed", "publish.needs_followup"].includes(row.type) && kind === "notes" && typeof hint === "string" && hint) {
+        (publish.notes ??= []).push({ at, hint });
+      }
+      if (row.type === "publish.attempt_failed" && (evidence || kind !== "notes")) {
         const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
         failures.push({
           at,
@@ -1465,8 +1468,6 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
         coverHistory.push({ at, message });
       } else if (row.type === "publish.cover_set" && filename) {
         coverHistory.push({ at, filename });
-      } else if (row.type === "publish.needs_followup" && kind === "notes" && typeof hint === "string" && hint) {
-        (publish.notes ??= []).push({ at, hint });
       }
     }
     if (failures.length) publish.failureEvidence = failures;
