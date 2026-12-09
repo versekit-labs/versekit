@@ -120,13 +120,10 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     },
     coverModalOpen: () => Boolean(site.modal),
     coverModalGone: () => !site.modal,
-    coverModalSnapshot: () => site.modal && {
-      sources: [modalPreview()],
-      dom: '<div class="dy-creator-content-modal">封面预览</div>',
-    },
-    coverDoneReady: (texts, previousSources) => {
-      if (!site.modal) return { closed: true };
+    coverEditorState: ({ doneTexts, previousSources } = {}) => {
+      if (!site.modal) return doneTexts ? { closed: true } : null;
       const source = modalPreview();
+      if (!doneTexts) return { sources: [source], dom: '<div class="dy-creator-content-modal">封面预览</div>' };
       if (clock.t < site.modal.readyAt || clock.t < site.modal.processingUntil || previousSources.includes(source)) return null;
       return { sources: [source] };
     },
@@ -157,6 +154,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
       if (texts.includes("完成")) return clock.t >= site.modal.readyAt ? "coverDone" : null;
       if (texts.includes("确定")) return site.modal.awaitingConfirmation ? "confirm" : null;
       if (icon) return "coverCloseIcon";
+      if (site.faults.coverIconOnly) return null;
       return texts.includes("取消") ? "coverCancel" : "coverClose";
     },
     findModalButton: () => null,

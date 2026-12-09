@@ -437,6 +437,18 @@ test("ACC-dy-cover-02 依次取消、关闭、点图标和 Esc 仍关不掉，�
   assert.equal(failure.payload.message, err.message);
 });
 
+test("ACC-dy-cover-02 没有文字按钮时用关闭图标，继续使用同一张发布表单", async () => {
+  const { adapter, sim, input } = setup({ cover: COVER, faults: {
+    coverNeverCloses: true, coverIconOnly: true, coverDismissWith: "icon",
+  } });
+  const out = await adapter.publish(input());
+  assert.equal(out.state, "published");
+  assert.match(out.notes[0], /^封面没设上/);
+  assert.deepEqual(sim.site.log.filter((line) => line.startsWith("dismiss cover:")), ["dismiss cover: icon"]);
+  assert.equal(sim.site.log.filter((line) => line.endsWith("/content/upload")).length, 1);
+  assert.equal(sim.site.log.filter((line) => line === "upload video").length, 1);
+});
+
 test("ACC-cover-08 发布页换成同一比例的首帧时，作品保留封面没设上的原因和现场", async () => {
   const { adapter, sim, pub } = setup({ cover: COVER, faults: { coverFirstFrame: true } });
   await buildHandlers([validateAdapter(adapter)]).publish({ id: `run_${pub}`, target_id: pub });
@@ -1022,6 +1034,65 @@ test("ACC-douyin-pub-07 Chrome 离线页清空描述框并回读正文和话题"
   } finally {
     await tab.close();
     await browser.closeAccount(accountId);
+  }
+});
+
+test("ACC-dy-cover-01/02 Chrome 回环封面弹窗识别上传格、画布与无标签的关闭图标", {
+  skip: skipNoChrome,
+  timeout: 20_000,
+}, async () => {
+  const accountId = "acc_cover_fixture";
+  const fixture = await startFixtureServer();
+  let tab;
+  try {
+    tab = await browser.openAccount({ accountId, headless: true, url: `${fixture.url}/creator-micro/content/post/video` });
+    await tab.waitFor(page.uploadState, [page.T.reupload, page.T.uploadFailed], { timeout: 5000 });
+    await tab.click(await tab.point(page.findLeaf, page.T.coverEdit));
+    assert.equal(await tab.eval(() => document.querySelectorAll("#modal img").length), 0);
+    const initial = await tab.eval(page.coverEditorState);
+    assert.deepEqual(initial.sources, [], "空画布没有预览");
+    const ready = (previousSources = initial.sources) => tab.eval(page.coverEditorState, { doneTexts: page.T.coverDone, previousSources });
+    await tab.eval(() => {
+      const image = document.createElement("canvas").toDataURL("image/jpeg");
+      for (const id of ["sliderFrame", "aiPreview"]) document.getElementById(id).style.backgroundImage = `url("${image}")`;
+      document.getElementById("coverDone").classList.remove("semi-button-disabled");
+    });
+    assert.equal(await ready(), null, "抽帧和 AI 推荐都不能让完成提前可点");
+    await tab.eval(() => {
+      const tile = document.getElementById("coverTile");
+      tile.style.backgroundImage = document.getElementById("sliderFrame").style.backgroundImage;
+      document.getElementById("coverProcessing").hidden = false;
+    });
+    assert.equal(await ready(), null, "上传格正在处理");
+    await tab.eval(() => {
+      document.getElementById("coverProcessing").hidden = true;
+      document.getElementById("coverDone").disabled = true;
+    });
+    assert.equal(await ready(), null, "完成按钮被禁用");
+    await tab.eval(() => { document.getElementById("coverDone").disabled = false; });
+    const uploaded = await ready();
+    assert.match(uploaded.sources[0], /^data:image\/jpeg;base64,/);
+    assert.equal(await ready(uploaded.sources), null, "上传格的源和上传前相同");
+
+    await tab.eval(() => {
+      document.getElementById("coverTile").style.backgroundImage = "none";
+      const context = document.querySelector("canvas.lower-canvas").getContext("2d");
+      context.fillRect(0, 0, 10, 10);
+    });
+    const drawn = await ready();
+    assert.match(drawn.sources[0], /^data:image\/png;base64,/);
+    assert.equal(await ready(drawn.sources), null, "编辑画布和上传前相同");
+
+    assert.equal(await tab.point(page.findCoverControl, { texts: page.T.coverCancel }), null);
+    assert.equal(await tab.point(page.findCoverControl, { texts: page.T.coverClose }), null);
+    const point = await tab.point(page.findCoverControl, { texts: page.T.coverClose, icon: true });
+    assert.ok(point, "标题栏右上角没有标签的 SVG 可定位");
+    await tab.click(point);
+    assert.equal(await tab.eval(page.coverModalGone), true);
+  } finally {
+    await tab?.close();
+    await browser.closeAccount(accountId);
+    await fixture.close();
   }
 });
 

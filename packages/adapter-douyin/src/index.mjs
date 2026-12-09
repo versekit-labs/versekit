@@ -142,7 +142,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   async function captureCoverFailure({ tab, accountId }, previousDom) {
     const evidence = await capture(tab, accountId, "douyin-cover-failed") ?? {};
-    const snapshot = await tab.eval(page.coverModalSnapshot).catch(() => null);
+    const snapshot = await tab.eval(page.coverEditorState).catch(() => null);
     const dom = snapshot?.dom || previousDom;
     if (dom) {
       try {
@@ -337,7 +337,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     const end = now() + TIMEOUTS.coverDone;
     for (;;) {
       checkAbort(signal);
-      const state = await tab.eval(page.coverDoneReady, page.T.coverDone, previousSources);
+      const state = await tab.eval(page.coverEditorState, { doneTexts: page.T.coverDone, previousSources });
       if (state?.closed || state?.sources.some((source) => readySources.includes(source))) return state;
       if (now() >= end) throw new AdapterError("flaky_ui", "抖音封面预览和「完成」按钮没有就绪");
       readySources = state?.sources ?? [];
@@ -389,7 +389,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       await tab.click(portrait);
       await sleep(SETTLE.afterClickMs);
     }
-    const snapshot = await tab.eval(page.coverModalSnapshot);
+    const snapshot = await tab.eval(page.coverEditorState);
     if (!snapshot) throw new AdapterError("flaky_ui", "上传封面前抖音封面弹窗已关闭");
     rememberDialog(snapshot.dom);
     await uiStep("上传封面", () => tab.upload(page.COVER_INPUT_EXPR, [cover]));
@@ -401,7 +401,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         closed = true;
         break;
       }
-      rememberDialog((await tab.eval(page.coverModalSnapshot))?.dom);
+      rememberDialog((await tab.eval(page.coverEditorState))?.dom);
       for (const source of ready.sources) {
         if (!verifiedSources.has(source) && sameCover(await tab.eval(page.coverImageSample, { source }), expected)) {
           verifiedSources.add(source);

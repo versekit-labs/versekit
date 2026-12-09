@@ -233,13 +233,51 @@ export function coverModalGone() {
   return !document.querySelector("div.dy-creator-content-modal")?.getClientRects().length;
 }
 
-export function coverModalSnapshot() {
+/** 读取上传格或编辑画布。AI 推荐与胶片条使用各自的预览。 */
+export function coverEditorState({ doneTexts, previousSources = [] } = {}) {
   const modal = document.querySelector("div.dy-creator-content-modal");
-  if (!modal?.getClientRects().length) return null;
-  return {
-    sources: [...modal.querySelectorAll("img")].map((image) => image.currentSrc || image.src).filter(Boolean),
-    dom: modal.outerHTML.slice(0, 8192),
-  };
+  if (!modal?.getClientRects().length) return doneTexts ? { closed: true } : null;
+  const visible = (element) => element.getClientRects().length && getComputedStyle(element).visibility === "visible";
+  const upload = [...modal.querySelectorAll(".semi-upload")].find((element) =>
+    element.querySelector(".semi-upload-drag-area-main-text"));
+  const tiles = [...modal.querySelectorAll('[class^="bg-"], [class*=" bg-"]')].filter((element) =>
+    visible(element) && !element.closest('[class*="slider-preview-"]'));
+  const namedTiles = tiles.filter((element) => upload?.contains(element) || /上传封面|upload cover/i.test(element.innerText));
+  const uploadTiles = namedTiles.length ? namedTiles : tiles;
+  if (doneTexts) {
+    const done = [...modal.querySelectorAll('button, [role="button"]')].find((element) =>
+      doneTexts.includes(element.innerText?.trim()) && visible(element) &&
+      !element.matches(':disabled, [aria-disabled="true"], .semi-button-disabled') && getComputedStyle(element).pointerEvents !== "none");
+    const busy = [upload, ...uploadTiles].some((element) => element && visible(element) && (
+      /处理中|上传中|正在(?:上传|处理)|\b(?:processing|uploading)\b/i.test(element.innerText) ||
+      element.matches('[aria-busy="true"]') || [...element.querySelectorAll('[aria-busy="true"]')].some(visible)
+    ));
+    if (!done || busy) return null;
+  }
+
+  const sources = uploadTiles.map((element) => getComputedStyle(element).backgroundImage.match(/^url\(["']?((?:data:image\/|blob:).+?)["']?\)$/)?.[1]).filter(Boolean);
+  if (!doneTexts || !sources.some((source) => !previousSources.includes(source))) {
+    const canvas = modal.querySelector("canvas.lower-canvas");
+    if (canvas && visible(canvas) && canvas.width && canvas.height) {
+      try {
+        const image = canvas.toDataURL();
+        const blank = document.createElement("canvas");
+        blank.width = canvas.width;
+        blank.height = canvas.height;
+        if (image !== blank.toDataURL()) sources.push(image);
+      } catch {
+        // 跨域底图可能使画布不可读，仍可根据上传格回读。
+      }
+    }
+    if (upload) {
+      sources.push(...[...upload.querySelectorAll("img")]
+        .filter((image) => visible(image) && image.complete && image.naturalWidth)
+        .map((image) => image.currentSrc || image.src).filter(Boolean));
+    }
+  }
+  if (!doneTexts) return { sources, dom: modal.outerHTML.slice(0, 8192) };
+  const changed = sources.filter((source) => !previousSources.includes(source));
+  return changed.length ? { sources: changed } : null;
 }
 
 export function findCoverControl({ texts, icon = false }) {
@@ -247,7 +285,7 @@ export function findCoverControl({ texts, icon = false }) {
   if (!modal?.getClientRects().length) return null;
   const dialog = modal.closest('.semi-modal-content, [role="dialog"]') ?? modal;
   const selector = icon ? '.semi-modal-close, [aria-label], [title]' : 'button, [role="button"]';
-  return [...dialog.querySelectorAll(selector)].find((element) => {
+  const control = [...dialog.querySelectorAll(selector)].find((element) => {
     if (!element.getClientRects().length || element.matches(':disabled, [aria-disabled="true"], .semi-button-disabled')) return false;
     const style = getComputedStyle(element);
     if (style.visibility !== "visible" || style.pointerEvents === "none") return false;
@@ -257,6 +295,17 @@ export function findCoverControl({ texts, icon = false }) {
     }
     return texts.includes(element.innerText?.trim());
   });
+  if (control || !icon) return control;
+
+  // 改版后标题栏的关闭图标可能没有文字、title 或无障碍名称。
+  const bounds = modal.getBoundingClientRect();
+  const upperRight = [...modal.querySelectorAll("svg")].map((element) => ({ element, bounds: element.getBoundingClientRect() }))
+    .filter(({ element, bounds: rect }) => rect.width > 0 && rect.height > 0 && rect.width <= 48 && rect.height <= 48 &&
+      rect.top >= bounds.top && rect.bottom <= bounds.top + Math.min(80, bounds.height / 4) &&
+      rect.left >= bounds.left + bounds.width * 0.75 && rect.right <= bounds.right && getComputedStyle(element).visibility === "visible")
+    .sort((a, b) => b.bounds.right - a.bounds.right || a.bounds.top - b.bounds.top)[0]?.element;
+  const button = upperRight?.closest('button, [role="button"]');
+  return button && modal.contains(button) ? button : upperRight;
 }
 
 export function findModalButton(texts) {
@@ -274,23 +323,6 @@ export function findRecommendCover() {
 export function titleEmpty(hints) {
   const input = [...document.querySelectorAll("input")].find((e) => e.offsetParent && hints.some((h) => (e.placeholder || "").includes(h)));
   return Boolean(input) && input.value === "";
-}
-
-/** 预览必须已经解码，上传期间即便「完成」解禁也继续等。 */
-export function coverDoneReady(texts, previousSources) {
-  const modal = document.querySelector("div.dy-creator-content-modal");
-  if (!modal?.getClientRects().length) return { closed: true };
-  if (/处理中|上传中|\b(?:processing|uploading)\b/i.test(modal.innerText) || modal.getAttribute("aria-busy") === "true" ||
-    [...modal.querySelectorAll('[aria-busy="true"]')].some((element) => element.getClientRects().length)) return null;
-  const button = [...modal.querySelectorAll('button, [role="button"]')].find((element) =>
-    texts.includes(element.innerText?.trim()) && element.getClientRects().length &&
-    !element.matches(':disabled, [aria-disabled="true"], .semi-button-disabled'));
-  if (!button) return null;
-  const sources = [...modal.querySelectorAll("img")]
-    .filter((image) => image.getClientRects().length && image.complete && image.naturalWidth)
-    .map((image) => image.currentSrc || image.src)
-    .filter((source) => source && !previousSources.includes(source));
-  return sources.length ? { sources } : null;
 }
 
 /** 统一缩略图尺寸后比对颜色与比例，允许重新编码带来的小幅色差。 */
