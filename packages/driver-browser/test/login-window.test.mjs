@@ -1,5 +1,5 @@
 // #375 登录窗口只等 DOM 就绪：永不触发 load 的页面 → 打开成功；导航失败 → 报打不开 + errorText。
-// 假 Chrome 对正常页面永不发 load/DOM 事件（等价于「重页面一直不 load」）；.invalid 域名返回 errorText。
+// 未带 domReady 的页面永不发 load/DOM 事件；.invalid 域名返回 errorText。
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
@@ -42,7 +42,7 @@ test("非登录窗口：同样的页面仍按原样等 load 并超时报错（�
   await assert.rejects(
     async () => {
       const tab = await d.openAccount({ accountId: "acc_pub_slow" });
-      await tab.goto("https://creator.example.test/", { timeout: 300 });
+      await tab.goto("https://creator.example.test/?domReady", { timeout: 300 });
     },
     /等不到页面加载/,
   );

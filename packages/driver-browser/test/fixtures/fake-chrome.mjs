@@ -25,6 +25,11 @@ server.on("upgrade", (req, socket) => {
   const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const browser = req.url.includes("/browser/");
+  const writeMessage = (message) => {
+    const out = Buffer.from(JSON.stringify(message));
+    const header = out.length < 126 ? Buffer.from([0x81, out.length]) : Buffer.from([0x81, 126, out.length >> 8, out.length & 0xff]);
+    socket.write(Buffer.concat([header, out]));
+  };
   socket.on("data", (buf) => {
     // 客户端帧一律带掩码。假 Chrome 的 CDP 消息都是单帧文本。
     if ((buf[0] & 0x0f) !== 1) return; // 关闭帧等非文本帧忽略
@@ -36,24 +41,24 @@ server.on("upgrade", (req, socket) => {
     const msg = JSON.parse(text);
     if (cdpLog) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url, method: msg.method, params: msg.params })}\n`);
     if (browser && msg.method === "Browser.close") process.exit(0);
-    // 导航到 .invalid 域名：像断网/DNS 失败一样返回 errorText；其余页面永不触发 load/DOM 事件。
+    // .invalid 像断网/DNS 失败；domReady 模拟 DOM 就绪、资源还在加载。
     const failNav = msg.method === "Page.navigate" && String(msg.params?.url).includes(".invalid");
     let result = {};
     if (browser && msg.method === "Target.createTarget") result = { targetId: "background-tab" };
     if (msg.method === "Page.navigate") {
+      const query = new URL(msg.params.url).searchParams;
       const errorText = process.env.FAKE_CHROME_NAV_ERROR
-        ?? new URL(msg.params.url).searchParams.get("navError")
+        ?? query.get("navError")
         ?? (failNav ? "net::ERR_NAME_NOT_RESOLVED" : undefined);
       if (errorText) result = { errorText };
+      else if (query.has("domReady")) writeMessage({ method: "Page.domContentEventFired", params: {} });
     }
     if (msg.method === "Storage.getCookies") result = { cookies: [] };
     if (msg.method === "Page.getFrameTree") {
       result = { frameTree: { frame: pageError ? { url: "chrome-error://chromewebdata/", unreachableUrl: pages[0] } : { url: pages[0] } } };
     }
     if (msg.method === "Runtime.evaluate") result = { result: { value: pageError ?? "loading" } };
-    const out = Buffer.from(JSON.stringify({ id: msg.id, result }));
-    const header = out.length < 126 ? Buffer.from([0x81, out.length]) : Buffer.from([0x81, 126, out.length >> 8, out.length & 0xff]);
-    socket.write(Buffer.concat([header, out]));
+    writeMessage({ id: msg.id, result });
   });
   socket.on("error", () => {});
 });
