@@ -256,28 +256,57 @@ export function renameAccount(accountId, name) {
  */
 export function removeAccount(accountId) {
   const conn = open();
-  const account = conn.prepare("SELECT * FROM account WHERE id = ?").get(accountId);
-  if (!account) fail(`没有这个账号：${accountId}`);
-  if (account.removed_at) fail(`账号 ${account.display_name || account.handle}（${accountId}）已经移除，不用再移一次`);
+  return inTransaction(() => {
+    const account = conn.prepare("SELECT * FROM account WHERE id = ?").get(accountId);
+    if (!account) fail(`没有这个账号：${accountId}`);
+    if (account.removed_at != null) fail(`账号 ${account.display_name || account.handle}（${accountId}）已经移除，不用再移一次`);
 
-  const pending = conn
-    .prepare("SELECT COUNT(*) n FROM publish WHERE account_id = ? AND state IN ('queued','auto_running','draft_running')")
-    .get(accountId).n;
-  if (pending) {
-    fail(`这个账号还有 ${pending} 条发布在队列里或正在跑：等它们结束，或先取消对应排期，再移除账号`);
+    const pending = conn
+      .prepare("SELECT COUNT(*) n FROM publish WHERE account_id = ? AND state IN ('queued','auto_running','draft_running')")
+      .get(accountId).n;
+    if (pending) {
+      fail(`这个账号还有 ${pending} 条发布在队列里或正在跑：等它们结束，或先取消对应排期，再移除账号`);
+    }
+
+    const group = account.group_id ? conn.prepare("SELECT name FROM account_group WHERE id = ?").get(account.group_id) : null;
+    conn.prepare("UPDATE account SET removed_at = ? WHERE id = ?").run(Date.now(), accountId);
+    const canceledCount = cancelRemovedAccountDrafts(conn, accountId);
+    const historyKept = conn.prepare("SELECT COUNT(*) n FROM publish WHERE account_id = ?").get(accountId).n;
+    return {
+      accountId,
+      removed: true,
+      platform: account.platform,
+      handle: account.handle,
+      group: group ? { id: account.group_id, name: group.name } : null,
+      historyKept,
+      canceledCount,
+    };
+  }, { immediate: true });
+}
+
+const ACCOUNT_REMOVED_REASON = "账号已移除";
+
+function cancelRemovedAccountDrafts(conn, accountId = null) {
+  const drafts = conn.prepare(
+    `SELECT p.id FROM publish p JOIN account a ON a.id = p.account_id
+      WHERE a.removed_at IS NOT NULL AND (? IS NULL OR p.account_id = ?)
+        AND p.state IN ('pending_confirm','skipped','blocked','failed','expired','notify_pending','draft_pending')`,
+  ).all(accountId, accountId);
+  for (const { id } of drafts) {
+    transitionPublish(id, "canceled", { reason: ACCOUNT_REMOVED_REASON });
+    cancelQueuedPublishRuns(conn, id);
   }
+  return drafts.length;
+}
 
-  const group = account.group_id ? conn.prepare("SELECT name FROM account_group WHERE id = ?").get(account.group_id) : null;
-  conn.prepare("UPDATE account SET removed_at = ? WHERE id = ?").run(Date.now(), accountId);
-  const published = conn.prepare("SELECT COUNT(*) n FROM publish WHERE account_id = ?").get(accountId).n;
-  return {
-    accountId,
-    removed: true,
-    platform: account.platform,
-    handle: account.handle,
-    group: group ? { id: account.group_id, name: group.name } : null,
-    historyKept: published,
-  };
+export function migrateRemovedAccountDrafts() {
+  const conn = open();
+  const key = "migration.removed_account_drafts";
+  if (conn.prepare("SELECT 1 FROM meta WHERE key = ?").get(key)) return;
+  inTransaction(() => {
+    const migration = conn.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')").run(key);
+    if (migration.changes) cancelRemovedAccountDrafts(conn);
+  }, { immediate: true });
 }
 
 export function setAccountMode(accountId, mode) {
@@ -651,7 +680,7 @@ function keepEditedCopy(meta, have, replace = false) {
  */
 function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTargets, explicitPlatforms, delivery, publishedTargets }) {
   const rows = conn.prepare(
-    `SELECT p.id, p.overrides_json, p.state, p.work_id, p.version_id, p.account_id, a.platform, a.display_name
+    `SELECT p.id, p.overrides_json, p.state, p.work_id, p.version_id, p.account_id, a.platform, a.display_name, a.removed_at
        FROM publish p JOIN account a ON a.id = p.account_id
       WHERE p.cut_id = ? AND p.version_id = ? AND p.state <> 'canceled'`,
   ).all(cutId, versionId);
@@ -661,11 +690,12 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
   for (const row of rows) {
     if (PUBLISHED_STATES.has(row.state)) {
       if (delivery) {
-        const fields = refreshPublishedEdit(conn, row, latest, delivery.id, now, publishedTargets.has(row.account_id));
+        const fields = refreshPublishedEdit(conn, row, latest, delivery.id, now, row.removed_at == null && publishedTargets.has(row.account_id));
         if (fields.length) publishedChanged.push({ cutId, publishId: row.id, fields });
       }
       continue;
     }
+    if (row.removed_at != null) continue;
     const removeProblem = draftTargets && explicitPlatforms
       && (row.state === "failed" || row.state === "blocked")
       && !explicitPlatforms.includes(copyPlatformOf(row.platform));
@@ -1277,7 +1307,7 @@ function workView(work, coverAdapters, preflightDraft) {
       .prepare(
         `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
-                a.state AS account_state, a.last_ok_at AS account_last_ok_at, v.language, v.meta_json AS version_meta,
+                a.state AS account_state, a.last_ok_at AS account_last_ok_at, a.removed_at, v.language, v.meta_json AS version_meta,
                 CASE WHEN p.state = 'canceled' THEN (${droppedAtSql}) END AS dropped_at
            FROM publish p
            JOIN account a ON a.id = p.account_id
@@ -1323,7 +1353,7 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(covered.has(p.id) ? { coveredBy: covered.get(p.id) } : {}),
         ...(p.acked_at != null ? { ackedAt: p.acked_at } : {}),
         ...(p.dropped_at != null ? { droppedAt: p.dropped_at } : {}),
-        ...(p.state === "canceled" ? { restorable: !hasPublishedRecord(conn, p) } : {}),
+        ...(p.state === "canceled" ? { restorable: p.removed_at == null && !hasPublishedRecord(conn, p) } : {}),
         ...(reconfirmReason ? { reconfirmReason } : {}),
         ...(p.state === "skipped" && p.skipped_individually ? { skippedIndividually: true } : {}),
         ...(notes.has(p.id) ? { notes: notes.get(p.id) } : {}),
@@ -1512,12 +1542,13 @@ export function createPublish({
   const id = newId("pub");
   const now = Date.now();
   try {
-    open()
+    const inserted = open()
       .prepare(
         `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, overrides_json, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?, 'pending_confirm', ?,?,?,?)`,
+         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
       )
-      .run(id, workId, cut, version, accountId, mode, visibility, scheduledAt, overrides ? JSON.stringify(overrides) : null, now, now);
+      .run(id, workId, cut, version, mode, visibility, scheduledAt, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
+    if (!inserted.changes) fail(`没有这个账号：${accountId}`);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) {
       const target = [platformName(account.platform), account.display_name].filter(Boolean).join(" ");
@@ -2803,7 +2834,14 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state
+      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state,
+              CASE WHEN a.removed_at IS NOT NULL AND p.state = 'canceled' THEN (
+                SELECT CASE WHEN json_extract(e.payload_json, '$.reason') = '${ACCOUNT_REMOVED_REASON}'
+                            THEN json_extract(e.payload_json, '$.from') END
+                FROM event e WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
+                  AND json_extract(e.payload_json, '$.to') = 'canceled'
+                ORDER BY e.rowid DESC LIMIT 1
+              ) END AS removed_from
          FROM publish p JOIN account a ON a.id = p.account_id
         WHERE ${where}
         ORDER BY p.created_at, p.id`,
@@ -2824,6 +2862,7 @@ function requireConfirmRow(publishId) {
 
 function requireConfirmable(publishId, { acceptQueued = false } = {}) {
   const row = requireConfirmRow(publishId);
+  if (row.removed_at != null) fail(`${label(row)} 已从账号组移除，这条平台稿不能再确认（${row.id}）`);
   if (!CONFIRMABLE_STATES.includes(row.state) && !(acceptQueued && row.state === "queued")) {
     fail(`${publishStateMessage(row)}，不在等确认`);
   }
@@ -2930,8 +2969,6 @@ const blockedReason = ({ platform, reason }) => {
 function admit(row, { now, immediate, schedule }) {
   const missing = missingPlatformSettings(row);
   if (missing) fail(missing);
-  // 账号已从组里移除：确认了也发不出去，而且会从一个已让出的槽位发帖。说清楚，不进队列。
-  if (row.removed_at) fail(`${label(row)} 已从账号组移除，这条平台稿不能再确认（${row.id}）`);
   const { at, shifted, originalAt } = schedule;
   const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
   const patch = immediate || shifted ? { scheduled_at: at } : {};
@@ -3080,6 +3117,7 @@ export function restorePublish({ publishId }, preflightDraft) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) throw coded("publish_not_found", `没有这条平台稿：${publishId}`);
+    if (!getAccount(row.account_id)) throw coded("account_removed", "这个账号已经移除，重新接入后再发");
     if (row.state !== "canceled") throw coded("not_restorable", `${publishStateMessage(row)}，现在不能恢复为待确认`);
     if (hasPublishedRecord(conn, row)) {
       throw coded("publish_already_sent", `${platformName(row.platform)}这条稿有已发出的记录，不能恢复为待确认`);
@@ -3104,7 +3142,7 @@ export function listDroppedPublishes(groupId) {
     `SELECT p.id, p.work_id AS workId, p.cut_id AS cutId, p.external_id, p.external_url, p.published_at,
             a.platform, w.title AS workTitle, (${droppedAtSql}) AS droppedAt
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
-      WHERE p.state = 'canceled' AND (? IS NULL OR a.group_id = ?)
+      WHERE p.state = 'canceled' AND a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?)
      ORDER BY droppedAt DESC, p.id`,
   ).all(groupId, groupId).filter((row) => row.droppedAt != null).map((row) => ({
     publishId: row.id, state: "canceled", platform: row.platform,
@@ -3257,21 +3295,23 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   }
   const cut = requireCut(cutId);
   const all = confirmRows("p.cut_id = ?", cutId);
-  const rows = all.filter(isCutConfirmable);
+  const rows = all.filter((r) => r.removed_at == null && isCutConfirmable(r));
   // 账号已移除的不带上，回执里单独列出（不静默跳过）。
-  const removed = rows.filter((r) => r.removed_at).map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: `${label(r)} 已从账号组移除` }));
+  const removed = all
+    .filter((r) => r.removed_at != null && isCutConfirmable({ ...r, state: r.removed_from ?? r.state }))
+    .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: `${label(r)} 已从账号组移除` }));
   // 缺必填设置的（TikTok 没选隐私级别）不带上，也不静默：回执里写明原因，其余平台照常确认。
   const incomplete = rows
-    .filter((r) => !r.removed_at && missingPlatformSettings(r))
+    .filter(missingPlatformSettings)
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: missingPlatformSettings(r) }));
   // 确认仍受文案、封禁等阻断；等待登录的稿与其他可确认的稿一起排期。
-  const found = publishBlockers(rows.filter((r) => !r.removed_at).map((r) => r.id), preflightDraft);
+  const found = publishBlockers(rows.map((r) => r.id), preflightDraft);
   for (const id of Object.keys(found)) found[id] = confirmationBlockers(found[id]);
-  const blocked = rows.filter((r) => !r.removed_at && found[r.id]?.length).map((r) => blockedItem(r, found[r.id]));
+  const blocked = rows.filter((r) => found[r.id]?.length).map((r) => blockedItem(r, found[r.id]));
   const isBlocked = (r) => Boolean(found[r.id]?.length);
-  const batch = rows.filter((r) => !r.removed_at && !isBlocked(r) && !PER_ITEM_PLATFORMS.includes(r.platform) && !missingPlatformSettings(r));
+  const batch = rows.filter((r) => !isBlocked(r) && !PER_ITEM_PLATFORMS.includes(r.platform) && !missingPlatformSettings(r));
   const perItem = rows
-    .filter((r) => !r.removed_at && !isBlocked(r) && PER_ITEM_PLATFORMS.includes(r.platform))
+    .filter((r) => !isBlocked(r) && PER_ITEM_PLATFORMS.includes(r.platform))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, state: r.state, scheduledAt: r.scheduled_at }));
   if (!batch.length) {
     if (blocked.length) {
@@ -3279,7 +3319,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
     }
     if (incomplete.length) fail(`成片「${cut.title}」还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
     if (perItem.length) fail(`成片「${cut.title}」只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
-    if (all.some((r) => r.state === "queued" && !r.removed_at && !PER_ITEM_PLATFORMS.includes(r.platform))) {
+    if (all.some((r) => r.state === "queued" && r.removed_at == null && !PER_ITEM_PLATFORMS.includes(r.platform))) {
       return { cutId, title: cut.title, when, approved: [], perItem, already: true, message: "这支已经确认过了" };
     }
     fail(`成片「${cut.title}」没有等确认的平台稿`);

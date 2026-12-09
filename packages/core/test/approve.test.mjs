@@ -174,7 +174,7 @@ test("ACC-v2-confirm-02：被移除账号的平台稿不会被确认进队列", 
   const res = h["publish.approve"]({ cutId: f.cutId });
   assert.deepEqual(res.approved.map((a) => a.platform).sort(), ["tiktok", "xiaohongshu"]);
   assert.deepEqual(res.removed.map((r) => r.platform), ["bilibili"], "不静默跳过");
-  assert.equal(stateOf(f.pub.bilibili), "pending_confirm");
+  assert.equal(stateOf(f.pub.bilibili), "canceled");
   assert.equal(runsOf(f.pub.bilibili).length, 0);
 });
 

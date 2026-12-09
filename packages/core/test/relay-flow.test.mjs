@@ -1973,3 +1973,29 @@ test("ACC-acctname-06：交付回报为不同组的同名小红书账号各报�
     assert.ok(!output.includes(handle));
   }
 });
+
+test("ACC-acctrm-01：制作机复交已有作品，只为在用账号处理平台稿", async () => {
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "移除账号后复交" });
+  const removed = store.addAccount({ platform: "bilibili", handle: "@removed-990", groupId: group.id });
+  const kept = store.addAccount({ platform: "xiaohongshu", handle: "@kept-990", groupId: group.id });
+  const key = "test/account-removal-990";
+  const first = await deliver(multiCutDelivery(key, group.name, ["首支"]));
+  as(PUBLISHER);
+  const { workId } = store.getRelayDelivery(first.id);
+  const original = store.showWork(workId).cuts[0].publishes.find((p) => p.platform === "bilibili");
+  assert.equal(original.state, "pending_confirm");
+  assert.equal(store.removeAccount(removed.id).canceledCount, 1);
+  const originalRow = () => core.open().prepare("SELECT * FROM publish WHERE id = ?").get(original.id);
+  const canceled = originalRow();
+
+  const second = await deliver(multiCutDelivery(key, group.name, ["首支", "新增"], "-v2"));
+  as(PUBLISHER);
+  assert.equal(store.getRelayDelivery(second.id).workId, workId);
+  assert.deepEqual(originalRow(), canceled, "原稿仍是取消时的记录");
+  const added = store.showWork(workId).cuts.find((cut) => cut.title === "新增");
+  assert.deepEqual(added.publishes.map((p) => [p.platform, p.state]), [["xiaohongshu", "pending_confirm"]]);
+  assert.ok(second.summary.drafts.length);
+  assert.ok(second.summary.drafts.every((p) => p.accountId === kept.id));
+});
