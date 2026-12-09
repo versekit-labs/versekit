@@ -37,7 +37,7 @@
 .chips{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap}
 .chipx{display:inline-flex;align-items:center;gap:5px;color:var(--ink);white-space:nowrap}
 .chipx small{font-size:12px;color:var(--ink2)}
-.task-more{margin-left:2px}
+.task-more{flex:none;margin-left:2px}
 .tm{min-width:96px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .grow.link-title{display:flex;align-items:center;min-height:32px;text-decoration:none;color:inherit;min-width:120px}
@@ -56,7 +56,8 @@
 [data-action-controls]:disabled button:not(.btn){opacity:.45;cursor:default}
 @media (max-width:860px){
   .task-thumb .cv{width:96px;height:54px}
-  .task-head .acts{width:100%;justify-content:flex-start}
+  .task-head .grow{min-width:0}
+  .task-head .acts{order:1;width:100%;justify-content:flex-start}
   .row.todo .acts{width:100%;justify-content:flex-start;padding-left:40px}
   .tm{min-width:0}
   .row.next,.row.recent{flex-wrap:nowrap;gap:8px}
@@ -312,13 +313,15 @@
     const id = esc(task.workId);
     const actions = batch.length
       ? `<div class="acts"><button class="btn" type="button" data-confirm="${id}" data-mode="now">现在就发</button>` +
-        `<button class="btn${primary ? " pri" : ""}" type="button" data-confirm="${id}" data-mode="scheduled">确认，按时间发</button>` +
-        `<span class="task-more">${moreMenu([moreButton(`data-skip-work="${id}"`, "先不发")], "更多：先不发")}</span></div>`
+        `<button class="btn${primary ? " pri" : ""}" type="button" data-confirm="${id}" data-mode="scheduled">确认，按时间发</button></div>`
       : "";
+    const menu = [panel.settleWorkButton(task.workId)];
+    if (batch.length) menu.unshift(moreButton(`data-skip-work="${id}"`, "先不发"));
     return `<div class="task-wrap" data-task="${id}"><section class="panel task" aria-label="${esc(task.title)}">` +
       `<div class="row task-head"><a class="task-thumb" href="${esc(first)}" tabindex="-1" aria-hidden="true">${cover(state.covers.get(task.workId), 132, 74)}</a>` +
       `<div class="grow"><a class="task-title" href="${esc(first)}">${esc(task.title)}</a>` +
-      (chips || review ? `<div class="chips sub">${chips}${review}</div>` : "") + `</div>${actions}</div>` +
+      (chips || review ? `<div class="chips sub">${chips}${review}</div>` : "") + `</div>${actions}` +
+      `<span class="task-more">${moreMenu(menu, "作品更多操作")}</span></div>` +
       pendingRows(task) + task.problems.map((p) => problemRow(task, p)).join("") +
       `</section><a class="link" href="${esc(first)}">看内容、改标题或时间</a></div>`;
   }
@@ -473,13 +476,22 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-confirm],[data-skip-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
+    const el = event.target.closest("[data-confirm],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     const problem = (id) => state.data.problems?.find((p) => p.publishId === id);
 
     if (d.confirm) { confirmWork(d.confirm, d.mode); return; }
     if (d.skipWork) { skipWork(d.skipWork); return; }
+    if (d.settleWork) {
+      act(async () => {
+        await panel.settleWork(d.settleWork);
+        for (const [publishId, row] of state.privateDone) {
+          if (row.workId === d.settleWork) state.privateDone.delete(publishId);
+        }
+      });
+      return;
+    }
     if (d.retry) {
       const p = problem(d.retry);
       if (p && !resultUnconfirmed(p)) act(() => VK.retryPublish(d.retry), "正在重试");

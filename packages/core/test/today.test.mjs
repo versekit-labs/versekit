@@ -13,6 +13,8 @@ process.env.HIFABU_HOME = HOME;
 
 const core = await import("../src/index.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { buildToday } = await import("../src/overview.mjs");
+const { queuePublish } = await import("../src/runner.mjs");
 const { buildConfirmCard, buildEventCard } = await import("../src/cards.mjs");
 const { baselineFor, median, play24hOf, BASELINE_DEFAULTS } = await import("../src/baseline.mjs");
 const { updateConfig } = await import("../src/config.mjs");
@@ -69,6 +71,92 @@ function history(accountId, plays, { endAt = NOW - 10 * DAY } = {}) {
     insertPublish({ workId: w, accountId, publishedAt: endAt - (plays.length - i) * DAY, play }),
   );
 }
+
+test("ACC-done-01/02 收走混合待办、保留已发布记录，恢复抖音时仍提示核对", () => {
+  const g = group("都处理完了");
+  const { id: workId, work: { cuts: [{ id: cutId }] } } = newWork("作品 A");
+  const publish = (platform, state, fields) => insertPublish({
+    workId, cutId, accountId: account(g, platform, `settle-${platform}`), state, ...fields,
+  });
+  const pending = publish("bilibili", "pending_confirm");
+  const uncertain = publish("douyin", "notify_pending", { error: { code: "result_unconfirmed", message: "结果待确认" } });
+  const blocked = publish("tiktok", "blocked");
+  const draft = publish("shipinhao", "draft_pending");
+  const sent = publish("xiaohongshu", "published", { publishedAt: NOW - 2 * DAY });
+  const overrides = { title: "原文案", pendingEdit: { title: "新文案", deliveryId: "delivery_a" } };
+  conn().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), sent);
+
+  const today = () => buildToday({ groupId: g.id, now: NOW });
+  assert.ok(today().awaiting.some((w) => w.workId === workId));
+  assert.ok(today().problems.some((p) => p.publishId === sent));
+  assert.ok(today().results.some((p) => p.publishId === sent));
+
+  const result = handlers["work.settle"]({ workId });
+  assert.deepEqual(result, { canceled: [pending, uncertain, blocked, draft], editsCleared: [sent], running: [] });
+  assert.equal(result.canceled.length + result.editsCleared.length, 5);
+  const row = (id) => conn().prepare("SELECT * FROM publish WHERE id = ?").get(id);
+  for (const id of result.canceled) {
+    assert.equal(row(id).state, "canceled");
+    const event = conn().prepare("SELECT payload_json FROM event WHERE type = 'publish.state_changed' AND publish_id = ?").get(id);
+    assert.equal(JSON.parse(event.payload_json).reason, "你标了这个作品都处理完了");
+  }
+  assert.equal(row(sent).state, "published");
+  assert.deepEqual(JSON.parse(row(sent).overrides_json), { title: "原文案" });
+  const trace = conn().prepare("SELECT payload_json FROM event WHERE type = 'publish.edit_discarded' AND publish_id = ?").get(sent);
+  assert.deepEqual(JSON.parse(trace.payload_json), { deliveryId: "delivery_a", message: "你选了不改了" });
+  const workEvents = conn().prepare("SELECT payload_json FROM event WHERE type = 'work.settled' AND publish_id IS NULL").all();
+  const workEvent = workEvents.map((e) => JSON.parse(e.payload_json)).filter((e) => e.workId === workId);
+  assert.equal(workEvent.length, 1);
+  for (const key of ["canceled", "editsCleared", "running"]) assert.deepEqual(workEvent[0][key], result[key]);
+  assert.ok(!JSON.stringify(today()).includes(workId));
+  assert.ok(!handlers.today({ group: g.id }).canceled.some((p) => p.workId === workId));
+  const workPublishes = handlers["work.show"]({ workId, group: g.id }).work.cuts.flatMap((c) => c.publishes);
+  assert.ok(workPublishes.filter((p) => p.state === "canceled").every((p) => p.restorable));
+  assert.ok(workPublishes.some((p) => p.id === sent && p.state === "published"));
+
+  assert.deepEqual(handlers["work.settle"]({ workId }), { canceled: [], editsCleared: [], running: [] });
+  const fresh = publish("youtube", "pending_confirm");
+  const pendingIds = () => today().awaiting.flatMap((w) => w.cuts.flatMap((c) => c.publishes.map((p) => p.publishId)));
+  assert.deepEqual(pendingIds(), [fresh]);
+  const restored = handlers["publish.restore"]({ publishId: uncertain });
+  assert.equal(restored.state, "pending_confirm");
+  assert.match(restored.reconfirmReason, /先到抖音里看一眼/);
+  assert.ok(pendingIds().includes(uncertain));
+});
+
+test("ACC-done-01/02 正在发布的稿继续，排队的发布任务一起取消", () => {
+  const g = group("一边发一边收");
+  const { id: workId } = newWork("作品 B");
+  const pending = insertPublish({ workId, accountId: account(g, "bilibili", "running-pending"), state: "pending_confirm" });
+  const running = insertPublish({ workId, accountId: account(g, "douyin", "running-now"), state: "auto_running" });
+  const result = handlers["work.settle"]({ workId });
+  assert.deepEqual(result, {
+    canceled: [pending], editsCleared: [],
+    running: [{ publishId: running, platform: "douyin", message: "抖音正在发，没收" }],
+  });
+  const today = buildToday({ groupId: g.id });
+  assert.deepEqual(today.awaiting, []);
+  assert.deepEqual(today.scheduled.map((p) => [p.publishId, p.state]), [[running, "auto_running"]]);
+
+  const extraWorkId = newWork("其他可收状态").id;
+  const queuedAccount = account(g, "youtube", "settle-queued");
+  const queued = insertPublish({ workId: extraWorkId, accountId: queuedAccount, state: "queued" });
+  const runId = queuePublish({ id: queued, account_id: queuedAccount }, { runAfter: Date.now() + HOUR });
+  const shipinhao = account(g, "shipinhao", "settle-remaining");
+  const additional = ["skipped", "failed", "expired", "notify_pending", "canceled", "draft_running"].map((state) =>
+    insertPublish({ workId: extraWorkId, accountId: shipinhao, state }));
+  const privateId = insertPublish({
+    workId: extraWorkId, accountId: account(g, "xiaohongshu", "settle-private"), state: "published_limited",
+    error: { code: "visibility_forced_private", message: "平台锁成私享" },
+  });
+  assert.ok(buildToday({ groupId: g.id }).problems.some((p) => p.publishId === privateId));
+  const extra = handlers["work.settle"]({ workId: extraWorkId });
+  assert.deepEqual(extra.canceled, [queued, ...additional.slice(0, 4)]);
+  assert.deepEqual(extra.running, [{ publishId: additional[5], platform: "shipinhao", message: "视频号正在发，没收" }]);
+  assert.equal(conn().prepare("SELECT state FROM run WHERE id = ?").get(runId).state, "canceled");
+  assert.ok(!buildToday({ groupId: g.id }).problems.some((p) => p.publishId === privateId));
+  assert.equal(conn().prepare("SELECT state FROM publish WHERE id = ?").get(privateId).state, "published_limited");
+});
 
 // ---------------------------------------------------------------- 倍数口径
 

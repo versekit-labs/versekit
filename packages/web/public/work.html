@@ -16,6 +16,7 @@
 .wh-th img,.wh-th video{width:100%;height:100%;object-fit:cover;display:block}
 .wh-body{flex:1;min-width:0}
 .wh-body h1{min-width:0;overflow-wrap:anywhere}
+.wh-title{display:flex;align-items:flex-start;gap:8px}
 .wh-sum{margin-top:4px;color:var(--ink2);font-size:13px}
 .wh-copy{margin-top:6px;font-size:13px;color:var(--ink2)}
 .wh-en{margin-bottom:4px;overflow-wrap:anywhere}
@@ -830,9 +831,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const aiLabel = aiGenerated ? "AI 生成，发布时各平台会标注" : "不是 AI 生成";
     const aiChange = aiGenerated ? "改为不是 AI 生成" : "改为 AI 生成";
     const aiButton = `<button class="link" type="button" data-ai-generated="${!aiGenerated}" title="${aiChange}" aria-label="${aiLabel}，点击${aiChange}">${aiLabel}</button>`;
+    const title = `<div class="wh-title"><h1>${esc(work.title)}</h1>${moreMenu([panel.settleWorkButton(work.id)], "作品更多操作")}</div>`;
     document.title = `${work.title} · 作品详情 · Hifabu`;
     if (!(work.cuts ?? []).length) {
-      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body"><h1>${esc(work.title)}</h1>${aiButton}</div></div>` +
+      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body">${title}${aiButton}</div></div>` +
         `<div class="panel empty">这个作品还没有成片。</div>`;
       return;
     }
@@ -840,7 +842,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const { html: copyHtml, enTitle } = commonCopySection(work);
     const header = `<a class="crumb" href="/works">← 作品</a>` +
       `<div class="wh"><div class="wh-th">${workThumbHtml(work)}</div>` +
-      `<div class="wh-body"><h1>${esc(work.title)}</h1>${aiButton}<div class="wh-sum">${esc(workSummary(work))}</div>` +
+      `<div class="wh-body">${title}${aiButton}<div class="wh-sum">${esc(workSummary(work))}</div>` +
       (work.latestDirectDelivery?.fromMaker ? `<div class="wh-sum">上一期直接从${esc(work.latestDirectDelivery.fromMaker)}收到</div>` : "") +
       `${copyHtml}</div></div>`;
 
@@ -976,9 +978,16 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-ai-generated]");
+    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-ai-generated],[data-settle-work]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
+    if (d.settleWork) {
+      return act(async () => {
+        await panel.settleWork(d.settleWork);
+        state.confirmError = "";
+        state.retryId = null;
+      });
+    }
     if ("aiGenerated" in d) {
       const ai_generated = d.aiGenerated === "true";
       const wasFocused = document.activeElement === el;

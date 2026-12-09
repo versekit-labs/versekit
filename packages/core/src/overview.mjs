@@ -514,12 +514,13 @@ const AWAITING = new Set(["pending_confirm", "notify_pending", "draft_pending"])
 const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
 const isAwaiting = (row) => AWAITING.has(row.state) && !resultUnconfirmed(row);
 
-function problemRows(rows) {
+function problemRows(rows, settledPublished) {
   const covered = publishCoverage(rows);
   return rows.flatMap((row) => {
     if (covered.has(row.id)) return [];
     const edits = publishedEditStatus(row);
-    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || statusState(row) === "forced_private" || resultUnconfirmed(row);
+    const forcedPrivate = statusState(row) === "forced_private" && !settledPublished.has(row.id);
+    const existing = DROPPABLE_PUBLISH_STATES.has(row.state) || forcedPrivate || resultUnconfirmed(row);
     return existing || edits.pendingEdit ? [{ row, ...edits }] : [];
   });
 }
@@ -581,6 +582,11 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   const conn = open();
   const scope = groupId ? listGroups().find((g) => g.id === groupId) : null;
   const rows = todayRows(conn, groupId);
+  // 只收起操作时已发出的稿。后来发出的稿和后来到的待改文案照常显示。
+  const settledPublished = new Set(conn.prepare(
+    `SELECT DISTINCT p.value AS id FROM event e, json_each(e.payload_json, '$.published') p
+      WHERE e.publish_id IS NULL AND e.type = 'work.settled'`,
+  ).all().map((row) => row.id));
   // 出口位置变了的账号（#310）：它们的平台稿照常保留，只是不会被领取；页面据 paused 写「暂停中」。
   const pausedSet = new Set(pausedAccountIds());
   const item = (r) => ({
@@ -609,7 +615,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     if (count) arrivals.push({ workId: work.workId, count, message: relayArrivalMessage(work.title, count) });
   }
 
-  const problems = problemRows(rows).map(({ row, pendingEdit }) => {
+  const problems = problemRows(rows, settledPublished).map(({ row, pendingEdit }) => {
     const error = row.error_code ? { code: row.error_code, message: row.error_message } : null;
     if (!pendingEdit) return { ...item(row), error };
 
@@ -638,7 +644,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   const waitingForLogin = [...byPlatform].map(([platform, publishes]) => ({ platform, count: publishes.length, publishes }));
 
   const matured = rows
-    .filter((r) => ["published", "published_limited"].includes(r.state) && r.publishedAt != null && now - r.publishedAt >= 24 * 3600e3)
+    .filter((r) => !settledPublished.has(r.id) && ["published", "published_limited"].includes(r.state) && r.publishedAt != null && now - r.publishedAt >= 24 * 3600e3)
     .sort((a, b) => b.publishedAt - a.publishedAt || a.id.localeCompare(b.id))
     .slice(0, RESULTS_LIMIT);
   const results = withBaselines(matured.map((r) => ({ ...r, publishId: r.id }))).map((r) => ({
@@ -662,7 +668,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
         .map((g) => {
           const theirs = todayRows(conn, g.id);
           const cuts = new Set(theirs.filter(isAwaiting).map((r) => r.cutId ?? `none:${r.id}`));
-          const problemCount = problemRows(theirs).length;
+          const problemCount = problemRows(theirs, settledPublished).length;
           return { group: { id: g.id, name: g.name }, awaiting: cuts.size, problems: problemCount, total: cuts.size + problemCount };
         })
     : [];

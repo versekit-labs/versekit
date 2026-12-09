@@ -159,7 +159,9 @@ test("ACC-unconfirmed-01/04 今天页要核对的作品各占一块，写要你�
   assert.match(main.innerHTML, /href="\/work\?id=w_other&amp;cut=c_other">看内容、改标题或时间/);
   assert.equal((main.innerHTML.match(/data-review-action="confirm"/g) ?? []).length, 4);
   assert.equal((main.innerHTML.match(/可能已经发出去了，结果没确认到/g) ?? []).length, 4);
-  assert.doesNotMatch(main.innerHTML, /都处理完了|0 条等你确认|去确认|没有发出去|再试一次/);
+  assert.match(main.innerHTML, /data-settle-work="w">都处理完了/);
+  assert.match(main.innerHTML, /data-settle-work="w_other">都处理完了/);
+  assert.doesNotMatch(main.innerHTML, /0 条等你确认|去确认|没有发出去|再试一次/);
   for (const file of readdirSync(web).filter((name) => /\.(js|html)$/.test(name))) {
     assert.doesNotMatch(source(file), /window\.confirm/);
   }
