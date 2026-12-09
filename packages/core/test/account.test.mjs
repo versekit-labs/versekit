@@ -22,6 +22,7 @@ process.env.HIFABU_HOME = HOME;
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { buildBootstrap, buildToday } = await import("../src/overview.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { approvalPath } = await import("../src/approval.mjs");
@@ -163,13 +164,105 @@ test("账号还有排队/在跑的发布时拒绝移除，避免移除后仍在�
   const account = h["account.add"]({ platform: "tiktok", name: "@排队", group: g });
   const work = store.createWork({ title: "还没发的作品", assetPath: "/tmp/a.mp4" });
   const { id: publishId } = store.createPublish({ workId: work.id, accountId: account.id });
+  const another = store.createWork({ title: "另一个待确认作品", assetPath: "/tmp/a.mp4" });
+  const draft = store.createPublish({ workId: another.id, accountId: account.id });
   store.approvePublishes({ publishId }); // 人确认后才进队列（#146）；待确认的不会在后台发出去
 
   assert.throws(() => h["account.remove"]({ accountId: account.id }), /在队列里或正在跑/);
+  assert.ok(store.getAccount(account.id));
+  assert.equal(store.getPublish(draft.id).state, "pending_confirm");
 
   core.transitionPublish(publishId, "canceled", { reason: "test_cleanup" });
   const removed = h["account.remove"]({ accountId: account.id });
   assert.equal(removed.removed, true);
+  assert.equal(removed.canceledCount, 1);
+});
+
+test("ACC-acctrm-01：移除取消待处理稿，保留历史，今天与概览不再显示这些稿", () => {
+  const { id: groupId } = store.addGroup({ name: "移除平台稿" });
+  const account = { platform: "tiktok", handle: "@remove-drafts", groupId };
+  const { id: accountId } = store.addAccount(account);
+  const conn = core.open();
+  const create = (state) => {
+    const { id: workId } = store.createWork({ title: state, assetPath: "/tmp/a.mp4" });
+    const { id } = store.createPublish({ workId, accountId });
+    conn.prepare("UPDATE publish SET state = ? WHERE id = ?").run(state, id);
+    return id;
+  };
+  const pending = create("pending_confirm");
+  const uncertain = create("notify_pending");
+  conn.prepare("UPDATE publish SET error_code = 'result_unconfirmed' WHERE id = ?").run(uncertain);
+  const draftIds = [pending, uncertain, ...["skipped", "blocked", "failed", "expired", "draft_pending"].map(create)];
+  const sent = create("published");
+  conn.prepare("UPDATE publish SET published_at = ? WHERE id = ?").run(Date.now() - 48 * 3600e3, sent);
+  const limited = create("published_limited");
+  const dropped = create("failed");
+  store.dropPublish({ publishId: dropped });
+
+  const today = () => buildToday({ groupId });
+  const rollup = () => buildBootstrap().rollup.counts;
+  assert.ok(today().awaiting.flatMap((w) => w.cuts.flatMap((c) => c.publishes)).some((p) => p.publishId === pending));
+  assert.ok(today().problems.some((p) => p.publishId === uncertain));
+  assert.ok(today().results.some((p) => p.publishId === sent));
+  assert.ok(store.listDroppedPublishes(groupId).some((p) => p.publishId === dropped));
+  const countBefore = rollup().publishes;
+
+  const removed = h["account.remove"]({ accountId });
+  assert.equal(removed.canceledCount, 7);
+  assert.equal(removed.historyKept, 10);
+  const cancellation = conn.prepare(
+    `SELECT json_extract(payload_json, '$.reason') AS reason FROM event
+      WHERE publish_id = ? AND type = 'publish.state_changed' AND json_extract(payload_json, '$.to') = 'canceled'`,
+  );
+  for (const id of draftIds) {
+    assert.equal(store.getPublish(id).state, "canceled");
+    assert.deepEqual(cancellation.all(id).map(({ reason }) => reason), ["账号已移除"]);
+    assert.throws(
+      () => h["publish.restore"]({ publishId: id }),
+      { code: "account_removed", message: "这个账号已经移除，重新接入后再发" },
+    );
+  }
+  assert.equal(store.getPublish(sent).state, "published");
+  assert.equal(store.getPublish(limited).state, "published_limited");
+  assert.equal(cancellation.get(dropped).reason, "你选了不发了");
+  const { awaiting, problems, results, scheduled } = today();
+  assert.deepEqual([awaiting, problems, results, scheduled, store.listDroppedPublishes(groupId)], [[], [], [], [], []]);
+  assert.equal(buildBootstrap().groups.find((group) => group.id === groupId).counts.publishes, 0);
+  assert.equal(rollup().publishes, countBefore - removed.historyKept);
+
+  assert.equal(store.addAccount(account).id, accountId);
+  assert.match(h["publish.restore"]({ publishId: uncertain }).reconfirmReason, /上次可能已经发出去了/);
+});
+
+test("ACC-acctrm-01：升级补收旧版已移除账号的稿，重复迁移不重复写事件", (t) => {
+  const oldHome = mkdtempSync(join(tmpdir(), "vk-account-drafts-migrate-"));
+  process.env.HIFABU_HOME = oldHome;
+  core.close();
+  t.after(() => {
+    core.close();
+    process.env.HIFABU_HOME = HOME;
+  });
+  core.migrate();
+  const { id: groupId } = store.addGroup({ name: "旧版移除" });
+  const removed = store.addAccount({ platform: "tiktok", handle: "@old", groupId });
+  const active = store.addAccount({ platform: "bilibili", handle: "@live", groupId });
+  const { id: workId } = store.createWork({ title: "旧版未收平台稿", assetPath: "/tmp/a.mp4" });
+  const pending = store.createPublish({ workId, accountId: removed.id });
+  const kept = store.createPublish({ workId, accountId: active.id });
+  const conn = core.open();
+  conn.prepare("DELETE FROM meta WHERE key = 'migration.removed_account_drafts'").run();
+  conn.prepare("UPDATE account SET removed_at = ? WHERE id = ?").run(Date.now(), removed.id);
+  core.close();
+
+  assert.deepEqual(buildToday({ groupId }).awaiting[0].cuts[0].publishes.map((p) => p.publishId), [kept.id]);
+  core.migrate();
+  assert.equal(store.getPublish(pending.id).state, "canceled");
+  assert.equal(store.getPublish(kept.id).state, "pending_confirm");
+  core.migrate();
+  const events = core.open().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'").all(pending.id);
+  assert.deepEqual(events.map(({ payload_json }) => JSON.parse(payload_json)), [
+    { from: "pending_confirm", to: "canceled", reason: "账号已移除" },
+  ]);
 });
 
 test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保留旧 handle", async (t) => {

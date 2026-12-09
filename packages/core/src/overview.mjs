@@ -5,8 +5,8 @@
 // Web 和 CLI 都只读这一份结果，页面数字、`vk --json` 与 `/api` 才不会各算一遍。
 //
 // 计数口径（ACC-overview-01 的「数字带口径」）：
-//   works     = 至少有一条平台发布的 work 去重计数
-//   publishes = publish 行数；同一作品每上一个平台账号算 1 条
+//   works     = 在用账号的 publish 关联到的 work 去重计数
+//   publishes = 在用账号的 publish 行数；同一作品每上一个平台账号算 1 条
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
@@ -22,9 +22,9 @@ export const FRESH_AFTER_MS = 3600e3;
 export const STALE_AFTER_MS = 24 * 3600e3;
 
 export const COUNT_DEFINITIONS = {
-  works: "作品数：至少有一条平台发布的 work 去重计数（一个作品发三端仍然只算 1 个作品）",
-  publishes: "平台发布数：publish 行数；同一作品每上一个平台账号算 1 条",
-  publishedPublishes: "已发布成功的平台发布数：state 为 published / published_limited 的行",
+  works: "作品数：在用账号至少有一条平台发布的作品数（一个作品发三端仍然只算 1 个作品）",
+  publishes: "平台发布数：在用账号的 publish 行数；同一作品每上一个平台账号算 1 条",
+  publishedPublishes: "已发布成功的平台发布数：在用账号状态为 published / published_limited 的平台稿数",
 };
 
 // ------------------------------------------------------------------ 登录要撑多久（视频号，#275）
@@ -253,10 +253,11 @@ export function freshnessSummary(accounts) {
 function totalCounts(conn) {
   const row = conn
     .prepare(
-      `SELECT COUNT(DISTINCT work_id) AS works,
+      `SELECT COUNT(DISTINCT p.work_id) AS works,
               COUNT(*) AS publishes,
-              SUM(CASE WHEN state IN ('published','published_limited') THEN 1 ELSE 0 END) AS publishedPublishes
-         FROM publish`,
+              SUM(CASE WHEN p.state IN ('published','published_limited') THEN 1 ELSE 0 END) AS publishedPublishes
+         FROM publish p JOIN account a ON a.id = p.account_id
+        WHERE a.removed_at IS NULL`,
     )
     .get();
   return {
@@ -275,7 +276,7 @@ function groupCountsMap(conn) {
               COUNT(*) AS publishes,
               SUM(CASE WHEN p.state IN ('published','published_limited') THEN 1 ELSE 0 END) AS publishedPublishes
          FROM publish p JOIN account a ON a.id = p.account_id
-        WHERE a.group_id IS NOT NULL
+        WHERE a.removed_at IS NULL AND a.group_id IS NOT NULL
         GROUP BY a.group_id`,
     )
     .all();
@@ -290,15 +291,12 @@ function groupCountsMap(conn) {
 }
 
 function stateCounts(conn, groupId = null) {
-  const rows = groupId
-    ? conn
-        .prepare(
-          `SELECT p.state, COUNT(*) AS n
-             FROM publish p JOIN account a ON a.id = p.account_id
-            WHERE a.group_id = ? GROUP BY p.state`,
-        )
-        .all(groupId)
-    : conn.prepare("SELECT state, COUNT(*) AS n FROM publish GROUP BY state").all();
+  const rows = conn.prepare(
+    `SELECT p.state, COUNT(*) AS n
+       FROM publish p JOIN account a ON a.id = p.account_id
+      WHERE a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?)
+      GROUP BY p.state`,
+  ).all(groupId, groupId);
   return Object.fromEntries(rows.sort((a, b) => a.state.localeCompare(b.state)).map((r) => [r.state, r.n]));
 }
 
@@ -537,7 +535,7 @@ function todayRows(conn, groupId) {
          JOIN work w ON w.id = p.work_id
          LEFT JOIN cut c ON c.id = p.cut_id
          LEFT JOIN cut_version v ON v.id = p.version_id
-        WHERE (? IS NULL OR a.group_id = ?)
+        WHERE a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?)
         ORDER BY p.created_at, p.id`,
     )
     .all(groupId, groupId);
