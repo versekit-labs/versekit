@@ -5,7 +5,7 @@
 // dry-run 也在对外动作之前返回。真机路径由 ACC-publish-07 的「测试探针」账号验收。
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
@@ -162,8 +162,9 @@ test("ACC-cover-01 小红书计划使用版本封面，平台专属值优先", a
 // The first frame is also 3:4, so changing URL and matching the ratio are insufficient.
 const COVER_EDITOR_DOM = /^<div class="d-modal cover-modal main-cover-editor-modal">设置封面/;
 
-function simulatedVideoPage(scenario, uploadText = "") {
+function simulatedVideoPage(scenario, uploadText = "", { videoSize = [1080, 1440], coverSize = [300, 400] } = {}) {
   const uploads = [];
+  const cropRects = [];
   const clicks = [];
   const keys = [];
   const navigations = [];
@@ -171,7 +172,8 @@ function simulatedVideoPage(scenario, uploadText = "") {
   let hovered = false;
   let opened = false;
   let previewSrc = "blob:default";
-  let uploaded = false;
+  let uploadedCover;
+  let acceptedCover;
   let uploadElapsed = 0;
   let title = "";
   const control = (innerText, x) => ({
@@ -190,7 +192,12 @@ function simulatedVideoPage(scenario, uploadText = "") {
   const thumbnail = { ...control("", 7), className: "default" };
   const file = { accept: "image/*", className: "upload-input" };
   const videoFile = { accept: "video/*" };
-  const image = (currentSrc, pixels) => ({ currentSrc, pixels, naturalWidth: 300, naturalHeight: 400 });
+  const image = (currentSrc, width, height, pixels) => ({
+    currentSrc, pixels, naturalWidth: width, naturalHeight: height, getClientRects: () => [1],
+  });
+  const frame = image("blob:video-frame", ...videoSize, 80);
+  const originalCover = { width: coverSize[0], height: coverSize[1], pixels: 170 };
+  const isLandscape = videoSize[0] > videoSize[1];
   const guide = {
     innerText: "PK封面新功能引导",
     getAttribute: (name) => ({ "aria-label": "PK封面新功能引导", class: "pk-cover-guide-popover" }[name] ?? null),
@@ -210,7 +217,10 @@ function simulatedVideoPage(scenario, uploadText = "") {
     },
     querySelectorAll(selector) {
       if (selector === "input[type=file]") return [videoFile, file];
-      if (selector === "img") return uploaded ? [image("blob:uploaded", 170)] : [];
+      if (selector === "img:not(.uploaded-thumbnail)") return [frame];
+      if (selector === "img") {
+        return acceptedCover ? [frame, image("blob:uploaded", acceptedCover.width, acceptedCover.height, acceptedCover.pixels)] : [frame];
+      }
       return selector.startsWith("button") && !selector.includes("div") ? [save] : [save, decorativeLabel];
     },
   };
@@ -229,6 +239,7 @@ function simulatedVideoPage(scenario, uploadText = "") {
       return this.querySelectorAll(selector)[0] ?? null;
     },
     querySelectorAll(selector) {
+      if (selector === "video") return [];
       if (selector === ".main-cover-editor-modal") return opened ? [dialog] : [];
       if (selector === "[role=dialog]") return guideVisible ? [guide] : [];
       if (selector === "[class*=modal], [class*=dialog]") return opened ? [dialog] : [];
@@ -238,9 +249,21 @@ function simulatedVideoPage(scenario, uploadText = "") {
       let pixels;
       return {
         getContext: () => ({
-          drawImage: (source) => { pixels = source.pixels; },
+          drawImage: (source, ...rect) => {
+            if (rect.length === 8) {
+              cropRects.push(rect);
+              pixels = 60;
+            } else {
+              pixels = source.pixels;
+            }
+          },
           getImageData: (_x, _y, width, height) => ({ data: new Uint8Array(width * height * 4).fill(pixels) }),
         }),
+        toDataURL(type) {
+          assert.equal(type, "image/jpeg");
+          assert.equal(pixels, 60);
+          return `data:${type};base64,${btoa(JSON.stringify({ width: this.width, height: this.height, pixels: 110 }))}`;
+        },
       };
     },
   };
@@ -253,16 +276,16 @@ function simulatedVideoPage(scenario, uploadText = "") {
       pointerEvents: element === save && ["stuck-save", "escape-recovers"].includes(scenario) ? "none" : "auto",
     }),
     Image: class {
-      naturalWidth = 300;
-      naturalHeight = 400;
       async decode() {
-        this.pixels = { "blob:reencoded-cover": 172, "blob:refreshed-first-frame": 80 }[this.src];
-        assert.ok(this.pixels, `unexpected decode of ${this.src}`);
+        const displayed = this.src === "blob:reencoded-cover" && acceptedCover
+          ? image(this.src, acceptedCover.width, acceptedCover.height, acceptedCover.pixels + 2)
+          : frame;
+        Object.assign(this, displayed);
       }
     },
     createImageBitmap: async (blob) => {
-      assert.equal(await blob.text(), "fake image");
-      return { width: 300, height: 400, pixels: 170, close() {} };
+      const bytes = await blob.text();
+      return { ...(bytes === "fake image" ? originalCover : JSON.parse(bytes)), close() {} };
     },
   });
   const run = (expr, args = []) => runInContext(args.length ? `(${expr})(...${JSON.stringify(args)})` : expr, context);
@@ -279,7 +302,7 @@ function simulatedVideoPage(scenario, uploadText = "") {
       for (let elapsed = 0; ; elapsed += every) {
         const result = await run(expr, args);
         if (result) return result;
-        if (!uploaded || elapsed + every > timeout) throw new Error(`等不到${what}`);
+        if (!uploadedCover || elapsed + every > timeout) throw new Error(`等不到${what}`);
         uploadElapsed += every;
         if (scenario === "auto-close" && opened && uploadElapsed >= 500) {
           opened = false;
@@ -291,7 +314,9 @@ function simulatedVideoPage(scenario, uploadText = "") {
       uploads.push(...files);
       if (expr.includes("[accept*=mp4]")) return;
       assert.equal(run(expr), file);
-      uploaded = true;
+      const fileBytes = readFileSync(files[0], "utf8");
+      uploadedCover = fileBytes === "fake image" ? originalCover : JSON.parse(fileBytes);
+      if (!isLandscape || uploadedCover.width * 3 === uploadedCover.height * 4) acceptedCover = uploadedCover;
       if (scenario === "first-frame") {
         previewSrc = "blob:refreshed-first-frame";
       }
@@ -309,7 +334,7 @@ function simulatedVideoPage(scenario, uploadText = "") {
         assert.equal(context.getComputedStyle(save).pointerEvents, "auto", "an unclickable button must not be clicked");
         if (scenario === "rerender-save" && clicks.filter((click) => click === 2).length === 1) return;
         opened = false;
-        if (["ok", "delayed-save", "rerender-save"].includes(scenario)) previewSrc = "blob:reencoded-cover";
+        if (acceptedCover && ["ok", "delayed-save", "rerender-save"].includes(scenario)) previewSrc = "blob:reencoded-cover";
         if (scenario === "fallback") previewSrc = "blob:uploaded";
       }
     },
@@ -328,7 +353,48 @@ function simulatedVideoPage(scenario, uploadText = "") {
     },
     async screenshot() { return Buffer.from("offline screenshot"); },
   };
-  return { tab, uploads, clicks, keys, navigations };
+  return { tab, uploads, cropRects, clicks, keys, navigations, uploadedCover: () => uploadedCover };
+}
+
+for (const { scenario, videoSize, coverSize, cropped } of [
+  { scenario: "landscape-portrait", videoSize: [1920, 1080], coverSize: [1080, 1440], cropped: true },
+  { scenario: "portrait-portrait", videoSize: [1080, 1920], coverSize: [1080, 1440], cropped: false },
+  { scenario: "landscape-landscape", videoSize: [1920, 1080], coverSize: [1440, 1080], cropped: false },
+]) {
+  test(`ACC-xhs-cover-03 ${scenario} 上传正确封面并记录裁剪经过`, async () => {
+    const dir = imageDir(`cover-${scenario}`, ["clip.mp4", "version.jpg"]);
+    const video = join(dir, "clip.mp4");
+    const cover = join(dir, "version.jpg");
+    const publishId = fixture(video, { covers: { "3:4": cover } });
+    const { tab, uploads, cropRects, uploadedCover } = simulatedVideoPage("ok", "", { videoSize, coverSize });
+    let result;
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none", cover: adapter.capabilities.cover,
+      adapter: { publish: async (input) => { result = await adapter.publish({ ...input, tab }); return result; } },
+    }]);
+    assert.equal((await handlers.publish({ target_id: publishId })).state, "published");
+
+    const cropNote = "小红书横屏视频只能用横版封面，已把封面居中裁成 4:3";
+    assert.equal(uploads.length, 2);
+    assert.equal(uploads[0], video);
+    assert.deepEqual(result.notes, cropped ? [cropNote] : null);
+    if (cropped) {
+      assert.notEqual(uploads[1], cover);
+      assert.match(uploads[1], /\.jpg$/);
+      assert.equal(existsSync(uploads[1]), false, "the temporary JPEG is removed after verification");
+      assert.deepEqual(cropRects, [[0, 315, 1080, 810, 0, 0, 1080, 810]]);
+      assert.deepEqual(uploadedCover(), { width: 1080, height: 810, pixels: 110 });
+      assert.equal(readFileSync(cover, "utf8"), "fake image");
+    } else {
+      assert.equal(uploads[1], cover);
+      assert.deepEqual(cropRects, []);
+    }
+    const events = db().prepare("SELECT type, payload_json FROM event WHERE publish_id = ? AND type IN ('publish.cover_set', 'publish.cover_not_set', 'publish.needs_followup') ORDER BY rowid").all(publishId);
+    assert.deepEqual(events.map(({ type, payload_json }) => {
+      const { filename, hint } = JSON.parse(payload_json);
+      return [type, filename ?? hint];
+    }), [["publish.cover_set", "version.jpg"], ...(cropped ? [["publish.needs_followup", cropNote]] : [])]);
+  });
 }
 
 for (const [scenario, saveClicks] of [["delayed-save", 1], ["auto-close", 0], ["rerender-save", 2]]) {
