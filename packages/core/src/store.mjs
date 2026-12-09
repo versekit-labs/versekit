@@ -1443,7 +1443,7 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
     byPublish.set(publish_id, kinds);
   }
   const attempts = conn.prepare(`SELECT id, type, created_at, payload_json FROM event
-    WHERE publish_id = ? AND type IN ('publish.attempt_failed', 'publish.cover_not_set', 'publish.cover_set')
+    WHERE publish_id = ? AND type IN ('publish.attempt_failed', 'publish.cover_not_set', 'publish.cover_set', 'publish.needs_followup')
     ORDER BY created_at, rowid`);
   for (const publish of view.cuts.flatMap((cut) => cut.publishes)) {
     const kinds = byPublish.get(publish.id);
@@ -1451,7 +1451,7 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
     const failures = [];
     const coverHistory = [];
     for (const row of attempts.all(publish.id)) {
-      const { message, evidence, filename } = asObject(row.payload_json);
+      const { message, evidence, filename, kind, hint } = asObject(row.payload_json);
       const at = row.created_at;
       if (row.type === "publish.attempt_failed") {
         const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
@@ -1465,6 +1465,8 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
         coverHistory.push({ at, message });
       } else if (row.type === "publish.cover_set" && filename) {
         coverHistory.push({ at, filename });
+      } else if (row.type === "publish.needs_followup" && kind === "notes" && typeof hint === "string" && hint) {
+        (publish.notes ??= []).push({ at, hint });
       }
     }
     if (failures.length) publish.failureEvidence = failures;

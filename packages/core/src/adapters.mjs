@@ -234,8 +234,8 @@ function recordNotice(publishId, notice) {
     .run(notice.code, notice.code, String(notice.message).slice(0, 500), Date.now(), publishId);
 }
 
-/** 发布成功时，封面、字幕、播放列表等尽力而为的步骤要单独留痕。 */
-function recordNotes(publishId, platform, notes) {
+/** 发布中的提示单独留痕，重试时也能记录新的提示。 */
+function recordNotes(publishId, platform, notes, run) {
   const isCoverNote = (note) => typeof note === "string" && note.startsWith("封面没设上：");
   const coverNotes = notes.filter(isCoverNote);
   const otherNotes = notes.filter((note) => !isCoverNote(note));
@@ -254,7 +254,7 @@ function recordNotes(publishId, platform, notes) {
     severity: "warn",
     publishId,
     payload: { kind: "notes", platform, hint: otherNotes.join("；").slice(0, 500) },
-    dedupeKey: `publish:${publishId}:notes`,
+    dedupeKey: run.id ? `publish:${publishId}:notes:${run.id}:${run.attempts ?? 0}` : null,
   });
 }
 
@@ -386,6 +386,7 @@ export function buildHandlers(adapters, {
       let step;
       let idleTimer;
       let finished = false;
+      const notes = new Set();
       const deadline = Promise.withResolvers();
       const expire = (absolute) => {
         if (finished) return;
@@ -417,6 +418,9 @@ export function buildHandlers(adapters, {
             reportProgress();
           },
           onUploadProgress: reportProgress,
+          onNote: (note) => {
+            if (!finished && typeof note === "string" && note) notes.add(note);
+          },
         }, undefined, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
@@ -426,8 +430,8 @@ export function buildHandlers(adapters, {
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
         const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
         if (result?.notice?.code) recordNotice(publishId, result.notice);
-        const notes = [...(input?.coverNotes ?? []), ...(Array.isArray(result?.notes) ? result.notes : [])];
-        if (notes.length) recordNotes(publishId, adapter.platform, notes);
+        for (const note of input?.coverNotes ?? []) notes.add(note);
+        if (Array.isArray(result?.notes)) for (const note of result.notes) notes.add(note);
         // 选了「送草稿箱」不是失败也不是降级：说清楚下一步在 TikTok 收件箱里发。
         if (result?.state === "draft_pending" && result.note) {
           emit({
@@ -483,6 +487,7 @@ export function buildHandlers(adapters, {
         clearTimeout(maxTimer);
         // 超时后适配器可能还在收尾；它的 rejection 不能在别处冒成 unhandled。
         runAdapter.catch(() => {});
+        if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
       }
     };
   }

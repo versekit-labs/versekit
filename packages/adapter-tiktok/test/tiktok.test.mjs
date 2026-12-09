@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
 
 // 必须在 import 之前指好状态目录：适配器会 import core，但测试不碰库。
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-tiktok-"));
@@ -30,6 +31,20 @@ const { attachVersion } = await import("../../core/test/fixtures/attach-version.
 const HERE = fileURLToPath(new URL("../src/index.mjs", import.meta.url));
 
 const json = (value) => JSON.stringify(value);
+
+test("ACC-nav-dialog-02 TikTok 把 onNote 原样传给 openAccount", async () => {
+  core.migrate();
+  const db = core.open();
+  const asset = join(process.env.HIFABU_HOME, "publish-on-note.mp4");
+  writeFileSync(asset, "video");
+  db.prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('a_on_note', 'tiktok', '@notes', 1)").run();
+  db.prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES ('w_on_note', '提示测试', ?, 1)").run(asset);
+  db.prepare("INSERT INTO publish (id, work_id, account_id, created_at, updated_at) VALUES ('p_on_note', 'w_on_note', 'a_on_note', 1, 1)").run();
+  attachVersion(db, "p_on_note");
+  const onNote = () => {};
+  const options = await capturePublishOpen(new URL("../src/index.mjs", import.meta.url), { publishId: "p_on_note", onNote });
+  assert.equal(options.onNote, onNote);
+});
 
 // ------------------------------------------------------------------ 契约
 

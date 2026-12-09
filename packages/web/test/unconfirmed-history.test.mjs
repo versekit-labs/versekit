@@ -53,3 +53,23 @@ test("ACC-unconf-01 今天与作品的待核对行显示简短原因，完整原
   assert.ok(history.includes(`href="${screenshot}"`));
   assert.match(history, />看截图<\/a>/);
 });
+
+test("ACC-nav-dialog-02 发布提示按时间显示为普通经过，没有提示时不多一行", async () => {
+  const at = Date.now();
+  const publish = { id: "p", platform: "xiaohongshu", state: "published", title: "测试稿", publishedAt: at + 2 };
+  const work = { id: "w", title: "演示作品", createdAt: at, cuts: [{ id: "c", title: "成片", publishes: [publish] }] };
+  const history = async () => {
+    const html = await render("work", { work }, "#history");
+    return html.match(/<div class="tl">([\s\S]*?)<\/div>/)[1];
+  };
+  const baseline = await history();
+  assert.equal([...baseline.matchAll(/<b>/g)].length, 2);
+  publish.notes = [
+    { code: "duplicate_pending", message: "另一支成片里也有一条" },
+    { at: at + 3, hint: "已把封面居中裁成 4:3" },
+    { at: at + 1, hint: "页面问是否离开，已离开" },
+  ];
+  const html = await history();
+  assert.equal([...html.matchAll(/<b>/g)].length, 4);
+  assert.match(html, /<span class="">小红书 页面问是否离开，已离开<\/span>.*小红书 已发布.*<span class="">小红书 已把封面居中裁成 4:3<\/span>/);
+});

@@ -619,7 +619,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   // ---------------------------------------------------------------- 发布
 
-  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress } = {}) {
+  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onNote } = {}) {
     let tab = null;
     let accountId = null;
     const closeOnAbort = () => void tab?.close().catch(() => {});
@@ -658,7 +658,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         // 真实站点上 dry-run 只出计划：打开发布页上传视频就已经是对平台的动作了。
         // 本机模拟页（回环地址 / file://）上才真的走一遍，停在「发布」前并截图。
         if (!page.isLocalBase(base) || !accountId) return plain;
-        tab = await open({ accountId });
+        tab = await open({ accountId, onNote });
         signal?.addEventListener("abort", closeOnAbort, { once: true });
         const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, dryRun });
         return { ...plain, rehearsed: true, steps: out.steps, ...(notes.length ? { notes } : {}), ...(out.evidence ? { evidence: out.evidence } : {}) };
@@ -666,7 +666,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
       if (!publishId || !accountId) throw new AdapterError("unknown", "publish 需要 publishId");
 
-      tab = await open({ accountId });
+      tab = await open({ accountId, onNote });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
       const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);

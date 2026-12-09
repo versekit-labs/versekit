@@ -465,7 +465,7 @@ async function withEvidence(tab, accountId, tag, err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onNote, tab: injectedTab = null } = {}) {
   requirePublishId(publishId);
   let tab = null;
   let accountId = null;
@@ -506,7 +506,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       };
     }
 
-    tab = injectedTab ?? await openAccount({ accountId });
+    tab = injectedTab ?? await openAccount({ accountId, onNote });
     const startUpload = async () => {
       await uiStep("打开 TikTok Studio 上传页", () => tab.goto(UPLOAD_URL));
       steps.push("打开 TikTok Studio 上传页");
