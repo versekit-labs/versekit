@@ -1278,3 +1278,10 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 12-08 两张文档单的验收派给 DeepSeek（opencode，火山 Coding Plan），终端里报 `Error: You have exceeded the 5-hour usage quota. It will reset at 2026-12-08 23:57:01 +0800 CST`，之后停在空输入框，不发 worker_done，也不提问。orca-flow 只认 Codex 和 Neon 的额度信号，这两单静默停了 45 分钟，协调器手动停掉、手写 `volc-exhausted` 才改派。
 
 - [ACC-harness-route-09] orca-flow 的额度检测（`quotaSignal` / `rerouteQuotaWorkers`）也认 opencode（DeepSeek）worker：终端尾部出现 `exceeded the .* usage quota`（及 `AccountQuotaExceeded`、`quota exceeded`）时，按里面的恢复时间（如 `It will reset at 2026-12-08 23:57:01 +0800`）写 `volc-exhausted`（worker 用的是千问通道时写对应的千问记录），停掉这个 worker，按 ACC-harness-route-08 改派（验收不得改派给实现方的模型），日志里写一行原因。解析不出恢复时间时冷却 1 小时。测试：用 12-08 原样的终端尾部造一个 opencode 验收 worker，跑一轮 tick 的离线测试，断言写了 `volc-exhausted`（到期时间对）、旧 worker 被停、新验收派给了 Neon 或 Codex。
+
+### 作品「都处理完了」：一键把剩下的从今天页收走（2026-12-09）
+
+所有者 12-09：今天页上挂着很多早就处理过的旧作品（11-29 的 B 站、小红书待确认，12-04 的 YouTube 待确认，抖音「结果没确认到」，TikTok「要单独设置」，小红书「已发出的和最新文案不一样」）。Hifabu 只知道自己发的，所有者在平台上自己发过的它不知道，于是这些一直挂着。所有者选的做法：每个作品加一个「都处理完了」。
+
+- [ACC-done-01] 新命令 `work.settle`（CLI `hifabu work settle <workId>`，HTTP `POST /api/works/:workId/settle`，在 `commands.mjs` 定义一次）。它把这个作品下所有还没走完的平台稿收掉：待确认、先不发、被挡、失败、已确认排队中、结果待确认的，一律转 `canceled`，原因记「你标了这个作品都处理完了」，排队中的发布任务一起取消；已发出的平台稿状态不动，只清掉 `pendingEdit`（等同「不改了」）。整个过程不启动浏览器、不调平台接口，留一条作品级事件，列出收掉的平台稿。已经在发布中（正在跑浏览器）的平台稿不收，返回里写明「<平台>正在发，没收」。收掉的平台稿照 ACC-restore-01 可以逐条「恢复」（结果待确认的那条恢复后带「先到平台看一眼」的提示）。
+- [ACC-done-02] 今天页每张作品卡片右上角的「⋯」菜单里有「都处理完了」，作品页标题旁的「⋯」里也有。点了直接执行，不弹确认框；卡片从今天页消失，出一条提示「已收起 N 条，作品页里可以逐条恢复」。作品之后再交来新的平台稿，照常出现在今天页。飞书卡片不加这个按钮。测试：一个作品下有待确认 B 站、结果待确认抖音、TikTok 被挡、已发出带 `pendingEdit` 的小红书各一条，执行后前三条为 `canceled`、小红书仍 `published` 且没有 `pendingEdit`，`overview` 的今天页数据里不再有这个作品；对其中抖音执行 `publish.restore` 能回到待确认并带提示；一条正在 `publishing` 的不被收。
