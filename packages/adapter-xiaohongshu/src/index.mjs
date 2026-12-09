@@ -10,8 +10,9 @@
 //   2. 话题必须从编辑器的「话题面板」选，纯文本 #tag 不会变成可点话题；
 //   3. 发布按钮是 <xhs-publish-btn> 的 closed shadow root，页面 JS 看不见，要走 CDP 穿透点击。
 
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { emit, newId, open } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
@@ -168,6 +169,16 @@ const COVER_CLOSED = `!(${coverDialog})(document)`;
 const COVER_DOM_LIMIT = 8192;
 const COVER_DOM = `(${coverDialog})(document)?.outerHTML.slice(0, ${COVER_DOM_LIMIT}) ?? ''`;
 const coverDialogDom = (tab) => tab.eval(COVER_DOM).catch(() => "");
+const COVER_VIDEO_SIZE = `(() => {
+  const dialog = (${coverDialog})(document);
+  const video = [...document.querySelectorAll('video')].find((e) => e.videoWidth && e.videoHeight);
+  if (video) return [video.videoWidth, video.videoHeight];
+  // Before upload, the largest loaded image in the editor is a video frame.
+  const frame = [...(dialog?.querySelectorAll('img:not(.uploaded-thumbnail)') ?? [])]
+    .filter((img) => img.naturalWidth && img.naturalHeight && img.getClientRects().length)
+    .sort((a, b) => b.naturalWidth * b.naturalHeight - a.naturalWidth * a.naturalHeight)[0];
+  return frame ? [frame.naturalWidth, frame.naturalHeight] : null;
+})()`;
 
 // Compare decoded pixels so a resized or re-encoded upload can still match. The
 // aspect ratio alone can't distinguish the upload from a portrait video frame.
@@ -270,16 +281,8 @@ async function confirmVideoCover(tab, sampleMatch, rememberDialog) {
   throw new AdapterError("flaky_ui", message);
 }
 
-async function setVideoCover(tab, cover, rememberDialog) {
+async function setVideoCover(tab, cover, notes, rememberDialog) {
   const before = await tab.eval(COVER_PREVIEW);
-  const expected = await tab.eval(`async (encoded) => {
-    const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
-    const bitmap = await createImageBitmap(new Blob([bytes]));
-    try { return (${coverSample})(bitmap); }
-    finally { bitmap.close(); }
-  }`, readFileSync(cover).toString("base64"));
-  if (!expected) throw new AdapterError("asset_invalid", "无法读取要上传的封面图片");
-
   const thumbnail = await at(tab, coverThumbnail);
   if (!thumbnail) throw new AdapterError("flaky_ui", "小红书发表页上找不到封面缩略图");
   const [x, y] = thumbnail;
@@ -289,16 +292,53 @@ async function setVideoCover(tab, cover, rememberDialog) {
   await tab.click((await at(tab, edit)) ?? thumbnail);
   await tab.waitFor(`!!(${COVER_INPUT})`, [], { timeout: 15e3, what: "封面上传入口" });
   rememberDialog(await coverDialogDom(tab));
-  await tab.upload(COVER_INPUT, [cover]);
-  const sampleMatch = `(image) => (${sameCover})((${coverSample})(image), ${JSON.stringify(expected)})`;
-  const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog);
-  await tab.waitFor(`(async () => {
-    const source = ${COVER_PREVIEW};
-    if (!source || source === ${JSON.stringify(before)}) return false;
-    if (source === ${JSON.stringify(uploadedSource)}) return true;
-    const image = await (${loadCoverImage})(source);
-    return source === ${COVER_PREVIEW} && (${sampleMatch})(image);
-  })()`, [], { timeout: 10e3, what: "发布页预览与上传的封面一致" });
+  const [videoWidth, videoHeight] = await tab.waitFor(COVER_VIDEO_SIZE, [], {
+    timeout: 3e3, every: 250, what: "封面编辑框的视频帧尺寸",
+  }).catch(() => []);
+  const { expected, jpeg } = await tab.eval(`async (encoded, landscapeVideo) => {
+    const decode = (base64) => createImageBitmap(new Blob([Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))]));
+    const bitmap = await decode(encoded);
+    const sample = ${coverSample};
+    try {
+      if (!landscapeVideo || bitmap.width >= bitmap.height) return { expected: sample(bitmap) };
+
+      const cropHeight = bitmap.width * 3 / 4;
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = Math.round(cropHeight);
+      canvas.getContext('2d').drawImage(bitmap, 0, (bitmap.height - cropHeight) / 2,
+        bitmap.width, cropHeight, 0, 0, canvas.width, canvas.height);
+      const jpeg = canvas.toDataURL('image/jpeg', 0.95).split(',')[1];
+      const cropped = await decode(jpeg);
+      try { return { expected: sample(cropped), jpeg }; }
+      finally { cropped.close(); }
+    } finally {
+      bitmap.close();
+    }
+  }`, readFileSync(cover).toString("base64"), videoWidth > videoHeight);
+  if (!expected) throw new AdapterError("asset_invalid", "无法读取要上传的封面图片");
+
+  let tempDir;
+  try {
+    if (jpeg) {
+      tempDir = mkdtempSync(join(tmpdir(), "vk-xhs-cover-"));
+      cover = join(tempDir, "cover.jpg");
+      writeFileSync(cover, Buffer.from(jpeg, "base64"), { mode: 0o600 });
+      notes.push("小红书横屏视频只能用横版封面，已把封面居中裁成 4:3");
+    }
+    await tab.upload(COVER_INPUT, [cover]);
+    const sampleMatch = `(image) => (${sameCover})((${coverSample})(image), ${JSON.stringify(expected)})`;
+    const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog);
+    await tab.waitFor(`(async () => {
+      const source = ${COVER_PREVIEW};
+      if (!source || source === ${JSON.stringify(before)}) return false;
+      if (source === ${JSON.stringify(uploadedSource)}) return true;
+      const image = await (${loadCoverImage})(source);
+      return source === ${COVER_PREVIEW} && (${sampleMatch})(image);
+    })()`, [], { timeout: 10e3, what: "发布页预览与上传的封面一致" });
+  } finally {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  }
 }
 
 async function captureCoverFailure(tab, accountId, previousDom) {
@@ -604,7 +644,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       let dialogDom = "";
       let coverSet = false;
       try {
-        await setVideoCover(tab, cover, (dom) => {
+        await setVideoCover(tab, cover, notes, (dom) => {
           if (dom) dialogDom = dom;
         });
         coverSet = true;
