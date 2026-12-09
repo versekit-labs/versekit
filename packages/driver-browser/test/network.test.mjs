@@ -128,10 +128,15 @@ test("ACC-net-02/05: Chrome 导航错误和加载超时归为 network_unreachabl
     });
   }
   await assert.rejects(tab.goto(local, { timeout: 50 }), {
-    code: "network_unreachable", message: `抖音：等不到页面加载（${local}）`,
+    code: "network_unreachable", message: `抖音：打不开 ${local}，网络不通或很慢`,
   });
   await assert.rejects(tab.goto(local, { timeout: 50, waitUntil: "domcontentloaded" }), {
     code: "network_unreachable", message: `抖音：打不开 ${local}，网络不通或很慢`,
   });
+  const domReady = `${local}?domReady`;
+  await assert.rejects(tab.goto(domReady, { timeout: 150 }), {
+    code: "network_unreachable", message: `抖音：等不到页面加载（${domReady}）`,
+  });
+  await tab.goto(domReady, { timeout: 150, waitUntil: "domcontentloaded" });
   await assert.rejects(tab.goto(`${local}?navError=net::ERR_ABORTED`), { name: "Error" });
 });

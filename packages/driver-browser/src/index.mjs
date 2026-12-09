@@ -768,7 +768,13 @@ async function createForegroundTarget(port) {
 const NETWORK_ERROR = /^net::ERR_(?:PROXY_\w+|TUNNEL_CONNECTION_FAILED|TIMED_OUT|CONNECTION_\w+|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE)$/;
 const PROXY_ERROR = /^net::ERR_(?:PROXY_|TUNNEL_CONNECTION_FAILED$)/;
 
-async function newTab(instance, { background, platformLabel }) {
+class NavigationDialogError extends AdapterError {
+  constructor(message) {
+    super("flaky_ui", `页面弹出了对话框：${message}`);
+  }
+}
+
+async function newTab(instance, { background, platformLabel, onNote }) {
   clearTimeout(instance.idleTimer);
   instance.idleTimer = null;
   const target = await (background ? createBackgroundTarget(instance.port) : createForegroundTarget(instance.port));
@@ -790,6 +796,8 @@ async function newTab(instance, { background, platformLabel }) {
 
   let n = 0;
   let closed = false;
+  let openDialog = null;
+  let dialogAcceptance;
   const pending = new Map();
   const listeners = new Set();
 
@@ -814,6 +822,11 @@ async function newTab(instance, { background, platformLabel }) {
       d.error ? p.reject(new Error(`${p.method}: ${d.error.message}`)) : p.resolve(d.result);
       return;
     }
+    if (d.method === "Page.javascriptDialogOpening") {
+      openDialog = d.params;
+      dialogAcceptance = undefined;
+    }
+    if (d.method === "Page.javascriptDialogClosed") openDialog = null;
     for (const fn of listeners) fn(d);
   };
 
@@ -853,30 +866,79 @@ async function newTab(instance, { background, platformLabel }) {
       }
     });
 
-  /** 等一个 CDP 事件；goto 用它把「导航」和「load 完成」分成两件事。 */
-  function waitEvent(method, timeout, timeoutError) {
-    const { promise, resolve, reject } = Promise.withResolvers();
-    const on = (d) => {
-      if (d.method !== method) return;
-      cancel();
-      resolve(d.params);
+  function checkOpenDialog() {
+    if (openDialog) throw new NavigationDialogError(openDialog.message);
+  }
+
+  async function navigateAndWait(method, params, url, { timeout = 30e3, waitUntil = "load", tolerateTimeout = false } = {}) {
+    await send("Page.enable");
+    checkOpenDialog();
+    const loadedEvent = waitUntil === "domcontentloaded" ? "Page.domContentEventFired" : "Page.loadEventFired";
+    const prefix = platformLabel ? `${platformLabel}：` : "";
+    let domReady = false;
+    const timeoutError = () => new AdapterError("network_unreachable", prefix + (domReady
+      ? `等不到页面加载（${url}）`
+      : `打不开 ${url}，网络不通或很慢`));
+    const loaded = Promise.withResolvers();
+    const interrupted = Promise.withResolvers();
+    let accepted;
+    const onNavigationEvent = ({ method, params }) => {
+      if (method === "Page.domContentEventFired") domReady = true;
+      if (method === loadedEvent) loaded.resolve();
+      if (method !== "Page.javascriptDialogOpening") return;
+      if (params.type !== "beforeunload") {
+        interrupted.reject(new NavigationDialogError(params.message));
+        return;
+      }
+      // Chrome 可能先等对话框处理完才回复导航命令。
+      dialogAcceptance ??= send("Page.handleJavaScriptDialog", { accept: true }, timeout).catch((cause) => {
+        throw new AdapterError("flaky_ui", "页面问是否离开，未能离开", { cause });
+      }).then(() => {
+        const note = "页面问是否离开，已离开";
+        tab.notes.push(note);
+        return tab.onNote?.(note);
+      });
+      accepted = dialogAcceptance;
+      accepted.catch(interrupted.reject);
     };
     const timer = setTimeout(() => {
-      cancel();
-      reject(timeoutError());
+      if (tolerateTimeout) loaded.resolve();
+      else loaded.reject(timeoutError());
     }, timeout);
-    const cancel = () => {
-      clearTimeout(timer);
-      listeners.delete(on);
-    };
     timer.unref?.();
-    listeners.add(on);
-    return { promise, cancel };
+    listeners.add(onNavigationEvent);
+    const command = send(method, params, tolerateTimeout ? undefined : timeout).then((res) => {
+      const errorText = res?.errorText;
+      if (!errorText) return;
+      const detail = `${prefix}打不开 ${url}：${errorText}`;
+      if (!NETWORK_ERROR.test(errorText)) throw new Error(detail);
+      let hint = "";
+      if (PROXY_ERROR.test(errorText)) {
+        hint = instance.network === "direct"
+          ? "。Hifabu 已让它直连，仍出现请更新到最新版"
+          : "。请确认代理软件开着";
+      }
+      throw new AdapterError("network_unreachable", detail + hint);
+    });
+    try {
+      await Promise.race([
+        Promise.all([command, loaded.promise]).then(() => accepted),
+        interrupted.promise,
+      ]);
+    } catch (err) {
+      if (err.message === `${method} 超时`) throw timeoutError();
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      listeners.delete(onNavigationEvent);
+    }
   }
 
   const tab = {
     accountId: instance.accountId,
     port: instance.port,
+    notes: [],
+    onNote,
     send,
     onEvent(listener) {
       listeners.add(listener);
@@ -1202,8 +1264,9 @@ async function newTab(instance, { background, platformLabel }) {
     },
 
     /** 导航并等待 load 或 DOMContentLoaded。 */
-    async goto(url, { timeout = 30e3, waitUntil = "load", tolerateTimeout = false } = {}) {
+    async goto(url, options = {}) {
       if (typeof url !== "string" || !url.trim()) throw new TypeError("goto 需要 URL 字符串");
+      checkOpenDialog();
 
       // 只改 hash 的「导航」不会触发 load，等 load 会白等到超时。SPA 里这是常态。
       const [base, hash] = url.split("#");
@@ -1215,40 +1278,14 @@ async function newTab(instance, { background, platformLabel }) {
         }
       }
 
-      await send("Page.enable");
-      const domOnly = waitUntil === "domcontentloaded";
-      if (domOnly) {
-        // 重页面（小红书登录页 4 秒才 load）只要 DOM 就绪就能继续：
-        // 二维码是页面自己的异步请求，跟 load 事件没有先后关系。
-        await tab.eval("document.readyState");
-      }
-      const loadedEvent = domOnly ? "Page.domContentEventFired" : "Page.loadEventFired";
-      const prefix = platformLabel ? `${platformLabel}：` : "";
-      const timeoutMessage = domOnly ? `打不开 ${url}，网络不通或很慢` : `等不到页面加载（${url}）`;
-      const timeoutError = () => new AdapterError("network_unreachable", prefix + timeoutMessage);
-      const loaded = waitEvent(loadedEvent, timeout, timeoutError);
-      const navigate = send("Page.navigate", { url }, tolerateTimeout ? undefined : timeout).then((res) => {
-        const errorText = res?.errorText;
-        if (!errorText) return;
-        const detail = `${prefix}打不开 ${url}：${errorText}`;
-        if (!NETWORK_ERROR.test(errorText)) throw new Error(detail);
-        let hint = "";
-        if (PROXY_ERROR.test(errorText)) {
-          hint = instance.network === "direct"
-            ? "。Hifabu 已让它直连，仍出现请更新到最新版"
-            : "。请确认代理软件开着";
-        }
-        throw new AdapterError("network_unreachable", detail + hint);
-      });
-      try {
-        // 登录窗口保留重页面的容错，导航自己返回的网络错误仍会抛出。
-        await Promise.all([navigate, tolerateTimeout ? loaded.promise.catch(() => {}) : loaded.promise]);
-      } catch (err) {
-        if (err.message === "Page.navigate 超时") throw timeoutError();
-        throw err;
-      } finally {
-        loaded.cancel();
-      }
+      await navigateAndWait("Page.navigate", { url }, url, options);
+    },
+
+    /** 刷新也会离开当前文档，等候规则与 goto 相同。 */
+    async reload(options) {
+      checkOpenDialog();
+      const { frameTree } = await send("Page.getFrameTree");
+      await navigateAndWait("Page.reload", {}, frameTree.frame.url, options);
     },
 
     /** 当前地址；适配器用它判断是否被踢到 /login。 */
@@ -1310,10 +1347,11 @@ async function newTab(instance, { background, platformLabel }) {
 /**
  * 用该账号的 profile 打开（或复用）一个 tab。
  * 复用粒度是 Chrome 实例：同账号已有实例就只开新 tab，绝不另起一个实例（那会串登录态）。
+ * 导航记录保存在 tab.notes，打开时可传 onNote 接收新记录。
  */
 export async function openAccount(options = {}) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
-  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel } = options;
+  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
   const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: true, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
   const id = requireAccountId(accountId);
@@ -1344,17 +1382,18 @@ export async function openAccount(options = {}) {
     existing = [...instance.tabs][0] ?? null;
   }
   if (existing) {
+    if (onNote !== undefined) existing.onNote = onNote;
     try {
       if (url) await existing.goto(url, gotoOpts);
       return existing;
     } catch (err) {
-      if (err?.code === "network_unreachable") throw err;
+      if (err?.code === "network_unreachable" || err instanceof NavigationDialogError) throw err;
       /* 旧的废了就开新的 */
     }
   }
   let tab;
   try {
-    tab = await newTab(instance, { background, platformLabel });
+    tab = await newTab(instance, { background, platformLabel, onNote });
     if (clearCookiesFor) await tab.clearSiteCookies(clearCookiesFor);
     if (url) await tab.goto(url, gotoOpts);
   } catch (err) {
