@@ -405,7 +405,7 @@ export const PUBLISH_TRANSITIONS = {
   skipped: ["pending_confirm", "queued", "notify_pending", "canceled"],
 };
 
-export function transitionPublish(publishId, to, { reason = null, patch = {}, input } = {}) {
+export function transitionPublish(publishId, to, { reason = null, patch = {}, input, screenshot } = {}) {
   const conn = open();
   const row = conn.prepare("SELECT * FROM publish WHERE id = ?").get(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
@@ -441,6 +441,10 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
     publishId,
     payload: {
       from: row.state, to, reason,
+      ...(to === "notify_pending" && reason === "result_unconfirmed" ? {
+        message: fields.error_message,
+        ...(screenshot ? { evidence: { screenshot } } : {}),
+      } : {}),
       ...(row.state === "canceled" && row.error_code === "result_unconfirmed" ? { restoredAfterUnconfirmed: true } : {}),
     },
     dedupeKey: `${publishId}:${row.state}->${to}:${row.updated_at}`,

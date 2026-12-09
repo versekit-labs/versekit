@@ -87,7 +87,7 @@
   const panel = window.VKPanel(state);
   const { esc, cover, pfBadge, pfName, when, ratioText, ratioCls, WD, orderOf, PER_ITEM } = panel;
   const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
-  const { legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewActions, reviewText, draftText } = panel;
+  const { legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewReason, reviewActions, reviewText, draftText } = panel;
   const { canDrop, forcedPrivate, dropMessage, openPublished, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
   const { canceledRow } = panel;
 
@@ -262,9 +262,13 @@
     const privateDone = state.privateDone.has(p.publishId);
     const privateActions = forcedPrivate(p) && !privateDone
       ? `<button class="btn" type="button" data-open-studio="${esc(p.publishId)}">${studioLabel}</button><button class="btn" type="button" data-ack="${esc(p.publishId)}">我已改成公开</button>` : "";
-    const historyMenu = moreMenu([moreLink(history, "看经过")], `更多：${name}`);
+    const historyItem = moreLink(history, "看经过");
     if (resultUnconfirmed(p)) {
-      return row(task, p, { words: say("wait", reviewMessage), actions: reviewActions(p, { compact: true }) });
+      const reason = reviewReason(p);
+      return row(task, p, {
+        words: say("wait", reviewMessage) + (reason ? say("", esc(reason)) : ""),
+        actions: reviewActions(p, { compact: true, historyItem }),
+      });
     }
     if (p.pendingEdit) {
       const account = [p.cutTitle, p.accountName].filter(Boolean).map(esc).join(" · ");
@@ -281,7 +285,7 @@
           say("wait", esc(edit)) +
           (privateActions ? say("bad", esc(p.error.message)) : "") +
           (privateDone ? '<div class="say" role="status">已标为改好</div>' : ""),
-        actions: privateActions + actions + historyMenu,
+        actions: privateActions + actions + moreMenu([historyItem], `更多：${name}`),
       });
     }
     if (privateDone) return row(task, p, { words: `<div class="say" role="status">${esc(name)}：已标为改好</div>` });
@@ -292,7 +296,7 @@
       bad: true,
       words: say("bad", `${limited ? "已发出，但" : "没发出去："}${esc(reason)}`),
       actions: privateActions + (droppable ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button>` : "") +
-        moreMenu([moreLink(history, "看经过"), ...(droppable ? [moreButton(`data-drop="${esc(p.publishId)}"`, "不发了")] : [])], `更多：${name}`),
+        moreMenu([historyItem, ...(droppable ? [moreButton(`data-drop="${esc(p.publishId)}"`, "不发了")] : [])], `更多：${name}`),
     });
   }
 

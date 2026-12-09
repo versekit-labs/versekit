@@ -269,7 +269,8 @@ export function applyPublishError(publishId, err) {
     if (["queued", "auto_running", "draft_running", "draft_pending"].includes(row.state)) {
       transitionPublish(publishId, spec.publishState ?? "notify_pending", {
         reason: "result_unconfirmed",
-        patch: { error_code: error.code, error_message: String(error.message).slice(0, 500) },
+        patch: { error_code: error.code, error_message: String(error.message) },
+        screenshot: typeof error.evidence === "string" ? error.evidence : error.evidence?.screenshot,
       });
     }
     return { terminal: false, retryable: false, code: error.code };

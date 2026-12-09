@@ -1442,8 +1442,32 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
     if (latest?.message) publish.coverWarning = latest;
     if (latest?.filename) publish.coverSet = latest;
     if (coverHistory.length > 1) publish.coverHistory = coverHistory;
+    if (resultUnconfirmed({ state: publish.state, error_code: publish.error?.code })) {
+      const review = latestUnconfirmedEvent(conn, publish.id);
+      if (!review) continue;
+      const payload = asObject(review.payload_json);
+      const message = payload.message ?? publish.error.message;
+      const file = unconfirmedScreenshot(payload, message);
+      publish.unconfirmedHistory = {
+        at: review.created_at,
+        message,
+        ...(localEvidenceFile(review.account_id, file, /\.png$/) ?
+          { screenshot: `/media/publish-attempt/${encodeURIComponent(review.id)}/screenshot` } : {}),
+      };
+    }
   }
   return view;
+}
+
+function latestUnconfirmedEvent(conn, publishId) {
+  return conn.prepare(`SELECT e.id, e.created_at, e.payload_json, p.account_id FROM event e
+    JOIN publish p ON p.id = e.publish_id WHERE e.publish_id = ? AND e.type = 'publish.needs_human'
+    AND json_extract(e.payload_json, '$.reason') = 'result_unconfirmed' AND json_extract(e.payload_json, '$.to') = 'notify_pending'
+    ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1`).get(publishId);
+}
+
+function unconfirmedScreenshot(payload, message) {
+  return payload.evidence?.screenshot ?? /^页面截图：([^\r\n]+)/m.exec(message ?? "")?.[1]?.trim();
 }
 
 /** 本机只按事件取现场。路径必须是发布账号 evidence 目录里的原始文件。 */
@@ -1451,19 +1475,30 @@ export function publishAttemptEvidenceFile(eventId, kind) {
   const filename = kind === "screenshot" ? /^douyin-publish-\d+\.png$/ :
     kind === "description" ? /^douyin-description-\d+\.json$/ : null;
   if (!filename) return null;
-  const row = open({ readonly: true }).prepare(`SELECT e.payload_json, p.account_id FROM event e
-    JOIN publish p ON p.id = e.publish_id WHERE e.id = ? AND e.type = 'publish.attempt_failed'`).get(eventId);
+  const conn = open({ readonly: true });
+  const row = conn.prepare(`SELECT e.type, e.payload_json, p.id AS publish_id, p.account_id, p.state, p.error_code, p.error_message
+    FROM event e JOIN publish p ON p.id = e.publish_id WHERE e.id = ?
+    AND e.type IN ('publish.attempt_failed', 'publish.needs_human')`).get(eventId);
   if (!row) return null;
-  const file = asObject(row.payload_json).evidence?.[kind];
-  if (typeof file !== "string" || !filename.test(basename(file))) return null;
+  const payload = asObject(row.payload_json);
+  if (row.type === "publish.attempt_failed") return localEvidenceFile(row.account_id, payload.evidence?.[kind], filename);
+  if (kind !== "screenshot" || payload.reason !== "result_unconfirmed" || payload.to !== "notify_pending") return null;
 
+  // 旧事件没存自己的错误文字。只允许当前稿的最新一次待核对事件使用行上的原因。
+  const legacyMessage = payload.message == null && resultUnconfirmed(row) &&
+    latestUnconfirmedEvent(conn, row.publish_id)?.id === eventId ? row.error_message : null;
+  return localEvidenceFile(row.account_id, unconfirmedScreenshot(payload, payload.message ?? legacyMessage), /\.png$/);
+}
+
+function localEvidenceFile(accountId, file, filename) {
+  if (typeof file !== "string" || !isAbsolute(file) || !filename.test(basename(file))) return null;
   const { state } = paths();
   const evidenceRoot = resolve(state, "evidence");
-  const accountDir = join(evidenceRoot, row.account_id);
+  const accountDir = join(evidenceRoot, accountId);
   if (dirname(accountDir) !== evidenceRoot || dirname(resolve(file)) !== accountDir) return null;
   try {
     const actual = realpathSync(file);
-    const expected = join(realpathSync(state), "evidence", row.account_id, basename(file));
+    const expected = join(realpathSync(state), "evidence", accountId, basename(file));
     return actual === expected && statSync(actual).isFile() ? actual : null;
   } catch {
     return null;
