@@ -141,13 +141,15 @@ test("ACC-cover-01 视频号使用版本封面，分比例指定时优先，文�
   assert.equal(missing.drafts.length, 1);
 });
 
-test("ACC-shipinhao-02 上传完成按工厂的判定等：处理中（上传中/生成中/百分比）不算完；超时给 20 分钟", async () => {
+test("ACC-shipinhao-02 上传完成按工厂的判定等：处理中（上传中/生成中/百分比）不算完；独立调用上限 20 分钟", async () => {
   assert.equal(UPLOAD_TIMEOUT_MS, 20 * 60e3);
   const stuck = new ChannelsMock({ stuckProcessing: true });
   await assert.rejects(run(stuck, plan(), { uploadTimeoutMs: 80 }), (e) => /视频上传完成/.test(e.message));
   assert.ok(!stuck.log.includes("click:保存草稿"), "没处理完不往下走");
   const slow = new ChannelsMock({ processingPolls: 5 });
-  await run(slow);
+  const progress = [];
+  await run(slow, plan(), { onUploadProgress: (value) => progress.push(value) });
+  assert.deepEqual(progress, [45], "从 shadow DOM 读取上传百分比并去重");
   assert.equal(slow.drafts.length, 1, "处理完才填表、保存");
 });
 

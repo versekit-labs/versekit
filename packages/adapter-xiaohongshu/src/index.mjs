@@ -15,7 +15,7 @@ import { basename, resolve } from "node:path";
 import { emit, newId, open } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
-import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
+import { resolvePublishAsset, resolvePublishCopy, copyRowFields, waitForVideoUpload } from "../../core/src/publish-flow.mjs";
 import { assetSetOf } from "../../core/src/asset-kind.mjs";
 import { planImageNote, publishImageNote, noteIdFromPublishResponse } from "./image-note.mjs";
 
@@ -436,7 +436,8 @@ async function openPublishForm(tab) {
   if (where === "login") throw new AdapterError("auth", LOGIN_DETAIL);
 }
 
-async function uploadVideo(tab, file, step) {
+async function uploadVideo(tab, file, step, { signal, onUploadProgress }) {
+  signal?.throwIfAborted();
   // 页面可能停在「上传图文」；这条是视频，必须先点回「上传视频」再传文件。
   step("切换到上传视频");
   if (!(await tab.eval(`!!document.querySelector('input.upload-input[accept*=mp4], input[type=file][accept*=mp4]')`))) {
@@ -444,18 +445,24 @@ async function uploadVideo(tab, file, step) {
     await tab.waitFor(`!!document.querySelector('input.upload-input, input[type=file][accept*=mp4]')`, [], { timeout: 30e3, what: "视频上传控件" });
   }
 
+  signal?.throwIfAborted();
   step("上传视频文件");
   await tab.upload(`document.querySelector('input.upload-input, input[type=file][accept*=mp4]')`, [file]);
   step("等待视频上传完成");
-  await tab.waitFor(
-    `(() => !!document.querySelector('input[placeholder*="标题"]') && !/上传中|处理中|正在上传|\\d+%/.test(document.body.innerText))()`,
-    [],
-    { timeout: 20 * 60e3, every: 2000, what: "视频上传完成" },
+  const uploaded = await waitForVideoUpload(tab,
+    `(() => ({
+      login: location.pathname.includes('/login'),
+      ready: !!document.querySelector('input[placeholder*="标题"]'),
+      text: document.body?.innerText,
+    }))()`,
+    { timeoutMs: 20 * 60e3, signal, onUploadProgress },
   );
+  if (uploaded === "login") throw new AdapterError("auth", LOGIN_DETAIL);
   await sleep(1000);
+  signal?.throwIfAborted();
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, tab: injectedTab = null } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -565,7 +572,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       };
     }
 
-    await uploadVideo(tab, set.files[0], step);
+    await uploadVideo(tab, set.files[0], step, { signal, onUploadProgress });
 
     if (cover) {
       step("设置封面");
@@ -592,7 +599,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
           if (!dismissed) {
             signal?.throwIfAborted();
             await openPublishForm(tab);
-            await uploadVideo(tab, set.files[0], step);
+            await uploadVideo(tab, set.files[0], step, { signal, onUploadProgress });
           }
         }
       }

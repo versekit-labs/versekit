@@ -22,7 +22,7 @@ const { publishBlockers } = await import("../src/store.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { applyTerminalFailure, sweepStuckPublishes, getPublishRow } = await import("../src/publish-flow.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
-const { publishTimeoutMs, DEFAULT_PUBLISH_TIMEOUT_MS } = await import("../src/config.mjs");
+const { publishTimeoutMs, publishMaxMs, DEFAULT_PUBLISH_TIMEOUT_MS, writeConfig, readConfig } = await import("../src/config.mjs");
 
 const db = () => core.open();
 let n = 0;
@@ -164,7 +164,77 @@ test("视频照常：适配器按时返回时发布成功，不受超时逻辑�
   assert.equal(row.external_id, "note1");
 });
 
-test("默认 5 分钟总时限，可用环境变量配置", () => {
+const minute = 60e3;
+
+async function startTimedUpload(t) {
+  const { publishId } = seed();
+  const [stub] = adapterThatNeverReturns();
+  const completion = Promise.withResolvers();
+  let input;
+  stub.adapter.publish = (args) => {
+    input = args;
+    input.onStep("上传视频文件");
+    return completion.promise;
+  };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = buildHandlers([stub]).publish({ target_id: publishId });
+  await Promise.resolve();
+  return { result, input, completion, row: () => getPublishRow(publishId), tick: (minutes) => t.mock.timers.tick(minutes * minute) };
+}
+
+test("ACC-pubtimeout-01 每两分钟报告进展，上传 12 分钟后正常发布", async (t) => {
+  const { result, input, completion, row, tick } = await startTimedUpload(t);
+  tick(4);
+  input.onStep("等待视频上传完成");
+  for (let elapsed = 6; elapsed <= 12; elapsed += 2) {
+    tick(2);
+    input.onUploadProgress(elapsed * 8);
+    assert.equal(input.signal.aborted, false);
+  }
+  completion.resolve({ id: "note1", url: "https://example.test/note1", visibility: "public", state: "published" });
+  assert.equal((await result).state, "published");
+  tick(60);
+  assert.equal(row().external_id, "note1");
+  assert.equal(input.signal.aborted, false, "发布返回后两个定时器都要清理");
+});
+
+test("ACC-pubtimeout-01 最后一次进展后停 6 分钟，失败原因保留步骤", async (t) => {
+  const { result, input, row, tick } = await startTimedUpload(t);
+  input.onStep("等待视频上传完成");
+  tick(2);
+  input.onUploadProgress(10);
+  const failed = assert.rejects(result, { code: "timeout", message: /5 分钟没有结果（停在「等待视频上传完成」）/ });
+  tick(4);
+  assert.equal(input.signal.aborted, false, "总用时已超过 5 分钟，但距上次进展还不到 5 分钟");
+  tick(2);
+  await failed;
+  assert.equal(input.signal.aborted, true);
+  assert.equal(row().state, "failed");
+  assert.equal(row().error_code, "timeout");
+});
+
+test("ACC-pubtimeout-01 一直报告进展，仍在 60 分钟绝对上限中止", async (t) => {
+  const { result, input, completion, row, tick } = await startTimedUpload(t);
+  input.onStep("等待视频上传完成");
+  for (let elapsed = 2; elapsed < 60; elapsed += 2) {
+    tick(2);
+    input.onUploadProgress(elapsed);
+    assert.equal(input.signal.aborted, false);
+  }
+  const failed = assert.rejects(result, { code: "timeout", message: /60 分钟的绝对上限（停在「等待视频上传完成」）/ });
+  tick(2);
+  await failed;
+  tick(1);
+  input.onUploadProgress(61);
+  completion.resolve({ id: "late", url: "https://example.test/late", visibility: "public", state: "published" });
+  await Promise.resolve();
+  assert.equal(input.signal.aborted, true);
+  assert.equal(row().state, "failed");
+  assert.equal(row().error_code, "timeout");
+  assert.equal(row().external_id, null);
+});
+
+test("默认 5 分钟空闲时限，可用环境变量配置", () => {
   assert.equal(DEFAULT_PUBLISH_TIMEOUT_MS, 5 * 60e3);
   const previous = process.env.HIFABU_PUBLISH_TIMEOUT_MS;
   try {
@@ -177,6 +247,25 @@ test("默认 5 分钟总时限，可用环境变量配置", () => {
   } finally {
     if (previous === undefined) delete process.env.HIFABU_PUBLISH_TIMEOUT_MS;
     else process.env.HIFABU_PUBLISH_TIMEOUT_MS = previous;
+  }
+});
+
+test("绝对上限默认 60 分钟，环境变量优先于 config.json，配错时回到默认值", () => {
+  const previous = process.env.HIFABU_PUBLISH_MAX_MS;
+  const config = readConfig();
+  try {
+    delete process.env.HIFABU_PUBLISH_MAX_MS;
+    assert.equal(publishMaxMs(), 60 * minute);
+    writeConfig({ ...config, publish: { max_ms: 30 * minute } });
+    assert.equal(publishMaxMs(), 30 * minute);
+    process.env.HIFABU_PUBLISH_MAX_MS = String(40 * minute);
+    assert.equal(publishMaxMs(), 40 * minute);
+    process.env.HIFABU_PUBLISH_MAX_MS = "0";
+    assert.equal(publishMaxMs(), 60 * minute);
+  } finally {
+    writeConfig(config);
+    if (previous === undefined) delete process.env.HIFABU_PUBLISH_MAX_MS;
+    else process.env.HIFABU_PUBLISH_MAX_MS = previous;
   }
 });
 

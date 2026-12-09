@@ -12,7 +12,7 @@ import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
 import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
-import { publishTimeoutMs as configuredPublishTimeoutMs } from "./config.mjs";
+import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
@@ -261,10 +261,13 @@ function recordNotes(publishId, platform, notes) {
 /** 队列可以拿去调适配器的平台稿状态（白名单）。running 是租约过期后重领的情形。 */
 export const RUNNABLE_PUBLISH_STATES = ["queued", "auto_running", "draft_running"];
 
-export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = configuredPublishTimeoutMs() } = {}) {
+export function buildHandlers(adapters, {
+  log = () => {}, publishTimeoutMs = configuredPublishTimeoutMs(), publishMaxMs = configuredPublishMaxMs(),
+} = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const handlers = {};
   const timeoutMs = Number.isFinite(Number(publishTimeoutMs)) && Number(publishTimeoutMs) > 0 ? Number(publishTimeoutMs) : configuredPublishTimeoutMs();
+  const maxMs = Number.isFinite(Number(publishMaxMs)) && Number(publishMaxMs) > 0 ? Number(publishMaxMs) : configuredPublishMaxMs();
   const recordedPublishError = (adapter, publishId) => {
     try {
       return adapter.adapter.publishClickError?.(publishId);
@@ -378,43 +381,47 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
       if (row.state === "queued") transitionPublish(publishId, running);
 
-      // 发布总时限（ACC-publish-05）：适配器可能永远不返回（页面停在「上传视频」，文件根本
-      // 没上传）。这里给整次发布一个硬截止时间：到点先中止适配器（它据此关掉浏览器），再把
-      // error_code=timeout 落到 failed——任何发布都不允许无限停在 auto_running。
-      const progress = { step: null };
+      // ACC-pubtimeout-01：进展只续空闲时限。绝对上限仍约束整次发布。
       const controller = new AbortController();
-      let timer = null;
+      let step;
+      let idleTimer;
+      let finished = false;
+      const deadline = Promise.withResolvers();
+      const expire = (absolute) => {
+        if (finished) return;
+        finished = true;
+        const seconds = Math.max(1, Math.round((absolute ? maxMs : timeoutMs) / 1000));
+        const span = seconds >= 90 ? `${Math.round(seconds / 60)} 分钟` : `${seconds} 秒`;
+        const where = step ? `停在「${step}」` : "还没进入具体步骤";
+        const recorded = recordedPublishError(adapter, publishId);
+        const reason = absolute ? `发布达到 ${span}的绝对上限` : `发布超过 ${span}没有结果`;
+        deadline.reject(recorded ?? new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`));
+        controller.abort();
+      };
+      const reportProgress = () => {
+        if (finished) return;
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => expire(false), timeoutMs);
+      };
+      // 保持定时器引用，确保适配器无响应时仍能把发布落到终态。
+      const maxTimer = setTimeout(() => expire(true), maxMs);
+      reportProgress();
       let input;
       const runAdapter = Promise.resolve().then(() => {
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
-          // 适配器边跑边报「现在停在哪一步」，超时文案才能说人话，而不是一句「出错了」。
-          onStep: (step) => {
-            if (step) progress.step = String(step).slice(0, 80);
+          onStep: (label) => {
+            if (!label || finished) return;
+            step = String(label).slice(0, 80);
+            reportProgress();
           },
+          onUploadProgress: reportProgress,
         }, undefined, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
-      const deadline = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          const seconds = Math.max(1, Math.round(timeoutMs / 1000));
-          const span = seconds >= 90 ? `${Math.round(seconds / 60)} 分钟` : `${seconds} 秒`;
-          const where = progress.step ? `停在「${progress.step}」` : "还没进入具体步骤";
-          const recorded = recordedPublishError(adapter, publishId);
-          try {
-            controller.abort();
-          } catch {
-            /* 适配器没监听 signal：至少发布行会落到 failed，不会无声卡住 */
-          }
-          reject(recorded ?? new AdapterError("timeout", `发布超过 ${span}没有结果（${where}）：已中止并关闭浏览器，可以重试`));
-        }, timeoutMs);
-        // 不 unref：这个定时器就是「发布总时限」本身，唯一的 goroutine 如果只剩它，进程也该
-        // 等到它触发后再退，而不是让发布悄悄消失。finally 里一定会 clearTimeout。
-      });
-
       try {
-        const result = await Promise.race([runAdapter, deadline]);
+        const result = await Promise.race([runAdapter, deadline.promise]);
         if (result?.dryRun) return result;
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
         const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
@@ -471,7 +478,9 @@ export function buildHandlers(adapters, { log = () => {}, publishTimeoutMs = con
         log(`[publish] ${adapter.platform} ${publishId} 失败（${disposition.code}），不再重试`);
         return { state: getPublishRow(publishId)?.state, error: disposition.code };
       } finally {
-        clearTimeout(timer);
+        finished = true;
+        clearTimeout(idleTimer);
+        clearTimeout(maxTimer);
         // 超时后适配器可能还在收尾；它的 rejection 不能在别处冒成 unhandled。
         runAdapter.catch(() => {});
       }

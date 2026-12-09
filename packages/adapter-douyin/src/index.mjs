@@ -17,6 +17,7 @@ import { writeFileSync } from "node:fs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { getAccount, getPublish } from "../../core/src/store.mjs";
+import { uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import * as realDriver from "../../driver-browser/src/index.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import * as page from "./page.mjs";
@@ -38,7 +39,7 @@ const LOGIN_DETAIL = "抖音登录过期：到系统页点「在发布机上打�
 
 const CHECK_WORKS = "请到抖音「内容管理 → 作品」核对这条是否已发出";
 
-/** 超时按真实耗时给（adapter-contract 规则 9）：视频上传 20 分钟、进发布页 3 分钟、发布判定 3 分钟。 */
+/** 独立调用的视频上传上限 20 分钟，进发布页和发布判定各 3 分钟。 */
 export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, publish: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3 });
 /** 话题输入后等建议列表稳定再打空格（规则 8）；动画级过渡等待（driver-api §4 允许）。 */
 export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000 });
@@ -274,9 +275,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     }
   }
 
-  async function waitUploadDone(ctx, signal) {
+  async function waitUploadDone(ctx, signal, onUploadProgress) {
     const { tab } = ctx;
-    const end = now() + TIMEOUTS.upload;
+    const end = signal && onUploadProgress ? Infinity : now() + TIMEOUTS.upload;
+    const report = uploadProgressReporter(onUploadProgress, now);
     for (;;) {
       checkAbort(signal);
       const state = await tab.eval(page.uploadState, page.T.reupload, page.T.uploadFailed).catch(() => "");
@@ -287,6 +289,11 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         throw new AdapterError("flaky_ui", "抖音页面提示视频上传失败");
       }
       await guard(ctx, "视频上传中");
+      if (onUploadProgress) {
+        const text = await tab.eval(page.uploadProgressText).catch(() => "");
+        checkAbort(signal);
+        report(text ? uploadPercent(text) : undefined);
+      }
       if (now() > end) throw new AdapterError("flaky_ui", "20 分钟内没有等到抖音视频上传完成");
       await sleep(SETTLE.pollMs); // 轮询间隔，不是同步手段：同步靠上面的 uploadState
     }
@@ -429,7 +436,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   }
 
   // 彩排和真发共用发布前的填表及回读步骤，彩排在实际点击发布前返回截图。
-  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, publishId, dryRun }) {
+  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun }) {
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
@@ -450,7 +457,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       throw await withDescriptionEvidence(ctx, err);
     }
     step("等视频上传完成");
-    await waitUploadDone(ctx, signal);
+    await waitUploadDone(ctx, signal, onUploadProgress);
     if (cover) {
       step("设置封面");
       try {
@@ -468,7 +475,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
             checkAbort(signal);
             await guard(ctx, "取消封面编辑");
             // 重开表单，用默认封面走完一次。
-            const retry = await run({ tab, accountId, plan, asset, cover: null, notes, signal, onStep, publishId, dryRun });
+            const retry = await run({ tab, accountId, plan, asset, cover: null, notes, signal, onStep, onUploadProgress, publishId, dryRun });
             return dryRun ? { ...retry, steps: [...steps, ...retry.steps] } : retry;
           }
         }
@@ -487,7 +494,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
   // ---------------------------------------------------------------- 发布
 
-  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null } = {}) {
+  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress } = {}) {
     let tab = null;
     let accountId = null;
     const closeOnAbort = () => void tab?.close().catch(() => {});
@@ -528,7 +535,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
         if (!page.isLocalBase(base) || !accountId) return plain;
         tab = await open({ accountId });
         signal?.addEventListener("abort", closeOnAbort, { once: true });
-        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, dryRun });
+        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, dryRun });
         return { ...plain, rehearsed: true, steps: out.steps, ...(notes.length ? { notes } : {}), ...(out.evidence ? { evidence: out.evidence } : {}) };
       }
 
@@ -536,7 +543,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
 
       tab = await open({ accountId });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
-      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, publishId, dryRun });
+      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
 
       return {

@@ -10,13 +10,14 @@
 import { execFile } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { open } from "../../core/src/index.mjs";
 import { getAccount } from "../../core/src/store.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary } from "../../core/src/components.mjs";
-import { resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
+import { resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { openAccount } from "../../driver-browser/src/index.mjs";
 import { login, loginStatus, clearCredentials } from "./login.mjs";
@@ -28,11 +29,15 @@ const RELATION_STATS = "https://api.bilibili.com/x/relation/stat";
 /** 平台怪癖写在这里，不进业务逻辑：延时发布必须 ≥4 小时，否则立即发。 */
 const MIN_SCHEDULE_MS = 4.2 * 3600e3;
 
-function biliup(args, { timeout = 3600e3 } = {}) {
+function biliup(args, { signal, onUploadProgress, onUploaded } = {}) {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const binary = componentBinary("biliup");
     if (!binary) return reject(new AdapterError("component_missing"));
-    execFile(binary, args, { timeout, maxBuffer: 64 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
+    const timeout = signal && onUploadProgress ? 0 : 3600e3;
+    let heartbeat;
+    const child = execFile(binary, args, { signal, timeout, maxBuffer: 64 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
+      clearInterval(heartbeat);
       if (err?.code === "ENOENT") return reject(new AdapterError("component_missing", null, { cause: err }));
       if (err) {
         err.stdout = stdout;
@@ -42,6 +47,31 @@ function biliup(args, { timeout = 3600e3 } = {}) {
       }
       resolve(stdout);
     });
+    if (!onUploadProgress) return;
+
+    const report = uploadProgressReporter(onUploadProgress);
+    // biliup-rs 的进度条在非终端输出时通常不可见。只在 upload 子进程运行时按分钟报告。
+    report(null);
+    heartbeat = setInterval(() => {
+      if (!signal?.aborted) report(null);
+    }, 60e3);
+    let uploaded = false;
+    for (const stream of [child.stdout, child.stderr]) {
+      createInterface({ input: stream }).on("line", (line) => {
+        if (signal?.aborted || uploaded) return;
+        if (line.includes("Upload completed:")) {
+          uploaded = true;
+          clearInterval(heartbeat);
+          onUploaded?.();
+          return;
+        }
+        const percent = uploadPercent(line);
+        if (percent !== null) {
+          clearInterval(heartbeat);
+          report(percent);
+        }
+      });
+    }
   });
 }
 
@@ -82,7 +112,7 @@ function cookiesOf(credentialRef) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress }) {
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const { row, meta, overrides } = load(publishId, copy);
   const title = String(copy.title).slice(0, 80);
@@ -113,8 +143,15 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   try {
     cookiesOf(row.credential_ref); // 先判登录态，避免传给 biliup 一个坏文件
-    await biliup(["-u", row.credential_ref, "renew"]).catch(() => {});
-    const upload = (options) => biliup(["-u", row.credential_ref, ...args, ...options]);
+    onStep?.("续期 B 站登录");
+    await biliup(["-u", row.credential_ref, "renew"], { signal }).catch(() => {});
+    const upload = (options) => {
+      signal?.throwIfAborted();
+      onStep?.("等待视频上传完成");
+      return biliup(["-u", row.credential_ref, ...args, ...options], {
+        signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
+      });
+    };
     let out;
     try {
       out = await upload(coverArgs);
@@ -128,7 +165,9 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     let bvid = out.match(/BV[0-9A-Za-z]{10}/)?.[0];
     if (!bvid) {
       // 投稿成功但输出里没 BV 号：去稿件列表按标题找一次（工厂同款兜底）
-      const list = await biliup(["-u", row.credential_ref, "list"]).catch(() => "");
+      signal?.throwIfAborted();
+      onStep?.("到 B 站稿件列表核对");
+      const list = await biliup(["-u", row.credential_ref, "list"], { signal }).catch(() => "");
       bvid = list.split("\n").find((l) => l.includes(title))?.match(/BV[0-9A-Za-z]{10}/)?.[0];
     }
     if (!bvid) throw new AdapterError("unknown", `biliup 投稿完成但没有拿到 BV 号，请在创作中心核对：\n${out.slice(-800)}`);
