@@ -223,6 +223,7 @@ test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展�
   const nodeSums = [];
   const larkSums = [];
   const biliupAssets = [];
+  const larkAssets = [];
   for (const [p, biliup, lark] of [
     ["darwin-arm64", "aarch64-macos", "darwin-arm64"],
     ["darwin-x64", "x86_64-macos", "darwin-amd64"],
@@ -236,22 +237,29 @@ test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展�
     put(join(second, biliupName), readFileSync(join(primary, biliupName)));
     nodeSums.push(`${sha(readFileSync(join(primary, node)))}  ${node}`);
     larkSums.push(`${sha(readFileSync(join(primary, larkName)))} *${larkName}`);
+    larkAssets.push({ name: larkName, browser_download_url: "https://github.com/larksuite/cli/releases/download/v1.0.97/" + larkName });
     biliupAssets.push({
       name: biliupName, digest: "sha256:" + sha(readFileSync(join(primary, biliupName))),
       browser_download_url: "https://github.com/biliup/biliup-rs/releases/download/v0.2.4/" + biliupName,
     });
   }
+  const windowsNode = "node-v26.13.1-win32-x64.zip";
+  put(join(primary, windowsNode), "payload-windows-node");
+  nodeSums.push(`${sha(readFileSync(join(primary, windowsNode)))}  ${windowsNode}`);
   put(join(primary, "SHASUMS256.txt"), nodeSums.join("\n") + "\n");
   put(join(primary, "checksums.txt"), larkSums.join("\n") + "\n");
   put(join(primary, "biliup-release.json"), JSON.stringify({ tag_name: "v0.2.4", assets: biliupAssets }));
+  put(join(primary, "lark-cli-release.json"), JSON.stringify({ tag_name: "v1.0.97", assets: larkAssets }));
   put(join(primary, "biliup-rs-v0.2.4-LICENSE.txt"), "MIT License\nCopyright (c) 2022 ForgQi\n");
+  const windowsInstaller = join(root, "installer.ps1");
+  put(windowsInstaller, "Write-Output 'installer fixture'\r\n");
   put(changelog, "# Hifabu 0.3.0\n\n- 首个锁定发版\n");
   put(join(fakeBin, "curl"), `#!${process.execPath}
 const { copyFileSync } = require("node:fs");
 const { basename, join } = require("node:path");
 const args = process.argv.slice(2);
 const url = args.at(-1);
-const name = url.includes("api.github.com") ? "biliup-release.json" :
+const name = url.includes("api.github.com") ? (url.includes("/larksuite/") ? "lark-cli-release.json" : "biliup-release.json") :
   url.endsWith("/LICENSE") ? "biliup-rs-v0.2.4-LICENSE.txt" : basename(url);
 copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--output") + 1]);
 `, 0o755);
@@ -262,7 +270,7 @@ copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--
   });
   const inputs = [
     "--deps-dir", primary, "--biliup-second-dir", second,
-    "--installer-template", INSTALL_TEMPLATE, "--changelog", changelog,
+    "--installer-template", INSTALL_TEMPLATE, "--windows-installer", windowsInstaller, "--changelog", changelog,
   ];
 
   const dry = invoke(["--dry-run", "--output-dir", out, ...inputs]);
@@ -278,6 +286,7 @@ copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--
   assert.ok(!existsSync(join(publishDir, "index.html")));
   assert.equal(invoke(["--publish-dir", publishDir, "--activate", ...inputs]).status, 0);
   assert.equal(readFileSync(join(publishDir, "index.html"), "utf8"), previewHtml);
+  assert.match(readFileSync(join(publishDir, "versions/index.html"), "utf8"), /0\.3\.0\/install\.ps1/);
 
   for (const [version, releasedAt] of [
     ["0.2.7", "2026-11-29"], ["0.2.8", "2026-11-30"], ["0.2.9", "2026-11-30"],
@@ -300,6 +309,7 @@ copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--
   assert.match(fallbackHtml, /curl -fsSL https:\/\/hifabu\.com\/download\/0\.2\.8\/install\.sh \| bash/);
   assert.ok(fallbackHtml.includes(sha(readFileSync(join(publishDir, "0.2.8/install.sh")))));
   assert.doesNotMatch(fallbackHtml, /(?:0\.2\.9|0\.3\.[01])\/install\.sh/);
+  assert.doesNotMatch(readFileSync(join(publishDir, "versions/index.html"), "utf8"), /install\.ps1/);
   assert.deepEqual(readFileSync(latestPath), initialPointer);
 
   const nextFallbackHtml = withdraw("0.2.8");

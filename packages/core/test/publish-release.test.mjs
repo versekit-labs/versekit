@@ -17,6 +17,9 @@ const version = "0.3.0";
 const tag = "app-v" + version;
 const nodeFile = "node-v26.13.1-darwin-arm64.tar.gz";
 const biliupFile = "biliupR-v0.2.4-aarch64-macos.tar.xz";
+const windowsNode = "node-v26.13.1-win32-x64.zip";
+const windowsBiliup = "biliupR-v0.2.4-x86_64-windows.zip";
+const windowsLark = "lark-cli-1.0.97-windows-amd64.zip";
 const archiveFile = `hifabu-app-${version}.tar.gz`;
 const builtinAppPath = "packages/adapter-youtube/src/builtin-app.json";
 
@@ -25,7 +28,7 @@ function put(path, data, mode) {
   writeFileSync(path, data, { mode });
 }
 
-function fixture(t, { full = false, tagged = true } = {}) {
+function fixture(t, { full = false, tagged = true, missingWindows = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "hifabu-release-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
@@ -33,6 +36,7 @@ function fixture(t, { full = false, tagged = true } = {}) {
   const second = join(root, "second");
   const publishDir = join(root, "published");
   const template = join(root, "template.sh");
+  const windowsInstaller = join(root, "installer.ps1");
   const changelog = join(root, "notes.md");
   const fakeBin = join(root, "fake-bin");
   const calls = join(root, "curl-calls");
@@ -72,19 +76,25 @@ function fixture(t, { full = false, tagged = true } = {}) {
   const nodeChecksums = [];
   const larkChecksums = [];
   const biliupAssets = [];
+  const larkAssets = [];
   for (const [platform, biliup, lark] of [
     ["darwin-arm64", "aarch64-macos", "darwin-arm64"],
     ["darwin-x64", "x86_64-macos", "darwin-amd64"],
     ["linux-arm64", "aarch64-linux", "linux-arm64"],
     ["linux-x64", "x86_64-linux", "linux-amd64"],
+    ["win32-x64", "x86_64-windows", "windows-amd64"],
   ]) {
-    const node = `node-v26.13.1-${platform}.tar.gz`;
-    const larkName = `lark-cli-1.0.97-${lark}.tar.gz`;
-    const biliupName = `biliupR-v0.2.4-${biliup}.tar.xz`;
-    for (const name of [node, larkName, biliupName]) put(join(primary, name), `test data ${name}\n`);
-    put(join(second, biliupName), readFileSync(join(primary, biliupName)));
+    const isWindows = platform === "win32-x64";
+    const node = isWindows ? windowsNode : `node-v26.13.1-${platform}.tar.gz`;
+    put(join(primary, node), `test data ${node}\n`);
     nodeChecksums.push(`${sha(join(primary, node))}  ${node}`);
+    if (isWindows && missingWindows) continue;
+    const larkName = isWindows ? windowsLark : `lark-cli-1.0.97-${lark}.tar.gz`;
+    const biliupName = isWindows ? windowsBiliup : `biliupR-v0.2.4-${biliup}.tar.xz`;
+    for (const name of [larkName, biliupName]) put(join(primary, name), `test data ${name}\n`);
+    put(join(second, biliupName), readFileSync(join(primary, biliupName)));
     larkChecksums.push(`${sha(join(primary, larkName))} *${larkName}`);
+    larkAssets.push({ name: larkName, browser_download_url: "https://github.com/larksuite/cli/releases/download/v1.0.97/" + larkName });
     biliupAssets.push({
       name: biliupName, digest: "sha256:" + sha(join(primary, biliupName)),
       browser_download_url: "https://github.com/biliup/biliup-rs/releases/download/v0.2.4/" + biliupName,
@@ -93,8 +103,10 @@ function fixture(t, { full = false, tagged = true } = {}) {
   put(join(primary, "SHASUMS256.txt"), nodeChecksums.join("\n") + "\n");
   put(join(primary, "checksums.txt"), larkChecksums.join("\n") + "\n");
   put(join(primary, "biliup-release.json"), JSON.stringify({ tag_name: "v0.2.4", assets: biliupAssets }));
+  put(join(primary, "lark-cli-release.json"), JSON.stringify({ tag_name: "v1.0.97", assets: larkAssets }));
   put(join(primary, "biliup-rs-v0.2.4-LICENSE.txt"), "MIT License\nCopyright (c) 2022 ForgQi\n");
   put(template, "#!/usr/bin/env bash\nHIFABU_RELEASE_MANIFEST=@HIFABU_RELEASE_MANIFEST@\nprintf '%s\\n' \"$HIFABU_RELEASE_MANIFEST\"\n");
+  put(windowsInstaller, "Write-Output 'installer fixture'\r\n");
   put(changelog, "# Test release\n\nQuoted 'notes', `$HOME`, and $() are literal.\n");
 
   put(join(fakeBin, "curl"), `#!${process.execPath}
@@ -104,7 +116,7 @@ const args = process.argv.slice(2);
 const url = args.at(-1);
 appendFileSync(process.env.RELEASE_CURL_CALLS, url + "\\n");
 if (process.env.RELEASE_CURL_FAIL && url.includes(process.env.RELEASE_CURL_FAIL)) process.exit(22);
-const name = url.includes("api.github.com") ? "biliup-release.json" :
+const name = url.includes("api.github.com") ? (url.includes("/larksuite/") ? "lark-cli-release.json" : "biliup-release.json") :
   url.endsWith("/LICENSE") ? "biliup-rs-v0.2.4-LICENSE.txt" : basename(url);
 copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--output") + 1]);
 `, 0o755);
@@ -144,8 +156,11 @@ if (process.env.RELEASE_CORRUPT_UPLOAD) writeFileSync(join(destination, "0.3.0/C
       ...extraEnv,
     },
   });
-  const inputs = ["--deps-dir", primary, "--biliup-second-dir", second, "--installer-template", template, "--changelog", changelog];
-  return { root, repo, primary, second, publishDir, template, changelog, calls, transport, git, invoke, inputs };
+  const inputs = [
+    "--deps-dir", primary, "--biliup-second-dir", second, "--installer-template", template,
+    "--windows-installer", windowsInstaller, "--changelog", changelog,
+  ];
+  return { root, repo, primary, second, publishDir, template, windowsInstaller, changelog, calls, transport, git, invoke, inputs };
 }
 
 function success(result) {
@@ -219,6 +234,54 @@ test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI�
   const install = join(first, version, "install.sh");
   assert.match(plan, new RegExp(sha(install)));
   assert.deepEqual(JSON.parse(execFileSync("bash", [install], { encoding: "utf8" })), manifest);
+
+  for (const [dep, name] of [[manifest.node, windowsNode], [manifest.components.biliup, windowsBiliup],
+    [manifest.components["lark-cli"], windowsLark]]) {
+    const record = dep.files["win32-x64"];
+    assert.equal(record.sha256, sha(join(f.primary, name)));
+    assert.ok(record.url.endsWith("/deps/" + name));
+    assert.ok(record.upstream.endsWith("/" + name));
+    assert.ok(plan.includes(`${record.sha256}  deps/${name}`));
+    assert.deepEqual(readFileSync(join(first, "deps", name)), readFileSync(join(f.primary, name)));
+  }
+  const ps1 = join(first, version, "install.ps1");
+  assert.deepEqual(readFileSync(ps1), readFileSync(f.windowsInstaller));
+  assert.ok(plan.includes(`${sha(ps1)}  ${version}/install.ps1`));
+  assert.ok(readFileSync(join(first, version, "SHA256SUMS"), "utf8").includes(`${sha(ps1)}  install.ps1\n`));
+  assert.match(readFileSync(join(first, "versions/index.html"), "utf8"), /href="\.\.\/0\.3\.0\/install\.ps1"/);
+});
+
+test("ACC-win-03 上游无 Windows 组件时，下载和正式发布成功并注明缺失", (t) => {
+  const f = fixture(t, { missingWindows: true });
+  const primary = join(f.root, "download-a");
+  const second = join(f.root, "download-b");
+  success(f.invoke(["--fetch-deps", primary]));
+  success(f.invoke(["--fetch-biliup", second]));
+  assert.ok(existsSync(join(primary, windowsNode)));
+  assert.doesNotMatch(readFileSync(f.calls, "utf8"), /(?:x86_64-windows|windows-amd64)\.zip/);
+  const inputs = f.inputs.map((arg) => arg === f.primary ? primary : arg === f.second ? second : arg);
+  const result = f.invoke(["--publish-dir", f.publishDir, ...inputs]);
+  const plan = success(result);
+  const manifest = json(join(f.publishDir, version, "manifest.json"));
+  for (const [name, file] of [["biliup", windowsBiliup], ["lark-cli", windowsLark]]) {
+    assert.deepEqual(manifest.components[name].missing, { "win32-x64": "upstream-unavailable" });
+    assert.ok(!Object.hasOwn(manifest.components[name].files, "win32-x64"));
+    assert.ok(!existsSync(join(f.publishDir, "deps", file)));
+    assert.ok(!plan.includes(file));
+    assert.match(result.stderr, new RegExp(`${name} .*未发布 Windows x64 包`));
+  }
+});
+
+test("ACC-win-03 上游列出 Windows 包时，缺少下载文件或上游 SHA-256 都报错", (t) => {
+  const f = fixture(t);
+  const file = join(f.primary, windowsLark);
+  const payload = readFileSync(file);
+  rmSync(file);
+  assert.match(f.invoke(["--dry-run", ...f.inputs]).stderr, /release_input.*windows-amd64\.zip/);
+  put(file, payload);
+  const checksums = join(f.primary, "checksums.txt");
+  put(checksums, readFileSync(checksums, "utf8").split("\n").filter((line) => !line.endsWith(windowsLark)).join("\n"));
+  assert.match(f.invoke(["--dry-run", ...f.inputs]).stderr, /release_checksum.*windows-amd64\.zip/);
 });
 
 test("ACC-release-01 拒绝无对应 tag、HEAD 已移动，以及未提交的文件", { skip: posixOnly }, (t) => {
@@ -291,7 +354,7 @@ test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板",
 
 test("ACC-release-01 缺发版说明、缺安装模板或占位符不正确时退出", { skip: posixOnly }, (t) => {
   const f = fixture(t);
-  for (const flag of ["--changelog", "--installer-template"]) {
+  for (const flag of ["--changelog", "--installer-template", "--windows-installer"]) {
     const inputs = f.inputs.filter((_, i) => i !== f.inputs.indexOf(flag) && i !== f.inputs.indexOf(flag) + 1);
     assert.match(f.invoke(["--dry-run", ...inputs]).stderr, new RegExp(flag));
   }
@@ -308,6 +371,9 @@ test("ACC-release-01 Node 与 lark-cli 官方校验、biliup 官方 digest 与�
     [f.primary, "lark-cli-1.0.97-linux-arm64.tar.gz", /release_checksum.*lark-cli/],
     [f.primary, biliupFile, /release_checksum.*上游 SHA-256 不匹配.*biliupR/],
     [f.second, biliupFile, /release_checksum.*两个网络的下载内容不同/],
+    [f.primary, windowsNode, /release_checksum.*win32-x64\.zip/],
+    [f.primary, windowsLark, /release_checksum.*windows-amd64\.zip/],
+    [f.second, windowsBiliup, /release_checksum.*两个网络的下载内容不同.*x86_64-windows\.zip/],
   ]) {
     const path = join(dir, name);
     const original = readFileSync(path);
@@ -342,6 +408,7 @@ test("ACC-release-01 候选先就位，验证后切换 latest，重复发布只�
   assert.deepEqual(readFileSync(latest), initialPointer);
   assert.notEqual(lstatSync(latest).ino, initialInode, "latest must be replaced by rename");
   assert.match(readFileSync(join(f.publishDir, "versions/index.html"), "utf8"), /0\.3\.0\/install\.sh/);
+  assert.match(readFileSync(join(f.publishDir, "versions/index.html"), "utf8"), /0\.3\.0\/install\.ps1/);
   assert.deepEqual(readFileSync(manifest), original);
 
   put(f.changelog, "changed after publication");
