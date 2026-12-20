@@ -146,16 +146,16 @@ test("ACC-acct-iso-03：logoutAccount 关掉浏览器、只删这个账号自己
   mkdirSync(credDir, { recursive: true });
   writeFileSync(join(credDir, "bili.json"), "{}");
   await ta.close();
-  await tb.close();
 
   const r = await d.logoutAccount("acc_lo_a");
   assert.equal(r.removed, true);
-  await sleep(500);
   assert.equal(existsSync(d.accountProfile("acc_lo_a")), false, "A 的 profile 目录已删");
   assert.ok(!alive(pidA), "A 的 Chrome 已关");
-  assert.ok(alive(pidB), "B 的 Chrome 不动");
+  assert.ok(alive(pidB), `B 的 Chrome（PID ${pidB}）不动`);
+  assert.equal(d.chromeUserDataDirOnPort(tb.port), d.accountProfile("acc_lo_b"));
   assert.equal(readFileSync(join(d.accountProfile("acc_lo_b"), "Cookies"), "utf8"), "b-cookie", "B 的 profile 不动");
   assert.equal(existsSync(join(credDir, "bili.json")), true, "凭证文件不动");
   assert.equal((await d.logoutAccount("acc_lo_a")).removed, false, "重复退出不报错");
+  await tb.close();
   await d.closeAllAccounts();
 });

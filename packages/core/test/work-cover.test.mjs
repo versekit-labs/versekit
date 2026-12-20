@@ -16,9 +16,13 @@ const MAKER = join(ROOT, "maker");
 const PUBLISHER = join(ROOT, "publisher");
 const CLOUD = join(ROOT, "cloud");
 process.env.HIFABU_HOME = MAKER;
-const as = (home) => { process.env.HIFABU_HOME = home; };
 
 const core = await import("../src/index.mjs");
+function as(home) {
+  if (process.env.HIFABU_HOME === home) return;
+  core.close();
+  process.env.HIFABU_HOME = home;
+}
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");

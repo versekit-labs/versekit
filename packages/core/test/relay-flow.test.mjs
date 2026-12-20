@@ -18,9 +18,13 @@ const MAKER = join(ROOT, "maker");
 const PUBLISHER = join(ROOT, "publisher");
 const CLOUD = join(ROOT, "cloud");
 process.env.HIFABU_HOME = MAKER;
-const as = (home) => { process.env.HIFABU_HOME = home; };
 
 const core = await import("../src/index.mjs");
+function as(home) {
+  if (process.env.HIFABU_HOME === home) return;
+  core.close();
+  process.env.HIFABU_HOME = home;
+}
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { formatDelivery } = await import("../src/maker-handlers.mjs");
@@ -1651,7 +1655,6 @@ test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", a
   store.addAccount({ platform: "bilibili", handle: "@b-604", groupId: group.id });
   store.addAccount({ platform: "xiaohongshu", handle: "@x-604", groupId: group.id, displayName: "小红书" });
   await publisher["relay.pull"]();
-  const conn = core.open();
   const problems = () => publisher.today({ group: group.id }).problems.map(({ publishId }) => publishId);
   const problemCount = () => publisher.today({ group: "主号组" }).others.find(({ group: other }) => other.id === group.id).problems;
   const cases = [
@@ -1676,7 +1679,7 @@ test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", a
     store.approvePublishes({ publishId: id });
     core.transitionPublish(id, "auto_running");
     if (state !== "auto_running") core.transitionPublish(id, state, { patch: priorError });
-    const run = conn.prepare("SELECT id, state FROM run WHERE kind = 'publish' AND target_id = ?").get(id);
+    const run = core.open().prepare("SELECT id, state FROM run WHERE kind = 'publish' AND target_id = ?").get(id);
     const asset = resolvePublishAsset(id);
     const countBefore = problemCount();
     assert.equal(problems().includes(id), hasProblem, state);
@@ -1699,12 +1702,12 @@ test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", a
     assert.deepEqual(receipt.summary.cuts[0].removed, removed
       ? [{ publishId: id, platform: "xiaohongshu", account: "小红书" }]
       : []);
-    assert.equal(conn.prepare("SELECT state FROM run WHERE id = ?").get(run.id).state, removed ? "canceled" : run.state);
+    assert.equal(core.open().prepare("SELECT state FROM run WHERE id = ?").get(run.id).state, removed ? "canceled" : run.state);
     if (removed) {
       const row = store.getPublish(id);
       assert.equal(row.error_code, priorError.error_code);
       assert.equal(row.error_message, priorError.error_message);
-      const event = conn.prepare(`SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
+      const event = core.open().prepare(`SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
         AND json_extract(payload_json, '$.to') = 'canceled'`).get(id);
       assert.deepEqual(JSON.parse(event.payload_json), { from: state, to: "canceled", reason: "delivery_targets_changed" });
     }
@@ -1807,7 +1810,6 @@ test("ACC-edit-15 / ACC-nolink-01 B 站排队稿错过排期后，网页改正�
   publisher["cut.edit"]({ cutId: cut.id, rev: cut.rev, ...edit(linked) });
   assert.equal(resolvePublishCopy(publishId).body, linked);
 
-  const conn = core.open();
   const redelivery = manifest("v2");
   redelivery.cuts[0].copy.default.title = "再交的标题";
   await deliver(redelivery);
@@ -1826,7 +1828,7 @@ test("ACC-edit-15 / ACC-nolink-01 B 站排队稿错过排期后，网页改正�
   assert.equal(returned.state, "pending_confirm");
   assert.equal(returned.error_code, "missed_while_logged_out");
   assert.ok(!Object.hasOwn(JSON.parse(returned.overrides_json), "relayPublishedV1"));
-  assert.equal(conn.prepare("SELECT state FROM run WHERE id = ?").get(runId).state, "canceled");
+  assert.equal(core.open().prepare("SELECT state FROM run WHERE id = ?").get(runId).state, "canceled");
   assert.equal(resolvePublishAsset(publishId).asset, currentAsset);
 
   const daemon = await startDaemon({ handlers: publisher, port: 0, runQueue: false, offline: true });
