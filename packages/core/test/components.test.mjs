@@ -16,7 +16,9 @@ import { createRunner, queuePublish } from "../src/runner.mjs";
 import { getFeishuDelivery } from "../src/store.mjs";
 import feishu from "../../channel-feishu/src/index.mjs";
 
-test("ACC-release-04 / ACC-release-07：续传并校验锁定文件，已有组件无需下载，移除只动私有目录", async (t) => {
+const posixOnly = process.platform === "win32" && "requires the POSIX component installer and shell component fixtures; Windows installer is covered by #1023";
+
+test("ACC-release-04 / ACC-release-07：续传并校验锁定文件，已有组件无需下载，移除只动私有目录", { skip: posixOnly }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "vk-component-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const prefix = join(dir, "install");
@@ -134,7 +136,7 @@ test("ACC-release-04 / ACC-release-07：续传并校验锁定文件，已有组�
   await assert.rejects(installComponent("../node"), { code: "component_unknown" });
 });
 
-test("ACC-release-04：biliup 被移除后，到点发布转失败并留下 component_missing", async (t) => {
+test("ACC-release-04：biliup 被移除后，到点发布转失败并留下 component_missing", { skip: posixOnly }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "vk-component-run-"));
   const prefix = join(dir, "install");
   t.after(() => {

@@ -39,7 +39,11 @@ test("没有残留：检查通过、退出码 0", () => {
 });
 
 test("ACC-brand-05 npm test 支持文件筛选变量", () => {
-  const r = run(join(sandbox, "not-a-vk-dir"), "npm", ["test", "--"]);
+  const leave = join(sandbox, "not-a-vk-dir");
+  const npm = process.env.npm_execpath;
+  const r = process.platform === "win32"
+    ? (npm ? run(leave, process.execPath, [npm, "test", "--"]) : run(leave, "cmd.exe", ["/d", "/c", "npm", "test", "--"]))
+    : run(leave, "npm", ["test", "--"]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /^# tests 1$/m);
 });

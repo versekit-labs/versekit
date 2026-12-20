@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
+const posixOnly = process.platform === "win32" && "requires the Unix Orca shell scripts and executable shims";
+
 const ROOT = resolve(import.meta.dirname, '../../..');
 const KEY = 'sk-fake-secret-0123456789';
 
@@ -28,7 +30,7 @@ const envFor = (dir, extra = {}) => ({
 const model = (dir, extra) => spawnSync('bash', [join(ROOT, 'bin/dsh-model.sh'), '--force'],
   { encoding: 'utf8', env: envFor(dir, extra) });
 
-test('dsh-model：未到期 → 不选 volc、直接 qwen，stderr 写原因；到期 → 自动恢复 volc', () => {
+test('dsh-model：未到期 → 不选 volc、直接 qwen，stderr 写原因；到期 → 自动恢复 volc', { skip: posixOnly }, () => {
   const dir = sandbox();
   const f = join(dir, 'state', 'volc-exhausted');
   writeFileSync(f, `${Math.floor(Date.now() / 1000) + 3600}\t2099-01-01 00:00:00 +0800\n`);
@@ -48,7 +50,7 @@ test('dsh-model：未到期 → 不选 volc、直接 qwen，stderr 写原因；�
   assert.ok(!existsSync(f));
 });
 
-test('dsh-model：用尽期间千问也不可用 → 退出码 1', () => {
+test('dsh-model：用尽期间千问也不可用 → 退出码 1', { skip: posixOnly }, () => {
   const dir = sandbox();
   writeFileSync(join(dir, 'state', 'volc-exhausted'), `${Math.floor(Date.now() / 1000) + 3600}\tx\n`);
   const r = model(dir, { QWEN_TOKEN_PLAN_CN_API_KEY: '', HOME: join(dir, 'home') });
@@ -88,7 +90,7 @@ exec /usr/bin/curl "\${args[@]}" --noproxy '*'
   };
 }
 
-test('ACC-flowops-04：新 ~/.zshrc key 立即取代旧环境、缓存和冷却，显式空值仍停用', async (t) => {
+test('ACC-flowops-04：新 ~/.zshrc key 立即取代旧环境、缓存和冷却，显式空值仍停用', { skip: posixOnly }, async (t) => {
   const newKey = 'fake-volc-new-account';
   const { dir, calls, run } = await localProbes(t, (req) =>
     [req.url === '/qwen' || req.headers.authorization === `Bearer ${newKey}` ? 200 : 401, {}]);
@@ -125,7 +127,7 @@ test('ACC-flowops-04：新 ~/.zshrc key 立即取代旧环境、缓存和冷却�
   for (const key of [KEY, newKey]) assert.ok(!`${selected.stdout}${selected.stderr}${disabled.stdout}${disabled.stderr}`.includes(key));
 });
 
-test('ACC-flowops-04：火山 429 自动记录恢复时间并跳过探测，普通限流不进入冷却', async (t) => {
+test('ACC-flowops-04：火山 429 自动记录恢复时间并跳过探测，普通限流不进入冷却', { skip: posixOnly }, async (t) => {
   const reset = '2099-01-01 08:00:00 +0800';
   let code = 'TooManyRequests';
   let message = `Quota hit. It will reset at ${reset}. Bearer ${KEY}`;

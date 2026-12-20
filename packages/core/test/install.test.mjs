@@ -14,6 +14,8 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fakeRelease, installTestScope, NODE_VERSION } from "./install-fixtures.mjs";
 
+const posixOnly = process.platform === "win32" && "requires the POSIX installer and shell-based release fixtures; Windows installer is covered by #1023";
+
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const INSTALL_SH = join(ROOT, "install.sh");
 // unix socket 路径在 macOS 上不能超过 104 字节：$TMPDIR 太长，所以 macOS 上用 /tmp。
@@ -82,6 +84,7 @@ function buildComponent(name) {
 }
 
 before(async () => {
+  if (posixOnly) return;
   buildFakeNode();
   buildApp("app-1", FIRST);
   buildApp("app-2", SECOND);
@@ -172,7 +175,7 @@ const status = (port, path = "/today") =>
 
 const markerCount = (file) => (readFileSync(file, "utf8").match(/# >>> versekit >>>/g) ?? []).length;
 
-test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优先", { timeout: 120000 }, async (t) => {
+test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优先", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   const data = join(h.home, "data");
   delete h.env.HIFABU_PORT;
@@ -195,7 +198,7 @@ test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优�
 // 这几条按顺序依赖同一个临时 HOME：装 → 升级 → 卸载。
 let main;
 
-test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node 和程序，先预告服务", { timeout: 120000 }, async (t) => {
+test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node 和程序，先预告服务", { skip: posixOnly, timeout: 120000 }, async (t) => {
   main = await newHome(null);
   const start = hits.length;
   const r = await sh(main, "bash", [join(WORK, "release-install.sh")], {
@@ -236,7 +239,7 @@ test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node �
   assert.equal(st.manager, "detach");
 });
 
-test("ACC-release-02 / ACC-install-03：旧地址按 latest.json 升级，保留数据并更新已有组件", { timeout: 120000 }, async (t) => {
+test("ACC-release-02 / ACC-install-03：旧地址按 latest.json 升级，保留数据并更新已有组件", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const vk = vkOf(main);
   const added = await sh(main, vk, ["group", "add", "保留我"]);
   assert.equal(added.code, 0, added.stdout + added.stderr);
@@ -272,13 +275,13 @@ test("ACC-release-02 / ACC-install-03：旧地址按 latest.json 升级，保留
   assert.ok(!existsSync(join(main.home, ".versekit/app.prev")), "升级成功后不留旧程序");
 });
 
-test("ACC-release-02：升级后 release-manifest.json 原样换成本次发版清单", () => {
+test("ACC-release-02：升级后 release-manifest.json 原样换成本次发版清单", { skip: posixOnly }, () => {
   const installed = readFileSync(join(main.home, ".versekit/app/release-manifest.json"), "utf8");
   assert.equal(installed, releases[SECOND][`/${SECOND}/manifest.json`]);
   assert.notEqual(installed, releases[FIRST][`/${FIRST}/manifest.json`]);
 });
 
-test("ACC-install-04：vk service stop / start / restart 管得住后台服务", { timeout: 60000 }, async () => {
+test("ACC-install-04：vk service stop / start / restart 管得住后台服务", { skip: posixOnly, timeout: 60000 }, async () => {
   const vk = vkOf(main);
   const stopped = JSON.parse((await sh(main, vk, ["service", "stop"])).stdout);
   assert.equal(stopped.running, false);
@@ -290,7 +293,7 @@ test("ACC-install-04：vk service stop / start / restart 管得住后台服务",
   assert.equal(restarted.reachable, true);
 });
 
-test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务、程序文件和 PATH 那段", { timeout: 60000 }, async (t) => {
+test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务、程序文件和 PATH 那段", { skip: posixOnly, timeout: 60000 }, async (t) => {
   t.after(() => main?.scope.close());
   const r = await sh(main, vkOf(main), ["service", "uninstall"]);
   assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -303,7 +306,7 @@ test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务
   assert.ok(existsSync(join(main.home, ".config/versekit/credentials/keep.txt")));
 });
 
-test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示手动移除", { timeout: 60000 }, async (t) => {
+test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示手动移除", { skip: posixOnly, timeout: 60000 }, async (t) => {
   const requests = [];
   let disconnected = false;
   const cloud = createServer((req, res) => {
@@ -356,7 +359,7 @@ test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示
   assert.equal(await status(offline.h.port), null);
 });
 
-test("ACC-install-04：--purge 先列出要删的目录，再删数据", { timeout: 120000 }, async (t) => {
+test("ACC-install-04：--purge 先列出要删的目录，再删数据", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge"]);
@@ -367,7 +370,7 @@ test("ACC-install-04：--purge 先列出要删的目录，再删数据", { timeo
   assert.ok(!existsSync(join(h.home, ".local/state/versekit")));
 });
 
-test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残留", { timeout: 60000 }, async (t) => {
+test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残留", { skip: posixOnly, timeout: 60000 }, async (t) => {
   for (const path of ["/deps/node.tar.gz", `/${FIRST}/app.tar.gz`, `/${FIRST}/install.sh`, `/${FIRST}/manifest.json`]) {
     const h = await newHome(t);
     breakPath = path;
@@ -383,7 +386,7 @@ test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残
   }
 });
 
-test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒绝下载安装脚本", { timeout: 60000 }, async (t) => {
+test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒绝下载安装脚本", { skip: posixOnly, timeout: 60000 }, async (t) => {
   const h = await newHome(t);
   const start = hits.length;
   breakPath = `/${FIRST}/SHA256SUMS`;
@@ -395,7 +398,7 @@ test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒
   assert.ok(!existsSync(join(h.home, ".versekit")));
 });
 
-test("ACC-release-02：测试下载源需要显式打开测试开关", async (t) => {
+test("ACC-release-02：测试下载源需要显式打开测试开关", { skip: posixOnly }, async (t) => {
   const h = await newHome(t);
   const start = hits.length;
   const r = await install(h, { env: { HIFABU_INSTALL_TEST: "" } });
@@ -404,7 +407,7 @@ test("ACC-release-02：测试下载源需要显式打开测试开关", async (t)
   assert.deepEqual(hits.slice(start), []);
 });
 
-test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服务", { timeout: 120000 }, async (t) => {
+test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服务", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const prefix = join(h.home, ".versekit");
@@ -425,7 +428,7 @@ test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服
   assert.match((await sh(h, vkOf(h), ["events"])).stdout, /install_update_failed/);
 });
 
-test("ACC-install-03：下载失败——退出码非 0 并指出文件", { timeout: 60000 }, async (t) => {
+test("ACC-install-03：下载失败——退出码非 0 并指出文件", { skip: posixOnly, timeout: 60000 }, async (t) => {
   const h = await newHome(t);
   missingPath = `/${FIRST}/app.tar.gz`;
   const r = await install(h);
@@ -434,7 +437,7 @@ test("ACC-install-03：下载失败——退出码非 0 并指出文件", { time
   assert.match(r.stderr, /下载失败：.*app\.tar\.gz/);
 });
 
-test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重试后清理半截文件", { timeout: 60000 }, async (t) => {
+test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重试后清理半截文件", { skip: posixOnly, timeout: 60000 }, async (t) => {
   for (const [scenario, succeeds, corrupt, ignoresRange] of [
     ["中途断线后续传并通过校验", true, false, false],
     ["续传后的 SHA-256 不符时丢弃并从头下载", true, true, false],
@@ -486,7 +489,7 @@ test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重
   }
 });
 
-test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且不改 PATH", { timeout: 120000 }, async (t) => {
+test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且不改 PATH", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const previousPath = readFileSync(join(h.home, ".zshrc"), "utf8");
@@ -507,7 +510,7 @@ test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且�
   t.diagnostic(`${r.stdout.trim()}\napp.prev/package.json version=${previous}；app/package.json version=${installed}；/api/now=200；PATH 未改`);
 });
 
-test("ACC-install-03：8787 被别的程序占用时自动换空闲端口，最后一行写明实际地址", { timeout: 120000 }, async (t) => {
+test("ACC-install-03：8787 被别的程序占用时自动换空闲端口，最后一行写明实际地址", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   const blocker = netServer();
   await new Promise((r) => blocker.listen(h.port, "127.0.0.1", r));
@@ -561,7 +564,7 @@ test("ACC-install-02：macOS 用 LaunchAgent（RunAtLoad + KeepAlive），卸载
   assert.equal(await status(h.port), null);
 });
 
-test("ACC-install-06：安装输出有「正在…」进度提示，非 tty 时不刷进度条", { timeout: 120000 }, async (t) => {
+test("ACC-install-06：安装输出有「正在…」进度提示，非 tty 时不刷进度条", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   const r = await install(h);
   assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -571,7 +574,7 @@ test("ACC-install-06：安装输出有「正在…」进度提示，非 tty 时�
   assert.doesNotMatch(r.stderr, /#{5,}/, "非 tty 不应输出 curl 进度条");
 });
 
-test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行需要的文件，且 vk init / doctor / 控制台照常", { timeout: 120000 }, async (t) => {
+test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行需要的文件，且 vk init / doctor / 控制台照常", { skip: posixOnly, timeout: 120000 }, async (t) => {
   // 用临时 index 把工作区（含未提交的 .gitattributes）打成与 GitHub 源码包等价的归档。
   const idx = join(WORK, "slim.index");
   const env = { ...process.env, GIT_INDEX_FILE: idx };
@@ -619,7 +622,7 @@ test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行�
   assert.equal(code, 200, "瘦身包里的控制台 /today 应返回 200");
 });
 
-test("ACC-release-02：重装同一锁定版本不会报告升级", { timeout: 120000 }, async (t) => {
+test("ACC-release-02：重装同一锁定版本不会报告升级", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const again = await install(h);

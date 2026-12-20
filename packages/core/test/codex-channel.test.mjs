@@ -7,6 +7,8 @@ import { mkdtempSync, writeFileSync, chmodSync, mkdirSync, existsSync, readFileS
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 
+const posixOnly = process.platform === "win32" && "requires the Unix Orca shell scripts and executable shims";
+
 const ROOT = resolve(import.meta.dirname, '../../..');
 const CYCLE_SH = join(ROOT, 'bin/cycle.sh');
 
@@ -46,7 +48,7 @@ const channel = (dir, args, extra) => spawnSync('bash', [join(dir, 'bin', 'worke
   { encoding: 'utf8', env: envFor(dir, extra) });
 const calls = (dir, f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
 
-test('codex-01：model:codex → codex|gpt-6.2-sol，不调用 claude、不跑 codex exec', () => {
+test('codex-01：model:codex → codex|gpt-6.2-sol，不调用 claude、不跑 codex exec', { skip: posixOnly }, () => {
   const dir = sandbox();
   const r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex,s:ready']);
   assert.equal(r.status, 0, r.stderr);
@@ -55,7 +57,7 @@ test('codex-01：model:codex → codex|gpt-6.2-sol，不调用 claude、不跑 c
   assert.equal(calls(dir, 'codex.calls').trim(), 'login status'); // 只有登录状态，没有 exec
 });
 
-test('CODEX_MODEL 可改，探测只查登录状态', () => {
+test('CODEX_MODEL 可改，探测只查登录状态', { skip: posixOnly }, () => {
   const dir = sandbox();
   const r = channel(dir, ['--role', 'engineer', '--labels', 'model:codex'], { CODEX_MODEL: 'gpt-x' });
   assert.match(r.stdout, /^codex\|gpt-x\|/);
@@ -150,7 +152,7 @@ function cooldown(dir, agent, seconds = 3600) {
     `${Math.floor(Date.now() / 1000) + seconds}\t2099-01-01 00:00:00\n`);
 }
 
-test('route-08(a)：实现和首轮返工默认先用 Codex，设计单先用 Neon', () => {
+test('route-08(a)：实现和首轮返工默认先用 Codex，设计单先用 Neon', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
   for (const args of [['--role', 'engineer'], ['--role', 'rework', '--round', '1']]) {
@@ -167,7 +169,7 @@ test('route-08(a)：实现和首轮返工默认先用 Codex，设计单先用 Ne
   assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/);
 });
 
-test('route-08(a)：Codex 缺失、未登录或冷却时先试 Neon，再兜底 Sonnet', () => {
+test('route-08(a)：Codex 缺失、未登录或冷却时先试 Neon，再兜底 Sonnet', { skip: posixOnly }, () => {
   for (const [codex, reason] of [
     ['missing', /找不到 codex 命令/], ['loggedout', /Codex 未登录/], ['ok', /Codex 额度用完，到 2099-01-01 00:00:00 为止/],
   ]) {
@@ -190,7 +192,7 @@ test('route-08(a)：Codex 缺失、未登录或冷却时先试 Neon，再兜底 
   }
 });
 
-test('route-08(a)：Neon 缺失或冷却时先试 Codex，再兜底 Sonnet', () => {
+test('route-08(a)：Neon 缺失或冷却时先试 Codex，再兜底 Sonnet', { skip: posixOnly }, () => {
   const dir = sandbox();
   const design = ['--labels', 'model:neon'];
   assert.match(channel(dir, ['--role', 'engineer', ...design]).stdout, /^codex\|gpt-6\.2-sol\|.*找不到 agy 命令.*改派 Codex/);
@@ -204,7 +206,7 @@ test('route-08(a)：Neon 缺失或冷却时先试 Codex，再兜底 Sonnet', () 
   assert.match(channel(dir, rework).stdout, /^antigravity\|/);
 });
 
-test('route-08(b)：返工第 2 轮起按上一轮实际通道双向切换，切换不了才用 Sonnet', () => {
+test('route-08(b)：返工第 2 轮起按上一轮实际通道双向切换，切换不了才用 Sonnet', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
   const rework = (round, previous, labels = '') => channel(dir, ['--role', 'rework', '--round', round,
@@ -221,7 +223,7 @@ test('route-08(b)：返工第 2 轮起按上一轮实际通道双向切换，切
   assert.match(rework('3', 'antigravity'), /^claude\|sonnet\|.*Codex 额度用完.*改派 Sonnet/);
 });
 
-test('route-08(d)：验收 DeepSeek → Neon → Codex → Sonnet，跳过实际交活模型', () => {
+test('route-08(d)：验收 DeepSeek → Neon → Codex → Sonnet，跳过实际交活模型', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
   const both = { FIXTURE_DSH_CHANNEL: 'volc,qwen' };
@@ -247,7 +249,7 @@ test('route-08(d)：验收 DeepSeek → Neon → Codex → Sonnet，跳过实际
   assert.equal(calls(dir, 'agy.calls'), '');
 });
 
-test('route-08(c)：在跑的验收改派也排除实际交活模型', () => {
+test('route-08(c)：在跑的验收改派也排除实际交活模型', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
   const retry = (replacing, previous, model = '') => channel(dir, ['--role', 'acceptance',
@@ -262,7 +264,7 @@ test('route-08(c)：在跑的验收改派也排除实际交活模型', () => {
   assert.match(blocked.stderr, /Codex 额度用完.*Sonnet 与实现方相同，本轮不派验收/);
 });
 
-test('route-08(e)：显式 Sonnet、Opus、DeepSeek 与覆盖参数行为一致', () => {
+test('route-08(e)：显式 Sonnet、Opus、DeepSeek 与覆盖参数行为一致', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
   assert.match(channel(dir, ['--role', 'engineer', '--labels', 'model:sonnet']).stdout, /^claude\|sonnet\|.*model:sonnet/);

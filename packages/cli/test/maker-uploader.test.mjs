@@ -83,7 +83,7 @@ if (process.argv[2] === "--interactive-fixture") {
   console.log("RUN " + [maker, ...fixture.args, "work", "push", manifest, "--group", "本地测试"].map(JSON.stringify).join(" "));
 } else {
   test("ACC-maker-06/07: parent SIGKILL, partial upload retry, one delivery, worker and caffeinate exit", {
-    skip: process.platform === "win32", timeout: 30_000,
+    skip: process.platform === "win32" && "requires POSIX process inspection and SIGKILL semantics", timeout: 30_000,
   }, async (t) => {
     const { directory, fixture } = await setup(t);
     const size = 96 * mib;
@@ -159,7 +159,7 @@ if (process.argv[2] === "--interactive-fixture") {
   });
 
   test("ACC-maker-08: delivery list takes over after uploader SIGKILL and reports persisted progress", {
-    skip: process.platform === "win32", timeout: 30_000,
+    skip: process.platform === "win32" && "requires POSIX process inspection and SIGKILL semantics", timeout: 30_000,
   }, async (t) => {
     const { directory, fixture } = await setup(t);
     const { manifest, hashes: [sha] } = await makeAssets(directory, 32 * mib);

@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attachVersion } from "../../core/test/fixtures/attach-version.mjs";
 
+const posixOnly = process.platform === "win32" && "requires the POSIX shebang biliup fixture";
+
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-"));
 
 const core = await import("../../core/src/index.mjs");
@@ -85,7 +87,7 @@ beforeEach(() => {
   process.env.STYLE = "ok";
 });
 
-test("publish 返回 BV 号与 published，但自己不落库", async () => {
+test("publish 返回 BV 号与 published，但自己不落库", { skip: posixOnly }, async () => {
   const { publishId } = seed();
   const res = await adapter.publish({ publishId });
 
@@ -100,7 +102,7 @@ test("publish 返回 BV 号与 published，但自己不落库", async () => {
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id=?").get(publishId).n, 0, "排采集也是 core 的事");
 });
 
-test("ACC-aigc-03 AI 作品和旧作品提醒勾声明，非 AI 作品无提醒", async () => {
+test("ACC-aigc-03 AI 作品和旧作品提醒勾声明，非 AI 作品无提醒", { skip: posixOnly }, async () => {
   for (const [aiGenerated, expected] of [[true, ["declare_ai_generated"]], [undefined, ["declare_ai_generated"]], [false, []]]) {
     const { publishId } = seed({ aiGenerated });
     const res = await adapter.publish({ publishId });
@@ -111,7 +113,7 @@ test("ACC-aigc-03 AI 作品和旧作品提醒勾声明，非 AI 作品无提醒"
   assert.equal(db().prepare("SELECT COUNT(*) n FROM event").get().n, 0);
 });
 
-test("合集是可选 followup：配置了才返回，并带核实方式", async () => {
+test("合集是可选 followup：配置了才返回，并带核实方式", { skip: posixOnly }, async () => {
   const { publishId } = seed();
   db().prepare("UPDATE publish SET overrides_json=? WHERE id=?").run(JSON.stringify({ collection: "出海合规" }), publishId);
   const res = await adapter.publish({ publishId });
@@ -156,7 +158,7 @@ test("ACC-cover-01 带版本封面的投稿传绝对路径，平台专属值优�
   assert.equal(await planned(), overrideCover);
 });
 
-test("ACC-cover-01 封面文件缺失仍发布成功，发布记录关联封面警告且无发布错误", async () => {
+test("ACC-cover-01 封面文件缺失仍发布成功，发布记录关联封面警告且无发布错误", { skip: posixOnly }, async () => {
   const { publishId } = seed();
   db().prepare("UPDATE cut_version SET meta_json = ? WHERE id = (SELECT version_id FROM publish WHERE id = ?)")
     .run(JSON.stringify({ cover: join(process.env.HIFABU_HOME, "missing.png") }), publishId);
@@ -180,7 +182,7 @@ test("ACC-cover-01 封面文件缺失仍发布成功，发布记录关联封面�
   assert.ok(view.coverWarning.at > 0);
 });
 
-test("ACC-cover-01 投稿组件只有确认卡在传封面时才改用平台默认封面", async () => {
+test("ACC-cover-01 投稿组件只有确认卡在传封面时才改用平台默认封面", { skip: posixOnly }, async () => {
   const { publishId } = seed();
   const cover = join(process.env.HIFABU_HOME, "rejected-cover.png");
   writeFileSync(cover, "cover");
@@ -194,7 +196,7 @@ test("ACC-cover-01 投稿组件只有确认卡在传封面时才改用平台默�
   await assert.rejects(adapter.publish({ publishId }), /投稿结果未知/);
 });
 
-test("ACC-v2-confirm-07：上传的是平台稿自己那个语言版本的文件，不是作品表里的第一支成片", async () => {
+test("ACC-v2-confirm-07：上传的是平台稿自己那个语言版本的文件，不是作品表里的第一支成片", { skip: posixOnly }, async () => {
   const { publishId } = seed();
   // 平台稿改挂到另一支成片（短片）上：作品表素材列仍是长片。
   const short = `${process.env.HIFABU_HOME}/short-${publishId}.mp4`;
@@ -213,14 +215,14 @@ test("ACC-v2-confirm-07：上传的是平台稿自己那个语言版本的文件
   assert.notEqual(db().prepare("SELECT asset_path FROM work WHERE id=?").get(workId).asset_path, short);
 });
 
-test("输出里没有 BV 号时回退到 biliup list 找", async () => {
+test("输出里没有 BV 号时回退到 biliup list 找", { skip: posixOnly }, async () => {
   process.env.STYLE = "nobv";
   const { publishId } = seed({ title: "固定标题" });
   const res = await adapter.publish({ publishId });
   assert.equal(res.id, "BV1xx411c7mD");
 });
 
-test("ACC-pubtimeout-01 B 站只在上传子进程的百分比变化时上报", async () => {
+test("ACC-pubtimeout-01 B 站只在上传子进程的百分比变化时上报", { skip: posixOnly }, async () => {
   process.env.STYLE = "progress";
   const { publishId } = seed();
   const progress = [];
@@ -231,7 +233,7 @@ test("ACC-pubtimeout-01 B 站只在上传子进程的百分比变化时上报", 
   assert.equal(steps.at(-1), "向 B 站提交稿件");
 });
 
-test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中止后停止上报", { timeout: 5000 }, async (t) => {
+test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中止后停止上报", { skip: posixOnly, timeout: 5000 }, async (t) => {
   process.env.STYLE = "stalled";
   const { publishId } = seed();
   const controller = new AbortController();
@@ -257,7 +259,7 @@ test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中
   assert.deepEqual(progress, [null, null]);
 });
 
-test("登录失效抛 auth，交给 core 去 block 和过期账号", async () => {
+test("登录失效抛 auth，交给 core 去 block 和过期账号", { skip: posixOnly }, async () => {
   process.env.STYLE = "auth";
   const { publishId } = seed();
   await assert.rejects(
@@ -299,7 +301,7 @@ test("collect 返回指标与来源，不写快照", async () => {
   assert.equal(db().prepare("SELECT COUNT(*) n FROM post_snapshot").get().n, 0, "快照由 core 落库");
 });
 
-test("collect 遇到登录失效抛 auth，不自己发事件", async () => {
+test("collect 遇到登录失效抛 auth，不自己发事件", { skip: posixOnly }, async () => {
   const { publishId } = seed();
   db().prepare("UPDATE publish SET state='published', external_id='BV1yy411c7mF' WHERE id=?").run(publishId);
   const realFetch = globalThis.fetch;
@@ -384,9 +386,8 @@ test("ready() 按 PATH 找 biliup，而不是只看 cwd 的相对路径", () => 
     assert.match(adapter.ready(), /未配置/);
 
     const dir = mkdtempSync(join(tmpdir(), "vk-path-"));
-    const bin = join(dir, "biliup");
-    writeFileSync(bin, "#!/bin/sh\nexit 0\n");
-    chmodSync(bin, 0o755);
+    const bin = join(dir, process.platform === "win32" ? "biliup.exe" : "biliup");
+    writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     process.env.PATH = dir;
     assert.equal(adapter.ready(), null);
   } finally {

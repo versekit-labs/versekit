@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { migrate, paths } from "../../core/src/index.mjs";
-import { readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
+import { daemonSocketAddress, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
 import { createCloudServer, machineKeyPath, sessionCookieName } from "../../cloud/src/server.mjs";
 import { callCloud } from "../../cloud/src/transport.mjs";
@@ -111,7 +111,7 @@ async function until(probe) {
   assert.fail("等不到离线 vk 的登录状态");
 }
 
-test("CLI 等待 Unix socket 就绪，慢 HTTP 响应也不会触发重复启动", async (t) => {
+test("CLI 等待本地 IPC 就绪，慢 HTTP 响应也不会触发重复启动", { timeout: 20_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-daemon-ready-"));
   const originalHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
@@ -130,10 +130,11 @@ test("CLI 等待 Unix socket 就绪，慢 HTTP 响应也不会触发重复启动
   });
   migrate();
   const { socket } = paths();
+  const address = daemonSocketAddress(socket);
 
   const originalListen = Server.prototype.listen;
   t.mock.method(Server.prototype, "listen", function (options, ...args) {
-    if (options?.path !== socket) return originalListen.call(this, options, ...args);
+    if (options?.path !== address) return originalListen.call(this, options, ...args);
     const [dispatch] = this.listeners("request");
     this.removeListener("request", dispatch);
     this.on("request", async (req, res) => {
@@ -174,7 +175,7 @@ test("CLI 等待 Unix socket 就绪，慢 HTTP 响应也不会触发重复启动
 });
 
 test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传片连接并在断网时保留登录", {
-  skip: process.platform === "win32",
+  skip: process.platform === "win32" && "uses a POSIX shell executable as the browser opener",
 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-cl-"));
   let cloud;

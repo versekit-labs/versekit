@@ -10,6 +10,8 @@ import { renameRelay } from "../../../deploy/volc1/rename-relay.mjs";
 import { createMachineSigner } from "../../cloud/src/machine-token.mjs";
 import { createRelayServer } from "../src/server.mjs";
 
+const posixOnly = process.platform === "win32" && "executes Linux service deployment scripts with /bin/bash and executable shims";
+
 const deploy = (path) => fileURLToPath(new URL(`../../../deploy/${path}`, import.meta.url));
 const oldHome = "/var/lib/versekit-relay";
 const newHome = "/var/lib/hifabu-relay";
@@ -84,7 +86,7 @@ function fixture(t, commandFailure = () => {}) {
   return { root, read, put, signer, config, commands, output, run: (action) => renameRelay(action, { root, command, log: (line) => output.push(line) }) };
 }
 
-test("ACC-brand-08 previews both scripts with only node and dirname on PATH", (t) => {
+test("ACC-brand-08 previews both scripts with only node and dirname on PATH", { skip: posixOnly }, (t) => {
   const dir = temp(t);
   symlinkSync(process.execPath, join(dir, "node"));
   symlinkSync("/usr/bin/dirname", join(dir, "dirname"));
@@ -97,7 +99,7 @@ test("ACC-brand-08 previews both scripts with only node and dirname on PATH", (t
   assert.deepEqual(readdirSync(dir).sort(), ["dirname", "node"]);
 });
 
-test("ACC-brand-08 Seoul check only reads service status and HTTP endpoints", (t) => {
+test("ACC-brand-08 Seoul check only reads service status and HTTP endpoints", { skip: posixOnly }, (t) => {
   const dir = temp(t);
   // Load shell doubles once per run. Executable stubs started a fresh Bash for
   // every systemctl/curl call, adding process startup to the 5 s test budget.

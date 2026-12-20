@@ -94,6 +94,11 @@ export function testServiceProcesses(dirs, actions = ["serve"]) {
 }
 
 export function signalTestProcess(pid, signal) {
+  if (process.platform === "win32" && pid < 0) {
+    const result = spawnSync(windowsTool("taskkill.exe"), ["/PID", String(-pid), "/T", "/F"], { windowsHide: true, encoding: "utf8" });
+    if (result.error) throw result.error;
+    return;
+  }
   try {
     process.kill(pid, signal);
   } catch (error) {
@@ -105,10 +110,8 @@ export async function stopTestServices(dirs) {
   const scan = () => testServiceProcesses(dirs, ["serve", "update"]);
   let remaining = scan();
   if (process.platform === "win32") {
-    for (const { pid } of remaining) {
-      const result = spawnSync(windowsTool("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true, encoding: "utf8" });
-      if (result.error) throw result.error;
-    }
+    if (!remaining.length) return;
+    for (const { pid } of remaining) signalTestProcess(-pid, "SIGKILL");
     remaining = scan();
   }
   for (const signal of ["SIGTERM", "SIGKILL"]) {

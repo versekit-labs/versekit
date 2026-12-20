@@ -107,7 +107,7 @@ test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references"
 });
 
 test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 404 snapshot", {
-  skip: process.platform === "win32", timeout: 30_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 30_000,
 }, async (t) => {
   const { exec, listen, temp } = offlineCase(t);
   const dir = temp();
@@ -127,7 +127,7 @@ test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 
 });
 
 test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fields", {
-  skip: process.platform === "win32", timeout: 90_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 90_000,
 }, async (t) => {
   const { exec, listen, temp, until } = offlineCase(t);
   const dir = temp();
@@ -243,7 +243,7 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
 });
 
 test("ACC-plugin-flow-07: only report newer versions when automatic updates are off", {
-  skip: process.platform === "win32", timeout: 120_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 120_000,
 }, async (t) => {
   const page = readFileSync(join(root, "site/plugin/index.html"), "utf8");
   const command = "claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu";
@@ -325,7 +325,7 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
 });
 
 test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
-  skip: !realClaude, timeout: 120_000,
+  skip: !realClaude && "requires a real Claude CLI and its POSIX hook runtime", timeout: 120_000,
 }, async (t) => {
   const { at, defer, exec, listen, spawn, temp, until } = offlineCase(t);
   const dir = temp();

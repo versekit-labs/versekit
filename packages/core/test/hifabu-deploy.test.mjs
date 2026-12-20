@@ -13,6 +13,8 @@ import { renderNginx } from "../../../deploy/hifabu/render-nginx.mjs";
 import { verifyDeployment } from "../../../deploy/hifabu/verify.mjs";
 import { CLOUD_COMMANDS } from "../src/commands.mjs";
 
+const posixOnly = process.platform === "win32" && "executes a Linux systemd deployment script with /bin/bash";
+
 const hifabu = new URL("../../../deploy/hifabu/", import.meta.url);
 const relayConfig = fileURLToPath(new URL("../../../deploy/volc1/configure-hifabu.mjs", import.meta.url));
 const asset = (name) => fileURLToPath(new URL(name, hifabu));
@@ -73,7 +75,7 @@ test("ACC-deploy-cloud-01 systemd 与环境模板覆盖现有服务配置", () =
   assert.match(template, /^HIFABU_GOOGLE_CLIENT_SECRET=$/m);
 });
 
-test("ACC-deploy-cloud-02 dry-run 可从空目录运行，只执行本地预览命令", (t) => {
+test("ACC-deploy-cloud-02 dry-run 可从空目录运行，只执行本地预览命令", { skip: posixOnly }, (t) => {
   const dir = temp(t);
   symlinkSync("/bin/cat", join(dir, "cat"));
   symlinkSync("/usr/bin/dirname", join(dir, "dirname"));

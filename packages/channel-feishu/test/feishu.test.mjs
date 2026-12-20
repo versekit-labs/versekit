@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+const posixOnly = process.platform === "win32" && "requires a POSIX shebang lark-cli fixture";
+
 const DIR = mkdtempSync(join(tmpdir(), "vk-feishu-"));
 const LOG = join(DIR, "calls.ndjson");
 
@@ -60,14 +62,14 @@ const channel = (await import("../src/index.mjs")).default;
 
 const calls = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 
-test("ready(): 有 lark-cli 返回 null，没有就给出人能照做的原因", () => {
+test("ready(): 有 lark-cli 返回 null，没有就给出人能照做的原因", { skip: posixOnly }, () => {
   assert.equal(channel.ready(), null);
   process.env.HIFABU_LARK_BIN = join(DIR, "missing-cli");
   assert.match(channel.ready(), /没有找到 lark-cli/);
   process.env.HIFABU_LARK_BIN = BIN;
 });
 
-test("默认用 versekit 目录下的 lark-cli；HIFABU_LARK_BIN 仍可覆盖；没装就退回 PATH", () => {
+test("默认用 versekit 目录下的 lark-cli；HIFABU_LARK_BIN 仍可覆盖；没装就退回 PATH", { skip: posixOnly }, () => {
   const prefix = mkdtempSync(join(tmpdir(), "vk-feishu-prefix-"));
   const own = join(prefix, "bin", "lark-cli");
   mkdirSync(join(prefix, "bin"), { recursive: true });
@@ -92,13 +94,13 @@ test("默认用 versekit 目录下的 lark-cli；HIFABU_LARK_BIN 仍可覆盖；
   }
 });
 
-test("whoami() 从 auth status 里取当前登录的人", async () => {
+test("whoami() 从 auth status 里取当前登录的人", { skip: posixOnly }, async () => {
   const who = await channel.whoami();
   assert.equal(who.openId, "ou_test");
   assert.equal(who.name, "测试用户");
 });
 
-test("send(): 以机器人身份发交互卡片，参数与幂等键都带上了", async () => {
+test("send(): 以机器人身份发交互卡片，参数与幂等键都带上了", { skip: posixOnly }, async () => {
   const card = { config: { wide_screen_mode: true }, elements: [] };
   const res = await channel.send({ openId: "ou_test", card, idempotencyKey: "event:evt_1" });
   assert.equal(res.messageId, "om_test_1");
@@ -113,7 +115,7 @@ test("send(): 以机器人身份发交互卡片，参数与幂等键都带上了
   assert.equal(call[call.indexOf("--as") + 1], "bot");
 });
 
-test("updateCard(): 按 message_id PATCH，content 是序列化后的卡片", async () => {
+test("updateCard(): 按 message_id PATCH，content 是序列化后的卡片", { skip: posixOnly }, async () => {
   const card = { elements: [], header: { title: { content: "已处理" } } };
   await channel.updateCard({ messageId: "om_test_1", card });
   const call = calls().reverse().find((a) => a[0] === "api");
@@ -140,7 +142,7 @@ async function receiveAction(signal, check) {
   }
 }
 
-test("start(): 把长连接里的按钮事件交回来，stop() 能停掉", { timeout: 30e3 }, async ({ signal }) => {
+test("start(): 把长连接里的按钮事件交回来，stop() 能停掉", { skip: posixOnly, timeout: 30e3 }, async ({ signal }) => {
   await receiveAction(signal, (evt) => {
     assert.equal(evt.operator_id, "ou_test");
     assert.equal(evt.token, "tok_1");
@@ -160,7 +162,7 @@ async function probeWithFixture(stderr, status) {
   }
 }
 
-test("probeEvents(): 未订阅时返回 false 并带上后台订阅链接", async () => {
+test("probeEvents(): 未订阅时返回 false 并带上后台订阅链接", { skip: posixOnly }, async () => {
   const res = await probeWithFixture(JSON.stringify({
     ok: false,
     error: {
@@ -175,7 +177,7 @@ test("probeEvents(): 未订阅时返回 false 并带上后台订阅链接", asyn
   assert.equal(res.url, "https://open.feishu.cn/page/launcher?clientID=cli_test&addons=abc");
 });
 
-test("probeEvents(): 已有消费者在跑时视为订阅生效，不误报", async () => {
+test("probeEvents(): 已有消费者在跑时视为订阅生效，不误报", { skip: posixOnly }, async () => {
   const res = await probeWithFixture(JSON.stringify({
     ok: false,
     error: {
@@ -188,12 +190,12 @@ test("probeEvents(): 已有消费者在跑时视为订阅生效，不误报", as
   assert.match(res.detail, /已有消费者/);
 });
 
-test("probeEvents(): 已订阅时返回 true", async () => {
+test("probeEvents(): 已订阅时返回 true", { skip: posixOnly }, async () => {
   const res = await probeWithFixture("[source] feishu-websocket: connected", 0);
   assert.equal(res.ok, true, res.detail);
 });
 
-test("configure(): app_secret 只走 stdin，不进 argv、不落文件", async () => {
+test("configure(): app_secret 只走 stdin，不进 argv、不落文件", { skip: posixOnly }, async () => {
   const bin = join(DIR, "lark-config");
   const secretLog = join(DIR, "secret-audit.log");
   writeFileSync(
@@ -230,7 +232,7 @@ process.exit(0);
   }
 });
 
-test("ready(): 没有自己的 profile 时让你去配，不回落全局应用", () => {
+test("ready(): 没有自己的 profile 时让你去配，不回落全局应用", { skip: posixOnly }, () => {
   const bin = join(DIR, "lark-noprofile");
   writeFileSync(bin, `#!/usr/bin/env node\nconst a=process.argv.slice(2);\nif(a[0]==="--version"){console.log("1.0.97");process.exit(0)}\nif(a[0]==="profile"){console.log("[]");process.exit(0)}\nprocess.exit(0);\n`);
   chmodSync(bin, 0o755);
@@ -242,7 +244,7 @@ test("ready(): 没有自己的 profile 时让你去配，不回落全局应用",
   }
 });
 
-test("ready(): 应用配了、机器人可用就行，不要求用户身份令牌（ACC-v3-feishu-10）", () => {
+test("ready(): 应用配了、机器人可用就行，不要求用户身份令牌（ACC-v3-feishu-10）", { skip: posixOnly }, () => {
   const mk = (name, bot) => {
     const bin = join(DIR, name);
     writeFileSync(
@@ -268,7 +270,7 @@ process.exit(0);
   }
 });
 
-test("start(): 事件被 data/event 包一层时仍能收到", { timeout: 30e3 }, async ({ signal }) => {
+test("start(): 事件被 data/event 包一层时仍能收到", { skip: posixOnly, timeout: 30e3 }, async ({ signal }) => {
   const bin = join(DIR, "lark-nested");
   writeFileSync(
     bin,
@@ -305,7 +307,7 @@ const CASES = [
 ];
 
 for (const [message, expected] of CASES) {
-  test(`lark-cli 出错「${message.slice(0, 30)}」：取真实原因，翻成人话，不超过两行（ACC-v3-feishu-09）`, async () => {
+  test(`lark-cli 出错「${message.slice(0, 30)}」：取真实原因，翻成人话，不超过两行（ACC-v3-feishu-09）`, { skip: posixOnly }, async () => {
     const { explainLarkFailure } = await import("../src/index.mjs");
     const text = explainLarkFailure(AI_BLOCK + JSON.stringify({ ok: false, error: { message } }) + "\n");
     assert.match(text, expected);
@@ -333,7 +335,7 @@ async function withFakeLark(setup, fn) {
 const profilesOf = (state) => readFileSync(join(state, "profiles"), "utf8").split("\n").filter(Boolean);
 const larkCalls = (state) => readFileSync(join(state, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
-test("configure(): 第一次接，直接 add，不调 remove", async () => {
+test("configure(): 第一次接，直接 add，不调 remove", { skip: posixOnly }, async () => {
   await withFakeLark(null, async (state) => {
     const res = await channel.configure({ appId: "cli_first1", appSecret: "super-secret-value" });
     assert.equal(res.appId, "cli_first1");
@@ -343,7 +345,7 @@ test("configure(): 第一次接，直接 add，不调 remove", async () => {
   });
 });
 
-test("configure(): 已有唯一 versekit 重新接——先加临时名、旧的改名备份、临时名转正、删备份，secret 只走 stdin", async () => {
+test("configure(): 已有唯一 versekit 重新接——先加临时名、旧的改名备份、临时名转正、删备份，secret 只走 stdin", { skip: posixOnly }, async () => {
   await withFakeLark((s) => { writeFileSync(join(s, "profile"), "cli_old"); }, async (state) => {
     await channel.configure({ appId: "cli_new1", appSecret: "super-secret-value" });
     assert.deepEqual(profilesOf(state), ["versekit"]);
@@ -355,7 +357,7 @@ test("configure(): 已有唯一 versekit 重新接——先加临时名、旧的
   });
 });
 
-test("configure(): 替换中途失败——旧配置保留、临时名清掉、报错是人话", async () => {
+test("configure(): 替换中途失败——旧配置保留、临时名清掉、报错是人话", { skip: posixOnly }, async () => {
   await withFakeLark((s) => { writeFileSync(join(s, "profile"), "cli_old"); writeFileSync(join(s, "failbackup"), "1"); }, async (state) => {
     await assert.rejects(channel.configure({ appId: "cli_new2", appSecret: "super-secret-value" }), (e) => {
       assert.match(e.message, /旧的还在/);
@@ -368,7 +370,7 @@ test("configure(): 替换中途失败——旧配置保留、临时名清掉、�
   });
 });
 
-test("configure(): 替换中途改名失败——profile list 仍只有一个 versekit、appId 是旧的，不留临时名", async () => {
+test("configure(): 替换中途改名失败——profile list 仍只有一个 versekit、appId 是旧的，不留临时名", { skip: posixOnly }, async () => {
   await withFakeLark((s) => { writeFileSync(join(s, "profile"), "cli_old"); writeFileSync(join(s, "failrename"), "1"); }, async (state) => {
     await assert.rejects(channel.configure({ appId: "cli_new4", appSecret: "super-secret-value" }), (e) => {
       assert.match(e.message, /旧的还在/);
@@ -380,14 +382,14 @@ test("configure(): 替换中途改名失败——profile list 仍只有一个 ve
   });
 });
 
-test("configure(): 临时名加不上时，旧配置原样不动", async () => {
+test("configure(): 临时名加不上时，旧配置原样不动", { skip: posixOnly }, async () => {
   await withFakeLark((s) => { writeFileSync(join(s, "profile"), "cli_old"); writeFileSync(join(s, "failadd"), "1"); }, async (state) => {
     await assert.rejects(channel.configure({ appId: "cli_new3", appSecret: "super-secret-value" }), /add failed on purpose/);
     assert.equal(readFileSync(join(state, "profile"), "utf8"), "cli_old");
   });
 });
 
-test("explainLarkFailure(): lark-cli 1.0.97 原样 stderr（多行 JSON + _notice.update）取出 error.message", async () => {
+test("explainLarkFailure(): lark-cli 1.0.97 原样 stderr（多行 JSON + _notice.update）取出 error.message", { skip: posixOnly }, async () => {
   const { explainLarkFailure } = await import("../src/index.mjs");
   // 真机 lark-cli 1.0.97：`profile remove p`（唯一 profile），退出码 2，原样 stderr
   const raw = [
@@ -413,7 +415,7 @@ test("explainLarkFailure(): lark-cli 1.0.97 原样 stderr（多行 JSON + _notic
   assert.equal(explainLarkFailure(raw), "cannot remove the only profile");
 });
 
-test("explainLarkFailure(): 多行缩进 JSON 也能取出 error.message", async () => {
+test("explainLarkFailure(): 多行缩进 JSON 也能取出 error.message", { skip: posixOnly }, async () => {
   const { explainLarkFailure } = await import("../src/index.mjs");
   const raw = JSON.stringify({ ok: false, error: { type: "validation", message: 'profile "versekit" already exists' } }, null, 2);
   assert.equal(explainLarkFailure(AI_BLOCK + raw + "\n"), 'profile "versekit" already exists');
