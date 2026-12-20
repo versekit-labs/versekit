@@ -227,11 +227,12 @@
 
         $step = '下载与校验 Node'
         $remedy = '请检查网络、磁盘空间，再运行安装命令'
-        $nodeArchive = Join-Path $stage 'node.zip'
+        $nodeArchive = Join-Path $stage "node-$($manifest.node.version)-win-x64.zip"
         Save-Asset $manifest.node.files.'win32-x64' $nodeArchive "Node $($manifest.node.version)"
         $step = '解压 Node'
         Say '正在解压 Node'
         Expand-Package $nodeArchive (Join-Path $stage 'node-files') $false
+        # Node's official ZIP nests node.exe inside node-v<version>-win-x64.
         $nodeExe = Find-Executable (Join-Path $stage 'node-files') 'node'
         $nodeVersion = & $nodeExe -v
         if ($LASTEXITCODE -ne 0 -or $nodeVersion -cne $manifest.node.version) {

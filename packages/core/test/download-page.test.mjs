@@ -274,7 +274,7 @@ test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展�
       browser_download_url: "https://github.com/biliup/biliup-rs/releases/download/v0.2.4/" + biliupName,
     });
   }
-  const windowsNode = "node-v26.13.1-win32-x64.zip";
+  const windowsNode = "node-v26.13.1-win-x64.zip";
   put(join(primary, windowsNode), "payload-windows-node");
   nodeSums.push(`${sha(readFileSync(join(primary, windowsNode)))}  ${windowsNode}`);
   put(join(primary, "SHASUMS256.txt"), nodeSums.join("\n") + "\n");
