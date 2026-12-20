@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { constants, accessSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { constants, accessSync, readFileSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,10 +72,10 @@ function approvedUrl(raw, local = false) {
   return url;
 }
 
-async function readManifest() {
+function readManifest() {
   const path = readEnv("HIFABU_RELEASE_MANIFEST") || join(app, "release-manifest.json");
   try {
-    const manifest = JSON.parse(await readFile(path, "utf8"));
+    const manifest = JSON.parse(readFileSync(path, "utf8"));
     if (manifest?.schema !== "hifabu.release/1" || !Object.keys(manifest.components ?? {}).length) throw new Error("invalid manifest");
     return manifest;
   } catch (err) {
@@ -84,7 +84,26 @@ async function readManifest() {
   }
 }
 
+function windowsUnavailable(name, manifest) {
+  if (process.platform === "win32" && process.arch === "x64" && manifest.components[name]?.missing?.["win32-x64"]) {
+    return `${name} 在 Windows 上暂不可用`;
+  }
+  return null;
+}
+
+export function componentUnavailable(name) {
+  if (process.platform !== "win32" || process.arch !== "x64") return null;
+  try {
+    return windowsUnavailable(name, readManifest());
+  } catch (err) {
+    if (err.code === "manifest_missing" || err.code === "manifest_invalid") return null;
+    throw err;
+  }
+}
+
 function lockedAsset(manifest, name) {
+  const unavailable = windowsUnavailable(name, manifest);
+  if (unavailable) throw failure("component_unsupported", unavailable);
   const entry = manifest.components[name];
   const file = entry?.files?.[`${process.platform}-${process.arch}`];
   if (!["darwin", "linux"].includes(process.platform) || !["arm64", "x64"].includes(process.arch)) {
@@ -121,7 +140,7 @@ function binaryIdentity(binary) {
 
 export async function listComponents() {
   let manifest, releaseError = null;
-  try { manifest = await readManifest(); }
+  try { manifest = readManifest(); }
   catch (err) { releaseError = err.message; }
 
   return { components: await Promise.all([...components].map(async ([name, spec]) => {
@@ -182,7 +201,7 @@ export async function installComponent(name, { offline = false } = {}) {
   if (componentBinary(name)) return { name, installed: true, already: true };
 
   const install = (async () => {
-    const lock = lockedAsset(await readManifest(), name);
+    const lock = lockedAsset(readManifest(), name);
     const bytes = await download(name, lock, offline);
     let stage;
     try {

@@ -45,7 +45,8 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
   const label = "Hifabu-install-" + randomUUID();
   const failedLabel = label + "-failed";
   const node = join(prefix, "node", "node.exe");
-  const cli = join(prefix, "app", "packages", "cli", "src", "vk.mjs");
+  const app = join(prefix, "app");
+  const cli = join(app, "packages", "cli", "src", "vk.mjs");
   const db = join(home, ".local", "state", "versekit", "vk.db");
   const queryTask = async (name) => {
     try {
@@ -186,6 +187,28 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     assert.ok(!requested.slice(marker).includes("/biliup.zip"));
     assert.equal(build().version, "97.0.2");
     assert.ok((await command("group", "list")).groups.some(({ id }) => id === group.id));
+    const { checks } = await command("doctor");
+    const expectUnavailable = (id, name) => assert.deepEqual(checks.find((check) => check.id === id), {
+      id, ok: false, detail: `${name} 在 Windows 上暂不可用`,
+    });
+    expectUnavailable("biliup", "biliup");
+    expectUnavailable("channel_feishu", "lark-cli");
+    const featureChecks = await exec(node, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import bili from "./packages/adapter-bilibili/src/index.mjs";
+      import feishu from "./packages/channel-feishu/src/index.mjs";
+      const biliup = "biliup 在 Windows 上暂不可用";
+      const lark = "lark-cli 在 Windows 上暂不可用";
+      assert.equal(bili.ready(), biliup);
+      await assert.rejects(bili.publish({}), { code: "component_missing", message: biliup });
+      await assert.rejects(bili.check({}), { code: "component_missing", message: biliup });
+      assert.equal(feishu.installed(), false);
+      assert.equal(feishu.ready(), lark);
+      await assert.rejects(feishu.createAppStart(), { code: "component_unsupported", message: lark });
+      await assert.rejects(feishu.status(), { code: "component_unsupported", message: lark });
+      assert.deepEqual(await feishu.probeEvents(), { ok: false, detail: lark, url: null });
+    `], { cwd: app, env, windowsHide: true, timeout: 10_000 });
+    assert.equal(featureChecks.stdout, "");
     assert.equal((await entries()).length, 1);
     assert.ok(existsSync(db));
     for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),

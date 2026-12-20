@@ -7,6 +7,12 @@ APP_COMMIT_STAMP='$Format:%H$'
 main() {
   set -euo pipefail
 
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      printf '检测到 Windows，请在 Windows PowerShell 里运行：irm https://hifabu.com/download/install.ps1 | iex\n' >&2
+      return 1 ;;
+  esac
+
   # 旧更新器从本地源码包运行这份脚本，并在安装后负责自检和退回。
   if [ "${HIFABU_UPDATE-${VERSEKIT_UPDATE:-}}" = 1 ] &&
     [[ "${HIFABU_APP_URL-${VERSEKIT_APP_URL:-}}" = file:///* ]]; then

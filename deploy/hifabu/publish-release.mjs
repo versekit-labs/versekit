@@ -13,6 +13,7 @@ import { gzipSync } from "node:zlib";
 
 const publicUrl = "https://hifabu.com/download/";
 const publicDirectory = "/var/www/hifabu/download";
+const manifestMarker = "@HIFABU_RELEASE_MANIFEST@";
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 const appSizeLimit = 5_000_000;
 const platforms = {
@@ -303,10 +304,9 @@ function stageDependencies(root, input, secondBiliup, online) {
 
 function renderInstaller(path, manifest) {
   const template = localFile(path).toString();
-  const marker = "@HIFABU_RELEASE_MANIFEST@";
-  const [before, after, extra] = template.split(marker);
+  const [before, after, extra] = template.split(manifestMarker);
   if (after === undefined || extra !== undefined || !template.startsWith("#!")) {
-    fail("release_installer", `安装模板必须以 shebang 开头，只含一个 ${marker}。`);
+    fail("release_installer", `安装模板必须以 shebang 开头，只含一个 ${manifestMarker}。`);
   }
   const literal = "'" + json(manifest).trimEnd().replaceAll("'", "'\\''") + "'";
   const script = before + literal + after;
@@ -318,6 +318,15 @@ function renderInstaller(path, manifest) {
   return script;
 }
 
+function renderWindowsInstaller(path, manifest) {
+  const installer = localFile(path);
+  if (!installer.length) fail("release_installer", "请提供非空的 PowerShell 安装脚本。");
+  const [before, after, extra] = installer.toString().split(manifestMarker);
+  if (after === undefined) return installer; // Keep supporting pre-rendered scripts.
+  if (extra !== undefined) fail("release_installer", `PowerShell 模板只可含一个 ${manifestMarker}。`);
+  return before + json(manifest).trimEnd() + after;
+}
+
 function build(root, release, options, online) {
   const { version } = release;
   const directory = join(root, version);
@@ -325,8 +334,6 @@ function build(root, release, options, online) {
   const archive = appArchive(release);
   const notes = localFile(options.changelog).toString().trimEnd();
   if (!notes.trim()) fail("release_changelog", "请提供非空的本版 CHANGELOG。");
-  const windowsInstaller = localFile(options["windows-installer"]);
-  if (!windowsInstaller.length) fail("release_installer", "请提供非空的 PowerShell 安装脚本。");
   mkdirSync(directory, { mode: 0o755 });
   mkdirSync(join(root, "deps"), { mode: 0o755 });
   const { node, ...components } = stageDependencies(root, options["deps-dir"], options["biliup-second-dir"], online);
@@ -339,7 +346,8 @@ function build(root, release, options, online) {
   writeFileSync(join(directory, "CHANGELOG.md"), notes + "\n");
   writeFileSync(join(directory, "manifest.json"), json(manifest));
   writeFileSync(join(directory, "install.sh"), renderInstaller(options["installer-template"], manifest));
-  writeFileSync(join(directory, "install.ps1"), windowsInstaller);
+  writeFileSync(join(directory, "install.ps1"), renderWindowsInstaller(options["windows-installer"], manifest));
+  copyFileSync(fileURLToPath(new URL("../../install.ps1", import.meta.url)), join(root, "install.ps1"));
   const sums = readdirSync(directory).sort().map((file) => `${digest(localFile(join(directory, file)))}  ${file}`);
   writeFileSync(join(directory, "SHA256SUMS"), sums.join("\n") + "\n");
   return manifest;
@@ -436,7 +444,7 @@ function replacePublicFile(stage, destination, name, content) {
   renameSync(source, join(destination, name));
 }
 
-function activateVersion(stage, destination, version, downloadPage) {
+function activateVersion(stage, destination, version, downloadPage, windowsEntry) {
   const versions = join(destination, "versions");
   requireDirectory(versions);
   const withdrawals = readJsonIfPresent(join(versions, "withdrawn.json"), {});
@@ -444,6 +452,7 @@ function activateVersion(stage, destination, version, downloadPage) {
   const latest = latestPointer(destination, version);
   replacePublicFile(stage, destination, "versions/index.html", versionsPage(releasesIn(destination), withdrawals));
   if (downloadPage) replacePublicFile(stage, destination, "index.html", downloadPage);
+  replacePublicFile(stage, destination, "install.ps1", windowsEntry);
   replacePublicFile(stage, destination, "latest.json", json(latest));
 }
 
@@ -480,7 +489,7 @@ function publish(stage, destination, manifest, activate, downloadPage) {
     renameSync(candidate, target);
   }
   if (activate) {
-    activateVersion(stage, destination, version, downloadPage);
+    activateVersion(stage, destination, version, downloadPage, localFile(join(stage, "install.ps1")));
   } else {
     console.log(`候选版本 ${version} 已就位。完成全新安装和升级验证后，使用 --activate 切换 latest.json。`);
   }
@@ -522,7 +531,7 @@ function releaseFiles(root, version) {
 const remoteStageName = /^\.publish-release\.[a-zA-Z0-9]{8}$/;
 const shellQuote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-function receiveRelease({ destination, upload, version, expected, activate, downloadPage }) {
+function receiveRelease({ destination, upload, version, expected, activate, downloadPage, windowsEntry }) {
   if (!semver.test(version) || (!activate && (dirname(upload) !== destination || !remoteStageName.test(basename(upload))))) {
     fail("release_upload", "远端暂存路径或版本无效。");
   }
@@ -551,7 +560,8 @@ function receiveRelease({ destination, upload, version, expected, activate, down
       if (typeof downloadPage !== "string" || !downloadPage.includes(version) || !downloadPage.includes(installSha)) {
         fail("release_upload", "远端下载页内容与版本清单或安装脚本校验值不匹配。");
       }
-      activateVersion(stage, destination, version, downloadPage);
+      if (typeof windowsEntry !== "string" || !windowsEntry.trim()) fail("release_upload", "缺少公开的 PowerShell 安装入口。");
+      activateVersion(stage, destination, version, downloadPage, windowsEntry);
     } else {
       publish(upload, destination, manifest, false);
     }
@@ -579,7 +589,10 @@ function uploadRelease(host, stage, { version }, activate, downloadPage) {
   try {
     if (upload) execFileSync("scp", ["-r", "--", join(stage, version), join(stage, "deps"), `${host}:${upload}/`]);
     const payload = { destination, upload, version, expected, activate };
-    if (activate) payload.downloadPage = downloadPage;
+    if (activate) {
+      payload.downloadPage = downloadPage;
+      payload.windowsEntry = localFile(join(stage, "install.ps1")).toString();
+    }
     const request = shellQuote(JSON.stringify(payload));
     const output = ssh(`node --input-type=module - --receive-release ${request}`, script);
     if (output) process.stdout.write(output);
@@ -604,7 +617,7 @@ function preview(stage, options, manifest, downloadPage) {
   writeFileSync(join(stage, "index.html"), downloadPage);
   writeFileSync(join(stage, "versions", "index.html"), versionsPage(versions, withdrawals));
   writeFileSync(join(stage, "latest.json"), json(latestPointer(stage, version)));
-  const files = [...releaseFiles(stage, version), "index.html", "versions/index.html", "latest.json"];
+  const files = [...releaseFiles(stage, version), "index.html", "versions/index.html", "install.ps1", "latest.json"];
   printPlan(stage, files);
   if (options["output-dir"]) {
     const output = resolve(options["output-dir"]);
@@ -707,7 +720,7 @@ async function main() {
   --fetch-biliup <新目录>  # 从另一网络下载
   [--dry-run [--output-dir <新目录>]] [--host <SSH 别名> | --publish-dir <下载根目录>] [--activate]
     --deps-dir <首份依赖> --biliup-second-dir <第二份 biliup>
-    --installer-template <Bash 模板> --windows-installer <PowerShell 脚本> --changelog <本版说明>
+    --installer-template <Bash 模板> --windows-installer <PowerShell 模板或已渲染脚本> --changelog <本版说明>
   --publish-dir <下载根目录> --prune [--confirm-prune <清理清单哈希>]
   --publish-dir <下载根目录> --withdraw <版本> --reason <原因> [--replacement <已验证旧版本>]`);
     return;

@@ -8,7 +8,7 @@ import { paths, getMeta, isInitialised, open } from "./index.mjs";
 import { COPY_LIMITS, unverifiedCopyPlatforms } from "./store.mjs";
 import { COVER_SPECS } from "./plan-rules.mjs";
 import { coverPlatformLabel } from "./cover-selection.mjs";
-import { componentBinary } from "./components.mjs";
+import { componentBinary, componentUnavailable } from "./components.mjs";
 
 /** 这些红灯不阻塞使用（还没配账号、还没配对通道），所以不算整体失败。 */
 export const OPTIONAL_CHECKS = ["copy_limits", "cover_specs", "adapters", "channel_feishu", "browser_profile", "accounts", "daemon", "account_probe", "proxy", "biliup"];
@@ -56,9 +56,10 @@ export function doctorReport({
 
   const chrome = browserReady();
   add("chrome", chrome === null, chrome ?? "已找到 Chrome", chrome);
-  const biliup = componentBinary("biliup");
-  add("biliup", Boolean(biliup), biliup ?? "未找到 B 站投稿组件 biliup",
-    biliup ? null : "将 biliup 加入 PATH，或设置 HIFABU_BILIUP_BIN 指向它");
+  const biliupUnavailable = componentUnavailable("biliup");
+  const biliup = biliupUnavailable ? null : componentBinary("biliup");
+  add("biliup", Boolean(biliup), biliupUnavailable ?? biliup ?? "未找到 B 站投稿组件 biliup",
+    biliup || biliupUnavailable ? null : "将 biliup 加入 PATH，或设置 HIFABU_BILIUP_BIN 指向它");
   const profile = browser.profile ?? null;
   const port = browser.port ?? null;
   add(
@@ -116,8 +117,10 @@ export function doctorReport({
   add("cover_specs", uncheckedCovers.length === 0,
     uncheckedCovers.length ? `${uncheckedCovers.map(coverPlatformLabel).join("、")}的封面规格未核实` : "平台封面规格均已核实");
 
-  const feishu = initialised ? open({ readonly: true }).prepare("SELECT COUNT(*) n FROM channel_binding WHERE channel='feishu'").get().n > 0 : false;
-  add("channel_feishu", feishu, feishu ? "已配对" : "未配对", feishu ? null : "vk channel bind feishu");
+  const larkUnavailable = componentUnavailable("lark-cli");
+  const feishu = !larkUnavailable && initialised && open({ readonly: true }).prepare("SELECT COUNT(*) n FROM channel_binding WHERE channel='feishu'").get().n > 0;
+  add("channel_feishu", feishu, larkUnavailable ?? (feishu ? "已配对" : "未配对"),
+    feishu || larkUnavailable ? null : "vk channel bind feishu");
 
   const passed = checks.filter((c) => c.ok).length;
   return {
