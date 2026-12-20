@@ -105,9 +105,10 @@ function render(title, content, { session, owner, admin = false, copy = false } 
 
 function downloadPanel(downloadUrl) {
   const href = downloadUrl || "/download/";
+  const windowsHref = `${href.split("#")[0]}#install-windows`;
   return `<section class="panel"><h2>下载发布机</h2>
     <p class="sub">装在和你手机同一个网络的那台电脑上。平台账号只在这台电脑上登录。</p>
-    <div class="actions"><a class="primary" href="${escapeHtml(href)}">下载 Mac 版</a><span class="sub">Windows 版还没有</span></div>
+    <div class="actions"><a class="primary" href="${escapeHtml(href)}">下载 Mac 版</a><a class="link-secondary" href="${escapeHtml(windowsHref)}">Windows 安装说明</a></div>
     <p class="sub">打开下载页查看当前版本、校验值和安装步骤。</p></section>`;
 }
 

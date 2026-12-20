@@ -301,5 +301,7 @@ test("ACC-release-05: 未配置 HIFABU_MAC_DOWNLOAD_URL 时「我的 Hifabu」�
   const page = await res.text();
   assert.ok(page.includes('href="/download/">下载</a>'));
   assert.ok(page.includes('href="/download/">下载 Mac 版</a>'));
-  assert.doesNotMatch(page, /暂未提供|第一次打开会被系统拦一下|仍要打开/);
+  assert.ok(page.includes('href="/download/#install-windows">Windows 安装说明</a>'));
+  assert.doesNotMatch(page, /Windows 版还没有|暂未提供|第一次打开会被系统拦一下|仍要打开/);
+  assert.doesNotMatch(page, /<code[\s>]|install\.ps1|install\.sh|\birm\s|\bcurl\s/);
 });
