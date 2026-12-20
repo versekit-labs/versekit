@@ -77,7 +77,7 @@ function writeCredential(filename, data, { replace = true } = {}) {
 
 function runSecretTool(command, args, input) {
   // Both tools can print secrets or echo input on failure. Keep their output private.
-  return spawnSync(command, args, { input, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15_000, maxBuffer: 16_384 });
+  return spawnSync(command, args, { input, encoding: "utf8", stdio: "pipe", timeout: 15_000, maxBuffer: 16_384 });
 }
 
 function secretTool(storage, deviceId) {

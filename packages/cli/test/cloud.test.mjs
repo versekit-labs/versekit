@@ -13,7 +13,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { migrate, paths } from "../../core/src/index.mjs";
+import { close as closeCore, migrate, paths } from "../../core/src/index.mjs";
 import { daemonSocketAddress, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
 import { createCloudServer, machineKeyPath, sessionCookieName } from "../../cloud/src/server.mjs";
@@ -126,6 +126,7 @@ test("CLI 等待本地 IPC 就绪，慢 HTTP 响应也不会触发重复启动",
     bindSocket.resolve();
     respondNow.resolve();
     if (startup) await startup.then((daemon) => daemon.close(), () => {});
+    closeCore();
     if (originalHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = originalHome;
     rmSync(home, { recursive: true, force: true });

@@ -167,7 +167,13 @@ export function cleanupNow() {
   for (const d of list) {
     try {
       fs.rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-    } catch {}
+    } catch (err) {
+      // Windows can't unlink the databases still open in this process's exit handler.
+      // The suite runner will retry once the test process has released its handles.
+      if (process.platform === "win32" && TEST_ROOT && ["EBUSY", "EPERM", "ENOTEMPTY"].includes(err.code)) {
+        fs.appendFileSync(join(TEST_ROOT, ".cleanup-after-exit"), d + "\n");
+      }
+    }
     dirs.delete(d);
   }
 }

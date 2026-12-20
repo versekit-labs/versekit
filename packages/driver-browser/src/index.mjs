@@ -356,13 +356,17 @@ function portListenerPids(port, family = "") {
   }
 }
 
-/** 这个端口上监听的进程实际用的 `--user-data-dir`。查不出来按归属不明处理。 */
-export function chromeUserDataDirOnPort(port) {
+function chromeListenerOnPort(port) {
   for (const pid of portListenerPids(port)) {
     const profile = chromeUserDataDirForPid(pid);
-    if (profile) return profile;
+    if (profile) return { pid: Number(pid), profile };
   }
   return null;
+}
+
+/** 这个端口上监听的进程实际用的 `--user-data-dir`。查不出来按归属不明处理。 */
+export function chromeUserDataDirOnPort(port) {
+  return chromeListenerOnPort(port)?.profile ?? null;
 }
 
 function samePath(a, b) {
@@ -462,13 +466,14 @@ async function pickPort(accountId, profile, rejectedPorts) {
       const marker = readMarker(profile);
       // 只接管「标记对得上」的实例；端口上如果住着别人，顺延，绝不借用。
       if (marker?.accountId === accountId && Number(marker.port) === port) {
-        if (!portBelongsToProfile(port, profile)) {
+        const listener = chromeListenerOnPort(port);
+        if (!samePath(listener?.profile, profile)) {
           // 标记过期：端口上的 Chrome 用的不是本账号的 profile（别人的号）。不接管、清标记、换端口。
           removeMarker(profile);
           continue;
         }
         claimedPorts.set(port, accountId);
-        return { port, adopted: true, pid: marker.pid ?? null, headless: marker.headless };
+        return { port, adopted: true, pid: listener.pid, headless: marker.headless };
       }
       continue;
     }
@@ -490,7 +495,8 @@ async function startChrome({ accountId, port, profile, headless, network, deadli
   // Windows cannot execute the test fixture's Node shebang directly.
   const nodeFixture = isWindows && process.env.NODE_TEST_CONTEXT && chrome.endsWith(".mjs");
   const child = spawn(nodeFixture ? process.execPath : chrome, nodeFixture ? [chrome, ...args] : args, {
-    detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+    // Chrome's GUI executable already has no console. Keep sign-in windows visible.
+    detached: true, windowsHide: headless || Boolean(nodeFixture), stdio: ["ignore", "ignore", "pipe"],
   });
   child.unref();
   child.stderr.unref();
@@ -1526,15 +1532,19 @@ async function finishCloseAccount(id) {
   const marker = readMarker(profile);
   const port = instance?.port ?? Number(marker?.port);
   if (!instance && (marker?.accountId !== id || !Number.isInteger(port))) return false;
-  if (!instance && (await up(port)) && !portBelongsToProfile(port, profile)) {
-    // 标记过期，端口上是别人的 Chrome：绝不关它、不按 pid 杀，只清自己的标记。
-    removeMarker(profile);
-    return false;
+  let listener;
+  if (!instance && await up(port)) {
+    listener = chromeListenerOnPort(port);
+    if (!samePath(listener?.profile, profile)) {
+      // 标记过期，端口上是别人的 Chrome：绝不关它、不按 pid 杀，只清自己的标记。
+      removeMarker(profile);
+      return false;
+    }
   }
 
-  const pid = instance?.pid ?? marker?.pid;
+  const pid = instance?.pid ?? listener?.pid ?? marker?.pid;
   // 接管来的标记可能留着已被复用的 PID。只等待或给确认属于该 profile 的进程发信号。
-  const ownsPid = instance?.child || samePath(chromeUserDataDirForPid(pid), profile);
+  const ownsPid = listener || instance?.child || samePath(chromeUserDataDirForPid(pid), profile);
   await closeBrowser(port, ownsPid ? pid : null);
   clearStaleSingleton(profile, pid);
   forget(id);
@@ -1608,11 +1618,12 @@ export async function adoptOrphanAccounts() {
       removeMarker(profile);
       continue;
     }
-    if (!portBelongsToProfile(port, profile)) {
+    const listener = chromeListenerOnPort(port);
+    if (!samePath(listener?.profile, profile)) {
       removeMarker(profile); // 端口被别的 profile 的 Chrome 占着：标记过期，不认领
       continue;
     }
-    const instance = { accountId: name, profile, port, pid: marker.pid ?? null, tabs: new Set(), slotHeld: false, headless: marker.headless === true, network: marker.network ?? "system" };
+    const instance = { accountId: name, profile, port, pid: listener.pid, tabs: new Set(), slotHeld: false, headless: marker.headless === true, network: marker.network ?? "system" };
     if (activeInstances < POOL_LIMIT) {
       activeInstances += 1;
       instance.slotHeld = true;

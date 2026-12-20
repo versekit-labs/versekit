@@ -3,12 +3,13 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { findChrome } from "../../driver-browser/src/index.mjs";
+import { serviceEnvVars } from "../src/service.mjs";
 
 const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const windowsOnly = process.platform !== "win32" && "exercises Windows native IPC and executables";
@@ -28,6 +29,8 @@ test("ACC-win-01: Windows serves /today and runs doctor with native executables"
     HIFABU_BILIUP_BIN: "",
     PATH: [bin, process.env.PATH].join(delimiter),
   };
+  assert.deepEqual(serviceEnvVars({ HIFABU_PREFIX: env.HIFABU_PREFIX, Path: bin }).PATH.split(delimiter),
+    [join(env.HIFABU_PREFIX, "bin"), dirname(process.execPath), bin]);
   const run = async (...args) => {
     const { stdout } = await exec(process.execPath, [cli, ...args], { env, windowsHide: true, timeout: 5000 });
     return JSON.parse(stdout);

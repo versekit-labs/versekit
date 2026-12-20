@@ -6,7 +6,7 @@ import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
 
@@ -58,7 +58,7 @@ test("ACC-shipinhao-01 移植：文件头写来源；工厂里的硬编码一个
   const files = [];
   const walk = (d) => { for (const n of readdirSync(d)) { const p = join(d, n); statSync(p).isDirectory() ? walk(p) : files.push(p); } };
   walk(dir);
-  const code = files.filter((f) => /\.mjs$/.test(f) && !f.includes("/test/"));
+  const code = files.filter((f) => /\.mjs$/.test(f) && !f.includes(`${sep}test${sep}`));
   const all = code.map((f) => readFileSync(f, "utf8")).join("\n");
   assert.match(readFileSync(join(dir, "src/form.mjs"), "utf8"), /^.*ported from trustbridge@1f9c92f videos\/factory\/publishers\/channels\.mjs/m);
   assert.match(readFileSync(join(dir, "src/login.mjs"), "utf8"), /ported from trustbridge@1f9c92f videos\/factory\/keepalive\.mjs/);

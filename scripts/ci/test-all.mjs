@@ -104,6 +104,21 @@ const ownedDirs = [root];
 try {
   ownedDirs.push(...readFileSync(join(root, ".created"), "utf8").split("\n").filter(Boolean));
 } catch {}
+if (process.platform === "win32") {
+  let deferred = [];
+  try {
+    deferred = readFileSync(join(root, ".cleanup-after-exit"), "utf8").split("\n").filter(Boolean);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  for (const dir of new Set(deferred)) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (err) {
+      leftovers.push(`临时目录 ${dir} 未能清理（${err.code}）`);
+    }
+  }
+}
 // 服务可能在 HOME 被删除之后继续运行，检查时也要保留已记账的路径。
 const services = testServiceProcesses(ownedDirs, ["serve", "update"]);
 for (const { pid, home, action } of services) leftovers.push(`vk.mjs ${action} 进程 pid ${pid}（HOME=${home}）`);

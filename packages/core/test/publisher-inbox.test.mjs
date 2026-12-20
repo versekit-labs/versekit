@@ -75,8 +75,10 @@ test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，�
   assert.equal(inbox.status().lastRegistration.ok, false);
   const file = join(stateDir, "inbox.json");
   const original = statSync(file);
-  assert.equal(original.mode & 0o777, 0o600);
-  assert.equal(statSync(join(stateDir, "inbox-publisher.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(original.mode & 0o777, 0o600);
+    assert.equal(statSync(join(stateDir, "inbox-publisher.json")).mode & 0o777, 0o600);
+  }
   const key = read(file);
   assert.equal(probes, 1);
   time += 29_999;
@@ -132,7 +134,7 @@ test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，�
   assert.deepEqual(tailscaleAddresses({ tun0: TAILSCALE }, "linux"), []);
 });
 
-test("ACC-direct-03 端口和钥匙跨重启保留，上传续传，钥匙到期才轮换，另一账号隔离", async (t) => {
+test("ACC-direct-03 / ACC-win-01：端口和钥匙跨重启保留，上传续传，钥匙到期才轮换，另一账号隔离", async (t) => {
   const stateDir = localDir(t);
   const secondDir = localDir(t);
   let now = Date.now();
@@ -149,7 +151,9 @@ test("ACC-direct-03 端口和钥匙跨重启保留，上传续传，钥匙到期
   await first.start();
   await second.start();
   const pointerFile = join(stateDir, "inbox.json");
+  const keyFile = join(stateDir, "inbox-publisher.json");
   const original = read(pointerFile);
+  const originalKey = read(keyFile).keys.inboxKey;
   const another = read(join(secondDir, "inbox.json"));
   assert.notEqual(original.port, another.port);
   const data = "firstsecond";
@@ -163,6 +167,7 @@ test("ACC-direct-03 端口和钥匙跨重启保留，上传续传，钥匙到期
   await first.start();
   const restarted = read(pointerFile);
   assert.deepEqual(restarted, original);
+  assert.equal(read(keyFile).keys.inboxKey, originalKey);
   const partial = await send(restarted, "GET", `${path}/status`, undefined, now);
   assert.deepEqual(await partial.json(), { received: 5, complete: false });
   assert.equal((await send(restarted, "PUT", `${path}?total=${data.length}&offset=5`, data.slice(5), now)).status, 201);
