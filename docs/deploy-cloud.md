@@ -99,7 +99,7 @@ claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu
 
 协调器在一批改动合并并验收后发版。首发时先就位并验证正式版，再切换 main 上的旧安装入口与后台更新。发版使用含本版 `package.json` 的 `app-v<版本>` tag，由协调器检出干净的 tag。版本日期取 tag 日期（UTC）。程序包直接读取 Git 中的字节，固定归档元数据，保留可执行位，并限制在 5 MB 内。包内文件包括各工作区的运行代码和包元数据、Web 静态文件、`bin/`、演示数据入口及许可文件。
 
-准备本版发版说明，并通过 `--installer-template` 指定仓库内的安装模板。发布脚本把清单直接嵌入生成的 Bash 安装器，并执行 `bash -n`。说明格式见[发版说明骨架](../CHANGELOG.md)。模板见 [deploy/hifabu/install-template.sh](../deploy/hifabu/install-template.sh)。
+准备本版发版说明，通过 `--installer-template` 指定 Bash 模板，通过 `--windows-installer` 指定本版可发布的 PowerShell 安装脚本。发布脚本把清单嵌入 Bash 安装器并执行 `bash -n`，PowerShell 脚本按原始字节复制为同一版本目录下的 `install.ps1`。两份安装脚本都列在 `SHA256SUMS` 中，历史版本页 `/download/versions/` 提供安装脚本和校验和链接。说明见[发版说明骨架](../CHANGELOG.md)。Bash 模板见 [deploy/hifabu/install-template.sh](../deploy/hifabu/install-template.sh)。
 
 ### 准备上游文件与离线预览
 
@@ -110,7 +110,9 @@ node deploy/hifabu/publish-release.mjs --fetch-deps /path/to/upstream-a
 node deploy/hifabu/publish-release.mjs --fetch-biliup /path/to/upstream-b
 ```
 
-清单覆盖 macOS 和 Linux 的 arm64、x64 包。Node 对照上游 `SHASUMS256.txt`，lark-cli 对照上游 `checksums.txt`。biliup-rs `v0.2.4` 要求两个网络下载的压缩包 SHA-256 相同，并与该 tag 的 GitHub 发布资产摘要一致。正式发布会重新获取上游校验数据，任一校验失败或无法获取数据时退出。lark-cli `v1.0.97` 的原包含 MIT 许可。biliup-rs 同样采用 MIT，发布时将带原版权声明的完整许可作为 `deps/` 同版文件公开，清单的 `licenseUrl` 指向它。两项镜像均保留原包字节。 [biliup-rs 许可](https://github.com/biliup/biliup-rs/blob/v0.2.4/LICENSE) · [lark-cli 许可](https://github.com/larksuite/cli/blob/v1.0.97/LICENSE) · [lark-cli 打包配置](https://github.com/larksuite/cli/blob/v1.0.97/.goreleaser.yml)
+清单覆盖 macOS 和 Linux 的 arm64、x64 包，以及 `win32-x64`。Windows 的 Node、biliup-rs `v0.2.4` 和 lark-cli `v1.0.97` 都使用上游 ZIP 包。Node 对照上游 `SHASUMS256.txt`，lark-cli 对照上游 `checksums.txt`。biliup-rs 要求两个网络下载的压缩包 SHA-256 相同，并与该 tag 的 GitHub 发布资产摘要一致。镜像均保留原包字节。 [biliup-rs 发布资产](https://github.com/biliup/biliup-rs/releases/expanded_assets/v0.2.4) · [lark-cli 发布资产](https://github.com/larksuite/cli/releases/expanded_assets/v1.0.97)
+
+如果上游的 GitHub 发布资产中没有某个可选组件的 Windows x64 包，发版照常进行，组件清单记为 `missing.win32-x64: "upstream-unavailable"`。正式发布会重新获取上游资产和校验数据。已发布的包缺少下载文件、缺少上游校验和或校验失败时中止发版。lark-cli 的原包含 MIT 许可。biliup-rs 同样采用 MIT，发布时将带原版权声明的完整许可作为 `deps/` 同版文件公开，清单的 `licenseUrl` 指向它。 [biliup-rs 许可](https://github.com/biliup/biliup-rs/blob/v0.2.4/LICENSE) · [lark-cli 许可](https://github.com/larksuite/cli/blob/v1.0.97/LICENSE)
 
 下面的命令从本地输入生成预览，输出待发布的相对路径和 SHA-256。可选的 `--output-dir` 指向尚不存在的目录，省略时仅打印校验和。历史列表的预览默认只列候选版本。可以通过 `--publish-dir` 读入本机已有的版本目录。正式激活时，历史列表从目标机上的版本目录生成。开发机可运行 `node --test packages/core/test/publish-release.test.mjs`，用临时 Git 仓库和本地上游替身复现。
 
@@ -119,6 +121,7 @@ release_inputs=(
   --deps-dir /path/to/upstream-a
   --biliup-second-dir /path/to/upstream-b
   --installer-template deploy/hifabu/install-template.sh
+  --windows-installer /path/to/versioned/install.ps1
   --changelog /path/to/release-notes.md
 )
 preview="$(mktemp -d)"

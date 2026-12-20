@@ -20,29 +20,34 @@ const platforms = {
   "darwin-x64": ["x86_64-macos", "darwin-amd64"],
   "linux-arm64": ["aarch64-linux", "linux-arm64"],
   "linux-x64": ["x86_64-linux", "linux-amd64"],
+  "win32-x64": ["x86_64-windows", "windows-amd64"],
 };
+const windows = "win32-x64";
 const nodeVersion = "v26.13.1";
 const biliupVersion = "v0.2.4";
 const larkVersion = "1.0.97";
 const nodeDist = `https://nodejs.org/dist/${nodeVersion}/`;
 const biliupRelease = `https://github.com/biliup/biliup-rs/releases/download/${biliupVersion}/`;
 const larkRelease = `https://github.com/larksuite/cli/releases/download/v${larkVersion}/`;
+const releaseAssets = (name, repo, tag) => [`${name}-release.json`, `https://api.github.com/repos/${repo}/releases/tags/${tag}`];
+const biliupAssets = releaseAssets("biliup", "biliup/biliup-rs", biliupVersion);
 const dependencies = [
   {
     name: "node", version: nodeVersion, origin: nodeDist,
     checksums: ["SHASUMS256.txt", nodeDist + "SHASUMS256.txt"],
-    filename: (platform) => `node-${nodeVersion}-${platform}.tar.gz`,
+    filename: (platform) => `node-${nodeVersion}-${platform}.${platform === windows ? "zip" : "tar.gz"}`,
   },
   {
     name: "biliup", version: biliupVersion, origin: biliupRelease,
-    checksums: ["biliup-release.json", `https://api.github.com/repos/biliup/biliup-rs/releases/tags/${biliupVersion}`],
+    tag: biliupVersion, assets: biliupAssets, checksums: biliupAssets,
     license: [`biliup-rs-${biliupVersion}-LICENSE.txt`, `https://raw.githubusercontent.com/biliup/biliup-rs/${biliupVersion}/LICENSE`],
-    filename: (platform) => `biliupR-${biliupVersion}-${platforms[platform][0]}.tar.xz`,
+    filename: (platform) => `biliupR-${biliupVersion}-${platforms[platform][0]}.${platform === windows ? "zip" : "tar.xz"}`,
   },
   {
     name: "lark-cli", version: larkVersion, origin: larkRelease,
+    tag: `v${larkVersion}`, assets: releaseAssets("lark-cli", "larksuite/cli", `v${larkVersion}`),
     checksums: ["checksums.txt", larkRelease + "checksums.txt"],
-    filename: (platform) => `lark-cli-${larkVersion}-${platforms[platform][1]}.tar.gz`,
+    filename: (platform) => `lark-cli-${larkVersion}-${platforms[platform][1]}.${platform === windows ? "zip" : "tar.gz"}`,
   },
 ];
 
@@ -187,12 +192,22 @@ function fetchDependencies(root, secondBiliupOnly) {
   try {
     if (lstatSync(root, { throwIfNoEntry: false })) fail("release_input", `下载目录已经存在：${root}`);
     for (const dep of selected) {
+      let assets;
+      if (dep.assets) {
+        const [name, url] = dep.assets;
+        download(url, join(stage, name));
+        assets = readReleaseAssets(dep, localFile(join(stage, name)));
+        if (secondBiliupOnly) rmSync(join(stage, name));
+      }
       for (const platform of Object.keys(platforms)) {
         const name = dep.filename(platform);
+        if (platform === windows && assets && !assets.has(name)) continue;
         download(dep.origin + name, join(stage, name));
       }
       if (!secondBiliupOnly) {
-        for (const [name, url] of [dep.checksums, dep.license].filter(Boolean)) download(url, join(stage, name));
+        for (const [name, url] of [dep.checksums, dep.license].filter((source) => source && source !== dep.assets)) {
+          download(url, join(stage, name));
+        }
       }
     }
     mkdirSync(root);
@@ -207,27 +222,29 @@ function fetchDependencies(root, secondBiliupOnly) {
   }
 }
 
-function expectedChecksums(dep, bytes) {
+function readReleaseAssets(dep, bytes) {
+  const release = JSON.parse(bytes.toString());
+  if (release.tag_name !== dep.tag || !Array.isArray(release.assets)) {
+    fail("release_checksum", `${dep.name} 的 GitHub 资产清单与固定版本不符。`);
+  }
+  const assets = new Map();
+  for (const { name, digest, browser_download_url } of release.assets) {
+    if (typeof name !== "string" || assets.has(name) || browser_download_url !== dep.origin + name) {
+      fail("release_checksum", `${dep.name} 的 GitHub 发布资产条目无效：${name}。`);
+    }
+    assets.set(name, digest);
+  }
+  return assets;
+}
+
+function expectedChecksums(bytes) {
   const checksums = new Map();
-  function add(name, sha256) {
+  for (const line of bytes.toString().split(/\r?\n/)) {
+    const match = /^([a-fA-F0-9]{64})[ \t]+\*?(\S+)[ \t]*$/.exec(line);
+    if (!match) continue;
+    const [, sha256, name] = match;
     if (checksums.has(name)) fail("release_checksum", `上游校验清单包含重复条目：${name}`);
     checksums.set(name, sha256.toLowerCase());
-  }
-  if (dep.name === "biliup") {
-    const release = JSON.parse(bytes.toString());
-    if (release.tag_name !== dep.version || !Array.isArray(release.assets)) {
-      fail("release_checksum", "biliup 的 GitHub 资产清单与固定版本不符。");
-    }
-    for (const asset of release.assets) {
-      if (/^sha256:[a-fA-F0-9]{64}$/.test(asset.digest) && asset.browser_download_url === dep.origin + asset.name) {
-        add(asset.name, asset.digest.slice(7));
-      }
-    }
-  } else {
-    for (const line of bytes.toString().split(/\r?\n/)) {
-      const match = /^([a-fA-F0-9]{64})[ \t]+\*?(\S+)[ \t]*$/.exec(line);
-      if (match) add(match[2], match[1]);
-    }
   }
   return checksums;
 }
@@ -242,15 +259,25 @@ function stageDependencies(root, input, secondBiliup, online) {
       download(url, path);
       return localFile(path);
     };
-    const checksums = expectedChecksums(dep, upstreamInput(dep.checksums));
+    const assets = dep.assets && readReleaseAssets(dep, upstreamInput(dep.assets));
+    const usesAssetDigest = dep.checksums === dep.assets;
+    const checksums = usesAssetDigest ? undefined : expectedChecksums(upstreamInput(dep.checksums));
     const manifest = { version: dep.version, files: {} };
     for (const platform of Object.keys(platforms)) {
       const name = dep.filename(platform);
-      writeFileSync(file(name), localFile(join(input, name)));
-      const mirrored = localFile(file(name));
+      if (platform === windows && assets && !assets.has(name)) {
+        if (checksums?.has(name)) fail("release_checksum", `上游资产清单缺少校验和中列出的文件：${name}。`);
+        manifest.missing = { [platform]: "upstream-unavailable" };
+        console.warn(`[release_component_unavailable] ${dep.name} ${dep.version} 上游未发布 Windows x64 包。`);
+        continue;
+      }
+      const mirrored = localFile(join(input, name));
       const sha256 = digest(mirrored);
-      if (mirrored.length === 0 || sha256 !== checksums.get(name)) {
-        fail("release_checksum", `上游 SHA-256 不匹配：${name}（预期 ${checksums.get(name) ?? "缺失"}，实算 ${sha256}）。`);
+      const expected = usesAssetDigest
+        ? /^sha256:([a-fA-F0-9]{64})$/.exec(assets.get(name))?.[1].toLowerCase()
+        : checksums.get(name);
+      if (mirrored.length === 0 || sha256 !== expected) {
+        fail("release_checksum", `上游 SHA-256 不匹配：${name}（预期 ${expected ?? "缺失"}，实算 ${sha256}）。`);
       }
       if (dep.name === "biliup" && digest(localFile(join(secondBiliup, name))) !== sha256) {
         fail("release_checksum", `biliup 两个网络的下载内容不同：${name}`);
@@ -258,6 +285,7 @@ function stageDependencies(root, input, secondBiliup, online) {
       const record = { url: publicUrl + "deps/" + name, sha256, size: mirrored.length, upstream: dep.origin + name };
       if (dep.name === "biliup") record.checksumSource = "github-release-digest+dual-download";
       manifest.files[platform] = record;
+      writeFileSync(file(name), mirrored);
     }
     if (dep.license) {
       const [name] = dep.license;
@@ -297,6 +325,8 @@ function build(root, release, options, online) {
   const archive = appArchive(release);
   const notes = localFile(options.changelog).toString().trimEnd();
   if (!notes.trim()) fail("release_changelog", "请提供非空的本版 CHANGELOG。");
+  const windowsInstaller = localFile(options["windows-installer"]);
+  if (!windowsInstaller.length) fail("release_installer", "请提供非空的 PowerShell 安装脚本。");
   mkdirSync(directory, { mode: 0o755 });
   mkdirSync(join(root, "deps"), { mode: 0o755 });
   const { node, ...components } = stageDependencies(root, options["deps-dir"], options["biliup-second-dir"], online);
@@ -309,6 +339,7 @@ function build(root, release, options, online) {
   writeFileSync(join(directory, "CHANGELOG.md"), notes + "\n");
   writeFileSync(join(directory, "manifest.json"), json(manifest));
   writeFileSync(join(directory, "install.sh"), renderInstaller(options["installer-template"], manifest));
+  writeFileSync(join(directory, "install.ps1"), windowsInstaller);
   const sums = readdirSync(directory).sort().map((file) => `${digest(localFile(join(directory, file)))}  ${file}`);
   writeFileSync(join(directory, "SHA256SUMS"), sums.join("\n") + "\n");
   return manifest;
@@ -332,16 +363,19 @@ function releasesIn(destination) {
         !/^\d{4}-\d{2}-\d{2}$/.test(manifest.releasedAt)) {
       fail("release_manifest", `已有版本清单无效：${name}/manifest.json`);
     }
-    return manifest;
+    return { ...manifest, hasWindowsInstaller: lstatSync(join(destination, name, "install.ps1"), { throwIfNoEntry: false })?.isFile() };
   }));
 }
 
 const escapeHtml = (text) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 function versionsPage(releases, withdrawals) {
-  const rows = releases.map(({ version, releasedAt }) => {
+  const rows = releases.map(({ version, releasedAt, hasWindowsInstaller }) => {
     const reason = withdrawals[version];
-    const detail = reason ? `已撤回 · ${escapeHtml(reason)}` : `<a href="../${version}/install.sh">安装脚本</a>`;
+    const windowsLink = hasWindowsInstaller
+      ? ` · <a href="../${version}/install.ps1">Windows 安装脚本</a> · <a href="../${version}/SHA256SUMS">SHA-256</a>`
+      : "";
+    const detail = reason ? `已撤回 · ${escapeHtml(reason)}` : `<a href="../${version}/install.sh">安装脚本</a>${windowsLink}`;
     return `<li><a href="../${version}/manifest.json">${version}</a> · ${releasedAt} · ${detail}</li>`;
   });
   return `<!doctype html>
@@ -566,7 +600,7 @@ function preview(stage, options, manifest, downloadPage) {
   const releases = target && lstatSync(target, { throwIfNoEntry: false }) ? releasesIn(target) : [];
   const withdrawals = target ? readJsonIfPresent(join(target, "versions", "withdrawn.json"), {}) : {};
   mkdirSync(join(stage, "versions"));
-  const versions = sortReleases([manifest, ...releases.filter((item) => item.version !== version)]);
+  const versions = sortReleases([{ ...manifest, hasWindowsInstaller: true }, ...releases.filter((item) => item.version !== version)]);
   writeFileSync(join(stage, "index.html"), downloadPage);
   writeFileSync(join(stage, "versions", "index.html"), versionsPage(versions, withdrawals));
   writeFileSync(join(stage, "latest.json"), json(latestPointer(stage, version)));
@@ -657,6 +691,7 @@ async function main() {
       "deps-dir": { type: "string" },
       "biliup-second-dir": { type: "string" },
       "installer-template": { type: "string" },
+      "windows-installer": { type: "string" },
       changelog: { type: "string" },
       activate: { type: "boolean" },
       prune: { type: "boolean" },
@@ -672,7 +707,7 @@ async function main() {
   --fetch-biliup <新目录>  # 从另一网络下载
   [--dry-run [--output-dir <新目录>]] [--host <SSH 别名> | --publish-dir <下载根目录>] [--activate]
     --deps-dir <首份依赖> --biliup-second-dir <第二份 biliup>
-    --installer-template <P2 模板> --changelog <本版说明>
+    --installer-template <Bash 模板> --windows-installer <PowerShell 脚本> --changelog <本版说明>
   --publish-dir <下载根目录> --prune [--confirm-prune <清理清单哈希>]
   --publish-dir <下载根目录> --withdraw <版本> --reason <原因> [--replacement <已验证旧版本>]`);
     return;
@@ -705,7 +740,7 @@ async function main() {
     return;
   }
 
-  for (const name of ["installer-template", "changelog", "deps-dir", "biliup-second-dir"]) {
+  for (const name of ["installer-template", "windows-installer", "changelog", "deps-dir", "biliup-second-dir"]) {
     if (!args[name]) fail("release_input", `缺少 --${name}。请用 --help 查看发版输入。`);
   }
   requireDirectory(args["deps-dir"]);
