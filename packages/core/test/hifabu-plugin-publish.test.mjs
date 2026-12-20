@@ -12,6 +12,8 @@ import {
   renderPluginHtml,
 } from "../../../site/plugin/render.mjs";
 
+const posixOnly = process.platform === "win32" && "uses the POSIX plugin release tooling and SSH/SCP executable shims";
+
 const publisher = fileURLToPath(new URL("../../../deploy/hifabu/publish-plugin.mjs", import.meta.url));
 const pluginDir = fileURLToPath(new URL("../../../plugins/hifabu/", import.meta.url));
 const sitePluginDir = fileURLToPath(new URL("../../../site/plugin/", import.meta.url));
@@ -143,7 +145,7 @@ test("ACC-sitefix-01：插件页双语说明传片开通，以及经同意下载
   assert.match(notes, /经用户同意从 nodejs\.org 下载一次/);
 });
 
-test("ACC-readme-01：发版前同步 README 标签和链接，并拒绝版本不一致", (t) => {
+test("ACC-readme-01：发版前同步 README 标签和链接，并拒绝版本不一致", { skip: posixOnly }, (t) => {
   const { plugin, versionHelper, root, run } = fixture(t);
   const readmePath = join(plugin, "README.md");
   const readme = readFileSync(readmePath, "utf8");
@@ -170,7 +172,7 @@ test("ACC-readme-01：发版前同步 README 标签和链接，并拒绝版本�
   assert.equal(rebuilt.status, 0, rebuilt.stderr);
 });
 
-test("ACC-plugin-dist-05: dry-run 打包插件并打印四个 SHA-256，不运行 SSH 或 SCP", (t) => {
+test("ACC-plugin-dist-05: dry-run 打包插件并打印四个 SHA-256，不运行 SSH 或 SCP", { skip: posixOnly }, (t) => {
   const { root, calls, run } = fixture(t);
   const output = join(root, "output");
   const args = ["--dry-run", "--output-dir", output];
@@ -229,7 +231,7 @@ test("ACC-plugin-dist-05: dry-run 打包插件并打印四个 SHA-256，不运�
   assert.throws(() => readFileSync(calls), { code: "ENOENT" });
 });
 
-test("ACC-plugin-dist-01: 散列所有插件内容，打包只用白名单", (t) => {
+test("ACC-plugin-dist-01: 散列所有插件内容，打包只用白名单", { skip: posixOnly }, (t) => {
   const { root, plugin, versionHelper, run } = fixture(t);
   const unlisted = join(plugin, ".DS_Store");
   writeFileSync(unlisted, "unlisted content without a version bump");
@@ -248,7 +250,7 @@ test("ACC-plugin-dist-01: 散列所有插件内容，打包只用白名单", (t)
   assert.doesNotMatch(packageList, /\.DS_Store|version-lock/);
 });
 
-test("ACC-plugin-v2-11: 缺少远端源码 tag 时拒绝发布，dry-run 仍打包", (t) => {
+test("ACC-plugin-v2-11: 缺少远端源码 tag 时拒绝发布，dry-run 仍打包", { skip: posixOnly }, (t) => {
   const { root, calls, git, run } = fixture(t, { pushTag: false });
   git("tag", tag);
 
@@ -267,7 +269,7 @@ test("ACC-plugin-v2-11: 缺少远端源码 tag 时拒绝发布，dry-run 仍打�
   assert.throws(() => readFileSync(calls), { code: "ENOENT" });
 });
 
-test("ACC-plugin-v2-11: 远端源码 tag 与实际打包文件不一致时拒绝发布", (t) => {
+test("ACC-plugin-v2-11: 远端源码 tag 与实际打包文件不一致时拒绝发布", { skip: posixOnly }, (t) => {
   const { plugin, versionHelper, calls, run } = fixture(t);
   writeFileSync(join(plugin, "README.md"), "\nUncommitted plugin change.\n", { flag: "a" });
   refreshFixtureVersionLock(plugin, versionHelper);
@@ -284,7 +286,7 @@ test("ACC-plugin-v2-11: 远端源码 tag 与实际打包文件不一致时拒绝
   assert.throws(() => readFileSync(calls), { code: "ENOENT" });
 });
 
-test("ACC-plugin-v2-11: 只有远端有附注 tag 且打包内容一致时允许发布", (t) => {
+test("ACC-plugin-v2-11: 只有远端有附注 tag 且打包内容一致时允许发布", { skip: posixOnly }, (t) => {
   const { repo, calls, remote, git, run } = fixture(t);
   assert.equal(git("tag", "--list"), "");
 
@@ -297,7 +299,7 @@ test("ACC-plugin-v2-11: 只有远端有附注 tag 且打包内容一致时允许
   assert.throws(() => readFileSync(join(repo, ".git", "FETCH_HEAD")), { code: "ENOENT" });
 });
 
-test("ACC-plugin-dist-05: 发布可重试，保留旧包和同名 zip，传输失败时不切换清单", (t) => {
+test("ACC-plugin-dist-05: 发布可重试，保留旧包和同名 zip，传输失败时不切换清单", { skip: posixOnly }, (t) => {
   const { remote, run } = fixture(t);
   writeFileSync(join(remote, "hifabu-previous.zip"), "previous version");
   writeFileSync(join(remote, "index.html"), "previous page");
@@ -335,7 +337,7 @@ test("ACC-plugin-dist-05: 发布可重试，保留旧包和同名 zip，传输�
   assert.deepEqual(readdirSync(remote).sort(), [...files, "hifabu-previous.zip"].sort());
 });
 
-test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一致、无禁词", (t) => {
+test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一致、无禁词", { skip: posixOnly }, (t) => {
   // 1) 仓库里的模板与同源渲染器完全同步
   const checkedInHtml = readFileSync(join(sitePluginDir, "index.html"), "utf8");
   const checkedInTxt = readFileSync(join(sitePluginDir, "install.txt"), "utf8");
@@ -420,7 +422,7 @@ test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一�
   }
 });
 
-test("ACC-plugin-v2-11: 生成结果若留有 {{ 占位符，渲染器与发布脚本均拒绝发布", (t) => {
+test("ACC-plugin-v2-11: 生成结果若留有 {{ 占位符，渲染器与发布脚本均拒绝发布", { skip: posixOnly }, (t) => {
   const sample = {
     version: "0.2.2",
     released_at: "2026-11-26",

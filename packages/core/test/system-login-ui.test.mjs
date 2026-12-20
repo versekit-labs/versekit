@@ -75,7 +75,10 @@ const startProbe = "data:text/javascript," + encodeURIComponent(`
 `);
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
-  test(`ACC-testenv-06：${signal} 关闭探测 Chrome，阻止后续探测重启`, { timeout: 30e3 }, async (t) => {
+  test(`ACC-testenv-06：${signal} 关闭探测 Chrome，阻止后续探测重启`, {
+    skip: process.platform === "win32" && "requires POSIX signal delivery to a child process",
+    timeout: 30e3,
+  }, async (t) => {
     const home = mkdtempSync(join(tmpdir(), "vk-sys-login-"));
     const service = spawn(process.execPath, ["--import", startProbe, cli, "serve", "--offline", "--port", "0"], {
       env: { ...process.env, VK_HOME: home, HIFABU_HOME: home, HIFABU_CHROME_BIN: fakeChrome, HIFABU_NO_BROWSER: "", HIFABU_BROWSER_IDLE_MS: "60000" },

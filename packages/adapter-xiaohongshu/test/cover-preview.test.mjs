@@ -45,7 +45,12 @@ test("ACC-xhs-cover-01 用真实 CSS 背景图和 Canvas 核对封面，拒绝�
       context.drawImage(image, (width - w) / 2, (height - h) / 2, w, h);
       return canvas;
     }
-    const [photo, other] = await Promise.all(photos.map(loadCoverImage));
+    const [photo, other] = await Promise.all(photos.map(async (source) => {
+      const image = new Image();
+      image.src = source;
+      await image.decode();
+      return image;
+    }));
     const original = resize(photo, 1080, 1440);
     const expected = coverSample(original);
     document.body.innerHTML = '<div class="cover-plugin-preview"><div class="default"></div></div>';

@@ -2,17 +2,18 @@
 //
 // Why a daemon at all (BLUEPRINT §3.1): writing from the CLI, the web page and a card handler at
 // the same time is how three clients grow three subtly different notions of "published". So the
-// CLI talks to this process over a unix socket, the browser will talk to the same dispatch over
+// CLI talks to this process over local IPC, the browser will talk to the same dispatch over
 // 127.0.0.1, and the socket never listens on a public interface.
 //
 // The HTTP layer is deliberately thin: route → validate args → call a handler → audit. Anything
 // that looks like business logic belongs in handlers.mjs, not here.
 
 import { readEnv } from "./env.mjs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { paths, newId, open } from "./index.mjs";
@@ -690,6 +691,21 @@ function listen(server, options) {
   });
 }
 
+/** Keep ready/lock files next to the configured state directory on every platform. */
+export function daemonSocketAddress(socketPath = paths().socket) {
+  if (process.platform !== "win32") return socketPath;
+  let directory;
+  try {
+    directory = realpathSync.native(dirname(socketPath));
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    directory = resolve(dirname(socketPath));
+  }
+  const identity = join(directory, basename(socketPath)).toLowerCase();
+  const suffix = createHash("sha256").update(identity).digest("hex");
+  return `\\\\.\\pipe\\hifabu-${suffix}`;
+}
+
 function readyFile(socketPath) {
   return basename(socketPath) === "vk.sock" ? join(dirname(socketPath), "daemon.json") : `${socketPath}.json`;
 }
@@ -765,7 +781,7 @@ export function tryDaemonLock(socketPath) {
 // an HTTP request. A connection timeout is inconclusive.
 export function probeDaemonSocket(socketPath, timeout = 400) {
   return new Promise((resolve, reject) => {
-    const socket = createConnection(socketPath);
+    const socket = createConnection(daemonSocketAddress(socketPath));
     const finish = (result) => { socket.destroy(); resolve(result); };
     socket.once("connect", () => finish("listening"));
     socket.setTimeout(timeout, () => finish("unknown"));
@@ -923,14 +939,17 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     return new Promise((resolve) => server.close(() => resolve()));
   }));
   const infoFile = readyFile(socketPath);
+  const socketAddress = daemonSocketAddress(socketPath);
   let boundPort;
   try {
     await listen(httpServer, { host, port });
-    await listen(socketServer, { path: socketPath });
-    try {
-      chmodSync(socketPath, 0o600);
-    } catch {
-      /* non-POSIX */
+    await listen(socketServer, { path: socketAddress });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(socketPath, 0o600);
+      } catch {
+        /* Filesystems without POSIX permissions. */
+      }
     }
     boundPort = httpServer.address().port;
   } catch (err) {
@@ -1079,7 +1098,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   const daemon = {
     runner,
     port: boundPort,
-    socketPath,
+    socketPath: socketAddress,
     async close() {
       const inboxClosed = inbox?.close();
       stopSweeper();

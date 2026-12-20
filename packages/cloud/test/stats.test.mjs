@@ -17,6 +17,8 @@ import { openStatsStore } from "../src/stats-store.mjs";
 import { callCloud, cloudRoute } from "../src/transport.mjs";
 import { close, fakeGoogle, listen } from "./fake-google.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const hour = 3_600_000;
 const day = 24 * hour;
 const bearer = (token) => ({ Authorization: `Bearer ${token}` });
@@ -86,7 +88,7 @@ async function service(t) {
 const post = (at, extra = {}) => ({ platform: "bilibili", accountKey: main, externalId: "BV1", at, ...extra });
 const account = (accountKey, extra = {}) => ({ platform: "bilibili", accountKey, state: "ok", ...extra });
 
-test("ACC-data-06: machine credential decides user, device and role", async (t) => {
+test("ACC-data-06: machine credential decides user, device and role", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const alice = s.signIn("alice");
   const bob = s.signIn("bob");
@@ -124,7 +126,7 @@ test("ACC-data-06: machine credential decides user, device and role", async (t) 
   await assert.rejects(s.query(maker), { status: 401, code: "device_inactive" });
 });
 
-test("ACC-data-06: bounded gzip body and field whitelist", async (t) => {
+test("ACC-data-06: bounded gzip body and field whitelist", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const alice = s.signIn("alice");
   const publisher = s.add(alice, "剪辑室", "executor");
@@ -182,7 +184,7 @@ test("ACC-data-06: bounded gzip body and field whitelist", async (t) => {
   }
 });
 
-test("ACC-data-06: sub-records merge by at, null keeps values, version and paging", async (t) => {
+test("ACC-data-06: sub-records merge by at, null keeps values, version and paging", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const alice = s.signIn("alice");
   const publisher = s.add(alice, "剪辑室", "executor");
@@ -233,7 +235,7 @@ test("ACC-data-06: sub-records merge by at, null keeps values, version and pagin
   assert.equal(rest.cursor, null);
 });
 
-test("ACC-data-06: collectFor picks the earliest online publisher and reassigns after sign-out", async (t) => {
+test("ACC-data-06: collectFor picks the earliest online publisher and reassigns after sign-out", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const alice = s.signIn("alice");
   const first = s.add(alice, "一号", "executor");
@@ -264,7 +266,7 @@ test("ACC-data-06: collectFor picks the earliest online publisher and reassigns 
   assert.deepEqual(await collectFor(second, {}), [main, side].sort(), "a signed-out publisher is removed at once");
 });
 
-test("ACC-data-06: per-device rate limits", async (t) => {
+test("ACC-data-06: per-device rate limits", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const alice = s.signIn("alice");
   const publisher = s.add(alice, "一号", "executor");
@@ -297,7 +299,7 @@ test("ACC-data-06: per-device rate limits", async (t) => {
   assert.equal((await bulk(1)).status, 200);
 });
 
-test("ACC-data-06: daily cleanup, private stats.db and account deletion", async (t) => {
+test("ACC-data-06: daily cleanup, private stats.db and account deletion", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const { origin } = s;
   const owner = s.signIn("owner");
@@ -348,7 +350,7 @@ test("ACC-data-06: daily cleanup, private stats.db and account deletion", async 
   await assert.rejects(s.push(publisher, batch), { status: 401 });
 });
 
-test("ACC-data-06: stats requests during account deletion get 409", async (t) => {
+test("ACC-data-06: stats requests during account deletion get 409", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const { origin } = s;
   const owner = s.signIn("owner");

@@ -10,6 +10,8 @@ import { createServer } from "node:net";
 import { createServer as createHttp } from "node:http";
 import { fileURLToPath } from "node:url";
 
+const posixOnly = process.platform === "win32" && "requires a POSIX shebang lark-cli fixture";
+
 const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const FAKE = fileURLToPath(new URL("./fixtures/fake-lark.mjs", import.meta.url));
 const FIXTURE_NETWORK = new URL("./fixtures/feishu-test-network.mjs", import.meta.url).href;
@@ -152,7 +154,7 @@ test("发布机上没有飞书组件：写明状态，不出现命令，接不�
   assert.equal((await k.status()).state, "off");
 });
 
-test("接飞书只扫一次码：出码 → 扫码 → 自动配对（open_id 来自注册结果）→ 差一步开通按钮 → 接好后自动发测试卡片（ACC-v3-feishu-02 / -10）", async () => {
+test("接飞书只扫一次码：出码 → 扫码 → 自动配对（open_id 来自注册结果）→ 差一步开通按钮 → 接好后自动发测试卡片（ACC-v3-feishu-02 / -10）", { skip: posixOnly }, async () => {
   const reg = await fakeRegistration();
   const k = await boot({ registration: reg });
   let st = await k.status();
@@ -201,7 +203,7 @@ test("接飞书只扫一次码：出码 → 扫码 → 自动配对（open_id �
   assert.ok(types.includes("channel.connected") && types.includes("channel.disconnected"), `事件：${types}`);
 });
 
-test("已建应用、没配对的发布机（所有者现在的状态）：回到「还没接」，点「重新接」走一遍注册就通，不用先删旧应用（ACC-v3-feishu-10）", async () => {
+test("已建应用、没配对的发布机（所有者现在的状态）：回到「还没接」，点「重新接」走一遍注册就通，不用先删旧应用（ACC-v3-feishu-10）", { skip: posixOnly }, async () => {
   const reg = await fakeRegistration();
   const k = await boot({ registration: reg });
   k.go("profile"); // 应用早就建好了，但没配对
@@ -219,7 +221,7 @@ test("已建应用、没配对的发布机（所有者现在的状态）：回�
 });
 
 for (const [mode, expected] of [["denied", /点了拒绝/], ["expired", /二维码过期了/], ["brand", /品牌.*对不上/]]) {
-  test(`扫码没成（${mode}）：页面写原因、二维码收起、没有配对，点「重新接」还能再来`, async () => {
+  test(`扫码没成（${mode}）：页面写原因、二维码收起、没有配对，点「重新接」还能再来`, { skip: posixOnly }, async () => {
     const reg = await fakeRegistration();
     const k = await boot({ registration: reg });
     reg.mode = mode;
@@ -238,7 +240,7 @@ for (const [mode, expected] of [["denied", /点了拒绝/], ["expired", /二维�
   });
 }
 
-test("卡片发不出去：「通知」变红并写明原因，今天页带上说明，有事件；送到一张就恢复（ACC-v3-feishu-05）", async () => {
+test("卡片发不出去：「通知」变红并写明原因，今天页带上说明，有事件；送到一张就恢复（ACC-v3-feishu-05）", { skip: posixOnly }, async () => {
   const k = await boot();
   k.go("profile"); k.go("authed"); k.go("subscribed");
   assert.ok((await k.call("POST", "/api/channels/feishu/bind", {})).ok);
@@ -273,7 +275,7 @@ test("卡片发不出去：「通知」变红并写明原因，今天页带上�
   assert.equal((await k.call("GET", "/api/today")).data.notify.why, null);
 });
 
-test("往飞书发哪几类：改了就存下，关「要你确认的」后今天页写明只在网页上（ACC-v3-feishu-04）", async () => {
+test("往飞书发哪几类：改了就存下，关「要你确认的」后今天页写明只在网页上（ACC-v3-feishu-04）", { skip: posixOnly }, async () => {
   const k = await boot();
   k.go("profile"); k.go("authed"); k.go("subscribed");
   await k.call("POST", "/api/channels/feishu/bind", {});

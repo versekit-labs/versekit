@@ -110,7 +110,7 @@ test("没有凭证时平台清单说没配；保存后写进 config.json（权�
   const cfg = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(cfg.tiktok.client_key, KEY);
   assert.equal(cfg.tiktok.client_secret, SECRET);
-  assert.equal(statSync(file).mode & 0o777, 0o600, "config.json 必须是 600");
+  if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600, "config.json 必须是 600");
 
   const after = handlers["platform.list"]().platforms.find((p) => p.platform === "tiktok-api");
   assert.equal(after.credentials.configured, true);

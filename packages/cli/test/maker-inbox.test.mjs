@@ -4,7 +4,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -25,9 +25,14 @@ const humanDiagnostics = /Tailscale|地址|端口|HTTP|钥匙|Hifabu-Inbox/i;
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const save = (path, value) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
 
-function temp(t) {
+const directories = [];
+after(() => {
+  for (const directory of directories) rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+});
+
+function temp() {
   const directory = mkdtempSync(join(tmpdir(), "maker-inbox-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  directories.push(directory);
   return directory;
 }
 
@@ -84,7 +89,7 @@ function observeWorker(dataDir, t) {
 }
 
 test("ACC-direct-04: same computer, disconnected account service, five minute clock skew and cached receipt", async (t) => {
-  const directory = temp(t);
+  const directory = temp();
   const dataDir = join(directory, "maker");
   const stateDir = join(directory, ".local", "state", "versekit");
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -95,7 +100,7 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
   const oldHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = directory;
   t.after(() => { if (oldHome === undefined) delete process.env.HIFABU_HOME; else process.env.HIFABU_HOME = oldHome; });
-  const { migrate } = await import("../../core/src/index.mjs");
+  const { close, migrate } = await import("../../core/src/index.mjs");
   const store = await import("../../core/src/store.mjs");
   const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
   migrate();
@@ -110,7 +115,10 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
     pull: handlers.pullInbox, createRelay: (options) => createRelayServer({ ...options, freeBytes: () => 5 * 1024 ** 3 }),
     preventSleep: () => () => {},
   });
-  t.after(() => inbox.close());
+  t.after(async () => {
+    try { await inbox.close(); }
+    finally { close(); }
+  });
   await inbox.start();
 
   const run = makerCommand(dataDir, directory, { offline: true });
@@ -148,7 +156,7 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
 });
 
 test("ACC-direct-04: staggered probes, group and recency priority, cached route, proof failure and renewed registration", async (t) => {
-  const dataDir = temp(t);
+  const dataDir = temp();
   const first = { v: 1, port: 9982, kid: "initial", inboxKey: secret(), addresses: ["100.64.0.2", "fd7a:115c:a1e0::2", "100.64.0.3"] };
   const second = { ...first, kid: "renewed", inboxKey: secret() };
   let active = first;
@@ -208,8 +216,8 @@ test("ACC-direct-04: staggered probes, group and recency priority, cached route,
   assert.equal(reads, 4);
 });
 
-test("ACC-direct-04: the local probe times out after 500 ms before trying the publisher list", async (t) => {
-  const dataDir = temp(t);
+test("ACC-direct-04: the local probe times out after 500 ms before trying the publisher list", async () => {
+  const dataDir = temp();
   const pointerPath = join(dataDir, "inbox.json");
   save(pointerPath, { v: 1, port: 9981, kid: "local", inboxKey: secret(), deviceId, accountId, pid: process.pid });
   const inbox = createMakerInbox({
@@ -226,7 +234,7 @@ test("ACC-direct-04: the local probe times out after 500 ms before trying the pu
 });
 
 test("ACC-direct-04: an interrupted remote path stays pinned, and the living worker retries and delivers", async (t) => {
-  const directory = temp(t);
+  const directory = temp();
   const stateDir = join(directory, "publisher");
   mkdirSync(stateDir);
   const relay = await localFixture(directory, { maker: bundle });

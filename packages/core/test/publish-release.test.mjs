@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+const posixOnly = process.platform === "win32" && "requires the POSIX release script and shell executable fixtures; Windows release is covered by #1021";
+
 const repository = fileURLToPath(new URL("../../../", import.meta.url));
 const script = join(repository, "deploy/hifabu/publish-release.mjs");
 const sha = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -157,7 +159,7 @@ function cli(cwd, args, home) {
   });
 }
 
-test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI、适配器和演示数据可用", (t) => {
+test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI、适配器和演示数据可用", { skip: posixOnly }, (t) => {
   const f = fixture(t, { full: true });
   const dry = (path) => success(f.invoke(["--dry-run", "--output-dir", path, ...f.inputs]));
   const first = join(f.root, "first");
@@ -219,7 +221,7 @@ test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI�
   assert.deepEqual(JSON.parse(execFileSync("bash", [install], { encoding: "utf8" })), manifest);
 });
 
-test("ACC-release-01 拒绝无对应 tag、HEAD 已移动，以及未提交的文件", (t) => {
+test("ACC-release-01 拒绝无对应 tag、HEAD 已移动，以及未提交的文件", { skip: posixOnly }, (t) => {
   const f = fixture(t, { tagged: false });
   const dry = () => f.invoke(["--dry-run", ...f.inputs]);
   assert.match(dry().stderr, /release_tag.*app-v0\.3\.0/);
@@ -233,7 +235,7 @@ test("ACC-release-01 拒绝无对应 tag、HEAD 已移动，以及未提交的�
   assert.ok(!existsSync(f.calls));
 });
 
-test("ACC-ytapp-01 发版预览只在应用包内生成 YouTube 凭证文件", (t) => {
+test("ACC-ytapp-01 发版预览只在应用包内生成 YouTube 凭证文件", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const credentials = { clientId: "release-test-id", clientSecret: "release-test-secret" };
   const builtinEntry = `hifabu-app-${version}/${builtinAppPath}`;
@@ -262,7 +264,7 @@ test("ACC-ytapp-01 发版预览只在应用包内生成 YouTube 凭证文件", (
   assert.ok(!existsSync(f.calls));
 });
 
-test("ACC-ytapp-01 发版凭证只给一项时报错且不回显值", (t) => {
+test("ACC-ytapp-01 发版凭证只给一项时报错且不回显值", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const output = join(f.root, "output");
   for (const name of ["HIFABU_YOUTUBE_CLIENT_ID", "HIFABU_YOUTUBE_CLIENT_SECRET"]) {
@@ -275,7 +277,7 @@ test("ACC-ytapp-01 发版凭证只给一项时报错且不回显值", (t) => {
   }
 });
 
-test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板", (t) => {
+test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const output = join(f.root, "release");
   const inputs = f.inputs.map((arg) => arg === f.template ? join(repository, "deploy/hifabu/install-template.sh") : arg);
@@ -287,7 +289,7 @@ test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板",
   assert.deepEqual(embedded, json(join(output, version, "manifest.json")));
 });
 
-test("ACC-release-01 缺发版说明、缺安装模板或占位符不正确时退出", (t) => {
+test("ACC-release-01 缺发版说明、缺安装模板或占位符不正确时退出", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   for (const flag of ["--changelog", "--installer-template"]) {
     const inputs = f.inputs.filter((_, i) => i !== f.inputs.indexOf(flag) && i !== f.inputs.indexOf(flag) + 1);
@@ -297,7 +299,7 @@ test("ACC-release-01 缺发版说明、缺安装模板或占位符不正确时�
   assert.match(f.invoke(["--dry-run", ...f.inputs]).stderr, /release_installer.*@HIFABU_RELEASE_MANIFEST@/);
 });
 
-test("ACC-release-01 Node 与 lark-cli 官方校验、biliup 官方 digest 与双份下载都必须匹配", (t) => {
+test("ACC-release-01 Node 与 lark-cli 官方校验、biliup 官方 digest 与双份下载都必须匹配", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const output = join(f.root, "out");
   const dry = () => f.invoke(["--dry-run", "--output-dir", output, ...f.inputs]);
@@ -322,7 +324,7 @@ test("ACC-release-01 Node 与 lark-cli 官方校验、biliup 官方 digest 与�
   assert.deepEqual(readdirSync(f.publishDir), []);
 });
 
-test("ACC-release-01 候选先就位，验证后切换 latest，重复发布只接受相同内容", (t) => {
+test("ACC-release-01 候选先就位，验证后切换 latest，重复发布只接受相同内容", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const stage = ["--publish-dir", f.publishDir, ...f.inputs];
   const latest = join(f.publishDir, "latest.json");
@@ -358,7 +360,7 @@ test("ACC-release-01 候选先就位，验证后切换 latest，重复发布只�
   assert.ok(!readdirSync(f.publishDir).some((name) => name.startsWith(".")));
 });
 
-test("ACC-release-01 撤回保留版本与引用文件，清理只删除确认过的旧无引用依赖", (t) => {
+test("ACC-release-01 撤回保留版本与引用文件，清理只删除确认过的旧无引用依赖", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const base = ["--publish-dir", f.publishDir];
   success(f.invoke([...base, ...f.inputs]));
@@ -388,7 +390,7 @@ test("ACC-release-01 撤回保留版本与引用文件，清理只删除确认�
   assert.ok(existsSync(join(deps, nodeFile)));
 });
 
-test("ACC-release-01 SSH/SCP 暂存后在目标机核对 SHA-256，激活不再传输文件", (t) => {
+test("ACC-release-01 SSH/SCP 暂存后在目标机核对 SHA-256，激活不再传输文件", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const args = ["--host", "fake-seoul", ...f.inputs];
   success(f.invoke(["--dry-run", ...args]));

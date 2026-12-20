@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
 
+const posixOnly = process.platform === "win32" && "requires Unix Orca shell scripts and executable shims";
+
 const testState = mkdtempSync(join(tmpdir(), "orca-flow-state-"));
 after(() => rmSync(testState, { recursive: true, force: true }));
 const originalLog = process.env.FLOW_LOG;
@@ -366,7 +368,7 @@ test("route-02：返工 worker 在 Neon 不可用时改派 Sonnet（保留轮次
   assert.equal(existsSync(join(dry, "codex-exhausted")), false);
 });
 
-test("route-02：冷却期内派新单走 Neon，到点恢复 Codex（chooseChannel 读同一个冷却文件）", () => {
+test("route-02：冷却期内派新单走 Neon，到点恢复 Codex（chooseChannel 读同一个冷却文件）", { skip: posixOnly }, () => {
   const dir = mkdtempSync(join(tmpdir(), "flow-route-"));
   mkdirSync(join(dir, "bin"));
   const exe = (n, b) => { writeFileSync(join(dir, "bin", n), `#!/usr/bin/env bash\n${b}\n`); chmodSync(join(dir, "bin", n), 0o755); };
@@ -610,7 +612,7 @@ esac
   };
 }
 
-test("ACC-flowops-03：派发文档验收，按最近的判定 YAML 生成复验范围", async (t) => {
+test("ACC-flowops-03：派发文档验收，按最近的判定 YAML 生成复验范围", { skip: posixOnly }, async (t) => {
   const issue = boardIssue(762, "review");
   issue.body = "- [ACC-flowops-01]\n- [ACC-flowops-03]\n- [ACC-flowops-04]";
   const head = "b".repeat(40);
@@ -659,7 +661,7 @@ function completedBuild(taskId, id, model, terminalState = "retained") {
   };
 }
 
-test("route-08(b)(d)：返工和验收按最近一次交活模型选路，包括已回收的终端", async (t) => {
+test("route-08(b)(d)：返工和验收按最近一次交活模型选路，包括已回收的终端", { skip: posixOnly }, async (t) => {
   const rework = boardIssue(540, "changes", "bin/worker-channel.sh");
   const review = boardIssue(541, "review", "bin/orca-flow.mjs");
   review.labels.push({ name: "model:neon" }); // 最近的返工实际用了 Codex
@@ -698,7 +700,7 @@ test("route-08(b)(d)：返工和验收按最近一次交活模型选路，包括
   assert.match(result.log, /#541.*验收改用 Neon/);
 });
 
-test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实际交活的 Neon", async (t) => {
+test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实际交活的 Neon", { skip: posixOnly }, async (t) => {
   const spec = `原验收任务书\nhead_sha: ${testHead}`;
   const title = taskTitle("accept", 542, testHead.slice(0, 7));
   const runner = await offlineTick(t, {
@@ -719,7 +721,7 @@ test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实
   assert.match(result.log, /Codex 额度用完.*#542 改派 Sonnet/);
 });
 
-test("ACC-harness-route-09：12-08 火山额度报错按 +0800 写冷却，在原 head 改派独立验收", async (t) => {
+test("ACC-harness-route-09：12-08 火山额度报错按 +0800 写冷却，在原 head 改派独立验收", { skip: posixOnly }, async (t) => {
   const issue = 549;
   const spec = `原验收任务书\nhead_sha: ${testHead}`;
   const title = taskTitle("accept", issue, testHead.slice(0, 7));
@@ -751,7 +753,7 @@ test("ACC-harness-route-09：12-08 火山额度报错按 +0800 写冷却，在�
   assert.match(result.log, /DeepSeek（火山） 额度用完，到 2026-12-08 23:57:01 \+0800 为止 → #549 改派 Codex/);
 });
 
-test("ACC-harness-route-09：千问两种额度报错都改派，无法解析恢复时间时冷却一小时", async (t) => {
+test("ACC-harness-route-09：千问两种额度报错都改派，无法解析恢复时间时冷却一小时", { skip: posixOnly }, async (t) => {
   const cases = [
     { issue: 550, id: "qwen-code", notice: '\x1b[31mError: {"code":"AccountQuotaExceeded"}\x1b[0m' },
     { issue: 551, id: "qwen-message", notice: "Error: quota exceeded. It will reset at unknown" },
@@ -775,7 +777,7 @@ test("ACC-harness-route-09：千问两种额度报错都改派，无法解析恢
   assert.match(result.log, /DeepSeek（千问） 额度用完.*#551 改派 Neon/);
 });
 
-test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷却时改派 Codex", async (t) => {
+test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷却时改派 Codex", { skip: posixOnly }, async (t) => {
   const issue = 552;
   const doing = boardIssue(issue, "doing");
   doing.labels.push({ name: "model:deepseek" });
@@ -802,7 +804,7 @@ test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷
   assert.equal(existsSync(join(fallback.dir, "deepseek-probes")), false);
 });
 
-test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立模型则本轮停派", async (t) => {
+test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立模型则本轮停派", { skip: posixOnly }, async (t) => {
   const limit = ["Individual quota reached. Resets in 1h"];
   const runner = await offlineTick(t, {
     issues: [boardIssue(543, "doing"), boardIssue(544, "doing"), boardIssue(545, "review")], acceptMax: 1,
@@ -829,7 +831,7 @@ test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立
   assert.match(result.log, /#545.*本轮不派验收/);
 });
 
-test("route-08(c)：实现、返工、验收的 Neon 额度用完，同一轮在原 worktree 改派 Codex", async (t) => {
+test("route-08(c)：实现、返工、验收的 Neon 额度用完，同一轮在原 worktree 改派 Codex", { skip: posixOnly }, async (t) => {
   const original = [
     { ...task("impl", "vk#501 实现"), spec: "原实现任务书", deps: "[]" },
     { ...task("rework", "vk#502 返工 r1"), spec: "原返工任务书", deps: [] },
@@ -875,7 +877,7 @@ test("route-08(c)：实现、返工、验收的 Neon 额度用完，同一轮在
   assert.deepEqual((await runner.tick()).starts, result.starts);
 });
 
-test("ACC-flowops-01：改派时解析依赖字符串，省略未提供或无效的依赖", async (t) => {
+test("ACC-flowops-01：改派时解析依赖字符串，省略未提供或无效的依赖", { skip: posixOnly }, async (t) => {
   const cases = [
     { issue: 510, deps: '["task_x"]', expected: '["task_x"]' },
     { issue: 511, deps: undefined, expected: null },
@@ -896,7 +898,7 @@ test("ACC-flowops-01：改派时解析依赖字符串，省略未提供或无效
   assert.deepEqual(result.taskCreateDeps, cases.map(({ expected }) => expected));
 });
 
-test("route-07：Neon 重置时间解析不出时按 5 小时冷却", async (t) => {
+test("route-07：Neon 重置时间解析不出时按 5 小时冷却", { skip: posixOnly }, async (t) => {
   const runner = await offlineTick(t, {
     issues: [boardIssue(505, "doing")],
     tasks: [{ ...task("impl", "vk#505 实现"), spec: "原任务书" }],
@@ -910,7 +912,7 @@ test("route-07：Neon 重置时间解析不出时按 5 小时冷却", async (t) 
 
 const neonPromptDivider = "─".repeat(120);
 
-test("ACC-flowops-02：Neon 404 加 Error ID 后停在提示符，冷却 1 小时并改派原 worktree", async (t) => {
+test("ACC-flowops-02：Neon 404 加 Error ID 后停在提示符，冷却 1 小时并改派原 worktree", { skip: posixOnly }, async (t) => {
   const error = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
   const errorId = "Error ID: quota-fixture";
   const screens = [
@@ -940,7 +942,7 @@ test("ACC-flowops-02：Neon 404 加 Error ID 后停在提示符，冷却 1 小�
   ]);
 });
 
-test("ACC-flowops-02：只改派超过 15 分钟无改动、提交或 heartbeat 的空提示符", async (t) => {
+test("ACC-flowops-02：只改派超过 15 分钟无改动、提交或 heartbeat 的空提示符", { skip: posixOnly }, async (t) => {
   const old = new Date(Date.now() - 30 * 60 * 1000).toISOString();
   const recent = new Date().toISOString();
   function gitWorktree(committedAt) {
@@ -990,7 +992,7 @@ test("ACC-flowops-02：只改派超过 15 分钟无改动、提交或 heartbeat 
   ]);
 });
 
-test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 Sonnet", async (t) => {
+test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 Sonnet", { skip: posixOnly }, async (t) => {
   const runner = await offlineTick(t, {
     issues: [boardIssue(406, "doing", "bin/orca-flow.mjs"), boardIssue(407, "doing", "bin/worker-channel.sh"), boardIssue(408, "ready", "README.md")],
     pulls: [{ number: 500, body: "Closes #407", head: { sha: testHead, ref: "issue-407" } }],
@@ -1019,7 +1021,7 @@ test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktre
   assert.equal((await runner.tick()).starts.length, 3, "下一轮不会重试已有新 worker 的旧 Dispatch");
 });
 
-test("route-06：worker-start 当场失败便原地改派，Sonnet 也失败则本轮退回 ready 并告警", async (t) => {
+test("route-06：worker-start 当场失败便原地改派，Sonnet 也失败则本轮退回 ready 并告警", { skip: posixOnly }, async (t) => {
   const runner = await offlineTick(t, {
     issues: [boardIssue(406, "ready", "bin/orca-flow.mjs"), boardIssue(407, "ready", "README.md")],
     fail: { 406: ["codex", "claude"] },
@@ -1036,7 +1038,7 @@ test("route-06：worker-start 当场失败便原地改派，Sonnet 也失败则�
   assert.match(log, /⚠ 需要协调器：#406 Sonnet 启动失败（Agent startup blocked: agent-update-prompt）→ 退回 s:ready/);
 });
 
-test("route-06：已结算且无 PR、无 worker_done 的 doing 工单每轮只报一次", async (t) => {
+test("route-06：已结算且无 PR、无 worker_done 的 doing 工单每轮只报一次", { skip: posixOnly }, async (t) => {
   const frozen = boardIssue(409, "doing");
   frozen.labels.push({ name: "hold:human" });
   const runner = await offlineTick(t, {

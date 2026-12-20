@@ -13,8 +13,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { migrate, paths } from "../../core/src/index.mjs";
-import { readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
+import { close as closeCore, migrate, paths } from "../../core/src/index.mjs";
+import { daemonSocketAddress, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
 import { createCloudServer, machineKeyPath, sessionCookieName } from "../../cloud/src/server.mjs";
 import { callCloud } from "../../cloud/src/transport.mjs";
@@ -22,6 +22,8 @@ import { close, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
 import { ping } from "../../relay/src/index.mjs";
 import { call, ensureDaemon } from "../src/client.mjs";
 import { createCloudHandlers } from "../src/cloud.mjs";
+
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
 
 const vk = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const exec = promisify(execFile);
@@ -111,7 +113,7 @@ async function until(probe) {
   assert.fail("等不到离线 vk 的登录状态");
 }
 
-test("CLI 等待 Unix socket 就绪，慢 HTTP 响应也不会触发重复启动", async (t) => {
+test("CLI 等待本地 IPC 就绪，慢 HTTP 响应也不会触发重复启动", { timeout: 20_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-daemon-ready-"));
   const originalHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
@@ -124,16 +126,18 @@ test("CLI 等待 Unix socket 就绪，慢 HTTP 响应也不会触发重复启动
     bindSocket.resolve();
     respondNow.resolve();
     if (startup) await startup.then((daemon) => daemon.close(), () => {});
+    closeCore();
     if (originalHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = originalHome;
     rmSync(home, { recursive: true, force: true });
   });
   migrate();
   const { socket } = paths();
+  const address = daemonSocketAddress(socket);
 
   const originalListen = Server.prototype.listen;
   t.mock.method(Server.prototype, "listen", function (options, ...args) {
-    if (options?.path !== socket) return originalListen.call(this, options, ...args);
+    if (options?.path !== address) return originalListen.call(this, options, ...args);
     const [dispatch] = this.listeners("request");
     this.removeListener("request", dispatch);
     this.on("request", async (req, res) => {
@@ -174,7 +178,7 @@ test("CLI 等待 Unix socket 就绪，慢 HTTP 响应也不会触发重复启动
 });
 
 test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传片连接并在断网时保留登录", {
-  skip: process.platform === "win32",
+  skip: process.platform === "win32" && "uses a POSIX shell executable as the browser opener",
 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-cl-"));
   let cloud;
@@ -333,7 +337,7 @@ test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传
   assert.ok(!existsSync(credentialFile));
 });
 
-test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉取都用刷新后的机器令牌", { timeout: 30_000 }, async (t) => {
+test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉取都用刷新后的机器令牌", { skip: posixKeyFile, timeout: 30_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk398-"));
   const children = [];
   let google;

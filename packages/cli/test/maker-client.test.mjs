@@ -177,7 +177,7 @@ test("ACC-maker-03: publishing-machine versions and unrelated commands leave mak
 });
 
 test("ACC-maker-10: a Node-free HOME requires consent and rejects a bad checksum before extraction", {
-  skip: !["darwin", "linux"].includes(process.platform) || !["arm64", "x64"].includes(process.arch),
+  skip: (!["darwin", "linux"].includes(process.platform) || !["arm64", "x64"].includes(process.arch)) && "requires POSIX launcher and private Node installation",
 }, (t) => {
   const directory = temp(t);
   const home = join(directory, "empty-home");
@@ -281,7 +281,7 @@ async function eventually(probe, timeout = 15_000) {
 }
 
 test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out of ps, output and logs", {
-  skip: process.platform === "win32", timeout: 90_000,
+  skip: process.platform === "win32" && "requires POSIX credential store fixtures and ps", timeout: 90_000,
 }, async (t) => {
   const deviceId = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
   const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -480,7 +480,7 @@ if (operation === "-i" || operation === "store") {
 });
 
 test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential revocation", {
-  skip: process.platform === "win32", timeout: 60_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 60_000,
 }, async (t) => {
   const directory = temp(t);
   const dataDir = join(directory, "maker");

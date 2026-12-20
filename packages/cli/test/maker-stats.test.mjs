@@ -16,6 +16,8 @@ import { callCloud } from "../../cloud/src/transport.mjs";
 import { close, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
 import { buildFeedback, feedbackOptions, formatFeedback } from "../../core/src/stats-feedback.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const exec = promisify(execFile);
 const maker = fileURLToPath(new URL("../../../plugins/hifabu/lib/hifabu.mjs", import.meta.url));
 const day = 86_400_000;
@@ -107,7 +109,7 @@ const sample = (at) => {
   };
 };
 
-test("ACC-data-06b: fetches on demand with gzip, caches per parameters, revalidates, and survives an outage", async (t) => {
+test("ACC-data-06b: fetches on demand with gzip, caches per parameters, revalidates, and survives an outage", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const at = Date.now();
   await s.push(sample(at));
@@ -159,7 +161,7 @@ test("ACC-data-06b: fetches on demand with gzip, caches per parameters, revalida
   assert.equal((await s.json("stats", "feedback")).error.code, "cloud_login_required");
 });
 
-test("ACC-data-06b: pages through the account group and drops the cache when the device is revoked", async (t) => {
+test("ACC-data-06b: pages through the account group and drops the cache when the device is revoked", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const at = Date.now();
   await s.push(sample(at));

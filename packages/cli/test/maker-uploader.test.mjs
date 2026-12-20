@@ -10,8 +10,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { hashFile } from "../../relay/src/client.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
+import { windowsProcessCommands } from "../../../scripts/ci/test-service-processes.mjs";
 
 const maker = fileURLToPath(new URL("../../../plugins/hifabu/bin/hifabu", import.meta.url));
+const makerEntry = fileURLToPath(new URL("../../../plugins/hifabu/lib/hifabu.mjs", import.meta.url));
 const exec = promisify(execFile);
 const mib = 1024 ** 2;
 
@@ -39,6 +41,9 @@ function pidOf(lock) {
 }
 
 function processLine(pid) {
+  if (process.platform === "win32") {
+    return windowsProcessCommands().find(({ ProcessId }) => ProcessId === pid)?.CommandLine ?? "";
+  }
   try {
     return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).trim();
   } catch (err) {
@@ -64,7 +69,9 @@ async function eventually(probe) {
 
 async function setup(t) {
   const directory = mkdtempSync(join(tmpdir(), "hf-uploader-"));
-  const fixture = await localFixture(directory, { maker });
+  const fixture = await localFixture(directory, { maker, runCommand: (command, args, options) =>
+    process.platform === "win32" ? exec(process.execPath, [makerEntry, ...args], options) : exec(command, args, options),
+  });
   t.after(async () => {
     const pid = pidOf(fixture.lock);
     if (pid && processLine(pid).includes(" _uploader ")) process.kill(pid, "SIGKILL");
@@ -83,7 +90,7 @@ if (process.argv[2] === "--interactive-fixture") {
   console.log("RUN " + [maker, ...fixture.args, "work", "push", manifest, "--group", "本地测试"].map(JSON.stringify).join(" "));
 } else {
   test("ACC-maker-06/07: parent SIGKILL, partial upload retry, one delivery, worker and caffeinate exit", {
-    skip: process.platform === "win32", timeout: 30_000,
+    skip: process.platform === "win32" && "requires POSIX process inspection and SIGKILL semantics", timeout: 30_000,
   }, async (t) => {
     const { directory, fixture } = await setup(t);
     const size = 96 * mib;
@@ -159,7 +166,7 @@ if (process.argv[2] === "--interactive-fixture") {
   });
 
   test("ACC-maker-08: delivery list takes over after uploader SIGKILL and reports persisted progress", {
-    skip: process.platform === "win32", timeout: 30_000,
+    skip: process.platform === "win32" && "requires POSIX process inspection and SIGKILL semantics", timeout: 30_000,
   }, async (t) => {
     const { directory, fixture } = await setup(t);
     const { manifest, hashes: [sha] } = await makeAssets(directory, 32 * mib);

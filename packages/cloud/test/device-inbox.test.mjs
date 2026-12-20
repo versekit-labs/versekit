@@ -12,10 +12,12 @@ import { createCloudServer, sessionCookieName } from "../src/server.mjs";
 import { callCloud, cloudRoute } from "../src/transport.mjs";
 import { close, fakeGoogle, listen } from "./fake-google.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const bearer = (token) => ({ Authorization: `Bearer ${token}` });
 const session = (token) => ({ Cookie: `${sessionCookieName}=${token}` });
 
-test("ACC-direct-02: inbox registration is device-bound, account-scoped and written only when changed", async (t) => {
+test("ACC-direct-02: inbox registration is device-bound, account-scoped and written only when changed", { skip: posixKeyFile }, async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "hifabu-device-inbox-"));
   const dbFile = join(directory, "control.db");
   let now = 1_790_000_000_000;

@@ -23,7 +23,7 @@ const overview = await import("../src/overview.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
-const { startDaemon } = await import("../src/daemon.mjs");
+const { daemonSocketAddress, startDaemon } = await import("../src/daemon.mjs");
 const { call } = await import("../../cli/src/client.mjs");
 
 const execFileAsync = promisify(execFile);
@@ -227,7 +227,7 @@ test("CLI 读守护进程响应：跨两个 HTTP 分块的 UTF-8 账号名保持
     res.write(payload.subarray(0, boundary));
     res.end(payload.subarray(boundary));
   });
-  server.listen(core.paths().socket);
+  server.listen(daemonSocketAddress());
   await once(server, "listening");
   try {
     assert.deepEqual(await call("bootstrap"), snapshot);

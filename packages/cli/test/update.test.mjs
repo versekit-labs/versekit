@@ -15,6 +15,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fakeRelease, installTestScope, NODE_VERSION } from "../../core/test/install-fixtures.mjs";
 
+const posixOnly = process.platform === "win32" && "requires the POSIX installer, service managers and shell-based release fixtures; Windows release is covered by #1021";
+
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const INSTALL_SH = join(ROOT, "install.sh");
 const WORK = mkdtempSync(join(platform() === "darwin" ? "/tmp" : tmpdir(), "vk-upd-"));
@@ -85,6 +87,7 @@ function buildApp(name, version, patch = null) {
 }
 
 before(async () => {
+  if (posixOnly) return;
   buildFakeNode();
   buildApp("app-1", "0.1.0");
   buildApp("app-2", "9.9.9");
@@ -294,7 +297,7 @@ async function installV1(h) {
 }
 
 for (const manager of ["launchd", "systemd"]) {
-  test(`ACC-brand-06 ${manager}：自检失败恢复旧服务，通过后只保留新服务和原数据`, { timeout: 120000 }, async (t) => {
+  test(`ACC-brand-06 ${manager}：自检失败恢复旧服务，通过后只保留新服务和原数据`, { skip: posixOnly, timeout: 120000 }, async (t) => {
     const h = await newHome(t, { HIFABU_SERVICE_LABEL: OLD_SERVICE });
     fakeServiceManager(h, manager);
     h.env.HIFABU_HOME = h.home;
@@ -402,7 +405,7 @@ for (const manager of ["launchd", "systemd"]) {
 // These cases exercise successive operations on the same installation.
 let main;
 
-test("ACC-update-01 装好的程序知道自己是哪个提交：app/.versekit-build.json 与 vk version（版本 + 短提交号 + 安装时间）", { timeout: 120000 }, async () => {
+test("ACC-update-01 装好的程序知道自己是哪个提交：app/.versekit-build.json 与 vk version（版本 + 短提交号 + 安装时间）", { skip: posixOnly, timeout: 120000 }, async () => {
   main = await newHome(null);
   await installV1(main);
   const stamp = JSON.parse(readFileSync(join(main.prefix, "app/.versekit-build.json"), "utf8"));
@@ -421,7 +424,7 @@ test("ACC-update-01 装好的程序知道自己是哪个提交：app/.versekit-b
   assert.equal(await status(main.port, "/api/update"), 200);
 });
 
-test("ACC-release-03 vk update --check 显示正式版本；--auto off|on 就地开关", { timeout: 120000 }, async () => {
+test("ACC-release-03 vk update --check 显示正式版本；--auto off|on 就地开关", { skip: posixOnly, timeout: 120000 }, async () => {
   servedRelease = "app-2";
   const c = json(await vk(main, "update", "--check"));
   assert.equal(c.message, "有新版本：9.9.9");
@@ -437,7 +440,7 @@ test("ACC-release-03 vk update --check 显示正式版本；--auto off|on 就地
   assert.equal(json(await vk(main, "version", "--json")).lastCheck.message, "已是最新", "检查结果记下来了，系统页显示它");
 });
 
-test("ACC-brand-04 安装 hifabu 与 vk 别名，兼容制作机的 --data", async () => {
+test("ACC-brand-04 安装 hifabu 与 vk 别名，兼容制作机的 --data", { skip: posixOnly }, async () => {
   for (const args of [["--help"], ["commands", "--json"], ["unknown-command"]]) {
     const primary = await hifabu(main, ...args);
     const alias = await vk(main, ...args);
@@ -464,7 +467,7 @@ test("ACC-brand-04 安装 hifabu 与 vk 别名，兼容制作机的 --data", asy
   assert.equal(existsSync(otherData), false);
 });
 
-test("ACC-update-02 已是最新时 vk update 什么都不动", { timeout: 60000 }, async () => {
+test("ACC-update-02 已是最新时 vk update 什么都不动", { skip: posixOnly, timeout: 60000 }, async () => {
   servedRelease = "app-1";
   const r = json(await vk(main, "update"));
   assert.equal(r.updated, false);
@@ -472,7 +475,7 @@ test("ACC-update-02 已是最新时 vk update 什么都不动", { timeout: 60000
   assert.equal(appVersion(main), "0.1.0");
 });
 
-test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，发完自动启动更新", { timeout: 60000 }, async (t) => {
+test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，发完自动启动更新", { skip: posixOnly, timeout: 60000 }, async (t) => {
   const fixture = await newHome(t);
   await installV1(fixture);
   const seeded = await sh(fixture, vkOf(fixture), ["demo", "seed"], { env: { VK_HOME: fixture.home } });
@@ -509,7 +512,7 @@ test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，�
   }
 });
 
-test("ACC-update-08 启动更新子进程失败时给 CLI 人话、留事件并退出更新状态", { timeout: 20000 }, async () => {
+test("ACC-update-08 启动更新子进程失败时给 CLI 人话、留事件并退出更新状态", { skip: posixOnly, timeout: 20000 }, async () => {
   const childEntry = join(main.prefix, "app/packages/cli/src/vk.mjs");
   const moved = `${childEntry}.test-backup`;
   // CLI 使用工作区入口访问同一 Unix socket。离线服务仍在，但它要启动的文件不存在。
@@ -529,7 +532,7 @@ test("ACC-update-08 启动更新子进程失败时给 CLI 人话、留事件并�
   }
 });
 
-test("ACC-release-03 校验后用正式版安装器升级，数据保留，系统页读取该版 CHANGELOG", { timeout: 180000 }, async () => {
+test("ACC-release-03 校验后用正式版安装器升级，数据保留，系统页读取该版 CHANGELOG", { skip: posixOnly, timeout: 180000 }, async () => {
   const added = await vk(main, "group", "add", "保留我");
   assert.equal(added.code, 0, added.stdout + added.stderr);
   const cred = join(main.home, ".config/versekit/credentials/keep.txt");
@@ -586,7 +589,7 @@ test("ACC-release-03 校验后用正式版安装器升级，数据保留，系�
   assert.ok(!existsSync(join(main.home, ".profile")));
 });
 
-test("ACC-update-04 新包故意坏掉（起得来、/api 不通过自检）：自动退回旧版本，服务照常可用，留事件，系统页能看到", { timeout: 180000 }, async () => {
+test("ACC-update-04 新包故意坏掉（起得来、/api 不通过自检）：自动退回旧版本，服务照常可用，留事件，系统页能看到", { skip: posixOnly, timeout: 180000 }, async () => {
   assert.equal(appVersion(main), "9.9.9");
   servedRelease = "app-bad";
   const r = await vk(main, "update");
@@ -615,7 +618,7 @@ test("ACC-update-04 新包故意坏掉（起得来、/api 不通过自检）：�
   assert.equal(v.lastFailure.to, C);
 });
 
-test("ACC-release-03 校验不通过时拒绝执行安装脚本", { timeout: 120000 }, async (t) => {
+test("ACC-release-03 校验不通过时拒绝执行安装脚本", { skip: posixOnly, timeout: 120000 }, async (t) => {
   servedRelease = "app-bad";
   const versionDir = "/10.0.0";
   const sums = `${versionDir}/SHA256SUMS`;
@@ -652,7 +655,7 @@ test("ACC-release-03 校验不通过时拒绝执行安装脚本", { timeout: 120
   assert.match(event.payload.message, /继续运行.*install\.sh 的 SHA-256 校验不通过/);
 });
 
-test("ACC-release-03 下载断线只记日志，不产生更新失败事件或提醒", { timeout: 120000 }, async (t) => {
+test("ACC-release-03 下载断线只记日志，不产生更新失败事件或提醒", { skip: posixOnly, timeout: 120000 }, async (t) => {
   t.after(() => main?.scope.close());
   servedRelease = "app-bad";
   const before = json(await vk(main, "events"));
@@ -675,7 +678,7 @@ test("ACC-release-03 下载断线只记日志，不产生更新失败事件或�
   }
 });
 
-test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新（脱离守护进程跑完，服务换成新版本）", { timeout: 180000 }, async (t) => {
+test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新（脱离守护进程跑完，服务换成新版本）", { skip: posixOnly, timeout: 180000 }, async (t) => {
   const h = await newHome(t, { HIFABU_UPDATE_START_DELAY_MS: "1500" });
   // 装 v1 后再发布新版，避免安装过程中触发自动更新。
   await installV1(h);
@@ -703,7 +706,7 @@ test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新
   assert.equal(json(await vk(h, "version", "--json")).commit, B);
 });
 
-test("ACC-update-03 自动更新关掉：服务启动后不检查、不更新", { timeout: 120000 }, async (t) => {
+test("ACC-update-03 自动更新关掉：服务启动后不检查、不更新", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const requests = [];
   const manifest = "/9.9.9/manifest.json";
   const newRelease = releases["app-2"];

@@ -184,7 +184,7 @@ test("授权成功：账号名保留、平台昵称单独保存，token 只在�
   assert.match(acc.credential_ref, /^tiktok-api\/.+\.json$/);
   const file = credentialPath(acc.credential_ref);
   assert.ok(existsSync(file));
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
   const rec = JSON.parse(readFileSync(file, "utf8"));
   assert.match(rec.access_token, /^at_/);
   assert.equal(rec.profile.avatar_url, "https://mock.test/a.jpg");

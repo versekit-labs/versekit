@@ -7,7 +7,7 @@ import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
 
@@ -91,7 +91,7 @@ test("图片素材不再被适配器拒绝：图文目录 dry-run 返回按文�
   assert.equal(result.target.kind, "image");
   assert.equal(result.target.imageCount, 3);
   assert.deepEqual(
-    result.target.images.map((f) => f.split("/").pop()),
+    result.target.images.map((f) => basename(f)),
     ["01-red.png", "2-blue.png", "10-green.png"],
     "按文件名自然排序：1 < 2 < 10，而不是字典序 10 < 2",
   );

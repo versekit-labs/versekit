@@ -227,8 +227,8 @@ test("ACC-layout-01 离线服务以 image/svg+xml 提供全部平台标志文件
   const prevHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
   let daemon;
+  const core = await import("../src/index.mjs");
   try {
-    const core = await import("../src/index.mjs");
     const { createCoreHandlers } = await import("../src/handlers.mjs");
     const { startDaemon } = await import("../src/daemon.mjs");
     core.migrate();
@@ -246,6 +246,7 @@ test("ACC-layout-01 离线服务以 image/svg+xml 提供全部平台标志文件
     }
   } finally {
     await daemon?.close?.();
+    core.close();
     if (prevHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });

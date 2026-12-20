@@ -277,8 +277,8 @@ test("ACC-layout-07（HTTP 闭环）：真实 daemon 的 DELETE /api/accounts/:i
   const prevHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
   let daemon;
+  const core = await import("../src/index.mjs");
   try {
-    const core = await import("../src/index.mjs");
     const store = await import("../src/store.mjs");
     const { createCoreHandlers } = await import("../src/handlers.mjs");
     const { startDaemon } = await import("../src/daemon.mjs");
@@ -303,6 +303,7 @@ test("ACC-layout-07（HTTP 闭环）：真实 daemon 的 DELETE /api/accounts/:i
     assert.ok(core.open().prepare("SELECT removed_at FROM account WHERE id = ?").get(added.id)?.removed_at > 0, "数据库仅软移除");
   } finally {
     await daemon?.close?.();
+    core.close();
     if (prevHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });

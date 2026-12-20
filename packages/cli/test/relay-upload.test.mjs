@@ -25,12 +25,13 @@ async function until(check, description) {
   assert.fail(`等不到${description}`);
 }
 
-test("ACC-deliver-03 / ACC-plugin-flow-10: CLI 断网或传片未开通仍保留原投递", { timeout: 30_000 }, async (t) => {
+const cliTimeout = process.platform === "win32" ? 20_000 : 8_000;
+test("ACC-deliver-03 / ACC-plugin-flow-10: CLI 断网或传片未开通仍保留原投递", { timeout: process.platform === "win32" ? 75_000 : 30_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk402-"));
   const cleanup = [() => rmSync(home, { recursive: true, force: true })];
   t.after(async () => { for (const dispose of cleanup.reverse()) await dispose(); });
   const env = { ...process.env, HIFABU_HOME: home };
-  const cli = async (...args) => JSON.parse((await exec(process.execPath, [VK, ...args], { env, timeout: 8000 })).stdout);
+  const cli = async (...args) => JSON.parse((await exec(process.execPath, [VK, ...args], { env, timeout: cliTimeout })).stdout);
   const dataDir = join(home, "relay");
   let freeBytes = 10 * 1024 ** 3;
   const relay = createRelayServer({ dataDir, pushToken: PUSH, pullToken: "test-publisher-token", freeBytes: () => freeBytes });

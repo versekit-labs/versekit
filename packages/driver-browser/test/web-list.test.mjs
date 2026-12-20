@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -24,11 +24,12 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   skip: chrome ? false : "Chrome/Chromium is not installed",
 }, async (t) => {
   const home = await mkdtemp(join(tmpdir(), "vk-web-list-"));
-  const launcher = join(home, "chrome");
-  const shellChrome = `'${chrome.replaceAll("'", "'\\''")}'`;
-  await writeFile(launcher, `#!/bin/sh\nexec ${shellChrome} --no-sandbox --no-proxy-server --disable-background-networking '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' "$@"\n`, { mode: 0o700 });
   process.env.HIFABU_HOME = home;
-  process.env.HIFABU_CHROME_BIN = launcher;
+  process.env.HIFABU_CHROME_BIN = process.env.HIFABU_TEST_CHROME_BIN ?? chrome;
+  process.env.HIFABU_TEST_CHROME_ARGS = JSON.stringify([
+    "--no-sandbox", "--no-proxy-server", "--disable-background-networking",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+  ]);
   process.env.HIFABU_BROWSER_IDLE_MS = "60000";
 
   let mode = null;

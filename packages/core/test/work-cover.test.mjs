@@ -16,9 +16,13 @@ const MAKER = join(ROOT, "maker");
 const PUBLISHER = join(ROOT, "publisher");
 const CLOUD = join(ROOT, "cloud");
 process.env.HIFABU_HOME = MAKER;
-const as = (home) => { process.env.HIFABU_HOME = home; };
 
 const core = await import("../src/index.mjs");
+function as(home) {
+  if (process.env.HIFABU_HOME === home) return;
+  core.close();
+  process.env.HIFABU_HOME = home;
+}
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
@@ -50,7 +54,11 @@ before(async () => {
   store.addAccount({ platform: "bilibili", handle: "@b", groupId: g.id });
   as(MAKER);
 });
-after(async () => { await relay.close(); rmSync(ROOT, { recursive: true, force: true }); });
+after(async () => {
+  await relay.close();
+  core.close();
+  rmSync(ROOT, { recursive: true, force: true });
+});
 
 const firstVersion = (workId) => store.showWork(workId).cuts[0].versions[0];
 

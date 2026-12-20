@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, test } from "node:test";
+import { after, afterEach, beforeEach, test } from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createCloudHandlers } from "../../cli/src/cloud.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
@@ -19,11 +19,14 @@ import { createRunner } from "../src/runner.mjs";
 import { getCollectBudget, collectBudgetDay, pauseForPlatformError, recordListPage, resetStatsPush, statsPushHashes, statsPushState } from "../src/store.mjs";
 import { createStatsPusher, platformAccountKey } from "../src/stats-push.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const hour = 3600e3;
 const day = 24 * hour;
 const expectedKey = createHash("sha256").update("hifabu-account\nbilibili\n123456").digest("hex");
 let root;
 let time;
+const directories = [];
 const now = () => time;
 
 function useMachine(name, localId = "a1") {
@@ -37,12 +40,13 @@ function useMachine(name, localId = "a1") {
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "vk-stats-push-"));
+  directories.push(root);
   time = 1_790_000_000_000;
   useMachine("main");
 });
-afterEach(() => {
-  close();
-  rmSync(root, { recursive: true, force: true });
+afterEach(close);
+after(() => {
+  for (const directory of directories) rmSync(directory, { recursive: true, force: true });
 });
 
 function savePost({ id = "BV-first", play = 10, title = "作品", accountId = "a1", url } = {}) {
@@ -272,7 +276,7 @@ test("a late receipt cannot restore hashes after logout", async () => {
 });
 
 for (const batch of ["account roster", "posts"]) {
-  test(`ACC-data-06a: a revoked device records one failed event for ${batch} after refresh clears credentials`, async (t) => {
+  test(`ACC-data-06a: a revoked device records one failed event for ${batch} after refresh clears credentials`, { skip: posixKeyFile }, async (t) => {
     const google = await fakeGoogle();
     t.after(() => closeServer(google.server));
     const listener = createServer();

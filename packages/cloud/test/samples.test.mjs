@@ -18,6 +18,8 @@ import { createCloudServer, sessionCookieName } from "../src/server.mjs";
 import { callCloud, cloudRoute } from "../src/transport.mjs";
 import { close, listen } from "./fake-google.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const origin = "https://cloud.example.test";
@@ -73,7 +75,7 @@ async function service(t) {
     signIn, createMachine, advance: (ms) => { now += ms; } };
 }
 
-test("ACC-bi-12: samples belong to the uploader's account and only loopback owner operations can read them", async (t) => {
+test("ACC-bi-12: samples belong to the uploader's account and only loopback owner operations can read them", { skip: posixKeyFile }, async (t) => {
   const log = t.mock.method(console, "error", () => {});
   const s = await service(t);
   const maker = s.createMachine(s.alice, "maker");
@@ -126,7 +128,7 @@ test("ACC-bi-12: samples belong to the uploader's account and only loopback owne
   assert.ok(entry.message);
 });
 
-test("ACC-bi-12: the 2 MiB boundary is measured over the whole UTF-8 upload, including chunked bodies", async (t) => {
+test("ACC-bi-12: the 2 MiB boundary is measured over the whole UTF-8 upload, including chunked bodies", { skip: posixKeyFile }, async (t) => {
   t.mock.method(console, "error", () => {});
   const s = await service(t);
   const empty = JSON.stringify({ ...fixture, responses: [{ field: "" }] });
@@ -151,7 +153,7 @@ test("ACC-bi-12: the 2 MiB boundary is measured over the whole UTF-8 upload, inc
   assert.equal((await s.list()).samples.length, 1);
 });
 
-test("ACC-bi-12: revoking a device during upload prevents the write", async (t) => {
+test("ACC-bi-12: revoking a device during upload prevents the write", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const received = once(s.cloud, "request");
   const req = request(s.local + s.uploadPath, { method: "POST", headers: s.uploadHeaders });

@@ -55,6 +55,7 @@ before(async () => {
 after(() => {
   server?.close();
   server?.closeAllConnections?.();
+  core.close();
   rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 

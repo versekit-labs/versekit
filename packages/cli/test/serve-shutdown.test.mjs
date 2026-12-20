@@ -76,8 +76,9 @@ async function scenario(signal) {
   }
 }
 
-test("vk serve 收到 SIGTERM：先关账号 Chrome 再退出", () => scenario("SIGTERM"));
-test("vk serve 收到 SIGINT：先关账号 Chrome 再退出", () => scenario("SIGINT"));
+const posixSignals = process.platform === "win32" && "requires POSIX SIGTERM/SIGINT delivery to a child process";
+test("vk serve 收到 SIGTERM：先关账号 Chrome 再退出", { skip: posixSignals }, () => scenario("SIGTERM"));
+test("vk serve 收到 SIGINT：先关账号 Chrome 再退出", { skip: posixSignals }, () => scenario("SIGINT"));
 
 test("ACC-xhscol-01 vk serve --offline 启动时取消旧的小红书采集", async () => {
   const home = mkdtempSync(join(tmpdir(), "vk-xhs-upgrade-"));

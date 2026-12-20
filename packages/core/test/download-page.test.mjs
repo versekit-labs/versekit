@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 import { formatBytes, renderDownloadPage, renderUnavailablePage } from "../../../site/download/render.mjs";
 import { fakeRelease, installTestScope, NODE_VERSION } from "./install-fixtures.mjs";
 
+const posixOnly = process.platform === "win32" && "runs the advertised POSIX install commands and shell release fixtures; Windows installer is covered by #1023";
+
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
 const PUBLISH_SCRIPT = join(REPO, "deploy/hifabu/publish-release.mjs");
 const INSTALL_TEMPLATE = join(REPO, "deploy/hifabu/install-template.sh");
@@ -189,7 +191,7 @@ test("ACC-cloud-10: 官网和两种下载页的最后一个导航项都链到 /l
   }
 });
 
-test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展示上一可用版且更新指针需显式指定", (t) => {
+test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展示上一可用版且更新指针需显式指定", { skip: posixOnly }, (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-pub-dl-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
@@ -314,7 +316,7 @@ copyFileSync(join(process.env.RELEASE_CURL_PRIMARY, name), args[args.indexOf("--
   assert.deepEqual(readFileSync(latestPath), replacementPointer);
 });
 
-test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下载源上原样跑通", { timeout: 120000 }, async (t) => {
+test("ACC-release-05: 页面「先校验再运行」三行命令在本地假下载源上原样跑通", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const work = mkdtempSync(join(platform() === "darwin" ? "/tmp" : tmpdir(), "hifabu-dl-e2e-"));
   const home = join(work, "home");
   const scope = installTestScope(home, { dir: work });

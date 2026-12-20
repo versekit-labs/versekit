@@ -22,6 +22,8 @@ import { executeAction } from "../src/notify.mjs";
 import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../src/samples.mjs";
 import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgress, setEgressBaselines } from "../src/store.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const account = "fixture-account";
 const platform = "bilibili";
 const request = (json = { play: 12 }, url = "https://member.bilibili.com/x/stats") => ({
@@ -271,7 +273,7 @@ test("ACC-bi-12: HTTP and the paired owner's card callback use the same publishe
   assert.equal((await click("samples.delete", { id: discarded })).result.deleted, true);
 });
 
-test("ACC-bi-12: publisher cloud transport uses the refresh credential and the merged upload API", async (t) => {
+test("ACC-bi-12: publisher cloud transport uses the refresh credential and the merged upload API", { skip: posixKeyFile }, async (t) => {
   const google = await fakeGoogle();
   t.after(() => closeServer(google.server));
   const listener = createServer();

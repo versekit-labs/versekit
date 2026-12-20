@@ -4,7 +4,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { request } from "node:http";
 import { Writable } from "node:stream";
 
@@ -364,7 +364,7 @@ test("资产上传落到 state/assets，文件名被清洗，内容是原样", a
   const body = await res.json();
   assert.equal(res.status, 200);
   assert.equal(body.ok, true);
-  assert.ok(body.path.includes("/assets/"), body.path);
+  assert.equal(dirname(body.path), join(core.paths().state, "assets"));
   assert.ok(!body.path.includes(".."), "文件名里的 .. 必须被清掉");
   assert.ok(existsSync(body.path));
   assert.equal(readFileSync(body.path, "utf8"), "video-bytes");

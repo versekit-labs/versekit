@@ -7,6 +7,8 @@ import { mkdtempSync, writeFileSync, chmodSync, existsSync, readFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const posixOnly = process.platform === "win32" && "requires a POSIX shebang biliup fixture";
+
 const HOME = mkdtempSync(join(tmpdir(), "vk-e2e-"));
 process.env.HIFABU_HOME = HOME;
 
@@ -59,7 +61,7 @@ async function drain(runner, until, tries = 40) {
   return false;
 }
 
-test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + 采集任务", async () => {
+test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + 采集任务", { skip: posixOnly }, async () => {
   core.migrate();
   const { log } = fakeBiliup();
 
@@ -101,7 +103,7 @@ test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + �
   }
 });
 
-test("登录失效时：publish 进 blocked，账号置 expired，事件只发一次", async () => {
+test("登录失效时：publish 进 blocked，账号置 expired，事件只发一次", { skip: posixOnly }, async () => {
   const { daemon } = await boot();
   fakeBiliup({ style: "auth" });
 

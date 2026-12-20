@@ -12,6 +12,10 @@ import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const plugin = join(root, "plugins/hifabu");
 const maker = join(plugin, "bin/hifabu");
+const makerEntry = join(plugin, "lib", "hifabu.mjs");
+const runMaker = (exec, args, options) => process.platform === "win32"
+  ? exec(process.execPath, [makerEntry, ...args], options)
+  : exec(maker, args, options);
 const refs = join("skills", "handoff", "references");
 const version = JSON.parse(readFileSync(join(plugin, ".claude-plugin/plugin.json"))).version;
 const realClaude = process.env.GITHUB_ACTIONS !== "true" && process.env.PATH?.split(delimiter)
@@ -44,7 +48,7 @@ test("ACC-plugin-v2-03: scan bounds metadata by type and modification time", { t
   writeFileSync(join(media, "copy.md"), "copy");
   writeFileSync(join(media, "secret.json"), "outside inventory");
   symlinkSync(join(media, "video-100.MP4"), join(folder, "linked.mp4"));
-  const run = (path) => exec(maker, ["scan", path, "--json", "--offline", "--data", join(folder, "maker")]);
+  const run = (path) => runMaker(exec, ["scan", path, "--json", "--offline", "--data", join(folder, "maker")]);
   const scanned = await run(folder);
   const { root: found, files, truncated } = JSON.parse(scanned.stdout);
   assert.equal(found, folder);
@@ -107,7 +111,7 @@ test("ACC-plugin-fb-05: no hardcoded client versions in the skill or references"
 });
 
 test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 404 snapshot", {
-  skip: process.platform === "win32", timeout: 30_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 30_000,
 }, async (t) => {
   const { exec, listen, temp } = offlineCase(t);
   const dir = temp();
@@ -127,7 +131,7 @@ test("ACC-plugin-fb-03: old relay diagnostics for both missing capability and a 
 });
 
 test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fields", {
-  skip: process.platform === "win32", timeout: 90_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 90_000,
 }, async (t) => {
   const { exec, listen, temp, until } = offlineCase(t);
   const dir = temp();
@@ -214,7 +218,7 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
   mkdirSync(join(project, ".hifabu"), { recursive: true });
   mkdirSync(join(data, "projects"), { recursive: true });
   const file = join(project, ".hifabu", "project.json");
-  const run = async (input) => JSON.parse((await exec(maker, ["--offline", "--data", data, "project", "prepare", JSON.stringify({ root: project, ...input })])).stdout);
+  const run = async (input) => JSON.parse((await runMaker(exec, ["--offline", "--data", data, "project", "prepare", JSON.stringify({ root: project, ...input })])).stdout);
   for (const [id, episode, projectRules] of [
     ["p_numbered", "02", { episodes: { video: "{episode}*.mp4", pick: "highest-version" } }],
     ["p_nested", "07", { episodes: {} }],
@@ -243,7 +247,7 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
 });
 
 test("ACC-plugin-flow-07: only report newer versions when automatic updates are off", {
-  skip: process.platform === "win32", timeout: 120_000,
+  skip: process.platform === "win32" && "uses the POSIX maker shell launcher", timeout: 120_000,
 }, async (t) => {
   const page = readFileSync(join(root, "site/plugin/index.html"), "utf8");
   const command = "claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu";
@@ -325,7 +329,7 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
 });
 
 test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
-  skip: !realClaude, timeout: 120_000,
+  skip: !realClaude && "requires a real Claude CLI and its POSIX hook runtime", timeout: 120_000,
 }, async (t) => {
   const { at, defer, exec, listen, spawn, temp, until } = offlineCase(t);
   const dir = temp();

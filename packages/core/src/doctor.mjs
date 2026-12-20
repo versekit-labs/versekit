@@ -8,9 +8,10 @@ import { paths, getMeta, isInitialised, open } from "./index.mjs";
 import { COPY_LIMITS, unverifiedCopyPlatforms } from "./store.mjs";
 import { COVER_SPECS } from "./plan-rules.mjs";
 import { coverPlatformLabel } from "./cover-selection.mjs";
+import { componentBinary } from "./components.mjs";
 
 /** 这些红灯不阻塞使用（还没配账号、还没配对通道），所以不算整体失败。 */
-export const OPTIONAL_CHECKS = ["copy_limits", "cover_specs", "adapters", "channel_feishu", "browser_profile", "accounts", "daemon", "account_probe", "proxy"];
+export const OPTIONAL_CHECKS = ["copy_limits", "cover_specs", "adapters", "channel_feishu", "browser_profile", "accounts", "daemon", "account_probe", "proxy", "biliup"];
 
 /** 当前生效的代理：只给主机和端口，绝不带账号密码（ACC-tiktok-api-07）。 */
 export function proxySummary(env = process.env) {
@@ -31,6 +32,7 @@ export function proxySummary(env = process.env) {
 export function doctorReport({
   browserReady = () => "未接入浏览器驱动",
   browser = {},
+  daemonAddress,
   adapters = [],
   adapterErrors = [],
   now = Date.now(),
@@ -54,6 +56,9 @@ export function doctorReport({
 
   const chrome = browserReady();
   add("chrome", chrome === null, chrome ?? "已找到 Chrome", chrome);
+  const biliup = componentBinary("biliup");
+  add("biliup", Boolean(biliup), biliup ?? "未找到 B 站投稿组件 biliup",
+    biliup ? null : "将 biliup 加入 PATH，或设置 HIFABU_BILIUP_BIN 指向它");
   const profile = browser.profile ?? null;
   const port = browser.port ?? null;
   add(
@@ -62,7 +67,10 @@ export function doctorReport({
     profile ? `${profile}${port ? `（CDP :${port}）` : ""}` : "没有浏览器 profile 路径",
     profile && existsSync(profile) ? null : "首次扫码登录时会自动创建",
   );
-  add("daemon", existsSync(p.socket), existsSync(p.socket) ? `unix socket ${p.socket}` : "守护进程没在跑", existsSync(p.socket) ? null : "vk serve --detach（写命令会自动拉起）");
+  const address = daemonAddress === undefined && existsSync(p.socket) ? p.socket : daemonAddress;
+  const ipcKind = process.platform === "win32" ? "Windows 命名管道" : "unix socket";
+  add("daemon", Boolean(address), address ? `${ipcKind} ${address}` : "守护进程没在跑",
+    address ? null : "vk serve --detach（写命令会自动拉起）");
 
   let counts = { accounts: 0, expiring: 0, stuck: 0 };
   if (initialised) {

@@ -37,7 +37,9 @@ function readPrivate(file) {
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) throw new Error("收件钥匙文件权限不正确");
+    if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600)) {
+      throw new Error("收件钥匙文件权限不正确");
+    }
     return JSON.parse(readFileSync(fd, "utf8"));
   } catch (err) {
     if (err.code === "ENOENT") return null;

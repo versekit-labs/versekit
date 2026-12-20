@@ -209,7 +209,9 @@ test("ACC-direct-01 replays stay idempotent and ingested blobs expire after 24 h
   assert.equal((await res.json()).files_purged, true);
 });
 
-test("ACC-direct-01 directory sync failure keeps the blob resumable", async (t) => {
+test("ACC-direct-01 directory sync failure keeps the blob resumable", {
+  skip: process.platform === "win32" && "requires POSIX directory fsync",
+}, async (t) => {
   const f = await fixture(t);
   const data = "sync before acknowledging";
   const destination = f.relay.inboxBlobPath(sha(data));
@@ -350,7 +352,7 @@ test("ACC-direct-01 shutdown drains an in-progress request", async (t) => {
   assert.equal(readFileSync(f.relay.inboxBlobPath(sha(data)), "utf8"), data);
 });
 
-test("ACC-direct-01 shutdown cuts off a stalled request and keeps its partial", { timeout: 15_000, skip: !REAL_TIMEOUTS }, async (t) => {
+test("ACC-direct-01 shutdown cuts off a stalled request and keeps its partial", { timeout: 15_000, skip: !REAL_TIMEOUTS && "requires HIFABU_INBOX_REAL_TIMEOUTS=1 for real-time waits" }, async (t) => {
   const f = await fixture(t);
   const data = "stalled at shutdown";
   const { req, result } = f.upload(data);
@@ -367,7 +369,7 @@ test("ACC-direct-01 shutdown cuts off a stalled request and keeps its partial", 
   assert.equal((await f.send("PUT", blobRequest(data, 4), { body: data.slice(4) })).status, 201);
 });
 
-test("ACC-direct-01 fragmented headers are subject to a whole-header deadline", { timeout: 15_000, skip: !REAL_TIMEOUTS }, async (t) => {
+test("ACC-direct-01 fragmented headers are subject to a whole-header deadline", { timeout: 15_000, skip: !REAL_TIMEOUTS && "requires HIFABU_INBOX_REAL_TIMEOUTS=1 for real-time waits" }, async (t) => {
   const f = await fixture(t);
   const socket = connect(f.port, "127.0.0.1");
   t.after(() => socket.destroy());

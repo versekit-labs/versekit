@@ -13,6 +13,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 
+const posixOnly = process.platform === "win32" && "requires a POSIX shebang lark-cli fixture";
+
 const SECRET = "s3cr3t-registration-value-XYZ";
 const NEW_SECRET = "rotated-registration-secret";
 const REJECTED_SECRET = "rejected-reg-secret";
@@ -127,7 +129,7 @@ test("begin：照 lark-cli 的参数请求（PersonalAgent + request_user_info�
   assert.match(b.verificationUrl, /^https?:\/\/.+\/page\/cli\?user_code=ABCD-EFGH&from=cli$/);
 });
 
-test("成功：一次扫码拿到 client_id / client_secret / open_id；secret 只走 stdin，open_id 交给配对（ACC-v3-feishu-10）", async () => {
+test("成功：一次扫码拿到 client_id / client_secret / open_id；secret 只走 stdin，open_id 交给配对（ACC-v3-feishu-10）", { skip: posixOnly }, async () => {
   script = [pending, { error: "slow_down" }, pending, done()];
   const log = captureLog();
   let paired = null;
@@ -153,7 +155,7 @@ test("成功：一次扫码拿到 client_id / client_secret / open_id；secret �
   assert.ok(!audit.includes("auth login"), "全程不调用 lark-cli auth login");
 });
 
-test("用户在飞书里点了拒绝：写人话、二维码收起、不配对、不存应用", async () => {
+test("用户在飞书里点了拒绝：写人话、二维码收起、不配对、不存应用", { skip: posixOnly }, async () => {
   rmSync(join(DIR, "profile"), { force: true }); rmSync(join(DIR, "profiles.json"), { force: true });
   script = [pending, { error: "access_denied" }];
   const log = captureLog();
@@ -171,7 +173,7 @@ test("用户在飞书里点了拒绝：写人话、二维码收起、不配对�
   }
 });
 
-test("二维码过期：写「二维码过期了」，二维码收起", async () => {
+test("二维码过期：写「二维码过期了」，二维码收起", { skip: posixOnly }, async () => {
   script = [{ error: "expired_token" }];
   const log = captureLog();
   try {
@@ -184,7 +186,7 @@ test("二维码过期：写「二维码过期了」，二维码收起", async ()
   }
 });
 
-test("品牌矛盾：飞书报告 lark 租户、却在 lark 域名上又说 feishu → 报错，不保存任何凭证", async () => {
+test("品牌矛盾：飞书报告 lark 租户、却在 lark 域名上又说 feishu → 报错，不保存任何凭证", { skip: posixOnly }, async () => {
   rmSync(join(DIR, "profile"), { force: true }); rmSync(join(DIR, "profiles.json"), { force: true });
   // 第一次 poll 报 lark → 立即切到 lark 域名；最终凭证上的品牌却是 feishu：矛盾
   script = [{ error: "authorization_pending", user_info: { tenant_brand: "lark" } }, done({ user_info: { open_id: "ou_x", tenant_brand: "feishu" } })];
@@ -202,7 +204,7 @@ test("品牌矛盾：飞书报告 lark 租户、却在 lark 域名上又说 feis
   }
 });
 
-test("注册结果没有 open_id：报错，不静默地接一个发不出去的机器人", async () => {
+test("注册结果没有 open_id：报错，不静默地接一个发不出去的机器人", { skip: posixOnly }, async () => {
   rmSync(join(DIR, "profile"), { force: true }); rmSync(join(DIR, "profiles.json"), { force: true });
   script = [done({ user_info: { tenant_brand: "feishu" } })];
   const log = captureLog();
@@ -216,7 +218,7 @@ test("注册结果没有 open_id：报错，不静默地接一个发不出去的
   }
 });
 
-test("用户在页面上取消：停掉轮询，不留错误、不保存", async () => {
+test("用户在页面上取消：停掉轮询，不留错误、不保存", { skip: posixOnly }, async () => {
   rmSync(join(DIR, "profile"), { force: true }); rmSync(join(DIR, "profiles.json"), { force: true });
   script = [pending];
   await channel.createAppStart();
@@ -230,7 +232,7 @@ test("用户在页面上取消：停掉轮询，不留错误、不保存", async
   assert.equal(channel.createAppStatus().configured, false);
 });
 
-test("扫回不同的应用：沿用临时 profile 替换流程（ACC-v3-feishu-12）", async () => {
+test("扫回不同的应用：沿用临时 profile 替换流程（ACC-v3-feishu-12）", { skip: posixOnly }, async () => {
   writeFileSync(join(DIR, "profiles.json"), JSON.stringify({ versekit: "cli_old" }));
   const before = readFileSync(AUDIT, "utf8").length;
   script = [done({ client_id: "cli_new" })];
@@ -249,7 +251,7 @@ test("扫回不同的应用：沿用临时 profile 替换流程（ACC-v3-feishu-
   }
 });
 
-test("扫回同一应用：原地更新密钥，不新增 profile（ACC-v3-feishu-12）", async () => {
+test("扫回同一应用：原地更新密钥，不新增 profile（ACC-v3-feishu-12）", { skip: posixOnly }, async () => {
   writeFileSync(join(DIR, "profiles.json"), JSON.stringify({ versekit: "cli_reg1" }));
   writeFileSync(join(DIR, "stdin.txt"), SECRET);
   const before = readFileSync(AUDIT, "utf8").length;
@@ -267,7 +269,7 @@ test("扫回同一应用：原地更新密钥，不新增 profile（ACC-v3-feish
   assert.ok(!JSON.stringify(st).includes(NEW_SECRET));
 });
 
-test("扫回同一应用：校验失败时页面显示原因，重试后重新配对并发测试卡片（ACC-v3-feishu-12）", async (t) => {
+test("扫回同一应用：校验失败时页面显示原因，重试后重新配对并发测试卡片（ACC-v3-feishu-12）", { skip: posixOnly }, async (t) => {
   // 独占 HOME、仅监听环回地址，注册和 lark-cli 都是替身。
   const home = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "vk-fr-"));
   const env = { ...process.env, VK_HOME: home, HIFABU_HOME: home, HIFABU_LARK_BIN: FAKE_LARK, FAKE_LARK_DIR: home, HIFABU_NO_BROWSER: "1" };
@@ -382,5 +384,5 @@ test("轮询超过 expire_in：报过期，不无限等", async () => {
 test("vk 守护进程没有第二次授权入口：channel 不再导出 authStart/authFinish", () => {
   assert.equal(channel.authStart, undefined);
   assert.equal(channel.authFinish, undefined);
-  assert.equal(existsSync(join(DIR, "audit.log")), true);
+  if (!posixOnly) assert.equal(existsSync(join(DIR, "audit.log")), true);
 });

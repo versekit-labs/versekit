@@ -8,7 +8,7 @@ const home = mkdtempSync(join(tmpdir(), "vk-list-schedule-"));
 process.env.HIFABU_HOME = home;
 process.env.TZ = "America/Los_Angeles";
 
-const { enqueue, migrate, open } = await import("../src/index.mjs");
+const { close, enqueue, migrate, open } = await import("../src/index.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createRunner, BACKOFF_MS } = await import("../src/runner.mjs");
 const { dueAccounts, sweepAccountLists } = await import("../src/scheduler.mjs");
@@ -26,7 +26,10 @@ const now = () => at;
 const random = () => 0;
 
 before(() => migrate());
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  close();
+  rmSync(home, { recursive: true, force: true });
+});
 beforeEach(() => {
   at = START;
   open().exec(`DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM collect_budget;
