@@ -23,7 +23,17 @@
     $success = $false
     $keepBackup = $false
 
-    function Say($message) { Write-Host "› $message" }
+    function Say($message) { [Console]::WriteLine("› $message") }
+
+    function Get-AssetHash($file) {
+        $stream = [IO.File]::OpenRead($file)
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+        finally {
+            $stream.Dispose()
+            $hasher.Dispose()
+        }
+    }
 
     function Set-InstallEnv($name, $value) {
         if (!$savedEnv.ContainsKey($name)) {
@@ -61,7 +71,7 @@
                 Start-Sleep -Seconds 1
                 continue
             }
-            $actual = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actual = (Get-AssetHash $output)
             if ($actual -ceq $asset.sha256) { Say "$name SHA-256 校验通过"; return }
             Remove-Item -LiteralPath $output -Force
         }
@@ -275,7 +285,7 @@
         $null = [IO.Directory]::CreateDirectory($bin)
         # The automatic updater may still be using the installed node.exe.
         if (!(Test-Path -LiteralPath $node) -or
-            (Get-FileHash -LiteralPath $node).Hash -ne (Get-FileHash -LiteralPath $nodeExe).Hash) {
+            (Get-AssetHash $node) -ne (Get-AssetHash $nodeExe)) {
             Swap-Path $nodeDir (Split-Path -Parent $nodeExe) (Join-Path $stage 'old-node')
         }
         Swap-Path $previous $null (Join-Path $stage 'older-app')
@@ -399,5 +409,5 @@ import(pathToFileURL(process.argv[2])).then(({emit}) => {
     }
     if (!$success) { exit 1 }
     Say '新开的终端里可以直接用 hifabu；日常管理：hifabu service status | restart | stop | uninstall'
-    Write-Host "装好了，控制台地址 $address，终端可以关了"
+    [Console]::WriteLine("装好了，控制台地址 $address，终端可以关了")
 }

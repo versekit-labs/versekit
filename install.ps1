@@ -1,4 +1,4 @@
-﻿# Windows entry point. The versioned installer contains the locked asset manifest.
+# Windows entry point. The versioned installer contains the locked asset manifest.
 & {
     $ErrorActionPreference = 'Stop'
     $savedTls = [Net.ServicePointManager]::SecurityProtocol
@@ -25,7 +25,7 @@
         function Save-ReleaseFile($relative, $name) {
             $url = [Uri]::new($base, $relative)
             $destination = Join-Path $scratch $name
-            Write-Host "› 正在下载 $relative"
+            [Console]::WriteLine("› 正在下载 $relative")
             if ($url.IsFile) { Copy-Item -LiteralPath $url.LocalPath -Destination $destination }
             else { Invoke-WebRequest -Uri $url -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $destination }
             return $destination
@@ -47,8 +47,14 @@
             return [Regex]::Match($entries[0], $pattern).Groups[1].Value
         }
         function Assert-ReleaseHash($file, $expected) {
-            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
-                throw "$([IO.Path]::GetFileName($file)) 的 SHA-256 校验不通过"
+            $hasher = [Security.Cryptography.SHA256]::Create()
+            $stream = [IO.File]::OpenRead($file)
+            try {
+                $actual = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+                if ($actual -cne $expected) { throw "$([IO.Path]::GetFileName($file)) 的 SHA-256 校验不通过" }
+            } finally {
+                $stream.Dispose()
+                $hasher.Dispose()
             }
         }
         if ((Get-ReleaseHash 'manifest.json') -cne $latest.sha256) {
