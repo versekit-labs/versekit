@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -148,10 +148,13 @@ for (const dir of args) cpSync(dir, join(destination, basename(dir)), { recursiv
 if (process.env.RELEASE_CORRUPT_UPLOAD) writeFileSync(join(destination, "0.3.0/CHANGELOG.md"), "corrupted transfer");
 `, 0o755);
 
+  const pathKey = process.platform === "win32"
+    ? Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "Path"
+    : "PATH";
   const invoke = (args, extraEnv) => spawnSync(process.execPath, [script, ...args], {
     cwd: repo, encoding: "utf8",
     env: {
-      ...env, PATH: `${fakeBin}:${env.PATH}`, RELEASE_CURL_CALLS: calls, RELEASE_CURL_PRIMARY: primary,
+      ...env, [pathKey]: [fakeBin, env[pathKey]].filter(Boolean).join(delimiter), RELEASE_CURL_CALLS: calls, RELEASE_CURL_PRIMARY: primary,
       RELEASE_TRANSPORT_CALLS: transport, RELEASE_FAKE_DESTINATION: publishDir,
       ...extraEnv,
     },
@@ -251,7 +254,7 @@ test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI�
   assert.match(readFileSync(join(first, "versions/index.html"), "utf8"), /href="\.\.\/0\.3\.0\/install\.ps1"/);
 });
 
-test("ACC-win-03 上游无 Windows 组件时，下载和正式发布成功并注明缺失", (t) => {
+test("ACC-win-03 上游无 Windows 组件时，下载和正式发布成功并注明缺失", { skip: posixOnly }, (t) => {
   const f = fixture(t, { missingWindows: true });
   const primary = join(f.root, "download-a");
   const second = join(f.root, "download-b");
