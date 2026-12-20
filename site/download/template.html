@@ -9,6 +9,15 @@
 <link rel="icon" type="image/png" sizes="16x16" href="../favicon-16.png">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="stylesheet" href="../style.css">
+<style>
+.platform-heading{font-size:17px;margin:18px 0 10px}
+.platform-install{margin-top:28px;padding-top:24px;border-top:1px solid var(--line);scroll-margin-top:24px}
+.platform-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin:0 0 10px}
+.platform-head h3{font-size:17px;margin:0}
+.platform-note{color:var(--muted);font-size:14px}
+.platform-install>p{margin:0 0 12px}
+.platform-install>p:last-child{margin-bottom:0}
+</style>
 </head>
 <body>
 <main class="home">
@@ -47,15 +56,17 @@
   <h2>System requirements</h2>
   <ul>
     <li><strong>macOS 13.5 or later</strong> (Apple silicon and Intel both supported).</li>
+    <li><strong>Windows 10 (version 1809 or later) or Windows 11</strong> (64-bit / x64; uses built-in Windows PowerShell 5.1, no administrator privileges needed).</li>
     <li><strong>About 300 MB</strong> of free disk space for Hifabu and its runtime, plus space for your videos.</li>
     <li><strong>Always on and online</strong> when scheduled posts are due (closing a laptop lid pauses scheduled publishing).</li>
-    <li><strong>Linux</strong> (arm64 and x64) works and is tested, though macOS is the primary target. <strong>Windows is not supported.</strong></li>
+    <li><strong>Linux</strong> (arm64 and x64) works and is tested, though macOS and Windows are the primary targets.</li>
   </ul>
-  <p class="zh" lang="zh-CN">系统要求：macOS 13.5 或更新（Apple 芯片和 Intel 都支持）；约 300 MB 空间，另加存放视频的空间；需要保持开机联网（合上笔记本盖子会暂停排期发布）。Linux 可用，但不作为主推平台；不支持 Windows。</p>
+  <p class="zh" lang="zh-CN">系统要求：macOS 13.5 或更新（Apple 芯片和 Intel 都支持），或 Windows 10 1809 或更新、Windows 11（64 位，使用系统自带的 PowerShell，不需要管理员权限）；约 300 MB 空间，另加存放视频的空间；需要保持开机联网（合上笔记本盖子会暂停排期发布）。Linux 可用，但不作为主推平台。</p>
 </section>
 
 <section id="install">
   <h2>Install</h2>
+  <h3 id="install-macos" class="platform-heading">macOS</h3>
   <p>Open <strong>Terminal</strong> (search for "Terminal" in Spotlight or Launchpad), paste this single line, and press Return:</p>
   <div class="cmd wrap"><code>{{INSTALL_CMD}}</code><button type="button" data-copy="{{INSTALL_CMD_ATTR}}">Copy</button></div>
   <figure class="term-figure">
@@ -80,6 +91,17 @@
   </figure>
   <p>When installation finishes, your browser opens the publishing computer console automatically. Sign in to your Hifabu account on the <strong>System</strong> page if you work across two computers.</p>
   <p class="zh" lang="zh-CN">打开「终端」（在启动台里搜「终端」），粘贴上面那一行，回车。装好后浏览器会自动打开发布机的控制台，在「系统」页登录你的 Hifabu 账号。</p>
+
+  <div id="install-windows" class="platform-install">
+    <div class="platform-head">
+      <h3>Windows</h3>
+      <span class="platform-note">Windows 10 (1809+) / Windows 11 · 64-bit · No admin needed</span>
+    </div>
+    <p>Right-click the <strong>Start</strong> button and choose <strong>Terminal</strong> (or <strong>Windows PowerShell</strong> on Windows 10) — no administrator privileges are needed. Paste this single line and press Enter:</p>
+    <div class="cmd wrap"><code>{{WIN_INSTALL_CMD}}</code><button type="button" data-copy="{{WIN_INSTALL_CMD_ATTR}}">Copy</button></div>
+    <p>Hifabu installs for your current user only and never asks for an administrator password. When installation finishes, your default browser opens the publishing computer console automatically. Sign in to your Hifabu account on the <strong>System</strong> page if you work across two computers.</p>
+    <p class="zh" lang="zh-CN">系统要求：Windows 10 1809 或更新、Windows 11（64 位）。右键点击开始菜单选「终端」（Windows 10 选「Windows PowerShell」，<strong>不需要管理员</strong>），粘贴上面那一行，回车。全程只装在当前用户下，不需要管理员权限；装好后浏览器会自动打开发布机的控制台，在「系统」页登录你的 Hifabu 账号。</p>
+  </div>
 </section>
 
 <section id="contents">
@@ -123,12 +145,12 @@
       </tbody>
     </table>
   </div>
-  <p class="zh" lang="zh-CN">核心安装只装私有 Node 和 Hifabu 程序；不用 B 站和飞书的话，电脑上不会出现 biliup 和 lark-cli。目录名 <code>~/.versekit</code> 为旧名，之后会改，这次不搬动本机数据目录。</p>
+  <p class="zh" lang="zh-CN">核心安装只装私有 Node 和 Hifabu 程序；不用 B 站和飞书的话，电脑上不会出现 biliup 和 lark-cli。目录名 <code>~/.versekit</code>（Windows 在用户主目录 <code>%USERPROFILE%\.versekit</code> 下）为旧名，之后会改，这次不搬动本机数据目录。</p>
 </section>
 
 <section id="background-service">
   <h2>What runs in the background</h2>
-  <p>Hifabu registers <strong>1</strong> user background service, <code>com.hifabu.daemon</code>. It starts when you sign in to macOS and restarts automatically if it crashes. Specifically, it:</p>
+  <p>Hifabu registers <strong>1</strong> user background service, <code>com.hifabu.daemon</code> (a LaunchAgent on macOS, or a current-user scheduled task in Task Scheduler on Windows). It starts when you sign in and restarts automatically if it crashes. Specifically, it:</p>
   <ul>
     <li>Serves the local web console on <code>127.0.0.1</code> only (not reachable from other devices).</li>
     <li>Checks Hifabu every 5 minutes for new finished videos sent from your editing computer.</li>
@@ -136,7 +158,7 @@
     <li>Checks every 6 hours for a new official release and updates while idle (you can turn auto-update off on the System page).</li>
   </ul>
   <p>Service logs are written inside <code>~/.local/state/versekit/</code> (legacy folder name, will be renamed later). Beyond this single service, Hifabu does not change system settings, does not install browser extensions, and never asks for your administrator password.</p>
-  <p class="zh" lang="zh-CN">后台只常驻 <strong>1 个</strong>用户服务 <code>com.hifabu.daemon</code>，开机自动启动、崩溃自动拉起，负责：在本机 127.0.0.1 提供控制台；每 5 分钟取一次新作品；到点发布你确认过的作品；每 6 小时检查一次正式版本并在空闲时自动更新（可在系统页关掉）。日志放在 <code>~/.local/state/versekit/</code>（旧名，之后会改）。除此之外，不改系统设置，不装浏览器插件，不要管理员密码。</p>
+  <p class="zh" lang="zh-CN">后台只常驻 <strong>1 个</strong>用户服务 <code>com.hifabu.daemon</code>（macOS 为 LaunchAgent，Windows 为当前用户的任务计划程序任务），登录自动启动、崩溃自动拉起，负责：在本机 127.0.0.1 提供控制台；每 5 分钟取一次新作品；到点发布你确认过的作品；每 6 小时检查一次正式版本并在空闲时自动更新（可在系统页关掉）。日志放在 <code>~/.local/state/versekit/</code>（旧名，之后会改）。除此之外，不改系统设置，不装浏览器插件，不要管理员密码。</p>
 </section>
 
 <section id="release">

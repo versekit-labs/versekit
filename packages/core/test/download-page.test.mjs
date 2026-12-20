@@ -143,6 +143,7 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.doesNotMatch(text, /VerseKit/);
   assert.doesNotMatch(text, /\bvk\b/i);
   const withoutLegacyPaths = text
+    .replaceAll("%USERPROFILE%\\.versekit", "")
     .replaceAll("~/.versekit/node", "")
     .replaceAll("~/.versekit/app", "")
     .replaceAll("~/.versekit/bin", "")
@@ -156,6 +157,36 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.deepEqual(formatBytes(512), { en: "512 B", zh: "512 B" });
   assert.deepEqual(formatBytes(12_300), { en: "~12 KB", zh: "约 12 KB" });
   assert.match(renderUnavailablePage(), /href="versions\/"/);
+});
+
+test("ACC-win-05: 下载页包含 Windows 安装说明且文档已去掉「不支持 Windows」", () => {
+  const htmlA = renderDownloadPage({ manifest: sampleManifest(), installSha256: "c".repeat(64) });
+  const htmlB = renderDownloadPage({ manifest: sampleManifest({ version: "0.9.1" }), installSha256: "e".repeat(64) });
+
+  // 系统要求与去掉旧说法
+  assert.match(htmlA, /Windows 10 1809 或更新、Windows 11（64 位/);
+  assert.match(htmlA, /Windows 10 \(version 1809 or later\) or Windows 11/);
+  assert.doesNotMatch(htmlA, /不支持 Windows|Windows is not supported/i);
+
+  // 独立 Windows 安装块（带锚点），包含打开方式、版本锁定的可复制一行命令、不需要管理员、自动开浏览器
+  const winBlock = htmlA.match(/<div id="install-windows"[^>]*>([\s\S]*?)<\/div>\s*<\/section>/)?.[1];
+  assert.ok(winBlock, "下载页应包含 #install-windows 安装说明块");
+  assert.match(winBlock, /右键点击开始菜单选「终端」/);
+  assert.match(winBlock, /不需要管理员/);
+  assert.match(winBlock, /浏览器会自动打开发布机的控制台/);
+  assert.match(winBlock, /<code>irm https:\/\/hifabu\.com\/download\/0\.3\.0\/install\.ps1 \| iex<\/code>/);
+  assert.match(winBlock, /data-copy="irm https:\/\/hifabu\.com\/download\/0\.3\.0\/install\.ps1 \| iex"/);
+  assert.doesNotMatch(htmlA, /https:\/\/hifabu\.com\/download\/install\.ps1/);
+
+  // 版本切换时 Windows 一行命令同步更新
+  assert.match(htmlB, /<code>irm https:\/\/hifabu\.com\/download\/0\.9\.1\/install\.ps1 \| iex<\/code>/);
+  assert.doesNotMatch(htmlB, /0\.3\.0\/install\.ps1/);
+
+  // 设计文档和任务书不再写「不支持 Windows」或「不做 Windows」
+  const designDoc = readFileSync(join(REPO, "docs/design/download/DESIGN.md"), "utf8");
+  const surfaceBrief = readFileSync(join(REPO, ".impeccable/surfaces/site-download-index-html.md"), "utf8");
+  assert.doesNotMatch(designDoc, /不支持 Windows|Windows 不支持|不做 Windows/);
+  assert.doesNotMatch(surfaceBrief, /不支持 Windows|Windows 不支持|不做 Windows/);
 });
 
 test("ACC-release-05: 官网页头导航与首页链接指向下载页，插件页不链回下载页", () => {

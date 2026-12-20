@@ -143,6 +143,8 @@ export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAUL
   const version = manifest.version;
   const installUrl = `${base}${version}/install.sh`;
   const installCmd = `curl -fsSL ${installUrl} | bash`;
+  const winInstallUrl = `${base}${version}/install.ps1`;
+  const winInstallCmd = `irm ${winInstallUrl} | iex`;
   const verifyLines = [
     `curl -fsSLO ${installUrl}`,
     `echo "${installSha256}  install.sh" | shasum -a 256 -c`,
@@ -171,6 +173,8 @@ export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAUL
     INSTALL_CMD: escapeHtml(installCmd),
     INSTALL_CMD_ATTR: escapeAttr(installCmd),
     TERMINAL_CMD: escapeHtml(installCmd),
+    WIN_INSTALL_CMD: escapeHtml(winInstallCmd),
+    WIN_INSTALL_CMD_ATTR: escapeAttr(winInstallCmd),
     NODE_VERSION: escapeHtml(manifest.node.version),
     NODE_SIZE_EN: escapeHtml(nodeSize.en),
     NODE_SIZE_ZH: escapeHtml(nodeSize.zh),
