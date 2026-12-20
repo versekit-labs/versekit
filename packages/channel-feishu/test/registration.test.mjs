@@ -121,7 +121,7 @@ function captureLog() {
   return { lines, restore: () => (console.error = saved) };
 }
 
-test("begin：照 lark-cli 的参数请求（PersonalAgent + request_user_info），验证页带 user_code", { skip: posixOnly }, async () => {
+test("begin：照 lark-cli 的参数请求（PersonalAgent + request_user_info），验证页带 user_code", async () => {
   hits = [];
   const b = await beginRegistration();
   assert.deepEqual(hits[0], { url: "/oauth/v1/app/registration", action: "begin", archetype: "PersonalAgent", auth_method: "client_secret", request_user_info: "open_id tenant_brand" });
@@ -376,13 +376,13 @@ async function waitFor(read, what) {
   assert.fail(`等不到「${what}」`);
 }
 
-test("轮询超过 expire_in：报过期，不无限等", { skip: posixOnly }, async () => {
+test("轮询超过 expire_in：报过期，不无限等", async () => {
   script = [pending];
   await assert.rejects(pollRegistration({ deviceCode: "d", expiresIn: 1, interval: 1 }, { intervalScale: 0.02 }), (e) => e.code === "timeout");
 });
 
-test("vk 守护进程没有第二次授权入口：channel 不再导出 authStart/authFinish", { skip: posixOnly }, () => {
+test("vk 守护进程没有第二次授权入口：channel 不再导出 authStart/authFinish", () => {
   assert.equal(channel.authStart, undefined);
   assert.equal(channel.authFinish, undefined);
-  assert.equal(existsSync(join(DIR, "audit.log")), true);
+  if (!posixOnly) assert.equal(existsSync(join(DIR, "audit.log")), true);
 });

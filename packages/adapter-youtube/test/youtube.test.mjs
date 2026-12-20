@@ -289,7 +289,7 @@ test("授权成功：token 只在本机凭证目录（0600），账号表只有 
   assert.equal(a.platform_name, "Mock Channel");
   assert.match(a.credential_ref, /^youtube\/.+\.json$/);
   const file = credentialPath(a.credential_ref);
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
   const rec = JSON.parse(readFileSync(file, "utf8"));
   assert.match(rec.access_token, /^at_/);
   assert.equal(rec.profile.channel_id, "UC_mock_1");

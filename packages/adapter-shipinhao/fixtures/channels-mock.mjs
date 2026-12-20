@@ -2,6 +2,7 @@
 // 再配一个假 tab，让适配器里真正发给浏览器的那些 JS 表达式在这份页面上跑。
 // 本机不打开 channels.weixin.qq.com，也不碰任何真实账号；真机上的选择器以所有者的核对为准。
 import vm from "node:vm";
+import { basename } from "node:path";
 
 // ---------------------------------------------------------------- 迷你 DOM：只实现适配器用到的那部分
 let uid = 0;
@@ -230,7 +231,7 @@ export class ChannelsMock {
   }
   onCover(file) {
     this.covers[this.dialogFor] = file;
-    this.log.push(`cover:${this.dialogFor}:${String(file).split("/").pop()}`);
+    this.log.push(`cover:${this.dialogFor}:${basename(String(file))}`);
     this.coverBusy = 2;
     this.rebuild();
   }
@@ -321,7 +322,7 @@ export function fakeTab(page, { hooks = {} } = {}) {
       const input = run(expr);
       if (!input) throw new Error("找不到上传控件");
       input.files = files;
-      page.log.push(`files:${files.map((f) => f.split("/").pop()).join(",")}`);
+      page.log.push(`files:${files.map((f) => basename(f)).join(",")}`);
       input.onchange?.();
     },
     async screenshot() { return Buffer.from("png"); },

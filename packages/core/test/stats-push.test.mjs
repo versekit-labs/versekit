@@ -19,6 +19,8 @@ import { createRunner } from "../src/runner.mjs";
 import { getCollectBudget, collectBudgetDay, pauseForPlatformError, recordListPage, resetStatsPush, statsPushHashes, statsPushState } from "../src/store.mjs";
 import { createStatsPusher, platformAccountKey } from "../src/stats-push.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const hour = 3600e3;
 const day = 24 * hour;
 const expectedKey = createHash("sha256").update("hifabu-account\nbilibili\n123456").digest("hex");
@@ -272,7 +274,7 @@ test("a late receipt cannot restore hashes after logout", async () => {
 });
 
 for (const batch of ["account roster", "posts"]) {
-  test(`ACC-data-06a: a revoked device records one failed event for ${batch} after refresh clears credentials`, async (t) => {
+  test(`ACC-data-06a: a revoked device records one failed event for ${batch} after refresh clears credentials`, { skip: posixKeyFile }, async (t) => {
     const google = await fakeGoogle();
     t.after(() => closeServer(google.server));
     const listener = createServer();

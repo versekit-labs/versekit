@@ -38,9 +38,10 @@ function isExecutable(path) {
 }
 
 function nativeBinary(path) {
-  const win = process.platform === "win32";
+  if (process.platform !== "win32") return isExecutable(path) ? path : null;
   const extension = extname(path).toLowerCase();
-  const candidates = win && !extension ? [`${path}.exe`, `${path}.com`] : [path];
+  if (extension && extension !== ".exe" && extension !== ".com") return null;
+  const candidates = extension ? [path] : [`${path}.exe`, `${path}.com`];
   return candidates.find((file) => isExecutable(file)) ?? null;
 }
 

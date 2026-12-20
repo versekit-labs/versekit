@@ -23,6 +23,8 @@ import { ping } from "../../relay/src/index.mjs";
 import { call, ensureDaemon } from "../src/client.mjs";
 import { createCloudHandlers } from "../src/cloud.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const vk = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const exec = promisify(execFile);
 
@@ -334,7 +336,7 @@ test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传
   assert.ok(!existsSync(credentialFile));
 });
 
-test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉取都用刷新后的机器令牌", { timeout: 30_000 }, async (t) => {
+test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉取都用刷新后的机器令牌", { skip: posixKeyFile, timeout: 30_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk398-"));
   const children = [];
   let google;

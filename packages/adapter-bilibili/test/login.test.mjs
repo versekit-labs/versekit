@@ -54,7 +54,7 @@ test("写凭证：落在 credentials/，文件 0600，内容可被适配器读�
   writeCookieFile(file, cookiesFrom(cdpCookies));
   const parsed = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(parsed.cookie_info.cookies.find((c) => c.name === "SESSDATA").value, "sess-token");
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(credentialPathFor("acc_test", "/tmp/existing.json"), "/tmp/existing.json");
 });
 

@@ -16,12 +16,14 @@ import { createCloudServer, sessionCookieName } from "../src/server.mjs";
 import { callCloud, cloudRoute } from "../src/transport.mjs";
 import { close, fakeGoogle, listen } from "./fake-google.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const exec = promisify(execFile);
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
 const cookie = (token) => ({ Cookie: `${sessionCookieName}=${token}` });
 
-test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者开关和隐私删除", async (t) => {
+test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者开关和隐私删除", { skip: posixKeyFile }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-account-"));
   const dataDir = join(root, "cloud");
   const relayDir = join(root, "relay");

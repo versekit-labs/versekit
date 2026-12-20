@@ -67,6 +67,11 @@ jobs:
     name: test / npm test (Windows)
     runs-on: windows-latest
     timeout-minutes: 10
+    env:
+      # Source and generated executable fixtures are expected to retain their checked-in bytes.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

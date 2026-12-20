@@ -13,6 +13,8 @@ import { renderNginx } from "../../../deploy/hifabu/render-nginx.mjs";
 import { verifyDeployment } from "../../../deploy/hifabu/verify.mjs";
 import { CLOUD_COMMANDS } from "../src/commands.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const posixOnly = process.platform === "win32" && "executes a Linux systemd deployment script with /bin/bash";
 
 const hifabu = new URL("../../../deploy/hifabu/", import.meta.url);
@@ -92,7 +94,7 @@ test("ACC-deploy-cloud-02 dry-run 可从空目录运行，只执行本地预览�
   }
 });
 
-test("ACC-deploy-cloud-02 部署后自检使用本地账号服务，收到 Google 跳转时不跟随", async (t) => {
+test("ACC-deploy-cloud-02 部署后自检使用本地账号服务，收到 Google 跳转时不跟随", { skip: posixKeyFile }, async (t) => {
   const dir = temp(t);
   const { pem, signer } = newSigner();
   const keyPath = join(dir, "signing.pem");
@@ -121,7 +123,7 @@ test("ACC-deploy-cloud-02 部署后自检使用本地账号服务，收到 Googl
   await assert.rejects(verifyDeployment(signer.publicPem, wrongCallback), /回调/);
 });
 
-test("ACC-deploy-cloud-03 中转合并配置后同时接受两种令牌和账号控制签名", async (t) => {
+test("ACC-deploy-cloud-03 中转合并配置后同时接受两种令牌和账号控制签名", { skip: posixKeyFile }, async (t) => {
   const dir = temp(t);
   const { signer } = newSigner();
   const key = join(dir, "key.pem");

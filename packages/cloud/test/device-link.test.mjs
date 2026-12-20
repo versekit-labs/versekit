@@ -12,10 +12,12 @@ import { createCloudServer, machineKeyPath, sessionCookieName } from "../src/ser
 import { callCloud, cloudRoute } from "../src/transport.mjs";
 import { close, fakeGoogle, listen } from "./fake-google.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const sessionCookie = (token) => ({ Cookie: `${sessionCookieName}=${token}` });
 const bearer = (token) => ({ Authorization: `Bearer ${token}` });
 
-test("ACC-cloud-03/04: 接入终态、刷新、账号隔离及退出这台", async (t) => {
+test("ACC-cloud-03/04: 接入终态、刷新、账号隔离及退出这台", { skip: posixKeyFile }, async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "vk-device-link-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let now = 1_790_000_000_000;

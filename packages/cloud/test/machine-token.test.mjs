@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createMachineSigner, createMachineTokenVerifier, loadMachineSigner } from "../src/machine-token.mjs";
 
+const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
+
 const { privateKey } = generateKeyPairSync("ed25519");
 const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
 const machine = {
@@ -39,7 +41,7 @@ test("机器令牌由 Ed25519 签发，公开密钥可离线验签，满一小�
   assert.equal(verify(machineToken), null);
 });
 
-test("签名私钥文件必须是权限 600 的 Ed25519 PEM", (t) => {
+test("签名私钥文件必须是权限 600 的 Ed25519 PEM", { skip: posixKeyFile }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "vk-cloud-key-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const filename = join(dir, "signing.pem");

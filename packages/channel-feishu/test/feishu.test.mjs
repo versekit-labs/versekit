@@ -389,7 +389,7 @@ test("configure(): 临时名加不上时，旧配置原样不动", { skip: posix
   });
 });
 
-test("explainLarkFailure(): lark-cli 1.0.97 原样 stderr（多行 JSON + _notice.update）取出 error.message", { skip: posixOnly }, async () => {
+test("explainLarkFailure(): lark-cli 1.0.97 原样 stderr（多行 JSON + _notice.update）取出 error.message", async () => {
   const { explainLarkFailure } = await import("../src/index.mjs");
   // 真机 lark-cli 1.0.97：`profile remove p`（唯一 profile），退出码 2，原样 stderr
   const raw = [
@@ -415,7 +415,7 @@ test("explainLarkFailure(): lark-cli 1.0.97 原样 stderr（多行 JSON + _notic
   assert.equal(explainLarkFailure(raw), "cannot remove the only profile");
 });
 
-test("explainLarkFailure(): 多行缩进 JSON 也能取出 error.message", { skip: posixOnly }, async () => {
+test("explainLarkFailure(): 多行缩进 JSON 也能取出 error.message", async () => {
   const { explainLarkFailure } = await import("../src/index.mjs");
   const raw = JSON.stringify({ ok: false, error: { type: "validation", message: 'profile "versekit" already exists' } }, null, 2);
   assert.equal(explainLarkFailure(AI_BLOCK + raw + "\n"), 'profile "versekit" already exists');

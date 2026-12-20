@@ -288,7 +288,12 @@ function detachStart({ port, offline }) {
 async function detachStop() {
   const pid = readPid();
   if (pid && pidAlive(pid)) {
-    process.kill(pid, "SIGTERM");
+    if (process.platform === "win32") {
+      const result = run("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { timeout: 8000 });
+      if (result.status !== 0 && pidAlive(pid)) throw new Error(`停止后台进程 ${pid} 失败：${result.error?.message ?? result.stderr.trim()}`);
+    } else {
+      process.kill(pid, "SIGTERM");
+    }
     // Allow the publisher's 10-second inbox drain before forcing termination.
     const end = Date.now() + 12_000;
     while (Date.now() < end && pidAlive(pid)) await sleep(150);

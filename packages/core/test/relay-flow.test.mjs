@@ -122,7 +122,7 @@ test("ACC-relay-02 / ACC-words-02 未接入 Hifabu 时说明怎么接入；conne
   assert.equal(r.connected, true);
   assert.ok(!JSON.stringify(r).includes(PUSH));
   assert.equal(readConfig().relay.url, url, "地址去掉结尾斜杠");
-  assert.equal(statSync(core.paths().configFile).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(statSync(core.paths().configFile).mode & 0o777, 0o600);
   assert.ok(!logs.some((l) => l.includes(PUSH) || l.includes(PULL)), "token 不进日志");
 });
 
@@ -1314,7 +1314,7 @@ test("ACC-deliver-02 CLI 与 HTTP 走相同预览，只读校验、估到达时�
     const connect = JSON.parse(await cli("relay", "connect", url, "--token", PUSH, "--push", "--group", "主号组"));
     assert.equal(connect.defaultGroup, "主号组");
     assert.equal(readConfig().relay.default_group, "主号组");
-    assert.equal(statSync(core.paths().configFile).mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal(statSync(core.paths().configFile).mode & 0o777, 0o600);
     wireCalls.length = 0;
     freeBytes = 1.5 * 1024 ** 3;
     const before = { blobs: cloudBlobs(), deliveries: cloudDeliveries(), config: readConfig() };
