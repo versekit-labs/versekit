@@ -12,7 +12,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { spawnSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { request } from "node:http";
@@ -280,16 +280,14 @@ ${code}
   return r.stdout.trim();
 }
 
-function startWindowsProcess(args, operation) {
-  // WMI starts the process outside the caller's job, so it can finish after
-  // Task Scheduler or the calling CLI exits. CREATE_NO_WINDOW hides consoles.
+function startWindowsLauncher(launcher, operation) {
+  // WMI starts the GUI host outside the caller's job so it survives
+  // Task Scheduler or the calling CLI exiting.
   return Number(windowsControl(`
-$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()
-$startup.CreateFlags = 0x08000000
-$result = ([wmiclass]'Win32_Process').Create($env:HIFABU_TASK_COMMAND, $null, $startup)
+$result = ([wmiclass]'Win32_Process').Create($env:HIFABU_TASK_COMMAND)
 if ($result.ReturnValue -ne 0) { throw "Win32_Process.Create: $($result.ReturnValue)" }
 $result.ProcessId
-`, { HIFABU_TASK_COMMAND: args.map(windowsArg).join(" ") }, operation));
+`, { HIFABU_TASK_COMMAND: [wscript(), "//B", "//NoLogo", "//E:JScript", launcher].map(windowsArg).join(" ") }, operation));
 }
 
 function taskControl(label, code, vars = {}) {
@@ -342,19 +340,24 @@ export function renderWindowsTask({ user, host, launcher }) {
 // WScript is a GUI host. Run(..., 0, true) hides the console and returns the
 // daemon's exit code to Task Scheduler so RestartOnFailure can take effect.
 const windowsArg = (arg) => `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&")}"`;
-export function renderWindowsLauncher({ args, vars, receipt = null, log = paths().log, temporary = false }) {
-  const code = `import(${JSON.stringify(import.meta.url)}).then(m => m.runWindowsTask())`;
-  const command = [process.execPath, "--input-type=module", "--eval", code].map(windowsArg).join(" ");
-  const launch = { args, vars, receipt, log };
+function renderHiddenWindowsCommand(args, vars, cleanup = "") {
+  const command = args.map(windowsArg).join(" ");
   const literal = (value) => JSON.stringify(value).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   return `var shell = new ActiveXObject("WScript.Shell");
 var env = shell.Environment("Process");
-env("HIFABU_WINDOWS_LAUNCH") = ${literal(JSON.stringify(launch))};
+${Object.entries(vars).map(([key, value]) => `env(${literal(key)}) = ${literal(value)};`).join("\n")}
 env("HIFABU_WINDOWS_COMMAND") = ${literal(command)};
 var code = shell.Run("%HIFABU_WINDOWS_COMMAND%", 0, true);
-${temporary ? 'new ActiveXObject("Scripting.FileSystemObject").DeleteFile(WScript.ScriptFullName);' : ""}
+${cleanup}
 WScript.Quit(code);
 `;
+}
+
+function renderWindowsLauncher({ args, vars, receipt = null, log = paths().log, temporary = false }) {
+  const code = `import(${JSON.stringify(import.meta.url)}).then(m => m.runWindowsTask())`;
+  return renderHiddenWindowsCommand([process.execPath, "--input-type=module", "--eval", code], {
+    HIFABU_WINDOWS_LAUNCH: JSON.stringify({ args, vars, receipt, log }),
+  }, temporary ? 'new ActiveXObject("Scripting.FileSystemObject").DeleteFile(WScript.ScriptFullName);' : "");
 }
 
 export async function runWindowsTask() {
@@ -535,7 +538,19 @@ try {
   [IO.File]::AppendAllText($log, "[service] windows_uninstall_failed $($_.Exception.Message)" + [Environment]::NewLine)
   exit 1
 }`;
-  startWindowsProcess([powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], "安排程序文件清理");
+  // The launcher also survives --purge, which removes the application state directory.
+  const dir = mkdtempSync(join(tmpdir(), "hifabu-uninstall-"));
+  const launcher = join(dir, "cleanup.js");
+  try {
+    writeFileSync(launcher, renderHiddenWindowsCommand(
+      [powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {},
+      'var fs = new ActiveXObject("Scripting.FileSystemObject"); fs.DeleteFolder(fs.GetParentFolderName(WScript.ScriptFullName), true);',
+    ));
+    startWindowsLauncher(launcher, "安排程序文件清理");
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------- detach
@@ -1111,7 +1126,7 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
     }
     writeFileSync(launcher, renderWindowsLauncher({ args: args.slice(1), vars, temporary: true }));
     try {
-      const pid = startWindowsProcess([wscript(), "//B", "//NoLogo", "//E:JScript", launcher], "启动更新进程");
+      const pid = startWindowsLauncher(launcher, "启动更新进程");
       return { started: true, pid, message };
     } catch (err) {
       rmSync(launcher, { force: true });
