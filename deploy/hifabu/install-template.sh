@@ -143,7 +143,9 @@ main() {
   case "$(uname -s)" in
     Darwin) OS=darwin ;;
     Linux) OS=linux ;;
-    *) die "不支持这个系统：$(uname -s)" "目前只支持 macOS 与 Linux（Windows 请用 WSL）" ;;
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      die "检测到 Windows" "请在 Windows PowerShell 里运行：irm https://hifabu.com/download/install.ps1 | iex" ;;
+    *) die "不支持这个系统：$(uname -s)" "目前只支持 macOS、Linux 和 Windows" ;;
   esac
   case "$(uname -m)" in
     arm64|aarch64) ARCH=arm64 ;;

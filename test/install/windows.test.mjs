@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const json = (value) => JSON.stringify(value, null, 2) + "\n";
+const listen = (server) => new Promise((done) => server.listen(0, "127.0.0.1", done));
+const close = (server) => new Promise((done) => server.close(done));
+const powershell = (command, options = {}) => {
+  const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + command;
+  return exec("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+  ], { windowsHide: true, timeout: 120_000, ...options });
+};
+
+test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using a local release", {
+  skip: process.platform !== "win32" && "requires Windows Task Scheduler",
+  timeout: 260_000,
+}, async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), "Hifabu 安装测试 "));
+  const files = new Map();
+  const requested = [];
+  const source = createServer((req, res) => {
+    requested.push(req.url);
+    const bytes = files.get(req.url);
+    if (!bytes) return res.writeHead(404).end();
+    const mime = req.url.endsWith(".ps1") ? "text/plain; charset=utf-8" : "application/octet-stream";
+    res.writeHead(200, { "Content-Type": mime, "Content-Length": Buffer.byteLength(bytes) }).end(bytes);
+  });
+  const busyPort = createServer((req, res) => res.writeHead(503).end());
+  const oldPath = (await powershell("[Environment]::GetEnvironmentVariable('Path', 'User')")).stdout.trim();
+  const prefix = join(scratch, "program files");
+  const home = join(scratch, "user data");
+  const failedPrefix = join(scratch, "failed program files");
+  const failedHome = join(scratch, "failed user data");
+  const label = "Hifabu-install-" + randomUUID();
+  const failedLabel = label + "-failed";
+  const node = join(prefix, "node", "node.exe");
+  const cli = join(prefix, "app", "packages", "cli", "src", "vk.mjs");
+  const db = join(home, ".local", "state", "versekit", "vk.db");
+  const queryTask = async (name) => {
+    try {
+      await exec("schtasks.exe", ["/Query", "/TN", name], { windowsHide: true });
+      return true;
+    } catch (error) {
+      if (error.code !== 1) throw error;
+      return false;
+    }
+  };
+  try {
+    await listen(source);
+    await listen(busyPort);
+    const url = `http://127.0.0.1:${source.address().port}`;
+    const occupied = busyPort.address().port;
+    const env = {
+      ...process.env,
+      HIFABU_PREFIX: prefix,
+      HIFABU_HOME: home,
+      HIFABU_INSTALL_TEST: "1",
+      HIFABU_DOWNLOAD_URL: url,
+      HIFABU_SERVICE_LABEL: label,
+      HIFABU_SERVICE_MANAGER: "schtasks",
+      HIFABU_PORT: String(occupied),
+      HIFABU_NO_OPEN: "1",
+      HIFABU_OFFLINE: "1",
+    };
+    const service = async (...args) => JSON.parse((await exec(node, [cli, "service", ...args], {
+      env, windowsHide: true, timeout: 70_000,
+    })).stdout);
+    const oneLine = "Invoke-RestMethod ($env:HIFABU_DOWNLOAD_URL + '/install.ps1') | Invoke-Expression";
+    const tar = (...args) => execFileSync("tar.exe", args, { windowsHide: true });
+    const setAsset = (path, data, tamper = false) => {
+      files.set(path, tamper ? Buffer.from("wrong download") : data);
+      return { url: url + path, sha256: sha(data), size: data.length };
+    };
+
+    const nodeDir = join(scratch, "node-fixture");
+    mkdirSync(nodeDir);
+    copyFileSync(process.execPath, join(nodeDir, "node.exe"));
+    const nodeZip = join(scratch, "node.zip");
+    tar("-a", "-cf", nodeZip, "-C", scratch, basename(nodeDir));
+    const nodeBytes = readFileSync(nodeZip);
+    const componentDir = join(scratch, "component-fixture");
+    mkdirSync(componentDir);
+    copyFileSync(process.execPath, join(componentDir, "biliup.exe"));
+    const componentZip = join(scratch, "biliup.zip");
+    tar("-a", "-cf", componentZip, "-C", componentDir, "biliup.exe");
+    const componentBytes = readFileSync(componentZip);
+    const appDir = join(scratch, "app-fixture");
+    mkdirSync(appDir);
+    cpSync(join(root, "packages"), join(appDir, "packages"), {
+      recursive: true,
+      filter: (path) => !["test", "node_modules"].includes(basename(path)),
+    });
+    const appCli = join(appDir, "packages", "cli", "src", "vk.mjs");
+    const cliSource = readFileSync(appCli, "utf8");
+    const template = readFileSync(join(root, "deploy", "hifabu", "install-template.ps1"), "utf8");
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    const publish = (version, { badDigest = false, badStart = false, missingBiliup = false } = {}) => {
+      writeFileSync(join(appDir, "package.json"), json({ ...pkg, version }));
+      const anchor = "if (!data.up) process.exitCode = 1;";
+      assert.ok(cliSource.includes(anchor));
+      writeFileSync(appCli, badStart ? cliSource.replace(anchor, 'throw new Error("fixture: failure after registration");') : cliSource);
+      const archive = join(scratch, "app.tar.gz");
+      tar("-czf", archive, "-C", scratch, basename(appDir));
+      const manifest = {
+        schema: "hifabu.release/1",
+        version,
+        commit: sha(version).slice(0, 40),
+        app: setAsset(`/${version}/app.tar.gz`, readFileSync(archive), badDigest),
+        node: { version: process.version, files: { "win32-x64": setAsset("/node.zip", nodeBytes) } },
+        components: {
+          biliup: missingBiliup
+            ? { missing: { "win32-x64": "upstream-unavailable" }, files: {} }
+            : { files: { "win32-x64": setAsset("/biliup.zip", componentBytes) } },
+          "lark-cli": { missing: { "win32-x64": "upstream-unavailable" }, files: {} },
+        },
+      };
+      const manifestText = json(manifest);
+      const installer = template.replace("@HIFABU_RELEASE_MANIFEST@", () => manifestText.trimEnd());
+      files.set("/install.ps1", readFileSync(join(root, "install.ps1")));
+      files.set(`/${version}/manifest.json`, manifestText);
+      files.set(`/${version}/install.ps1`, installer);
+      files.set(`/${version}/SHA256SUMS`, `${sha(manifestText)}  manifest.json\n${sha(installer)}  install.ps1\n`);
+      files.set("/latest.json", json({ version, manifest: `${version}/manifest.json`, sha256: sha(manifestText) }));
+    };
+
+    publish("97.0.0", { badDigest: true, missingBiliup: true });
+    await assert.rejects(powershell(oneLine, { env: {
+      ...env, HIFABU_PREFIX: failedPrefix, HIFABU_HOME: failedHome, HIFABU_SERVICE_LABEL: failedLabel,
+    } }), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /SHA-256 校验不通过/);
+      assert.match(error.stdout, /biliup 在 Windows 上暂不可用/);
+      return true;
+    });
+    assert.ok(!requested.includes("/biliup.zip"));
+    assert.ok(!await queryTask(failedLabel));
+    assert.ok(!existsSync(failedPrefix));
+    assert.ok(!existsSync(failedPrefix + ".install.lock"));
+
+    publish("97.0.1");
+    const installed = await powershell(oneLine, { env });
+    t.diagnostic("首次安装输出\n" + installed.stdout.trim());
+    const status = await service("status");
+    assert.ok(status.running && status.reachable);
+    assert.notEqual(status.port, occupied);
+    assert.match(installed.stdout, /端口 .* 被占用，改用/);
+    assert.match(installed.stdout.trim().split(/\r?\n/).at(-1), new RegExp(`127\\.0\\.0\\.1:${status.port}.*终端可以关了`));
+    assert.equal((await fetch(status.url + "/today")).status, 200);
+    assert.ok(await queryTask(label));
+    for (const path of [node, cli, db, join(prefix, "bin", "biliup.exe"), join(prefix, "bin", "hifabu.cmd")]) {
+      assert.ok(existsSync(path), path);
+    }
+    const entries = async () => (await powershell("[Environment]::GetEnvironmentVariable('Path', 'User')"))
+      .stdout.trim().split(";").filter((entry) => entry.toLowerCase() === join(prefix, "bin").toLowerCase());
+    assert.equal((await entries()).length, 1);
+    const build = () => JSON.parse(readFileSync(join(prefix, "app", ".versekit-build.json"), "utf8"));
+    for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),
+      join(dirname(db), "browser")]) {
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "keep.txt"), directory);
+    }
+
+    publish("97.0.2", { missingBiliup: true });
+    const marker = requested.length;
+    const upgraded = await powershell(oneLine, { env });
+    t.diagnostic("升级输出\n" + upgraded.stdout.trim());
+    assert.match(upgraded.stdout, /已升级 97\.0\.1 → 97\.0\.2/);
+    assert.ok(!requested.slice(marker).includes("/biliup.zip"));
+    assert.equal(build().version, "97.0.2");
+    assert.equal((await entries()).length, 1);
+    assert.ok(existsSync(db));
+    for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),
+      join(dirname(db), "browser")]) {
+      assert.equal(readFileSync(join(directory, "keep.txt"), "utf8"), directory);
+    }
+
+    publish("97.0.3", { badStart: true });
+    await assert.rejects(powershell(oneLine, { env }), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /fixture: failure after registration/);
+      assert.match(error.stdout, /已恢复升级前的后台服务/);
+      return true;
+    });
+    assert.equal(build().version, "97.0.2");
+    assert.ok((await service("status")).reachable);
+    assert.equal((await entries()).length, 1);
+    await service("uninstall", "--service-only");
+    assert.ok(!await queryTask(label));
+    assert.equal((await entries()).length, 0);
+  } finally {
+    for (const name of [label, failedLabel]) {
+      if (await queryTask(name)) {
+        await exec("schtasks.exe", ["/End", "/TN", name], { windowsHide: true }).catch(() => {});
+        await exec("schtasks.exe", ["/Delete", "/TN", name, "/F"], { windowsHide: true });
+      }
+    }
+    await powershell("[Environment]::SetEnvironmentVariable('Path', $env:HIFABU_TEST_OLD_PATH, 'User')", {
+      env: { ...process.env, HIFABU_TEST_OLD_PATH: oldPath },
+    });
+    await close(source);
+    await close(busyPort);
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
