@@ -280,6 +280,18 @@ ${code}
   return r.stdout.trim();
 }
 
+function startWindowsProcess(args, operation) {
+  // WMI starts the process outside the caller's job, so it can finish after
+  // Task Scheduler or the calling CLI exits. CREATE_NO_WINDOW hides consoles.
+  return Number(windowsControl(`
+$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()
+$startup.CreateFlags = 0x08000000
+$result = ([wmiclass]'Win32_Process').Create($env:HIFABU_TASK_COMMAND, $null, $startup)
+if ($result.ReturnValue -ne 0) { throw "Win32_Process.Create: $($result.ReturnValue)" }
+$result.ProcessId
+`, { HIFABU_TASK_COMMAND: args.map(windowsArg).join(" ") }, operation));
+}
+
 function taskControl(label, code, vars = {}) {
   if (!label || /[\\/:*?"<>|]/.test(label)) throw new Error(`Windows 计划任务名称无效：${label}`);
   return windowsControl(`
@@ -496,26 +508,34 @@ function deferWindowsUninstall(layout, log) {
   // runs from the system PowerShell and waits before deleting private Node.
   const payload = Buffer.from(JSON.stringify({ pid: process.pid, ...layout, log }), "utf8").toString("base64");
   const script = `
+$ErrorActionPreference = 'Stop'
 $layout = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
-Wait-Process -Id $layout.pid -ErrorAction SilentlyContinue
 try {
-  foreach ($dir in @($layout.app, $layout.node, $layout.bin, (Join-Path $layout.prefix 'app.prev'))) {
-    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }
+  $caller = $null
+  try { $caller = [Diagnostics.Process]::GetProcessById($layout.pid) }
+  catch [ArgumentException] {}
+  if ($null -ne $caller) {
+    if (-not $caller.WaitForExit(30000)) { throw '卸载进程尚未退出' }
+    $caller.Dispose()
   }
-  if ((Test-Path -LiteralPath $layout.prefix) -and -not (Get-ChildItem -LiteralPath $layout.prefix -Force)) {
-    Remove-Item -LiteralPath $layout.prefix -Force -ErrorAction Stop
+  foreach ($dir in @($layout.app, $layout.node, $layout.bin, [IO.Path]::Combine($layout.prefix, 'app.prev'))) {
+    for ($attempt = 0; [IO.Directory]::Exists($dir); $attempt++) {
+      try { [IO.Directory]::Delete($dir, $true) }
+      catch [IO.IOException] {
+        if ($attempt -ge 19) { throw }
+        [Threading.Thread]::Sleep(250)
+      }
+    }
+  }
+  if ([IO.Directory]::Exists($layout.prefix) -and [IO.Directory]::GetFileSystemEntries($layout.prefix).Length -eq 0) {
+    [IO.Directory]::Delete($layout.prefix)
   }
 } catch {
-  if ($layout.log) { Add-Content -LiteralPath $layout.log -Encoding UTF8 -Value "[service] windows_uninstall_failed $($_.Exception.Message)" }
+  $log = if ($layout.log) { $layout.log } else { [IO.Path]::Combine($layout.prefix, 'uninstall.log') }
+  [IO.File]::AppendAllText($log, "[service] windows_uninstall_failed $($_.Exception.Message)" + [Environment]::NewLine)
   exit 1
 }`;
-  return new Promise((resolve, reject) => {
-    const child = spawn(powershell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {
-      detached: true, windowsHide: true, stdio: "ignore", cwd: dirname(layout.prefix),
-    });
-    child.once("spawn", () => { child.unref(); resolve(); });
-    child.once("error", reject);
-  });
+  startWindowsProcess([powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], "安排程序文件清理");
 }
 
 // ---------------------------------------------------------------- detach
@@ -855,8 +875,8 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
       warning = { code: logoutCode, message: "这台电脑还留在「我的 Hifabu」里，有空去移除。" };
     }
     if (process.platform !== "win32") cleanRc(homedir());
-    if (layout.installed && process.platform === "win32" && process.execPath.toLowerCase().startsWith(layout.node.toLowerCase() + sep)) {
-      await deferWindowsUninstall(layout, purge ? "" : paths().log);
+    if (layout.installed && process.platform === "win32") {
+      deferWindowsUninstall(layout, purge ? "" : paths().log);
       for (const dir of [layout.app, layout.node, layout.bin]) {
         if (existsSync(dir)) removed.push(dir);
       }
@@ -1091,12 +1111,7 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
     }
     writeFileSync(launcher, renderWindowsLauncher({ args: args.slice(1), vars, temporary: true }));
     try {
-      // WMI starts the updater outside the Task Scheduler job that it will stop.
-      const pid = Number(windowsControl(`
-$result = ([wmiclass]'Win32_Process').Create($env:HIFABU_TASK_COMMAND)
-if ($result.ReturnValue -ne 0) { throw "Win32_Process.Create: $($result.ReturnValue)" }
-$result.ProcessId
-`, { HIFABU_TASK_COMMAND: [wscript(), "//B", "//NoLogo", "//E:JScript", launcher].map(windowsArg).join(" ") }, "启动更新进程"));
+      const pid = startWindowsProcess([wscript(), "//B", "//NoLogo", "//E:JScript", launcher], "启动更新进程");
       return { started: true, pid, message };
     } catch (err) {
       rmSync(launcher, { force: true });

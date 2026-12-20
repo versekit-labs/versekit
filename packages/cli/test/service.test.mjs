@@ -244,13 +244,15 @@ if ($broken -eq $source) { exit 13 }
     assert.equal(await probe(port), null);
     assert.equal((await entries()).length, 0);
     assert.equal(await userPath(), oldUserPath);
-    await until(() => !existsSync(prefix), "private Windows Node and program files were not deleted");
+    await until(() => !existsSync(prefix), "private Windows Node and program files were not deleted", 20000);
     assert.ok(existsSync(join(state, "vk.db")));
+    t.diagnostic(`/today returned 200 on port ${port}; stop closed Chrome and daemon PID ${started.pid}; update rolled back and then installed ${version}; uninstall removed the task, PATH entry and program files and kept vk.db`);
   } catch (err) {
     if (err.stdout) t.diagnostic(err.stdout);
     if (err.stderr) t.diagnostic(err.stderr);
     const task = scheduler("/Query", "/V", "/FO", "LIST");
     if (task.status === 0) t.diagnostic(task.stdout);
+    if (existsSync(prefix)) t.diagnostic(`Installation files: ${readdirSync(prefix).join(", ")}`);
     const log = join(state, "vk.log");
     if (existsSync(log)) t.diagnostic(readFileSync(log, "utf8").slice(-8000));
     throw err;
