@@ -16,7 +16,7 @@ import { getAccount } from "../../core/src/store.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
-import { componentBinary } from "../../core/src/components.mjs";
+import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
 import { resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { openAccount } from "../../driver-browser/src/index.mjs";
@@ -113,6 +113,8 @@ function cookiesOf(credentialRef) {
 // ------------------------------------------------------------------ 发布
 
 async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress }) {
+  const unavailable = !dryRun && componentUnavailable("biliup");
+  if (unavailable) throw new AdapterError("component_missing", unavailable);
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const { row, meta, overrides } = load(publishId, copy);
   const title = String(copy.title).slice(0, 80);
@@ -402,6 +404,8 @@ async function collect({ publishId }, budget) {
  * `renew` 会顺带续期，这是我们想要的副作用——每 6 小时一次，登录态不容易放到过期。
  */
 async function check({ accountId }) {
+  const unavailable = componentUnavailable("biliup");
+  if (unavailable) throw new AdapterError("component_missing", unavailable);
   if (!accountId) throw new AdapterError("unknown", "check 需要 accountId");
   const row = open().prepare("SELECT credential_ref FROM account WHERE id = ?").get(accountId);
   if (!row) throw new AdapterError("unknown", `没有这个账号：${accountId}`);
@@ -434,6 +438,8 @@ export default {
     minScheduleLeadMs: MIN_SCHEDULE_MS,
   },
   ready() {
+    const unavailable = componentUnavailable("biliup");
+    if (unavailable) return unavailable;
     if (!componentBinary("biliup")) return "B站 未配置：这台电脑上没有装 B站 的投稿组件";
     return null;
   },

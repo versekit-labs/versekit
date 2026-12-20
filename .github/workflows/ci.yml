@@ -45,6 +45,8 @@ jobs:
       # 它的端到端测试（假下载源 + 临时 HOME，Linux 上走无 systemd 的 detach 路径）在下面这条 npm test 里。
       - name: install.sh 语法检查
         run: bash -n install.sh
+      - name: Bash 安装入口的 Windows 提示（ACC-win-04）
+        run: node --test test/install/windows-shell.test.mjs
       - name: npm test（全部单测）
         run: npm test
         env:
@@ -93,6 +95,18 @@ jobs:
         run: node --test packages/cli/test/service.test.mjs
         env:
           HIFABU_TEST_WINDOWS_SERVICE: "1"
+
+  install-windows:
+    name: install / Windows PowerShell 5.1
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 本机下载源验证首次安装、升级和回滚（ACC-win-04）
+        run: node --test test/install/windows.test.mjs
 
   parity:
     name: parity / 命令表 = 路由 = 卡片 = CLI

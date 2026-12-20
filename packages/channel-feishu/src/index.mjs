@@ -8,6 +8,7 @@
 // 它不读数据库、不认识事件类型、不拼业务文案——那些在 core 里。
 
 import { readEnv } from "../../core/src/env.mjs";
+import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
@@ -18,6 +19,7 @@ import { beginRegistration, pollRegistration, RegistrationError } from "./regist
 const exec = promisify(execFile);
 // 优先级：HIFABU_LARK_BIN（显式覆盖）→ install.sh 装在 versekit 目录下的 lark-cli → PATH 里的 lark-cli。
 const bin = () => {
+  if (process.platform === "win32") return componentBinary("lark-cli") ?? "lark-cli.exe";
   const configured = readEnv("HIFABU_LARK_BIN");
   if (configured) return configured;
   const own = join(readEnv("HIFABU_PREFIX") || join(homedir(), ".versekit"), "bin", "lark-cli");
@@ -26,6 +28,12 @@ const bin = () => {
 const LARK_TIMEOUT = 25e3;
 // 只用 versekit 自己的 profile：用户在自己的应用上配的，不碰机器上别的应用。
 const profile = () => readEnv("HIFABU_FEISHU_PROFILE") ?? "versekit";
+const unavailable = () => componentUnavailable("lark-cli");
+
+function requireLark() {
+  const message = unavailable();
+  if (message) throw Object.assign(new Error(message), { code: "component_unsupported" });
+}
 
 /** 需要喂 stdin 的命令（app secret 只能走 stdin，不能进 argv）。 */
 function runWithInput(args, input, what = "profile add") {
@@ -115,10 +123,13 @@ function logRaw(what, raw) {
 }
 
 function probeLark(args) {
+  const message = unavailable();
+  if (message) return { error: Object.assign(new Error(message), { code: "component_unsupported" }) };
   return spawnSync(bin(), args, { encoding: "utf8", timeout: LARK_TIMEOUT });
 }
 
 function probeFailure(result, what) {
+  if (result.error?.code === "component_unsupported") return result.error.message;
   if (result.error?.code === "ETIMEDOUT") return `飞书暂时不可用：lark-cli ${what}超时，请稍后重试`;
   if (result.error) return `飞书暂时不可用：lark-cli ${what}失败（${result.error.message}）`;
   if (result.status !== 0) {
@@ -156,6 +167,7 @@ export function normalizeFormValue(value) {
 }
 
 async function lark(args, { timeout = LARK_TIMEOUT } = {}) {
+  requireLark();
   args = [...args, "--profile", profile()];
   let stdout;
   try {
@@ -189,7 +201,7 @@ export default {
   /** 发布机上有没有飞书组件（lark-cli）。没有就一步都走不通，页面据此写明原因，不让人去敲命令。 */
   installed() {
     const probe = probeLark(["--version"]);
-    return !(probe.error?.code === "ENOENT");
+    return !["ENOENT", "component_unsupported"].includes(probe.error?.code);
   },
 
   /** null = 可用；否则一句人能照做的话。这条会被账号墙与 doctor 直接显示。 */
@@ -222,6 +234,7 @@ export default {
 
   /** 把授权链接变成二维码（PNG data URI），页面直接 <img>。 */
   async qr(url) {
+    requireLark();
     // lark-cli 的输出路径只允许 cwd、/tmp、~/files；macOS 的 tmpdir() 是 /var/folders/…，
     // 不在白名单里，会被拒绝。这里显式用 /tmp。
     const dir = process.platform === "darwin" ? "/tmp" : tmpdir();
@@ -245,6 +258,7 @@ export default {
    * open_id 交给 onDone({ appId, openId, brand }) 去配对。重复扫到同一个应用时直接更新密钥。
    */
   async createAppStart({ onDone = null } = {}) {
+    requireLark();
     if (createState.running) return { url: createState.url, qr: createState.qr, qrError: createState.qrError, running: true };
 
     const abort = new AbortController();
@@ -423,6 +437,7 @@ export default {
     return new Promise((resolve) => {
       let child;
       try {
+        requireLark();
         child = spawn(bin(), ["event", "consume", "card.action.trigger", "--as", "bot", "--timeout", "4s", "--profile", profile()], { stdio: ["pipe", "pipe", "pipe"] });
       } catch (err) {
         return resolve({ ok: false, detail: err.message, url: null });
@@ -465,6 +480,11 @@ export default {
    * 返回 stop()，daemon 退出时调用。
    */
   start({ onAction, log = () => {} } = {}) {
+    const message = unavailable();
+    if (message) {
+      log(`[feishu] ${message}`);
+      return () => {};
+    }
     let child = null;
     let stopped = false;
     let backoff = 1000;
