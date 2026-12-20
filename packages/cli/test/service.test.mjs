@@ -138,7 +138,7 @@ test("ACC-win-02 real Windows task lifecycle, Chrome shutdown and verified Power
   };
   const scheduler = (...args) => spawnSync("schtasks.exe", [...args, "/TN", label], { windowsHide: true, encoding: "utf8", timeout: 5000 });
   const userPath = async () => (await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-    "[Environment]::GetEnvironmentVariable('Path', 'User')"], { windowsHide: true })).stdout.trim();
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Environment]::GetEnvironmentVariable('Path', 'User')"], { windowsHide: true })).stdout.trim();
   const entries = async () => (await userPath()).split(";").filter((entry) => entry.toLowerCase() === join(prefix, "bin").toLowerCase());
   let oldUserPath;
   try {
