@@ -275,13 +275,24 @@ ${code}`;
 }
 
 function taskControl(label, code, vars = {}) {
+  if (!label || /[\\/:*?"<>|]/.test(label)) throw new Error(`Windows 计划任务名称无效：${label}`);
   return windowsControl(`
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\\')
-$task = $folder.GetTasks(1) | Where-Object Name -eq $env:HIFABU_TASK_NAME | Select-Object -First 1
-${code}`, { ...vars, HIFABU_TASK_NAME: label }, `计划任务 ${label} 操作`);
+$task = $null
+$tasks = $folder.GetTasks(1)
+for ($i = 1; $i -le $tasks.Count; $i++) {
+  $entry = $tasks.Item($i)
+  if ($entry.Name -ieq $env:HIFABU_TASK_NAME) { $task = $entry; break }
 }
+if ($null -ne $task -and $task.Definition.Actions.Item(1).Arguments -cne $env:HIFABU_TASK_ARGUMENTS) {
+  throw '同名任务属于另一个安装目录，请换一个 HIFABU_SERVICE_LABEL'
+}
+${code}`, { ...vars, HIFABU_TASK_NAME: label, HIFABU_TASK_ARGUMENTS: taskArguments(taskLauncher(label)) }, `计划任务 ${label} 操作`);
+}
+
+const taskArguments = (launcher) => `//B //NoLogo //E:JScript "${launcher}"`;
 
 export function renderWindowsTask({ user, host, launcher }) {
   return `<?xml version="1.0"?>
@@ -304,7 +315,7 @@ export function renderWindowsTask({ user, host, launcher }) {
   <Actions Context="CurrentUser">
     <Exec>
       <Command>${xml(host)}</Command>
-      <Arguments>//B //NoLogo //E:JScript "${xml(launcher)}"</Arguments>
+      <Arguments>${xml(taskArguments(launcher))}</Arguments>
     </Exec>
   </Actions>
 </Task>`;
@@ -399,8 +410,11 @@ if ($task.State -ne 4) { $null = $task.Run($null) }`);
 
 function readTaskReceipt(label) {
   try {
-    const receipt = JSON.parse(readFileSync(taskReceipt(label), "utf8"));
-    if (Number.isInteger(receipt.pid) && receipt.pid > 0 && pidAlive(receipt.pid)) return receipt;
+    const file = taskReceipt(label);
+    const receipt = JSON.parse(readFileSync(file, "utf8"));
+    const suffix = receipt.stopFile?.slice(file.length);
+    if (receipt.stopFile?.startsWith(file) && /^\.[0-9a-f-]{36}\.stop$/.test(suffix) &&
+        Number.isInteger(receipt.pid) && receipt.pid > 0 && pidAlive(receipt.pid)) return receipt;
   } catch (err) {
     if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
   }
@@ -623,8 +637,7 @@ async function removeRegistration(meta) {
   else if (meta.manager === "schtasks") {
     await stopWindowsTask(meta.label);
     removeWindowsTask(meta.label);
-  }
-  else await detachStop();
+  } else await detachStop();
 
   const file = definitionPath(meta);
   if (file) rmSync(file, { force: true });
@@ -636,6 +649,8 @@ async function migrateLabel(prev, next, env) {
   const newFile = definitionPath(next);
   if (newFile && existsSync(newFile)) throw new Error(`新服务定义已存在：${newFile}；请先核对该服务归属`);
   const oldDefinition = oldFile ? readFileSync(oldFile) : null;
+  const oldLauncher = prev.manager === "schtasks" ? taskLauncher(prev.label) : null;
+  const oldScript = oldLauncher ? readFileSync(oldLauncher) : null;
   const oldEnabled = prev.manager === "systemd" && run("systemctl", ["--user", "is-enabled", unitName(prev.label)]).status === 0;
   const wasRunning = (await inspectService(prev)).running;
   let registering = false;
@@ -669,6 +684,14 @@ async function migrateLabel(prev, next, env) {
         failures.push(e.message);
       }
     }
+    if (removingOld && oldLauncher) {
+      try {
+        writeFileSync(oldLauncher, oldScript);
+        registerWindowsTask(prev.label, oldLauncher);
+      } catch (e) {
+        failures.push(e.message);
+      }
+    }
     if (wasRunning) {
       try {
         const restored = await start();
@@ -689,7 +712,8 @@ export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 3
   const prev = readMeta();
   const next = { manager, label, port, offline, installed_at: new Date().toISOString() };
   let result;
-  if (prev?.label === LEGACY_LABEL && label === DEFAULT_LABEL) {
+  if ((prev?.label === LEGACY_LABEL && label === DEFAULT_LABEL) ||
+      (prev?.manager === "schtasks" && prev.label.toLowerCase() !== label.toLowerCase())) {
     result = await migrateLabel(prev, next, env);
   } else {
     if (prev) await stopInternal(prev);
