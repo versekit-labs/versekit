@@ -77,7 +77,9 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       env, windowsHide: true, timeout: 70_000,
     })).stdout);
     const oneLine = "Invoke-RestMethod ($env:HIFABU_DOWNLOAD_URL + '/install.ps1') | Invoke-Expression";
-    const tar = (...args) => execFileSync("tar.exe", args, { windowsHide: true });
+    const tar = (...args) => execFileSync(join(process.env.SystemRoot, "System32", "tar.exe"), args, {
+      cwd: scratch, windowsHide: true,
+    });
     const setAsset = (path, data, tamper = false) => {
       files.set(path, tamper ? Buffer.from("wrong download") : data);
       return { url: url + path, sha256: sha(data), size: data.length };
@@ -87,13 +89,13 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     mkdirSync(nodeDir);
     copyFileSync(process.execPath, join(nodeDir, "node.exe"));
     const nodeZip = join(scratch, "node.zip");
-    tar("-a", "-cf", nodeZip, "-C", scratch, basename(nodeDir));
+    tar("-a", "-cf", basename(nodeZip), basename(nodeDir));
     const nodeBytes = readFileSync(nodeZip);
     const componentDir = join(scratch, "component-fixture");
     mkdirSync(componentDir);
     copyFileSync(process.execPath, join(componentDir, "biliup.exe"));
     const componentZip = join(scratch, "biliup.zip");
-    tar("-a", "-cf", componentZip, "-C", componentDir, "biliup.exe");
+    tar("-a", "-cf", basename(componentZip), "-C", basename(componentDir), "biliup.exe");
     const componentBytes = readFileSync(componentZip);
     const appDir = join(scratch, "app-fixture");
     mkdirSync(appDir);
@@ -111,7 +113,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       assert.ok(cliSource.includes(anchor));
       writeFileSync(appCli, badStart ? cliSource.replace(anchor, 'throw new Error("fixture: failure after registration");') : cliSource);
       const archive = join(scratch, "app.tar.gz");
-      tar("-czf", archive, "-C", scratch, basename(appDir));
+      tar("-czf", basename(archive), basename(appDir));
       const manifest = {
         schema: "hifabu.release/1",
         version,

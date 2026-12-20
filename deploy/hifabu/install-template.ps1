@@ -69,11 +69,15 @@
     }
 
     function Expand-Package($archive, $destination, $strip) {
-        $null = New-Item -ItemType Directory -Path $destination
-        $arguments = @('-xf', $archive, '-C', $destination)
+        $null = [IO.Directory]::CreateDirectory($destination)
+        # The Windows tar build can lose non-ASCII characters in command-line paths.
+        $arguments = @('-xf', (Split-Path -Leaf $archive), '-C', (Split-Path -Leaf $destination))
         if ($strip) { $arguments += '--strip-components=1' }
-        & $tar @arguments
-        if ($LASTEXITCODE -ne 0) { throw "解压失败（tar.exe 退出码 $LASTEXITCODE）" }
+        Push-Location -LiteralPath $stage
+        try {
+            & $tar @arguments
+            if ($LASTEXITCODE -ne 0) { throw "解压失败（tar.exe 退出码 $LASTEXITCODE）" }
+        } finally { Pop-Location }
     }
 
     function Find-Executable($directory, $name) {
@@ -133,7 +137,9 @@
         [Console]::OutputEncoding = $utf8
         if ([Console]::IsErrorRedirected) { $ProgressPreference = 'SilentlyContinue' }
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $tar = (Get-Command tar.exe -CommandType Application).Source
+        $systemDir = if ($env:PROCESSOR_ARCHITEW6432) { 'Sysnative' } else { 'System32' }
+        $tar = Join-Path $env:SystemRoot "$systemDir/tar.exe"
+        if (!(Test-Path -LiteralPath $tar)) { throw '找不到 Windows 自带的 tar.exe，请更新 Windows' }
         $aliases = @{
             HIFABU_HOME = 'VK_HOME'; HIFABU_PREFIX = 'VERSEKIT_PREFIX'; HIFABU_PORT = 'VERSEKIT_PORT'
             HIFABU_SERVICE_LABEL = 'VERSEKIT_SERVICE_LABEL'; HIFABU_SERVICE_MANAGER = 'VERSEKIT_SERVICE_MANAGER'
@@ -143,7 +149,7 @@
         }
         foreach ($name in $aliases.Keys) {
             $legacy = [Environment]::GetEnvironmentVariable($aliases[$name], 'Process')
-            if (![Environment]::GetEnvironmentVariable($name, 'Process') -and $legacy) {
+            if (![Environment]::GetEnvironmentVariables('Process').Contains($name) -and $legacy) {
                 Say "$($aliases[$name]) 已改名为 $name"
                 Set-InstallEnv $name $legacy
             }
@@ -181,7 +187,7 @@
             }
             if (!$env:HIFABU_SERVICE_LABEL) { Set-InstallEnv 'HIFABU_SERVICE_LABEL' $oldService.label }
             if (!$env:HIFABU_SERVICE_MANAGER) { Set-InstallEnv 'HIFABU_SERVICE_MANAGER' $oldService.manager }
-            if (!$env:HIFABU_OFFLINE -and $oldService.offline) { Set-InstallEnv 'HIFABU_OFFLINE' '1' }
+            if (![Environment]::GetEnvironmentVariables('Process').Contains('HIFABU_OFFLINE') -and $oldService.offline) { Set-InstallEnv 'HIFABU_OFFLINE' '1' }
         }
 
         $step = '读取锁定清单'
@@ -328,7 +334,9 @@ exit /b %ERRORLEVEL%
         }
         $success = $true
         if ($oldBuild) {
-            Say "已升级 $($oldBuild.version) → $($manifest.version)（数据、配置、凭证和登录保留）"
+            if ($oldBuild.commit -eq $manifest.commit) {
+                Say "已重新安装 $($manifest.version)（数据、配置、凭证和登录保留）"
+            } else { Say "已升级 $($oldBuild.version) → $($manifest.version)（数据、配置、凭证和登录保留）" }
         } else { Say "已安装 $($manifest.version)" }
     } catch {
         $reason = $_.Exception.Message
