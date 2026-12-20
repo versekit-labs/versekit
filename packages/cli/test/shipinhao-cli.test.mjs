@@ -22,10 +22,11 @@ const { startDaemon } = await import("../../core/src/daemon.mjs");
 let daemon;
 before(async () => {
   core.migrate();
-  daemon = await startDaemon({ handlers: createCoreHandlers({ adapters: [], log: () => {} }), runQueue: false, port: 0 });
+  daemon = await startDaemon({ handlers: createCoreHandlers({ adapters: [], log: () => {} }), offline: true, runQueue: false, port: 0 });
 });
 after(async () => {
   await daemon.close();
+  core.close();
   rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 

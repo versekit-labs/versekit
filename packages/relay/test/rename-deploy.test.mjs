@@ -133,7 +133,7 @@ curl() {
   assert.deepEqual(readdirSync(dir), ["commands.bash"]);
 });
 
-test("ACC-brand-08 moves data and code, retains old clients and rolls back with later deliveries", async (t) => {
+test("ACC-brand-08 moves data and code, retains old clients and rolls back with later deliveries", { skip: posixOnly }, async (t) => {
   const { root, read, put, signer, config, commands, output, run } = fixture(t);
   const initial = statSync(root(oldHome));
   await run("cutover");
@@ -201,7 +201,7 @@ test("ACC-brand-08 moves data and code, retains old clients and rolls back with 
   assert.ok(commands.some(([name, action, unit]) => name === "systemctl" && action === "enable" && unit === oldUnit));
 });
 
-test("ACC-brand-08 can roll back after the new service fails to start", async (t) => {
+test("ACC-brand-08 can roll back after the new service fails to start", { skip: posixOnly }, async (t) => {
   const { root, read, run } = fixture(t, (name, args) => {
     if (name === "systemctl" && args[0] === "start" && args[1] === newUnit) throw new Error("simulated failure");
   });

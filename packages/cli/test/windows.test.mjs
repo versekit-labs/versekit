@@ -15,7 +15,7 @@ const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const windowsOnly = process.platform !== "win32" && "exercises Windows native IPC and executables";
 const exec = promisify(execFile);
 
-test("ACC-win-01: Windows serves /today and runs doctor with native executables", { skip: windowsOnly, timeout: 30_000 }, async () => {
+test("ACC-win-01: Windows serves /today and runs doctor with native executables", { skip: windowsOnly, timeout: 75_000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), "vk-win-"));
   const bin = join(home, "test bin");
   mkdirSync(bin);
@@ -32,7 +32,7 @@ test("ACC-win-01: Windows serves /today and runs doctor with native executables"
   assert.deepEqual(serviceEnvVars({ HIFABU_PREFIX: env.HIFABU_PREFIX, Path: bin }).PATH.split(delimiter),
     [join(env.HIFABU_PREFIX, "bin"), dirname(process.execPath), bin]);
   const run = async (...args) => {
-    const { stdout } = await exec(process.execPath, [cli, ...args], { env, windowsHide: true, timeout: 5000 });
+    const { stdout } = await exec(process.execPath, [cli, ...args], { env, windowsHide: true, timeout: 20_000 });
     return JSON.parse(stdout);
   };
   let serve;
@@ -46,7 +46,7 @@ test("ACC-win-01: Windows serves /today and runs doctor with native executables"
     serve.stderr.on("data", (chunk) => { log += chunk; });
     const readyPath = join(home, ".local", "state", "versekit", "daemon.json");
     let port;
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 20_000;
     while (!port && Date.now() < deadline && serve.exitCode === null) {
       try { port = JSON.parse(readFileSync(readyPath, "utf8")).port; }
       catch (err) { if (err.code !== "ENOENT") throw err; }

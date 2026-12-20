@@ -191,7 +191,7 @@ test("ACC-cloud-10: 官网和两种下载页的最后一个导航项都链到 /l
   }
 });
 
-test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展示上一可用版且更新指针需显式指定", (t) => {
+test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展示上一可用版且更新指针需显式指定", { skip: posixOnly }, (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-pub-dl-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo");

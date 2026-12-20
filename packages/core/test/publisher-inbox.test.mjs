@@ -3,7 +3,7 @@ import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { createRelayServer, getDeliveryStatus } from "../../relay/src/index.mjs";
 import { createPublisherInbox, tailscaleAddresses } from "../src/publisher-inbox.mjs";
@@ -17,9 +17,14 @@ const TAILSCALE = [{ address: "100.71.2.3" }, { address: "fd7a:115c:a1e0::7" }];
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
 
-function localDir(t) {
+const directories = [];
+after(() => {
+  for (const directory of directories) rmSync(directory, { force: true, recursive: true });
+});
+
+function localDir() {
   const dir = mkdtempSync(join(tmpdir(), "vk-direct-"));
-  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  directories.push(dir);
   return dir;
 }
 
@@ -42,7 +47,7 @@ async function send(pointer, method, path, body, at = Date.now()) {
 }
 
 test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，空闲时指针和登记都不重写", async (t) => {
-  const stateDir = localDir(t);
+  const stateDir = localDir();
   let time = Date.now();
   let addresses = { utun0: [TAILSCALE[0]], en0: TAILSCALE };
   let probes = 0;
@@ -135,8 +140,8 @@ test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，�
 });
 
 test("ACC-direct-03 / ACC-win-01：端口和钥匙跨重启保留，上传续传，钥匙到期才轮换，另一账号隔离", async (t) => {
-  const stateDir = localDir(t);
-  const secondDir = localDir(t);
+  const stateDir = localDir();
+  const secondDir = localDir();
   let now = Date.now();
   const fixture = (dir, accountId, deviceId) => createPublisherInbox({
     stateDir: dir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), now: () => now,
@@ -183,7 +188,7 @@ test("ACC-direct-03 / ACC-win-01：端口和钥匙跨重启保留，上传续传
 });
 
 test("ACC-direct-03 直接交来的清单立即入库，中转同一期只补回报，24 小时后清理收件来源", async (t) => {
-  const state = localDir(t);
+  const state = localDir();
   const previousHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = state;
   let now = Date.now();
@@ -214,6 +219,7 @@ test("ACC-direct-03 直接交来的清单立即入库，中转同一期只补回
     await daemon?.close();
     await inbox.close();
     await relay.close();
+    core.close();
     if (previousHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = previousHome;
   });

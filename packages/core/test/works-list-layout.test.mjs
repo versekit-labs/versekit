@@ -220,8 +220,8 @@ test("ACC-layout-04 B21 + 后端 work.list：已用另一支发出的平台算�
   const home = mkdtempSync(join(tmpdir(), "vk-works-layout-"));
   const prevHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
+  const core = await import("../src/index.mjs");
   try {
-    const core = await import("../src/index.mjs");
     const store = await import("../src/store.mjs");
     const { createCoreHandlers } = await import("../src/handlers.mjs");
     core.migrate();
@@ -291,6 +291,7 @@ test("ACC-layout-04 B21 + 后端 work.list：已用另一支发出的平台算�
     assert.match(row2, /1 条要你核对 · 有 1 条出了问题/);
     assert.doesNotMatch(row2, /有 0 条出了问题/);
   } finally {
+    core.close();
     if (prevHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });

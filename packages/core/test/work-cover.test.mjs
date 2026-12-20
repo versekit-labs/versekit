@@ -50,7 +50,11 @@ before(async () => {
   store.addAccount({ platform: "bilibili", handle: "@b", groupId: g.id });
   as(MAKER);
 });
-after(async () => { await relay.close(); rmSync(ROOT, { recursive: true, force: true }); });
+after(async () => {
+  await relay.close();
+  core.close();
+  rmSync(ROOT, { recursive: true, force: true });
+});
 
 const firstVersion = (workId) => store.showWork(workId).cuts[0].versions[0];
 

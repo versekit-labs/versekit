@@ -381,8 +381,8 @@ test("ACC-layout-03 store.workView 与 daemon /media 路由为尚未生成平台
   const prevHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
   let daemon;
+  const core = await import("../src/index.mjs");
   try {
-    const core = await import("../src/index.mjs");
     const store = await import("../src/store.mjs");
     const { createCoreHandlers } = await import("../src/handlers.mjs");
     const { startDaemon } = await import("../src/daemon.mjs");
@@ -434,6 +434,7 @@ test("ACC-layout-03 store.workView 与 daemon /media 路由为尚未生成平台
     assert.equal(rBad.status, 404);
   } finally {
     await daemon?.close?.();
+    core.close();
     if (prevHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });
@@ -444,8 +445,8 @@ test("ACC-layout-03 单成片交付省略成片标题（cut.title === work.title
   const home = mkdtempSync(join(tmpdir(), "vk-work-layout-single-cut-"));
   const prevHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
+  const core = await import("../src/index.mjs");
   try {
-    const core = await import("../src/index.mjs");
     const store = await import("../src/store.mjs");
     const { createCoreHandlers } = await import("../src/handlers.mjs");
     const { deliveryWorkPlan } = await import("../src/maker-handlers.mjs");
@@ -501,6 +502,7 @@ test("ACC-layout-03 单成片交付省略成片标题（cut.title === work.title
     assert.match(main.innerHTML, /<div class="vi-hd"><b>成片<\/b>/);
     assert.match(main.innerHTML, /data-label="成片"/);
   } finally {
+    core.close();
     if (prevHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });

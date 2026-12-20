@@ -44,6 +44,7 @@ before(async () => {
 after(async () => {
   await daemon.close();
   await mock.close();
+  core.close();
   rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 

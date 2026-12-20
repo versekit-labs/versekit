@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 const home = mkdtempSync(join(tmpdir(), "hf-feedback-"));
 process.env.HIFABU_HOME = home;
 process.env.VK_HOME = home;
-const { migrate, open } = await import("../src/index.mjs");
+const { close, migrate, open } = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { formatFeedback } = await import("../src/stats-feedback.mjs");
@@ -22,7 +22,10 @@ const exec = promisify(execFile);
 const vk = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
 const day = 86_400_000;
 
-test.after(() => rmSync(home, { recursive: true, force: true }));
+test.after(() => {
+  close();
+  rmSync(home, { recursive: true, force: true });
+});
 
 test("ACC-data-06b: the full version answers stats.feedback from the local library", () => {
   migrate();

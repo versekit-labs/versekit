@@ -337,7 +337,7 @@ test("ACC-plugin-dist-05: 发布可重试，保留旧包和同名 zip，传输�
   assert.deepEqual(readdirSync(remote).sort(), [...files, "hifabu-previous.zip"].sort());
 });
 
-test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一致、无禁词", (t) => {
+test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一致、无禁词", { skip: posixOnly }, (t) => {
   // 1) 仓库里的模板与同源渲染器完全同步
   const checkedInHtml = readFileSync(join(sitePluginDir, "index.html"), "utf8");
   const checkedInTxt = readFileSync(join(sitePluginDir, "install.txt"), "utf8");

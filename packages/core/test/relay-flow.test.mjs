@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -97,6 +97,7 @@ before(async () => {
 });
 after(async () => {
   await relay.close();
+  core.close();
   rmSync(ROOT, { recursive: true, force: true });
 });
 
@@ -1617,9 +1618,9 @@ test("ACC-covers-03/04/05/06、ACC-outdated-01/02/03: 多封面原样交，发�
   const revisedDelivery = await maker["work.push"]({ manifest: revised });
   as(PUBLISHER);
   assert.deepEqual((await publisher["relay.pull"]()).ingested, [revisedDelivery.id]);
-  assert.match(publishInputFor(youtubeId).covers["16:9"], /\/landscape\.png$/);
+  assert.equal(basename(publishInputFor(youtubeId).covers["16:9"]), "landscape.png");
   assert.deepEqual(store.markPublishEdited({ publishId: youtubeId }).fields, ["cover"]);
-  assert.match(publishInputFor(youtubeId).covers["16:9"], /\/updated-landscape\.png$/);
+  assert.equal(basename(publishInputFor(youtubeId).covers["16:9"]), "updated-landscape.png");
 });
 
 test("ACC-covers-04: doctor reports all unverified specs and adapters expose their upload slots", async () => {

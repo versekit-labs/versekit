@@ -80,7 +80,8 @@ test("ACC-browser-login-01/03：写入持久 cookie → closeAccount → Cookies
     assert.equal(await closeAccount(id), true);
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "读 Cookies 前 Chrome 进程应已退出");
 
-    const db = join(profile, "Default", "Cookies");
+    const cookieDir = join(profile, "Default");
+    const db = process.platform === "win32" ? join(cookieDir, "Network", "Cookies") : join(cookieDir, "Cookies");
     assert.ok(existsSync(db) && statSync(db).size > 0, "Cookies 文件应已落盘");
     const conn = new DatabaseSync(db, { readOnly: true });
     try {
