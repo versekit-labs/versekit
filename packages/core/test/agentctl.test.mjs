@@ -616,6 +616,20 @@ test("作废的 FAIL：不再是最新判定，也不计返工轮次", async () 
   assert.equal(latestVerdict([voidOf(11, 10), fail(10, 1)]), null);
 });
 
+test("ACC-harness-void-01/03：只识别同一 head 上最新且已正式作废的 FAIL", async () => {
+  const { latestVoidedFailId } = await import("../../../bin/agentctl.mjs");
+  const head = "a".repeat(40);
+  const fail = { id: 30, body: `verdict: FAIL\nhead_sha: ${head.slice(0, 7)}` };
+  const voidComment = { id: 40, body: "<!-- agent-verdict-void -->\nvoids: 30" };
+  const otherHead = { id: 50, body: "verdict: FAIL\nhead_sha: bbbbbbb" };
+  const newerPass = { id: 51, body: `verdict: PASS\nhead_sha: ${head}` };
+  assert.equal(latestVoidedFailId([otherHead, voidComment, fail], head), "30");
+  assert.equal(latestVoidedFailId([voidComment, fail], head.toUpperCase()), "30");
+  assert.equal(latestVoidedFailId([newerPass, voidComment, fail], head), null);
+  assert.equal(latestVoidedFailId([voidComment, fail], "b".repeat(40)), null);
+  assert.equal(latestVoidedFailId([{ id: 41, body: "voids: 30" }, fail], head), null);
+});
+
 // ---------------------------------------------------------------- ACC-harness-queue-01：s:queued 排队放行
 //
 // 假 GitHub（本地 http mock），不碰真实 GitHub / orca（ACC-harness-codex-07）。
