@@ -1,16 +1,18 @@
 // hifabu service：后台服务的安装 / 状态 / 启停 / 卸载（ACC-install-02 / 04）。
 //
-// 三种托管方式，按环境自动选（HIFABU_SERVICE_MANAGER 可强制）：
+// 托管方式按环境自动选（HIFABU_SERVICE_MANAGER 可强制）：
 //   launchd  macOS LaunchAgent（RunAtLoad + KeepAlive）：关终端、重登、重启都还在，崩了被拉起
 //   systemd  Linux `systemd --user`（Restart=always）
+//   schtasks Windows 当前用户的交互式登录任务
 //   detach   没有 systemd 时退回：自己 spawn 一个脱离终端的进程；重启电脑后要再运行一次安装命令
 //
 // 所有路径、服务名、端口都能用环境变量覆盖，开发机上用测试服务名 + 临时 HOME 就不会碰真实环境。
 
 import { readEnv } from "../../core/src/env.mjs";
 import { spawnSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { request } from "node:http";
@@ -63,10 +65,11 @@ export function installLayout(env = process.env) {
 export function detectManager(env = process.env) {
   const forced = readEnv("HIFABU_SERVICE_MANAGER", env);
   if (forced) {
-    if (!["launchd", "systemd", "detach"].includes(forced)) throw new Error(`不认识的 HIFABU_SERVICE_MANAGER=${forced}（可选 launchd / systemd / detach）`);
+    if (!["launchd", "systemd", "detach", "schtasks"].includes(forced)) throw new Error(`不认识的 HIFABU_SERVICE_MANAGER=${forced}（可选 launchd / systemd / schtasks / detach）`);
     return forced;
   }
   if (process.platform === "darwin") return "launchd";
+  if (process.platform === "win32") return "schtasks";
   if (process.platform === "linux") {
     const r = run("systemctl", ["--user", "show-environment"]);
     if (!r.error && r.status === 0) return "systemd";
@@ -248,6 +251,308 @@ async function launchdBootstrap(label) {
   }
 }
 
+// ---------------------------------------------------------------- Windows Task Scheduler
+
+const powershell = () => join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+const wscript = () => join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
+const encodedPowerShell = (script) => Buffer.from(script, "utf16le").toString("base64");
+const taskDir = () => join(paths().state, "tasks");
+const taskLauncher = (label) => join(taskDir(), createHash("sha256").update(label.toLowerCase()).digest("hex").slice(0, 24) + ".js");
+const taskReceipt = (label) => `${taskLauncher(label)}.pid.json`;
+
+function windowsControl(code, vars, operation) {
+  const script = `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+try {
+${code}
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}`;
+  const r = run(powershell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {
+    env: { ...process.env, ...vars },
+    timeout: 15000,
+  });
+  if (r.error || r.status !== 0) {
+    throw Object.assign(new Error(`${operation}失败：${r.error?.message || r.stderr.trim() || r.stdout.trim() || `退出码 ${r.status}`}`), { code: "windows_service_failed" });
+  }
+  return r.stdout.trim();
+}
+
+function startWindowsLauncher(launcher, operation) {
+  // WMI starts the GUI host outside the caller's job so it survives
+  // Task Scheduler or the calling CLI exiting.
+  return Number(windowsControl(`
+$result = ([wmiclass]'Win32_Process').Create($env:HIFABU_TASK_COMMAND)
+if ($result.ReturnValue -ne 0) { throw "Win32_Process.Create: $($result.ReturnValue)" }
+$result.ProcessId
+`, { HIFABU_TASK_COMMAND: [wscript(), "//B", "//NoLogo", "//E:JScript", launcher].map(windowsArg).join(" ") }, operation));
+}
+
+function taskControl(label, code, vars = {}) {
+  if (!label || /[\\/:*?"<>|]/.test(label)) throw new Error(`Windows 计划任务名称无效：${label}`);
+  return windowsControl(`
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\\')
+$task = $null
+$tasks = $folder.GetTasks(1)
+for ($i = 1; $i -le $tasks.Count; $i++) {
+  $entry = $tasks.Item($i)
+  if ($entry.Name -ieq $env:HIFABU_TASK_NAME) { $task = $entry; break }
+}
+if ($null -ne $task -and $task.Definition.Actions.Item(1).Arguments -cne $env:HIFABU_TASK_ARGUMENTS) {
+  throw '同名任务属于另一个安装目录，请换一个 HIFABU_SERVICE_LABEL'
+}
+${code}`, { ...vars, HIFABU_TASK_NAME: label, HIFABU_TASK_ARGUMENTS: taskArguments(taskLauncher(label)) }, `计划任务 ${label} 操作`);
+}
+
+const taskArguments = (launcher) => `//B //NoLogo //E:JScript "${launcher}"`;
+
+export function renderWindowsTask({ user, host, launcher }) {
+  return `<?xml version="1.0"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><UserId>${xml(user)}</UserId></LogonTrigger></Triggers>
+  <Principals>
+    <Principal id="CurrentUser">
+      <UserId>${xml(user)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="CurrentUser">
+    <Exec>
+      <Command>${xml(host)}</Command>
+      <Arguments>${xml(taskArguments(launcher))}</Arguments>
+    </Exec>
+  </Actions>
+</Task>`;
+}
+
+// WScript is a GUI host. Run(..., 0, true) hides the console and returns the
+// daemon's exit code to Task Scheduler so RestartOnFailure can take effect.
+const windowsArg = (arg) => `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&")}"`;
+function renderHiddenWindowsCommand(args, vars, cleanup = "") {
+  const command = args.map(windowsArg).join(" ");
+  const literal = (value) => JSON.stringify(value).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return `var shell = new ActiveXObject("WScript.Shell");
+var env = shell.Environment("Process");
+${Object.entries(vars).map(([key, value]) => `env(${literal(key)}) = ${literal(value)};`).join("\n")}
+env("HIFABU_WINDOWS_COMMAND") = ${literal(command)};
+var code = shell.Run("%HIFABU_WINDOWS_COMMAND%", 0, true);
+${cleanup}
+WScript.Quit(code);
+`;
+}
+
+function renderWindowsLauncher({ args, vars, receipt = null, log = paths().log, temporary = false }) {
+  const code = `import(${JSON.stringify(import.meta.url)}).then(m => m.runWindowsTask())`;
+  return renderHiddenWindowsCommand([process.execPath, "--input-type=module", "--eval", code], {
+    HIFABU_WINDOWS_LAUNCH: JSON.stringify({ args, vars, receipt, log }),
+  }, temporary ? 'new ActiveXObject("Scripting.FileSystemObject").DeleteFile(WScript.ScriptFullName);' : "");
+}
+
+export async function runWindowsTask() {
+  const { args, vars, receipt, log } = JSON.parse(process.env.HIFABU_WINDOWS_LAUNCH);
+  delete process.env.HIFABU_WINDOWS_LAUNCH;
+  delete process.env.HIFABU_WINDOWS_COMMAND;
+  const env = { ...process.env, ...vars };
+  const fd = openSync(log, "a");
+  const stopFile = receipt ? `${receipt}.${randomUUID()}.stop` : null;
+  if (stopFile) env.HIFABU_WINDOWS_STOP_FILE = stopFile;
+  try {
+    const child = spawn(process.execPath, args, { env, windowsHide: true, stdio: ["ignore", fd, fd] });
+    const exited = new Promise((resolve, reject) => {
+      child.once("exit", resolve);
+      child.once("error", reject);
+    });
+    if (receipt && child.pid) {
+      writeFileSync(receipt, JSON.stringify({ pid: child.pid, stopFile }), { mode: 0o600 });
+    }
+    process.exitCode = (await exited) ?? 1;
+  } catch (err) {
+    appendFileSync(fd, `[service] windows_service_failed ${err.message}\n`);
+    process.exitCode = 1;
+  } finally {
+    closeSync(fd);
+    if (stopFile) {
+      rmSync(stopFile, { force: true });
+      rmSync(receipt, { force: true });
+    }
+  }
+}
+
+/** The random stop filename is shared only through the ACL-protected task directory. */
+export function watchWindowsStop(stop) {
+  const file = process.env.HIFABU_WINDOWS_STOP_FILE;
+  if (process.platform !== "win32" || !file) return () => {};
+  const timer = setInterval(() => {
+    if (!existsSync(file)) return;
+    clearInterval(timer);
+    void stop("Windows service stop");
+  }, 200);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+function ensureTaskDir() {
+  mkdirSync(taskDir(), { recursive: true });
+  windowsControl(`
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+$rule = [Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+$acl.AddAccessRule($rule)
+[IO.Directory]::SetAccessControl($env:HIFABU_TASK_DIR, $acl)
+`, { HIFABU_TASK_DIR: taskDir() }, "保护计划任务的本机文件");
+}
+
+function registerWindowsTask(label, launcher) {
+  const user = windowsControl("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value", {}, "读取当前 Windows 用户");
+  taskControl(label, `$null = $folder.RegisterTask($env:HIFABU_TASK_NAME, $env:HIFABU_TASK_XML, 6, $env:HIFABU_TASK_USER, $null, 3, $null)`, {
+    HIFABU_TASK_USER: user,
+    HIFABU_TASK_XML: renderWindowsTask({ user, host: wscript(), launcher }),
+  });
+}
+
+function startWindowsTask(label) {
+  taskControl(label, `
+if ($null -eq $task) { throw '找不到后台任务，重新运行安装命令' }
+if ($task.State -ne 4) { $null = $task.Run($null) }`);
+}
+
+function readTaskReceipt(label) {
+  try {
+    const file = taskReceipt(label);
+    const receipt = JSON.parse(readFileSync(file, "utf8"));
+    const suffix = receipt.stopFile?.slice(file.length);
+    if (receipt.stopFile?.startsWith(file) && /^\.[0-9a-f-]{36}\.stop$/.test(suffix) &&
+        Number.isInteger(receipt.pid) && receipt.pid > 0 && pidAlive(receipt.pid)) return receipt;
+  } catch (err) {
+    if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
+  }
+  return null;
+}
+
+function windowsTaskState(label) {
+  return Number(taskControl(label, "if ($null -ne $task) { [int]$task.State } else { 0 }"));
+}
+
+async function stopWindowsTask(label) {
+  const active = () => [2, 4].includes(windowsTaskState(label));
+  if (!active()) return;
+  const startupDeadline = Date.now() + 8000;
+  let receipt = readTaskReceipt(label);
+  while (!receipt && Date.now() < startupDeadline && active()) {
+    await sleep(250);
+    receipt = readTaskReceipt(label);
+  }
+  if (receipt) {
+    writeFileSync(receipt.stopFile, "", { mode: 0o600 });
+    const shutdownDeadline = Date.now() + 35000;
+    while (Date.now() < shutdownDeadline && pidAlive(receipt.pid)) await sleep(200);
+  }
+  const exitDeadline = Date.now() + 5000;
+  while (Date.now() < exitDeadline) {
+    if (!active()) return;
+    await sleep(200);
+  }
+  throw Object.assign(new Error(`后台任务 ${label} 未能正常停止，请查看 ${paths().log}`), { code: "windows_service_stop_failed" });
+}
+
+function removeWindowsTask(label) {
+  taskControl(label, "if ($null -ne $task) { $folder.DeleteTask($env:HIFABU_TASK_NAME, 0) }");
+  rmSync(taskLauncher(label), { force: true });
+}
+
+function updateWindowsPath(bin, remove = false) {
+  windowsControl(`
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$parts = @()
+if ($raw) { $parts = $raw.Split(';') }
+function MatchesBin($part) {
+  [Environment]::ExpandEnvironmentVariables($part.Trim().Trim('"')).TrimEnd('\\', '/') -ieq $env:HIFABU_TASK_BIN.TrimEnd('\\', '/')
+}
+$kept = @($parts | Where-Object { -not (MatchesBin $_) })
+if ($env:HIFABU_TASK_REMOVE_PATH -eq '1') {
+  $next = $kept -join ';'
+} elseif ($kept.Count -eq @($parts).Count) {
+  $next = (@($kept) + $env:HIFABU_TASK_BIN) -join ';'
+} else { $next = $raw }
+if ($next -cne $raw) {
+  $kind = if ($null -ne $key.GetValue('Path')) { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+  $key.SetValue('Path', $next, $kind)
+  Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class HifabuEnvironment {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr SendMessageTimeout(IntPtr window, uint msg, UIntPtr param, string value, uint flags, uint timeout, out UIntPtr result);
+}
+'@
+  $result = [UIntPtr]::Zero
+  $null = [HifabuEnvironment]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 250, [ref]$result)
+}
+$key.Close()
+`, { HIFABU_TASK_BIN: bin, HIFABU_TASK_REMOVE_PATH: remove ? "1" : "0" }, "更新当前用户 PATH");
+}
+
+function deferWindowsUninstall(layout, log) {
+  // Windows locks the executable until this CLI exits. The cleanup process
+  // runs from the system PowerShell and waits before deleting private Node.
+  const payload = Buffer.from(JSON.stringify({ pid: process.pid, ...layout, log }), "utf8").toString("base64");
+  const script = `
+$ErrorActionPreference = 'Stop'
+$layout = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
+try {
+  $caller = $null
+  try { $caller = [Diagnostics.Process]::GetProcessById($layout.pid) }
+  catch [ArgumentException] {}
+  if ($null -ne $caller) {
+    if (-not $caller.WaitForExit(30000)) { throw '卸载进程尚未退出' }
+    $caller.Dispose()
+  }
+  foreach ($dir in @($layout.app, $layout.node, $layout.bin, [IO.Path]::Combine($layout.prefix, 'app.prev'))) {
+    for ($attempt = 0; [IO.Directory]::Exists($dir); $attempt++) {
+      try { [IO.Directory]::Delete($dir, $true) }
+      catch [IO.IOException] {
+        if ($attempt -ge 19) { throw }
+        [Threading.Thread]::Sleep(250)
+      }
+    }
+  }
+  if ([IO.Directory]::Exists($layout.prefix) -and [IO.Directory]::GetFileSystemEntries($layout.prefix).Length -eq 0) {
+    [IO.Directory]::Delete($layout.prefix)
+  }
+} catch {
+  $log = if ($layout.log) { $layout.log } else { [IO.Path]::Combine($layout.prefix, 'uninstall.log') }
+  [IO.File]::AppendAllText($log, "[service] windows_uninstall_failed $($_.Exception.Message)" + [Environment]::NewLine)
+  exit 1
+}`;
+  // The launcher also survives --purge, which removes the application state directory.
+  const dir = mkdtempSync(join(tmpdir(), "hifabu-uninstall-"));
+  const launcher = join(dir, "cleanup.js");
+  try {
+    writeFileSync(launcher, renderHiddenWindowsCommand(
+      [powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {},
+      'var fs = new ActiveXObject("Scripting.FileSystemObject"); fs.DeleteFolder(fs.GetParentFolderName(WScript.ScriptFullName), true);',
+    ));
+    startWindowsLauncher(launcher, "安排程序文件清理");
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 // ---------------------------------------------------------------- detach
 
 function pidAlive(pid) {
@@ -322,6 +627,11 @@ async function inspectService(meta) {
     const pid = Number(/MainPID=(\d+)/.exec(r.stdout)?.[1] ?? 0);
     data.running = active === "active";
     data.pid = pid || null;
+  } else if (manager === "schtasks") {
+    const state = windowsTaskState(label);
+    data.installed = state !== 0;
+    data.running = state === 4;
+    data.pid = data.running ? readTaskReceipt(label)?.pid ?? null : null;
   } else {
     const pid = readPid();
     data.running = Boolean(pid && pidAlive(pid));
@@ -348,13 +658,27 @@ async function registerService(meta, env) {
   } else if (manager === "systemd") {
     systemctl("daemon-reload");
     systemctl("enable", "--now", unitName(label));
+  } else if (manager === "schtasks") {
+    ensureTaskDir();
+    const launcher = taskLauncher(label);
+    const vars = { ...serviceEnvVars(env), HIFABU_HOME: paths().root };
+    for (const name of ["HIFABU_UPDATE_API", "HIFABU_UPDATE_HEALTH_TIMEOUT_MS", "HIFABU_UPDATE_START_DELAY_MS"]) {
+      const value = readEnv(name, env);
+      if (value) vars[name] = value;
+    }
+    writeFileSync(launcher, renderWindowsLauncher({ args: serveArgs(meta), vars, receipt: taskReceipt(label) }));
+    registerWindowsTask(label, launcher);
+    startWindowsTask(label);
   } else detachStart(meta);
 }
 
 async function removeRegistration(meta) {
   if (meta.manager === "launchd") await launchdBootout(meta.label);
   else if (meta.manager === "systemd") systemctl("disable", "--now", unitName(meta.label));
-  else await detachStop();
+  else if (meta.manager === "schtasks") {
+    await stopWindowsTask(meta.label);
+    removeWindowsTask(meta.label);
+  } else await detachStop();
 
   const file = definitionPath(meta);
   if (file) rmSync(file, { force: true });
@@ -366,6 +690,8 @@ async function migrateLabel(prev, next, env) {
   const newFile = definitionPath(next);
   if (newFile && existsSync(newFile)) throw new Error(`新服务定义已存在：${newFile}；请先核对该服务归属`);
   const oldDefinition = oldFile ? readFileSync(oldFile) : null;
+  const oldLauncher = prev.manager === "schtasks" ? taskLauncher(prev.label) : null;
+  const oldScript = oldLauncher ? readFileSync(oldLauncher) : null;
   const oldEnabled = prev.manager === "systemd" && run("systemctl", ["--user", "is-enabled", unitName(prev.label)]).status === 0;
   const wasRunning = (await inspectService(prev)).running;
   let registering = false;
@@ -382,7 +708,7 @@ async function migrateLabel(prev, next, env) {
     if (!result.running || !result.reachable) throw new Error(`新服务 ${next.label} 已停止或不可达`);
     removingOld = true;
     // detach 没有系统服务定义，PID 文件这时属于新进程。
-    if (oldFile) await removeRegistration(prev);
+    if (oldFile || prev.manager === "schtasks") await removeRegistration(prev);
     writeMeta(next);
     return { ...result, up: true };
   } catch (err) {
@@ -395,6 +721,14 @@ async function migrateLabel(prev, next, env) {
           systemctl("daemon-reload");
           if (oldEnabled) systemctl("enable", unitName(prev.label));
         }
+      } catch (e) {
+        failures.push(e.message);
+      }
+    }
+    if (removingOld && oldLauncher) {
+      try {
+        writeFileSync(oldLauncher, oldScript);
+        registerWindowsTask(prev.label, oldLauncher);
       } catch (e) {
         failures.push(e.message);
       }
@@ -419,7 +753,8 @@ export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 3
   const prev = readMeta();
   const next = { manager, label, port, offline, installed_at: new Date().toISOString() };
   let result;
-  if (prev?.label === LEGACY_LABEL && label === DEFAULT_LABEL) {
+  if ((prev?.label === LEGACY_LABEL && label === DEFAULT_LABEL) ||
+      (prev?.manager === "schtasks" && prev.label.toLowerCase() !== label.toLowerCase())) {
     result = await migrateLabel(prev, next, env);
   } else {
     if (prev) await stopInternal(prev);
@@ -430,12 +765,14 @@ export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 3
     result = { ...(await status()), up };
   }
   if (manager === "detach") result.note = "没有 systemd，已退回后台进程：重启电脑后要再运行一次安装命令";
+  if (manager === "schtasks" && result.up) updateWindowsPath(installLayout(env).bin);
   return result;
 }
 
 async function stopInternal(meta) {
   if (meta.manager === "launchd") await launchdBootout(meta.label);
   else if (meta.manager === "systemd") systemctl("stop", unitName(meta.label));
+  else if (meta.manager === "schtasks") await stopWindowsTask(meta.label);
   else await detachStop();
   if (meta.port && !(await waitDown(meta.port))) throw new Error(`后台服务停机后端口 ${meta.port} 仍在响应`);
 }
@@ -456,7 +793,8 @@ export async function start() {
   } else if (meta.manager === "systemd") {
     const r = run("systemctl", ["--user", "start", unitName(meta.label)]);
     if (r.status !== 0) throw new Error(`systemctl start 失败：${(r.stderr || r.stdout).trim()}`);
-  } else detachStart(meta);
+  } else if (meta.manager === "schtasks") startWindowsTask(meta.label);
+  else detachStart(meta);
   await waitUp(meta.port, 30000);
   return status();
 }
@@ -523,11 +861,18 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
       removed.push(unitPath(label));
       run("systemctl", ["--user", "daemon-reload"]);
     }
+  } else if (manager === "schtasks") {
+    if (meta || existsSync(taskLauncher(label))) {
+      if (!meta) await stopWindowsTask(label);
+      removeWindowsTask(label);
+      removed.push(label);
+    }
   } else await detachStop();
   rmSync(metaFile(), { force: true });
 
   let warning;
   const layout = installLayout(env);
+  if (process.platform === "win32" && manager === "schtasks") updateWindowsPath(layout.bin, true);
   if (!serviceOnly) {
     // Stop the daemon before logout so an in-flight token refresh cannot restore the login.
     const cloud = createCloudHandlers({
@@ -544,8 +889,13 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
     if (logoutCode) {
       warning = { code: logoutCode, message: "这台电脑还留在「我的 Hifabu」里，有空去移除。" };
     }
-    cleanRc(homedir());
-    if (layout.installed) {
+    if (process.platform !== "win32") cleanRc(homedir());
+    if (layout.installed && process.platform === "win32") {
+      deferWindowsUninstall(layout, purge ? "" : paths().log);
+      for (const dir of [layout.app, layout.node, layout.bin]) {
+        if (existsSync(dir)) removed.push(dir);
+      }
+    } else if (layout.installed) {
       for (const dir of [layout.app, layout.node, layout.bin]) {
         if (existsSync(dir)) {
           rmSync(dir, { recursive: true, force: true });
@@ -602,14 +952,17 @@ function takeLock() {
 
 function runInstall(script, env, log) {
   return new Promise((resolve) => {
-    const child = spawn("bash", [script], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const windows = process.platform === "win32";
+    const child = spawn(windows ? powershell() : "bash",
+      windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] : [script],
+      { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
     child.on("error", (err) => resolve({ code: 1, stdout, stderr: `${stderr}${err.message}` }));
     child.on("close", (code) => {
-      for (const l of `${stdout}${stderr}`.split("\n").filter(Boolean)) log(`  [install.sh] ${l}`);
+      for (const l of `${stdout}${stderr}`.split("\n").filter(Boolean)) log(`  [${basename(script)}] ${l}`);
       resolve({ code, stdout, stderr });
     });
   });
@@ -703,9 +1056,10 @@ export async function applyUpdate({ log = () => {}, env = process.env } = {}) {
   };
   try {
     log(`${check.message}，开始更新（${current.version} → ${check.latestVersion}）`);
-    const installer = join(work, "install.sh");
+    const installerName = updates.installerName(process.platform);
+    const installer = join(work, installerName);
     try {
-      writeFileSync(installer, await release.downloadInstaller(), { mode: 0o600 });
+      writeFileSync(installer, await release.downloadInstaller(process.platform), { mode: 0o600 });
     } catch (err) {
       if (err instanceof updates.ReleaseDownloadError) return downloadFailed(err.message);
       return failed(err.message, { untouched: true });
@@ -723,8 +1077,8 @@ export async function applyUpdate({ log = () => {}, env = process.env } = {}) {
     };
     const r = await runInstall(installer, installEnv, log);
     if (r.code !== 0) {
-      // install.sh 在失败时自己回滚（旧程序放回、旧服务重新注册）。
-      const why = /原因：(.*)/.exec(r.stderr)?.[1]?.trim() || r.stderr.trim().split("\n").pop() || `install.sh 退出码 ${r.code}`;
+      // 安装器在失败时自己回滚（旧程序放回、旧服务重新注册）。
+      const why = /原因：(.*)/.exec(r.stderr)?.[1]?.trim() || r.stderr.trim().split("\n").pop() || `${installerName} 退出码 ${r.code}`;
       if (why.startsWith("下载失败：") && !r.stderr.includes("未能恢复升级前的后台服务")) return downloadFailed(why);
       return failed(why, r.stderr.includes("未能恢复升级前的后台服务") ? { restored: false } : {});
     }
@@ -759,9 +1113,28 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
   const layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的，没法自动更新");
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
-  const fd = openSync(paths().log, "a", 0o600);
   const args = [process.execPath, CLI, "update", "--now", ...(requestId ? ["--detached-update", requestId] : [])];
   const childEnv = { ...process.env, ...serviceEnvVars(env) };
+  const message = "已开始更新：服务会短暂重启，几十秒后回来；结果看系统页「设备」里这台电脑的版本";
+  if (process.platform === "win32" && readMeta()?.manager === "schtasks") {
+    ensureTaskDir();
+    const launcher = join(taskDir(), `update-${randomUUID()}.js`);
+    const vars = { ...serviceEnvVars(env), HIFABU_HOME: paths().root };
+    for (const name of ["HIFABU_UPDATE_API", "HIFABU_UPDATE_HEALTH_TIMEOUT_MS"]) {
+      const value = readEnv(name, env);
+      if (value) vars[name] = value;
+    }
+    writeFileSync(launcher, renderWindowsLauncher({ args: args.slice(1), vars, temporary: true }));
+    try {
+      const pid = startWindowsLauncher(launcher, "启动更新进程");
+      return { started: true, pid, message };
+    } catch (err) {
+      rmSync(launcher, { force: true });
+      onFailure(err);
+      throw err;
+    }
+  }
+  const fd = openSync(paths().log, "a", 0o600);
   let child;
   const viaSystemd = readMeta()?.manager === "systemd" && run("systemd-run", ["--version"]).status === 0;
   try {
@@ -779,5 +1152,5 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
     if (code !== 0) onFailure(new Error(signal ? `更新进程收到 ${signal}` : `更新进程退出码 ${code}`));
   });
   child.unref();
-  return { started: true, pid: child.pid, message: "已开始更新：服务会短暂重启，几十秒后回来；结果看系统页「设备」里这台电脑的版本" };
+  return { started: true, pid: child.pid, message };
 }

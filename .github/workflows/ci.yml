@@ -80,6 +80,20 @@ jobs:
       - name: npm test（Windows，含离线启动和 Chrome）
         run: npm test -- --test-concurrency=3 --test-timeout=120000 --test-force-exit
 
+  service-windows:
+    name: service / Windows 计划任务
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Windows 计划任务与 PowerShell 更新（ACC-win-02）
+        run: node --test packages/cli/test/service.test.mjs
+        env:
+          HIFABU_TEST_WINDOWS_SERVICE: "1"
+
   parity:
     name: parity / 命令表 = 路由 = 卡片 = CLI
     runs-on: ubuntu-latest

@@ -1077,21 +1077,22 @@ async function cmdServe() {
   for (const e of errors) log(`适配器加载失败 ${e.dir}: ${e.message}`);
 
   let stopping = false;
-  for (const sig of ["SIGINT", "SIGTERM"]) {
-    process.on(sig, async () => {
-      if (stopping) return;
-      stopping = true;
-      uploadQueue.stop();
-      const inboxClosed = inbox?.close().catch((err) => log(`[inbox] inbox_shutdown_failed ${err.message}`));
-      log(`\n收到 ${sig}，正在停止`);
-      // Chrome 是 detached 起的，不在这里关就会变成孤儿（#91）。先关浏览器：daemon.close() 可能被未断开的连接拖住，
-      // 拖住时进程被强杀，Chrome 就留下了（#339）。
-      const closed = await closeAllAccounts({ shutdown: true }).catch(() => 0);
-      if (closed) log(`已关闭 ${closed} 个账号浏览器`);
-      await Promise.all([inboxClosed, Promise.race([daemon.close().catch(() => {}), wait(3000, undefined, { ref: false })])]);
-      process.exit(0);
-    });
-  }
+  const shutdown = async (reason) => {
+    if (stopping) return;
+    stopping = true;
+    unwatchStop();
+    uploadQueue.stop();
+    const inboxClosed = inbox?.close().catch((err) => log(`[inbox] inbox_shutdown_failed ${err.message}`));
+    log(`\n收到 ${reason}，正在停止`);
+    // Chrome 是 detached 起的，不在这里关就会变成孤儿（#91）。先关浏览器：daemon.close() 可能被未断开的连接拖住，
+    // 拖住时进程被强杀，Chrome 就留下了（#339）。
+    const closed = await closeAllAccounts({ shutdown: true }).catch(() => 0);
+    if (closed) log(`已关闭 ${closed} 个账号浏览器`);
+    await Promise.all([inboxClosed, Promise.race([daemon.close().catch(() => {}), wait(3000, undefined, { ref: false })])]);
+    process.exit(0);
+  };
+  const unwatchStop = service.watchWindowsStop(shutdown);
+  for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => shutdown(sig));
   await new Promise(() => {});
 }
 

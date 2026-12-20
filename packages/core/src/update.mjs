@@ -302,11 +302,16 @@ export async function inspectRelease({ current = buildInfo(), fetchImpl = global
   };
   return {
     check,
-    async downloadInstaller() {
-      const expected = checksum(sums, "install.sh");
-      return download(base, `${version}/install.sh`, fetchImpl, 120e3, expected);
+    async downloadInstaller(platform) {
+      const file = installerName(platform);
+      const expected = checksum(sums, file);
+      return download(base, `${version}/${file}`, fetchImpl, 120e3, expected);
     },
   };
+}
+
+export function installerName(platform) {
+  return platform === "win32" ? "install.ps1" : "install.sh";
 }
 
 export async function checkLatest(opts) {
