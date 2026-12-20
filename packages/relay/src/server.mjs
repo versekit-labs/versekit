@@ -113,6 +113,9 @@ function storageAt(root) {
 }
 
 function syncDirectory(path) {
+  // Node cannot fsync a Windows directory. The inbox still flushes blob data
+  // before the same-volume rename, but cannot flush the directory entry here.
+  if (process.platform === "win32") return;
   const fd = openSync(path, "r");
   try {
     fsyncSync(fd);

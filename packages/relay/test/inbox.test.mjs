@@ -209,7 +209,9 @@ test("ACC-direct-01 replays stay idempotent and ingested blobs expire after 24 h
   assert.equal((await res.json()).files_purged, true);
 });
 
-test("ACC-direct-01 directory sync failure keeps the blob resumable", async (t) => {
+test("ACC-direct-01 directory sync failure keeps the blob resumable", {
+  skip: process.platform === "win32" && "requires POSIX directory fsync",
+}, async (t) => {
   const f = await fixture(t);
   const data = "sync before acknowledging";
   const destination = f.relay.inboxBlobPath(sha(data));
