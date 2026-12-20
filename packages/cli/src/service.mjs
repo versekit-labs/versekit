@@ -262,8 +262,14 @@ const taskReceipt = (label) => `${taskLauncher(label)}.pid.json`;
 
 function windowsControl(code, vars, operation) {
   const script = `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-${code}`;
+try {
+${code}
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}`;
   const r = run(powershell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {
     env: { ...process.env, ...vars },
     timeout: 15000,
@@ -390,7 +396,7 @@ $acl = New-Object Security.AccessControl.DirectorySecurity
 $acl.SetAccessRuleProtection($true, $false)
 $rule = [Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
 $acl.AddAccessRule($rule)
-Set-Acl -LiteralPath $env:HIFABU_TASK_DIR -AclObject $acl
+[IO.Directory]::SetAccessControl($env:HIFABU_TASK_DIR, $acl)
 `, { HIFABU_TASK_DIR: taskDir() }, "保护计划任务的本机文件");
 }
 
