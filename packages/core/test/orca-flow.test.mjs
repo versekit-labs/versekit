@@ -560,6 +560,12 @@ esac
       else if (path === "pulls") data = pulls;
       else if (/^issues\/\d+\/comments$/.test(path)) data = comments[path.split("/")[1]] ?? [{ body: `verdict: FAIL\nhead_sha: ${testHead}\n` }];
       else data = issue;
+    } else if (req.method === "POST" && /^issues\/\d+\/comments$/.test(path)) {
+      let input = "";
+      for await (const chunk of req) input += chunk;
+      const thread = comments[path.split("/")[1]];
+      data = { id: 1000 + thread.length, created_at: new Date().toISOString(), body: JSON.parse(input).body };
+      thread.push(data);
     } else if (req.method === "DELETE" && issue?.labels.some((l) => l.name === label)) {
       issue.labels = issue.labels.filter((l) => l.name !== label);
       data = issue.labels;
@@ -580,7 +586,7 @@ esac
 
   const env = {
     ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: join(dir, "home"), FAKE_ORCA_STATE: fixture,
-    FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]), FIXTURE_PR_VIEWS: JSON.stringify(prViews),
+    FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]),
     FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_LANES: String(lanes), FLOW_ACCEPT_MAX: String(acceptMax),
     FLOW_STATE_DIR: dir, FLOW_LOG: flowLog, STATE_DIR: dir, RUN_FILE: join(dir, "run"),
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.url", GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
@@ -593,9 +599,13 @@ esac
   return {
     dir,
     labelChanges,
+    async voidFail(issue) {
+      return promisify(execFile)(process.execPath, ["bin/agentctl.mjs", "void", "--issue", String(issue), "--reason", "验收账号离线"], { env, timeout: 10_000 });
+    },
     async tick({ expectError } = {}) {
       let code = 0;
-      const { stdout, stderr } = await promisify(execFile)(process.execPath, [flowScript, "tick", "--json"], { env, timeout: 45_000 }).catch((err) => {
+      const tickEnv = { ...env, FIXTURE_PR_VIEWS: JSON.stringify(prViews) };
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [flowScript, "tick", "--json"], { env: tickEnv, timeout: 45_000 }).catch((err) => {
         code = err.code;
         return err;
       });
@@ -611,6 +621,63 @@ esac
     },
   };
 }
+
+test("ACC-harness-void-01：void 后同 head 补派一次，补派任务完成后也不会重复派", { skip: posixOnly }, async (t) => {
+  const issue = boardIssue(1021, "changes");
+  const head7 = testHead.slice(0, 7);
+  const branch = "issue-1021";
+  const prComments = [{
+    id: 42, created_at: "2026-12-01T00:00:00Z", body: `verdict: FAIL\nround: 1\nhead_sha: ${head7}\n`,
+  }];
+  const title = `vk#1021 验收 ${head7}`;
+  const runner = await offlineTick(t, {
+    issues: [issue], pulls: [{ number: 1026, body: "Closes #1021", head: { ref: branch, sha: testHead } }],
+    comments: { 1026: prComments },
+    prViews: { 1026: {
+      headRefName: branch, headRefOid: testHead,
+      get comments() {
+        return prComments.map((c) => ({ ...c, id: `node-${c.id}`, url: `https://example.test/#issuecomment-${c.id}` }));
+      },
+    } },
+    tasks: [task("original-accept", title, "completed")], acceptMax: 1, lanes: 0,
+  });
+  await runner.voidFail(issue.number);
+  assert.deepEqual(issue.labels, [{ name: "s:review" }]);
+  assert.match(prComments.at(-1).body, /voids: 42$/);
+
+  const { starts, tasks, report } = await runner.tick();
+  assert.deepEqual(report.dispatched.map(({ issue, kind }) => [issue, kind]), [[1021, "accept"]]);
+  assert.equal(starts.length, 1);
+  const replacement = tasks.find(({ id }) => id === starts[0].taskId);
+  assert.equal(replacement.task_title, title);
+  assert.ok(replacement.spec.includes(`head_sha: "${testHead}"`));
+  assert.match(replacement.spec, /round: 1/);
+  assert.equal(tasks.find(({ id }) => id === "original-accept").status, "completed");
+
+  const fixture = join(runner.dir, "orca.json");
+  const finished = JSON.parse(readFileSync(fixture, "utf8"));
+  finished.tasks.find(({ id }) => id === replacement.id).status = "completed";
+  Object.assign(finished.workers[0], { dispatchStatus: "completed", terminalState: "released" });
+  writeFileSync(fixture, JSON.stringify(finished));
+  const next = await runner.tick();
+  assert.deepEqual(next.report.dispatched, []);
+  assert.ok(next.log.includes(`#1021 跳过验收：head ${testHead} 已有验收任务 ${replacement.id}（completed）`));
+});
+
+test("ACC-harness-void-02/03：旧验收任务跳过有日志，未作废的同 head FAIL 也不补派", { skip: posixOnly }, async (t) => {
+  const issues = [1022, 1023].map((number) => boardIssue(number, "review"));
+  const pulls = issues.map(({ number }) => ({ number: number + 100, body: `Closes #${number}`, head: { ref: `issue-${number}`, sha: testHead } }));
+  const runner = await offlineTick(t, {
+    issues, pulls, acceptMax: 1, lanes: 0,
+    comments: { 1122: [], 1123: [{ id: 77, created_at: "2026-12-01", body: `verdict: FAIL\nhead_sha: ${testHead}` }] },
+    tasks: issues.map(({ number }) => task(`accept-${number}`, `vk#${number} 验收 ${testHead.slice(0, 7)}`, "completed")),
+  });
+  const { log, starts, tasks } = await runner.tick();
+  assert.deepEqual(starts, []);
+  assert.equal(tasks.length, 2);
+  assert.ok(log.includes(`#1022 跳过验收：head ${testHead} 已有验收任务 accept-1022（completed）`));
+  assert.ok(issues[1].labels.some(({ name }) => name === "s:changes"));
+});
 
 test("ACC-flowops-03：派发文档验收，按最近的判定 YAML 生成复验范围", { skip: posixOnly }, async (t) => {
   const issue = boardIssue(762, "review");

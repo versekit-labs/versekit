@@ -1506,6 +1506,20 @@ function latestVerdict(comments) {
   return null;
 }
 
+/** 当前 head 最新的判定是已作废的 FAIL 时，返回被作废的评论 ID。 */
+function latestVoidedFailId(comments, head) {
+  const voided = voidedCommentIds(comments);
+  if (!voided.size) return null;
+  const normalizedHead = head.toLowerCase();
+  for (const c of comments) {
+    const verdict = parseVerdict(c.body);
+    if (verdict?.headSha && normalizedHead.startsWith(verdict.headSha.toLowerCase())) {
+      return verdict.verdict === "FAIL" && voided.has(String(c.id)) ? String(c.id) : null;
+    }
+  }
+  return null;
+}
+
 /** 最新一条验收 FAIL 评论（返工任务书要引用的就是它）。comments 已按时间倒序。 */
 function latestFail(comments) {
   for (const c of effectiveVerdictComments(comments)) {
@@ -2234,5 +2248,6 @@ export {
   effectiveFailCount,
   latestVerdict,
   latestFail,
+  latestVoidedFailId,
   hasArchitectureAnswers,
 };

@@ -32,7 +32,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { effectiveFailCount, latestVerdict } from "./agentctl.mjs";
+import { effectiveFailCount, latestVerdict, latestVoidedFailId } from "./agentctl.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
@@ -193,11 +193,17 @@ export function reworkPlacement(reuse, wt, issue) {
 
 /** 同一个验收（issue + head）已经建过 Task 就不再建：失败、被停（Orca 记为 blocked）、取消的除外。 */
 const REBUILDABLE = new Set(["failed", "blocked", "cancelled", "canceled"]);
-export function hasAcceptTask(state, issue, head7) {
-  return state.tasks.some((t) => {
+function findAcceptTask(state, issue, head7, voidMarker = "") {
+  return state.tasks.find((t) => {
     const meta = parseTaskTitle(t.task_title);
-    return meta && meta.kind === "accept" && meta.issue === issue && meta.extra === head7 && !REBUILDABLE.has(t.status);
+    if (!meta || meta.kind !== "accept" || meta.issue !== issue || meta.extra !== head7 || REBUILDABLE.has(t.status)) return false;
+    // 仍在执行的任务照常去重。完成的任务只有处理过这次作废，才能拦住补派。
+    return !voidMarker || t.status !== "completed" || t.spec?.endsWith(voidMarker);
   });
+}
+
+export function hasAcceptTask(state, issue, head7) {
+  return Boolean(findAcceptTask(state, issue, head7));
 }
 
 /** 收件箱一批消息：纯事实类可以直接 ack；有 question / escalation 就要协调器。 */
@@ -1418,13 +1424,23 @@ export async function tick({ dryRun = false } = {}) {
     for (const q of queue) {
       if (free.freeAccept <= 0) break;
       const head7 = String(q.head ?? "").slice(0, 7);
-      if (!q.head || stoppedAccepts.has(q.number) || hasAcceptTask(state, q.number, head7)) continue;
+      if (!q.head || stoppedAccepts.has(q.number)) continue;
       if (buildingIssues(state).has(q.number)) {
         log(`  · #${q.number} 跳过验收：实现 / 返工 worker 还在跑，等它交活`);
         continue;
       }
       try {
         const pr = lastJson(run(join(ROOT, "bin/ghx"), ["pr", "view", String(q.pull), "--json", "headRefName,headRefOid,changedFiles,files,comments"]).stdout) ?? {};
+        // gh pr view 给出从旧到新的评论和节点 ID，判定解析器用从新到旧的顺序和 REST 评论 ID。
+        const comments = (pr.comments ?? []).map((c) => ({ ...c, id: c.url?.match(/#issuecomment-(\d+)$/)?.[1] ?? c.id })).reverse();
+        const voidedFailId = latestVoidedFailId(comments, q.head);
+        // 任务书随 Task 持久化，供后续轮次识别同一次作废，避免重复补派。
+        const voidMarker = voidedFailId ? `\n\n<!-- orca-flow: voided-fail ${voidedFailId} -->` : "";
+        const existingTask = findAcceptTask(state, q.number, head7, voidMarker);
+        if (existingTask) {
+          log(`  · #${q.number} 跳过验收：head ${q.head} 已有验收任务 ${existingTask.id}（${existingTask.status}）`);
+          continue;
+        }
         const branch = pr.headRefName;
         if (!branch) throw new Error(`读不到 PR #${q.pull} 的分支`);
         let files = pr.headRefOid === q.head && pr.files?.length === pr.changedFiles
@@ -1437,8 +1453,6 @@ export async function tick({ dryRun = false } = {}) {
             ? changes.flatMap((file) => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename])
             : undefined;
         }
-        // gh pr view 给出从旧到新的评论和节点 ID，判定解析器用从新到旧的顺序和 REST 评论 ID。
-        const comments = (pr.comments ?? []).map((c) => ({ ...c, id: c.url?.match(/#issuecomment-(\d+)$/)?.[1] ?? c.id })).reverse();
         const previousVerdict = latestVerdict(comments);
         const round = Math.max(1 + effectiveFailCount(comments), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
         const previous = latestBuildProvider(state, q.number);
@@ -1449,7 +1463,7 @@ export async function tick({ dryRun = false } = {}) {
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
           display: buildDisplay(`#${q.number} 验收`, channel),
-          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict }),
+          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict }) + voidMarker,
           dryRun,
         });
         const wt = worktreeFor(q.number, branch);
