@@ -154,6 +154,7 @@ test("ACC-win-02 real Windows task lifecycle, Chrome shutdown and verified Power
       `(await import("node:fs")).writeFileSync(${JSON.stringify(browserPidFile)}, String(process.pid));\n`));
     writeFileSync(cli, readFileSync(cli, "utf8").replace('  const offline = has("--offline");', `
   const offline = has("--offline");
+  process.env.NODE_TEST_CONTEXT = "child-v8";
   process.env.HIFABU_CHROME_BIN = ${JSON.stringify(browser)};
   process.env.HIFABU_CDP_PORT = "${cdpPort}";
   process.env.HIFABU_NO_BROWSER = "";
@@ -248,6 +249,8 @@ if ($broken -eq $source) { exit 13 }
   } catch (err) {
     if (err.stdout) t.diagnostic(err.stdout);
     if (err.stderr) t.diagnostic(err.stderr);
+    const task = scheduler("/Query", "/V", "/FO", "LIST");
+    if (task.status === 0) t.diagnostic(task.stdout);
     const log = join(state, "vk.log");
     if (existsSync(log)) t.diagnostic(readFileSync(log, "utf8").slice(-8000));
     throw err;
