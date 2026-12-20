@@ -17,7 +17,7 @@ const version = "0.3.0";
 const tag = "app-v" + version;
 const nodeFile = "node-v26.13.1-darwin-arm64.tar.gz";
 const biliupFile = "biliupR-v0.2.4-aarch64-macos.tar.xz";
-const windowsNode = "node-v26.13.1-win32-x64.zip";
+const windowsNode = "node-v26.13.1-win-x64.zip";
 const windowsBiliup = "biliupR-v0.2.4-x86_64-windows.zip";
 const windowsLark = "lark-cli-1.0.97-windows-amd64.zip";
 const archiveFile = `hifabu-app-${version}.tar.gz`;
@@ -261,7 +261,9 @@ test("ACC-win-03 上游无 Windows 组件时，下载和正式发布成功并注
   success(f.invoke(["--fetch-deps", primary]));
   success(f.invoke(["--fetch-biliup", second]));
   assert.ok(existsSync(join(primary, windowsNode)));
-  assert.doesNotMatch(readFileSync(f.calls, "utf8"), /(?:x86_64-windows|windows-amd64)\.zip/);
+  const calls = readFileSync(f.calls, "utf8");
+  assert.ok(calls.includes(`https://nodejs.org/dist/v26.13.1/${windowsNode}`));
+  assert.doesNotMatch(calls, /(?:x86_64-windows|windows-amd64)\.zip/);
   const inputs = f.inputs.map((arg) => arg === f.primary ? primary : arg === f.second ? second : arg);
   const result = f.invoke(["--publish-dir", f.publishDir, ...inputs]);
   const plan = success(result);
@@ -374,7 +376,7 @@ test("ACC-release-01 Node 与 lark-cli 官方校验、biliup 官方 digest 与�
     [f.primary, "lark-cli-1.0.97-linux-arm64.tar.gz", /release_checksum.*lark-cli/],
     [f.primary, biliupFile, /release_checksum.*上游 SHA-256 不匹配.*biliupR/],
     [f.second, biliupFile, /release_checksum.*两个网络的下载内容不同/],
-    [f.primary, windowsNode, /release_checksum.*win32-x64\.zip/],
+    [f.primary, windowsNode, /release_checksum.*win-x64\.zip/],
     [f.primary, windowsLark, /release_checksum.*windows-amd64\.zip/],
     [f.second, windowsBiliup, /release_checksum.*两个网络的下载内容不同.*x86_64-windows\.zip/],
   ]) {

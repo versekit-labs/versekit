@@ -36,7 +36,9 @@ const dependencies = [
   {
     name: "node", version: nodeVersion, origin: nodeDist,
     checksums: ["SHASUMS256.txt", nodeDist + "SHASUMS256.txt"],
-    filename: (platform) => `node-${nodeVersion}-${platform}.${platform === windows ? "zip" : "tar.gz"}`,
+    filename: (platform) => platform === windows
+      ? `node-${nodeVersion}-win-x64.zip`
+      : `node-${nodeVersion}-${platform}.tar.gz`,
   },
   {
     name: "biliup", version: biliupVersion, origin: biliupRelease,

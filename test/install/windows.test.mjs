@@ -89,10 +89,12 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       return { url: url + path, sha256: sha(data), size: data.length };
     };
 
-    const nodeDir = join(scratch, "node-fixture");
+    const nodeArchiveDir = `node-${process.version}-win-x64`;
+    const nodeAssetPath = `/deps/${nodeArchiveDir}.zip`;
+    const nodeDir = join(scratch, nodeArchiveDir);
     mkdirSync(nodeDir);
     copyFileSync(process.execPath, join(nodeDir, "node.exe"));
-    const nodeZip = join(scratch, "node.zip");
+    const nodeZip = join(scratch, `${nodeArchiveDir}.zip`);
     tar("-a", "-cf", basename(nodeZip), basename(nodeDir));
     const nodeBytes = readFileSync(nodeZip);
     const componentDir = join(scratch, "component-fixture");
@@ -123,7 +125,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
         version,
         commit: sha(version).slice(0, 40),
         app: setAsset(`/${version}/app.tar.gz`, readFileSync(archive), badDigest),
-        node: { version: process.version, files: { "win32-x64": setAsset("/node.zip", nodeBytes) } },
+        node: { version: process.version, files: { "win32-x64": setAsset(nodeAssetPath, nodeBytes) } },
         components: {
           biliup: missingBiliup
             ? { missing: { "win32-x64": "upstream-unavailable" }, files: {} }
@@ -155,7 +157,9 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     assert.ok(!existsSync(failedPrefix + ".install.lock"));
 
     publish("97.0.1");
+    const installRequestStart = requested.length;
     const installed = await powershell(oneLine, { env });
+    assert.ok(requested.slice(installRequestStart).includes(nodeAssetPath));
     t.diagnostic("首次安装输出\n" + installed.stdout.trim());
     const status = await service("status");
     assert.ok(status.running && status.reachable);
