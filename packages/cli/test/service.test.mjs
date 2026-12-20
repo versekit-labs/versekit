@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -87,10 +87,20 @@ function close(server) {
   return new Promise((resolve) => server.close(resolve));
 }
 
+function copyTree(source, dest) {
+  mkdirSync(dest, { recursive: true });
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    const from = join(source, entry.name);
+    const to = join(dest, entry.name);
+    if (entry.isDirectory()) copyTree(from, to);
+    else copyFileSync(from, to);
+  }
+}
+
 test("ACC-win-02 real Windows task lifecycle, Chrome shutdown and verified PowerShell update", {
   skip: windowsCI ? false : "requires an interactive Windows CI runner", timeout: 180000,
 }, async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "hifabu service 测试-"));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "hifabu service 测试-")));
   const prefix = join(home, "安装 Hifabu");
   const app = join(prefix, "app");
   const privateNode = join(prefix, "node", "node.exe");
@@ -136,9 +146,9 @@ test("ACC-win-02 real Windows task lifecycle, Chrome shutdown and verified Power
     mkdirSync(app, { recursive: true });
     mkdirSync(join(prefix, "node"));
     mkdirSync(join(prefix, "bin"));
-    cpSync(process.execPath, privateNode);
-    cpSync(join(root, "packages"), join(app, "packages"), { recursive: true });
-    cpSync(join(root, "package.json"), join(app, "package.json"));
+    copyFileSync(process.execPath, privateNode);
+    copyTree(join(root, "packages"), join(app, "packages"));
+    copyFileSync(join(root, "package.json"), join(app, "package.json"));
     const browserSource = readFileSync(join(root, "packages", "driver-browser", "test", "fixtures", "fake-chrome.mjs"), "utf8");
     writeFileSync(browser, browserSource.replace(/^#![^\n]*\n/, () =>
       `(await import("node:fs")).writeFileSync(${JSON.stringify(browserPidFile)}, String(process.pid));\n`));
@@ -236,6 +246,8 @@ if ($broken -eq $source) { exit 13 }
     await until(() => !existsSync(prefix), "private Windows Node and program files were not deleted");
     assert.ok(existsSync(join(state, "vk.db")));
   } catch (err) {
+    if (err.stdout) t.diagnostic(err.stdout);
+    if (err.stderr) t.diagnostic(err.stderr);
     const log = join(state, "vk.log");
     if (existsSync(log)) t.diagnostic(readFileSync(log, "utf8").slice(-8000));
     throw err;
