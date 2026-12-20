@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -26,7 +26,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
   skip: process.platform !== "win32" && "requires Windows Task Scheduler",
   timeout: 260_000,
 }, async (t) => {
-  const scratch = mkdtempSync(join(tmpdir(), "Hifabu 安装测试 "));
+  const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "Hifabu 安装测试 ")));
   const files = new Map();
   const requested = [];
   const source = createServer((req, res) => {
@@ -56,6 +56,8 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       return false;
     }
   };
+  let service;
+  let primaryError;
   try {
     await listen(source);
     await listen(busyPort);
@@ -73,9 +75,10 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       HIFABU_NO_OPEN: "1",
       HIFABU_OFFLINE: "1",
     };
-    const service = async (...args) => JSON.parse((await exec(node, [cli, "service", ...args], {
+    const command = async (...args) => JSON.parse((await exec(node, [cli, ...args], {
       env, windowsHide: true, timeout: 70_000,
     })).stdout);
+    service = (...args) => command("service", ...args);
     const oneLine = "Invoke-RestMethod ($env:HIFABU_DOWNLOAD_URL + '/install.ps1') | Invoke-Expression";
     const tar = (...args) => execFileSync(join(process.env.SystemRoot, "System32", "tar.exe"), args, {
       cwd: scratch, windowsHide: true,
@@ -166,6 +169,8 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     const entries = async () => (await powershell("[Environment]::GetEnvironmentVariable('Path', 'User')"))
       .stdout.trim().split(";").filter((entry) => entry.toLowerCase() === join(prefix, "bin").toLowerCase());
     assert.equal((await entries()).length, 1);
+    const group = await command("group", "add", "Windows 升级验证");
+    assert.ok(group.id);
     const build = () => JSON.parse(readFileSync(join(prefix, "app", ".versekit-build.json"), "utf8"));
     for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),
       join(dirname(db), "browser")]) {
@@ -180,6 +185,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     assert.match(upgraded.stdout, /已升级 97\.0\.1 → 97\.0\.2/);
     assert.ok(!requested.slice(marker).includes("/biliup.zip"));
     assert.equal(build().version, "97.0.2");
+    assert.ok((await command("group", "list")).groups.some(({ id }) => id === group.id));
     assert.equal((await entries()).length, 1);
     assert.ok(existsSync(db));
     for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),
@@ -200,7 +206,15 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     await service("uninstall", "--service-only");
     assert.ok(!await queryTask(label));
     assert.equal((await entries()).length, 0);
+  } catch (error) {
+    primaryError = error;
+    if (error.stdout) t.diagnostic(error.stdout.trim());
+    if (error.stderr) t.diagnostic(error.stderr.trim());
+    throw error;
   } finally {
+    if (service && await queryTask(label)) {
+      await service("uninstall", "--service-only").catch((error) => t.diagnostic(error.message));
+    }
     for (const name of [label, failedLabel]) {
       if (await queryTask(name)) {
         await exec("schtasks.exe", ["/End", "/TN", name], { windowsHide: true }).catch(() => {});
@@ -212,6 +226,11 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     });
     await close(source);
     await close(busyPort);
-    rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
+    try {
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
+    } catch (error) {
+      if (!primaryError) throw error;
+      t.diagnostic(`Fixture cleanup: ${error.message}`);
+    }
   }
 });
