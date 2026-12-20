@@ -13,8 +13,8 @@ import { findChrome } from "../../packages/driver-browser/src/index.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, readdirSync as ls, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname, basename, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, dirname, basename, delimiter, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromeProcesses, chromeUnder } from "./test-cleanup.mjs";
 import { stopTestServices, testServiceProcesses } from "./test-service-processes.mjs";
 
@@ -26,7 +26,8 @@ const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(),
 
 // 要扫的系统临时目录：原始 $TMPDIR（子进程里会被换成 root）、/tmp。
 // HIFABU_TEST_ALL_SCAN（逗号分隔）：换掉要扫的目录，给「残留检查本身」的测试用，免得它在真 /tmp 里留的目录被别的全量测试撞见。
-const scanList = readEnv("HIFABU_TEST_ALL_SCAN")?.split(",").filter(Boolean) ?? [tmpdir(), "/tmp"];
+const scanList = readEnv("HIFABU_TEST_ALL_SCAN")?.split(",").filter(Boolean)
+  ?? (process.platform === "win32" ? [tmpdir()] : [tmpdir(), "/tmp"]);
 const scanDirs = [...new Set(scanList.map((d) => { try { return realpathSync(d); } catch { return d; } }))];
 const vkDirs = (dir) => {
   try {
@@ -77,7 +78,7 @@ const preload = join(repo, "scripts", "ci", "test-cleanup.mjs");
 // HIFABU_TEST_ALL_FILES（逗号分隔）：只跑指定文件，给「残留检查本身」的测试用；平时不设。
 const only = readEnv("HIFABU_TEST_ALL_FILES")?.split(",").filter(Boolean);
 const testArgs = process.argv.slice(2);
-const args = ["--test", "--import", preload, ...testArgs, ...(only ?? files())];
+const args = ["--test", "--import", pathToFileURL(preload).href, ...testArgs, ...(only ?? files())];
 let chromeFixture;
 try {
   chromeFixture = macChromeFixture(root);
@@ -92,7 +93,7 @@ const chromeEnv = chromeFixture ? {
 const child = spawn(process.execPath, args, {
   cwd: repo,
   stdio: "inherit",
-  env: { ...process.env, ...chromeEnv, HIFABU_TEST_ALL_FILES: "", HIFABU_TEST_ALL_SCAN: "", HIFABU_TEST_SCAN_DIRS: scanDirs.join(":"), HIFABU_TEST_ROOT: root, TMPDIR: root, TMP: root, TEMP: root },
+  env: { ...process.env, ...chromeEnv, HIFABU_TEST_ALL_FILES: "", HIFABU_TEST_ALL_SCAN: "", HIFABU_TEST_SCAN_DIRS: scanDirs.join(delimiter), HIFABU_TEST_ROOT: root, TMPDIR: root, TMP: root, TEMP: root },
 });
 const code = await new Promise((r) => {
   child.on("exit", (c, sig) => r(c ?? (sig ? 1 : 0)));
@@ -119,7 +120,7 @@ const unowned = scanDirs
   .flatMap((d) => vkDirs(d).map((n) => join(d, n)))
   .filter((p) => !beforeDirs.has(p) && !mine.has(p));
 const unownedChrome = chromeProcesses().filter(
-  (c) => !beforePids.has(c.pid) && scanDirs.some((d) => c.userDataDir.startsWith(d + "/vk")) && !chrome.some((x) => x.pid === c.pid),
+  (c) => !beforePids.has(c.pid) && scanDirs.some((d) => c.userDataDir.startsWith(d + sep + "vk")) && !chrome.some((x) => x.pid === c.pid),
 );
 
 // 先收拾再汇报：残留不能继续占盘。

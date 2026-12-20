@@ -9,7 +9,8 @@ import { readEnv } from "../../packages/core/src/env.mjs";
 import fs from "node:fs";
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { sep, resolve, dirname, basename, join } from "node:path";
+import { sep, resolve, dirname, basename, delimiter, join } from "node:path";
+import { windowsProcessCommands } from "./test-service-processes.mjs";
 
 const dirs = new Set();
 const children = new Set();
@@ -41,7 +42,7 @@ function redirect(prefix) {
 // 「记账」：测试里直接 mkdir 在系统临时目录（/tmp、原 $TMPDIR，或 HIFABU_TEST_SCAN_DIRS）下的 vk* 目录——这种目录不走 mkdtemp，
 // 没法归到独占根目录里。把它们记进 HIFABU_TEST_ROOT/.created，由 test-all 跑完后检查：还在就列出来并失败。
 // 这样残留归属是精确的（本次测试进程自己建的），不会把同一台机器上别的会话的目录算进来、更不会误删。
-const SCAN_DIRS = (readEnv("HIFABU_TEST_SCAN_DIRS") ?? "").split(":").filter(Boolean);
+const SCAN_DIRS = (readEnv("HIFABU_TEST_SCAN_DIRS") ?? "").split(delimiter).filter(Boolean);
 function ledger(p) {
   if (!TEST_ROOT || !SCAN_DIRS.length || typeof p !== "string") return;
   const given = resolve(p);
@@ -88,6 +89,14 @@ function roots(list) {
 
 /** 列出所有带 `--user-data-dir=` 的进程：[{pid, userDataDir}]（不含本进程）。 */
 export function chromeProcesses() {
+  if (process.platform === "win32") {
+    return windowsProcessCommands().flatMap(({ ProcessId: pid, CommandLine }) => {
+      if (pid === process.pid) return [];
+      const match = CommandLine.match(/(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^\s"]+))(?=\s|$)/);
+      const userDataDir = match?.[1] ?? match?.[2] ?? match?.[3];
+      return userDataDir ? [{ pid, userDataDir }] : [];
+    });
+  }
   let text = "";
   try {
     text = cp.execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -124,6 +133,12 @@ export function chromeUnder(rootDirs) {
 
 function killAll(pids, graceMs = 4000) {
   const list = [...new Set(pids)].filter((p) => p !== process.pid);
+  if (process.platform === "win32") {
+    for (const pid of list.filter(alive)) {
+      cp.spawnSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    }
+    return;
+  }
   for (const p of list) {
     try {
       process.kill(p, "SIGTERM");
@@ -147,6 +162,7 @@ export function cleanupNow() {
     const chrome = chromeUnder(list);
     if (!chrome.length) break;
     killAll(chrome.map((c) => c.pid));
+    if (process.platform === "win32") break;
   }
   for (const d of list) {
     try {

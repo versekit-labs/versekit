@@ -36,7 +36,7 @@ function biliup(args, { signal, onUploadProgress, onUploaded } = {}) {
     if (!binary) return reject(new AdapterError("component_missing"));
     const timeout = signal && onUploadProgress ? 0 : 3600e3;
     let heartbeat;
-    const child = execFile(binary, args, { signal, timeout, maxBuffer: 64 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
+    const child = execFile(binary, args, { signal, timeout, maxBuffer: 64 << 20, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
       clearInterval(heartbeat);
       if (err?.code === "ENOENT") return reject(new AdapterError("component_missing", null, { cause: err }));
       if (err) {

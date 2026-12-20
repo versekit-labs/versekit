@@ -1,9 +1,21 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const ps = (args) => execFileSync("ps", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+const windowsTool = (...parts) => join(process.env.SystemRoot || "C:\\Windows", "System32", ...parts);
+
+export function windowsProcessCommands() {
+  const args = ["-NoProfile", "-NonInteractive", "-Command", [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+    "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine)",
+  ].join("; ")];
+  return JSON.parse(execFileSync(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), args, {
+    encoding: "utf8", windowsHide: true, timeout: 15_000, maxBuffer: 16 * 1024 * 1024,
+  })).filter(({ CommandLine }) => CommandLine);
+}
 
 function homeOf(pid) {
   if (process.platform === "darwin") {
@@ -35,6 +47,35 @@ function canonicalPath(path) {
 
 export function testServiceProcesses(dirs, actions = ["serve"]) {
   const roots = [...new Set(dirs.map((dir) => canonicalPath(resolve(dir))))];
+  if (!roots.length) return [];
+  if (process.platform === "win32") {
+    // CIM exposes the argv but not the environment. Verify ownership via the
+    // service's ready PID or an entry point located inside a fixture home.
+    const homes = new Set(roots);
+    for (const root of roots) {
+      try {
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory()) homes.add(join(root, entry.name));
+        }
+      } catch (err) { if (err.code !== "ENOENT") throw err; }
+    }
+    const ready = new Map();
+    for (const home of homes) {
+      try {
+        const { pid } = JSON.parse(readFileSync(join(home, ".local", "state", "versekit", "daemon.json"), "utf8"));
+        ready.set(pid, home);
+      } catch (err) { if (err.code !== "ENOENT") throw err; }
+    }
+    return windowsProcessCommands().flatMap(({ ProcessId: pid, CommandLine }) => {
+      const match = CommandLine.match(/(?:^|\s)(?:"([^"]*[\\/]vk\.mjs)"|([^\s"]*[\\/]vk\.mjs)) (serve|update)(?:\s|$)/i);
+      if (!match || !actions.includes(match[3])) return [];
+      const entryHome = dirname(match[1] ?? match[2]);
+      const candidate = canonicalPath(resolve(entryHome)).toLowerCase();
+      const entryIsOwned = roots.some((root) => candidate === root.toLowerCase() || candidate.startsWith(root.toLowerCase() + sep));
+      const home = ready.get(pid) ?? (entryIsOwned ? entryHome : null);
+      return home ? [{ pid, pgid: pid, home, action: match[3] }] : [];
+    });
+  }
   const found = [];
   for (const line of ps(["-ww", "-axo", "pid=,pgid=,command="]).split("\n")) {
     const row = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
@@ -63,6 +104,13 @@ export function signalTestProcess(pid, signal) {
 export async function stopTestServices(dirs) {
   const scan = () => testServiceProcesses(dirs, ["serve", "update"]);
   let remaining = scan();
+  if (process.platform === "win32") {
+    for (const { pid } of remaining) {
+      const result = spawnSync(windowsTool("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true, encoding: "utf8" });
+      if (result.error) throw result.error;
+    }
+    remaining = scan();
+  }
   for (const signal of ["SIGTERM", "SIGKILL"]) {
     for (const { pid, pgid } of remaining.filter(({ action }) => action === "update")) {
       // Detached updaters can be running an installer in their process group.
