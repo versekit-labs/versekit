@@ -20,7 +20,7 @@ import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
-import { offlineError, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
+import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
@@ -142,9 +142,17 @@ function cmdNow() {
 
 async function doctorReport() {
   const loaded = await loadAdapters();
+  let daemonAddress;
+  if (process.platform === "win32") {
+    const socketPath = paths().socket;
+    daemonAddress = readDaemonReady(socketPath) && await probeDaemonSocket(socketPath) === "listening"
+      ? daemonSocketAddress(socketPath)
+      : null;
+  }
   const report = buildDoctorReport({
     browserReady,
     browser: { profile: PROFILE, port: PORT },
+    daemonAddress,
     adapters: loaded.adapters,
     adapterErrors: loaded.errors,
   });
@@ -964,9 +972,8 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
 /** 本机打开控制台；打不开也不算失败，URL 已经打印出来了。 */
 function openBrowser(url) {
   try {
-    const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-    const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-    spawn(cmd, args, { detached: true, stdio: "ignore" }).on("error", () => {}).unref();
+    const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open";
+    spawn(cmd, [url], { detached: true, windowsHide: true, stdio: "ignore" }).on("error", () => {}).unref();
   } catch {
     /* 没有图形界面也能用：URL 在输出里 */
   }
@@ -991,7 +998,7 @@ async function cmdServe() {
     }
     const url = `http://127.0.0.1:${running}`;
     if (has("--open")) openBrowser(url);
-    const data = { ok: true, started: result.started, socket: paths().socket, web: url };
+    const data = { ok: true, started: result.started, socket: daemonSocketAddress(), web: url };
     if (human) console.log(`${result.started ? "守护进程已启动" : "守护进程已经在跑"}：${url}`);
     else out(data);
     return data;
@@ -1394,14 +1401,7 @@ async function cmdAccount() {
       const identity = data.platform === "youtube" ? "你的 Google 账号" : "TikTok";
       if (data.authorizationHint) console.error(data.authorizationHint);
       console.error(`请在浏览器里打开下面的链接，用 ${identity} 登录并同意授权：\n${data.url}`);
-      if (!readEnv("HIFABU_NO_BROWSER")) {
-        const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-        try {
-          spawn(opener, process.platform === "win32" ? ["/c", "start", "", data.url] : [data.url], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
-        } catch {
-          /* 打不开浏览器不算失败：链接已经打印 */
-        }
-      }
+      if (!readEnv("HIFABU_NO_BROWSER")) openBrowser(data.url);
       const deadline = Date.now() + 6 * 60e3;
       while (data.state === "waiting" && Date.now() < deadline) {
         data = await send("account.connect", { accountId, timeoutMs: 15000 }, { log });

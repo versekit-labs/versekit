@@ -16,7 +16,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
@@ -125,17 +125,34 @@ const CHROME_CANDIDATES = [
   "/usr/bin/chromium-browser",
 ];
 
+const isWindows = process.platform === "win32";
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function findChrome() {
-  return CHROME_CANDIDATES.find((p) => existsSync(p)) ?? null;
+  const candidates = isWindows
+    ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA]
+      .filter(Boolean).map((dir) => join(dir, "Google", "Chrome", "Application", "chrome.exe"))
+    : CHROME_CANDIDATES;
+  return candidates.find(isFile) ?? null;
+}
+
+function configuredChrome() {
+  const configured = readEnv("HIFABU_CHROME_BIN");
+  return configured ? (isFile(configured) ? configured : null) : findChrome();
 }
 
 /** null = 可用；否则一句人能照着做的话（这句会直接出现在 UI 上）。 */
 export function browserReady() {
-  const chrome = findChrome();
-  if (!chrome) return "没有找到 Chrome/Chromium：装一个，或设置 HIFABU_CHROME_BIN 指向它";
+  if (configuredChrome()) return null;
   const configured = readEnv("HIFABU_CHROME_BIN");
-  if (configured && !existsSync(configured)) return `HIFABU_CHROME_BIN 不存在：${configured}`;
-  return null;
+  if (configured) return `HIFABU_CHROME_BIN 不是可用文件：${configured}`;
+  return "没有找到 Chrome/Chromium：装一个，或设置 HIFABU_CHROME_BIN 指向它";
 }
 
 /**
@@ -259,10 +276,62 @@ function removeMarker(profile) {
   }
 }
 
+const processQueryOptions = { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true };
+const windowsTool = (...parts) => join(process.env.SystemRoot || "C:\\Windows", "System32", ...parts);
+
+function runPowerShell(command) {
+  return execFileSync(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), [
+    "-NoProfile", "-NonInteractive", "-Command",
+    `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; ${command}`,
+  ], processQueryOptions).trim();
+}
+
+function windowsProcesses() {
+  const output = runPowerShell("Get-CimInstance Win32_Process | ForEach-Object { @($_.ProcessId, $_.ParentProcessId, $_.CreationDate.Ticks) -join ' ' }");
+  return output.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [pid, parent, created] = line.trim().split(/\s+/);
+    return { pid: Number(pid), parent: Number(parent), created };
+  });
+}
+
+function windowsDescendants(pid) {
+  const processes = windowsProcesses().filter((proc) => proc.created);
+  const root = processes.find((proc) => proc.pid === Number(pid));
+  if (!root) return [];
+  const tree = new Map([[root.pid, root.created]]);
+  for (const [parent, created] of tree) {
+    for (const proc of processes) {
+      // A process older than its reported parent predates reuse of that parent's PID.
+      if (proc.parent === parent && !tree.has(proc.pid) && BigInt(proc.created) >= BigInt(created)) {
+        tree.set(proc.pid, proc.created);
+      }
+    }
+  }
+  tree.delete(root.pid);
+  return [...tree];
+}
+
+async function reapWindowsDescendants(descendants) {
+  // Chrome normally closes its own children. Give them time to finish after the browser exits.
+  const exited = await Promise.all(descendants.map(([pid]) => waitPidGone(pid, 2000)));
+  if (exited.every(Boolean)) return;
+  const current = new Map(windowsProcesses().map(({ pid, created }) => [pid, created]));
+  const remaining = descendants.filter(([pid, created]) => current.get(pid) === created);
+  for (const [pid] of remaining) killByPid(pid);
+  const gone = await Promise.all(remaining.map(([pid]) => waitPidGone(pid, 2000)));
+  if (gone.some((exited) => !exited)) throw new Error("Chrome 子进程未能关闭");
+}
+
 function chromeUserDataDirForPid(pid) {
   if (!Number.isInteger(Number(pid)) || Number(pid) <= 1) return null;
   try {
-    const cmd = execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+    if (isWindows) {
+      const cmd = runPowerShell(`(Get-CimInstance Win32_Process -Filter 'ProcessId = ${Number(pid)}').CommandLine`);
+      // Node quotes the entire argument when the profile path has spaces.
+      const match = cmd.match(/(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^\s"]+))(?=\s|$)/);
+      return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
+    }
+    const cmd = execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], processQueryOptions);
     return cmd.match(/--user-data-dir=(.*?)(?=\s--[a-z]|\s*$)/)?.[1].trim() ?? null;
   } catch {
     return null;
@@ -271,9 +340,17 @@ function chromeUserDataDirForPid(pid) {
 
 function portListenerPids(port, family = "") {
   try {
-    return execFileSync("lsof", ["-nP", `-i${family}TCP:${Number(port)}`, "-sTCP:LISTEN", "-t"], {
-      encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
-    }).trim().split(/\s+/).filter(Boolean);
+    if (isWindows) {
+      const output = execFileSync(windowsTool("netstat.exe"), ["-ano", "-p", "TCP"], processQueryOptions);
+      // A listener has a wildcard peer on port zero. The CDP client connects over IPv4.
+      const listeners = output.split(/\r?\n/).map((line) => line.trim().split(/\s+/));
+      return [...new Set(listeners.filter(([proto, local, peer, , pid]) =>
+        proto === "TCP" && ["127.0.0.1", "0.0.0.0"].some((host) => local === `${host}:${Number(port)}`) &&
+        peer === "0.0.0.0:0" && /^\d+$/.test(pid ?? "") && Number(pid) > 1
+      ).map((row) => row[4]))];
+    }
+    return execFileSync("lsof", ["-nP", `-i${family}TCP:${Number(port)}`, "-sTCP:LISTEN", "-t"], processQueryOptions)
+      .trim().split(/\s+/).filter(Boolean);
   } catch {
     return [];
   }
@@ -297,7 +374,8 @@ function samePath(a, b) {
       return resolve(x);
     }
   };
-  return norm(a) === norm(b);
+  const left = norm(a), right = norm(b);
+  return isWindows ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 /** 端口上的 Chrome 确实在用这个账号自己的 profile。 */
@@ -405,13 +483,14 @@ async function pickPort(accountId, profile, rejectedPorts) {
 
 async function startChrome({ accountId, port, profile, headless, network, deadline }) {
   checkNotShuttingDown();
-  const configured = readEnv("HIFABU_CHROME_BIN");
-  const chrome = configured ?? findChrome();
+  const chrome = configuredChrome();
   if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
-  if (configured && !existsSync(chrome)) throw new Error(`HIFABU_CHROME_BIN 不存在：${chrome}`);
 
-  const child = spawn(chrome, chromeArgs({ port, profile, headless, network }), {
-    detached: true, stdio: ["ignore", "ignore", "pipe"],
+  const args = chromeArgs({ port, profile, headless, network });
+  // Windows cannot execute the test fixture's Node shebang directly.
+  const nodeFixture = isWindows && process.env.NODE_TEST_CONTEXT && chrome.endsWith(".mjs");
+  const child = spawn(nodeFixture ? process.execPath : chrome, nodeFixture ? [chrome, ...args] : args, {
+    detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
   });
   child.unref();
   child.stderr.unref();
@@ -464,7 +543,8 @@ async function startChrome({ accountId, port, profile, headless, network, deadli
   } finally {
     if (!ready && child.pid && child.exitCode === null && child.signalCode === null) {
       // 端口可能属于另一个 profile。仅回收这次启动的进程。
-      child.kill("SIGTERM");
+      if (isWindows) killByPid(child.pid);
+      else child.kill("SIGTERM");
       if (!(await waitPidGone(child.pid, 2e3))) {
         throw new Error(`Chrome 启动失败后未能退出（profile: ${profile}，PID ${child.pid}）`);
       }
@@ -614,6 +694,7 @@ async function browserSocket(port) {
 async function closeBrowser(port, pid) {
   const hasPid = Number.isInteger(Number(pid)) && Number(pid) > 1;
   const waitForExit = (timeout) => hasPid ? waitPidGone(pid, timeout) : waitDown(port, timeout);
+  const descendants = isWindows && hasPid ? windowsDescendants(pid) : [];
   let ws;
   try {
     try {
@@ -624,10 +705,11 @@ async function closeBrowser(port, pid) {
     }
 
     // CDP 监听先关闭，Chrome 还可能在刷 cookie。以进程退出为准，再允许读盘或重开 profile。
-    if (await waitForExit(15e3)) return;
-    killByPid(pid);
-    if (await waitForExit(2e3)) return;
-    throw new Error(`Chrome 关闭超时（端口 ${port}，PID ${pid ?? "未知"}）`);
+    if (!(await waitForExit(15e3))) {
+      killByPid(pid);
+      if (!(await waitForExit(2e3))) throw new Error(`Chrome 关闭超时（端口 ${port}，PID ${pid ?? "未知"}）`);
+    }
+    if (descendants.length) await reapWindowsDescendants(descendants);
   } finally {
     ws?.close();
   }
@@ -646,7 +728,8 @@ function killByPid(pid) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 1) return;
   try {
-    process.kill(n, "SIGTERM");
+    if (isWindows) execFileSync(windowsTool("taskkill.exe"), ["/PID", String(n), "/T", "/F"], processQueryOptions);
+    else process.kill(n, "SIGTERM");
   } catch {
     /* 已经退了 */
   }

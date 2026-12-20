@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 
-const HOME = mkdtempSync(join(tmpdir(), "vk-iso-"));
+const HOME = mkdtempSync(join(tmpdir(), "vk-iso profile-"));
 process.env.HIFABU_HOME = HOME;
 process.env.HIFABU_CHROME_BIN = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-chrome.mjs");
 // accountPort() 在 [基准, 65000) 里按账号哈希取端口；基准随机落在 20000–40000，减少与并行文件的重叠。
@@ -37,7 +37,7 @@ const freePort = () =>
       srv.close(() => resolve(port));
     });
   });
-/** 等到 port 上的 Chrome 真的在监听、且 lsof/ps 能读出它的 profile——取代固定 sleep，全量并行时 node 启动可能很慢。 */
+/** 等到 port 上的 Chrome 真的在监听，且系统进程查询能读出 profile。 */
 async function waitReady(port, timeoutMs = 15000, expectProfile) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
@@ -67,7 +67,9 @@ const markerOf = (id) => JSON.parse(readFileSync(join(d.accountProfile(id), ".vk
 function startChromeFor(id, port) {
   const profile = d.accountProfile(id);
   mkdirSync(profile, { recursive: true });
-  const child = spawn(process.env.HIFABU_CHROME_BIN, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], { detached: true, stdio: "ignore" });
+  const child = spawn(process.execPath, [process.env.HIFABU_CHROME_BIN, `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], {
+    detached: true, windowsHide: true, stdio: "ignore",
+  });
   child.unref();
   return child.pid;
 }

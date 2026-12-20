@@ -704,7 +704,7 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
       sample = { sent: job.sent, at: now };
       state.putJob(progress);
       const awake = process.platform === "darwin"
-        ? spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {}).unref()
+        ? spawn("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {}).unref()
         : null;
       try {
         await uploadJob(job, secured, { state, signal: controller.signal, checkOwnership, progress, refresh: renew, dataDir, inbox, offline });
@@ -766,7 +766,7 @@ async function rememberDelivery(dataDir, { work, cuts = [] }) {
 function openBrowser(url) {
   const platform = process.platform;
   const command = platform === "darwin" ? "open" : platform === "win32" ? "explorer.exe" : "xdg-open";
-  spawn(command, [url], { detached: true, stdio: "ignore" }).on("error", () => {}).unref();
+  spawn(command, [url], { detached: true, windowsHide: true, stdio: "ignore" }).on("error", () => {}).unref();
 }
 
 function usage() {
@@ -883,7 +883,7 @@ try {
     const cfg = connection();
     if (!cfg || !uploadQueue.matching(cfg).some((row) => !row.hold)) return;
     const child = spawn(process.execPath, [process.argv[1], "_uploader", "--data", dataDir, ...(offline ? ["--offline"] : [])],
-      { detached: true, stdio: "ignore" });
+      { detached: true, windowsHide: true, stdio: "ignore" });
     await once(child, "spawn");
     child.unref();
   }

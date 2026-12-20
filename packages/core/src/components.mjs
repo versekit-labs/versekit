@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { constants, accessSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { readEnv } from "./env.mjs";
@@ -37,11 +37,18 @@ function isExecutable(path) {
   }
 }
 
+function nativeBinary(path) {
+  const win = process.platform === "win32";
+  const extension = extname(path).toLowerCase();
+  const candidates = win && !extension ? [`${path}.exe`, `${path}.com`] : [path];
+  return candidates.find((file) => isExecutable(file)) ?? null;
+}
+
 function fromPath(name) {
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
-    const path = resolve(dir, name);
-    if (isExecutable(path)) return path;
+    const path = nativeBinary(resolve(dir, name));
+    if (path) return path;
   }
   return null;
 }
@@ -50,11 +57,11 @@ function fromPath(name) {
 export function componentBinary(name) {
   const configured = readEnv(componentOf(name).env);
   if (configured) {
-    if (isExecutable(configured)) return resolve(configured);
-    return configured.includes("/") ? null : fromPath(configured);
+    const explicit = nativeBinary(resolve(configured));
+    if (explicit) return explicit;
+    return basename(configured) === configured ? fromPath(configured) : null;
   }
-  const own = join(binDir(), name);
-  return isExecutable(own) ? own : fromPath(name);
+  return nativeBinary(join(binDir(), name)) ?? fromPath(name);
 }
 
 function approvedUrl(raw, local = false) {
@@ -99,7 +106,7 @@ async function versionOf(binary) {
   try {
     const installed = installedVersions.get(binary);
     if (installed && installed.identity === binaryIdentity(binary)) return installed.version;
-    const { stdout, stderr } = await exec(binary, ["--version"], { timeout: 5000, maxBuffer: 8192 });
+    const { stdout, stderr } = await exec(binary, ["--version"], { windowsHide: true, timeout: 5000, maxBuffer: 8192 });
     return (stdout + stderr).match(/\bv?\d+\.\d+\.\d+\b/)?.[0] ?? null;
   } catch {
     return null;

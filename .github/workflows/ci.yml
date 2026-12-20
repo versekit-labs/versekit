@@ -63,6 +63,18 @@ jobs:
       - name: npm test（Node 26）
         run: npm test
 
+  test-windows:
+    name: test / npm test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: npm test（Windows，含离线启动和 Chrome）
+        run: npm test
+
   parity:
     name: parity / 命令表 = 路由 = 卡片 = CLI
     runs-on: ubuntu-latest

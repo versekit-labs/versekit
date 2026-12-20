@@ -11,7 +11,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { spawnSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { request } from "node:http";
 import { paths, emit } from "../../core/src/index.mjs";
@@ -28,7 +28,7 @@ const CLI = fileURLToPath(new URL("./vk.mjs", import.meta.url));
 const APP_ROOT = dirname(dirname(dirname(dirname(CLI))));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...opts });
+const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts });
 
 export const labelOf = (env = process.env) => readEnv("HIFABU_SERVICE_LABEL", env) || DEFAULT_LABEL;
 
@@ -115,8 +115,11 @@ const xml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 export function serviceEnvVars(env = process.env) {
   const layout = installLayout(env);
   const nodeDir = dirname(process.execPath);
-  const pathParts = [layout.bin, nodeDir, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-  const vars = { PATH: [...new Set(pathParts)].join(":"), HOME: homedir() };
+  const systemPath = process.platform === "win32"
+    ? (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean)
+    : ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+  const pathParts = [layout.bin, nodeDir, ...systemPath];
+  const vars = { PATH: [...new Set(pathParts)].join(delimiter), HOME: homedir() };
   for (const name of ["HIFABU_HOME", "HIFABU_PREFIX"]) {
     const value = readEnv(name, env);
     if (value) vars[name] = value;
@@ -272,6 +275,7 @@ function detachStart({ port, offline }) {
   const fd = openSync(paths().log, "a", 0o600);
   const child = spawn(process.execPath, serveArgs({ port, offline }), {
     detached: true,
+    windowsHide: true,
     stdio: ["ignore", fd, fd],
     env: { ...process.env, ...serviceEnvVars() },
   });
@@ -593,7 +597,7 @@ function takeLock() {
 
 function runInstall(script, env, log) {
   return new Promise((resolve) => {
-    const child = spawn("bash", [script], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("bash", [script], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
@@ -726,7 +730,7 @@ export async function applyUpdate({ log = () => {}, env = process.env } = {}) {
     }
 
     rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
-    const now = updates.buildInfo({ root: `${layout.app}/` });
+    const now = updates.buildInfo({ root: layout.app + sep });
     updates.patchState({
       last_update: { at: Date.now(), from: current.commit, from_version: updates.displayVersion(current), to: now.commit ?? check.latest, version: now.version, display: updates.displayVersion(now), commits: check.commits, notes: check.notes },
       last_failure: null,
@@ -756,7 +760,7 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
   let child;
   const viaSystemd = readMeta()?.manager === "systemd" && run("systemd-run", ["--version"]).status === 0;
   try {
-    const options = { detached: true, stdio: ["ignore", fd, fd], env: childEnv };
+    const options = { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: childEnv };
     if (viaSystemd) {
       child = spawn("systemd-run", ["--user", "--collect", ...(requestId ? ["--wait"] : []), `--unit=versekit-update-${Date.now()}`, ...args], options);
     } else {

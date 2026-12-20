@@ -2,7 +2,7 @@
 // 真实浏览器行为（点击、上传、shadow DOM）由人工环境里的契约测试兜底。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, statSync } from "node:fs";
+import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 
@@ -85,7 +85,7 @@ test("evidencePath 形状：state/evidence/<accountId>/<tag>-<ts>.png", () => {
   assert.equal(join(p, ".."), join(STATE, "evidence", "acc_a"));
   assert.match(p, /publish-fail-\d+\.png$/);
   // 目录 0700：截图里可能有登录态，别的用户可以读就是事故。
-  assert.equal(statSync(join(STATE, "evidence", "acc_a")).mode & 0o777, 0o700);
+  if (process.platform !== "win32") assert.equal(statSync(join(STATE, "evidence", "acc_a")).mode & 0o777, 0o700);
 });
 
 test("evidencePath 同一毫秒连续调用也不覆盖", () => {
@@ -128,4 +128,17 @@ test("closeAccount 同样校验 accountId", async () => {
 test("没有 Chrome 时 browserReady 给出人能照做的原因", () => {
   const message = driver.browserReady();
   assert.ok(message === null || typeof message === "string");
+});
+
+test("ACC-win-01: browserReady accepts an explicit Chrome path and reports a missing override", (t) => {
+  const previous = process.env.HIFABU_CHROME_BIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HIFABU_CHROME_BIN;
+    else process.env.HIFABU_CHROME_BIN = previous;
+  });
+  const configured = join(HOME, "Chrome fixture.exe");
+  process.env.HIFABU_CHROME_BIN = configured;
+  assert.match(driver.browserReady(), /HIFABU_CHROME_BIN/);
+  writeFileSync(configured, "");
+  assert.equal(driver.browserReady(), null);
 });

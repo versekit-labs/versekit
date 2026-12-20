@@ -103,7 +103,7 @@ test("ACC-browser-mem-02：接管孤儿，空白的空闲后被关；有用户�
   const start = (id, port, pages) => {
     const profile = d.accountProfile(id);
     mkdirSync(profile, { recursive: true });
-    const child = spawn(process.env.HIFABU_CHROME_BIN, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], {
+    const child = spawn(process.execPath, [process.env.HIFABU_CHROME_BIN, `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, FAKE_CHROME_PAGES: JSON.stringify(pages) },

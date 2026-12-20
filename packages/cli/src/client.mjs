@@ -10,7 +10,7 @@ import { openSync, closeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { paths, isInitialised } from "../../core/src/index.mjs";
 import { findCommand } from "../../core/src/commands.mjs";
-import { DAEMON_START_TIMEOUT_MS, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
+import { DAEMON_START_TIMEOUT_MS, daemonSocketAddress, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
 import { ROUTES } from "../../core/src/routes.mjs";
 
 const CLI = fileURLToPath(new URL("./vk.mjs", import.meta.url));
@@ -86,7 +86,7 @@ export async function call(commandName, args = {}, { timeout } = {}) {
   } else {
     body = rest;
   }
-  return rawCall({ path: target, method: route.method, body, socketPath: paths().socket, timeout });
+  return rawCall({ path: target, method: route.method, body, socketPath: daemonSocketAddress(), timeout });
 }
 
 /**
@@ -114,7 +114,7 @@ export async function ensureDaemon({ timeoutMs = DAEMON_START_TIMEOUT_MS, port =
             const args = [CLI, "serve", ...(port != null ? ["--port", String(port)] : []), ...(lan ? ["--lan"] : [])];
             const fd = openSync(paths().log, "a", 0o600);
             try {
-              const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", fd, fd], env: process.env });
+              const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: process.env });
               child.once("error", (err) => { spawnError = err; });
               if (child.pid) reserveDaemonStart(socketPath, child.pid);
               child.unref();
