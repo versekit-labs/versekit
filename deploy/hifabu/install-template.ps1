@@ -8,6 +8,7 @@
     $remedy = '请在 Windows x64 的 PowerShell 5.1 中重试，并确认安装目录可写'
     $stage = $null
     $lock = $null
+    $lockAcquired = $false
     $oldService = $null
     $oldBuild = $null
     $oldStopped = $false
@@ -183,7 +184,13 @@
         $buildFile = Join-Path $app '.versekit-build.json'
         $stageName = [Guid]::NewGuid().ToString('N')
         $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $prefix))
-        $lock = [IO.FileStream]::new("$prefix.install.lock", 'OpenOrCreate', 'ReadWrite', 'None', 4096, 'DeleteOnClose')
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { $lockName = [BitConverter]::ToString($hasher.ComputeHash($utf8.GetBytes($prefix.ToUpperInvariant()))) }
+        finally { $hasher.Dispose() }
+        $lock = [Threading.Mutex]::new($false, "Local\HifabuInstall-$lockName")
+        try { $lockAcquired = $lock.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $lockAcquired = $true }
+        if (!$lockAcquired) { throw "另一个安装器正在使用 $prefix，请等它结束" }
         $stage = "$prefix.install-$stageName"
         $null = New-Item -ItemType Directory -Path $stage
         $cliErrors = Join-Path $stage 'cli-stderr.txt'
@@ -403,6 +410,7 @@ import(pathToFileURL(process.argv[2])).then(({emit}) => {
             try { Remove-Item -LiteralPath $stage -Recurse -Force }
             catch { Write-Warning "请手动清理安装暂存目录 $stage：$($_.Exception.Message)" }
         }
+        if ($lockAcquired) { $lock.ReleaseMutex() }
         if ($lock) { $lock.Dispose() }
         [Console]::OutputEncoding = $oldEncoding
         [Net.ServicePointManager]::SecurityProtocol = $oldTls
