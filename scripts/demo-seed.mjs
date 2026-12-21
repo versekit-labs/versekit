@@ -8,7 +8,7 @@
 //   · 已发布：三条，24 小时播放分别是平时的 4 倍（好）、1 倍（正常）、0.3 倍（差）
 //   · 出问题：一条 failed，带 error_code 与人话
 //   · 账号历史作品：几条不是从 Hifabu 发的；抖音暂停中，YouTube 登录过期
-//   · 近 30 天按天的快照和各账号粉丝总数（数据页的合计、大图、作品表）：12 天前整天缺采，几个账号停在几天前
+//   · 近 70 天按天的快照和各账号粉丝总数（数据页的合计、大图、作品表）：12 天前整天缺采，几个账号停在几天前
 // 账号全是假的，且 last_checked_at 都写成「刚刚」——哪怕有人误起了不带 --offline 的服务，
 // 调度器也不会马上给它们排体检。
 //
@@ -70,6 +70,22 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
       cuts: cuts.map(([cutTitle, file]) => ({ title: cutTitle, versions: [{ language: "zh", asset: asset(file) }] })),
     });
 
+  // 图表按本机日期列出横轴，采集分桶则用平台的日历。先确定日期，再把采集时刻限制在对应的桶里。
+  const today = new Date(now);
+  const year = today.getFullYear();
+  const month = today.getMonth();
+  const day = today.getDate();
+  const captureOnDay = (platform, daysAgo, hoursAgo) => {
+    const local = platform === "tiktok" || platform === "youtube";
+    const midnight = (date) => local
+      ? new Date(year, month, date).getTime()
+      : Date.UTC(year, month, date) - 8 * HOUR;
+    const start = midnight(day - daysAgo);
+    if (start > now) return null;
+    const end = midnight(day - daysAgo + 1);
+    return Math.min(Math.max(start, now - daysAgo * DAY - hoursAgo * HOUR), end - 1, now);
+  };
+
   // 1. 待确认：长片 + 短片，各发两个平台。
   const pending = addWork("演示·一期访谈", [["访谈长片", "long.mp4"], ["访谈短片", "short.mp4"]]);
   const created = [];
@@ -106,7 +122,8 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
   const poor = addWork("演示·冷清", [["冷清", "poor.mp4"]]);
   insertPublish({ workId: good.id, cut: good.work.cuts[0], accountId: accounts.tiktok, state: "published", publishedAt: now - 3 * DAY, play: 400 });
   insertPublish({ workId: normal.id, cut: normal.work.cuts[0], accountId: accounts.bilibili, state: "published", publishedAt: now - 3 * DAY, play: 100 });
-  insertPublish({ workId: poor.id, cut: poor.work.cuts[0], accountId: accounts.xiaohongshu, state: "published", publishedAt: now - 3 * DAY, play: 30 });
+  // 小红书的 24 小时快照也落在停更日内。
+  insertPublish({ workId: poor.id, cut: poor.work.cuts[0], accountId: accounts.xiaohongshu, state: "published", publishedAt: captureOnDay("xiaohongshu", 2, 0) - DAY, play: 30 });
 
   // 一期带多个成片、发到不同平台（#918 数据页「按期」合成一行）：竖屏发抖音系的 TikTok 和小红书，横屏发 B 站和 TikTok。
   const multi = addWork("演示·一期多成片", [["中文竖屏", "multi-v.mp4"], ["中文横屏", "multi-h.mp4"]]);
@@ -138,8 +155,8 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
     })), { capturedAt });
   listed("bilibili", now - HOUR, [["demo_post_b1", "演示·直接在 B 站发的开箱", 2, 1830], ["demo_post_b2", "演示·两个月前的问答", 58, 6420]]);
   listed("tiktok", now - HOUR, [["demo_post_t1", "演示·手机上随手发的花絮", 12, 912]]);
-  listed("douyin", now - DAY, [["demo_post_d1", "演示·抖音上的旧作品", 20, 2745]]);
-  listed("youtube", now - 3 * DAY, [["demo_post_y1", "演示·YouTube 上的旧作品", 35, 388]]);
+  listed("douyin", captureOnDay("douyin", 1, 0), [["demo_post_d1", "演示·抖音上的旧作品", 20, 2745]]);
+  listed("youtube", captureOnDay("youtube", 3, 0), [["demo_post_y1", "演示·YouTube 上的旧作品", 35, 388]]);
   pauseAccount(accounts.douyin, { until: now + 2 * DAY, reason: "平台要求验证，先停下自动操作", source: "demo" });
   db.prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(accounts.youtube);
 
@@ -147,7 +164,7 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
   //    走 recordListPage（和真实采集同一条写入路径），不直接写表。只补比发布晚 31 小时以上的快照，
   //    避开发布后 24 小时（含前后 6 小时）那一刻，所以上面的倍数（4 倍 / 1 倍 / 0.3 倍）不变。
   //    再补一批更早的作品（35–75 天前），让「前 28 天」那一段也有数。
-//    故意留缺口：12 天前整天没采；小红书停在 2 天前；抖音停在 1 天前；YouTube 登录过期，停在 3 天前。
+  //    故意留缺口：12 天前整天没采；小红书停在 2 天前；抖音停在 1 天前；YouTube 登录过期，停在 3 天前。
   const SERIES_DAYS = 70;
   const GAP_DAY = 12;
   const stoppedAfter = { tiktok: 0, bilibili: 0, xiaohongshu: 2, douyin: 1, youtube: 3 };
@@ -162,7 +179,8 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
     youtube: ["like", "comment"],
   };
   for (const platform of Object.keys(accounts)) {
-    listed(platform, now - stoppedAfter[platform] * DAY - 2 * HOUR, [[36, 620], [44, 410], [53, 880], [61, 350], [74, 540]].map(([daysAgo, play], i) =>
+    const capturedAt = captureOnDay(platform, stoppedAfter[platform], 2) ?? now - 2 * HOUR;
+    listed(platform, capturedAt, [[36, 620], [44, 410], [53, 880], [61, 350], [74, 540]].map(([daysAgo, play], i) =>
       [`demo_old_${platform}_${i}`, `演示·更早的作品 ${platform} ${i + 1}`, daysAgo, play]));
   }
   const hash = (text) => [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
@@ -191,9 +209,10 @@ function run({ core, createCoreHandlers, createPublish, recordSnapshot, recordLi
   };
   for (let k = SERIES_DAYS; k >= 0; k--) {
     if (k === GAP_DAY) continue;
-    const capturedAt = now - k * DAY - 5 * HOUR;
     for (const [platform, accountId] of Object.entries(accounts)) {
       if (k < stoppedAfter[platform]) continue;
+      const capturedAt = captureOnDay(platform, k, 5);
+      if (capturedAt == null) continue;
       const posts = stored.filter((r) => r.accountId === accountId && capturedAt >= r.publishedAt + 31 * HOUR).map((r) => ({
         externalId: r.externalId, title: r.title, url: r.url ?? `https://example.com/demo/${r.externalId}`, publishedAt: r.publishedAt, source: "api", status: "ok",
         metrics: metricsAt(r, platform, capturedAt),
