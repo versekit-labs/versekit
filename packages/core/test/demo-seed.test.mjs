@@ -101,8 +101,10 @@ test("#906：演示数据在不同钟点和时区都留出同一个日历日的�
           const date = new Date(now);
           return new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate() - days)).toISOString().slice(0, 10);
         };
-        await seedDemoAsync({ now });
         const db = core.open();
+        // 临时库只验证分桶结果，避免 15 次播种在 Windows CI 上逐笔同步写盘。
+        db.exec("PRAGMA synchronous = OFF");
+        await seedDemoAsync({ now });
         assert.equal(db.prepare("SELECT COUNT(DISTINCT account_id) n FROM account_follower_snapshot").get().n, 5);
 
         const plays = dailyStats({ days: 28, metric: "play", now });
