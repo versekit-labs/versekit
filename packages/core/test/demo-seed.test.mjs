@@ -77,23 +77,55 @@ test("#900：hifabu init → demo seed → init 成功，发布均有关联成�
   }
 });
 
-test("#906：演示数据带近 70 天按天的快照和粉丝总数，留着缺口，倍数不变", async () => {
-  process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-demo-daily-"));
-  await seedDemoAsync();
+test("#906：演示数据在不同钟点和时区都留出同一个日历日的缺口", async (t) => {
   const core = await import("../src/index.mjs");
   const { dailyStats } = await import("../src/store.mjs");
-  const db = core.open();
-  assert.ok(db.prepare("SELECT COUNT(DISTINCT account_id) n FROM account_follower_snapshot").get().n >= 5, "每个演示账号都有粉丝总数");
-  const plays = dailyStats({ days: 28, metric: "play", now: Date.now() });
-  assert.ok(plays.current.total > 0 && plays.previous.total > 0, "这一段和上一段都有数");
-  assert.ok(plays.current.points.some((p) => p.value == null), "有一天整天没采到，是空的不是 0");
-  assert.ok(plays.current.points.filter((p) => p.value != null).length >= 20);
-  const fans = dailyStats({ days: 28, metric: "fans_delta", now: Date.now() });
-  assert.ok(fans.current.total > 0);
-  const youtube = plays.accounts.find((a) => a.platform === "youtube");
-  assert.equal(youtube.state, "expired");
-  assert.ok(youtube.lastDay < plays.current.points.at(-1).day, "登录过期的账号数据停在几天前");
-  const stats = core.open().prepare("SELECT COUNT(*) n FROM post_snapshot WHERE post_id IN (SELECT id FROM post WHERE publish_id IN ('demo_pub_19','demo_pub_20','demo_pub_21'))").get().n;
-  assert.ok(stats > 3, "好、平、差三条也有后续快照");
-  core.close();
+  for (const tz of ["UTC", "Asia/Shanghai", "America/Los_Angeles"]) {
+    for (const time of ["00:30", "03:00", "11:00", "19:00", "23:30"]) {
+      await t.test(`${tz} / ${time} UTC`, async (t) => {
+        const home = mkdtempSync(join(tmpdir(), "vk-demo-daily-"));
+        const { TZ, HIFABU_HOME } = process.env;
+        process.env.TZ = tz;
+        process.env.HIFABU_HOME = home;
+        t.after(() => {
+          core.close();
+          if (TZ === undefined) delete process.env.TZ;
+          else process.env.TZ = TZ;
+          if (HIFABU_HOME === undefined) delete process.env.HIFABU_HOME;
+          else process.env.HIFABU_HOME = HIFABU_HOME;
+          rmSync(home, { recursive: true, force: true });
+        });
+
+        const now = Date.parse(`2026-12-20T${time}:00Z`);
+        const dayAgo = (days) => {
+          const date = new Date(now);
+          return new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate() - days)).toISOString().slice(0, 10);
+        };
+        const db = core.open();
+        // 临时库只验证分桶结果，避免 15 次播种在 Windows CI 上逐笔同步写盘。
+        db.exec("PRAGMA synchronous = OFF");
+        await seedDemoAsync({ now });
+        assert.equal(db.prepare("SELECT COUNT(DISTINCT account_id) n FROM account_follower_snapshot").get().n, 5);
+
+        const plays = dailyStats({ days: 28, metric: "play", now });
+        const fans = dailyStats({ days: 28, metric: "fans_delta", now });
+        for (const { current, previous } of [plays, fans]) {
+          assert.ok(current.total > 0 && previous.total > 0, "这一段和上一段都有数");
+          assert.deepEqual(current.points.filter(({ value }) => value === null).map(({ day }) => day), [dayAgo(12)]);
+        }
+        const youtube = plays.accounts.find(({ platform }) => platform === "youtube");
+        assert.equal(youtube.state, "expired");
+        for (const [platform, daysAgo] of [["douyin", 1], ["xiaohongshu", 2], ["youtube", 3]]) {
+          assert.equal(plays.accounts.find((account) => account.platform === platform).lastDay, dayAgo(daysAgo), `${platform} 停在 ${daysAgo} 天前`);
+        }
+        const stopped = dailyStats({ accountId: youtube.accountId, days: 28, metric: "play", now });
+        assert.ok(stopped.current.points.slice(-3).every(({ value }) => value === null), "停更后没有数据点");
+        const stats = db.prepare(`
+          SELECT COUNT(*) n FROM post_snapshot
+           WHERE post_id IN (SELECT id FROM post WHERE publish_id IN ('demo_pub_19','demo_pub_20','demo_pub_21'))
+        `).get().n;
+        assert.ok(stats > 3, "好、平、差三条也有后续快照");
+      });
+    }
+  }
 });
