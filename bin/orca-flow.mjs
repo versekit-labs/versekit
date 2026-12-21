@@ -751,6 +751,7 @@ function fenceOrphan(receipt, label) {
 }
 
 function startWorker(ctx, { taskId, placement, channel, label, dryRun, retryOf }) {
+  if (!Object.hasOwn(WORKER_AGENTS, channel.agent)) throw new Error(`不支持派工通道 ${channel.agent}`);
   const target = [];
   if (placement.terminal) target.push("--terminal", placement.terminal);
   else if (channel.agent === "opencode") target.push("--agent", "opencode");
@@ -960,7 +961,7 @@ function quotaSignal(w, task, tail, now) {
 
 function rerouteQuotaWorkers(state, ctx, {
   dryRun = false, now = Date.now(), stateDir = process.env.STATE_DIR ?? STATE_DIR,
-  agents = ["codex", "antigravity", "opencode"], io = {}, report,
+  agents = ["codex", "antigravity", "opencode"], io = {}, report, startup,
 } = {}) {
   const f = {
     read: readWorkerTail,
@@ -994,7 +995,7 @@ function rerouteQuotaWorkers(state, ctx, {
     if (!meta) continue;
     const signal = quotaSignal(w, task, f.read(w.dispatchId), now);
     if (!signal) continue;
-    const { file, cooldown, reason, source = STARTUP_CHANNEL[agent] } = signal;
+    const { file, cooldown, reason, source = WORKER_AGENTS[agent] } = signal;
     try {
       const keep = cooldowns.get(file) ?? quotaCooldown(stateDir, file, now);
       if (!keep || keep.until < cooldown.until) {
@@ -1018,8 +1019,8 @@ function rerouteQuotaWorkers(state, ctx, {
     const detail = `${source} ${reason}，到 ${cooldown.text} 为止`;
     if (dryRun) {
       const candidates = agent === "opencode"
-        ? kind === "accept" ? "Neon → Codex → Sonnet" : "备用 DeepSeek → Codex → Neon → Sonnet"
-        : agent === "codex" ? "Neon → Sonnet" : "Codex → Sonnet";
+        ? kind === "accept" ? "Neon → Codex" : "备用 DeepSeek → Codex → Neon"
+        : agent === "codex" ? "Neon → DeepSeek" : "Codex → DeepSeek";
       log(`  [dry-run] ${detail} → #${issue} 将尝试改派 ${candidates}`);
       continue;
     }
@@ -1035,78 +1036,77 @@ function rerouteQuotaWorkers(state, ctx, {
       const previous = kind === "accept" ? latestBuildProvider(state, issue) : undefined;
       const channel = f.choose(role, labels, round, {
         stateDir, replacingAgent: agent, previousAgent: previous?.id, previousModel: previous?.model, exhaustedFile: file,
+        avoidAgents: startup?.avoid,
       });
-      const target = channel.agent === "opencode" ? "DeepSeek" : STARTUP_CHANNEL[channel.agent];
-      log(`  ⚠ ${detail} → #${issue} 改派 ${target}（${channel.channel}/${channel.model}），原 worktree 接着做`);
+      const target = WORKER_AGENTS[channel.agent];
+      log(`  ⚠ ${detail} → #${issue} 改派 ${target}（${channel.channel}/${channel.model}），原 worktree 接着做（${channel.reason}）`);
       // 验收的原任务书与标题保留 head 和去重键。改派说明随任务显示名及日志记录。
-      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（${source}）因${reason}被停掉，本次改派 ${target}。本 worktree 里已有它的提交与未提交改动：先 git status / git log 看进度，接着做，不要重做、不要丢弃。`;
+      const spec = kind === "accept" ? task.spec : `${task.spec}\n\n【改派说明】上一个 worker（${source}）因${reason}被停掉，本次改派 ${target}（首选，以实际启动通道为准）。本 worktree 里已有它的提交与未提交改动：先 git status / git log 看进度，接着做，不要重做、不要丢弃。`;
       const title = agent === "codex" && kind !== "accept"
         ? taskTitle(kind, issue, `${kind === "rework" ? `r${round}-` : ""}${target.toLowerCase()}`)
         : task.task_title;
       const display = buildDisplay(`#${issue} ${KINDS[kind]}（改派 ${target}）`, channel);
       const taskId = f.createTask(ctx, { title, display, spec, deps: task.deps, dryRun });
-      const started = f.start(ctx, { taskId, placement: { worktreeId }, channel, label: `改派 #${issue}`, dryRun });
-      if (kind !== "accept") f.link(started.worktreeId, { issue, status: "in-progress", comment: `${source} ${reason}，改派 ${target}` }, dryRun);
+      const options = { taskId, placement: { worktreeId }, channel, label: `改派 #${issue}`, dryRun };
+      const route = { role, labels, round, previousAgent: previous?.id, previousModel: previous?.model, exhaustedFile: file, stateDir };
+      const started = startup ? startup.start(issue, options, route) : f.start(ctx, options);
+      if (!started) continue;
+      if (kind !== "accept") f.link(started.worktreeId, { issue, status: "in-progress", comment: `${source} ${reason}，改派 ${WORKER_AGENTS[started.channel?.agent] ?? target}` }, dryRun);
       if (kind === "rework") replaceReworkDispatch(issue, w.dispatchId, started.dispatchId);
       replacements.push({ issue, kind, dispatchId: started.dispatchId, from: w.dispatchId });
     } catch (err) {
-      failed(issue, `${source} ${reason}后的改派失败`, err);
+      if (err instanceof NoWorkerChannel && startup) {
+        startup.unavailable(issue, kind, err, detail);
+      } else {
+        failed(issue, `${source} ${reason}后的改派失败`, err);
+      }
     }
   }
   return { stopped, stoppedAccepts, replacements };
 }
 
-/** 选通道：沿用 bin/worker-channel.sh 的规则，验收优先 DeepSeek。 */
-export function chooseChannel(role, labels = [], round = "", {
-  dryRun = false, previousAgent, previousModel, replacingAgent, exhaustedFile,
-  stateDir = process.env.STATE_DIR ?? STATE_DIR,
-} = {}) {
-  const env = { ...process.env, STATE_DIR: stateDir };
-  if (quotaCooldown(stateDir, QWEN_EXHAUSTED, Date.now())) env.QWEN_TOKEN_PLAN_CN_API_KEY = "";
-  const replacingDeepSeek = replacingAgent === "opencode";
-  const replacingBuild = replacingDeepSeek && role !== "acceptance";
-  const selector = join(ROOT, "bin/worker-channel.sh");
-  if (replacingBuild) {
-    // 先按现有 DeepSeek 选路试备用通道，明确停用本次报错的通道。
-    const exhaustedKey = exhaustedFile === QWEN_EXHAUSTED ? "QWEN_TOKEN_PLAN_CN_API_KEY" : "ARKCLI_CODING_PLAN_API_KEY";
-    const alternate = run(selector, ["--role", "engineer"], {
-      env: { ...env, IMPL_CHANNEL: "dsh", IMPL_MODEL: "", [exhaustedKey]: "" },
-    });
-    if (alternate.code === 0) {
-      try {
-        return selectedChannel(alternate.stdout, dryRun);
-      } catch (err) {
-        log(`  · DeepSeek 备用通道不可用（${err.message}）`);
-      }
-    }
-    env.IMPL_CHANNEL = env.IMPL_MODEL = "";
+class NoWorkerChannel extends Error {
+  constructor(detail) {
+    super(`没有可用的非 Claude 通道${detail ? `（${detail}）` : ""}`);
   }
-  if (replacingDeepSeek) env.ARKCLI_CODING_PLAN_API_KEY = env.QWEN_TOKEN_PLAN_CN_API_KEY = "";
-
-  const args = ["--role", replacingBuild ? "engineer" : role];
-  if (!replacingBuild && labels.length) args.push("--labels", labels.join(","));
-  if (!replacingBuild && round !== "") args.push("--round", String(round));
-  if (previousAgent) args.push("--previous-agent", previousAgent);
-  if (previousModel) args.push("--previous-model", previousModel);
-  if (replacingAgent && !replacingDeepSeek) args.push("--replacing-agent", replacingAgent);
-  // 冷却文件与 orca-flow 写的是同一个目录（别的项目各用自己的 <项目>-state）。
-  const r = run(selector, args, { env });
-  if (r.code !== 0) throw new Error(`没有可用通道（${role}）：${r.stderr.trim().slice(0, 300)}`);
-  return selectedChannel(r.stdout, dryRun);
 }
 
-function selectedChannel(stdout, dryRun) {
-  const [ch, model, reason] = stdout.trim().split("|");
-  if (ch === "claude") return { agent: "claude", model, reason, channel: ch };
-  if (ch === "codex") return { agent: "codex", model, reason, channel: ch };
-  if (ch === "antigravity") return { agent: "antigravity", model, reason, channel: ch };
-  if (ch === "volc" || ch === "qwen") {
-    if (dryRun) return { agent: "opencode", model, reason, channel: ch }; // 空跑不改 opencode 配置
-    const set = run(join(ROOT, "bin/opencode-model.sh"), [ch, model]);
-    if (set.code !== 0) throw new Error(`无法把 opencode 切到 ${ch}/${model}：${set.stderr.trim().slice(0, 300)}`);
-    return { agent: "opencode", model, reason, channel: ch };
+/** 选通道：沿用 bin/worker-channel.sh 的规则，验收优先 DeepSeek。 */
+export function chooseChannel(role, labels = [], round = "", {
+  dryRun = false, previousAgent, previousModel, replacingAgent, exhaustedFile, startupRetry = false,
+  avoidAgents = [], stateDir = process.env.STATE_DIR ?? STATE_DIR,
+} = {}) {
+  const env = { ...process.env, STATE_DIR: stateDir };
+  const providerKeys = { volc: "ARKCLI_CODING_PLAN_API_KEY", qwen: "QWEN_TOKEN_PLAN_CN_API_KEY" };
+  if (quotaCooldown(stateDir, QWEN_EXHAUSTED, Date.now()) || exhaustedFile === QWEN_EXHAUSTED) env[providerKeys.qwen] = "";
+  if (exhaustedFile === VOLC_EXHAUSTED) env[providerKeys.volc] = "";
+
+  const args = ["--role", role];
+  if (labels.length) args.push("--labels", labels.join(","));
+  if (round !== "") args.push("--round", String(round));
+  if (previousAgent) args.push("--previous-agent", previousAgent);
+  if (previousModel) args.push("--previous-model", previousModel);
+  if (replacingAgent) args.push("--replacing-agent", replacingAgent);
+  if (startupRetry) args.push("--startup-retry");
+  const skipped = new Set(avoidAgents);
+  const failures = [];
+  while (true) {
+    const r = run(join(ROOT, "bin/worker-channel.sh"), [...args, "--avoid-agents", [...skipped].join(",")], { env });
+    if (r.code !== 0) {
+      const reason = r.stderr.trim().split("\n").at(-1)?.replace(/^worker-channel: 没有可用的非 Claude 通道（(.*)），本轮不派工$/, "$1");
+      throw new NoWorkerChannel([...failures, reason].filter(Boolean).join("；"));
+    }
+    const [channel, model, reason] = r.stdout.trim().split("|");
+    if (channel === "codex" || channel === "antigravity") return { agent: channel, model, reason, channel };
+    if (!Object.hasOwn(providerKeys, channel) || env[providerKeys[channel]] === "") throw new Error(`未知或不可用通道 ${channel}`);
+    if (dryRun) return { agent: "opencode", model, reason, channel }; // 空跑不改 opencode 配置
+    const set = run(join(ROOT, "bin/opencode-model.sh"), [channel, model], { env });
+    if (set.code === 0) return { agent: "opencode", model, reason, channel };
+    failures.push(`opencode ${channel} 配置失败：${set.stderr.trim().slice(0, 160)}`);
+    log(`  · ${failures.at(-1)}`);
+    env[providerKeys[channel]] = "";
+    if (Object.values(providerKeys).every((key) => env[key] === "")) skipped.add("opencode");
   }
-  throw new Error(`未知通道 ${ch}`);
 }
 
 function createTask(ctx, { title, display, spec, deps, dryRun }) {
@@ -1160,8 +1160,7 @@ function settleTerminal({ op, dispatchId, issue, kind }, dryRun) {
   }
 }
 
-const SONNET = { agent: "claude", model: "sonnet", channel: "claude" };
-const STARTUP_CHANNEL = { codex: "Codex", antigravity: "Neon", claude: "Sonnet" };
+const WORKER_AGENTS = { codex: "Codex", antigravity: "Neon", opencode: "DeepSeek" };
 
 function isStartupFailure(w) {
   return w?.dispatchStatus === "failed" && w.projection?.stage?.detail === "agent_readiness";
@@ -1172,7 +1171,7 @@ function inspectStartupFailure(w, channel) {
   if (dispatch.status !== "failed" || worker.stage !== "agent_readiness") return null;
   const launch = worker.startOptions?.launch?.effective ?? worker.startOptions?.launch?.requested ?? channel ?? projection?.provider;
   const agent = launch?.agent ?? worker.startOptions?.agent ?? launch?.id;
-  if (!Object.hasOwn(STARTUP_CHANNEL, agent) || (agent === "claude" && launch?.model !== "sonnet")) return null;
+  if (!Object.hasOwn(WORKER_AGENTS, agent) && agent !== "claude") return null;
   return { agent, reason: dispatch.lastFailure ?? worker.lastError ?? "agent_readiness", worktreeId: worker.worktreeId ?? w.resource?.worktreeId };
 }
 
@@ -1226,31 +1225,40 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
       }
     })) {
       avoid.add(failure.agent);
-      log(`  · #${issue} 的 ${STARTUP_CHANNEL[failure.agent]} 已启动失败两次，本轮新单停用该通道`);
+      log(`  · #${issue} 的 ${WORKER_AGENTS[failure.agent] ?? failure.agent} 已启动失败两次，本轮新单停用该通道`);
     }
   }
 
-  function recover(n, w, failure) {
-    const detail = `#${n} ${STARTUP_CHANNEL[failure.agent]} 启动失败（${failure.reason}）`;
-    if (failure.agent === "claude") {
-      coordinatorNotice(report, n, `${detail}→ ${dryRun ? "将退回" : "退回"} s:ready`);
-      requeue.set(n, "ready");
-      return null;
-    }
+  function unavailable(issue, kind, err, detail) {
+    const originalState = kind === "rework" ? "changes" : "ready";
+    if (kind !== "accept") requeue.set(issue, originalState);
+    coordinatorNotice(report, issue, `${err.message}，#${issue}${detail ? `：${detail}` : ""}${kind === "accept" ? "，保留 s:review" : `，退回 s:${originalState}`}`);
+  }
+
+  function recover(n, w, failure, route, attempted) {
+    const detail = `${WORKER_AGENTS[failure.agent] ?? failure.agent} 启动失败（${failure.reason}）`;
     if (!failure.worktreeId) {
-      coordinatorNotice(report, n, `${detail}，找不到原 worktree，无法改派 Sonnet`);
+      unavailable(n, route.kind, new Error("找不到原 worktree，无法改派"), detail);
       return null;
     }
-    log(`  ${dryRun ? "[dry-run] " : ""}${detail}→ 改派 Sonnet`);
+    attempted.add(failure.agent);
     try {
+      const channel = routeNew(route, {
+        replacingAgent: Object.hasOwn(WORKER_AGENTS, failure.agent) ? failure.agent : undefined,
+        avoidAgents: [...attempted], startupRetry: true,
+      });
+      log(`  ${dryRun ? "[dry-run] " : ""}#${n} ${detail}→ 改派 ${WORKER_AGENTS[channel.agent]}（${channel.reason}）`);
       const started = start(n, {
         taskId: w.taskId, retryOf: w.dispatchId, placement: { worktreeId: failure.worktreeId },
-        channel: SONNET, label: `改派 #${n}`, dryRun,
-      });
-      return started && { ...started, rerouted: true };
+        channel, label: `改派 #${n}`, dryRun,
+      }, route, attempted);
+      return started && { ...started, rerouted: true, channel: started.channel ?? channel };
     } catch (err) {
-      report.errors.push(err.message);
-      coordinatorNotice(report, n, `${detail} → 改派 Sonnet 未成功（${err.message.slice(0, 300)}）`);
+      if (err instanceof NoWorkerChannel) unavailable(n, route.kind, err, detail);
+      else {
+        report.errors.push(err.message);
+        unavailable(n, route.kind, new Error(`改派未成功（${err.message.slice(0, 300)}）`), detail);
+      }
       return null;
     }
   }
@@ -1275,11 +1283,21 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
         const failure = inspectStartupFailure(w);
         if (!failure) continue;
         record(meta.issue, w, failure);
-        const started = recover(meta.issue, w, failure);
+        const role = meta.kind === "rework" ? "rework" : "engineer";
+        const round = meta.kind === "rework" ? /^r(\d+)/.exec(meta.extra)?.[1] ?? "1" : "";
+        const labels = (state.board.rows ?? []).find((i) => i.number === meta.issue)?.labels ?? [];
+        const build = meta.kind === "rework" ? latestBuildProvider(state, meta.issue) : undefined;
+        const attempted = new Set();
+        for (const row of previous.get(meta.issue) ?? []) {
+          if (row.taskId !== w.taskId || row.dispatchId === w.dispatchId) continue;
+          const earlier = inspectStartupFailure(row);
+          if (earlier) attempted.add(earlier.agent);
+        }
+        const started = recover(meta.issue, w, failure, { kind: meta.kind, role, round, labels, previousAgent: build?.id }, attempted);
         if (!started) continue;
         report.dispatched.push({ issue: meta.issue, kind: meta.kind, dispatchId: started.dispatchId, rerouted: true });
         startedAny = true;
-        linkWorktree(started.worktreeId, { issue: meta.issue, status: "in-progress", comment: "启动失败，改派 Sonnet" }, dryRun);
+        linkWorktree(started.worktreeId, { issue: meta.issue, status: "in-progress", comment: `启动失败，改派 ${WORKER_AGENTS[started.channel.agent]}` }, dryRun);
         if (!dryRun && meta.kind === "rework") replaceReworkDispatch(meta.issue, w.dispatchId, started.dispatchId);
       } catch (err) {
         report.errors.push(err.message);
@@ -1289,32 +1307,29 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
     return startedAny;
   }
 
-  function start(issue, options) {
+  function start(issue, options, route, attempted = new Set()) {
+    route = { kind: route.role === "acceptance" ? "accept" : route.role === "rework" ? "rework" : "impl", ...route };
     try {
       return startWorker(ctx, options);
     } catch (err) {
       const w = listWorkers(ctx.runId).find((row) => row.taskId === options.taskId);
       if (!isStartupFailure(w) || w.dispatchId === options.retryOf) throw err;
       const failure = inspectStartupFailure(w, options.channel);
-      if (!failure || (options.retryOf && failure.agent !== "claude")) throw err;
+      if (!failure || attempted.has(failure.agent)) throw err;
       if (settle && isReclaimable(w)) settleTerminal({ op: "release", dispatchId: w.dispatchId, issue }, dryRun);
       record(issue, w, failure);
-      return recover(issue, w, failure);
+      return recover(issue, w, failure, route, attempted);
     }
   }
 
-  function routeNew(issue, channel, originalState) {
-    if (!avoid.has(channel.agent) || (channel.agent === "claude" && channel.model !== "sonnet")) return channel;
-    if (channel.agent !== "claude" && !avoid.has("claude")) {
-      log(`  · #${issue} 本轮停用 ${STARTUP_CHANNEL[channel.agent]} → 改派 Sonnet`);
-      return SONNET;
-    }
-    log(`  · #${issue} 本轮停用 ${STARTUP_CHANNEL[channel.agent]}，退回 s:${originalState}`);
-    requeue.set(issue, originalState);
-    return null;
+  function routeNew({ role, labels, round, ...route }, options = {}) {
+    return chooseChannel(role, labels, round, {
+      dryRun, ...route, ...options,
+      avoidAgents: [...avoid, ...(options.avoidAgents ?? [])],
+    });
   }
 
-  return { recoverExisting, start, routeNew, requeue };
+  return { recoverExisting, start, routeNew, requeue, unavailable, avoid };
 }
 
 function reportOrphanedIssues(state, report, startup) {
@@ -1399,7 +1414,7 @@ export async function tick({ dryRun = false } = {}) {
   if (startup.recoverExisting(state) && !dryRun) state = snapshot(ctx);
   reworkCheck(state, dryRun, startup.requeue);
   // 额度用尽的 worker 同一轮在原 worktree 改派，占用原来的名额（ACC-harness-route-08）。
-  const { stopped, stoppedAccepts, replacements } = rerouteQuotaWorkers(state, ctx, { dryRun, report });
+  const { stopped, stoppedAccepts, replacements } = rerouteQuotaWorkers(state, ctx, { dryRun, report, startup });
   report.dispatched.push(...replacements.map(({ issue, kind, dispatchId }) => ({ issue, kind, dispatchId, rerouted: true })));
   if (stopped) state = snapshot(ctx);
   reportOrphanedIssues(state, report, startup);
@@ -1456,9 +1471,9 @@ export async function tick({ dryRun = false } = {}) {
         const previousVerdict = latestVerdict(comments);
         const round = Math.max(1 + effectiveFailCount(comments), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
         const previous = latestBuildProvider(state, q.number);
-        const channel = chooseChannel("acceptance", (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [], "", {
-          dryRun, previousAgent: previous?.id, previousModel: previous?.model,
-        });
+        const labels = (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [];
+        const route = { role: "acceptance", labels, previousAgent: previous?.id, previousModel: previous?.model };
+        const channel = startup.routeNew(route);
         log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}，${channel.reason}）`);
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
@@ -1469,13 +1484,17 @@ export async function tick({ dryRun = false } = {}) {
         const wt = worktreeFor(q.number, branch);
         // 没有 Orca 登记的本单 worktree 时另建 accept-N：用 issue-N 会和已检出的同名分支撞上。
         const placement = wt ? { worktreeId: wt.id } : { name: `accept-${q.number}` };
-        const started = startWorker(ctx, { taskId, placement, channel, label: `验收 #${q.number}`, dryRun });
+        const started = startup.start(q.number, { taskId, placement, channel, label: `验收 #${q.number}`, dryRun }, route);
+        if (!started) continue;
         linkWorktree(started.worktreeId, { issue: q.number, pr: q.pull, status: "in-review", comment: `验收中（head ${head7}）` }, dryRun);
-        report.dispatched.push({ issue: q.number, kind: "accept", dispatchId: started.dispatchId });
+        report.dispatched.push({ issue: q.number, kind: "accept", dispatchId: started.dispatchId, ...(started.rerouted && { rerouted: true }) });
         free = { ...free, freeAccept: free.freeAccept - 1 };
       } catch (err) {
-        report.errors.push(err.message);
-        log(`  ✗ 验收 #${q.number}：${err.message.slice(0, 400)}`);
+        if (err instanceof NoWorkerChannel) startup.unavailable(q.number, "accept", err);
+        else {
+          report.errors.push(err.message);
+          log(`  ✗ 验收 #${q.number}：${err.message.slice(0, 400)}`);
+        }
       }
     }
   }
@@ -1494,20 +1513,20 @@ export async function tick({ dryRun = false } = {}) {
       const retained = reusableTerminal(state, c.number);
       const previous = latestBuildProvider(state, c.number) ?? retained?.projection?.provider;
       const labels = (state.board.rows ?? []).find((i) => i.number === c.number)?.labels ?? [];
-      const selected = chooseChannel("rework", labels, c.round, { dryRun, previousAgent: previous?.id });
-      const channel = startup.routeNew(c.number, selected, "changes");
-      const taskId = channel && createTask(ctx, {
+      const route = { role: "rework", labels, round: c.round, previousAgent: previous?.id };
+      const channel = startup.routeNew(route);
+      const taskId = createTask(ctx, {
         title: taskTitle("rework", c.number, `r${c.round}`), display: buildDisplay(`#${c.number} 返工 r${c.round}`, channel), spec, dryRun,
       });
       const provider = retained?.projection?.provider;
-      const reuse = channel && provider?.id === channel.agent &&
+      const reuse = provider?.id === channel.agent &&
         (!provider.model || provider.model === channel.model) ? retained : null;
       const wt = worktreeFor(c.number, c.branch);
       let started;
       if (reuse) {
-        log(`  → 返工 #${c.number} round ${c.round}：复用原 agent 终端（${reuse.dispatchId}）`);
+        log(`  → 返工 #${c.number} round ${c.round}：复用原 agent 终端（${reuse.dispatchId}，${channel.reason}）`);
         try {
-          started = startup.start(c.number, { taskId, placement: reworkPlacement(reuse, wt, c.number), channel, label: `返工 #${c.number}`, dryRun });
+          started = startup.start(c.number, { taskId, placement: reworkPlacement(reuse, wt, c.number), channel, label: `返工 #${c.number}`, dryRun }, route);
         } catch (err) {
           // 复用不成（终端已不在本单目录、已退出等）：回收它，同一轮改派新 agent，不把单子来回迁移（ACC-harness-orca-13）。
           log(`  ⚠ 复用 #${c.number} 原终端失败（${err.message.slice(0, 200)}），回收它，改派新 agent`);
@@ -1520,9 +1539,9 @@ export async function tick({ dryRun = false } = {}) {
           }
         }
       }
-      if (started === undefined && channel) {
+      if (started === undefined) {
         log(`  → 返工 #${c.number} round ${c.round}：新 agent（${channel.channel}/${channel.model}，${channel.reason ?? "本轮备用"}）`);
-        started = startup.start(c.number, { taskId, placement: reworkPlacement(null, wt, c.number), channel, label: `返工 #${c.number}`, dryRun });
+        started = startup.start(c.number, { taskId, placement: reworkPlacement(null, wt, c.number), channel, label: `返工 #${c.number}`, dryRun }, route);
       }
       if (started) {
         linkWorktree(started.worktreeId, { issue: c.number, pr: c.pull, status: "in-progress", comment: `返工 round ${c.round}` }, dryRun);
@@ -1530,9 +1549,12 @@ export async function tick({ dryRun = false } = {}) {
         if (c.bodyHash && !dryRun) writeReworkRecord(c, started.dispatchId);
       }
     } catch (err) {
-      report.errors.push(err.message);
-      log(`  ✗ 返工 #${c.number}：${err.message.slice(0, 400)}，退回 s:changes`);
-      if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "changes", "--force"]);
+      if (err instanceof NoWorkerChannel) startup.unavailable(c.number, "rework", err);
+      else {
+        report.errors.push(err.message);
+        log(`  ✗ 返工 #${c.number}：${err.message.slice(0, 400)}，退回 s:changes`);
+        if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "changes", "--force"]);
+      }
     }
     free = { ...free, freeBuild: free.freeBuild - 1 };
     if (dryRun) break;
@@ -1546,23 +1568,24 @@ export async function tick({ dryRun = false } = {}) {
     if (!c) break;
     try {
       const labels = (state.board.rows ?? []).find((i) => i.number === c.number)?.labels ?? [];
-      const selected = chooseChannel("engineer", labels, "", { dryRun });
-      const channel = startup.routeNew(c.number, selected, "ready");
-      if (channel) {
-        const branch = `issue-${c.number}`;
-        log(`  → 实现 #${c.number} ${c.title}（${channel.channel}/${channel.model}，${channel.reason ?? "本轮备用"}，口径 ${(c.acc ?? c.ids ?? []).join(", ")}）`);
-        const taskId = createTask(ctx, { title: taskTitle("impl", c.number), display: buildDisplay(`#${c.number} 实现`, channel), spec: implSpec({ number: c.number, title: c.title, body: c.body ?? "", branch }), dryRun });
-        const wt = worktreeFor(c.number, branch);
-        const started = startup.start(c.number, { taskId, placement: wt ? { worktreeId: wt.id } : { name: branch }, channel, label: `实现 #${c.number}`, dryRun });
-        if (started) {
-          linkWorktree(started.worktreeId, { issue: c.number, status: "in-progress", comment: "实现中" }, dryRun);
-          report.dispatched.push({ issue: c.number, kind: "impl", dispatchId: started.dispatchId, ...(started.rerouted && { rerouted: true }) });
-        }
+      const route = { role: "engineer", labels };
+      const channel = startup.routeNew(route);
+      const branch = `issue-${c.number}`;
+      log(`  → 实现 #${c.number} ${c.title}（${channel.channel}/${channel.model}，${channel.reason ?? "本轮备用"}，口径 ${(c.acc ?? c.ids ?? []).join(", ")}）`);
+      const taskId = createTask(ctx, { title: taskTitle("impl", c.number), display: buildDisplay(`#${c.number} 实现`, channel), spec: implSpec({ number: c.number, title: c.title, body: c.body ?? "", branch }), dryRun });
+      const wt = worktreeFor(c.number, branch);
+      const started = startup.start(c.number, { taskId, placement: wt ? { worktreeId: wt.id } : { name: branch }, channel, label: `实现 #${c.number}`, dryRun }, route);
+      if (started) {
+        linkWorktree(started.worktreeId, { issue: c.number, status: "in-progress", comment: "实现中" }, dryRun);
+        report.dispatched.push({ issue: c.number, kind: "impl", dispatchId: started.dispatchId, ...(started.rerouted && { rerouted: true }) });
       }
     } catch (err) {
-      report.errors.push(err.message);
-      log(`  ✗ 实现 #${c.number}：${err.message.slice(0, 400)}，退回 s:ready`);
-      if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "ready", "--force"]);
+      if (err instanceof NoWorkerChannel) startup.unavailable(c.number, "impl", err);
+      else {
+        report.errors.push(err.message);
+        log(`  ✗ 实现 #${c.number}：${err.message.slice(0, 400)}，退回 s:ready`);
+        if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "ready", "--force"]);
+      }
     }
     free = { ...free, freeBuild: free.freeBuild - 1 };
     if (dryRun) break;
@@ -1570,7 +1593,7 @@ export async function tick({ dryRun = false } = {}) {
 
   if (!dryRun) for (const [issue, to] of startup.requeue) {
     try {
-      // doing → ready 是派工失败的正常迁移。仅通道本轮停用而未启动的返工退回 changes。
+      // doing → ready 是派工失败的正常迁移。未找到可用通道的返工退回 changes。
       agentctl(["set", "--issue", String(issue), "--to", to, ...(to === "changes" ? ["--force"] : [])]);
     } catch (err) {
       report.errors.push(err.message);

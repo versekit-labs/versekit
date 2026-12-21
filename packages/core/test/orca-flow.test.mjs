@@ -267,7 +267,7 @@ test("返工放置：复用原终端时带上本单 worktree（否则 Orca 按 R
 test("返工：复用原终端失败就回收它、同一轮改派新 agent，不退回 s:changes", () => {
   const src = readFileSync(new URL("../../../bin/orca-flow.mjs", import.meta.url), "utf8");
   const block = src.slice(src.indexOf("const retained = reusableTerminal(state, c.number);"), src.indexOf("// 6. 实现"));
-  assert.match(block, /catch \(err\) \{[\s\S]*?worker-release[\s\S]*?\}\s*\}\s*\}\s*if \(started === undefined && channel\)/);
+  assert.match(block, /catch \(err\) \{[\s\S]*?worker-release[\s\S]*?\}\s*\}\s*\}\s*if \(started === undefined\)/);
   assert.match(block, /reworkPlacement\(reuse, wt, c\.number\)/);
 });
 
@@ -314,7 +314,7 @@ function fakeIo(text, agent = "antigravity") {
       stop: (id) => calls.push(["stop", id]),
       choose: (role, labels, round, options) => {
         calls.push(["choose", role, round, options.replacingAgent]);
-        return agent === "claude" ? { agent, model: "sonnet", channel: agent }
+        return agent === "opencode" ? { agent, model: "deepseek-v4.1-flash", channel: "volc" }
           : { agent, model: "gemini-4-neon-high", channel: agent };
       },
       createTask: (_c, t) => { calls.push(["task", t.title, t.spec]); return "t2"; },
@@ -354,13 +354,13 @@ test("route-02：只有 Tip 提示行、worker 不是 Codex、已结算 worker�
   assert.equal(existsSync(join(dir, "codex-exhausted")), false);
 });
 
-test("route-02：返工 worker 在 Neon 不可用时改派 Sonnet（保留轮次）；dry-run 只记日志不动手", () => {
+test("route-02：返工 worker 在 Neon 不可用时改派 DeepSeek（保留轮次）；dry-run 只记日志不动手", () => {
   const dir = mkdtempSync(join(tmpdir(), "flow-route-"));
-  let { io, calls } = fakeIo(LIMIT, "claude");
+  let { io, calls } = fakeIo(LIMIT, "opencode");
   rerouteExhaustedCodex(fakeState("codex", { title: "vk#99999 返工 r1" }), { runId: "r" }, { stateDir: dir, io });
   assert.deepEqual(calls[1], ["choose", "rework", "1", "codex"]);
-  assert.match(calls[2][1], /^vk#99999 返工 r1-sonnet$/);
-  assert.deepEqual(parseTaskTitle("vk#99999 返工 r1-sonnet"), { issue: 99999, kind: "rework", extra: "r1-sonnet" });
+  assert.match(calls[2][1], /^vk#99999 返工 r1-deepseek$/);
+  assert.deepEqual(parseTaskTitle("vk#99999 返工 r1-deepseek"), { issue: 99999, kind: "rework", extra: "r1-deepseek" });
   const dry = mkdtempSync(join(tmpdir(), "flow-route-"));
   ({ io, calls } = fakeIo(LIMIT));
   assert.deepEqual(rerouteExhaustedCodex(fakeState(), { runId: "r" }, { stateDir: dry, dryRun: true, io }), []);
@@ -408,7 +408,7 @@ function startupAttempt(dispatchId, taskId, issue, agent) {
     dispatchId, taskId, terminalState: "reclaimable", dispatchStatus: "failed",
     projection: { provider: null, stage: { detail: "agent_readiness" } },
     resource: { worktreeId: `repo::/wt/issue-${issue}` },
-    agent, model: { codex: "gpt-6.2-sol", antigravity: "gemini-4-neon-high", claude: "sonnet" }[agent],
+    agent, model: { codex: "gpt-6.2-sol", antigravity: "gemini-4-neon-high", opencode: "deepseek-v4.1-flash", claude: "sonnet" }[agent],
   };
 }
 
@@ -475,6 +475,9 @@ function fakeOrca() {
     case "orchestration worker-start": {
       const taskId = arg("--task");
       const issue = Number(/#(\d+)/.exec(state.tasks.find((row) => row.id === taskId).task_title)[1]);
+        if (args.includes("--agent") && arg("--agent") === "claude") {
+        throw new Error("worker-start unexpectedly requested Claude");
+      }
       const agent = arg("--agent");
       const model = args.includes("--model") ? arg("--model") : null;
       const retryOf = args.includes("--retry-of") ? arg("--retry-of") : null;
@@ -771,7 +774,7 @@ test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实
   const spec = `原验收任务书\nhead_sha: ${testHead}`;
   const title = taskTitle("accept", 542, testHead.slice(0, 7));
   const runner = await offlineTick(t, {
-    issues: [boardIssue(542, "review")], acceptMax: 1,
+    issues: [boardIssue(542, "review")], acceptMax: 1, deepSeek: ["volc"],
     tasks: [{ ...task("accept", title), spec }, task("impl", "vk#542 实现", "completed")],
     workers: [
       neonWorker("exhausted", "accept", 542, [LIMIT], "codex"),
@@ -781,11 +784,11 @@ test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实
   const result = await runner.tick();
   assert.deepEqual(result.stops, ["exhausted"]);
   assert.deepEqual(result.starts.map(({ agent, model, worktree }) => [agent, model, worktree]),
-    [["claude", "sonnet", "id:repo::/wt/issue-542"]]);
+    [["opencode", null, "id:repo::/wt/issue-542"]]);
   const replacement = result.tasks.find((row) => row.id === result.starts[0].taskId);
   assert.equal(replacement.spec, spec);
   assert.equal(replacement.task_title, title);
-  assert.match(result.log, /Codex 额度用完.*#542 改派 Sonnet/);
+  assert.match(result.log, /Codex 额度用完.*#542 改派 DeepSeek/);
 });
 
 test("ACC-harness-route-09：12-08 火山额度报错按 +0800 写冷却，在原 head 改派独立验收", { skip: posixOnly }, async (t) => {
@@ -874,7 +877,7 @@ test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷
 test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立模型则本轮停派", { skip: posixOnly }, async (t) => {
   const limit = ["Individual quota reached. Resets in 1h"];
   const runner = await offlineTick(t, {
-    issues: [boardIssue(543, "doing"), boardIssue(544, "doing"), boardIssue(545, "review")], acceptMax: 1,
+    issues: [boardIssue(543, "doing"), boardIssue(544, "doing"), boardIssue(545, "review")], acceptMax: 1, deepSeek: ["volc"],
     tasks: [
       { ...task("codex", "vk#543 实现"), spec: "Codex 任务书" },
       { ...task("neon", "vk#544 实现"), spec: "Neon 任务书" },
@@ -885,17 +888,19 @@ test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立
       neonWorker("codex-limit", "codex", 543, [LIMIT], "codex"),
       neonWorker("neon-limit", "neon", 544, limit),
       neonWorker("accept-limit", "accept", 545, limit),
-      completedBuild("impl", "claude", "sonnet"),
+      completedBuild("impl", "opencode", "deepseek-v4.1-flash"),
     ],
     pulls: [{ number: 745, body: "Closes #545", head: { ref: "issue-545", sha: testHead } }],
     prViews: { 745: { headRefName: "issue-545", comments: [] } },
     comments: { 745: [] },
   });
-  const result = await runner.tick({ expectError: /Codex 额度用完.*Sonnet 与实现方相同，本轮不派验收/ });
+  const result = await runner.tick();
+  assert.equal(result.code, 10);
+  assert.deepEqual(result.report.needsCoordinator.map(({ issue }) => issue), [545]);
   assert.deepEqual(result.stops, ["codex-limit", "neon-limit", "accept-limit"]);
   assert.deepEqual(result.starts.map(({ issue, agent, model }) => [issue, agent, model]),
-    [[543, "claude", "sonnet"], [544, "claude", "sonnet"]]);
-  assert.match(result.log, /#545.*本轮不派验收/);
+    [[543, "opencode", null], [544, "opencode", null]]);
+  assert.match(result.log, /⚠ 需要协调器：没有可用的非 Claude 通道.*#545.*保留 s:review/);
 });
 
 test("route-08(c)：实现、返工、验收的 Neon 额度用完，同一轮在原 worktree 改派 Codex", { skip: posixOnly }, async (t) => {
@@ -1059,7 +1064,7 @@ test("ACC-flowops-02：只改派超过 15 分钟无改动、提交或 heartbeat 
   ]);
 });
 
-test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 Sonnet", { skip: posixOnly }, async (t) => {
+test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 Neon", { skip: posixOnly }, async (t) => {
   const runner = await offlineTick(t, {
     issues: [boardIssue(406, "doing", "bin/orca-flow.mjs"), boardIssue(407, "doing", "bin/worker-channel.sh"), boardIssue(408, "ready", "README.md")],
     pulls: [{ number: 500, body: "Closes #407", head: { sha: testHead, ref: "issue-407" } }],
@@ -1069,40 +1074,94 @@ test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktre
       startupAttempt("r1", "rework", 407, "antigravity"),
       { ...startupAttempt("d1", "impl", 406, "codex"), terminalState: "released" },
     ],
-    lanes: 3,
+    lanes: 3, deepSeek: ["volc"],
   });
   const result = await runner.tick();
   assert.equal(result.code, 0);
   assert.deepEqual(result.starts.map(({ issue, taskId, agent, model, retryOf, worktree }) => [issue, taskId, agent, model, retryOf, worktree]), [
-    [406, "impl", "claude", "sonnet", "d2", "id:repo::/wt/issue-406"],
-    [407, "rework", "claude", "sonnet", "r1", "id:repo::/wt/issue-407"],
-    [408, "new-task-2", "claude", "sonnet", null, "new-top-level"],
+    [406, "impl", "antigravity", "gemini-4-neon-high", "d2", "id:repo::/wt/issue-406"],
+    [407, "rework", "opencode", null, "r1", "id:repo::/wt/issue-407"],
+    [408, "new-task-2", "antigravity", "gemini-4-neon-high", null, "new-top-level"],
   ]);
   assert.deepEqual(result.report.dispatched.map(({ issue, kind, rerouted }) => [issue, kind, rerouted]), [
     [406, "impl", true], [407, "rework", true], [408, "impl", undefined],
   ]);
-  assert.match(result.log, /#406 Codex 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 Sonnet/);
-  assert.match(result.log, /#407 Neon 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 Sonnet/);
+  assert.match(result.log, /#406 Codex 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 Neon/);
+  assert.match(result.log, /#407 Neon 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 DeepSeek/);
   assert.ok(result.workers.filter((w) => ["d2", "r1"].includes(w.dispatchId)).every((w) => w.terminalState === "released"));
   assert.deepEqual(runner.labelChanges, [[408, "s:doing"]]);
   assert.equal((await runner.tick()).starts.length, 3, "下一轮不会重试已有新 worker 的旧 Dispatch");
 });
 
-test("route-06：worker-start 当场失败便原地改派，Sonnet 也失败则本轮退回 ready 并告警", { skip: posixOnly }, async (t) => {
+test("route-06：worker-start 当场失败便原地改派，三个通道均启动失败则本轮退回 ready 并告警", { skip: posixOnly }, async (t) => {
   const runner = await offlineTick(t, {
     issues: [boardIssue(406, "ready", "bin/orca-flow.mjs"), boardIssue(407, "ready", "README.md")],
-    fail: { 406: ["codex", "claude"] },
+    fail: { 406: ["codex", "antigravity", "opencode"] }, deepSeek: ["volc"],
   });
   const { starts, log, code, report } = await runner.tick();
   assert.deepEqual(starts.map(({ issue, agent, retryOf, worktree }) => [issue, agent, retryOf, worktree]), [
     [406, "codex", null, "new-top-level"],
-    [406, "claude", "start-1", "id:repo::/wt/issue-406"],
+    [406, "antigravity", "start-1", "id:repo::/wt/issue-406"],
+    [406, "opencode", "start-2", "id:repo::/wt/issue-406"],
     [407, "codex", null, "new-top-level"],
   ]);
   assert.deepEqual(runner.labelChanges, [[406, "s:doing"], [407, "s:doing"], [406, "s:ready"]]);
   assert.equal(code, 10);
   assert.deepEqual(report.needsCoordinator.map(({ issue }) => issue), [406]);
-  assert.match(log, /⚠ 需要协调器：#406 Sonnet 启动失败（Agent startup blocked: agent-update-prompt）→ 退回 s:ready/);
+  assert.match(log, /⚠ 需要协调器：没有可用的非 Claude 通道.*#406：DeepSeek 启动失败（Agent startup blocked: agent-update-prompt），退回 s:ready/);
+});
+
+test("ACC-harness-route-09：派工或改派无候选，保持验收队列并恢复实现与返工队列", { skip: posixOnly }, async (t) => {
+  const limit = ["Individual quota reached. Resets in 1h"];
+  const issue = (number, state, label) => {
+    const row = boardIssue(number, state, `bin/fixture-${number}.sh`);
+    if (label) row.labels.push({ name: label });
+    return row;
+  };
+  const pull = (number) => ({ number: number + 100, body: `Closes #${number}`, head: { sha: testHead, ref: `issue-${number}` } });
+  const runner = await offlineTick(t, {
+    issues: [issue(561, "doing"), issue(562, "doing"), issue(563, "ready", "model:sonnet"),
+      issue(564, "changes", "model:opus"), issue(565, "review")],
+    pulls: [564, 565].map(pull), comments: { 665: [] },
+    prViews: { 665: { headRefName: "issue-565", comments: [] } },
+    acceptMax: 1,
+    tasks: [
+      { ...task("impl", "vk#561 实现"), spec: "原任务书" },
+      { ...task("rework", "vk#562 返工 r1"), spec: "原返工任务书" },
+    ],
+    workers: [neonWorker("codex-quota", "impl", 561, [LIMIT], "codex"),
+      neonWorker("neon-quota", "rework", 562, limit)],
+  });
+  const result = await runner.tick();
+  assert.equal(result.code, 10);
+  assert.deepEqual(result.stops, ["codex-quota", "neon-quota"]);
+  assert.deepEqual(result.starts, []);
+  assert.deepEqual(result.report.needsCoordinator.map(({ issue }) => issue).sort(), [561, 562, 563, 564, 565]);
+  assert.match(result.log, /⚠ 需要协调器：没有可用的非 Claude 通道.*该 label 已停用（model:sonnet）.*#563/);
+  assert.match(result.log, /⚠ 需要协调器：没有可用的非 Claude 通道.*该 label 已停用（model:opus）.*#564/);
+  assert.deepEqual(runner.labelChanges.slice(-4), [[561, "s:ready"], [562, "s:changes"], [564, "s:changes"], [563, "s:ready"]]);
+});
+
+test("ACC-harness-route-09：旧 Claude 标签可正常派工，验收启动失败按独立模型原地改派", { skip: posixOnly }, async (t) => {
+  const review = boardIssue(566, "review");
+  const ready = boardIssue(567, "ready", "bin/orca-flow.mjs");
+  ready.labels.push({ name: "model:opus" });
+  const runner = await offlineTick(t, {
+    issues: [review, ready], pulls: [{ number: 666, body: "Closes #566", head: { sha: testHead, ref: "issue-566" } }],
+    prViews: { 666: { headRefName: "issue-566", comments: [] } }, comments: { 666: [] },
+    tasks: [task("impl", "vk#566 实现", "completed")],
+    workers: [completedBuild("impl", "codex", "gpt-6.2-sol")],
+    fail: { 566: ["opencode"] }, acceptMax: 1, deepSeek: ["volc"],
+  });
+  const { starts, tasks, log } = await runner.tick();
+  assert.deepEqual(starts.map(({ issue, agent, retryOf, worktree }) => [issue, agent, retryOf, worktree]), [
+    [566, "opencode", null, "new-top-level"],
+    [566, "antigravity", "start-1", "id:repo::/wt/issue-566"],
+    [567, "codex", null, "new-top-level"],
+  ]);
+  assert.equal(starts[0].taskId, starts[1].taskId);
+  assert.match(tasks.find(({ id }) => id === starts[1].taskId).spec, new RegExp(testHead));
+  assert.match(log, /实现 #567.*该 label 已停用（model:opus）/);
 });
 
 test("route-06：已结算且无 PR、无 worker_done 的 doing 工单每轮只报一次", { skip: posixOnly }, async (t) => {

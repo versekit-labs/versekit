@@ -132,33 +132,29 @@ orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这�
 **issue 正文里出现的每个 ACC id 都算本单口径**（合并闸门逐条核对），说明文字里不要写别的单的 ACC id。
 `prio:high` label 只影响排队顺序。想让某张单先做，打 `prio:high`，不要手动转 `s:ready` 插队。
 
-## 5.1 选哪个模型（省 Claude 额度）
+## 5.1 选哪个模型
 
 写新 issue 时按下表打 label，并在 issue「涉及」下一行写明理由。
 
 | 档 | label | 通道 | 适合 | 例子 |
 |---|---|---|---|---|
-| 默认 | （无 label） | Codex → Neon → Sonnet | 口径明确的后端、脚本、测试、文档 | 核心逻辑、CLI、适配器内部、不稳定测试排查 |
-| 设计 / 出图 | `model:neon` | Neon → Codex → Sonnet | 设计稿、页面视觉、出图、截图对照 | 页面还原、封面图 |
-| Sonnet | `model:sonnet` | Claude Sonnet | 跨模块推理、对外文案等明确需要 Sonnet 的单 | 手机交接页的交互逻辑、新适配器能力 |
+| 默认 | （无 label） | Codex → Neon → DeepSeek | 口径明确的后端、脚本、测试、文档 | 核心逻辑、CLI、适配器内部、不稳定测试排查 |
+| 设计 / 出图 | `model:neon` | Neon → Codex → DeepSeek | 设计稿、页面视觉、出图、截图对照 | 页面还原、封面图 |
 | 简单活 | `model:deepseek` | opencode + DeepSeek（火山优先，千问兜底） | 口径明确、改动小、有现成测试可对照 | 补测试、改文案、按已有模式加命令或字段 |
-| 难单 | `model:opus` | Claude Opus | **须人点头**，用于 Sonnet 反复做不过且原因是推理难度的单 | 状态机重构、并发与时序类缺陷 |
 
-- 上表适用于实现和首轮返工。`model:codex` 是默认档的旧写法。实现与返工共用 `FLOW_LANES`（默认 2），Codex 可占多个名额。
-- 默认档和设计档第 2 轮返工起按上一轮实际交活通道换模型。Codex 换 Neon，Neon 换 Codex，对侧不可用时用 Sonnet。旧任务缺少派工记录时按默认档或设计档的首选通道推断上一轮。返工可复用所选模型对应的原终端。
-- `model:sonnet` 强制 Sonnet。`model:deepseek` 的实现和首轮返工在两条 DeepSeek 通道都不可用时本轮停派，第 2 轮起用 Sonnet。Opus 由显式 `model:opus` 和人的批准决定。
+- 上表适用于实现和首轮返工。`model:codex` 是默认档的旧写法。`model:sonnet` 和 `model:opus` 已停用，路由时忽略这些 label 并记日志。实现与返工共用 `FLOW_LANES`（默认 2），Codex 可占多个名额。
+- 第 2 轮返工起按上一轮实际交活通道换模型。Codex 换 Neon，Neon 换 Codex，对侧不可用时用 DeepSeek。上一轮用 DeepSeek 时先试 Codex，再试 Neon。旧任务缺少交活记录时按对应档的首选通道推断。返工可复用所选模型对应的原终端。
+- `model:deepseek` 的实现和首轮返工在火山与千问均不可用时本轮停派。第 2 轮起只用 Codex 或 Neon，跳过上一轮已交活的通道，均不可用时停派。
 - Codex 用 Orca 原生 `--agent codex --model gpt-6.2-sol`，可用 `CODEX_MODEL` 覆盖。可用性看冷却文件、`command -v codex` 和 `codex login status`。
 - Neon 用 Orca 原生 `--agent antigravity --model gemini-4-neon-high`，可用 `NEON_MODEL` 覆盖。可用性看冷却文件和 `command -v agy`。界面单的任务书带 ACC-v3-fid-08 证据包要求。
-- orca-flow 识别运行中的额度提示，记录 `$STATE_DIR/codex-exhausted` 或 `$STATE_DIR/neon-exhausted`，按「到期 epoch 秒<TAB>到期时间文本」写入。Neon 从 `Resets in` 取时长，Codex 从 `try again` 取恢复时间。常规额度提示解析失败时冷却 5 小时，冷却到期自动恢复选路。
-- 自 2026-12-07 起，额度用完后的改派目标按 ACC-harness-route-08。orca-flow 停掉原 worker，同一轮在原 worktree 改派，Codex 优先换 Neon、Neon 优先换 Codex，对侧不可用时尝试 Sonnet。日志和改派说明记下目标，验收沿用原任务书和 head。验收改派也按 §6 排除交活模型。
-- 为节省额度，Codex 探测只查登录状态，agy 探测只查命令。遇到信任目录或权限提示，需要修改用户全局配置时先问所有者。
+- orca-flow 按「到期 epoch 秒<TAB>到期时间文本」记录额度冷却，时间到期后恢复选路。Codex 从 `try again` 取恢复时间，Neon 从 `Resets in` 取时长，解析不出均按 5 小时。DeepSeek 按活跃模型写 `volc-exhausted` 或 `qwen-exhausted`，解析不出恢复时间按 1 小时。
+- 启动失败或额度用尽后，orca-flow 在原 worktree 尝试改派。Codex 优先换 Neon，Neon 优先换 Codex，对侧不可用时试 DeepSeek。DeepSeek 实现耗尽额度先试备用通道，再试 Codex 和 Neon。没有可用候选时本轮停派，恢复原排队状态并记录「⚠ 需要协调器：没有可用的非 Claude 通道」。
+- 遇到信任目录或权限提示，需要修改用户全局配置时先问所有者。
 
 ## 6. 模型与通道（供你解释给人听）
 
-- 验收依次尝试火山 DeepSeek `deepseek-v4.1-flash`、千问 DeepSeek `deepseek-v4.1-flash-1017`、Neon、Codex、Sonnet。跳过最近一次实际交活的实现或返工模型。全部候选都不可用时本轮停派，日志记录原因。
-- 运行中的验收若碰到 Codex 或 Neon 额度用完，先试对侧，再试 Sonnet，同样跳过交活模型。
-- 实现和首轮返工优先 Codex，设计档优先 Neon。两个通道按 §5.1 互相补位，Sonnet 兜底。
-- 协调器用 Claude。
+- 派工只用 Codex、Neon（agy）和 DeepSeek（opencode）。验收依次尝试火山 DeepSeek `deepseek-v4.1-flash`、千问 DeepSeek `deepseek-v4.1-flash-1017`、Neon、Codex，跳过最近一次实际交活的模型。
+- 验收改派仍排除交活模型。Codex 或 Neon 额度耗尽时先试对侧，再试 DeepSeek，DeepSeek 额度耗尽时依次试 Neon 和 Codex。改派沿用原任务书和 head。没有可用的独立验收模型时保留 `s:review` 并提示协调器。
 
 ## 7. 汇报格式
 
