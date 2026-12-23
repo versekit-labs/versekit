@@ -19,13 +19,16 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, resolve, sep } from "node:path";
 
 export const DEFAULT_ACCOUNT = "default";
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const DEFAULT_CDP_PORT = 9333;
 const PORT_TOP = 65000;
+const PORT_PROBE_LIMIT = 64;
+const PORT_PROBE_BLOCK = 16;
+const PORT_PROBE_STRIDE = 512;
 // Fetch rejects these ports even when Chrome can bind them.
 // https://fetch.spec.whatwg.org/#port-blocking (only ports above 1023)
 const FETCH_BLOCKED_PORTS = new Set([
@@ -248,6 +251,20 @@ async function probeVersion(port, expectedSocket = null) {
 
 const up = async (port) => (await probeVersion(port)) === "ok";
 
+async function localBrowserDebuggerUrl(port) {
+  const response = await fetch(`${base(port)}/json/version`, { signal: AbortSignal.timeout(1500), redirect: "error" });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("Chrome 调试端口没有响应 CDP");
+  }
+  const { webSocketDebuggerUrl } = await response.json();
+  if (typeof webSocketDebuggerUrl !== "string" ||
+      !webSocketDebuggerUrl.startsWith(`ws://127.0.0.1:${port}/devtools/browser/`)) {
+    throw new Error("Chrome 没有返回本机浏览器调试地址");
+  }
+  return webSocketDebuggerUrl;
+}
+
 const MARKER = ".vk-driver.json";
 
 /** profile 里的归属标记：重启后靠它确认「这个端口上的 Chrome 是这个账号的」。 */
@@ -327,9 +344,7 @@ function chromeUserDataDirForPid(pid) {
   try {
     if (isWindows) {
       const cmd = runPowerShell(`(Get-CimInstance Win32_Process -Filter 'ProcessId = ${Number(pid)}').CommandLine`);
-      // Node quotes the entire argument when the profile path has spaces.
-      const match = cmd.match(/(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^\s"]+))(?=\s|$)/);
-      return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
+      return chromeSwitches(windowsCommandArgs(cmd)).get("user-data-dir") ?? null;
     }
     const cmd = execFileSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], processQueryOptions);
     return cmd.match(/--user-data-dir=(.*?)(?=\s--[a-z]|\s*$)/)?.[1].trim() ?? null;
@@ -338,30 +353,69 @@ function chromeUserDataDirForPid(pid) {
   }
 }
 
+// Win32_Process returns a raw command line. Backslashes only escape a following quote.
+function windowsCommandArgs(command) {
+  const args = [];
+  let token = "";
+  let started = false;
+  let quoted = false;
+  for (const match of command.matchAll(/(\\*)"|[ \t]+|[^" \t\\]+|\\+/g)) {
+    const [part, slashes] = match;
+    if (slashes !== undefined) {
+      token += "\\".repeat(Math.floor(slashes.length / 2));
+      if (slashes.length % 2) token += '"';
+      else quoted = !quoted;
+    } else if (!quoted && /^[ \t]/.test(part)) {
+      if (started) args.push(token);
+      token = "";
+      started = false;
+      continue;
+    } else token += part;
+    started = true;
+  }
+  if (quoted) throw new Error("无法读取 Chrome 启动参数");
+  if (started) args.push(token);
+  return args;
+}
+
+function chromeSwitches(args) {
+  const switches = new Map();
+  for (const arg of args.slice(1)) {
+    if (arg === "--") break;
+    const match = arg.match(/^(?:--?|\/)([\w-]+)(?:=(.*))?$/);
+    if (match) switches.set(match[1].toLowerCase(), match[2] ?? "");
+  }
+  return switches;
+}
+
+function windowsLoopbackListeners() {
+  const output = execFileSync(windowsTool("netstat.exe"), ["-ano", "-p", "TCP"], processQueryOptions);
+  return output.split(/\r?\n/).flatMap((line) => {
+    const [proto, local, peer, , pid] = line.trim().split(/\s+/);
+    const port = local?.match(/^(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)$/)?.[1];
+    return proto === "TCP" && port && peer === "0.0.0.0:0" && /^\d+$/.test(pid ?? "") && Number(pid) > 1
+      ? [{ port: Number(port), pid }] : [];
+  });
+}
+
 function portListenerPids(port, family = "") {
   try {
     if (isWindows) {
-      const output = execFileSync(windowsTool("netstat.exe"), ["-ano", "-p", "TCP"], processQueryOptions);
-      // A listener has a wildcard peer on port zero. The CDP client connects over IPv4.
-      const listeners = output.split(/\r?\n/).map((line) => line.trim().split(/\s+/));
-      return [...new Set(listeners.filter(([proto, local, peer, , pid]) =>
-        proto === "TCP" && ["127.0.0.1", "0.0.0.0"].some((host) => local === `${host}:${Number(port)}`) &&
-        peer === "0.0.0.0:0" && /^\d+$/.test(pid ?? "") && Number(pid) > 1
-      ).map((row) => row[4]))];
+      return [...new Set(windowsLoopbackListeners().filter((listener) => listener.port === Number(port)).map(({ pid }) => pid))];
     }
     return execFileSync("lsof", ["-nP", `-i${family}TCP:${Number(port)}`, "-sTCP:LISTEN", "-t"], processQueryOptions)
       .trim().split(/\s+/).filter(Boolean);
   } catch {
-    return [];
+    return null;
   }
 }
 
 function chromeListenerOnPort(port) {
-  for (const pid of portListenerPids(port)) {
-    const profile = chromeUserDataDirForPid(pid);
-    if (profile) return { pid: Number(pid), profile };
-  }
-  return null;
+  const pids = portListenerPids(port, "4");
+  if (pids?.length !== 1) return null;
+  const [pid] = pids;
+  const profile = chromeUserDataDirForPid(pid);
+  return profile ? { pid: Number(pid), profile } : null;
 }
 
 /** 这个端口上监听的进程实际用的 `--user-data-dir`。查不出来按归属不明处理。 */
@@ -385,6 +439,56 @@ function samePath(a, b) {
 /** 端口上的 Chrome 确实在用这个账号自己的 profile。 */
 function portBelongsToProfile(port, profile) {
   return samePath(chromeUserDataDirOnPort(port), profile);
+}
+
+const browserWindowOpen = () => new Error("这个账号的浏览器窗口还开着，请关掉它再试");
+
+function browserNetworkFromSwitches(switches) {
+  if ([...switches.keys()].some((name) => name.startsWith("proxy-"))) return null;
+  if (!switches.has("no-proxy-server")) return "system";
+  return switches.get("no-proxy-server") === "" ? "direct" : null;
+}
+
+async function recoverWindowsChrome(accountId, profile, chrome) {
+  const fixture = process.env.NODE_TEST_CONTEXT && chrome.endsWith(".mjs");
+  const names = new Set(["chrome.exe", "chromium.exe", basename(fixture ? process.execPath : chrome).toLowerCase()]);
+  const filter = [...names].map((name) => `Name = '${name.replaceAll("'", "\\'")}'`).join(" OR ");
+  let candidates;
+  try {
+    const output = runPowerShell(`Get-CimInstance Win32_Process -Filter '${filter.replaceAll("'", "''")}' | Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress`);
+    candidates = (output ? [JSON.parse(output)].flat() : []).flatMap(({ ProcessId: pid, Name: name, CommandLine: cmd }) => {
+      if (!cmd || !names.has(name.toLowerCase())) return [];
+      const args = windowsCommandArgs(cmd);
+      if (fixture && name.toLowerCase() === basename(process.execPath).toLowerCase() && !samePath(args[1], chrome)) return [];
+      const switches = chromeSwitches(args);
+      const dir = switches.get("user-data-dir");
+      return dir && isAbsolute(dir) && resolve(dir).toLowerCase() === profile.toLowerCase() && !switches.has("type")
+        ? [{ pid, switches }] : [];
+    });
+  } catch (cause) {
+    throw new Error("无法核对这个账号的 Chrome 窗口，请关掉它再试", { cause });
+  }
+  if (!candidates.length) return null;
+  if (candidates.length !== 1) throw browserWindowOpen();
+  const [{ pid, switches }] = candidates;
+  const requestedPort = switches.get("remote-debugging-port");
+  try {
+    // Chrome writes the chosen port here when launched with --remote-debugging-port=0.
+    const port = Number(requestedPort === "0"
+      ? readFileSync(join(profile, "DevToolsActivePort"), "utf8").split(/\r?\n/, 1)[0]
+      : requestedPort);
+    if (Number.isInteger(port) && port > 0 && port <= 65535 &&
+        (!claimedPorts.has(port) || claimedPorts.get(port) === accountId)) {
+      await localBrowserDebuggerUrl(port);
+      const listener = chromeListenerOnPort(port);
+      if (listener?.pid === pid && samePath(listener.profile, profile)) {
+        return { port, pid, headless: switches.has("headless"), network: browserNetworkFromSwitches(switches) };
+      }
+    }
+  } catch {
+    // A missing or unresponsive CDP endpoint leaves the existing window in the user's hands.
+  }
+  throw browserWindowOpen();
 }
 
 // 账号 → 实例；端口 → 账号；正在启动的账号 → Promise（同账号并发只起一次）。
@@ -454,36 +558,37 @@ function canBindPort(port) {
   });
 }
 
-async function pickPort(accountId, profile, rejectedPorts) {
+function* candidatePorts(accountId) {
   const preferred = accountPort(accountId);
-  const span = PORT_TOP - BASE_PORT;
-  for (let i = 0; i < 64; i++) {
-    const port = BASE_PORT + ((preferred - BASE_PORT + i) % span);
-    if (FETCH_BLOCKED_PORTS.has(port) || claimedPorts.has(port) || rejectedPorts.has(port)) continue;
-    const status = await probeVersion(port);
-    if (status === "ok") {
-      if (claimedPorts.has(port)) continue;
-      const marker = readMarker(profile);
-      // 只接管「标记对得上」的实例；端口上如果住着别人，顺延，绝不借用。
-      if (marker?.accountId === accountId && Number(marker.port) === port) {
-        const listener = chromeListenerOnPort(port);
-        if (!samePath(listener?.profile, profile)) {
-          // 标记过期：端口上的 Chrome 用的不是本账号的 profile（别人的号）。不接管、清标记、换端口。
-          removeMarker(profile);
-          continue;
-        }
-        claimedPorts.set(port, accountId);
-        return { port, adopted: true, pid: listener.pid, headless: marker.headless };
-      }
-      continue;
-    }
-    // /json/version 不通只说明没有可用的 CDP。普通服务或临时 TCP 连接也可能占着端口。
-    if (status === "unreachable" && (await canBindPort(port)) && !claimedPorts.has(port)) {
+  const span = PORT_TOP - BASE_PORT + 1;
+  for (let i = 0; i < PORT_PROBE_LIMIT; i++) {
+    const offset = Math.floor(i / PORT_PROBE_BLOCK) * PORT_PROBE_STRIDE + i % PORT_PROBE_BLOCK;
+    yield BASE_PORT + ((preferred - BASE_PORT + offset) % span);
+  }
+}
+
+async function pickPort(accountId, candidates, deadline) {
+  for (let next = candidates.next(); !next.done; next = candidates.next()) {
+    if (Date.now() >= deadline) break;
+    const port = next.value;
+    if (FETCH_BLOCKED_PORTS.has(port) || claimedPorts.has(port)) continue;
+    // 先用内核判定能否绑定，避免在每个被保留或被其他服务占用的端口上等待 HTTP 超时。
+    if ((await canBindPort(port)) && !claimedPorts.has(port)) {
       claimedPorts.set(port, accountId);
-      return { port, adopted: false, pid: null };
+      return port;
     }
   }
-  throw new Error(`账号 ${accountId} 没有可用端口（从 ${preferred} 起探测了 64 个）`);
+  throw new Error(`账号 ${accountId} 没有可用端口（首选 ${accountPort(accountId)}，最多探测 ${PORT_PROBE_LIMIT} 个）`);
+}
+
+async function markedChrome(accountId, profile) {
+  const marker = readMarker(profile);
+  const port = Number(marker?.port);
+  if (marker?.accountId !== accountId || !Number.isInteger(port) || port < 1 || port > 65535 || claimedPorts.has(port)) return null;
+  if (!(await up(port))) return null;
+  const listener = chromeListenerOnPort(port);
+  if (!listener || !samePath(listener.profile, profile)) return null;
+  return { port, pid: listener.pid, headless: marker.headless === true, network: marker.network ?? "system" };
 }
 
 async function startChrome({ accountId, port, profile, headless, network, deadline }) {
@@ -525,13 +630,16 @@ async function startChrome({ accountId, port, profile, headless, network, deadli
       checkNotShuttingDown();
       if (spawnError) throw new Error(`Chrome 启动失败：${spawnError.message}`);
       const expectedSocket = listeningSocket;
-      if (bindFailed) return null;
       const status = await probeVersion(port, expectedSocket);
+      if (isWindows && child.exitCode === 0) {
+        const recovered = await recoverWindowsChrome(accountId, profile, chrome);
+        if (recovered) return { recovered };
+      }
       if (bindFailed || status === "occupied") return null;
       if (status === "ok") {
         // canBindPort 放掉探测 socket 后，其他进程可能先绑定。确认回答 CDP 的是刚启动的进程。
         // Chrome 自报的浏览器目标已由 probeVersion 核对；无日志的可执行文件则查监听 PID。
-        const pids = expectedSocket ? [] : portListenerPids(port, "4");
+        const pids = expectedSocket ? [] : portListenerPids(port, "4") ?? [];
         if (pids.some((pid) => pid !== String(child.pid))) return null;
         if (expectedSocket || pids.includes(String(child.pid))) {
           ready = true;
@@ -568,42 +676,47 @@ async function startInstance(accountId, { headless = false, background = false, 
     /* 非 POSIX 文件系统上尽力而为 */
   }
 
-  const marker = readMarker(profile);
-  // 没有网络方式的旧标记对应升级前启动的系统代理实例。
-  if (marker?.accountId === accountId && (marker.network ?? "system") !== network) {
-    await closeAccount(accountId);
-  }
   await acquireSlot();
   const instance = { accountId, profile, port: null, pid: null, tabs: new Set(), slotHeld: true, headless, network };
 
   try {
     checkNotShuttingDown();
     const deadline = Date.now() + 30e3;
-    const rejectedPorts = new Set();
+    const candidates = candidatePorts(accountId);
+    let existing = await markedChrome(accountId, profile);
     let adopted;
     for (;;) {
-      const picked = await pickPort(accountId, profile, rejectedPorts);
-      const { port, pid } = picked;
-      instance.port = port;
-      adopted = picked.adopted;
-      if (adopted) {
-        instance.pid = pid;
-        instance.headless = picked.headless === true;
-        break;
+      if (existing && !claimedPorts.has(existing.port)) {
+        if (existing.network !== network || (!headless && existing.headless)) {
+          await closeVerifiedBrowser(existing, profile);
+          clearStaleSingleton(profile, existing.pid);
+        } else {
+          claimedPorts.set(existing.port, accountId);
+          Object.assign(instance, existing);
+          adopted = true;
+          break;
+        }
       }
-      const child = await startChrome({ accountId, port, profile, headless, network, deadline });
-      if (!child) {
+      existing = null;
+      const port = await pickPort(accountId, candidates, deadline);
+      instance.port = port;
+      const started = await startChrome({ accountId, port, profile, headless, network, deadline });
+      if (!started || started.recovered) {
         claimedPorts.delete(port);
-        rejectedPorts.add(port);
+        instance.port = null;
+        existing = started?.recovered;
         if (Date.now() >= deadline) throw new Error(`Chrome 启动期间调试端口持续被占用（profile: ${profile}）`);
         continue;
       }
-      instance.child = child;
-      instance.pid = child.pid;
+      instance.child = started;
+      instance.pid = started.pid;
       if (background) instance.idleLimit = 2 * 60e3;
-      writeMarker(profile, { accountId, port, pid: instance.pid, startedAt: Date.now(), headless, network });
       break;
     }
+    writeMarker(profile, {
+      accountId, port: instance.port, pid: instance.pid, startedAt: Date.now(),
+      headless: instance.headless, network: instance.network,
+    });
 
     if (!adopted) {
       const { port } = instance;
@@ -630,7 +743,6 @@ async function startInstance(accountId, { headless = false, background = false, 
       releaseSlot();
     }
     if (instance.port && claimedPorts.get(instance.port) === accountId) claimedPorts.delete(instance.port);
-    if (instances.get(accountId) !== instance) removeMarker(profile);
     throw err;
   }
 }
@@ -642,7 +754,7 @@ async function ensureInstance(accountId, opts = {}) {
   const pending = starting.get(accountId);
   if (pending) {
     const instance = await pending;
-    if (instance.network !== opts.network) return ensureInstance(accountId, opts);
+    if (instance.network !== opts.network || (opts.headless === false && instance.headless)) return ensureInstance(accountId, opts);
     return instance;
   }
   const live = instances.get(accountId);
@@ -671,10 +783,7 @@ async function ensureInstance(accountId, opts = {}) {
 }
 
 async function browserSocket(port) {
-  const res = await fetch(`${base(port)}/json/version`, { signal: AbortSignal.timeout(3000) });
-  if (!res.ok) throw new Error(`读取 Chrome 版本失败：HTTP ${res.status}`);
-  const { webSocketDebuggerUrl } = await res.json();
-  if (!webSocketDebuggerUrl) throw new Error("Chrome 没有返回浏览器级调试地址");
+  const webSocketDebuggerUrl = await localBrowserDebuggerUrl(port);
   const ws = new WebSocket(webSocketDebuggerUrl);
   try {
     await new Promise((resolveOpen, rejectOpen) => {
@@ -697,7 +806,14 @@ async function browserSocket(port) {
   }
 }
 
-async function closeBrowser(port, pid) {
+async function closeVerifiedBrowser({ port, pid }, profile) {
+  await closeBrowser(port, pid, () => {
+    const listener = chromeListenerOnPort(port);
+    return listener?.pid === pid && samePath(listener.profile, profile);
+  });
+}
+
+async function closeBrowser(port, pid, verify, child) {
   const hasPid = Number.isInteger(Number(pid)) && Number(pid) > 1;
   const waitForExit = (timeout) => hasPid ? waitPidGone(pid, timeout) : waitDown(port, timeout);
   const descendants = isWindows && hasPid ? windowsDescendants(pid) : [];
@@ -705,14 +821,19 @@ async function closeBrowser(port, pid) {
   try {
     try {
       ws = await browserSocket(port);
+      if (verify && !verify()) throw browserWindowOpen();
+      if (child && (child.exitCode !== null || child.signalCode !== null ||
+          portListenerPids(port, "4")?.join() !== String(pid))) throw browserWindowOpen();
       ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
-    } catch {
+    } catch (err) {
+      if (verify) throw err;
       // Chrome 可能已在退出，仍等进程结束再决定要不要兜底。
     }
 
     // CDP 监听先关闭，Chrome 还可能在刷 cookie。以进程退出为准，再允许读盘或重开 profile。
     if (!(await waitForExit(15e3))) {
-      killByPid(pid);
+      if (verify) throw browserWindowOpen();
+      if (!child || (child.exitCode === null && child.signalCode === null)) killByPid(pid);
       if (!(await waitForExit(2e3))) throw new Error(`Chrome 关闭超时（端口 ${port}，PID ${pid ?? "未知"}）`);
     }
     if (descendants.length) await reapWindowsDescendants(descendants);
@@ -1532,20 +1653,19 @@ async function finishCloseAccount(id) {
   const marker = readMarker(profile);
   const port = instance?.port ?? Number(marker?.port);
   if (!instance && (marker?.accountId !== id || !Number.isInteger(port))) return false;
-  let listener;
-  if (!instance && await up(port)) {
-    listener = chromeListenerOnPort(port);
+  const pid = instance?.pid ?? marker?.pid;
+  if (instance?.child) {
+    await closeBrowser(port, pid, undefined, instance.child);
+  } else {
+    const listener = chromeListenerOnPort(port);
     if (!samePath(listener?.profile, profile)) {
-      // 标记过期，端口上是别人的 Chrome：绝不关它、不按 pid 杀，只清自己的标记。
-      removeMarker(profile);
+      // 查询失败也会返回空。只有明确知道是其他 profile 才清标记。
+      if (listener && !instance) removeMarker(profile);
       return false;
     }
+    if (instance && instance.pid !== listener.pid) return false;
+    await closeVerifiedBrowser({ port, pid: listener.pid }, profile);
   }
-
-  const pid = instance?.pid ?? listener?.pid ?? marker?.pid;
-  // 接管来的标记可能留着已被复用的 PID。只等待或给确认属于该 profile 的进程发信号。
-  const ownsPid = listener || instance?.child || samePath(chromeUserDataDirForPid(pid), profile);
-  await closeBrowser(port, ownsPid ? pid : null);
   clearStaleSingleton(profile, pid);
   forget(id);
   removeMarker(profile);
@@ -1614,13 +1734,17 @@ export async function adoptOrphanAccounts() {
     if (!marker || marker.accountId !== name || !Number.isInteger(port)) continue;
     if (claimedPorts.has(port)) continue;
     if (!(await up(port))) {
-      clearStaleSingleton(profile, marker.pid);
-      removeMarker(profile);
+      if (await canBindPort(port) && await waitPidGone(marker.pid, 0).catch(() => false) &&
+          !instances.has(name) && !starting.has(name) && !closing.has(name)) {
+        clearStaleSingleton(profile, marker.pid);
+        removeMarker(profile);
+      }
       continue;
     }
     const listener = chromeListenerOnPort(port);
+    if (instances.has(name) || starting.has(name) || closing.has(name) || claimedPorts.has(port)) continue;
     if (!samePath(listener?.profile, profile)) {
-      removeMarker(profile); // 端口被别的 profile 的 Chrome 占着：标记过期，不认领
+      if (listener) removeMarker(profile); // 明确是其他 profile；查询失败保留标记
       continue;
     }
     const instance = { accountId: name, profile, port, pid: listener.pid, tabs: new Set(), slotHeld: false, headless: marker.headless === true, network: marker.network ?? "system" };

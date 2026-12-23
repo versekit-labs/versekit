@@ -135,6 +135,42 @@ test("ACC-acct-iso-01：closeAccount 对着过期标记不会去关别人的 Chr
   process.kill(pidA);
 });
 
+test("ACC-win-07：首选端口起连续 200 个端口无法绑定，仍能启动", async (t) => {
+  let accountId;
+  let preferred;
+  for (let i = 0; i < 20 && !accountId; i++) {
+    const candidate = await idWithFreePort(`acc_port_block_${i}`);
+    const port = d.accountPort(candidate);
+    if (port > 64000) continue;
+    const servers = [];
+    let allBound = true;
+    for (let offset = 0; offset < 200; offset++) {
+      const server = createServer();
+      const bound = await new Promise((resolve) => {
+        server.once("error", () => resolve(false));
+        server.listen(port + offset, "127.0.0.1", () => resolve(true));
+      });
+      if (!bound) {
+        allBound = false;
+        break;
+      }
+      servers.push(server);
+    }
+    const release = () => Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+    if (allBound) {
+      t.after(release);
+      accountId = candidate;
+      preferred = port;
+    } else await release();
+  }
+  assert.ok(accountId, "测试应能为连续 200 个端口绑定本机监听器");
+  t.after(() => d.closeAccount(accountId));
+  const tab = await d.openAccount({ accountId, url: "http://127.0.0.1:12345/?domReady", loginWindow: true });
+  assert.ok(tab.port < preferred || tab.port >= preferred + 200);
+  assert.equal(markerOf(accountId).port, tab.port);
+  await tab.close();
+});
+
 test("ACC-acct-iso-03：logoutAccount 关掉浏览器、只删这个账号自己的 profile，别的账号与凭证文件不动", async () => {
   const ta = await d.openAccount({ accountId: "acc_lo_a" });
   const tb = await d.openAccount({ accountId: "acc_lo_b" });

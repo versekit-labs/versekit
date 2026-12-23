@@ -8,6 +8,14 @@ import { appendFileSync } from "node:fs";
 
 const arg = (n) => process.argv.find((a) => a.startsWith(`--${n}=`))?.split("=")[1];
 const port = Number(arg("remote-debugging-port"));
+// Chrome's second launch exits successfully when it hands off to the profile's live process.
+const existingPid = Number(process.env.FAKE_CHROME_EXISTING_PID);
+if (existingPid) {
+  let active = true;
+  try { process.kill(existingPid, 0); }
+  catch (err) { if (err.code === "ESRCH") active = false; else throw err; }
+  if (active) process.exit(0);
+}
 const pages = JSON.parse(process.env.FAKE_CHROME_PAGES ?? '["about:blank"]');
 const pageError = process.env.FAKE_CHROME_PAGE_ERROR;
 const cdpLog = process.env.FAKE_CHROME_CDP_LOG;
@@ -62,5 +70,11 @@ server.on("upgrade", (req, socket) => {
   });
   socket.on("error", () => {});
 });
-server.listen(port, "127.0.0.1");
+if (Number.isNaN(port) || process.argv.includes("--fake-no-listener")) {
+  // A visible browser window can be running with debugging disabled.
+  process.send?.("ready");
+  setInterval(() => {}, 60_000);
+} else {
+  server.listen(port, "127.0.0.1", () => process.send?.(server.address().port));
+}
 process.on("SIGTERM", () => process.exit(0));
