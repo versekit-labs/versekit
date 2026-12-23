@@ -53,6 +53,12 @@
 .more-item{border:0;background:none;border-radius:6px;min-height:36px;padding:0 10px;text-align:left;font-size:13px;color:var(--ink);white-space:nowrap;display:flex;align-items:center;text-decoration:none}
 .more-item:hover{background:var(--hover)}
 .calm{padding:36px 28px;text-align:center;margin-bottom:22px}
+.stale-works{margin-top:22px}
+.stale-works > summary{padding:8px 16px;min-height:36px;font-weight:600;cursor:pointer}
+.stale-works > summary + div{padding:8px 16px 0}
+.stale-confirm{max-width:min(420px,calc(100% - 32px));margin:auto;padding:20px;color:var(--ink);background:var(--paper)}
+.stale-confirm p{margin:8px 0 16px}
+.stale-confirm form{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 [data-action-controls]:disabled button:not(.btn){opacity:.45;cursor:default}
 @media (max-width:860px){
   .task-thumb .cv{width:96px;height:54px}
@@ -133,8 +139,9 @@
   /** 要处理的作品：有平台稿等人，或有出了问题 / 要核对的稿。按最早要发的时间排。 */
   function tasksOf(data) {
     const tasks = new Map();
+    const stale = new Set(data.staleWorkIds);
     const at = (workId, title) => {
-      if (!tasks.has(workId)) tasks.set(workId, { workId, title: title ?? "", cuts: [], problems: [] });
+      if (!tasks.has(workId)) tasks.set(workId, { workId, title: title ?? "", stale: stale.has(workId), cuts: [], problems: [] });
       const task = tasks.get(workId);
       task.title ||= title ?? "";
       return task;
@@ -315,18 +322,36 @@
       : "";
     const review = reviews ? `<span>${reviewText(reviews)}</span>` : "";
     const id = esc(task.workId);
-    const actions = batch.length
-      ? `<div class="acts"><button class="btn" type="button" data-confirm="${id}" data-mode="now">现在就发</button>` +
-        `<button class="btn${primary ? " pri" : ""}" type="button" data-confirm="${id}" data-mode="scheduled">确认，按时间发</button></div>`
-      : "";
-    const menu = [panel.settleWorkButton(task.workId)];
-    if (batch.length) menu.unshift(moreButton(`data-skip-work="${id}"`, "先不发"));
+    const nowAttrs = `data-confirm="${id}" data-mode="now"`;
+    const menu = [];
+    let actions = "";
+    let confirmDialog = "";
+    if (task.stale) {
+      actions = panel.settleWorkButton(task.workId, { inMenu: false });
+      if (batch.length) {
+        menu.push(moreButton(nowAttrs, "现在就发"));
+        const platforms = [...new Set(batch.map((p) => pfName(p.platform)))].join("、");
+        confirmDialog = `<dialog class="panel stale-confirm" data-stale-confirm-dialog aria-labelledby="stale-send-${id}">` +
+          `<h2 id="stale-send-${id}">现在发到${esc(platforms)}？</h2><p>已经发过的内容会重复发布。</p>` +
+          `<form method="dialog"><button class="btn" autofocus>取消</button>` +
+          `<button class="btn" type="button" data-stale-send="${id}">确认发送</button></form></dialog>`;
+      }
+    } else {
+      if (batch.length) {
+        actions = `<button class="btn" type="button" ${nowAttrs}>现在就发</button>` +
+          `<button class="btn${primary ? " pri" : ""}" type="button" data-confirm="${id}" data-mode="scheduled">确认，按时间发</button>`;
+        menu.push(moreButton(`data-skip-work="${id}"`, "先不发"));
+      }
+      menu.push(panel.settleWorkButton(task.workId));
+    }
     return `<div class="task-wrap" data-task="${id}"><section class="panel task" aria-label="${esc(task.title)}">` +
       `<div class="row task-head"><a class="task-thumb" href="${esc(first)}" tabindex="-1" aria-hidden="true">${cover(state.covers.get(task.workId), 132, 74)}</a>` +
       `<div class="grow"><a class="task-title" href="${esc(first)}">${esc(task.title)}</a>` +
-      (chips || review ? `<div class="chips sub">${chips}${review}</div>` : "") + `</div>${actions}` +
-      `<span class="task-more">${moreMenu(menu, "作品更多操作")}</span></div>` +
-      pendingRows(task) + task.problems.map((p) => problemRow(task, p)).join("") +
+      (task.stale ? '<div class="say wait">这个已经发过了吗？</div>' : "") +
+      (chips || review ? `<div class="chips sub">${chips}${review}</div>` : "") + "</div>" +
+      (actions ? `<div class="acts">${actions}</div>` : "") +
+      (menu.length ? `<span class="task-more">${moreMenu(menu, "作品更多操作")}</span>` : "") + "</div>" +
+      pendingRows(task) + task.problems.map((p) => problemRow(task, p)).join("") + confirmDialog +
       `</section><a class="link" href="${esc(first)}">看内容、改标题或时间</a></div>`;
   }
 
@@ -403,10 +428,15 @@
   function render() {
     const data = state.data;
     if (!data) return;
-    const tasks = tasksOf(data);
+    const allTasks = tasksOf(data);
+    const tasks = allTasks.filter((task) => !task.stale);
+    const staleTasks = allTasks.filter((task) => task.stale);
+    const staleOpen = main.querySelector?.("[data-stale-works]")?.open;
     const waiting = data.waitingForLogin ?? [];
     const primary = tasks.find((task) => batchOf(task).length)?.workId;
-    const busy = (data.awaiting?.length ?? 0) || (data.problems?.length ?? 0) || waiting.length || data.relogin?.length || data.egress?.pausedCount;
+    const staleIds = new Set(data.staleWorkIds);
+    const busy = data.awaiting?.some((w) => !staleIds.has(w.workId)) || data.problems?.some((p) => !staleIds.has(p.workId)) ||
+      waiting.length || data.relogin?.length || data.egress?.pausedCount;
     const now = new Date();
     main.innerHTML = panel.actionContent(
       `<div class="hd"><h1>今天</h1><span class="sub">${now.getMonth() + 1} 月 ${now.getDate()} 日 ${WD[now.getDay()]}</span></div>` +
@@ -417,7 +447,9 @@
       waitingSections(waiting) +
       upcomingSection(data.scheduled ?? []) +
       canceledSection(data.canceled ?? []) +
-      recentSection(data.results ?? []));
+      recentSection(data.results ?? []) +
+      (staleTasks.length ? `<details class="panel stale-works"${staleOpen ? " open" : ""} data-stale-works><summary>早就过期的作品（${staleTasks.length}）</summary>` +
+        `<div>${staleTasks.map((task) => taskBlock(task, false)).join("")}</div></details>` : ""));
   }
 
   async function act(fn, okMessage) {
@@ -444,10 +476,29 @@
     return title && title !== task.title ? title : task.cuts.length > 1 ? `成片 ${index + 1}` : "成片";
   };
 
+  function sendStaleWork(task) {
+    const batch = batchOf(task);
+    if (!batch.length) return;
+    act(async () => {
+      const failures = [];
+      const waits = new Set();
+      let confirmed = 0;
+      // 逐条发，只处理确认框列出的这批稿。
+      for (const p of batch) {
+        try {
+          const result = await VK.publishNow(p.id);
+          confirmed += 1;
+          if (result?.waitingForLogin) waits.add(reloginText(p.platform));
+        } catch (err) {
+          failures.push(`${pfName(p.platform)} · ${cutName(task, p.cutId)}：${err.message || "没成功"}`);
+        }
+      }
+      window.VKShell?.toast([`已确认 ${confirmed} 条`, ...failures, ...waits].join("；"));
+    });
+  }
+
   /** 一个作品一次确认：待确认的成片逐支确认，部分没成功时说清是哪支。两个按钮各自就是一次确认。 */
-  function confirmWork(workId, mode) {
-    const task = tasksOf(state.data).find((t) => t.workId === workId);
-    if (!task) return;
+  function confirmWork(task, mode) {
     const batch = batchOf(task);
     act(async () => {
       const lines = [];
@@ -480,12 +531,29 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-confirm],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
+    const el = event.target.closest("[data-confirm],[data-stale-send],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     const problem = (id) => state.data.problems?.find((p) => p.publishId === id);
 
-    if (d.confirm) { confirmWork(d.confirm, d.mode); return; }
+    if (d.confirm || d.staleSend) {
+      const task = tasksOf(state.data).find((t) => t.workId === (d.confirm ?? d.staleSend));
+      if (!task) return;
+      if (task.stale) {
+        if (d.staleSend) {
+          const dialog = el.closest("dialog[open]");
+          if (dialog) {
+            dialog.close();
+            sendStaleWork(task);
+          }
+        } else if (d.mode === "now") {
+          el.closest("[data-task]")?.querySelector("[data-stale-confirm-dialog]")?.showModal();
+        }
+      } else if (d.confirm) {
+        confirmWork(task, d.mode);
+      }
+      return;
+    }
     if (d.skipWork) { skipWork(d.skipWork); return; }
     if (d.settleWork) {
       act(async () => {
@@ -554,7 +622,7 @@
       ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
       ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.canceled ?? []), ...(state.data.results ?? []),
     ],
-    editing: () => Boolean(main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    editing: () => Boolean(main.querySelector("[data-review-form], [data-stale-confirm-dialog][open], [data-action-controls]:disabled")),
     refresh: (canDraw) => shell.retryRead(async () => {
       if (!canDraw() || await refresh({ canDraw }) === false) return false;
       await shell.refreshTodo(state.data);
