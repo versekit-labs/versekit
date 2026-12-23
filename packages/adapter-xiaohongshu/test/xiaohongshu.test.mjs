@@ -18,7 +18,8 @@ const { buildHandlers } = await import("../../core/src/adapters.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
 const { applyPublishError, applyPublishResult } = await import("../../core/src/publish-flow.mjs");
-const { showWork } = await import("../../core/src/store.mjs");
+const { publishAttemptEvidenceFile, showWork } = await import("../../core/src/store.mjs");
+const { createRunner, queuePublish } = await import("../../core/src/runner.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 const { planImageNote, rejectionSentenceOf, submitAndWait, submitVerdict, NET_HOOK } = await import("../src/image-note.mjs");
 
@@ -1077,17 +1078,37 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "uncertain-re
       },
     }]);
     const failure = ["unreadable", "uncertain-receipt", "disabled", "left-form", "timeout-after"].includes(scenario);
-    const run = handlers.publish({ target_id: publishId });
-    if (scenario === "timeout-before") await assert.rejects(run, { code: "timeout" });
-    else assert.equal((await run).state, failure ? "notify_pending" : "published");
-    const row = db().prepare("SELECT state, external_id, error_message FROM publish WHERE id = ?").get(publishId);
-    if (scenario.startsWith("timeout")) {
+    const timedOut = scenario.startsWith("timeout");
+    if (timedOut) {
+      const { account_id } = db().prepare("SELECT account_id FROM publish WHERE id = ?").get(publishId);
+      queuePublish({ id: publishId, account_id }, { runAfter: Date.now() - 1 });
+      await createRunner({ handlers }).tick();
+      const runs = db().prepare("SELECT state FROM run WHERE target_id = ?").all(publishId);
+      assert.deepEqual(runs.map(({ state }) => state), [before ? "failed" : "done"]);
+    } else {
+      assert.equal((await handlers.publish({ target_id: publishId })).state, failure ? "notify_pending" : "published");
+    }
+    const row = db().prepare("SELECT state, external_id, error_code, error_message FROM publish WHERE id = ?").get(publishId);
+    if (timedOut) {
       assert.equal(row.state, before ? "failed" : "notify_pending");
+      assert.equal(row.error_code, before ? "timeout" : "result_unconfirmed");
       assert.match(row.error_message, new RegExp(XHS_VERIFICATION_TIMEOUT));
-      const event = db().prepare("SELECT payload_json FROM event WHERE publish_id=? AND type='publish.attempt_failed'").get(publishId);
-      const { evidence, error_code: errorCode } = JSON.parse(event.payload_json);
-      assert.equal(errorCode, before ? "timeout" : "result_unconfirmed");
+      const event = db().prepare("SELECT id, payload_json FROM event WHERE publish_id=? AND type='publish.attempt_failed'").get(publishId);
+      const { message, evidence, error_code: errorCode } = JSON.parse(event.payload_json);
+      assert.equal(errorCode, row.error_code);
+      assert.equal(message.split("\n")[0], XHS_VERIFICATION_TIMEOUT);
+      const screenshot = publishAttemptEvidenceFile(event.id, "screenshot");
+      assert.equal(readFileSync(screenshot, "utf8"), "verification screenshot");
       assert.equal(readFileSync(evidence.screenshot, "utf8"), "verification screenshot");
+      const { failureEvidence, unconfirmedHistory } = showWorkInScope(workId, null).cuts[0].publishes[0];
+      if (before) {
+        assert.equal(unconfirmedHistory, undefined);
+        assert.deepEqual(failureEvidence.map(({ screenshot }) => screenshot), [`/media/publish-attempt/${event.id}/screenshot`]);
+      } else {
+        assert.equal(failureEvidence, undefined);
+        assert.match(unconfirmedHistory.message, new RegExp(XHS_VERIFICATION_TIMEOUT));
+        assert.equal(publishAttemptEvidenceFile(unconfirmedHistory.screenshot.split("/")[3], "screenshot"), screenshot);
+      }
     } else if (!failure) {
       assert.equal(row.external_id, scenario === "existing" ? "already-posted" : "verified-note");
     }

@@ -17,6 +17,7 @@ import { copyBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
+import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
@@ -1448,15 +1449,34 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
   for (const publish of view.cuts.flatMap((cut) => cut.publishes)) {
     const kinds = byPublish.get(publish.id);
     if (kinds) publish.followups = [...kinds.values()];
+    let reviewScreenshot;
+    if (resultUnconfirmed({ state: publish.state, error_code: publish.error?.code })) {
+      const review = latestUnconfirmedEvent(conn, publish.id);
+      if (review) {
+        const payload = asObject(review.payload_json);
+        const message = payload.message ?? publish.error.message;
+        reviewScreenshot = unconfirmedScreenshot(payload, message);
+        publish.unconfirmedHistory = {
+          at: review.created_at,
+          message,
+          ...(localEvidenceFile(review.account_id, reviewScreenshot, /\.png$/) ?
+            { screenshot: `/media/publish-attempt/${encodeURIComponent(review.id)}/screenshot` } : {}),
+        };
+      }
+    }
     const failures = [];
     const coverHistory = [];
     for (const row of attempts.all(publish.id)) {
-      const { message, evidence, filename, kind, hint } = asObject(row.payload_json);
+      const { message, evidence, filename, kind, hint, error_code: errorCode } = asObject(row.payload_json);
       const at = row.created_at;
       if (["publish.attempt_failed", "publish.needs_followup"].includes(row.type) && kind === "notes" && typeof hint === "string" && hint) {
         (publish.notes ??= []).push({ at, hint });
       }
       if (row.type === "publish.attempt_failed" && (evidence || kind !== "notes")) {
+        // 扫码超时的两条事件共用一张截图，当前待核对的经过已展示这张图。
+        if (publish.platform === "xiaohongshu" && errorCode === "result_unconfirmed" &&
+            typeof message === "string" && message.startsWith(XHS_VERIFICATION_TIMEOUT) && publish.unconfirmedHistory?.screenshot &&
+            evidence?.screenshot === reviewScreenshot && !evidence.description) continue;
         const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
         failures.push({
           at,
@@ -1475,19 +1495,6 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
     if (latest?.message) publish.coverWarning = latest;
     if (latest?.filename) publish.coverSet = latest;
     if (coverHistory.length > 1) publish.coverHistory = coverHistory;
-    if (resultUnconfirmed({ state: publish.state, error_code: publish.error?.code })) {
-      const review = latestUnconfirmedEvent(conn, publish.id);
-      if (!review) continue;
-      const payload = asObject(review.payload_json);
-      const message = payload.message ?? publish.error.message;
-      const file = unconfirmedScreenshot(payload, message);
-      publish.unconfirmedHistory = {
-        at: review.created_at,
-        message,
-        ...(localEvidenceFile(review.account_id, file, /\.png$/) ?
-          { screenshot: `/media/publish-attempt/${encodeURIComponent(review.id)}/screenshot` } : {}),
-      };
-    }
   }
   return view;
 }
@@ -1505,16 +1512,20 @@ function unconfirmedScreenshot(payload, message) {
 
 /** 本机只按事件取现场。路径必须是发布账号 evidence 目录里的原始文件。 */
 export function publishAttemptEvidenceFile(eventId, kind) {
-  const filename = kind === "screenshot" ? /^douyin-publish-\d+\.png$/ :
-    kind === "description" ? /^douyin-description-\d+\.json$/ : null;
-  if (!filename) return null;
+  if (kind !== "screenshot" && kind !== "description") return null;
   const conn = open({ readonly: true });
-  const row = conn.prepare(`SELECT e.type, e.payload_json, p.id AS publish_id, p.account_id, p.state, p.error_code, p.error_message
-    FROM event e JOIN publish p ON p.id = e.publish_id WHERE e.id = ?
+  const row = conn.prepare(`SELECT e.type, e.payload_json, p.id AS publish_id, p.account_id, p.state, p.error_code, p.error_message, a.platform
+    FROM event e JOIN publish p ON p.id = e.publish_id JOIN account a ON a.id = p.account_id WHERE e.id = ?
     AND e.type IN ('publish.attempt_failed', 'publish.needs_human')`).get(eventId);
   if (!row) return null;
   const payload = asObject(row.payload_json);
-  if (row.type === "publish.attempt_failed") return localEvidenceFile(row.account_id, payload.evidence?.[kind], filename);
+  if (row.type === "publish.attempt_failed") {
+    if (row.platform === "xiaohongshu" && kind === "screenshot") {
+      return localEvidenceFile(row.account_id, payload.evidence?.screenshot, /^xiaohongshu-publish-\d+\.png$/);
+    }
+    const filename = kind === "screenshot" ? /^douyin-publish-\d+\.png$/ : /^douyin-description-\d+\.json$/;
+    return localEvidenceFile(row.account_id, payload.evidence?.[kind], filename);
+  }
   if (kind !== "screenshot" || payload.reason !== "result_unconfirmed" || payload.to !== "notify_pending") return null;
 
   // 旧事件没存自己的错误文字。只允许当前稿的最新一次待核对事件使用行上的原因。
