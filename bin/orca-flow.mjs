@@ -4,7 +4,7 @@
 //
 // 分工：
 //   - GitHub（issue label、PR、验收判定）是给人看的事实源，读写只经 bin/agentctl.mjs。
-//   - Orca 管执行：Task 与依赖、worker 放置（new-top-level / 已有 worktree）、复用同一终端、
+//   - Orca 管执行：Task 与依赖、worker 放置（new-child / 已有 worktree）、复用同一终端、
 //     liveness / attention、回收。脚本不建 worktree、不加锁、不写登记文件，
 //     每一轮都从「GitHub 现状 + orca task-list / worker-list」重新算该做什么（可重入、幂等）。
 //   - 收件箱归协调器 agent：tick 只 ack 纯事实类消息（worker_done / heartbeat / merge_ready），
@@ -654,42 +654,75 @@ export function disposable(path) {
 /** 目录里有没有不能丢的东西：未提交改动、不在任何远端的提交、除依赖与构建产物外的被忽略文件。 */
 export function dirtyReason(porcelainIgnored, unpushed) {
   const lines = String(porcelainIgnored ?? "").split("\n").filter(Boolean);
-  if (lines.some((l) => !l.startsWith("!!"))) return "有未提交的改动";
+  if (lines.some((l) => !l.startsWith("!!") && l !== "?? package-lock.json")) return "有未提交的改动";
   if (Number(unpushed) > 0) return `有 ${unpushed} 个提交不在任何远端`;
-  const kept = lines.map((l) => l.slice(3)).filter((f) => !disposable(f));
+  const kept = lines.filter((l) => l.startsWith("!!")).map((l) => l.slice(3)).filter((f) => !disposable(f));
   if (kept.length) return `有被忽略但可能要留的文件（${kept.slice(0, 3).join("、")}${kept.length > 3 ? " 等" : ""}）`;
   return null;
 }
 
-/** 合并后回收：issue 已关闭、目录干净、没人在用 → orca worktree rm。不干净就留着，日志说明一次。 */
-function cleanupWorktrees(state, dryRun) {
-  const busy = [];
-  const warned = join(STATE_DIR, "cleanup-warned");
-  let seen = "";
+/** 旧 Dispatch 可能还标着 retained，但已无资源记录。只认 Orca 明确确认失效的终端。 */
+function staleWorkerTerminal(w) {
+  const liveness = w.projection?.liveness;
+  if (!SETTLED.has(w.dispatchStatus) || w.resource !== null || !w.agentTerminalHandle ||
+      liveness?.verdict !== "unverifiable" || liveness.reason !== "missing_status") return false;
   try {
-    seen = readFileSync(warned, "utf8");
+    orca(["terminal", "show", "--terminal", w.agentTerminalHandle]);
+  } catch (err) {
+    return err.receipt?.error?.code === "terminal_handle_stale";
+  }
+  return false;
+}
+
+/** 合并后回收：issue 已关闭、目录干净、没人在用 → orca worktree rm。每个目录的同一原因只记一次。 */
+function cleanupWorktrees(state, dryRun) {
+  const warned = join(STATE_DIR, "cleanup-warned");
+  const seen = new Set();
+  try {
+    for (const key of readFileSync(warned, "utf8").split("\n")) seen.add(key);
   } catch {
     /* 没有 */
   }
-  for (const w of cleanupCandidates(worktrees(), { root: ROOT, busyPaths: busy })) {
+  for (const w of cleanupCandidates(worktrees(), { root: ROOT })) {
     const n = linkedIssueOf(w);
-    if (isActiveIssue(state, n)) continue;
-    const st = run(join(ROOT, "bin/ghx"), ["issue", "view", String(n), "--json", "state", "-q", ".state"]);
-    if (st.code !== 0 || st.stdout.trim() !== "CLOSED") continue;
-    const porcelain = run("git", ["-C", w.path, "status", "--porcelain", "--ignored"]);
-    if (porcelain.code !== 0) continue;
-    const unpushed = run("git", ["-C", w.path, "rev-list", "--count", "HEAD", "--not", "--remotes"]).stdout.trim() || "0";
-    const why = dirtyReason(porcelain.stdout, unpushed);
-    if (why) {
+    const skip = (why, detail = "") => {
       const key = `${w.path}\t${why}`;
-      if (!seen.includes(key)) {
-        log(`  ⚠ #${n} 已关闭，但 ${w.path} ${why}：不删，确认没用后 orca worktree rm`);
-        try {
-          appendFileSync(warned, key + "\n");
-        } catch {
-          /* 只是去重 */
-        }
+      if (seen.has(key)) return;
+      seen.add(key);
+      log(`  ⚠ 跳过回收 #${n} 的 worktree ${w.path}：${why}${detail ? `（${detail.trim().slice(0, 200)}）` : ""}`);
+      try {
+        appendFileSync(warned, key + "\n");
+      } catch {
+        /* 只是去重 */
       }
+    };
+    if (state.issues?.[n]) {
+      skip("issue 仍开着");
+      continue;
+    }
+    const st = run(join(ROOT, "bin/ghx"), ["issue", "view", String(n), "--json", "state", "-q", ".state"]);
+    if (st.code !== 0 || st.stdout.trim() !== "CLOSED") {
+      if (st.stdout.trim() === "OPEN" && st.code === 0) skip("issue 仍开着");
+      else skip("无法确认 GitHub issue 已关闭", st.stderr || st.stdout);
+      continue;
+    }
+    if (isActiveIssue(state, n, staleWorkerTerminal)) {
+      skip("还有未回收的 worker 终端");
+      continue;
+    }
+    const porcelain = run("git", ["-C", w.path, "status", "--porcelain", "--ignored"]);
+    if (porcelain.code !== 0) {
+      skip("无法检查 git status", porcelain.stderr);
+      continue;
+    }
+    const unpushed = run("git", ["-C", w.path, "rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    if (unpushed.code !== 0) {
+      skip("无法检查未推送提交", unpushed.stderr);
+      continue;
+    }
+    const why = dirtyReason(porcelain.stdout, unpushed.stdout.trim());
+    if (why) {
+      skip(why);
       continue;
     }
     if (dryRun) {
@@ -700,19 +733,19 @@ function cleanupWorktrees(state, dryRun) {
       orca(["worktree", "rm", "--worktree", `id:${w.id}`, "--force"]);
       log(`  · 回收 #${n} 的 worktree（已关闭、干净）：${w.path}`);
     } catch (err) {
-      log(`  ✗ 回收 worktree ${w.path}：${err.message.slice(0, 200)}`);
+      skip("Orca 删除失败", err.message);
     }
   }
 }
 
 /** issue 还开着，或它还有没回收的终端（在跑、交活待定、保留中）→ 不动它的目录。 */
-export function isActiveIssue(state, n) {
+export function isActiveIssue(state, n, staleTerminal = () => false) {
   if (state.issues?.[n]) return true;
   const byTask = new Map((state.tasks ?? []).map((t) => [t.id, t]));
   return (state.workers ?? []).some((w) => {
     if (parseTaskTitle(byTask.get(w.taskId)?.task_title)?.issue !== n) return false;
     if (w.projection?.liveness?.verdict === "exited") return false;
-    return !["released", "exited"].includes(w.terminalState);
+    return !["released", "exited"].includes(w.terminalState) && !staleTerminal(w);
   });
 }
 
@@ -757,7 +790,7 @@ function startWorker(ctx, { taskId, placement, channel, label, dryRun, retryOf }
   else if (channel.agent === "opencode") target.push("--agent", "opencode");
   else target.push("--agent", channel.agent, "--model", channel.model);
   if (placement.worktreeId) target.push("--worktree", `id:${placement.worktreeId}`);
-  else if (!placement.terminal) target.push("--worktree", "new-top-level", "--name", placement.name, "--repo", `id:${ctx.repoId}`, "--setup", "run");
+  else if (!placement.terminal) target.push("--worktree", "new-child", "--base-branch", "origin/main", "--name", placement.name, "--repo", `id:${ctx.repoId}`, "--setup", "run");
   const args = ["orchestration", "worker-start", "--run", ctx.runId, "--from", ctx.from, "--task", taskId, ...target];
   if (retryOf) args.push("--retry-of", retryOf);
   if (dryRun) {
@@ -1560,7 +1593,7 @@ export async function tick({ dryRun = false } = {}) {
     if (dryRun) break;
   }
 
-  // 6. 实现：s:ready → s:doing；Orca 新建 worktree（官方 new-top-level 放置）。
+  // 6. 实现：s:ready → s:doing；复用本单 worktree，或在协调器下新建。
   while (free.freeBuild > 0) {
     const res = agentctlJson(["claim", "--role", "engineer", ...(dryRun ? ["--dry-run"] : [])]);
     for (const s of res.skipped ?? []) log(`  · #${s.number} 跳过：${s.why}`);

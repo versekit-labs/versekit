@@ -247,6 +247,11 @@ test("回收 worktree：有改动、有不在远端的提交、有要留的被�
   assert.equal(dirtyReason("!! node_modules/\n!! dist/\n!! .playwright-mcp/\n!! .impeccable/hook.cache.json\n!! packages/cli/node_modules/", "0"), null);
   assert.match(dirtyReason(" M a.js", "0"), /未提交/);
   assert.match(dirtyReason("?? new.txt", "0"), /未提交/);
+  assert.equal(dirtyReason("?? package-lock.json\n!! node_modules/", "0"), null);
+  assert.match(dirtyReason(" M package-lock.json", "0"), /未提交/);
+  assert.match(dirtyReason("?? packages/cli/package-lock.json", "0"), /未提交/);
+  assert.match(dirtyReason("?? package-lock.json\n?? new.txt", "0"), /未提交/);
+  assert.match(dirtyReason("?? package-lock.json", "2"), /2 个提交不在任何远端/);
   assert.match(dirtyReason("", "2"), /2 个提交不在任何远端/);
   assert.match(dirtyReason("!! .accept-evidence/ci.log", "0"), /被忽略但可能要留.*\.accept-evidence/);
   // 验收 #368 第 1 轮：任意层级的同名目录都算，按整段比
@@ -453,11 +458,14 @@ function fakeOrca() {
       };
       break;
     }
-    case "orchestration worker-release":
-      state.workers.find((row) => row.dispatchId === arg("--dispatch")).terminalState = "released";
+    case "orchestration worker-release": {
+      const w = state.workers.find((row) => row.dispatchId === arg("--dispatch"));
+      // Orca can acknowledge release while the legacy row remains retained (#1021).
+      if (w.resource !== null) w.terminalState = "released";
       save();
       result = {};
       break;
+    }
     case "orchestration task-create": {
       const depsArg = args.includes("--deps") ? arg("--deps") : null;
       const deps = depsArg === null ? [] : JSON.parse(depsArg);
@@ -483,12 +491,14 @@ function fakeOrca() {
       const retryOf = args.includes("--retry-of") ? arg("--retry-of") : null;
       const dispatchId = `start-${state.starts.length + 1}`;
       const worktree = arg("--worktree");
-      const worktreeId = worktree === "new-top-level" ? `repo::/wt/issue-${issue}` : worktree.slice(3);
+      const baseBranch = args.includes("--base-branch") ? arg("--base-branch") : null;
+      const from = arg("--from");
+      const worktreeId = worktree === "new-child" ? `repo::/wt/issue-${issue}` : worktree.slice(3);
       if (state.workers.some((w) => w.screen && w.resource.worktreeId === worktreeId && w.dispatchStatus === "dispatched")) {
         throw new Error("上一个 worker 还在同一 worktree 里跑");
       }
       const fail = state.fail[issue]?.includes(agent);
-      state.starts.push({ issue, taskId, agent, model, retryOf, dispatchId, worktree });
+      state.starts.push({ issue, taskId, agent, model, retryOf, dispatchId, worktree, baseBranch, from });
       state.workers.unshift({
         dispatchId, taskId, agent, model,
         dispatchStatus: fail ? "failed" : "dispatched", terminalState: fail ? "reclaimable" : "active",
@@ -502,7 +512,25 @@ function fakeOrca() {
       result = { status: "ready", dispatchId, effects: [{ kind: "worktree", id: worktreeId }] };
       break;
     }
+    case "terminal show": {
+      const terminal = state.terminals.find((entry) => entry.handle === arg("--terminal"));
+      if (!terminal) {
+        process.stdout.write(JSON.stringify({ ok: false, error: { code: "terminal_handle_stale" } }));
+        process.exit(1);
+      }
+      result = { terminal };
+      break;
+    }
     case "worktree list": result = { worktrees: state.worktrees }; break;
+    case "worktree rm": {
+      const id = arg("--worktree").slice(3);
+      if (!args.includes("--force")) throw new Error("cleanup requires --force");
+      state.removed.push(id);
+      state.worktrees = state.worktrees.filter((w) => w.id !== id);
+      save();
+      result = {};
+      break;
+    }
     case "worktree set": result = {}; break;
     default: throw new Error(`unexpected orca command: ${object} ${command}`);
   }
@@ -511,12 +539,12 @@ function fakeOrca() {
 
 async function offlineTick(t, {
   issues, pulls = [], prViews = {}, comments = {}, tasks = [], workers = [], worktrees = [],
-  fail = {}, lanes = 2, acceptMax = 0, deepSeek = [],
+  fail = {}, lanes = 2, acceptMax = 0, deepSeek = [], closedIssues = [], terminals = [],
 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
   const flowLog = join(dir, "orca-flow.log");
-  writeFileSync(fixture, JSON.stringify({ tasks, workers, worktrees, fail, reason: REASON, starts: [], stops: [], taskCreateDeps: [] }));
+  writeFileSync(fixture, JSON.stringify({ tasks, workers, worktrees, terminals, fail, reason: REASON, starts: [], stops: [], removed: [], taskCreateDeps: [] }));
   writeFileSync(join(dir, "run"), "offline-run");
   mkdirSync(join(dir, "home"));
   writeFileSync(join(dir, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
@@ -549,6 +577,11 @@ case "$1 $2" in
       *) printf '%s\\n' "$FIXTURE_PULLS" ;;
     esac ;;
   "pr view") node -e 'console.log(JSON.stringify(JSON.parse(process.env.FIXTURE_PR_VIEWS)[process.argv[1]] ?? {}))' "$3" ;;
+  "issue view")
+    case " $FIXTURE_CLOSED_ISSUES " in
+      *" $3 "*) echo CLOSED ;;
+      *) exit 87 ;;
+    esac ;;
   *) exit 87 ;;
 esac
 `, { mode: 0o755 });
@@ -589,7 +622,7 @@ esac
 
   const env = {
     ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: join(dir, "home"), FAKE_ORCA_STATE: fixture,
-    FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]),
+    FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]), FIXTURE_CLOSED_ISSUES: closedIssues.join(" "),
     FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_LANES: String(lanes), FLOW_ACCEPT_MAX: String(acceptMax),
     FLOW_STATE_DIR: dir, FLOW_LOG: flowLog, STATE_DIR: dir, RUN_FILE: join(dir, "run"),
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.url", GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
@@ -624,6 +657,54 @@ esac
     },
   };
 }
+
+test("ACC-harness-orca-20：旧 retained 句柄已失效，只剩 Setup 的关闭工单可回收；仍有 worker 或检查失败时记录一次", { skip: posixOnly }, async (t) => {
+  const clean = mkdtempSync(join(testState, "clean-worktree-"));
+  const git = (args) => execFileSync("git", ["-C", clean, ...args], { stdio: "pipe" });
+  git(["init"]);
+  writeFileSync(join(clean, ".gitignore"), "node_modules/\n");
+  git(["add", ".gitignore"]);
+  git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-m", "Fixture"]);
+  git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+  mkdirSync(join(clean, "node_modules"));
+  writeFileSync(join(clean, "node_modules", "dependency"), "");
+  writeFileSync(join(clean, "package-lock.json"), "{}");
+
+  const setupOnly = { id: "setup-only", repoId: "repo", path: clean, linkedIssue: 1021 };
+  const live = { id: "live", repoId: "repo", path: join(testState, "live"), linkedIssue: 1022 };
+  const missing = { id: "missing", repoId: "repo", path: join(testState, "missing"), linkedIssue: 1023 };
+  const runner = await offlineTick(t, {
+    issues: [], closedIssues: [1021, 1022, 1023],
+    worktrees: [setupOnly, live, missing],
+    terminals: [{ handle: "term_setup", title: "Setup", worktreeId: setupOnly.id }, { handle: "term_1022", worktreeId: live.id }],
+    tasks: [1021, 1022].map((n) => task(`t${n}`, taskTitle("impl", n), "completed")),
+    workers: [1021, 1022].map((n) => ({
+      ...worker(String(n), `t${n}`, { dispatchStatus: "completed", terminalState: "retained" }),
+      resource: null, projection: { liveness: { verdict: "unverifiable", reason: "missing_status" } },
+    })),
+  });
+  const result = await runner.tick();
+  assert.deepEqual(result.removed, [setupOnly.id]);
+  assert.match(result.log, /回收 #1021 的 worktree/);
+  const next = await runner.tick();
+  assert.deepEqual(next.removed, [setupOnly.id]);
+  assert.equal((next.log.match(/跳过回收 #1022.*还有未回收的 worker 终端/g) ?? []).length, 1);
+  assert.equal((next.log.match(/跳过回收 #1023.*无法检查 git status/g) ?? []).length, 1);
+});
+
+test("ACC-harness-orca-20：没有本单目录的返工新建子 worktree，已有目录的实现复用", { skip: posixOnly }, async (t) => {
+  const existing = { id: "repo::/wt/issue-1025", repoId: "repo", linkedIssue: 1025 };
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1024, "changes", "bin/worker-channel.sh"), boardIssue(1025, "ready", "bin/orca-flow.mjs")],
+    pulls: [{ number: 2024, body: "Closes #1024", head: { ref: "issue-1024", sha: testHead } }],
+    worktrees: [existing],
+  });
+  const { starts } = await runner.tick();
+  assert.deepEqual(starts.map(({ issue, worktree, baseBranch, from }) => [issue, worktree, baseBranch, from]), [
+    [1024, "new-child", "origin/main", "term_coordinator"],
+    [1025, `id:${existing.id}`, null, "term_coordinator"],
+  ]);
+});
 
 test("ACC-harness-void-01：void 后同 head 补派一次，补派任务完成后也不会重复派", { skip: posixOnly }, async (t) => {
   const issue = boardIssue(1021, "changes");
@@ -1081,7 +1162,7 @@ test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktre
   assert.deepEqual(result.starts.map(({ issue, taskId, agent, model, retryOf, worktree }) => [issue, taskId, agent, model, retryOf, worktree]), [
     [406, "impl", "antigravity", "gemini-4-neon-high", "d2", "id:repo::/wt/issue-406"],
     [407, "rework", "opencode", null, "r1", "id:repo::/wt/issue-407"],
-    [408, "new-task-2", "antigravity", "gemini-4-neon-high", null, "new-top-level"],
+    [408, "new-task-2", "antigravity", "gemini-4-neon-high", null, "new-child"],
   ]);
   assert.deepEqual(result.report.dispatched.map(({ issue, kind, rerouted }) => [issue, kind, rerouted]), [
     [406, "impl", true], [407, "rework", true], [408, "impl", undefined],
@@ -1100,10 +1181,10 @@ test("route-06：worker-start 当场失败便原地改派，三个通道均启�
   });
   const { starts, log, code, report } = await runner.tick();
   assert.deepEqual(starts.map(({ issue, agent, retryOf, worktree }) => [issue, agent, retryOf, worktree]), [
-    [406, "codex", null, "new-top-level"],
+    [406, "codex", null, "new-child"],
     [406, "antigravity", "start-1", "id:repo::/wt/issue-406"],
     [406, "opencode", "start-2", "id:repo::/wt/issue-406"],
-    [407, "codex", null, "new-top-level"],
+    [407, "codex", null, "new-child"],
   ]);
   assert.deepEqual(runner.labelChanges, [[406, "s:doing"], [407, "s:doing"], [406, "s:ready"]]);
   assert.equal(code, 10);
@@ -1154,10 +1235,10 @@ test("ACC-harness-route-09：旧 Claude 标签可正常派工，验收启动失�
     fail: { 566: ["opencode"] }, acceptMax: 1, deepSeek: ["volc"],
   });
   const { starts, tasks, log } = await runner.tick();
-  assert.deepEqual(starts.map(({ issue, agent, retryOf, worktree }) => [issue, agent, retryOf, worktree]), [
-    [566, "opencode", null, "new-top-level"],
-    [566, "antigravity", "start-1", "id:repo::/wt/issue-566"],
-    [567, "codex", null, "new-top-level"],
+  assert.deepEqual(starts.map(({ issue, agent, retryOf, worktree, baseBranch, from }) => [issue, agent, retryOf, worktree, baseBranch, from]), [
+    [566, "opencode", null, "new-child", "origin/main", "term_coordinator"],
+    [566, "antigravity", "start-1", "id:repo::/wt/issue-566", null, "term_coordinator"],
+    [567, "codex", null, "new-child", "origin/main", "term_coordinator"],
   ]);
   assert.equal(starts[0].taskId, starts[1].taskId);
   assert.match(tasks.find(({ id }) => id === starts[1].taskId).spec, new RegExp(testHead));

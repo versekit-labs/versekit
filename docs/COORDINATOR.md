@@ -13,7 +13,7 @@
 | 层 | 谁管 | 内容 |
 |---|---|---|
 | 给人看的事实源 | GitHub（经 `bin/agentctl.mjs`） | issue 的 `s:*` / `hold:human`、PR、验收判定、合并闸门、返工轮数 |
-| 执行 | Orca 原生 | Task 与依赖、`worker-start` 放置（`--worktree new-top-level` 由 Orca 建目录）、交活后复用同一终端、`worker-list` 的 liveness / attention、`worker-release` |
+| 执行 | Orca 原生 | Task 与依赖、`worker-start` 放置（`--worktree new-child --base-branch origin/main` 由 Orca 在协调器下建目录）、交活后复用同一终端、`worker-list` 的 liveness / attention、`worker-release` |
 | 判断 | 协调器（你） | 回答 worker 提问、裁定口径、向人汇报；不写业务代码 |
 
 Orca 不做验收、不管合并（核实过 1.4.237 全部命令）：验收是派一个独立的 DeepSeek worker 写判定，合并只走 `agentctl merge` 的闸门。
@@ -52,10 +52,15 @@ pgrep -fl 'orca-flow\[versekit\]'                   # 后台 watch 在不在
 | 0 收件箱 | `check`：一批里只有 `worker_done` / `heartbeat` / `merge_ready` 就 ack；有 `question` / `escalation` **不 ack**，日志写「⚠ 需要协调器」、`tick` 退出码 10，别的段照常跑 |
 | 1 迁移、合并 | `agentctl tick --apply`（doing → review）；`agentctl merge --pending`（PASS + 闸门全绿就合，FAIL / 冲突打回 `s:changes`） |
 | 2 交活的终端 | 实现 / 返工交活后 `worker-retain`（等验收结论，FAIL 时让同一个 agent 接着改）；验收交活、或 issue 已离开 review/accept/changes 的 `worker-release` |
+| 2 回收 worktree | GitHub 确认 issue 已关闭、worker 终端已回收、Git 检查通过后，执行 `worktree rm --force`。只剩 Setup 终端时可回收，同一目录的同一跳过原因只记一次 |
 | 3 放行 | 实现 / 返工在跑的少于 `FLOW_LANES`（默认 2）时 `agentctl release-queued`：`s:queued` → `s:ready` |
 | 4 验收 | `s:review` 且当前 head 没有判定：建 Task `vk#N 验收 <head7>`，在**本单的 worktree** 里起 opencode（DeepSeek，`bin/worker-channel.sh` + `bin/opencode-model.sh` 选路），同时最多 `FLOW_ACCEPT_MAX`（默认 1）个 |
 | 5 返工 | `s:changes`：`agentctl claim --role rework`，建 Task `vk#N 返工 r<k>`；原实现终端还保留着、进程活着就 `worker-start --terminal <它>` 复用，否则在本单 worktree 起新 agent |
-| 6 实现 | `s:ready`：`agentctl claim --role engineer`，建 Task `vk#N 实现`，`worker-start --worktree new-top-level --name issue-N`，再 `worktree set --issue N` 把单子挂到 Orca 卡片上 |
+| 6 实现 | `s:ready`：`agentctl claim --role engineer`，建 Task `vk#N 实现`，复用本单 worktree 或新建 `issue-N`，再 `worktree set --issue N` 把单子挂到 Orca 卡片上 |
+
+实现、返工、验收都优先复用本单已有 worktree。需要创建时，`worker-start --from <协调器终端> --worktree new-child --base-branch origin/main` 让 Orca 使用协调器所在的 worktree 作父级，用 `orca worktree list --json` 的 `parentWorktreeId` 核对。
+
+回收时允许丢掉未跟踪的根目录 `package-lock.json`，以及受忽略的依赖、构建产物和缓存。已跟踪的锁文件改动、子目录里未跟踪的锁文件、其他待提交改动和远端没有的提交都会拦住回收。旧 worker 已结算、没有资源记录，且 Orca 查证其终端句柄已失效时，历史保留状态不会拦住回收。
 
 Task 标题 `vk#<issue> <实现|返工 r<k>|验收 <head7>>` 是脚本与 Orca 之间唯一的对应关系，不要手建同名 Task。
 任务书里 versekit 专属的约束（8788 端口、真机红线、登录窗口）在 `.orca-kit/flow-rules.md`，改约束改这个文件，不改脚本。
