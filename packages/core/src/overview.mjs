@@ -509,7 +509,9 @@ export const TODAY_DEFINITIONS = {
 };
 const RESULTS_LIMIT = 20;
 const AWAITING = new Set(["pending_confirm", "notify_pending", "draft_pending"]);
-const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
+const TODAY_STALE_AFTER_MS = 72 * 3600e3;
+const RUNNING = new Set(["auto_running", "draft_running"]);
+const SCHEDULED = new Set(["queued", ...RUNNING]);
 const isAwaiting = (row) => AWAITING.has(row.state) && !resultUnconfirmed(row);
 
 function problemRows(rows, settledPublished) {
@@ -526,7 +528,7 @@ function problemRows(rows, settledPublished) {
 function todayRows(conn, groupId) {
   return conn
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt,
+      `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt, p.updated_at AS updatedAt,
               p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId, p.overrides_json,
               p.account_id AS accountId, a.platform, a.handle, a.state AS accountState, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
               w.title AS workTitle, c.title AS cutTitle, v.language
@@ -594,10 +596,22 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     ...(r.state === "pending_confirm" && r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
   });
 
+  const awaitingRows = rows.filter(isAwaiting);
+  const problemEntries = problemRows(rows, settledPublished);
+  const scheduledRows = rows.filter((r) => SCHEDULED.has(r.state));
+  // 只有存在待办才有作品卡片。队列里的新计划或正在发送的稿可以阻止整张卡片被收起。
+  const todoRows = [...awaitingRows, ...problemEntries.map(({ row }) => row)];
+  const staleWorks = new Set(todoRows.map((r) => r.workId));
+  const cutoff = now - TODAY_STALE_AFTER_MS;
+  for (const r of [...todoRows, ...scheduledRows]) {
+    const at = r.scheduledAt ?? r.updatedAt;
+    if (RUNNING.has(r.state) || !Number.isFinite(at) || at > cutoff) staleWorks.delete(r.workId);
+  }
+
   // 等确认：作品 → 成片 → 平台稿。
   const notes = duplicatePublishNotes(rows);
   const works = new Map();
-  for (const r of rows.filter(isAwaiting)) {
+  for (const r of awaitingRows) {
     if (!works.has(r.workId)) works.set(r.workId, { workId: r.workId, title: r.workTitle, cuts: new Map() });
     const w = works.get(r.workId);
     const key = r.cutId ?? `none:${r.id}`;
@@ -613,7 +627,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     if (count) arrivals.push({ workId: work.workId, count, message: relayArrivalMessage(work.title, count) });
   }
 
-  const problems = problemRows(rows, settledPublished).map(({ row, pendingEdit }) => {
+  const problems = problemEntries.map(({ row, pendingEdit }) => {
     const error = row.error_code ? { code: row.error_code, message: row.error_message } : null;
     if (!pendingEdit) return { ...item(row), error };
 
@@ -632,7 +646,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   });
 
   const byTime = (a, b) => (a.scheduledAt ?? Infinity) - (b.scheduledAt ?? Infinity) || a.publishId.localeCompare(b.publishId);
-  const scheduled = rows.filter((r) => SCHEDULED.has(r.state)).map(item).sort(byTime);
+  const scheduled = scheduledRows.map(item).sort(byTime);
   const byPlatform = new Map();
   for (const publish of scheduled.filter((p) => p.waitingForLogin)) {
     const platform = copyPlatformOf(publish.platform);
@@ -686,6 +700,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   return {
     group: scope ? { id: scope.id, name: scope.name } : null,
     awaiting,
+    staleWorkIds: [...staleWorks],
     arrivals,
     problems,
     relogin,

@@ -41,7 +41,7 @@ function group(name) {
 const account = (g, platform, name) => handlers["account.add"]({ platform, name, group: g.name }).id;
 
 /** 直接写一条发布与它的快照：测的是聚合口径，不经过调度和适配器。 */
-function insertPublish({ workId, accountId, state = "published", publishedAt = null, scheduledAt = null, cutId = null, play = null, snapshotAt = null, error = null }) {
+function insertPublish({ workId, accountId, state = "published", publishedAt = null, scheduledAt = null, updatedAt = null, cutId = null, play = null, snapshotAt = null, error = null }) {
   const pid = id("pub");
   const { platform } = conn().prepare("SELECT platform FROM account WHERE id = ?").get(accountId);
   const externalId = play == null ? null : platform === "bilibili" ? `BV${String(seq).padStart(10, "0")}` : String(720_000_000_000_000 + seq);
@@ -50,7 +50,7 @@ function insertPublish({ workId, accountId, state = "published", publishedAt = n
       `INSERT INTO publish (id, work_id, account_id, state, scheduled_at, published_at, cut_id, error_code, error_message, created_at, updated_at, external_id)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     )
-    .run(pid, workId, accountId, state, scheduledAt, publishedAt, cutId, error?.code ?? null, error?.message ?? null, 1 + seq, 1 + seq, externalId);
+    .run(pid, workId, accountId, state, scheduledAt, publishedAt, cutId, error?.code ?? null, error?.message ?? null, 1 + seq, updatedAt ?? 1 + seq, externalId);
   if (play != null) {
     recordSnapshot({ publishId: pid, capturedAt: snapshotAt ?? publishedAt + DAY, source: "api", status: "ok", metrics: { play } });
   }
@@ -332,6 +332,41 @@ test("ACC-v2-group-01 两个账号组互不串；默认当前组，--group 指�
 });
 
 // ---------------------------------------------------------------- today 四块
+
+test("ACC-today-stale-01 用每条待办的计划时间或更新时间判断整张作品卡片", () => {
+  const g = group("今天旧作品");
+  const accounts = [
+    account(g, "bilibili", "@old-bili"),
+    account(g, "tiktok", "@old-tiktok"),
+  ];
+  const cutoff = NOW - 3 * DAY;
+  const pending = { state: "pending_confirm", scheduledAt: cutoff - 1, updatedAt: NOW };
+  const cases = [
+    ["全部过期", [pending, { state: "blocked", scheduledAt: cutoff - DAY }], true],
+    ["一条将来", [pending, { ...pending, scheduledAt: NOW + DAY }], false],
+    ["一条近期待办", [pending, { state: "blocked", scheduledAt: cutoff + 1 }], false],
+    ["正好 72 小时", [{ ...pending, scheduledAt: cutoff }], true],
+    ["差 1 毫秒满 72 小时", [{ ...pending, scheduledAt: cutoff + 1 }], false],
+    ["未排期但更新时间过期", [{ state: "pending_confirm", updatedAt: cutoff - 1 }], true],
+    ["未排期但更新时间较近", [{ state: "pending_confirm", updatedAt: cutoff + 1 }], false],
+    ["正在自动发布", [pending, { state: "auto_running", scheduledAt: cutoff - DAY }], false],
+    ["正在发平台草稿", [pending, { state: "draft_running", scheduledAt: cutoff - DAY }], false],
+    ["有已确认的新计划", [pending, { state: "queued", scheduledAt: NOW + DAY }], false],
+    ["只有已经发布的稿", [{ state: "published", publishedAt: cutoff - DAY }], false],
+  ];
+  const expected = [];
+  const awaitingIds = [];
+  for (const [title, rows, stale] of cases) {
+    const { id: workId, work: { cuts: [{ id: cutId }] } } = newWork(title);
+    if (stale) expected.push(workId);
+    if (rows.some((row) => row.state === "pending_confirm")) awaitingIds.push(workId);
+    rows.forEach((row, index) => insertPublish({ workId, cutId, accountId: accounts[index], ...row }));
+  }
+  const today = buildToday({ groupId: g.id, now: NOW });
+  assert.deepEqual(today.staleWorkIds, expected);
+  assert.deepEqual(today.awaiting.map((w) => w.workId), awaitingIds, "旧作品照常进入待确认计数");
+  assert.equal(today.problems.length, 2, "旧作品的失败稿照常进入问题计数");
+});
 
 test("ACC-v2-today-01 四块：等确认按成片、出了问题、等时间按时间排、满 24 小时的结果", () => {
   const g = group("今天组");
