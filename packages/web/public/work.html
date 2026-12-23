@@ -1102,9 +1102,25 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     main.innerHTML = `<div class="hd"><h1>作品详情</h1></div><a class="crumb" href="/works">← 作品</a><div class="panel empty">读不到这个作品：${esc(err.message)}</div>`;
   }
 
+  const editing = () => Boolean(state.ed || state.retryId || main.querySelector("[data-review-form], [data-action-controls]:disabled"));
+  const canRefreshVerification = () => !editing() && !shell.hasUnsavedInput();
+  let readingVerification = false;
+  shell.subscribeStream(async () => {
+    const running = allPubs(state.work).some((p) => p.platform === "xiaohongshu" &&
+      (p.state === "auto_running" || p.state === "draft_running" || (p.state === "queued" && (p.scheduledAt ?? 0) <= Date.now())));
+    if (!running || readingVerification || !canRefreshVerification()) return;
+    readingVerification = true;
+    try {
+      await load({ canDraw: canRefreshVerification });
+    } catch {
+      // 下一帧继续核对扫码状态。
+    } finally {
+      readingVerification = false;
+    }
+  });
   shell.watchPublishes({
     displayed: () => allPubs(state.work),
-    editing: () => Boolean(state.ed || state.retryId || main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    editing,
     refresh: (canDraw) => load({ canDraw }),
   });
 })();

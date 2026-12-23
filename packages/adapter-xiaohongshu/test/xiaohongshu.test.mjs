@@ -976,7 +976,10 @@ function verificationPage({ before = false, scenario, permissionError = false } 
       action("submit");
       clicks++;
       if ((scenario === "normal" && clicks === 1) || clicks === 2) receipt();
-      else challenge = true;
+      else {
+        challenge = true;
+        if (scenario === "uncertain-receipt") frames.push({ status: 200, body: { data: {} } });
+      }
     },
     async screenshot() { calls.push(["screenshot"]); return Buffer.from("verification screenshot"); },
   };
@@ -1025,7 +1028,7 @@ test("ACC-xhs-geo-01 先拒绝创作平台定位；CDP 拒绝设置时继续发�
   }
 });
 
-for (const scenario of ["auto", "retry", "existing", "unreadable", "disabled", "left-form", "manual-before", "manual-after", "timeout-before", "timeout-after", "image"]) {
+for (const scenario of ["auto", "retry", "existing", "unreadable", "uncertain-receipt", "disabled", "left-form", "manual-before", "manual-after", "timeout-before", "timeout-after", "image"]) {
   test(`ACC-xhs-verify 小红书扫码恢复 ${scenario}`, async (t) => {
     const image = scenario === "image";
     const file = image ? "picture.jpg" : "clip.mp4";
@@ -1073,7 +1076,7 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "disabled", "
         }),
       },
     }]);
-    const failure = ["unreadable", "disabled", "left-form", "timeout-after"].includes(scenario);
+    const failure = ["unreadable", "uncertain-receipt", "disabled", "left-form", "timeout-after"].includes(scenario);
     const run = handlers.publish({ target_id: publishId });
     if (scenario === "timeout-before") await assert.rejects(run, { code: "timeout" });
     else assert.equal((await run).state, failure ? "notify_pending" : "published");
@@ -1093,29 +1096,33 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "disabled", "
     assert.equal(waitingCount, scenario === "auto" ? 2 : 1);
     assert.equal(clearCount, waitingCount);
     assert.equal(fake.calls.filter(([name]) => name === "goto").length, 1);
-    assert.equal(fake.calls.filter(([name]) => name === "manager-goto").length, Number(["retry", "image", "existing", "unreadable", "disabled", "left-form"].includes(scenario)));
+    assert.equal(fake.calls.filter(([name]) => name === "manager-goto").length, Number(["retry", "image", "existing", "unreadable", "uncertain-receipt", "disabled", "left-form"].includes(scenario)));
   });
 }
 
-test("ACC-xhs-verify-01 等扫码暂停发布总时限和空闲时限，退出等待后恢复计时", async () => {
-  const publishId = fixture(join(imageDir("verification-deadline", ["clip.mp4"]), "clip.mp4"));
-  const waiting = Promise.withResolvers();
-  const resume = Promise.withResolvers();
-  const handlers = buildHandlers([{
-    platform: "xiaohongshu", publish: "web", collect: "none",
-    adapter: { publish: async ({ onVerificationWait, signal }) => {
-      onVerificationWait(600e3);
-      waiting.resolve(signal);
-      await resume.promise;
-      onVerificationWait(null);
-      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-    } },
-  }], { publishTimeoutMs: 60, publishMaxMs: 100 });
-  const run = handlers.publish({ target_id: publishId });
-  const signal = await waiting.promise;
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal(signal.aborted, false);
-  resume.resolve();
-  await assert.rejects(run, { code: "timeout" });
-  assert.equal(signal.aborted, true);
-});
+for (const submitted of [false, true]) {
+  test(`ACC-xhs-verify-01 等扫码暂停发布时限并恢复计时（已提交：${submitted}）`, async () => {
+    const publishId = fixture(join(imageDir(`verification-deadline-${submitted}`, ["clip.mp4"]), "clip.mp4"));
+    const waiting = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none",
+      adapter: { publish: async ({ onVerificationWait, onPublishSubmitted, signal }) => {
+        if (submitted) onPublishSubmitted();
+        onVerificationWait(600e3);
+        waiting.resolve(signal);
+        await resume.promise;
+        onVerificationWait(null);
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      } },
+    }], { publishTimeoutMs: 60, publishMaxMs: 100 });
+    const run = handlers.publish({ target_id: publishId });
+    const signal = await waiting.promise;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(signal.aborted, false);
+    resume.resolve();
+    if (submitted) assert.deepEqual(await run, { state: "notify_pending", error: "result_unconfirmed" });
+    else await assert.rejects(run, { code: "timeout" });
+    assert.equal(signal.aborted, true);
+  });
+}

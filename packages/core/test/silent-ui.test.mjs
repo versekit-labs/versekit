@@ -1143,3 +1143,29 @@ for (const page of ["today", "work"]) {
     assert.doesNotMatch(source(`${page}.html`), /if \(busy\) return/);
   });
 }
+
+for (const page of ["today", "work"]) {
+  test(`ACC-xhs-verify-02 ${page} 随实时流显示和清除扫码提示，发布状态不变`, async () => {
+    const { work, cut, routes } = workFixture();
+    const publish = cut.publishes[0];
+    Object.assign(publish, { platform: "xiaohongshu", state: "queued", scheduledAt: clock() - 1000 });
+    routes["/api/today"] = () => ({
+      awaiting: [],
+      scheduled: [{ ...publish, publishId: publish.id, workId: work.id, workTitle: work.title, cutId: cut.id }],
+    });
+    const ui = await openPage(page, routes);
+    ui.domReady();
+    const message = "小红书要你扫码验证：在发布机打开的窗口里扫一下，扫完会自动接着发";
+
+    // This publish is older than the stream's newest 20 rows, even after the queue starts it.
+    await ui.frame([]);
+    assert.ok(!ui.main.innerHTML.includes(message));
+    publish.state = "auto_running";
+    publish.verificationMessage = message;
+    await ui.frame([]);
+    assert.ok(ui.main.innerHTML.includes(message));
+    delete publish.verificationMessage;
+    await ui.frame([]);
+    assert.ok(!ui.main.innerHTML.includes(message));
+  });
+}

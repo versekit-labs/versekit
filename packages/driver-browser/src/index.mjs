@@ -1204,23 +1204,29 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     },
 
     /** 等文件控件出现再 setFileInputFiles；先校验文件存在，错误信息里带路径。 */
-    async upload(selectorExpr, files) {
+    async upload(selectorExpr, files, { beforePoll } = {}) {
       if (typeof selectorExpr !== "string" || !selectorExpr.trim()) throw new TypeError("upload 需要一个求值到文件控件的表达式");
       if (!Array.isArray(files) || !files.length) throw new TypeError("upload 需要至少一个文件路径");
       for (const file of files) {
         if (typeof file !== "string" || !isAbsolute(file)) throw new TypeError(`上传路径必须是绝对路径：${file}`);
         if (!existsSync(file)) throw new Error(`上传文件不存在：${file}`);
       }
-      const end = Date.now() + 30e3;
+      let end = Date.now() + 30e3;
       let objectId = null;
+      await send("DOM.enable");
       while (!objectId && Date.now() < end) {
+        if (beforePoll) end += await beforePoll();
         const r = await send("Runtime.evaluate", { expression: selectorExpr });
         if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
         objectId = r.result.objectId ?? null;
+        if (objectId && beforePoll) {
+          const waited = await beforePoll();
+          end += waited;
+          if (waited) objectId = null; // resolve the file input again after the document may have changed
+        }
         if (!objectId) await sleep(300);
       }
       if (!objectId) throw new Error("找不到上传控件（30 秒内没有出现）");
-      await send("DOM.enable");
       await send("DOM.setFileInputFiles", { objectId, files });
     },
 

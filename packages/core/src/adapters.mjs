@@ -390,6 +390,7 @@ export function buildHandlers(adapters, {
       let maxRemaining = maxMs;
       let maxStartedAt = Date.now();
       let verificationEvent;
+      let publishSubmitted = false;
       const endVerification = () => {
         if (!verificationEvent) return;
         emit({ type: "publish.verification_ended", publishId, payload: { waitingEventId: verificationEvent } });
@@ -406,7 +407,10 @@ export function buildHandlers(adapters, {
         const where = step ? `停在「${step}」` : "还没进入具体步骤";
         const recorded = recordedPublishError(adapter, publishId);
         const reason = absolute ? `发布达到 ${span}的绝对上限` : `发布超过 ${span}没有结果`;
-        deadline.reject(recorded ?? new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`));
+        const error = publishSubmitted
+          ? new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对：${reason}（${where}）`)
+          : new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`);
+        deadline.reject(recorded ?? error);
         controller.abort();
       };
       const reportProgress = () => {
@@ -431,23 +435,26 @@ export function buildHandlers(adapters, {
             step = String(label).slice(0, 80);
             reportProgress();
           },
-          ...(row.platform === "xiaohongshu" ? { onVerificationWait: (remainingMs) => {
-            if (finished) return;
-            if (remainingMs == null) {
-              if (!verificationEvent) return;
-              endVerification();
-              startMaxTimer();
-              reportProgress();
-            } else if (!verificationEvent) {
-              verificationEvent = emit({
-                type: "publish.verification_waiting", severity: "warn", publishId,
-                payload: { message: XHS_VERIFICATION_MESSAGE, expiresAt: Date.now() + remainingMs },
-              });
-              maxRemaining -= Date.now() - maxStartedAt;
-              clearTimeout(maxTimer);
-              clearTimeout(idleTimer);
-            }
-          } } : {}),
+          ...(row.platform === "xiaohongshu" ? {
+            onPublishSubmitted: () => { publishSubmitted = true; },
+            onVerificationWait: (remainingMs) => {
+              if (finished) return;
+              if (remainingMs == null) {
+                if (!verificationEvent) return;
+                endVerification();
+                startMaxTimer();
+                reportProgress();
+              } else if (!verificationEvent) {
+                verificationEvent = emit({
+                  type: "publish.verification_waiting", severity: "warn", publishId,
+                  payload: { message: XHS_VERIFICATION_MESSAGE, expiresAt: Date.now() + remainingMs },
+                });
+                maxRemaining -= Date.now() - maxStartedAt;
+                clearTimeout(maxTimer);
+                clearTimeout(idleTimer);
+              }
+            },
+          } : {}),
           onUploadProgress: reportProgress,
           onNote: (note) => {
             if (!finished && typeof note === "string" && note) notes.add(note);

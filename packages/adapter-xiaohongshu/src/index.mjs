@@ -75,7 +75,11 @@ function publishButtonReady(requireForm = false) {
 }
 
 function publishSuccessPage() {
-  return location.pathname.includes("/publish/success") || [...document.querySelectorAll("h1, [role=alert], [role=dialog]")]
+  if (location.pathname.includes("/publish/success")) return true;
+  if (!document.querySelector('input[placeholder*="标题"], [contenteditable="true"], textarea')) {
+    return /发布成功/.test(document.body?.innerText ?? "");
+  }
+  return [...document.querySelectorAll("h1, [role=alert], [role=dialog]")]
     .some((node) => node.getClientRects().length && !node.closest("[contenteditable], .tiptap") && /发布成功/.test(node.innerText));
 }
 
@@ -264,7 +268,7 @@ async function loadCoverImage(source) {
   }
 }
 
-async function confirmVideoCover(tab, sampleMatch, rememberDialog) {
+async function confirmVideoCover(tab, sampleMatch, rememberDialog, now) {
   const save = coverControl(COVER_SAVE, "(R) => R", "button, [role=button], input[type=button], input[type=submit]");
   const ready = `(() => {
     const dialog = (${coverDialog})(document);
@@ -278,28 +282,28 @@ async function confirmVideoCover(tab, sampleMatch, rememberDialog) {
     const image = [...dialog.querySelectorAll('img')].find(${sampleMatch});
     return { point, uploadedSource: image?.currentSrc || image?.src || '', dom: dialog.outerHTML.slice(0, ${COVER_DOM_LIMIT}) };
   })()`;
-  const end = Date.now() + 15e3;
+  const end = now() + 15e3;
   const message = "封面编辑框里的「完成」一直点不了";
   let uploadedSource = "";
-  while (Date.now() < end) {
-    const state = await tab.waitFor(ready, [], { timeout: Math.max(0, end - Date.now()), every: 250, what: "封面确认按钮可用" })
+  while (now() < end) {
+    const state = await tab.waitFor(ready, [], { timeout: Math.max(0, end - now()), every: 250, what: "封面确认按钮可用" })
       .catch((cause) => { throw new AdapterError("flaky_ui", message, { cause }); });
     if (state.closed) return uploadedSource;
-    if (Date.now() >= end) break;
+    if (now() >= end) break;
     rememberDialog(state.dom);
     // A verified dialog image may share its URL with a preview that cannot expose its pixels.
     if (state.uploadedSource) uploadedSource = state.uploadedSource;
     await tab.click(state.point);
     // The editor can rerender between locating the button and dispatching the mouse click.
     const closed = await tab.waitFor(COVER_CLOSED, [], {
-      timeout: Math.min(600, Math.max(0, end - Date.now())), every: 200, what: "封面编辑框关闭",
+      timeout: Math.min(600, Math.max(0, end - now())), every: 200, what: "封面编辑框关闭",
     }).catch(() => false);
     if (closed) return uploadedSource;
   }
   throw new AdapterError("flaky_ui", message);
 }
 
-async function setVideoCover(tab, cover, notes, rememberDialog) {
+async function setVideoCover(tab, cover, notes, rememberDialog, now) {
   const before = await tab.eval(COVER_PREVIEW);
   const thumbnail = await at(tab, coverThumbnail);
   if (!thumbnail) throw new AdapterError("flaky_ui", "小红书发表页上找不到封面缩略图");
@@ -346,7 +350,7 @@ async function setVideoCover(tab, cover, notes, rememberDialog) {
     }
     await tab.upload(COVER_INPUT, [cover]);
     const sampleMatch = `(image) => (${sameCover})((${coverSample})(image), ${JSON.stringify(expected)})`;
-    const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog);
+    const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog, now);
     await tab.waitFor(`(async () => {
       const source = ${COVER_PREVIEW};
       if (!source || source === ${JSON.stringify(before)}) return false;
@@ -515,13 +519,13 @@ const unconfirmed = (reason) => new AdapterError(
 );
 
 /** Guard the editor and listen on the same tab throughout the human handoff. */
-async function watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked }) {
+async function watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked, note }) {
   const responses = await tab.observeJson(PUBLISH_API, { includeStatus: true });
   let waitedMs = 0;
   let verified = 0;
   let firstClickAt = null;
   let manualSubmission = false;
-  let acceptedWithoutId = false;
+  let uncertainReceipt = false;
   let graceUntil;
   let responseUntil;
   let terminal;
@@ -530,7 +534,11 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
     const found = await responses.read();
     const successful = found.filter(({ status }) => status == null || (status >= 200 && status < 300));
     const id = successful.map(({ body }) => noteIdFromPublishResponse(body)).find(Boolean);
-    acceptedWithoutId ||= successful.some(({ body }) => body?.success !== false && (body?.success === true || body?.code === 0));
+    uncertainReceipt ||= successful.some(({ body }) => {
+      if (body?.success === false || [body?.code, body?.result].some((code) => typeof code === "number" && code !== 0)) return false;
+      return ![body?.message, body?.msg, body?.status_msg].some((message) =>
+        typeof message === "string" && (RISK_TEXT.test(message.trim()) || CODE_PROMPT.test(message.trim())));
+    });
     if (id) throw (terminal = new PublishObserved(id));
   };
   const pageState = () => tab.eval(listPageState, RISK_TEXT.source, CODE_PROMPT.source, { publishing: true }).catch(() => undefined);
@@ -544,7 +552,7 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
     const remaining = Math.max(0, VERIFY_BUDGET - waitedMs);
     onVerificationWait?.(remaining);
     try {
-      await tab.bringToFront().catch(() => {});
+      await tab.bringToFront().catch((err) => note(`未能把小红书扫码窗口带到前面：${err.message}`));
       for (;;) {
         signal?.throwIfAborted();
         await readOutcome();
@@ -580,7 +588,7 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
             throw unconfirmed("发表页已变化或还有发布请求正在处理");
           }
           await readOutcome();
-          if (responses.pending || acceptedWithoutId) {
+          if (responses.pending || uncertainReceipt) {
             if (retry) throw unconfirmed("已有发布请求或平台回执正在核对");
             manualSubmission = true;
             firstClickAt ??= Date.now() - waitedMs;
@@ -628,7 +636,7 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
       throw unconfirmed("扫码后无法确认发表页和发布按钮仍然可用");
     }
     await readOutcome();
-    if (responses.pending) throw unconfirmed("仍有发布请求正在处理");
+    if (responses.pending || uncertainReceipt) throw unconfirmed("已有发布请求或平台回执正在核对");
     if (!(await click({ retry: true }))) throw unconfirmed("再次出现扫码验证");
     return waitForResult({ retried: true });
   };
@@ -647,12 +655,16 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
   };
 
   const guarded = Object.create(tab);
-  for (const method of ["goto", "eval", "upload", "type", "key", "click", "send"]) {
+  for (const method of ["goto", "eval", "type", "key", "click", "send"]) {
     guarded[method] = async (...args) => {
       await check();
       return tab[method](...args);
     };
   }
+  guarded.upload = async (selector, files) => {
+    await check();
+    return tab.upload(selector, files, { beforePoll: check });
+  };
   guarded.waitFor = async (fn, args, options) => {
     await check();
     return tab.waitFor(fn, args, { ...options, beforePoll: check });
@@ -662,7 +674,7 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
     if (manualSubmission) return { noteId: await waitForResult(), state: "published" };
     return graceUntil == null ? null : { noteId: await resume(), state: "published" };
   };
-  return { guarded, check, click, waitForResult, resumeVerified, close: () => responses.close() };
+  return { guarded, check, click, waitForResult, resumeVerified, now, close: () => responses.close() };
 }
 
 /** 标题/正文的编辑器动作由视频与图文两条路径共用，避免「话题面板」「tiptap 焦点」两套实现。 */
@@ -728,7 +740,7 @@ async function uploadVideo(tab, file, step, { signal, onUploadProgress, checkVer
   signal?.throwIfAborted();
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, onPublishSubmitted, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -738,6 +750,10 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   let imagePlan;
   let missed = [];
   const notes = [];
+  const reportNote = (message) => {
+    notes.push(message);
+    onNote?.(message);
+  };
   const published = (noteId) => {
     if (missed.length) notes.push(`没有话题结果、已跳过：${missed.map((t) => `#${t}`).join(" ")}`);
     return {
@@ -825,9 +841,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     try {
       await tab.setPermission(CREATOR_ORIGIN, "geolocation", "denied");
     } catch (err) {
-      const message = `未能关闭小红书位置权限：${err.message}`;
-      notes.push(message);
-      onNote?.(message);
+      reportNote(`未能关闭小红书位置权限：${err.message}`);
     }
 
     const verify = async (sinceMs, strict = false) => {
@@ -838,7 +852,13 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         await manager.close().catch(() => {});
       }
     };
-    watch = await watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked: () => { clicked = true; } });
+    watch = await watchPublish(tab, {
+      signal, onVerificationWait, step, verify, note: reportNote,
+      onClicked: () => {
+        clicked = true;
+        onPublishSubmitted?.();
+      },
+    });
     const editor = watch.guarded;
     await openPublishForm(editor);
 
@@ -866,7 +886,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       try {
         await setVideoCover(editor, cover, notes, (dom) => {
           if (dom) dialogDom = dom;
-        });
+        }, watch.now);
         coverSet = true;
       } catch (err) {
         await watch.check();

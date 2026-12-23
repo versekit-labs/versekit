@@ -259,12 +259,13 @@ export async function submitAndWait(
   { budgetMs = SUBMIT_BUDGET_MS, settleMs = UPLOAD_SETTLE_MS, gaps = RETRY_GAPS_MS, every = 500, verify = async () => null, onClicked = () => {}, submission } = {},
 ) {
   await tab.eval(NET_HOOK).catch(() => {});
-  const start = Date.now();
+  const now = submission?.now ?? Date.now;
+  const start = now();
   const deadline = start + budgetMs;
 
   // 1) 图片在服务端处理完才算就绪：等上传请求清零（等不到也不卡死，照样去点，再看效果）。
   step("等待图片上传请求完成");
-  for (const end = Math.min(deadline, start + settleMs); Date.now() < end; ) {
+  for (const end = Math.min(deadline, start + settleMs); now() < end; ) {
     const s = await snapshot(tab);
     await submission?.check();
     if (s && s.uploads === 0) break;
@@ -308,9 +309,9 @@ export async function submitAndWait(
     }
 
     const gap = gaps[Math.min(clicks - 1, gaps.length - 1)];
-    const windowEnd = Math.min(deadline, Date.now() + gap);
+    const windowEnd = Math.min(deadline, now() + gap);
     let submitted = false;
-    while (Date.now() < (submitted ? deadline : windowEnd)) {
+    while (now() < (submitted ? deadline : windowEnd)) {
       await sleep(every);
       const s = await snapshot(tab);
       const recovered = await submission?.resumeVerified();
@@ -346,9 +347,9 @@ export async function submitAndWait(
     }
 
     if (submitted) {
-      return await settle(`平台已开始处理，但 ${Math.round((Date.now() - start) / 1000)} 秒内没有等到结果`);
+      return await settle(`平台已开始处理，但 ${Math.round((now() - start) / 1000)} 秒内没有等到结果`);
     }
-    const remaining = deadline - Date.now();
+    const remaining = deadline - now();
     const clickable = last?.btn === "false|false";
     if (remaining < Math.min(3e3, gaps[0]) || !clickable || (!observable && clicks >= 2)) {
       const why = !clickable
