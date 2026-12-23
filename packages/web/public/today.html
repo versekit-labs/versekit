@@ -366,6 +366,16 @@
     }).join("");
   }
 
+  function verificationSection(scheduled) {
+    const rows = scheduled.filter((p) => p.verificationMessage);
+    if (!rows.length) return "";
+    return `<section aria-label="扫码验证"><div class="panel">${rows.map((p) => row({ cuts: [] }, p, {
+      note: "",
+      words: `<div>${esc(p.workTitle)}</div><div class="sub" role="status">${esc(p.verificationMessage)}</div>`,
+      actions: btnLink(workUrl(p.workId, { cutId: p.cutId, publishId: p.publishId }), "看作品"),
+    })).join("")}</div></section>`;
+  }
+
   /** 接下来要发：只列已确认还没发的（现在发的确认后已经在发，不在这里，ACC-v3-time-07）。 */
   function upcomingSection(all) {
     const list = all.filter((p) => p.state === "queued" && !p.waitingForLogin && (p.paused || p.scheduledAt == null || p.scheduledAt > Date.now()))
@@ -415,6 +425,7 @@
       (busy ? "" : '<div class="panel calm">今天没有要你处理的。新作品送到后会出现在这里。</div>') +
       tasks.map((task) => taskBlock(task, task.workId === primary)).join("") +
       waitingSections(waiting) +
+      verificationSection(data.scheduled ?? []) +
       upcomingSection(data.scheduled ?? []) +
       canceledSection(data.canceled ?? []) +
       recentSection(data.results ?? []));

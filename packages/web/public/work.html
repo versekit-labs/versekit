@@ -642,6 +642,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         ? `<div class="faint clip">标题：${esc(p.title)}</div>` : "";
       const visibility = p.platform === "youtube" ? { friends: "不公开", private: "私享" }[p.visibility] : null;
       const extras = [
+        p.verificationMessage ? `<div class="say wait" role="status">${esc(p.verificationMessage)}</div>` : "",
         duplicateHint(p, hasCopyFix),
         loginAdvisory(p) ? `<div class="sub">${pendingLoginHtml(p)}</div>` : "",
         missed ? `<div class="sub">${esc(missed)}</div>` : "",

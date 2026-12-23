@@ -461,21 +461,40 @@ export function listWorksInScope(works, groupId) {
     });
 }
 
+/** The latest verification event applies only while the publish is still running. */
+export function activePublishVerification(publishId, now = Date.now()) {
+  const event = open().prepare(
+    `SELECT e.id, e.type, json_extract(e.payload_json, '$.message') AS message,
+            json_extract(e.payload_json, '$.expiresAt') AS expiresAt
+       FROM event e JOIN publish p ON p.id = e.publish_id
+      WHERE e.publish_id = ? AND p.state IN ('auto_running', 'draft_running')
+        AND e.type IN ('publish.verification_waiting', 'publish.verification_ended')
+      ORDER BY e.rowid DESC LIMIT 1`,
+  ).get(publishId);
+  return event?.type === "publish.verification_waiting" && event.expiresAt > now ? event : null;
+}
+
+function verificationFields(publishId, state, now) {
+  if (state !== "auto_running" && state !== "draft_running") return {};
+  const event = activePublishVerification(publishId, now);
+  return event ? { verificationMessage: event.message } : {};
+}
+
 /** 单个作品只留这个组账号的平台稿；成片与版本照旧（它们不属于账号），状态按留下的重算。 */
 export function showWorkInScope(workId, groupId, options) {
   const work = showWork(workId, options);
-  if (!groupId) return work;
-  const ids = new Set(
+  const ids = groupId ? new Set(
     open()
       .prepare("SELECT p.id FROM publish p JOIN account a ON a.id = p.account_id WHERE p.work_id = ? AND a.group_id = ?")
       .all(workId, groupId)
       .map((r) => r.id),
-  );
+  ) : null;
   const cuts = work.cuts.map((c) => {
-    const publishes = c.publishes.filter((p) => ids.has(p.id));
-    return { ...c, publishes, status: deriveStatus(publishes.map(statusState)) };
+    const publishes = c.publishes.filter((p) => !ids || ids.has(p.id))
+      .map((p) => ({ ...p, ...verificationFields(p.id, p.state) }));
+    return { ...c, publishes, status: ids ? deriveStatus(publishes.map(statusState)) : c.status };
   });
-  return { ...work, cuts, status: deriveStatus(cuts.flatMap((c) => c.publishes.map(statusState))) };
+  return { ...work, cuts, status: ids ? deriveStatus(cuts.flatMap((c) => c.publishes.map(statusState))) : work.status };
 }
 
 /**
@@ -589,6 +608,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   const pausedSet = new Set(pausedAccountIds());
   const item = (r) => ({
     ...baseItem(r),
+    ...verificationFields(r.id, r.state, now),
     paused: pausedSet.has(r.accountId),
     ...(r.state === "queued" && r.accountState === "expired" ? { waitingForLogin: true } : {}),
     ...(r.state === "pending_confirm" && r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),

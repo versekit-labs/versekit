@@ -180,3 +180,21 @@ test("ACC-data-04：采集拉起的新实例两分钟空闲回收", async (t) =>
   const idleTimers = timers.mock.calls.map(({ arguments: [, ms] }) => ms).filter((ms) => ms >= 120e3);
   assert.deepEqual(idleTimers, [120e3, 600e3]);
 });
+
+test("ACC-xhs-geo-01 假 CDP 只拒绝创作平台的地理位置权限，然后导航", async (t) => {
+  const log = join(HOME, "permission-cdp.jsonl");
+  process.env.FAKE_CHROME_CDP_LOG = log;
+  t.after(async () => {
+    delete process.env.FAKE_CHROME_CDP_LOG;
+    await d.closeAllAccounts();
+  });
+  const tab = await d.openAccount({ accountId: "acc_geo" });
+  const origin = "https://creator.xiaohongshu.com";
+  await tab.setPermission(origin, "geolocation", "denied");
+  await tab.goto("about:blank", { waitUntil: "commit" });
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(commands.filter(({ method }) => method?.startsWith("Browser.") || method === "Page.navigate").map(({ method, params }) => [method, params]), [
+    ["Browser.setPermission", { origin, permission: { name: "geolocation" }, setting: "denied" }],
+    ["Page.navigate", { url: "about:blank" }],
+  ]);
+});

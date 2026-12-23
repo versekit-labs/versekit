@@ -36,6 +36,7 @@ import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery, postStorageReady } from "./store.mjs";
 import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, youtubeVisibilityOf } from "./store.mjs";
+import { activePublishVerification } from "./overview.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
 
 const RETRY_AFTER_MS = 60e3;
@@ -122,6 +123,10 @@ export async function deliverPending({ channel, binding, handlers = {}, log = ()
         continue;
       }
     } else {
+      if (event.type === "publish.verification_waiting" && activePublishVerification(event.publish_id, now)?.id !== event.id) {
+        markDelivery(conn, event.id, channel.channel, "skipped", null, now);
+        continue;
+      }
       const context = eventCardContext(event, { includeRemoved: true });
       card = renderEventCard(event, context, { now });
       if (!card && event.type === "publish.needs_followup") {

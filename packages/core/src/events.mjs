@@ -26,6 +26,8 @@ export const EVENTS = {
   "publish.attempt_failed": { severity: "warn", required: false, internal: true },
   "publish.degraded": { severity: "warn", required: false, card: "publish" },
   "publish.needs_human": { severity: "warn", required: true, card: "publish" },
+  "publish.verification_waiting": { severity: "warn", required: true, card: "publish" },
+  "publish.verification_ended": { severity: "info", internal: true },
   "publish.needs_followup": { severity: "warn", required: true, card: "publish" },
   "publish.cover_not_set": { severity: "warn", required: false, internal: true },
   "publish.cover_set": { severity: "info", required: false, internal: true },
@@ -102,6 +104,9 @@ export const EVENTS = {
   "run.failed": { severity: "critical", required: false, internal: true },
   "run.interrupted": { severity: "warn", required: false, internal: true },
 };
+
+export const XHS_VERIFICATION_MESSAGE = "小红书要你扫码验证：在发布机打开的窗口里扫一下，扫完会自动接着发";
+export const XHS_VERIFICATION_TIMEOUT = "小红书要扫码验证，等了 10 分钟没有完成";
 
 export const EVENT_TYPES = Object.keys(EVENTS);
 export const relayArrivalMessage = (title, count) => `新到 1 期：${title}，${count} 条等你确认`;

@@ -301,6 +301,10 @@ function simulatedVideoPage(scenario, uploadText = "", { videoSize = [1080, 1440
   const tab = {
     async goto(url) { navigations.push(url); },
     async eval(expr, ...args) {
+      if (typeof expr === "function") {
+        if (expr.name === "listPageState") return null;
+        if (expr.name === "publishSuccessPage") return true;
+      }
       if (expr.includes("?.value")) return title;
       if (expr.includes("publish/success") || expr.includes("upload-input") || expr.includes("activeElement")) return true;
       if (expr.includes("scrollIntoView") && expr.includes("placeholder")) return [5, 0];
@@ -355,10 +359,16 @@ function simulatedVideoPage(scenario, uploadText = "", { videoSize = [1080, 1440
       }
     },
     async type(value) { if (clicks.at(-1) === 5) title = value; },
-    async clickInShadow(host, label) { clicks.push(label); },
-    async collectJson(match, run) {
-      await run();
-      return [{ body: { success: true, data: { id: "xhs_cover" } } }];
+    async clickInShadow(host, label, { beforePress }) {
+      if (await beforePress() === false) return false;
+      clicks.push(label);
+    },
+    async setPermission() {},
+    async observeJson() {
+      return {
+        read: async () => clicks.includes("发布") && !tab.noReceipt ? [{ body: { success: true, data: { id: "xhs_cover" } } }] : [],
+        close() {},
+      };
     },
     async screenshot() { return Buffer.from("offline screenshot"); },
   };
@@ -551,6 +561,12 @@ test("ACC-xhs-cover-01 改版页面可设封面并发布，同为 3:4 的首帧�
   }
 });
 
+const emptyNoteManager = async () => ({
+  async goto() {},
+  async collectJson(_match, run) { await run(); return []; },
+  async close() {},
+});
+
 test("ACC-cover-08 发布前失败或发布结果待确认时仍保留封面警告与取证", async () => {
   const dir = imageDir("video-cover-unconfirmed", ["clip.mp4", "version.jpg"]);
   const cover = join(dir, "version.jpg");
@@ -564,12 +580,9 @@ test("ACC-cover-08 发布前失败或发布结果待确认时仍保留封面警�
         return waitFor(expr, args, options);
       };
     } else {
-      tab.collectJson = async (_match, run) => {
-        await run();
-        return [];
-      };
+      tab.noReceipt = true;
     }
-    await assert.rejects(adapter.publish({ publishId, tab, covers: { "3:4": cover } }), (error) => {
+    await assert.rejects(adapter.publish({ publishId, tab, covers: { "3:4": cover }, openTab: emptyNoteManager }), (error) => {
       assert.equal(error.code, outcome);
       applyPublishError(publishId, error);
       return true;
@@ -669,6 +682,7 @@ for (const retry of [false, true]) {
         publish: (input) => adapter.publish({
           ...input,
           tab,
+          openTab: emptyNoteManager,
           onStep(step) {
             input.onStep(step);
             if (step === "填写标题") eventsBeforeTitle = coverEvents.all(publishId);
@@ -690,10 +704,7 @@ for (const retry of [false, true]) {
 
     const verified = simulatedVideoPage("ok");
     tab = verified.tab;
-    tab.collectJson = async (_match, run) => {
-      await run();
-      return [];
-    };
+    tab.noReceipt = true;
     assert.deepEqual(await handlers.publish(run), { state: "notify_pending", error: "result_unconfirmed" });
     assert.equal(verified.clicks.filter((label) => label === "发布").length, 1);
 
@@ -889,4 +900,222 @@ test("planNote uses the title edited before confirmation (overrides.title)", () 
   assert.equal(planNote(base).title, "作品元标题");
   assert.equal(planNote({ ...base, overrides_json: JSON.stringify({ title: "改后的标题" }) }).title, "改后的标题");
   assert.equal(planNote({ work_title: "原标题", overrides_json: "{bad json" }).title, "原标题");
+});
+
+const { buildToday, showWorkInScope } = await import("../../core/src/overview.mjs");
+const { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } = await import("../../core/src/events.mjs");
+
+function verificationPage({ before = false, scenario, permissionError = false } = {}) {
+  const calls = [];
+  const frames = [];
+  let challenge = false;
+  let path = "/publish/publish";
+  let clicks = 0;
+  let uploads = 0;
+  let afterScan = 0;
+  const receipt = () => frames.push({ status: 200, body: { success: true, data: { id: "verified-note" } } });
+  const action = (name, ...args) => {
+    assert.equal(challenge, false, `${name} must leave the verification dialog to the operator`);
+    calls.push([name, ...args]);
+  };
+  const node = (innerText, editor = false) => ({
+    innerText, getClientRects: () => [1], closest: () => editor ? {} : null,
+  });
+  const document = {
+    title: "小红书创作服务平台",
+    body: { innerText: "标题与正文都含有安全验证。" },
+    querySelector(selector) { return selector.includes("input[placeholder") ? {} : null; },
+    querySelectorAll() {
+      return challenge ? [node("请完成安全验证")] : [node("正文里的安全验证", true)];
+    },
+  };
+  const tab = {
+    async setPermission(...args) {
+      action("permission", ...args);
+      if (permissionError) throw new Error("fake CDP refused");
+    },
+    async observeJson() {
+      action("listen");
+      return { read: async () => frames, close: () => calls.push(["unlisten"]) };
+    },
+    async goto(url) { action("goto", url); },
+    async bringToFront() {
+      assert.equal(challenge, true);
+      calls.push(["front"]);
+    },
+    async waitFor(fn, args, options) { await options.beforePoll(); return true; },
+    async upload() {
+      action("upload");
+      uploads++;
+      if (before) challenge = true;
+    },
+    async eval(fn, ...args) {
+      if (fn.name === "listPageState") {
+        const context = createContext({ document, location: { pathname: path } });
+        return runInContext(`(${fn})(...${JSON.stringify(args)})`, context);
+      }
+      if (fn.name === "publishSuccessPage") return false;
+      if (fn.name === "publishButtonReady") return path === "/publish/publish" && scenario !== "disabled";
+      action("eval");
+      if (fn.includes("JSON.stringify({") && fn.includes("__vkNet")) {
+        return JSON.stringify({ btn: "false|false", uploads: 0 });
+      }
+      if (fn.includes("img-idx")) return '["1"]';
+      if (fn.includes("VISIBILITY") || fn.includes("e.innerText.trim() : ''")) return "公开";
+      if (fn.includes("?.value")) return "测试标题";
+      if (fn.includes("scrollIntoView") && fn.includes("placeholder")) return [5, 0];
+      if (fn.includes("ready:")) return { ready: true, text: document.body.innerText };
+      if (fn.includes("feature-guide")) return false;
+      return true;
+    },
+    async click() { action("click"); },
+    async type() { action("type"); },
+    async key() { action("key"); },
+    async clickInShadow(_host, _text, { beforePress }) {
+      if (await beforePress() === false) return false;
+      action("submit");
+      clicks++;
+      if ((scenario === "normal" && clicks === 1) || clicks === 2) receipt();
+      else challenge = true;
+    },
+    async screenshot() { calls.push(["screenshot"]); return Buffer.from("verification screenshot"); },
+  };
+  const openTab = async ({ background }) => {
+    assert.equal(background, true);
+    action("open-manager");
+    assert.ok(Date.now() - afterScan >= 30e3, "完整等过 30 秒接口回执");
+    return {
+      async goto(url) { action("manager-goto", url); },
+      async close() { action("manager-close"); },
+      async collectJson(_match, run) {
+        await run();
+        if (scenario === "unreadable") return [];
+        if (scenario === "existing") return [{ body: { data: { notes: [
+          { id: "already-posted", title: "测试标题", post_time: Date.now() },
+        ] } } }];
+        return [{ body: { data: { notes: [] } } }];
+      },
+    };
+  };
+  function scan({ manual = false, auto = false } = {}) {
+    assert.equal(challenge, true);
+    challenge = false;
+    afterScan = Date.now();
+    if (manual || auto) receipt();
+    if (scenario === "left-form") path = "/publish/success";
+  }
+  return { tab, openTab, calls, scan, clicks: () => clicks, uploads: () => uploads };
+}
+
+test("ACC-xhs-geo-01 先拒绝创作平台定位；CDP 拒绝设置时继续发布并留经过", async () => {
+  for (const permissionError of [false, true]) {
+    const publishId = fixture(join(imageDir(`geo-${permissionError}`, ["clip.mp4"]), "clip.mp4"));
+    const fake = verificationPage({ scenario: "normal", permissionError });
+    const notes = [];
+    const result = await adapter.publish({ publishId, ...fake, onNote: (note) => notes.push(note) });
+    assert.equal(result.id, "verified-note");
+    assert.deepEqual(fake.calls.slice(0, 3), [
+      ["permission", "https://creator.xiaohongshu.com", "geolocation", "denied"],
+      ["listen"],
+      ["goto", "https://creator.xiaohongshu.com/publish/publish?source=official"],
+    ]);
+    assert.equal(notes.length, Number(permissionError));
+    if (permissionError) assert.match(notes[0], /未能关闭小红书位置权限/);
+    assert.ok(!fake.calls.some(([call]) => call === "front"), "正文里的安全验证不触发等待");
+  }
+});
+
+for (const scenario of ["auto", "retry", "existing", "unreadable", "disabled", "left-form", "manual-before", "manual-after", "timeout-before", "timeout-after", "image"]) {
+  test(`ACC-xhs-verify 小红书扫码恢复 ${scenario}`, async (t) => {
+    const image = scenario === "image";
+    const file = image ? "picture.jpg" : "clip.mp4";
+    const asset = join(imageDir(`verify-${scenario}`, [file]), file);
+    const publishId = fixture(asset);
+    const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
+    const before = ["auto", "manual-before", "timeout-before"].includes(scenario);
+    const fake = verificationPage({ scenario, before });
+    const actualNow = Date.now;
+    let offset = 0;
+    t.mock.method(Date, "now", () => actualNow() + offset);
+    let waitingCount = 0;
+    let clearCount = 0;
+    const messages = () => [
+      buildToday().scheduled.find((p) => p.publishId === publishId)?.verificationMessage,
+      showWorkInScope(workId, null).cuts[0].publishes[0].verificationMessage,
+    ];
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none",
+      adapter: {
+        publish: (input) => adapter.publish({
+          ...input, tab: fake.tab, openTab: fake.openTab,
+          onVerificationWait(remaining) {
+            input.onVerificationWait(remaining);
+            if (remaining == null) {
+              clearCount++;
+              assert.deepEqual(messages(), [undefined, undefined]);
+              offset += 30e3;
+              return;
+            }
+            waitingCount++;
+            assert.deepEqual(messages(), [XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_MESSAGE]);
+            assert.ok(remaining > 0 && remaining <= 600e3);
+            // The browser must still be on the same page, with no additional upload or click.
+            const calls = fake.calls.length;
+            queueMicrotask(() => {
+              assert.deepEqual(fake.calls.slice(calls), [["front"]]);
+              if (scenario.startsWith("timeout")) offset += remaining;
+              else fake.scan({
+                manual: scenario.startsWith("manual"),
+                auto: scenario === "auto" && waitingCount === 2,
+              });
+            });
+          },
+        }),
+      },
+    }]);
+    const failure = ["unreadable", "disabled", "left-form", "timeout-after"].includes(scenario);
+    const run = handlers.publish({ target_id: publishId });
+    if (scenario === "timeout-before") await assert.rejects(run, { code: "timeout" });
+    else assert.equal((await run).state, failure ? "notify_pending" : "published");
+    const row = db().prepare("SELECT state, external_id, error_message FROM publish WHERE id = ?").get(publishId);
+    if (scenario.startsWith("timeout")) {
+      assert.equal(row.state, before ? "failed" : "notify_pending");
+      assert.match(row.error_message, new RegExp(XHS_VERIFICATION_TIMEOUT));
+      const event = db().prepare("SELECT payload_json FROM event WHERE publish_id=? AND type='publish.attempt_failed'").get(publishId);
+      const { evidence, error_code: errorCode } = JSON.parse(event.payload_json);
+      assert.equal(errorCode, before ? "timeout" : "result_unconfirmed");
+      assert.equal(readFileSync(evidence.screenshot, "utf8"), "verification screenshot");
+    } else if (!failure) {
+      assert.equal(row.external_id, scenario === "existing" ? "already-posted" : "verified-note");
+    }
+    assert.equal(fake.uploads(), 1);
+    assert.equal(fake.clicks(), ["retry", "image"].includes(scenario) ? 2 : before && scenario !== "auto" ? 0 : 1);
+    assert.equal(waitingCount, scenario === "auto" ? 2 : 1);
+    assert.equal(clearCount, waitingCount);
+    assert.equal(fake.calls.filter(([name]) => name === "goto").length, 1);
+    assert.equal(fake.calls.filter(([name]) => name === "manager-goto").length, Number(["retry", "image", "existing", "unreadable", "disabled", "left-form"].includes(scenario)));
+  });
+}
+
+test("ACC-xhs-verify-01 等扫码暂停发布总时限和空闲时限，退出等待后恢复计时", async () => {
+  const publishId = fixture(join(imageDir("verification-deadline", ["clip.mp4"]), "clip.mp4"));
+  const waiting = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const handlers = buildHandlers([{
+    platform: "xiaohongshu", publish: "web", collect: "none",
+    adapter: { publish: async ({ onVerificationWait, signal }) => {
+      onVerificationWait(600e3);
+      waiting.resolve(signal);
+      await resume.promise;
+      onVerificationWait(null);
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    } },
+  }], { publishTimeoutMs: 60, publishMaxMs: 100 });
+  const run = handlers.publish({ target_id: publishId });
+  const signal = await waiting.promise;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(signal.aborted, false);
+  resume.resolve();
+  await assert.rejects(run, { code: "timeout" });
+  assert.equal(signal.aborted, true);
 });
