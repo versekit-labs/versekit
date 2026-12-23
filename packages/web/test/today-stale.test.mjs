@@ -31,10 +31,13 @@ async function render({ awaiting, problems = [], staleWorkIds = [] }) {
     addEventListener(type, handler) { if (type === "click") listeners.push(handler); },
     querySelector: () => null,
   };
-  const notices = [];
   const calls = [];
   const toasts = [];
-  const ui = { accept: false };
+  const dialog = {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  };
   const data = { awaiting, problems, staleWorkIds, results: [{
     workId: "recent", workTitle: "最近发出的作品", platform: "bilibili", multiple: 3,
   }] };
@@ -60,10 +63,6 @@ async function render({ awaiting, problems = [], staleWorkIds = [] }) {
       watchPublishes() {},
       toast: (message) => toasts.push(message),
     },
-    confirm(message) {
-      notices.push(message);
-      return ui.accept;
-    },
   };
   const document = {
     getElementById: () => main,
@@ -74,14 +73,17 @@ async function render({ awaiting, problems = [], staleWorkIds = [] }) {
   await vm.runInContext(todaySrc, sandbox);
 
   const clickWorkAction = async (dataset) => {
-    listeners[0]({ target: { closest: () => ({ dataset }) } });
+    listeners[0]({ target: { closest: () => ({
+      dataset,
+      closest: (selector) => selector === "[data-task]" ? { querySelector: () => dialog } : dialog.open ? dialog : null,
+    }) } });
     await nextTurn();
   };
-  return { main, notices, calls, toasts, ui, clickWorkAction };
+  return { main, calls, toasts, dialog, clickWorkAction };
 }
 
 test("ACC-today-stale-02 旧作品把现在就发放进菜单，先核对发往平台并提醒重复", async () => {
-  const { main, notices, calls, ui, clickWorkAction } = await render({
+  const { main, calls, dialog, clickWorkAction } = await render({
     awaiting: [old], problems: [problem], staleWorkIds: ["old"],
   });
   assert.match(main.innerHTML, /这个已经发过了吗？/);
@@ -91,25 +93,33 @@ test("ACC-today-stale-02 旧作品把现在就发放进菜单，先核对发往�
   assert.match(main.innerHTML, /去设置/);
   assert.match(main.innerHTML, /再试一次/);
 
-  await clickWorkAction({ confirm: "old", mode: "now" });
-  assert.equal(notices.length, 1);
-  assert.match(notices[0], /B站/);
-  assert.match(notices[0], /抖音/);
-  assert.match(notices[0], /已.*发过.*重复/);
-  assert.doesNotMatch(notices[0], /TikTok|YouTube/);
+  const confirmation = main.innerHTML.match(/<dialog[^>]*>(.*?)<\/dialog>/)[1];
+  assert.match(confirmation, /B站/);
+  assert.match(confirmation, /抖音/);
+  assert.match(confirmation, /已.*发过.*重复/);
+  assert.doesNotMatch(confirmation, /TikTok|YouTube/);
+  assert.match(confirmation, /<form method="dialog"><button class="btn" autofocus>取消/);
+  assert.equal(dialog.open, false);
+  await clickWorkAction({ staleSend: "old" });
   assert.deepEqual(calls, []);
 
-  ui.accept = true;
   await clickWorkAction({ confirm: "old", mode: "now" });
-  assert.equal(notices.length, 2);
+  assert.equal(dialog.open, true);
+  assert.deepEqual(calls, []);
+  dialog.close();
+  assert.deepEqual(calls, []);
+
+  await clickWorkAction({ confirm: "old", mode: "now" });
+  await clickWorkAction({ staleSend: "old" });
+  assert.equal(dialog.open, false);
   assert.deepEqual(calls, [["now", "old-douyin"], ["now", "old-bilibili"]]);
 });
 
 test("ACC-today-stale-02 都处理完了直接执行现有作品操作", async () => {
-  const { main, calls, notices, toasts, clickWorkAction } = await render({ awaiting: [old], staleWorkIds: ["old"] });
+  const { main, calls, dialog, toasts, clickWorkAction } = await render({ awaiting: [old], staleWorkIds: ["old"] });
   await clickWorkAction({ settleWork: "old" });
   assert.deepEqual(calls, [["settle", "old"]]);
-  assert.deepEqual(notices, []);
+  assert.equal(dialog.open, false);
   assert.deepEqual(toasts, ["已收起 2 条，作品页里可以逐条恢复"]);
   assert.doesNotMatch(main.innerHTML, /早就过期的作品/);
 });

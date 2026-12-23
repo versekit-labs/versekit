@@ -20,6 +20,9 @@
 .stale-works > summary{padding:8px 16px;min-height:36px;font-weight:600;cursor:pointer}
 .stale-list{display:grid;gap:8px;padding:8px 16px 16px}
 .stale-list a.t{display:inline-flex;align-items:center;min-height:32px}
+.stale-confirm{max-width:min(420px,calc(100% - 32px));margin:auto;padding:20px;color:var(--ink);background:var(--paper)}
+.stale-confirm p{margin:8px 0 16px}
+.stale-confirm form{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 @media (max-width:1040px){.focus{grid-template-columns:minmax(0,1fr)}.others{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:560px){.oth{flex-wrap:wrap}.oth .a{margin-left:0}}
 </style></head>
@@ -39,9 +42,11 @@ const issueRow = ({ w, c, x }, i) => `<div class="oth bad"><span class="st bad">
 function staleCard(w, iss) {
   const pending = pendingOf(w);
   const batch = pending.filter((x) => !x.solo);
+  const platforms = [...new Set(batch.map((x) => PF[x.pf][1]))].join('、');
   return `<article class="panel stale-list"><div class="oth"><img class="cv" src="${w.cover}" width="52" height="39" alt=""><div class="bd"><a class="t" href="${workLink(w)}">${esc(w.title)}</a><div class="sub">这个已经发过了吗？</div></div><div class="a"><button class="btn" data-settle="${w.id}">都处理完了</button>${batch.length ? `<details><summary class="btn" aria-label="作品更多操作">⋯</summary><button class="btn" data-send="${w.id}">现在就发</button></details>` : ''}</div></div>
     ${pending.filter((x) => x.solo).map((x) => `<div class="oth">${pfn(x.pf)}<a class="btn" href="${workLink(w)}">去处理</a></div>`).join('')}
-    ${iss.map((r, i) => r.w === w ? issueRow(r, i) : '').join('')}</article>`;
+    ${iss.map((r, i) => r.w === w ? issueRow(r, i) : '').join('')}
+    ${batch.length ? `<dialog class="panel stale-confirm" aria-labelledby="stale-send-${w.id}"><h2 id="stale-send-${w.id}">现在发到${esc(platforms)}？</h2><p>已经发过的内容会重复发布。</p><form method="dialog"><button class="btn" autofocus>取消</button><button class="btn" type="button" data-send-confirm="${w.id}">确认发送</button></form></dialog>` : ''}</article>`;
 }
 function draw() {
   const up = upcoming(); const iss = issues();
@@ -80,7 +85,7 @@ function draw() {
   if (W) main.querySelector('#cp').append(confirmPanel(W, W.cuts.find((x) => x.id === cur), { onDone: () => { const nx = W.cuts.find((x) => cutPending(x).length); if (nx) cur = nx.id; } }));
   if (stale.size) main.insertAdjacentHTML('beforeend', `<details class="panel stale-works"${open ? ' open' : ''}><summary>早就过期的作品（${stale.size}）</summary><div class="stale-list">${[...stale].map((w) => staleCard(w, iss)).join('')}</div></details>`);
 }
-main.addEventListener('click', (e) => { if (e.target.closest('[data-sw]')) { setTimeout(() => location.reload(), 0); return; } const b = e.target.closest('[data-c],[data-x],[data-p],[data-settle],[data-send]'); if (!b) return; const ds = b.dataset;
+main.addEventListener('click', (e) => { if (e.target.closest('[data-sw]')) { setTimeout(() => location.reload(), 0); return; } const b = e.target.closest('[data-c],[data-x],[data-p],[data-settle],[data-send],[data-send-confirm]'); if (!b) return; const ds = b.dataset;
   if (ds.c) { if (editBusy()) return; cur = ds.c; draw(); }
   else if (ds.x) { pendingOf(WORKS.find((w) => w.id === ds.w))[0].state = ds.x; toast(ds.x === 'manual' ? '好，这条你自己发' : '小红书这条已确认'); changed(); }
   else if (ds.p) { issues()[+ds.p].x.issue.done = true; toast('正在重试'); changed(); }
@@ -91,12 +96,12 @@ main.addEventListener('click', (e) => { if (e.target.closest('[data-sw]')) { set
     problems.forEach((r) => { r.x.issue.done = true; });
     toast(`已收起 ${pending.length + problems.length} 条，作品页里可以逐条恢复`); changed();
   } else if (ds.send) {
-    const batch = pendingOf(WORKS.find((w) => w.id === ds.send)).filter((x) => !x.solo);
-    const platforms = [...new Set(batch.map((x) => PF[x.pf][1]))].join('、');
-    if (window.confirm(`现在发到${platforms}？已经发过的内容会重复发布。`)) {
-      batch.forEach((x) => { x.state = 'confirmed'; x.timing = 'now'; });
-      toast(`已确认 ${batch.length} 条`); changed();
-    }
+    b.closest('article').querySelector('dialog').showModal();
+  } else if (ds.sendConfirm) {
+    b.closest('dialog').close();
+    const batch = pendingOf(WORKS.find((w) => w.id === ds.sendConfirm)).filter((x) => !x.solo);
+    batch.forEach((x) => { x.state = 'confirmed'; x.timing = 'now'; });
+    toast(`已确认 ${batch.length} 条`); changed();
   } });
 listeners.push(draw); draw();
 </script></body></html>

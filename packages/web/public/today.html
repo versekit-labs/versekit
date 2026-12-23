@@ -56,6 +56,9 @@
 .stale-works{margin-top:22px}
 .stale-works > summary{padding:8px 16px;min-height:36px;font-weight:600;cursor:pointer}
 .stale-works > summary + div{padding:8px 16px 0}
+.stale-confirm{max-width:min(420px,calc(100% - 32px));margin:auto;padding:20px;color:var(--ink);background:var(--paper)}
+.stale-confirm p{margin:8px 0 16px}
+.stale-confirm form{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 [data-action-controls]:disabled button:not(.btn){opacity:.45;cursor:default}
 @media (max-width:860px){
   .task-thumb .cv{width:96px;height:54px}
@@ -322,9 +325,17 @@
     const nowAttrs = `data-confirm="${id}" data-mode="now"`;
     const menu = [];
     let actions = "";
+    let confirmDialog = "";
     if (task.stale) {
       actions = panel.settleWorkButton(task.workId, { inMenu: false });
-      if (batch.length) menu.push(moreButton(nowAttrs, "现在就发"));
+      if (batch.length) {
+        menu.push(moreButton(nowAttrs, "现在就发"));
+        const platforms = [...new Set(batch.map((p) => pfName(p.platform)))].join("、");
+        confirmDialog = `<dialog class="panel stale-confirm" data-stale-confirm-dialog aria-labelledby="stale-send-${id}">` +
+          `<h2 id="stale-send-${id}">现在发到${esc(platforms)}？</h2><p>已经发过的内容会重复发布。</p>` +
+          `<form method="dialog"><button class="btn" autofocus>取消</button>` +
+          `<button class="btn" type="button" data-stale-send="${id}">确认发送</button></form></dialog>`;
+      }
     } else {
       if (batch.length) {
         actions = `<button class="btn" type="button" ${nowAttrs}>现在就发</button>` +
@@ -340,7 +351,7 @@
       (chips || review ? `<div class="chips sub">${chips}${review}</div>` : "") + "</div>" +
       (actions ? `<div class="acts">${actions}</div>` : "") +
       (menu.length ? `<span class="task-more">${moreMenu(menu, "作品更多操作")}</span>` : "") + "</div>" +
-      pendingRows(task) + task.problems.map((p) => problemRow(task, p)).join("") +
+      pendingRows(task) + task.problems.map((p) => problemRow(task, p)).join("") + confirmDialog +
       `</section><a class="link" href="${esc(first)}">看内容、改标题或时间</a></div>`;
   }
 
@@ -465,33 +476,30 @@
     return title && title !== task.title ? title : task.cuts.length > 1 ? `成片 ${index + 1}` : "成片";
   };
 
-  /** 一个作品一次确认：待确认的成片逐支确认，部分没成功时说清是哪支。两个按钮各自就是一次确认。 */
-  function confirmWork(workId, mode) {
-    const task = tasksOf(state.data).find((t) => t.workId === workId);
-    if (!task) return;
+  function sendStaleWork(task) {
     const batch = batchOf(task);
-    if (task.stale) {
-      if (mode !== "now" || !batch.length) return;
-      const platforms = [...new Set(batch.map((p) => pfName(p.platform)))].join("、");
-      if (!window.confirm(`现在发到${platforms}？已经发过的内容会重复发布。`)) return;
-      act(async () => {
-        const failures = [];
-        const waits = new Set();
-        let confirmed = 0;
-        // 逐条发，只处理确认框列出的这批稿。
-        for (const p of batch) {
-          try {
-            const result = await VK.publishNow(p.id);
-            confirmed += 1;
-            if (result?.waitingForLogin) waits.add(reloginText(p.platform));
-          } catch (err) {
-            failures.push(`${pfName(p.platform)} · ${cutName(task, p.cutId)}：${err.message || "没成功"}`);
-          }
+    if (!batch.length) return;
+    act(async () => {
+      const failures = [];
+      const waits = new Set();
+      let confirmed = 0;
+      // 逐条发，只处理确认框列出的这批稿。
+      for (const p of batch) {
+        try {
+          const result = await VK.publishNow(p.id);
+          confirmed += 1;
+          if (result?.waitingForLogin) waits.add(reloginText(p.platform));
+        } catch (err) {
+          failures.push(`${pfName(p.platform)} · ${cutName(task, p.cutId)}：${err.message || "没成功"}`);
         }
-        window.VKShell?.toast([`已确认 ${confirmed} 条`, ...failures, ...waits].join("；"));
-      });
-      return;
-    }
+      }
+      window.VKShell?.toast([`已确认 ${confirmed} 条`, ...failures, ...waits].join("；"));
+    });
+  }
+
+  /** 一个作品一次确认：待确认的成片逐支确认，部分没成功时说清是哪支。两个按钮各自就是一次确认。 */
+  function confirmWork(task, mode) {
+    const batch = batchOf(task);
     act(async () => {
       const lines = [];
       const failures = [];
@@ -523,12 +531,29 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-confirm],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
+    const el = event.target.closest("[data-confirm],[data-stale-send],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     const problem = (id) => state.data.problems?.find((p) => p.publishId === id);
 
-    if (d.confirm) { confirmWork(d.confirm, d.mode); return; }
+    if (d.confirm || d.staleSend) {
+      const task = tasksOf(state.data).find((t) => t.workId === (d.confirm ?? d.staleSend));
+      if (!task) return;
+      if (task.stale) {
+        if (d.staleSend) {
+          const dialog = el.closest("dialog[open]");
+          if (dialog) {
+            dialog.close();
+            sendStaleWork(task);
+          }
+        } else if (d.mode === "now") {
+          el.closest("[data-task]")?.querySelector("[data-stale-confirm-dialog]")?.showModal();
+        }
+      } else if (d.confirm) {
+        confirmWork(task, d.mode);
+      }
+      return;
+    }
     if (d.skipWork) { skipWork(d.skipWork); return; }
     if (d.settleWork) {
       act(async () => {
@@ -597,7 +622,7 @@
       ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
       ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.canceled ?? []), ...(state.data.results ?? []),
     ],
-    editing: () => Boolean(main.querySelector("[data-review-form], [data-action-controls]:disabled")),
+    editing: () => Boolean(main.querySelector("[data-review-form], [data-stale-confirm-dialog][open], [data-action-controls]:disabled")),
     refresh: (canDraw) => shell.retryRead(async () => {
       if (!canDraw() || await refresh({ canDraw }) === false) return false;
       await shell.refreshTodo(state.data);
