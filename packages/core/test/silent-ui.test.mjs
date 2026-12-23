@@ -49,8 +49,10 @@ async function openPage(page, routes, hash = "", {
     addEventListener(type, listener) { pageEvents[type] = listener; },
     querySelector(selector) {
       if (selector === "[data-reconnecting]" && !html.includes("data-reconnecting")) return null;
-      if (selector === "[data-review-form], [data-action-controls]:disabled" &&
-          !html.includes("<form data-review-form") && !/<fieldset data-action-controls[^>]* disabled/.test(html)) return null;
+      if (selector.includes("[data-action-controls]:disabled") &&
+          !html.includes("<form data-review-form") &&
+          !/<dialog[^>]*data-stale-confirm-dialog[^>]* open/.test(html) &&
+          !/<fieldset data-action-controls[^>]* disabled/.test(html)) return null;
       return element(selector);
     },
     querySelectorAll: () => [],
@@ -1169,3 +1171,28 @@ for (const page of ["today", "work"]) {
     assert.ok(!ui.main.innerHTML.includes(message));
   });
 }
+
+test("ACC-xhs-verify-02 今天页的旧作品确认框关闭后才刷新扫码提示", async () => {
+  const { work, routes } = workFixture();
+  const message = "小红书要你扫码验证：在发布机打开的窗口里扫一下，扫完会自动接着发";
+  const running = { publishId: "running", workId: "w2", workTitle: "另一支成片", platform: "xiaohongshu", state: "auto_running" };
+  routes["/api/today"] = () => ({
+    awaiting: [{ workId: work.id, title: work.title, cuts: work.cuts }],
+    staleWorkIds: [work.id],
+    scheduled: [running],
+  });
+  const ui = await openPage("today", routes);
+  ui.domReady();
+  assert.match(ui.main.innerHTML, /<dialog[^>]*data-stale-confirm-dialog/);
+  ui.main.innerHTML = ui.main.innerHTML.replace("data-stale-confirm-dialog", "data-stale-confirm-dialog open");
+
+  const before = ui.main.innerHTML;
+  running.verificationMessage = message;
+  await ui.frame([]);
+  assert.equal(ui.main.innerHTML, before);
+
+  ui.main.innerHTML = before.replace("data-stale-confirm-dialog open", "data-stale-confirm-dialog");
+  await ui.frame([]);
+  assert.ok(ui.main.innerHTML.includes(message));
+  assert.match(ui.main.innerHTML, /<dialog[^>]*data-stale-confirm-dialog/);
+});

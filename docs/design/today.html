@@ -16,6 +16,13 @@
 .oth .why{color:var(--bad)}
 .calm{padding:36px 28px}
 .calm h3{margin-bottom:4px}
+.stale-works{margin-top:22px}
+.stale-works > summary{padding:8px 16px;min-height:36px;font-weight:600;cursor:pointer}
+.stale-list{display:grid;gap:8px;padding:8px 16px 16px}
+.stale-list a.t{display:inline-flex;align-items:center;min-height:32px}
+.stale-confirm{max-width:min(420px,calc(100% - 32px));margin:auto;padding:20px;color:var(--ink);background:var(--paper)}
+.stale-confirm p{margin:8px 0 16px}
+.stale-confirm form{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 @media (max-width:1040px){.focus{grid-template-columns:minmax(0,1fr)}.others{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:560px){.oth{flex-wrap:wrap}.oth .a{margin-left:0}}
 </style></head>
@@ -30,10 +37,25 @@
 <script>
 initShell();
 const main = document.getElementById('main'); let cur = HASH.cut || null;
+const workLink = (w) => `work.html#id=${w.id}${SIMPLE ? '&g=camp' : ''}`;
+const issueRow = ({ w, c, x }, i) => `<div class="oth bad"><span class="st bad"></span><img class="cv" src="${w.cover}" width="52" height="39" alt=""><div class="bd"><div class="t">${esc(w.title)}</div><div class="sub why">${PF[x.pf][1]}：${esc(x.issue.what)}</div></div><div class="a"><a class="btn" href="work.html#id=${w.id}&cut=${c.id}">看经过</a><button class="btn" data-p="${i}">再试一次</button></div></div>`;
+function staleCard(w, iss) {
+  const pending = pendingOf(w);
+  const batch = pending.filter((x) => !x.solo);
+  const platforms = [...new Set(batch.map((x) => PF[x.pf][1]))].join('、');
+  return `<article class="panel stale-list"><div class="oth"><img class="cv" src="${w.cover}" width="52" height="39" alt=""><div class="bd"><a class="t" href="${workLink(w)}">${esc(w.title)}</a><div class="sub">这个已经发过了吗？</div></div><div class="a"><button class="btn" data-settle="${w.id}">都处理完了</button>${batch.length ? `<details><summary class="btn" aria-label="作品更多操作">⋯</summary><button class="btn" data-send="${w.id}">现在就发</button></details>` : ''}</div></div>
+    ${pending.filter((x) => x.solo).map((x) => `<div class="oth">${pfn(x.pf)}<a class="btn" href="${workLink(w)}">去处理</a></div>`).join('')}
+    ${iss.map((r, i) => r.w === w ? issueRow(r, i) : '').join('')}
+    ${batch.length ? `<dialog class="panel stale-confirm" aria-labelledby="stale-send-${w.id}"><h2 id="stale-send-${w.id}">现在发到${esc(platforms)}？</h2><p>已经发过的内容会重复发布。</p><form method="dialog"><button class="btn" autofocus>取消</button><button class="btn" type="button" data-send-confirm="${w.id}">确认发送</button></form></dialog>` : ''}</article>`;
+}
 function draw() {
-  draw.W ||= WORKS.find((w) => pendingOf(w).length); const W = draw.W;
   const up = upcoming(); const iss = issues();
-  const more = WORKS.filter((w) => w !== W && pendingOf(w).length);
+  // 原型样例的旧作品分组。实页直接读取 core 的分组。
+  const stale = new Set(iss.filter((r) => r.w.id === 'dpo-out').map((r) => r.w));
+  const open = main.querySelector('.stale-works')?.open;
+  draw.W ||= WORKS.find((w) => !stale.has(w) && pendingOf(w).length); const W = draw.W;
+  const more = WORKS.filter((w) => w !== W && !stale.has(w) && pendingOf(w).length);
+  const hasIssues = iss.some((r) => !stale.has(r.w));
   const res = results().sort((a, b) => (Math.abs(Math.log(ratio(b.x).x)) >= Math.log(2)) - (Math.abs(Math.log(ratio(a.x).x)) >= Math.log(2)) || b.x.at.localeCompare(a.x.at)).slice(0, 5);
   let focus = '';
   if (W) {
@@ -50,21 +72,36 @@ function draw() {
   <div class="hd"><h1>今天</h1><span class="sub">11 月 15 日 周日 · ${GROUP.name}</span><span class="demo r">演示数据</span></div>
   ${ipMoved() ? `<div class="oth" style="margin-bottom:14px;background:var(--mark-bg);border-color:var(--mark-line)"><span class="st wait"></span><div class="bd"><div class="t">发布机「书房的 Mac」的出口位置变了：日本 东京</div><div class="sub" style="color:#6b5d1c">平时在美国 洛杉矶。小红书、抖音、视频号、B站先暂停发布，等你处理；已确认的 ${up.length} 条不会丢。</div></div><div class="a"><a class="btn" href="system.html#ip=moved&tab=devices">去处理</a></div></div>` : ''}
   ${focus}
-  <div class="others" ${more.length || iss.length ? '' : 'hidden'}>
+  <div class="others" ${more.length || hasIssues ? '' : 'hidden'}>
     ${more.map((w) => { const x = pendingOf(w)[0]; const n = pendingOf(w).length;
       return n === 1 && x.solo
         ? `<div class="oth"><span class="st wait"></span><img class="cv" src="${w.cover}" width="52" height="39" alt=""><div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">小红书 · 建议${when(x.at).text} · 不确认就不发</div></div><div class="a"><button class="btn" data-x="manual" data-w="${w.id}">我自己发</button><button class="btn" data-x="confirmed" data-w="${w.id}">${when(x.at).t} 发</button></div></div>`
         : `<div class="oth"><span class="st wait"></span><img class="cv" src="${w.cover}" width="52" height="39" alt=""><div class="bd"><div class="t">${esc(w.title)}</div><div class="sub">${n} 条等你确认</div></div><div class="a"><a class="btn" href="work.html#id=${w.id}">去确认</a></div></div>`; }).join('')}
-    ${iss.map((r, i) => `<div class="oth bad"><span class="st bad"></span><img class="cv" src="${r.w.cover}" width="52" height="39" alt=""><div class="bd"><div class="t">${esc(r.w.title)}</div><div class="sub why">${PF[r.x.pf][1]}：${esc(r.x.issue.what)}</div></div><div class="a"><a class="btn" href="work.html#id=${r.w.id}&cut=${r.c.id}">看经过</a><button class="btn" data-p="${i}">再试一次</button></div></div>`).join('')}
+    ${iss.map((r, i) => stale.has(r.w) ? '' : issueRow(r, i)).join('')}
   </div>
   ${GROUPS.filter((g) => g !== GROUP).map((g) => { const n = g.id === 'main' ? MAIN_TODO : 1; return `<div class="oth" style="margin-top:14px"><span class="st wait"></span><div class="bd"><div class="t">账号组「${g.name}」里还有 ${n} 件事等你</div><div class="sub">这一页只显示当前账号组「${GROUP.name}」的内容</div></div><div class="a"><a class="btn" href="today.html${g.q}" data-sw>切过去</a></div></div>`; }).join('')}
   <h2 class="sec">最近结果 · 发布 24 小时的播放，和这个账号最近 20 条的中位数比</h2>
   ${res.length ? `<div class="tblwrap"><table><thead><tr><th>作品</th><th>平台</th><th class="n">24 小时播放</th><th class="n">平时</th><th>对比</th><th class="n">结论</th></tr></thead><tbody>${res.map((r) => { const q = ratio(r.x); return `<tr><td><a class="wcell" href="work.html#id=${r.w.id}&cut=${r.c.id}${SIMPLE ? '&g=camp' : ''}"><img class="cv" src="${r.w.cover}" width="48" height="36" alt=""><span><b>${esc(r.w.title)}</b><span class="sub">${r.w.cuts.length > 1 ? esc(r.c.name) + ' · ' : ''}${when(r.x.at).day} 发</span></span></a></td><td>${pfn(r.x.pf)}</td><td class="n">${fmt(r.x.n)}</td><td class="n sub">${fmt(BASE[r.x.pf])}</td><td>${typ(r.x)}</td><td class="n"><span class="x ${q.cls}">${q.txt}</span><div class="sub">${q.word}</div></td></tr>`; }).join('')}</tbody></table></div>` : '<div class="panel empty">发布满 24 小时后，这里会出现每条和平时的对比。</div>'}`;
   if (W) main.querySelector('#cp').append(confirmPanel(W, W.cuts.find((x) => x.id === cur), { onDone: () => { const nx = W.cuts.find((x) => cutPending(x).length); if (nx) cur = nx.id; } }));
+  if (stale.size) main.insertAdjacentHTML('beforeend', `<details class="panel stale-works"${open ? ' open' : ''}><summary>早就过期的作品（${stale.size}）</summary><div class="stale-list">${[...stale].map((w) => staleCard(w, iss)).join('')}</div></details>`);
 }
-main.addEventListener('click', (e) => { if (e.target.closest('[data-sw]')) { setTimeout(() => location.reload(), 0); return; } const b = e.target.closest('[data-c],[data-x],[data-p]'); if (!b) return; const ds = b.dataset;
+main.addEventListener('click', (e) => { if (e.target.closest('[data-sw]')) { setTimeout(() => location.reload(), 0); return; } const b = e.target.closest('[data-c],[data-x],[data-p],[data-settle],[data-send],[data-send-confirm]'); if (!b) return; const ds = b.dataset;
   if (ds.c) { if (editBusy()) return; cur = ds.c; draw(); }
   else if (ds.x) { pendingOf(WORKS.find((w) => w.id === ds.w))[0].state = ds.x; toast(ds.x === 'manual' ? '好，这条你自己发' : '小红书这条已确认'); changed(); }
-  else if (ds.p) { issues()[+ds.p].x.issue.done = true; toast('正在重试'); changed(); } });
+  else if (ds.p) { issues()[+ds.p].x.issue.done = true; toast('正在重试'); changed(); }
+  else if (ds.settle) {
+    const w = WORKS.find((x) => x.id === ds.settle);
+    const pending = pendingOf(w); const problems = issues().filter((r) => r.w === w);
+    pending.forEach((x) => { x.state = 'skip'; });
+    problems.forEach((r) => { r.x.issue.done = true; });
+    toast(`已收起 ${pending.length + problems.length} 条，作品页里可以逐条恢复`); changed();
+  } else if (ds.send) {
+    b.closest('article').querySelector('dialog').showModal();
+  } else if (ds.sendConfirm) {
+    b.closest('dialog').close();
+    const batch = pendingOf(WORKS.find((w) => w.id === ds.sendConfirm)).filter((x) => !x.solo);
+    batch.forEach((x) => { x.state = 'confirmed'; x.timing = 'now'; });
+    toast(`已确认 ${batch.length} 条`); changed();
+  } });
 listeners.push(draw); draw();
 </script></body></html>

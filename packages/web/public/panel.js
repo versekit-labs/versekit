@@ -400,7 +400,8 @@ window.VKPanel = function createPanel(state) {
   const skippedRow = (p) => `<span class="sub">不发 · <button class="link" type="button" data-unskip-pub="${esc(p.id)}">恢复</button></span>`;
   const canceledRow = (p) => `<span class="sub">不发了${p.restorable
     ? ` · <button class="link" type="button" data-restore-pub="${esc(p.id ?? p.publishId)}">恢复</button>` : ""}</span>`;
-  const settleWorkButton = (workId) => `<button class="more-item" type="button" data-settle-work="${esc(workId)}">都处理完了</button>`;
+  const settleWorkButton = (workId, { inMenu = true } = {}) =>
+    `<button class="${inMenu ? "more-item" : "btn"}" type="button" data-settle-work="${esc(workId)}">都处理完了</button>`;
 
   async function settleWork(workId) {
     const { canceled, editsCleared, running } = await VK.settleWork(workId);
