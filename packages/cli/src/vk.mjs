@@ -1250,6 +1250,8 @@ function writeQrImage(accountId, dataUrl) {
   return file;
 }
 
+const LOGIN_STATUS_TIMEOUT_MS = 90_000;
+
 /**
  * hifabu account login <id> --qr：取二维码 → 写成图片文件并打印路径 → 每 2 秒问一次状态，
  * 直到成功、失败或整场会话过期。过程信息在 JSON 模式下走 stderr，stdout 只留最终结果。
@@ -1273,7 +1275,7 @@ async function cmdLoginQr(accountId) {
   let lastNote = "";
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 2000));
-    const status = await send("account.login.status", { accountId });
+    const status = await send("account.login.status", { accountId }, { timeout: LOGIN_STATUS_TIMEOUT_MS });
     if (status.qr && status.refreshed) {
       qrPath = writeQrImage(accountId, status.qr);
       say(`二维码已过期，已换新：${qrPath}`);
@@ -1468,7 +1470,8 @@ async function cmdAccount() {
     const cmd = loginCommandOf(accountId, flags);
     if (!cmd) throw new Error(`${usage}（--phone / --code 后面要跟值）`);
     if (cmd.name === "account.login.qr") return cmdLoginQr(accountId);
-    const data = await send(cmd.name, cmd.args);
+    const timeout = cmd.name === "account.login.status" ? LOGIN_STATUS_TIMEOUT_MS : undefined;
+    const data = await send(cmd.name, cmd.args, { timeout });
     if (human) console.log(data.next ?? JSON.stringify(data));
     else out(data);
     return data;
