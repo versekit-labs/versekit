@@ -19,7 +19,10 @@ const validPort = (port) => Number.isInteger(port) && port > 0 && port <= 65535 
 const sameDevice = (first, second) => first?.deviceId === second?.deviceId && first?.accountId === second?.accountId;
 
 export function tailscaleAddresses(interfaces, platform = process.platform) {
-  const namePattern = platform === "darwin" ? /^utun/ : platform === "linux" ? /^tailscale/ : null;
+  const namePattern = platform === "darwin" ? /^utun/
+    : platform === "linux" ? /^tailscale/
+    : platform === "win32" ? /^Tailscale/i
+    : null;
   if (!namePattern) return [];
   const addresses = new Set();
   for (const [name, records] of Object.entries(interfaces)) {
