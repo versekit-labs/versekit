@@ -49,8 +49,10 @@ async function openPage(page, routes, hash = "", {
     addEventListener(type, listener) { pageEvents[type] = listener; },
     querySelector(selector) {
       if (selector === "[data-reconnecting]" && !html.includes("data-reconnecting")) return null;
-      if (selector === "[data-review-form], [data-action-controls]:disabled" &&
-          !html.includes("<form data-review-form") && !/<fieldset data-action-controls[^>]* disabled/.test(html)) return null;
+      if (selector.includes("[data-action-controls]:disabled") &&
+          !html.includes("<form data-review-form") &&
+          !/<dialog[^>]*data-stale-confirm-dialog[^>]* open/.test(html) &&
+          !/<fieldset data-action-controls[^>]* disabled/.test(html)) return null;
       return element(selector);
     },
     querySelectorAll: () => [],
