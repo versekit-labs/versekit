@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import childProcess, { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -218,8 +219,14 @@ test("ACC-win-07: Windows reconnects to the exact profile after Chrome hands off
     handOffTo(t, old.pid);
     const saved = JSON.stringify({ accountId, port, pid: old.pid, network: "system" });
     writeFileSync(markerPath(accountId), saved);
-    const systemRoot = process.env.SystemRoot;
-    process.env.SystemRoot = join(home, "missing SystemRoot");
+    const nativeExecFileSync = execFileSync;
+    const mockedExec = t.mock.method(childProcess, "execFileSync", (file, ...args) => {
+      if (file.toLowerCase().endsWith("\\netstat.exe")) {
+        throw Object.assign(new Error("netstat 查询超时"), { code: "ETIMEDOUT" });
+      }
+      return nativeExecFileSync(file, ...args);
+    });
+    syncBuiltinESMExports();
     try {
       assert.equal(driver.chromeUserDataDirOnPort(port), null);
       assert.equal(await driver.closeAccount(accountId), false);
@@ -228,7 +235,8 @@ test("ACC-win-07: Windows reconnects to the exact profile after Chrome hands off
       assert.equal(readFileSync(markerPath(accountId), "utf8"), saved);
       assert.equal(old.exitCode, null);
     } finally {
-      process.env.SystemRoot = systemRoot;
+      mockedExec.mock.restore();
+      syncBuiltinESMExports();
     }
     assert.ok((await driver.adoptOrphanAccounts()).includes(accountId));
     assert.equal(await driver.closeAccount(accountId), true);
