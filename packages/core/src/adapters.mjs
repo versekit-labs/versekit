@@ -18,6 +18,7 @@ import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
 import { getAccount, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
+import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
 
 const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -385,6 +386,16 @@ export function buildHandlers(adapters, {
       const controller = new AbortController();
       let step;
       let idleTimer;
+      let maxTimer;
+      let maxRemaining = maxMs;
+      let maxStartedAt = Date.now();
+      let verificationEvent;
+      let publishSubmitted = false;
+      const endVerification = () => {
+        if (!verificationEvent) return;
+        emit({ type: "publish.verification_ended", publishId, payload: { waitingEventId: verificationEvent } });
+        verificationEvent = null;
+      };
       let finished = false;
       const notes = new Set();
       const deadline = Promise.withResolvers();
@@ -396,16 +407,23 @@ export function buildHandlers(adapters, {
         const where = step ? `停在「${step}」` : "还没进入具体步骤";
         const recorded = recordedPublishError(adapter, publishId);
         const reason = absolute ? `发布达到 ${span}的绝对上限` : `发布超过 ${span}没有结果`;
-        deadline.reject(recorded ?? new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`));
+        const error = publishSubmitted
+          ? new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对：${reason}（${where}）`)
+          : new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`);
+        deadline.reject(recorded ?? error);
         controller.abort();
       };
       const reportProgress = () => {
-        if (finished) return;
+        if (finished || verificationEvent) return;
         clearTimeout(idleTimer);
         idleTimer = setTimeout(() => expire(false), timeoutMs);
       };
       // 保持定时器引用，确保适配器无响应时仍能把发布落到终态。
-      const maxTimer = setTimeout(() => expire(true), maxMs);
+      const startMaxTimer = () => {
+        maxStartedAt = Date.now();
+        maxTimer = setTimeout(() => expire(true), maxRemaining);
+      };
+      startMaxTimer();
       reportProgress();
       let input;
       const runAdapter = Promise.resolve().then(() => {
@@ -417,6 +435,26 @@ export function buildHandlers(adapters, {
             step = String(label).slice(0, 80);
             reportProgress();
           },
+          ...(row.platform === "xiaohongshu" ? {
+            onPublishSubmitted: () => { publishSubmitted = true; },
+            onVerificationWait: (remainingMs) => {
+              if (finished) return;
+              if (remainingMs == null) {
+                if (!verificationEvent) return;
+                endVerification();
+                startMaxTimer();
+                reportProgress();
+              } else if (!verificationEvent) {
+                verificationEvent = emit({
+                  type: "publish.verification_waiting", severity: "warn", publishId,
+                  payload: { message: XHS_VERIFICATION_MESSAGE, expiresAt: Date.now() + remainingMs },
+                });
+                maxRemaining -= Date.now() - maxStartedAt;
+                clearTimeout(maxTimer);
+                clearTimeout(idleTimer);
+              }
+            },
+          } : {}),
           onUploadProgress: reportProgress,
           onNote: (note) => {
             if (!finished && typeof note === "string" && note) notes.add(note);
@@ -457,7 +495,9 @@ export function buildHandlers(adapters, {
         const disposition = applyPublishError(publishId, err);
         const evidence = err?.evidence?.kind === "douyin_description"
           ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
-          : null;
+          : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
+            ? { screenshot: err.evidence }
+            : null;
         if (evidence || notes.size) {
           emit({
             type: "publish.attempt_failed",
@@ -494,6 +534,7 @@ export function buildHandlers(adapters, {
         finished = true;
         clearTimeout(idleTimer);
         clearTimeout(maxTimer);
+        endVerification();
         // 超时后适配器可能还在收尾；它的 rejection 不能在别处冒成 unhandled。
         runAdapter.catch(() => {});
       }

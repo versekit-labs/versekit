@@ -117,8 +117,12 @@
     }
   }
 
-  async function refresh({ canDraw } = {}) {
+  async function refresh({ canDraw, verificationOnly = false } = {}) {
     const data = await VK.today();
+    if (verificationOnly) {
+      const waiting = (source) => (source.scheduled ?? []).filter((p) => p.verificationMessage).map((p) => p.publishId).sort();
+      if (JSON.stringify(waiting(data)) === JSON.stringify(waiting(state.data))) return;
+    }
     // 今天的待办里没有成片，封面从作品列表（coverVersionId）按作品对上；读不到就退回占位。
     const works = (await VK.works().catch(() => null))?.works ?? [];
     if (canDraw && !canDraw()) return false;
@@ -391,6 +395,16 @@
     }).join("");
   }
 
+  function verificationSection(scheduled) {
+    const rows = scheduled.filter((p) => p.verificationMessage);
+    if (!rows.length) return "";
+    return `<section aria-label="扫码验证"><div class="panel">${rows.map((p) => row({ cuts: [] }, p, {
+      note: "",
+      words: `<div>${esc(p.workTitle)}</div><div class="say wait" role="status">${esc(p.verificationMessage)}</div>`,
+      actions: btnLink(workUrl(p.workId, { cutId: p.cutId, publishId: p.publishId }), "看作品"),
+    })).join("")}</div></section>`;
+  }
+
   /** 接下来要发：只列已确认还没发的（现在发的确认后已经在发，不在这里，ACC-v3-time-07）。 */
   function upcomingSection(all) {
     const list = all.filter((p) => p.state === "queued" && !p.waitingForLogin && (p.paused || p.scheduledAt == null || p.scheduledAt > Date.now()))
@@ -445,6 +459,7 @@
       (busy ? "" : '<div class="panel calm">今天没有要你处理的。新作品送到后会出现在这里。</div>') +
       tasks.map((task) => taskBlock(task, task.workId === primary)).join("") +
       waitingSections(waiting) +
+      verificationSection(data.scheduled ?? []) +
       upcomingSection(data.scheduled ?? []) +
       canceledSection(data.canceled ?? []) +
       recentSection(data.results ?? []) +
@@ -617,12 +632,28 @@
     await refresh();
   }, reconnect);
 
+  const editing = () => Boolean(main.querySelector("[data-review-form], [data-stale-confirm-dialog][open], [data-action-controls]:disabled"));
+  const canRefreshVerification = () => !editing() && !shell.hasUnsavedInput();
+  let readingVerification = false;
+  shell.subscribeStream(async () => {
+    const running = (state.data.scheduled ?? []).some((p) => p.platform === "xiaohongshu" &&
+      (p.state === "auto_running" || p.state === "draft_running" || (p.state === "queued" && (p.scheduledAt ?? 0) <= Date.now())));
+    if (!running || readingVerification || !canRefreshVerification()) return;
+    readingVerification = true;
+    try {
+      await refresh({ canDraw: canRefreshVerification, verificationOnly: true });
+    } catch {
+      // 下一帧继续核对扫码状态。
+    } finally {
+      readingVerification = false;
+    }
+  });
   shell.watchPublishes({
     displayed: () => [
       ...(state.data.awaiting ?? []).flatMap((work) => work.cuts.flatMap((cut) => cut.publishes)),
       ...(state.data.scheduled ?? []), ...(state.data.problems ?? []), ...(state.data.canceled ?? []), ...(state.data.results ?? []),
     ],
-    editing: () => Boolean(main.querySelector("[data-review-form], [data-stale-confirm-dialog][open], [data-action-controls]:disabled")),
+    editing,
     refresh: (canDraw) => shell.retryRead(async () => {
       if (!canDraw() || await refresh({ canDraw }) === false) return false;
       await shell.refreshTodo(state.data);

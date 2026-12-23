@@ -22,7 +22,9 @@ import { planImageNote, publishImageNote, noteIdFromPublishResponse } from "./im
 
 export { noteIdFromPublishResponse };
 import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath, sleep } from "../../driver-browser/src/index.mjs";
-import { createWebList, listTimestamp } from "../../driver-browser/src/web-list.mjs";
+import { createWebList, listTimestamp, listPageState, RISK_TEXT, CODE_PROMPT } from "../../driver-browser/src/web-list.mjs";
+import { XHS_VERIFICATION_TIMEOUT } from "../../core/src/events.mjs";
+import { setTimeout as pause } from "node:timers/promises";
 
 const CREATE = "https://creator.xiaohongshu.com/publish/publish?source=official";
 const LOGIN = "https://creator.xiaohongshu.com/login";
@@ -60,6 +62,26 @@ const requireId = (publishId) => {
 const PUBLISH_API = /\/web_api\/sns\/v\d+\/note(\?|$)|\/api\/galaxy\/[^?]*note\/(post|publish)/;
 const NOTE_LIST_API = /\/api\/galaxy\/[^?]*note\/user\/posted/;
 const NOTE_MANAGER = "https://creator.xiaohongshu.com/new/note-manager";
+const CREATOR_ORIGIN = new URL(CREATE).origin;
+const VERIFY_BUDGET = 10 * 60e3;
+const RESPONSE_BUDGET = 120e3;
+const VERIFY_RESPONSE_GRACE = 30e3;
+
+function publishButtonReady(requireForm = false) {
+  if (requireForm && location.pathname !== "/publish/publish") return false;
+  const button = document.querySelector("xhs-publish-btn");
+  if (requireForm && (!button?.getClientRects().length || button.getAttribute("aria-disabled") === "true")) return false;
+  return button?.getAttribute("submit-loading") === "false" && button.getAttribute("submit-disabled") === "false";
+}
+
+function publishSuccessPage() {
+  if (location.pathname.includes("/publish/success")) return true;
+  if (!document.querySelector('input[placeholder*="标题"], [contenteditable="true"], textarea')) {
+    return /发布成功/.test(document.body?.innerText ?? "");
+  }
+  return [...document.querySelectorAll("h1, [role=alert], [role=dialog]")]
+    .some((node) => node.getClientRects().length && !node.closest("[contenteditable], .tiptap") && /发布成功/.test(node.innerText));
+}
 
 /** 笔记管理列表里按标题 + 时间找刚发的那条（早于点击时间的同名旧笔记不算）。 */
 const postedNotes = (body) => body?.data?.notes ?? body?.data?.note_infos;
@@ -246,7 +268,7 @@ async function loadCoverImage(source) {
   }
 }
 
-async function confirmVideoCover(tab, sampleMatch, rememberDialog) {
+async function confirmVideoCover(tab, sampleMatch, rememberDialog, now) {
   const save = coverControl(COVER_SAVE, "(R) => R", "button, [role=button], input[type=button], input[type=submit]");
   const ready = `(() => {
     const dialog = (${coverDialog})(document);
@@ -260,28 +282,28 @@ async function confirmVideoCover(tab, sampleMatch, rememberDialog) {
     const image = [...dialog.querySelectorAll('img')].find(${sampleMatch});
     return { point, uploadedSource: image?.currentSrc || image?.src || '', dom: dialog.outerHTML.slice(0, ${COVER_DOM_LIMIT}) };
   })()`;
-  const end = Date.now() + 15e3;
+  const end = now() + 15e3;
   const message = "封面编辑框里的「完成」一直点不了";
   let uploadedSource = "";
-  while (Date.now() < end) {
-    const state = await tab.waitFor(ready, [], { timeout: Math.max(0, end - Date.now()), every: 250, what: "封面确认按钮可用" })
+  while (now() < end) {
+    const state = await tab.waitFor(ready, [], { timeout: Math.max(0, end - now()), every: 250, what: "封面确认按钮可用" })
       .catch((cause) => { throw new AdapterError("flaky_ui", message, { cause }); });
     if (state.closed) return uploadedSource;
-    if (Date.now() >= end) break;
+    if (now() >= end) break;
     rememberDialog(state.dom);
     // A verified dialog image may share its URL with a preview that cannot expose its pixels.
     if (state.uploadedSource) uploadedSource = state.uploadedSource;
     await tab.click(state.point);
     // The editor can rerender between locating the button and dispatching the mouse click.
     const closed = await tab.waitFor(COVER_CLOSED, [], {
-      timeout: Math.min(600, Math.max(0, end - Date.now())), every: 200, what: "封面编辑框关闭",
+      timeout: Math.min(600, Math.max(0, end - now())), every: 200, what: "封面编辑框关闭",
     }).catch(() => false);
     if (closed) return uploadedSource;
   }
   throw new AdapterError("flaky_ui", message);
 }
 
-async function setVideoCover(tab, cover, notes, rememberDialog) {
+async function setVideoCover(tab, cover, notes, rememberDialog, now) {
   const before = await tab.eval(COVER_PREVIEW);
   const thumbnail = await at(tab, coverThumbnail);
   if (!thumbnail) throw new AdapterError("flaky_ui", "小红书发表页上找不到封面缩略图");
@@ -328,7 +350,7 @@ async function setVideoCover(tab, cover, notes, rememberDialog) {
     }
     await tab.upload(COVER_INPUT, [cover]);
     const sampleMatch = `(image) => (${sameCover})((${coverSample})(image), ${JSON.stringify(expected)})`;
-    const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog);
+    const uploadedSource = await confirmVideoCover(tab, sampleMatch, rememberDialog, now);
     await tab.waitFor(`(async () => {
       const source = ${COVER_PREVIEW};
       if (!source || source === ${JSON.stringify(before)}) return false;
@@ -438,17 +460,34 @@ function wrap(tab, accountId, tag) {
 }
 
 /** 按标题和时间核对。重发前只采用带时间的唯一匹配。 */
-async function verifyInNoteManager(tab, title, sinceMs, { strict = false } = {}) {
+async function verifyInNoteManager(tab, title, sinceMs, { strict = false, requireAbsenceProof = false, signal } = {}) {
   const match = (frames) => findPostedNote(frames.map(({ body }) => body), title, sinceMs, { strict });
   try {
     const found = await tab.collectJson(NOTE_LIST_API, () => tab.goto(NOTE_MANAGER, { waitUntil: "domcontentloaded" }), {
       timeout: 20e3,
+      signal,
       until: (frames) => strict ? frames.some(({ body }) => Array.isArray(postedNotes(body))) : Boolean(match(frames)),
     });
     if (strict && !found.some(({ body }) => Array.isArray(postedNotes(body)))) {
       throw new AdapterError("flaky_ui", "小红书笔记管理没有返回作品列表");
     }
-    return match(found);
+    const id = match(found);
+    if (requireAbsenceProof && !id) {
+      const lists = found.map(({ body }) => body).filter((body) => Array.isArray(postedNotes(body)));
+      const ambiguous = !title || lists.some((body) => {
+        const notes = postedNotes(body);
+        if (body.success === false || (body.code != null && body.code !== 0)) return true;
+        if (body.data.has_more || body.data.hasMore) return true;
+        return notes.some((n) => {
+          if (text(n.display_title ?? n.title) !== title) return false;
+          const at = listTimestamp(n.post_time ?? n.time ?? n.create_time ?? n.publish_time);
+          // A second-resolution timestamp can be rounded down from the current submit.
+          return at == null || at >= Math.floor(sinceMs / 1000) * 1000;
+        });
+      });
+      if (ambiguous) throw new Error("小红书笔记管理无法确认这条笔记还没发");
+    }
+    return id;
   } catch (error) {
     if (strict) throw error;
     return null;
@@ -465,6 +504,177 @@ async function verifyPublish({ accountId, copy, sinceMs }) {
   } finally {
     await tab.close().catch(() => {});
   }
+}
+
+class PublishObserved extends Error {
+  constructor(noteId) {
+    super("小红书发布接口已返回笔记 id");
+    this.noteId = noteId;
+  }
+}
+
+const unconfirmed = (reason) => new AdapterError(
+  "result_unconfirmed",
+  `已点击发布、未确认结果，请到笔记管理核对（${NOTE_MANAGER}）：${reason}`,
+);
+
+/** Guard the editor and listen on the same tab throughout the human handoff. */
+async function watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked, note }) {
+  const responses = await tab.observeJson(PUBLISH_API, { includeStatus: true });
+  let waitedMs = 0;
+  let verified = 0;
+  let firstClickAt = null;
+  let manualSubmission = false;
+  let uncertainReceipt = false;
+  let graceUntil;
+  let responseUntil;
+  let terminal;
+  const now = () => Date.now() - waitedMs;
+  const readOutcome = async () => {
+    const found = await responses.read();
+    const successful = found.filter(({ status }) => status == null || (status >= 200 && status < 300));
+    const id = successful.map(({ body }) => noteIdFromPublishResponse(body)).find(Boolean);
+    uncertainReceipt ||= successful.some(({ body }) => {
+      if (body?.success === false || [body?.code, body?.result].some((code) => typeof code === "number" && code !== 0)) return false;
+      return ![body?.message, body?.msg, body?.status_msg].some((message) =>
+        typeof message === "string" && (RISK_TEXT.test(message.trim()) || CODE_PROMPT.test(message.trim())));
+    });
+    if (id) throw (terminal = new PublishObserved(id));
+  };
+  const pageState = () => tab.eval(listPageState, RISK_TEXT.source, CODE_PROMPT.source, { publishing: true }).catch(() => undefined);
+
+  const check = async () => {
+    signal?.throwIfAborted();
+    if (terminal) throw terminal;
+    await readOutcome();
+    if (await pageState() !== "risk") return 0;
+    const started = Date.now();
+    const remaining = Math.max(0, VERIFY_BUDGET - waitedMs);
+    onVerificationWait?.(remaining);
+    try {
+      await tab.bringToFront().catch((err) => note(`未能把小红书扫码窗口带到前面：${err.message}`));
+      for (;;) {
+        signal?.throwIfAborted();
+        await readOutcome();
+        if (Date.now() - started >= remaining) {
+          throw (terminal = new AdapterError(firstClickAt == null ? "timeout" : "result_unconfirmed", XHS_VERIFICATION_TIMEOUT));
+        }
+        const state = await pageState();
+        if (state === null || state === "auth") {
+          verified++;
+          if (firstClickAt != null) graceUntil = started - waitedMs + VERIFY_RESPONSE_GRACE;
+          return Date.now() - started;
+        }
+        await pause(250, undefined, { signal });
+      }
+    } finally {
+      waitedMs += Date.now() - started;
+      onVerificationWait?.(null);
+    }
+  };
+
+  const click = async ({ retry = false } = {}) => {
+    for (;;) {
+      const before = verified;
+      await check();
+      // After a challenge, all repeat clicks must pass the separate strict check.
+      if (firstClickAt != null && (verified !== before || (!retry && graceUntil != null))) return false;
+      const readyAt = verified;
+      const clicked = await tab.clickInShadow("xhs-publish-btn", "发布", {
+        beforePress: async () => {
+          await check();
+          if (verified !== readyAt) return false;
+          if (retry && (await pageState() !== null || await tab.eval(publishButtonReady, true).catch(() => false) !== true)) {
+            throw unconfirmed("发表页已变化或还有发布请求正在处理");
+          }
+          await readOutcome();
+          if (responses.pending || uncertainReceipt) {
+            if (retry) throw unconfirmed("已有发布请求或平台回执正在核对");
+            manualSubmission = true;
+            firstClickAt ??= Date.now() - waitedMs;
+            responseUntil ??= now() + RESPONSE_BUDGET;
+            onClicked();
+            return false;
+          }
+          firstClickAt ??= Date.now();
+          responseUntil ??= now() + RESPONSE_BUDGET;
+          onClicked();
+          return true;
+        },
+      });
+      if (clicked !== false) return true;
+      if (firstClickAt != null) return false;
+    }
+  };
+
+  const verifyNote = async (strict = false) => {
+    step("核对笔记管理");
+    const id = await verify(firstClickAt, strict);
+    await check();
+    return id;
+  };
+
+  const resume = async () => {
+    do {
+      await check();
+      if (now() >= graceUntil) break;
+      await pause(250, undefined, { signal });
+    } while (true);
+
+    const before = verified;
+    const canPublish = await tab.eval(publishButtonReady, true).catch(() => false);
+    let id;
+    try {
+      id = await verifyNote(true);
+    } catch (err) {
+      if (terminal || signal?.aborted) throw err;
+      throw unconfirmed(err.message);
+    }
+    if (id) return id;
+    // Recheck after the list request: the user may have clicked or the editor may have moved.
+    if (!canPublish || verified !== before || await tab.eval(publishButtonReady, true).catch(() => false) !== true) {
+      throw unconfirmed("扫码后无法确认发表页和发布按钮仍然可用");
+    }
+    await readOutcome();
+    if (responses.pending || uncertainReceipt) throw unconfirmed("已有发布请求或平台回执正在核对");
+    if (!(await click({ retry: true }))) throw unconfirmed("再次出现扫码验证");
+    return waitForResult({ retried: true });
+  };
+
+  const waitForResult = async ({ retried = false } = {}) => {
+    for (;;) {
+      await check();
+      if (graceUntil != null && !retried && !manualSubmission) return resume();
+      if (await tab.eval(publishSuccessPage).catch(() => false) || now() >= responseUntil) break;
+      await pause(250, undefined, { signal });
+    }
+    const id = await verifyNote();
+    if (graceUntil != null && !retried && !id && !manualSubmission) return resume();
+    if (id) return id;
+    throw unconfirmed("发布接口无成功响应、笔记管理里也没查到");
+  };
+
+  const guarded = Object.create(tab);
+  for (const method of ["goto", "eval", "type", "key", "click", "send"]) {
+    guarded[method] = async (...args) => {
+      await check();
+      return tab[method](...args);
+    };
+  }
+  guarded.upload = async (selector, files) => {
+    await check();
+    return tab.upload(selector, files, { beforePoll: check });
+  };
+  guarded.waitFor = async (fn, args, options) => {
+    await check();
+    return tab.waitFor(fn, args, { ...options, beforePoll: check });
+  };
+  const resumeVerified = async () => {
+    await check();
+    if (manualSubmission) return { noteId: await waitForResult(), state: "published" };
+    return graceUntil == null ? null : { noteId: await resume(), state: "published" };
+  };
+  return { guarded, check, click, waitForResult, resumeVerified, now, close: () => responses.close() };
 }
 
 /** 标题/正文的编辑器动作由视频与图文两条路径共用，避免「话题面板」「tiptap 焦点」两套实现。 */
@@ -492,7 +702,7 @@ async function fillBody(tab, body) {
 }
 
 async function openPublishForm(tab) {
-  await tab.goto(CREATE);
+  await tab.goto(CREATE, { waitUntil: "commit" });
   const where = await tab.waitFor(
     `location.pathname.includes('/login') ? 'login' : (document.querySelector('input.upload-input, input[type=file][accept*=mp4], input[type=file]') ? 'form' : '')`,
     [],
@@ -501,7 +711,7 @@ async function openPublishForm(tab) {
   if (where === "login") throw new AdapterError("auth", LOGIN_DETAIL);
 }
 
-async function uploadVideo(tab, file, step, { signal, onUploadProgress }) {
+async function uploadVideo(tab, file, step, { signal, onUploadProgress, checkVerification }) {
   signal?.throwIfAborted();
   // 页面可能停在「上传图文」；这条是视频，必须先点回「上传视频」再传文件。
   step("切换到上传视频");
@@ -520,19 +730,43 @@ async function uploadVideo(tab, file, step, { signal, onUploadProgress }) {
       ready: !!document.querySelector('input[placeholder*="标题"]'),
       text: document.body?.innerText,
     }))()`,
-    { timeoutMs: 20 * 60e3, signal, onUploadProgress },
+    { timeoutMs: 20 * 60e3, signal, onUploadProgress, pause: async (ms) => {
+      await checkVerification();
+      await pause(ms, undefined, { signal });
+    } },
   );
   if (uploaded === "login") throw new AdapterError("auth", LOGIN_DETAIL);
   await sleep(1000);
   signal?.throwIfAborted();
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, onPublishSubmitted, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
   let aborted = false;
   let clicked = false;
+  let watch;
+  let imagePlan;
+  let missed = [];
+  const notes = [];
+  const reportNote = (message) => {
+    notes.push(message);
+    onNote?.(message);
+  };
+  const published = (noteId) => {
+    if (missed.length) notes.push(`没有话题结果、已跳过：${missed.map((t) => `#${t}`).join(" ")}`);
+    return {
+      id: noteId,
+      url: `https://www.xiaohongshu.com/explore/${noteId}`,
+      visibility: imagePlan?.visibility ?? "public",
+      state: "published",
+      followups: imagePlan?.wantsPublicFollowup
+        ? [{ kind: "set_visibility_public", hint: "确认图文无误后改成公开（现在仅自己可见）", verify: "visibility" }]
+        : [],
+      notes: notes.length ? (imagePlan ? notes.join("；") : notes) : null,
+    };
+  };
   // 内核到总时限会 abort（ACC-publish-05）。适配器这边只做一件事：把为这个账号打开的
   // 浏览器关掉——否则「超时」只是数据库里的一行，Chrome 还停在半截的上传页。
   const onAbort = () => {
@@ -578,8 +812,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       throw new AdapterError("asset_invalid", `视频作品只能放一个视频文件：${asset} 里有 ${set.files.length} 个文件`);
     }
     // 图文的平台口径（1–18 张、jpg/png/webp、可见性）在打开浏览器之前就判定。
-    const imagePlan = kind === "image" ? planImageNote({ asset, files: set.files, visibility: row.visibility ?? "public" }) : null;
-    const notes = [];
+    imagePlan = kind === "image" ? planImageNote({ asset, files: set.files, visibility: row.visibility ?? "public" }) : null;
     const requestedCover = selectedCovers === undefined ? note.cover : selectedCovers["3:4"];
     let cover = kind === "video" && requestedCover ? resolve(requestedCover) : null;
     if (cover && !statSync(cover, { throwIfNoEntry: false })?.isFile()) {
@@ -604,66 +837,74 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
 
     step("打开创作服务平台");
-    tab = injectedTab ?? await openCreatorTab({ accountId, onNote });
-    await openPublishForm(tab);
-
-    if (imagePlan) {
-      // 图文路径：切页签、按顺序传图、标题/正文/话题、谁可以看、发布。细节见 image-note.mjs。
-      // 点击之后的任何失败都不再是 flaky_ui（会重试 / 转草稿而重复发帖）：见 ACC-publish-09。
-      const published = await publishImageNote(tab, {
-        note,
-        plan: imagePlan,
-        step,
-        clickOn,
-        addTag,
-        fillTitle,
-        fillBody,
-        verify: (sinceMs) => verifyInNoteManager(tab, note.title, sinceMs),
-        onClicked: () => {
-          clicked = true;
-        },
-      });
-      // id / 链接以接口回执（或笔记管理核对）里的真实笔记 id 为准，不拿标题冒充（ACC-publish-08）。
-      return {
-        id: published.noteId,
-        url: `https://www.xiaohongshu.com/explore/${published.noteId}`,
-        visibility: published.visibility,
-        state: published.state,
-        // private_then_public：「先发仅自己可见，确认后再放公开」是人的决定、系统执行（ARCHITECTURE §4.1）。
-        followups: imagePlan.wantsPublicFollowup
-          ? [{ kind: "set_visibility_public", hint: "确认图文无误后改成公开（现在仅自己可见）", verify: "visibility" }]
-          : [],
-        notes: published.missed.length ? `没有话题结果、已跳过：${published.missed.map((t) => `#${t}`).join(" ")}` : null,
-      };
+    tab = injectedTab ?? await openTab({ accountId, onNote });
+    try {
+      await tab.setPermission(CREATOR_ORIGIN, "geolocation", "denied");
+    } catch (err) {
+      reportNote(`未能关闭小红书位置权限：${err.message}`);
     }
 
-    await uploadVideo(tab, set.files[0], step, { signal, onUploadProgress });
+    const verify = async (sinceMs, strict = false) => {
+      const manager = await openTab({ accountId, background: true });
+      try {
+        return await verifyInNoteManager(manager, note.title, sinceMs, { strict, requireAbsenceProof: strict, signal });
+      } finally {
+        await manager.close().catch(() => {});
+      }
+    };
+    watch = await watchPublish(tab, {
+      signal, onVerificationWait, step, verify, note: reportNote,
+      onClicked: () => {
+        clicked = true;
+        onPublishSubmitted?.();
+      },
+    });
+    const editor = watch.guarded;
+    await openPublishForm(editor);
+
+    if (imagePlan) {
+      const result = await publishImageNote(editor, {
+        note, plan: imagePlan, step, clickOn, addTag, fillTitle, fillBody,
+        verify: async (sinceMs) => {
+          await watch.check();
+          const id = await verify(sinceMs);
+          await watch.check();
+          return id;
+        },
+        submission: watch,
+      });
+      missed = result.missed;
+      return published(result.noteId);
+    }
+
+    await uploadVideo(editor, set.files[0], step, { signal, onUploadProgress, checkVerification: watch.check });
 
     if (cover) {
       step("设置封面");
       let dialogDom = "";
       let coverSet = false;
       try {
-        await setVideoCover(tab, cover, notes, (dom) => {
+        await setVideoCover(editor, cover, notes, (dom) => {
           if (dom) dialogDom = dom;
-        });
+        }, watch.now);
         coverSet = true;
       } catch (err) {
+        await watch.check();
         signal?.throwIfAborted();
-        if (await tab.eval("location.pathname.includes('/login')")) throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
+        if (await editor.eval("location.pathname.includes('/login')")) throw new AdapterError("auth", LOGIN_DETAIL, { cause: err });
         const message = `封面没设上：${err.message}`.slice(0, 500);
-        const evidence = await captureCoverFailure(tab, accountId, dialogDom);
+        const evidence = await captureCoverFailure(editor, accountId, dialogDom);
         // Keep the warning and evidence even if a later publish step fails.
         recordCoverOutcome(publishId, "cover_not_set", { code: "cover_not_set", platform: "xiaohongshu", message, evidence });
         notes.push(message);
-        if (!(await tab.eval(COVER_CLOSED))) {
-          const cancel = await at(tab, coverControl(COVER_CANCEL, coverDialog));
-          const escape = () => tab.key("Escape", "Escape", 27);
+        if (!(await editor.eval(COVER_CLOSED))) {
+          const cancel = await at(editor, coverControl(COVER_CANCEL, coverDialog));
+          const escape = () => editor.key("Escape", "Escape", 27);
           const dismiss = async (action) => {
             await action();
-            return tab.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "取消封面编辑" });
+            return editor.waitFor(COVER_CLOSED, [], { timeout: 10e3, what: "取消封面编辑" });
           };
-          if (!(await dismiss(cancel ? () => tab.click(cancel) : escape).catch(() => false))) {
+          if (!(await dismiss(cancel ? () => editor.click(cancel) : escape).catch(() => false))) {
             signal?.throwIfAborted();
             if (!(await dismiss(escape).catch(() => false))) {
               signal?.throwIfAborted();
@@ -677,84 +918,28 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
 
     step("填写标题");
-    await fillTitle(tab, note.title);
+    await fillTitle(editor, note.title);
 
     step("填写正文");
-    await fillBody(tab, note.body);
+    await fillBody(editor, note.body);
 
-    const missed = [];
     if (note.tags.length) {
       step("添加话题");
-      await tab.key("Enter", "Enter", 13);
-      for (const tag of note.tags) await addTag(tab, tag, missed);
+      await editor.key("Enter", "Enter", 13);
+      for (const tag of note.tags) await addTag(editor, tag, missed);
     }
 
     step("等待发布按钮可用");
-    await tab.waitFor(
-      `(() => { const b = document.querySelector('xhs-publish-btn'); return b && b.getAttribute('submit-loading') === 'false' && b.getAttribute('submit-disabled') === 'false' ? 'ready' : ''; })()`,
-      [],
-      { timeout: 20e3, what: "发布按钮可用" },
-    );
+    await editor.waitFor(publishButtonReady, [], { timeout: 20e3, what: "发布按钮可用" });
     step("等待发布成功");
-    // 点击之后的任何失败都不再是 flaky_ui（可重试 / 转草稿会重复发帖）：见 ACC-publish-09。
-    const clickedAt = Date.now();
-    clicked = true;
-    let noteId = null;
-    try {
-      let pageOk = false;
-      const found = await tab.collectJson(
-        PUBLISH_API,
-        async () => {
-          await tab.clickInShadow("xhs-publish-btn", "发布");
-          // 页面信号（URL / 文字）作为补充，后台轮询，接口先到就提前结束。
-          (async () => {
-            const end = Date.now() + 120e3;
-            while (!pageOk && !aborted && Date.now() < end) {
-              pageOk = !!(await tab.eval(`location.pathname.includes('/publish/success') || /发布成功/.test(document.body.innerText)`).catch(() => false));
-              if (!pageOk) await sleep(1000);
-            }
-          })();
-        },
-        { timeout: 120e3, until: (f) => pageOk || f.some((x) => noteIdFromPublishResponse(x.body)) },
-      );
-      noteId = found.map((x) => noteIdFromPublishResponse(x.body)).find(Boolean) ?? null;
-      if (!noteId) {
-        // 页面信号（URL / 文字）只是补充，不能单独当成功：没有接口里的笔记 id，就去笔记管理核对一次；
-        // 仍核对不到则一律「结果待确认」，不拿标题冒充笔记 id（ACC-publish-08 / 09）。
-        step("核对笔记管理");
-        noteId = await verifyInNoteManager(tab, note.title, clickedAt);
-        if (!noteId) {
-          throw new Error(
-            pageOk
-              ? "页面出现成功提示，但发布接口无成功响应、笔记管理里也没查到笔记"
-              : "发布接口无成功响应、页面无成功标志、笔记管理里也没查到",
-          );
-        }
-      }
-    } catch (err) {
-      if (aborted) throw err; // 总时限中止由内核按 timeout 处理，不改写
-      throw new AdapterError(
-        "result_unconfirmed",
-        `已点击发布、未确认结果，请到笔记管理核对（${NOTE_MANAGER}）：${err.message}`,
-        { cause: err },
-      );
-    }
-
-    // 视频路径行为不变（流程与超时都和以前一样）；只把返回的 visibility/state 修正成契约值：
-    // 旧值是 "公开" 且没有 state，applyPublishResult 会直接打回，等于平台发完了、库里却记失败。
-    if (missed.length) notes.push(`没有话题结果、已跳过：${missed.map((t) => `#${t}`).join(" ")}`);
-    return {
-      id: noteId,
-      url: `https://www.xiaohongshu.com/explore/${noteId}`,
-      visibility: "public",
-      state: "published",
-      followups: [],
-      notes: notes.length ? notes : null,
-    };
+    await watch.click();
+    return published(await watch.waitForResult());
   } catch (err) {
-    const out = clicked && !(err instanceof AdapterError) ? new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对：${err.message}`, { cause: err }) : err;
+    if (err instanceof PublishObserved) return published(err.noteId);
+    const out = clicked && !(err instanceof AdapterError) && !aborted ? unconfirmed(err.message) : err;
     throw await wrap(tab, accountId, "publish")(out);
   } finally {
+    watch?.close();
     signal?.removeEventListener("abort", onAbort);
     // 超时中止时关掉整个浏览器（不只是 tab）：发布页不会有后台任务在跑；
     // 正常结束时只关自己开的 tab，账号的浏览器留给下一次复用。

@@ -82,6 +82,9 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
   const buttons = [];
 
   switch (event.type) {
+    case "publish.verification_waiting":
+      return resultCard("小红书扫码验证", guidance(payload.message), { ok: false });
+
     case "publish.failed":
       title = "发布失败";
       template = "red";

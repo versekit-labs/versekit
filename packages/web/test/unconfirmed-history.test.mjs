@@ -73,3 +73,18 @@ test("ACC-nav-dialog-02 发布提示按时间显示为普通经过，没有提�
   assert.equal([...html.matchAll(/<b>/g)].length, 4);
   assert.match(html, /<span class="">小红书 页面问是否离开，已离开<\/span>.*小红书 已发布.*<span class="">小红书 已把封面居中裁成 4:3<\/span>/);
 });
+
+test("ACC-xhs-verify-02 今天与作品随等待状态显示和收起扫码提示", async () => {
+  const verificationMessage = "小红书要你扫码验证：在发布机打开的窗口里扫一下，扫完会自动接着发";
+  const publish = { id: "p", platform: "xiaohongshu", state: "auto_running", title: "测试稿", verificationMessage };
+  const work = { id: "w", title: "演示作品", createdAt: Date.now(), cuts: [{ id: "c", title: "成片", publishes: [publish] }] };
+  const today = { awaiting: [], scheduled: [{ ...publish, publishId: "p", workId: "w", workTitle: work.title, cutId: "c" }] };
+  for (const page of ["today", "work"]) {
+    assert.ok((await render(page, { today, work })).includes(verificationMessage));
+  }
+  delete publish.verificationMessage;
+  delete today.scheduled[0].verificationMessage;
+  for (const page of ["today", "work"]) {
+    assert.ok(!(await render(page, { today, work })).includes(verificationMessage));
+  }
+});

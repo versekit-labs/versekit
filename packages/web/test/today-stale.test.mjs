@@ -60,6 +60,7 @@ async function render({ awaiting, problems = [], staleWorkIds = [] }) {
     },
     VKShell: {
       retryRead: (read) => read(),
+      subscribeStream() {},
       watchPublishes() {},
       toast: (message) => toasts.push(message),
     },

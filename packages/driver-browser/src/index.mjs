@@ -1112,7 +1112,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
       accepted.catch(interrupted.reject);
     };
     const timer = setTimeout(() => {
-      if (tolerateTimeout) loaded.resolve();
+      if (waitUntil === "commit" || tolerateTimeout) loaded.resolve();
       else loaded.reject(timeoutError());
     }, timeout);
     timer.unref?.();
@@ -1132,7 +1132,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     });
     try {
       await Promise.race([
-        Promise.all([command, loaded.promise]).then(() => accepted),
+        Promise.all([command, waitUntil === "commit" ? undefined : loaded.promise]).then(() => accepted),
         interrupted.promise,
       ]);
     } catch (err) {
@@ -1176,10 +1176,11 @@ async function newTab(instance, { background, platformLabel, onNote }) {
         options = args ?? {};
         args = [];
       }
-      const { timeout = 30e3, every = 500, what = "页面元素" } = options;
-      const end = Date.now() + timeout;
+      const { timeout = 30e3, every = 500, what = "页面元素", beforePoll } = options;
+      let end = Date.now() + timeout;
       let lastError = null;
       for (;;) {
+        if (beforePoll) end += await beforePoll();
         try {
           const v = await tab.eval(fn, ...args);
           if (v) return v;
@@ -1205,10 +1206,11 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     },
 
     /** 真实鼠标：moved → pressed → released。element.click() 会被部分站点忽略。 */
-    async click([x, y]) {
+    async click([x, y], { beforePress } = {}) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError("click 需要 [x, y] 两个数字坐标");
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
       await sleep(120);
+      if (beforePress && await beforePress() === false) return false;
       await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
       await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
     },
@@ -1323,23 +1325,29 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     },
 
     /** 等文件控件出现再 setFileInputFiles；先校验文件存在，错误信息里带路径。 */
-    async upload(selectorExpr, files) {
+    async upload(selectorExpr, files, { beforePoll } = {}) {
       if (typeof selectorExpr !== "string" || !selectorExpr.trim()) throw new TypeError("upload 需要一个求值到文件控件的表达式");
       if (!Array.isArray(files) || !files.length) throw new TypeError("upload 需要至少一个文件路径");
       for (const file of files) {
         if (typeof file !== "string" || !isAbsolute(file)) throw new TypeError(`上传路径必须是绝对路径：${file}`);
         if (!existsSync(file)) throw new Error(`上传文件不存在：${file}`);
       }
-      const end = Date.now() + 30e3;
+      let end = Date.now() + 30e3;
       let objectId = null;
+      await send("DOM.enable");
       while (!objectId && Date.now() < end) {
+        if (beforePoll) end += await beforePoll();
         const r = await send("Runtime.evaluate", { expression: selectorExpr });
         if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
         objectId = r.result.objectId ?? null;
+        if (objectId && beforePoll) {
+          const waited = await beforePoll();
+          end += waited;
+          if (waited) objectId = null; // resolve the file input again after the document may have changed
+        }
         if (!objectId) await sleep(300);
       }
       if (!objectId) throw new Error("找不到上传控件（30 秒内没有出现）");
-      await send("DOM.enable");
       await send("DOM.setFileInputFiles", { objectId, files });
     },
 
@@ -1347,7 +1355,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
      * 点封闭 shadow root 里的按钮（小红书 xhs-publish-btn）：页面 JS 看不见，CDP pierce 能看见。
      * 文案同样接受数组（中英双匹配）；仍用真实鼠标点击。
      */
-    async clickInShadow(host, text) {
+    async clickInShadow(host, text, { beforePress } = {}) {
       if (typeof host !== "string" || !host.trim()) throw new TypeError("clickInShadow 需要 host 标签名");
       const texts = (Array.isArray(text) ? text : [text]).filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim());
       if (!texts.length) throw new TypeError("clickInShadow 需要按钮文案");
@@ -1401,24 +1409,33 @@ async function newTab(instance, { background, platformLabel, onNote }) {
       if (!quads?.length) throw new Error(`<${host}> 的「${texts.join(" / ")}」按钮不可见`);
       const xs = [0, 2, 4, 6].map((i) => quads[0][i]);
       const ys = [1, 3, 5, 7].map((i) => quads[0][i]);
-      await tab.click([(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2]);
+      return tab.click([(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2], { beforePress });
     },
 
-    /**
-     * 读页面自己发出的 JSON 响应（合规的采集方式：不逆向签名，只读页面已签好的那次请求）。
-     * match 对响应 URL 生效，返回 [{url, body}]。includeStatus 也保留非 JSON 的 HTTP 失败。
-     */
-    async collectJson(match, run, { timeout = 45e3, until = null, includeStatus = false, signal } = {}) {
-      signal?.throwIfAborted();
+    bringToFront: () => send("Page.bringToFront"),
+
+    setPermission(origin, name, setting) {
+      return send("Browser.setPermission", { origin, permission: { name }, setting });
+    },
+
+    // The observer can outlive a UI action and keep listening while the user acts in the tab.
+    async observeJson(match, { includeStatus = false } = {}) {
       await send("Network.enable");
       const found = [];
       const requests = new Map();
+      const inFlight = new Set();
       const ready = [];
+      const matches = (url) => {
+        match.lastIndex = 0; // 带 /g 的正则 test 有状态，先归零再匹配
+        return match.test(url);
+      };
       const onEvent = (d) => {
-        if (d.method === "Network.responseReceived") {
+        if (d.method === "Network.requestWillBeSent") {
+          const { requestId, request } = d.params;
+          if (request.method === "POST" && matches(request.url)) inFlight.add(requestId);
+        } else if (d.method === "Network.responseReceived") {
           const { requestId, response: { url, status } } = d.params;
-          match.lastIndex = 0; // 带 /g 的正则 test 有状态，先归零再匹配
-          if (!match.test(url)) return;
+          if (!matches(url)) return;
           const entry = includeStatus ? { url, status } : { url };
           if (includeStatus && status >= 400) found.push(entry);
           else requests.set(requestId, entry);
@@ -1426,14 +1443,13 @@ async function newTab(instance, { background, platformLabel, onNote }) {
           const { requestId } = d.params;
           if (d.method === "Network.loadingFinished" && requests.has(requestId)) ready.push([requestId, requests.get(requestId)]);
           requests.delete(requestId);
+          inFlight.delete(requestId);
         }
       };
       listeners.add(onEvent);
-      try {
-        await run();
-        const end = Date.now() + timeout;
-        for (;;) {
-          signal?.throwIfAborted();
+      return {
+        get pending() { return inFlight.size > 0 || requests.size > 0 || ready.length > 0; },
+        async read() {
           for (const [requestId, entry] of ready.splice(0)) {
             try {
               const r = await send("Network.getResponseBody", { requestId });
@@ -1443,11 +1459,29 @@ async function newTab(instance, { background, platformLabel, onNote }) {
               /* body 已被回收 / 不是 JSON；采集继续等待下一次响应或页面状态。 */
             }
           }
+          return found;
+        },
+        close() { listeners.delete(onEvent); },
+      };
+    },
+
+    /**
+     * 读页面自己发出的 JSON 响应。match 对 URL 生效，includeStatus 也保留非 JSON 的 HTTP 失败。
+     */
+    async collectJson(match, run, { timeout = 45e3, until = null, includeStatus = false, signal } = {}) {
+      signal?.throwIfAborted();
+      const observer = await tab.observeJson(match, { includeStatus });
+      try {
+        await run();
+        const end = Date.now() + timeout;
+        for (;;) {
+          signal?.throwIfAborted();
+          const found = await observer.read();
           if (await until?.(found) || Date.now() >= end) return found;
           await sleep(Math.min(250, Math.max(0, end - Date.now())));
         }
       } finally {
-        listeners.delete(onEvent);
+        observer.close();
       }
     },
 
@@ -1539,7 +1573,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
 
   if (!background) {
     try {
-      await send("Page.bringToFront");
+      await tab.bringToFront();
       await send("Emulation.setFocusEmulationEnabled", { enabled: true });
     } catch (err) {
       await tab.close();

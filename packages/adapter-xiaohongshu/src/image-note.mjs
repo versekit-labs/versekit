@@ -256,16 +256,18 @@ export const RETRY_GAPS_MS = [8e3, 15e3, 25e3, 40e3, 60e3]; // 没发出提交�
 export async function submitAndWait(
   tab,
   step = () => {},
-  { budgetMs = SUBMIT_BUDGET_MS, settleMs = UPLOAD_SETTLE_MS, gaps = RETRY_GAPS_MS, every = 500, verify = async () => null, onClicked = () => {} } = {},
+  { budgetMs = SUBMIT_BUDGET_MS, settleMs = UPLOAD_SETTLE_MS, gaps = RETRY_GAPS_MS, every = 500, verify = async () => null, onClicked = () => {}, submission } = {},
 ) {
   await tab.eval(NET_HOOK).catch(() => {});
-  const start = Date.now();
+  const now = submission?.now ?? Date.now;
+  const start = now();
   const deadline = start + budgetMs;
 
   // 1) 图片在服务端处理完才算就绪：等上传请求清零（等不到也不卡死，照样去点，再看效果）。
   step("等待图片上传请求完成");
-  for (const end = Math.min(deadline, start + settleMs); Date.now() < end; ) {
+  for (const end = Math.min(deadline, start + settleMs); now() < end; ) {
     const s = await snapshot(tab);
+    await submission?.check();
     if (s && s.uploads === 0) break;
     await sleep(every);
   }
@@ -278,7 +280,11 @@ export async function submitAndWait(
   // 判不出结果：先去笔记管理核对一次，核对到就是成功；否则「结果待确认」。
   const settle = async (reason) => {
     step("核对笔记管理");
+    const recovered = await submission?.resumeVerified();
+    if (recovered) return recovered;
     const found = await Promise.resolve(verify(firstClickAt)).catch(() => null);
+    const recoveredAfterCheck = await submission?.resumeVerified();
+    if (recoveredAfterCheck) return recoveredAfterCheck;
     if (found) return { state: "published", noteId: String(found), clicks, submitted: true };
     throw new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对（${NOTE_MANAGER}）：${reason}`);
   };
@@ -287,7 +293,10 @@ export async function submitAndWait(
     const before = (await snapshot(tab))?.submits?.length ?? 0;
     clicks += 1;
     step(clicks === 1 ? "点击发布" : `第 ${clicks} 次点击发布（上一次平台没有发出提交）`);
-    if (clicks === 1) {
+    if (submission) {
+      firstClickAt ||= Date.now();
+      if (!(await submission.click())) return submission.resumeVerified();
+    } else if (clicks === 1) {
       firstClickAt = Date.now();
       await tab.clickInShadow("xhs-publish-btn", "发布"); // 第一下就失败 = 点击之前的失败，原样上抛
       onClicked();
@@ -300,11 +309,13 @@ export async function submitAndWait(
     }
 
     const gap = gaps[Math.min(clicks - 1, gaps.length - 1)];
-    const windowEnd = Math.min(deadline, Date.now() + gap);
+    const windowEnd = Math.min(deadline, now() + gap);
     let submitted = false;
-    while (Date.now() < (submitted ? deadline : windowEnd)) {
+    while (now() < (submitted ? deadline : windowEnd)) {
       await sleep(every);
       const s = await snapshot(tab);
+      const recovered = await submission?.resumeVerified();
+      if (recovered) return recovered;
       if (!s) continue;
       last = s;
       if (s.seen > 0) observable = true;
@@ -336,9 +347,9 @@ export async function submitAndWait(
     }
 
     if (submitted) {
-      return await settle(`平台已开始处理，但 ${Math.round((Date.now() - start) / 1000)} 秒内没有等到结果`);
+      return await settle(`平台已开始处理，但 ${Math.round((now() - start) / 1000)} 秒内没有等到结果`);
     }
-    const remaining = deadline - Date.now();
+    const remaining = deadline - now();
     const clickable = last?.btn === "false|false";
     if (remaining < Math.min(3e3, gaps[0]) || !clickable || (!observable && clicks >= 2)) {
       const why = !clickable
@@ -412,7 +423,7 @@ async function setVisibility(tab, text, clickOn) {
  * 返回 `{ state, noteId, visibility, missed }`（noteId 来自发布接口回执或笔记管理核对），由 index.mjs 补 id / url / followups——
  * 适配器不认识数据库，也不迁移状态。
  */
-export async function publishImageNote(tab, { note, plan, step = () => {}, clickOn, addTag, fillTitle, fillBody, verify, onClicked }) {
+export async function publishImageNote(tab, { note, plan, step = () => {}, clickOn, addTag, fillTitle, fillBody, verify, onClicked, submission }) {
   step("切换到上传图文");
   if (!(await tab.eval(IMAGE_INPUT_READY))) {
     // 页面默认停在「上传视频」；点页签切过去。找不到页签时给出候选文案便于排障。
@@ -465,7 +476,7 @@ export async function publishImageNote(tab, { note, plan, step = () => {}, click
     [],
     { timeout: 20e3, what: "发布按钮可用" },
   );
-  const outcome = await submitAndWait(tab, step, { verify, onClicked });
+  const outcome = await submitAndWait(tab, step, { verify, onClicked, submission });
 
   return { state: outcome.state, noteId: outcome.noteId, visibility: plan.visibility, missed };
 }

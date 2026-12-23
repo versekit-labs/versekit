@@ -254,3 +254,24 @@ test("ACC-unconf-01 保留完整原因，按待核对事件读取新旧稿的账
     assert.equal(publishAttemptEvidenceFile(invalid, "screenshot"), null);
   }
 });
+
+test("ACC-xhs-verify-05 扫码超时只读取小红书账号目录里的原始发布截图", () => {
+  const xhs = fixture();
+  const douyin = fixture({ platform: "douyin" });
+  const dir = (f) => join(paths().state, "evidence", f.accountId);
+  const screenshot = "xiaohongshu-publish-123.png";
+  const file = join(dir(xhs), screenshot);
+  const otherAccount = join(dir(douyin), screenshot);
+  const wrongName = join(dir(xhs), "其他截图.png");
+  const symlink = join(dir(xhs), "xiaohongshu-publish-456.png");
+  for (const f of [xhs, douyin]) mkdirSync(dir(f), { recursive: true });
+  for (const path of [file, otherAccount, wrongName]) writeFileSync(path, "截图");
+  symlinkSync(file, symlink);
+  const attempt = (f, path) => emit({ type: "publish.attempt_failed", publishId: f.publishId,
+    payload: { evidence: { screenshot: path } } });
+
+  assert.equal(publishAttemptEvidenceFile(attempt(xhs, file), "screenshot"), realpathSync(file));
+  for (const [f, path] of [[xhs, wrongName], [xhs, symlink], [xhs, otherAccount], [douyin, otherAccount]]) {
+    assert.equal(publishAttemptEvidenceFile(attempt(f, path), "screenshot"), null);
+  }
+});

@@ -183,3 +183,37 @@ test("channel.settings / channel.unbind：改了留事件；断开后记成不�
   assert.equal(store.getFeishuSettings().off, true);
   assert.equal(db().prepare("SELECT COUNT(*) c FROM event WHERE type='channel.disconnected'").get().c, 1);
 });
+
+test("ACC-xhs-verify-02 飞书只投递仍在等待的扫码事件，每次等待成功投递一次", async () => {
+  const { XHS_VERIFICATION_MESSAGE } = await import("../src/events.mjs");
+  const now = Date.now();
+  const waiting = (expiresAt = now + 600e3) => {
+    const { publishId } = seedAwaiting();
+    db().prepare("UPDATE publish SET state='auto_running' WHERE id=?").run(publishId);
+    const eventId = core.emit({
+      type: "publish.verification_waiting", severity: "warn", publishId,
+      payload: { message: XHS_VERIFICATION_MESSAGE, expiresAt },
+    });
+    return { publishId, eventId };
+  };
+  const current = waiting();
+  const scanned = waiting();
+  const expired = waiting(now - 1);
+  const ended = waiting();
+  core.emit({ type: "publish.verification_ended", publishId: scanned.publishId });
+  db().prepare("UPDATE publish SET state='published' WHERE id=?").run(ended.publishId);
+
+  const first = channel("offline");
+  await deliverPending({ channel: first, binding: BINDING, now });
+  const retry = channel();
+  await deliverPending({ channel: retry, binding: BINDING, now: now + 61e3 });
+  await deliverPending({ channel: retry, binding: BINDING, now: now + 62e3 });
+
+  assert.equal(retry.sent.length, 1);
+  assert.equal(retry.sent[0].idempotencyKey, `event:${current.eventId}`);
+  assert.ok(JSON.stringify(retry.sent[0].card).includes(XHS_VERIFICATION_MESSAGE));
+  assert.ok(retry.sent[0].card.elements.every((element) => element.tag !== "action"));
+  for (const { eventId } of [scanned, expired, ended]) {
+    assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(eventId).state, "skipped");
+  }
+});

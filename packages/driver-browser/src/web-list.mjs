@@ -11,13 +11,14 @@ export const RISK_TEXT = new RegExp([
 ].join("|"), "i");
 export const CODE_PROMPT = /^验证码$|(?:输入|填写|图形|人机)验证码|验证码(?:验证|校验)/;
 
-function listPageState(riskText, codePrompt) {
+export function listPageState(riskText, codePrompt, { publishing = false } = {}) {
   if (/\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:\/|$)/i.test(location.pathname)) return "risk";
   const challenge = document.querySelector("#captcha-verify-container, #captcha_container, iframe[src*='captcha'], iframe[src*='verifycenter']");
   if (challenge?.getClientRects().length) return "risk";
-  const text = document.body?.innerText?.trim() ?? "";
+  const editor = publishing && document.querySelector('input[placeholder*="标题"], [contenteditable="true"], textarea');
+  const text = editor ? "" : document.body?.innerText?.trim() ?? "";
   const notices = [document.title, ...Array.from(document.querySelectorAll("[role=alert], [role=dialog], h1"))
-    .filter((node) => node.getClientRects().length)
+    .filter((node) => node.getClientRects().length && (!publishing || !node.closest('[contenteditable], .tiptap')))
     .map((node) => node.innerText ?? "")];
   if (text.length < 500) notices.push(text);
   const matches = (source) => {
