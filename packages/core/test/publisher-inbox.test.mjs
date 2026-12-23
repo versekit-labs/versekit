@@ -139,6 +139,74 @@ test("ACC-direct-03 只探测成对的 Tailscale 地址，每隔一拍补开，�
   assert.deepEqual(tailscaleAddresses({ tun0: TAILSCALE }, "linux"), []);
 });
 
+test("ACC-direct-06 Windows 只认名字匹配且有成对地址的 Tailscale 网卡", () => {
+  const expected = TAILSCALE.map(({ address }) => address);
+  assert.deepEqual(tailscaleAddresses({ Tailscale: TAILSCALE }, "win32"), expected);
+  assert.deepEqual(tailscaleAddresses({ "tAiLsCaLe 2": TAILSCALE }, "win32"), expected);
+  assert.deepEqual(tailscaleAddresses({
+    Tailscale: [TAILSCALE[0]],
+    "Tailscale 2": [TAILSCALE[1]],
+    "vEthernet (WSL)": TAILSCALE,
+    Mihomo: TAILSCALE,
+    WLAN: TAILSCALE,
+  }, "win32"), []);
+  assert.deepEqual(tailscaleAddresses({
+    Tailscale: [{ address: "100.128.2.3" }, TAILSCALE[1]],
+    "Tailscale 2": [TAILSCALE[0], { address: "fd7a:115c:a1e1::7" }],
+  }, "win32"), []);
+});
+
+test("ACC-direct-06 Windows 心跳按网卡变化补开和关闭监听，并重新登记", async (t) => {
+  let interfaces = { Mihomo: TAILSCALE };
+  const expected = TAILSCALE.map(({ address }) => address);
+  const registrations = [];
+  const opened = [];
+  const closed = [];
+  const inbox = createPublisherInbox({
+    stateDir: localDir(), platform: "win32", interfaces: () => interfaces,
+    identity: () => ({ deviceId: DEVICE, accountId: ACCOUNT, refreshAt: Infinity }),
+    snapshot: () => ({ device: { id: DEVICE, name: "发布机" }, groups: [], reportedAt: Date.now() }),
+    refresh: async ({ inbox: registration }) => {
+      registrations.push(registration);
+      return true;
+    },
+    createRelay(options) {
+      const relay = createRelayServer({ ...options, freeBytes: () => 5 * 1024 ** 3 });
+      return {
+        ...relay,
+        async listenAddress(address, port) { opened.push({ address, port }); },
+        unlistenAddress(address) { closed.push(address); },
+      };
+    },
+    preventSleep: () => () => {},
+    pull: async () => {},
+  });
+  t.after(() => inbox.close());
+
+  await inbox.start();
+  const { port } = inbox.status();
+  assert.ok(port > 0);
+  assert.deepEqual(inbox.status().addresses, ["127.0.0.1"]);
+  assert.deepEqual(opened, []);
+  assert.deepEqual(registrations.map(({ addresses }) => addresses), [[]]);
+
+  interfaces = { ...interfaces, Tailscale: TAILSCALE };
+  await inbox.beat();
+  assert.deepEqual(opened, []);
+  await inbox.beat();
+  assert.deepEqual(opened, expected.map((address) => ({ address, port })));
+  assert.deepEqual(inbox.status().addresses, ["127.0.0.1", ...expected]);
+  assert.deepEqual(registrations.map(({ addresses }) => addresses), [[], expected]);
+
+  interfaces = { Mihomo: TAILSCALE };
+  await inbox.beat();
+  assert.deepEqual(closed, []);
+  await inbox.beat();
+  assert.deepEqual(closed, expected);
+  assert.deepEqual(inbox.status().addresses, ["127.0.0.1"]);
+  assert.deepEqual(registrations.map(({ addresses }) => addresses), [[], expected, []]);
+});
+
 test("ACC-direct-03 / ACC-win-01：端口和钥匙跨重启保留，上传续传，钥匙到期才轮换，另一账号隔离", async (t) => {
   const stateDir = localDir();
   const secondDir = localDir();
