@@ -190,7 +190,9 @@ if [ "$ROLE" = "acceptance" ]; then
   PRIMARY="验收优先 DeepSeek"
   ACTION="验收改用"
 elif [ "$late_rework" -eq 1 ]; then
-  case "${PREVIOUS_AGENT:-${PREFERRED[0]}}" in
+  # 读不到上一轮的交活记录时按 label 推断，换模型和兜底用同一个结果。
+  last_agent="${PREVIOUS_AGENT:-${PREFERRED[0]}}"
+  case "$last_agent" in
     codex) PREFERRED=(antigravity); PRIMARY="返工第 ${ROUND} 轮，上一轮用 Codex → 换 Neon" ;;
     antigravity) PREFERRED=(codex); PRIMARY="返工第 ${ROUND} 轮，上一轮用 Neon → 换 Codex" ;;
     *) PREFERRED=(codex antigravity); PRIMARY="返工第 ${ROUND} 轮，换 Codex 或 Neon" ;;
@@ -199,7 +201,7 @@ elif [ "$late_rework" -eq 1 ]; then
     PREFERRED+=(opencode)
   fi
   # 换不了模型时仍由上一轮的通道返工，不让单子停到额度恢复（ACC-harness-route-11）。
-  case "${PREVIOUS_AGENT:-}" in codex|antigravity) PREFERRED+=("$PREVIOUS_AGENT") ;; esac
+  case "$last_agent" in codex|antigravity) PREFERRED+=("$last_agent") ;; esac
 fi
 
 unavailable_reason="额度不可用"
