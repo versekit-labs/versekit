@@ -275,7 +275,7 @@ function systemRoutes() {
     account,
     routes: {
       "/api/accounts?group=g1": () => ({ accounts: [account] }),
-      "/api/platforms": () => ({ platforms: [{ platform: account.platform }] }),
+      "/api/platforms": () => ({ platforms: [{ platform: account.platform, qrLogin: { scanWith: "用小红书 App 扫", sms: true } }] }),
       "/api/machine?group=g1": () => ({ online: true, name: "演示发布机" }),
       "/api/today": () => ({ awaiting: [], problems: [] }),
       "/api/components": () => ({ components: [] }),
