@@ -1,3 +1,4 @@
+import { isWindowsFileBusy, retryFileSync } from "../../core/src/atomic-file.mjs";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
@@ -28,6 +29,10 @@ function validInbox(inbox) {
 }
 
 function privateJson(path) {
+  return retryFileSync(() => readPrivateJson(path));
+}
+
+function readPrivateJson(path) {
   let fd;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -35,6 +40,7 @@ function privateJson(path) {
     if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) || stat.size > 4 * 1024 ** 2) return null;
     return JSON.parse(readFileSync(fd, "utf8"));
   } catch (error) {
+    if (isWindowsFileBusy(error)) throw error;
     if (["ENOENT", "ELOOP", "EACCES", "EPERM"].includes(error.code) || error instanceof SyntaxError) return null;
     throw error;
   } finally {
@@ -188,15 +194,14 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
       try {
         publishers = registeredPublishers(await cfg.listInboxes());
         hasPublisherDirectory = true;
-        // Account data is written atomically, and retains the same permissions as the local pointer.
-        saveJson(cachePath(cfg, "publishers"), { at: now(), available: true, publishers });
+
       } catch (err) {
-        if (err.status === 401 || err.status === 404) {
-          publishers = [];
-          hasPublisherDirectory ||= err.status === 401;
-          saveJson(cachePath(cfg, "publishers"), { at: now(), available: hasPublisherDirectory, publishers });
-        }
+        if (err.status !== 401 && err.status !== 404) return;
+        publishers = [];
+        hasPublisherDirectory ||= err.status === 401;
       }
+      // Account data retains the same permissions as the local pointer.
+      saveJson(cachePath(cfg, "publishers"), { at: now(), available: hasPublisherDirectory, publishers });
     };
     const finish = (route) => {
       signal?.throwIfAborted();

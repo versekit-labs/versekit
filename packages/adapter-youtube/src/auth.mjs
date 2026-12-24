@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialRefFor, readTokens, requireClientCredentials, writeTokens } from "./settings.mjs";
+import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialRefFor, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/youtube/";
 export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
@@ -132,7 +132,7 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     if (!hasReadScope(token)) throw new Error(MISSING_READ_SCOPE_HINT);
     const profile = await fetchChannel(token.access_token, { signal });
     const ref = credentialRefFor(accountId);
-    writeTokens(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));
+    await writeTokensAsync(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));
     return { accountId, credentialRef: ref, displayName: profile.title, avatarUrl: profile.avatar_url, openId: profile.channel_id, expiresAt: null };
   } finally {
     // 失败路径也要关端口（state 不符、超时都会走到这里）。
@@ -149,7 +149,7 @@ const refreshing = new Map();
  */
 export async function ensureAccessToken(credentialRef, { now = Date.now(), signal } = {}) {
   const relogin = (why) => new AdapterError("auth", `YouTube 需要重新登录（${why}）：到系统页重新授权`);
-  const rec = credentialRef ? readTokens(credentialRef) : null;
+  const rec = credentialRef ? await readTokensAsync(credentialRef) : null;
   if (!rec?.access_token) throw relogin("这个账号还没有授权");
   if (rec.expires_at - now > REFRESH_MARGIN_MS) return { token: rec.access_token, record: rec };
   if (!rec.refresh_token) throw relogin("没有长期授权");
@@ -166,7 +166,7 @@ export async function ensureAccessToken(credentialRef, { now = Date.now(), signa
         throw err;
       }
       const next = tokenRecord(token, Date.now(), { profile: null, previous: rec });
-      writeTokens(credentialRef, next);
+      await writeTokensAsync(credentialRef, next);
       return next;
     })().finally(() => refreshing.delete(credentialRef));
     refreshing.set(credentialRef, job);

@@ -1,3 +1,4 @@
+import { atomicWriteSync, readStateFileSync } from "./atomic-file.mjs";
 // Turning an adapter's answer into the database's truth.
 //
 // The single rule this file exists to enforce: adapters do not write publish state, snapshots or
@@ -6,7 +7,7 @@
 // "never silently fail" guarantee becomes five different guarantees.
 
 import { open, transitionPublish, emit, enqueue, newId, paths } from "./index.mjs";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
@@ -26,7 +27,7 @@ export function publishClickLedger(platform, label) {
 
   function readAll() {
     try {
-      const data = JSON.parse(readFileSync(file(), "utf8"));
+      const data = JSON.parse(readStateFileSync(file()));
       if (!data?.accounts || (data.publishClicks !== undefined && (!data.publishClicks || typeof data.publishClicks !== "object" || Array.isArray(data.publishClicks)))) {
         throw new Error("记账格式无效");
       }
@@ -40,10 +41,7 @@ export function publishClickLedger(platform, label) {
   function writeAll(data) {
     const path = file();
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flush: true });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
+    atomicWriteSync(path, JSON.stringify(data, null, 2) + "\n", { flush: true, chmodMode: 0o600 });
   }
 
   function hasPublishClick(publishId) {

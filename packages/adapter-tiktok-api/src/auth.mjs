@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, authBase, credentialRefFor, readTokens, requireClientCredentials, writeTokens } from "./settings.mjs";
+import { SCOPES, authBase, credentialRefFor, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/tiktok/";
 const REFRESH_MARGIN_MS = 5 * 60e3;
@@ -103,7 +103,7 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     const profile = await fetchProfile(token.access_token, { signal });
     const ref = credentialRefFor(accountId);
     const now = Date.now();
-    writeTokens(ref, tokenRecord(token, now, { profile, previous: null }));
+    await writeTokensAsync(ref, tokenRecord(token, now, { profile, previous: null }));
     return {
       accountId,
       credentialRef: ref,
@@ -152,7 +152,7 @@ const refreshing = new Map();
  */
 export async function ensureAccessToken(credentialRef, { now = Date.now(), signal } = {}) {
   const relogin = (why) => new AdapterError("auth", `TikTok 需要重新登录（${why}）：到系统页重新连接`);
-  const rec = credentialRef ? readTokens(credentialRef) : null;
+  const rec = credentialRef ? await readTokensAsync(credentialRef) : null;
   if (!rec?.access_token) throw relogin("这个账号还没有授权");
   if (rec.expires_at - now > REFRESH_MARGIN_MS) return { token: rec.access_token, record: rec };
   if (!rec.refresh_token || (rec.refresh_expires_at && rec.refresh_expires_at <= now)) throw relogin("续期令牌已过期");
@@ -172,7 +172,7 @@ export async function ensureAccessToken(credentialRef, { now = Date.now(), signa
         throw err;
       }
       const next = tokenRecord(token, Date.now(), { profile: null, previous: rec });
-      writeTokens(credentialRef, next);
+      await writeTokensAsync(credentialRef, next);
       return next;
     })().finally(() => refreshing.delete(credentialRef));
     refreshing.set(credentialRef, job);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -489,4 +489,114 @@ test("ACC-direct-04/09: an interrupted remote path stays pinned, and the living 
 
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => directRetryDelay(n, () => 0.5)),
     [30_000, 60_000, 120_000, 300_000, 900_000, 900_000]);
+});
+
+test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct upload running", async (t) => {
+  const directory = temp();
+  const stateDir = join(directory, ".local", "state", "versekit");
+  mkdirSync(stateDir, { recursive: true });
+  const relay = await localFixture(directory, { maker: bundle });
+  t.after(() => relay.close());
+  const { preload: timing, record } = observeWorker(relay.dataDir, t);
+  const inbox = createPublisherInbox({
+    stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), interfaces: () => ({}),
+    snapshot: () => snapshot(), refresh: async () => true, pull: async () => {},
+    createRelay: (options) => createRelayServer({ ...options, freeBytes: () => 5 * 1024 ** 3 }),
+    preventSleep: () => () => {},
+  });
+  t.after(() => inbox.close());
+  await inbox.start();
+
+  const faults = join(directory, "sharing-violation");
+  const submissions = join(directory, "submissions");
+  const preload = join(directory, "save-failure.mjs");
+  const failures = join(relay.dataDir, "uploader-errors.jsonl");
+  writeFileSync(preload, `
+    import fs from "node:fs";
+    import { basename } from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    if (process.argv[2] === "_uploader") {
+      const originalRename = fs.renameSync;
+      let firstJob;
+      let started = false;
+      fs.renameSync = (from, to) => {
+        if (firstJob && basename(to) === firstJob + ".json" && fs.existsSync(${JSON.stringify(faults)})) {
+          throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+        }
+        return originalRename(from, to);
+      };
+      syncBuiltinESMExports();
+      const originalFetch = fetch;
+      globalThis.fetch = async (input, options) => {
+        const url = new URL(input);
+        if (options?.method === "POST" && url.pathname === "/v1/deliveries") {
+          fs.appendFileSync(${JSON.stringify(submissions)}, JSON.parse(options.body).id + "\\n");
+        }
+        if (options?.method === "PUT" && !started) {
+          started = true;
+          firstJob = fs.readdirSync(${JSON.stringify(join(relay.dataDir, "queue"))})
+            .find((name) => /^dl_.*\\.json$/.test(name)).slice(0, -5);
+          fs.writeFileSync(${JSON.stringify(faults)}, "");
+          while (!fs.existsSync(${JSON.stringify(failures)})) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+          }
+        }
+        return originalFetch(input, options);
+      };
+    }
+  `);
+  const run = makerCommand(relay.dataDir, directory, { offline: true, preloads: [timing, preload] });
+  const first = await run(bundle, "work", "push", makeManifest(directory, 1));
+  const failure = await eventually(t, "progress write failure", () => existsSync(failures) && readFileSync(failures, "utf8").trim());
+  assert.equal(JSON.parse(failure).error_code, "EPERM");
+  const view = await eventually(t, "confirmed without a local receipt", async () => {
+    const result = await run(bundle, "delivery", "show", first.id);
+    return /已交到发布机，但本机记录没保存上/.test(result.message) && result;
+  });
+  assert.ok(view.ok);
+  assert.equal(record(first.id).failure, undefined);
+  assert.equal(record(first.id).receipt, undefined);
+  const pid = record(first.id).job.uploaderPid;
+
+  const second = await run(bundle, "work", "push", makeManifest(directory, 2));
+  await eventually(t, "other delivery saved while first is locked", () => record(second.id)?.receipt);
+  assert.equal(record(first.id).job.uploaderPid, pid);
+  rmSync(faults);
+  await eventually(t, "first receipt saved after unlock", () => record(first.id)?.receipt);
+  assert.deepEqual(readFileSync(submissions, "utf8").trim().split("\n"), [first.id, second.id]);
+});
+
+test("ACC-win-10 ⑤: Windows directory replacement errors mean an existing reaper owns the guard", async () => {
+  const directory = temp();
+  const projectDir = join(directory, ".hifabu");
+  const lock = join(projectDir, ".prepare.lock");
+  const guard = lock + ".remove";
+  mkdirSync(guard, { recursive: true });
+  // Stale lock and guard from a process that cannot exist.
+  const stalePid = 2147483647;
+  writeFileSync(lock, String(stalePid), { mode: 0o600 });
+  utimesSync(lock, 0, 0);
+  writeFileSync(join(guard, stalePid + "-old"), "", { mode: 0o600 });
+  writeFileSync(join(directory, "video.mp4"), "video");
+  const preload = join(directory, "directory-contention.mjs");
+  writeFileSync(preload, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === ${JSON.stringify(guard)} && fs.existsSync(to)) {
+        throw Object.assign(new Error("guard exists"), { code: "EACCES" });
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `);
+  const run = makerCommand(join(directory, "maker"), directory, { offline: true, preloads: [preload] });
+  const result = await run(source, "project", "prepare", JSON.stringify({
+    root: directory, project: { id: "project" }, work: { episode: "1", title: "第一期" },
+    group, cuts: [{ video: "video.mp4" }],
+  }));
+  assert.equal(result.projectId, "project");
+  assert.equal(existsSync(guard), false);
 });

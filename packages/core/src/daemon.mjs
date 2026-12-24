@@ -1,3 +1,4 @@
+import { atomicWrite, atomicWriteSync, readStateFileSync } from "./atomic-file.mjs";
 // The daemon: one process owns the database and the queue, and every other face is a client.
 //
 // Why a daemon at all (BLUEPRINT §3.1): writing from the CLI, the web page and a card handler at
@@ -13,7 +14,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { paths, newId, open } from "./index.mjs";
@@ -712,7 +713,7 @@ function readyFile(socketPath) {
 
 function readDaemonFile(file) {
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
+    return JSON.parse(readStateFileSync(file));
   } catch (err) {
     if (err.code === "ENOENT" || err instanceof SyntaxError) return null;
     throw err;
@@ -724,16 +725,6 @@ function removeDaemonFile(file) {
     unlinkSync(file);
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
-  }
-}
-
-function writeDaemonFile(file, data) {
-  const temporary = `${file}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 });
-    renameSync(temporary, file);
-  } finally {
-    removeDaemonFile(temporary);
   }
 }
 
@@ -760,7 +751,7 @@ export function daemonStartingPid(socketPath) {
 }
 
 export function reserveDaemonStart(socketPath, pid) {
-  writeDaemonFile(`${socketPath}.pid`, { pid });
+  atomicWriteSync(`${socketPath}.pid`, JSON.stringify({ pid }));
 }
 
 // The launcher reserves a PID under this lock, then the daemon holds it for its
@@ -1128,7 +1119,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   };
   try {
     // Publish one marker only after both listeners and background setup are ready.
-    writeDaemonFile(infoFile, { pid: process.pid, port: boundPort, socket: socketPath, started_at: Date.now(), ...(offline ? { offline: true } : {}) });
+    await atomicWrite(infoFile, JSON.stringify({ pid: process.pid, port: boundPort, socket: socketPath, started_at: Date.now(), ...(offline ? { offline: true } : {}) }));
   } catch (err) {
     await daemon.close();
     throw err;
