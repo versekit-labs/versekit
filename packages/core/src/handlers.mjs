@@ -179,25 +179,22 @@ export function withCheckStatus(account, now = Date.now()) {
   };
 }
 
-/**
- * 「下一步怎么登录」的统一说法。小红书默认扫码（后台无头取二维码，不弹窗口，#101）；
- * 短信与登录窗口是备用入口。其他平台照旧走 reauth。
- */
-export function loginHint(platform, accountId) {
-  if (platform === "xiaohongshu") {
-    return `下一步：vk account login ${accountId} --qr（手机小红书扫码，不弹窗口；遇到风控改用 --phone <手机号> 短信登录或 --open 打开登录窗口）`;
-  }
-  if (platform === "shipinhao") {
-    return `下一步：vk account login ${accountId} --qr（用开通视频号的微信扫码，不弹窗口；也可以在系统页账号那一行扫）`;
+/** Web 平台列表和 CLI 入口都用适配器声明。 */
+export function qrLoginCapability(adapter) {
+  return typeof adapter?.loginQr === "function" && typeof adapter.qrLoginStatus === "function"
+    ? adapter.capabilities?.qrLogin ?? null : null;
+}
+
+export function loginHint(platform, accountId, qrLogin) {
+  if (qrLogin) {
+    const sms = qrLogin.sms ? "，也可用 --phone <手机号> 短信登录" : "";
+    return `下一步：vk account login ${accountId} --qr（${qrLogin.scanWith}，也可在系统页账号那一行扫；需要在发布机上登录时用 --open${sms}）`;
   }
   if (platform === "tiktok-api") {
     return `下一步：vk account connect ${accountId}（在电脑前点开授权链接，用 TikTok 登录并同意）`;
   }
   if (platform === "youtube") {
     return `下一步：vk account connect ${accountId}（在电脑前点开授权链接，用你的 Google 账号登录并同意）`;
-  }
-  if (platform === "douyin") {
-    return `下一步：到系统页点「在发布机上打开登录窗口」，在窗口里登录抖音一次（需要验证码、滑块时在窗口里手动过；命令行：vk account reauth ${accountId}）`;
   }
   return `下一步：vk account reauth ${accountId}（在电脑前完成扫码）`;
 }
@@ -1542,6 +1539,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         requiresQualification: a.requiresQualification,
         // 发布台据此在选素材时提前提示；null = 适配器没声明，页面不猜。
         assetTypes: a.assetTypes ?? null,
+        qrLogin: qrLoginCapability(a.adapter),
         ready: a.adapter.ready(),
         // 需要应用凭证的平台（TikTok 官方接口、YouTube）：页面据此决定先填凭证还是直接授权。不含 secret。
         credentials: a.adapter.credentials?.status?.() ?? null,
@@ -1581,7 +1579,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       return {
         ...result,
         group: { id: g.id, name: g.name },
-        next: result.existed ? null : loginHint(platform, result.id),
+        next: result.existed ? null : loginHint(platform, result.id, qrLoginCapability(byPlatform.get(platform)?.adapter)),
       };
     },
 
@@ -1713,11 +1711,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!account) fail(`没有这个账号：${accountId}`);
       const adapter = byPlatform.get(account.platform);
       if (!adapter) fail(`没有 ${account.platform} 适配器：这个平台的组件没装好`, `packages/adapter-${account.platform}`);
+      const qrLogin = qrLoginCapability(adapter.adapter);
+      if (qrLogin) return { accountId, started: false, next: loginHint(account.platform, accountId, qrLogin) };
       if (account.platform === "bilibili") {
         return { accountId, started: false, next: `在电脑上运行：biliup -u ${account.credential_ref ?? "<cookies.json>"} login，选「浏览器登录」` };
-      }
-      if (account.platform === "xiaohongshu" || account.platform === "shipinhao") {
-        return { accountId, started: false, next: loginHint(account.platform, accountId) };
       }
       if (account.platform === "tiktok-api" || account.platform === "youtube") {
         return { accountId, started: false, next: loginHint(account.platform, accountId) };

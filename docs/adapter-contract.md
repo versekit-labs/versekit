@@ -30,6 +30,9 @@ interface PlatformAdapter {
   capabilities: Capabilities;
   ready(): string | null;                 // null = 可用；否则返回「人能看懂」的缺失原因
   login?(ctx): Promise<void>;             // 扫码/授权，落到 Web 页；走平台自带 CLI 登录时可为 null
+  loginQr?(ctx): Promise<QrLoginResult>;  // 无头扫码：开始或换码，返回内存中的二维码
+  qrLoginStatus?(ctx): Promise<QrLoginResult>;
+  cancelQrLogin?(ctx): Promise<void>;
   check?(ctx): Promise<AccountHealth>;    // 主动探测登录态；缺省时靠发布/采集失败反向驱动
   publish(input: PublishInput): Promise<PublishResult>;
   verifyPublish?(input: PublishVerificationInput): Promise<{ id: string; url: string } | null>;
@@ -188,6 +191,22 @@ list({ accountId, since, pageBudget, deadline, shouldYield, beforePage, onPage, 
 五问答不全的适配器不允许合并。
 
 ---
+
+### 网页扫码
+
+支持系统页扫码的适配器在 `capabilities.qrLogin` 声明 `{ scanWith }`，并实现
+`loginQr`、`qrLoginStatus` 和 `cancelQrLogin`。需要保留短信备用入口时可声明
+`sms: true`。现有 `platform.list` 把能力交给系统页，`account.login.qr`
+和 CLI 的 `--qr` 使用同一声明。
+
+`driver-browser/src/qr-login.mjs` 统一清理当前账号的站点 cookie、管理无头会话、
+取码和轮询、换码和关闭浏览器。适配器提供二维码识别、页面状态和平台特有的凭据保存步骤。
+返回状态包括 `waiting`、`scanned`、`pending`（正在保存）、`expired`、`ok`
+及 `failed`。遇到平台要求人工验证时返回 `verification_required`，扫码会话留在后台
+直到打开窗口、取消、换码或超时。`takeQrVerification` 在发布机内部交接验证地址，
+核对域名后正常关闭后台浏览器，再用同一账号的 profile 打开窗口并保留 cookie。
+地址超出平台域名时打开该平台登录首页。二维码、验证地址与扫码会话在 Hifabu 进程内传递，
+失败事件只记录 `error_code` 和人话。
 
 ## 5. 反模式（明令禁止）
 

@@ -71,6 +71,15 @@ export function validateAdapter(adapter, where = "adapter") {
   for (const m of ["login", "check", "publish", "collect", "list"]) {
     if (adapter[m] != null && !isFn(adapter[m])) fail(where, `${m} 不是函数`);
   }
+  const qrLogin = adapter.capabilities?.qrLogin;
+  if (qrLogin != null) {
+    if (typeof qrLogin.scanWith !== "string" || !qrLogin.scanWith.trim()) {
+      fail(where, "capabilities.qrLogin.scanWith 必须说明用什么 App 扫码");
+    }
+    for (const method of ["loginQr", "qrLoginStatus", "cancelQrLogin"]) {
+      if (!isFn(adapter[method])) fail(where, `声明了 capabilities.qrLogin，但没有 ${method}()`);
+    }
+  }
 
   const caps = normaliseCapabilities(adapter);
   if (!["api", "web", "none"].includes(caps.list)) fail(where, "capabilities.list 只能是 api / web / none");

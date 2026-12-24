@@ -275,7 +275,7 @@ function systemRoutes() {
     account,
     routes: {
       "/api/accounts?group=g1": () => ({ accounts: [account] }),
-      "/api/platforms": () => ({ platforms: [{ platform: account.platform }] }),
+      "/api/platforms": () => ({ platforms: [{ platform: account.platform, qrLogin: { scanWith: "用小红书 App 扫", sms: true } }] }),
       "/api/machine?group=g1": () => ({ online: true, name: "演示发布机" }),
       "/api/today": () => ({ awaiting: [], problems: [] }),
       "/api/components": () => ({ components: [] }),
@@ -904,6 +904,52 @@ for (const result of ["lastCheckError", "lastFailure", "lastManualResult", "requ
     assert.doesNotMatch(ui.main.innerHTML, /没更新成功：/);
   });
 }
+
+test("ACC-login-uni-02 追加验证继续轮询，支持打开窗口、取消和显示过期", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { routes } = systemRoutes();
+  let verificationPolls = 0;
+  let expired = false;
+  routes["POST /api/accounts/a1/login/qr"] = () => ({ mode: "qr", state: "waiting", qr: "demo-qr" });
+  routes["POST /api/accounts/a1/login/status"] = () => {
+    verificationPolls++;
+    if (expired) return { mode: "qr", state: "expired" };
+    return { mode: "qr", state: "failed", reason: "verification_required" };
+  };
+  routes["POST /api/accounts/a1/login/open"] = () => ({ opened: true });
+  routes["POST /api/accounts/a1/login/cancel"] = () => ({ canceled: true });
+  const ui = await openPage("system", routes, "#pollms=100");
+  const poll = async () => { t.mock.timers.tick(100); await settle(); };
+  async function enterVerification() {
+    await ui.click({ login: "a1" });
+    await settle();
+    await poll();
+    assert.match(ui.main.innerHTML, /小红书要再验证一次/);
+    assert.doesNotMatch(ui.main.innerHTML, /alt="登录二维码"/);
+  }
+
+  await enterVerification();
+  await poll();
+  assert.equal(verificationPolls, 2);
+  assert.match(ui.main.innerHTML, /小红书要再验证一次/);
+  await ui.click({ loginmode: "win", id: "a1" });
+  await settle();
+  assert.match(ui.main.innerHTML, /请在窗口里继续这次验证/);
+  assert.ok(ui.requests.some(({ path }) => path.endsWith("/login/open")));
+  await ui.click({ cancel: "a1" });
+  await settle();
+
+  await enterVerification();
+  const before = ui.requests.filter(({ path }) => path.endsWith("/login/cancel")).length;
+  await ui.click({ cancel: "a1" });
+  await settle();
+  assert.equal(ui.requests.filter(({ path }) => path.endsWith("/login/cancel")).length, before + 1);
+
+  await enterVerification();
+  expired = true;
+  await poll();
+  assert.match(ui.main.innerHTML, /二维码过期了.*换一个/s);
+});
 
 test("ACC-silent-03 登录连接失败三次才提示，恢复后继续，持续断线超时如实显示", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000_000 });

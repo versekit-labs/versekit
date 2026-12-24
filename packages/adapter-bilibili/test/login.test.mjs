@@ -100,6 +100,21 @@ test("ACC-account-12：B站重新登录先清本站旧 cookie，再等扫码", a
   assert.equal((await loginStatus({ accountId })).state, "pending");
 });
 
+test("ACC-login-uni-02：B 站继续验证沿用同一账号和验证地址，不清 cookie", async () => {
+  const accountId = "acc_bili_resume_verify";
+  const verificationUrl = "https://passport.bilibili.com/verify?ticket=offline-fixture";
+  const result = await login({ accountId, verificationUrl, openTab: async (options) => {
+    assert.equal(options.accountId, accountId);
+    assert.equal(options.url, verificationUrl);
+    assert.equal(options.headless, false);
+    assert.equal(options.loginWindow, true);
+    assert.equal(Object.hasOwn(options, "clearCookiesFor"), false);
+    return { url: async () => verificationUrl, waitFor: async () => {}, cookies: async () => [] };
+  } });
+  assert.equal(result.url, LOGIN_URL);
+  assert.equal((await loginStatus({ accountId })).state, "pending");
+});
+
 test("ACC-account-12：旧 cookie 即使齐全，换令牌失败也报失败并保留已有凭证", async (t) => {
   const accountId = "acc_bili_rejected";
   const file = credentialPathFor(accountId);

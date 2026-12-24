@@ -13,6 +13,7 @@
 //   2. 封面弹窗里有两个上传控件，传错那个封面就不会生效，「完成」还会一直灰着；
 //   3. 风控页面（验证码 / 滑块 / 操作太频繁）一旦出现必须立即停手，不能重试。
 
+import { cancelQrLogin, loginQr, qrLoginStatus, takeQrVerification, QR_LOGIN } from "./login.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { emit, newId } from "../../core/src/index.mjs";
@@ -724,8 +725,8 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   async function loginStatus(ctx = {}) {
     const accountId = ctx?.accountId;
     if (typeof accountId !== "string" || !accountId.trim()) throw new AdapterError("unknown", "loginStatus 需要 accountId");
-    const tab = await driver.findOpenTab?.(accountId, { match: hostMatcher(page.baseUrl(env)) });
-    if (!tab) return { state: "idle", mode: "manual", note: "点「打开登录窗口」，在窗口里登录" };
+    const tab = ctx.windowTab ?? await driver.findOpenTab?.(accountId, { match: hostMatcher(page.baseUrl(env)) });
+    if (!tab || tab.closed) return { state: "idle", mode: "manual", note: "点「打开登录窗口」，在窗口里登录" };
     const state = await tab.eval(page.homeState, page.T.login, page.LIMITED_PATTERNS, page.RISK_PATTERNS).catch(() => "");
     if (state === "ready") return { state: "ok", mode: "manual", finish: "window" };
     if (state === "risk") return { state: "pending", mode: "manual", note: "抖音要你在窗口里手动过一下验证，过完会自动识别" };
@@ -735,6 +736,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   return {
     platform: PLATFORM,
     capabilities: {
+      qrLogin: QR_LOGIN,
       cover: { slots: BUILTIN_COVER_SLOTS.douyin },
       publish: "web",
       collect: "none",
@@ -757,6 +759,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     },
     check,
     loginStatus,
+    loginQr,
+    qrLoginStatus,
+    cancelQrLogin,
+    takeQrVerification,
     publish,
     verifyPublish,
     sample: createBrowserSample({
