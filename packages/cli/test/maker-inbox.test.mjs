@@ -251,6 +251,7 @@ test("ACC-direct-04: staggered probes, group and recency priority, cached route,
   let time = Date.now();
   const probes = [];
   let signed = 0;
+  let stall = true;
   const cfg = { accountId, async listInboxes() {
     reads++;
     return [
@@ -269,7 +270,7 @@ test("ACC-direct-04: staggered probes, group and recency priority, cached route,
     probes.push({ host: url.hostname, at: performance.now(), kid: url.searchParams.get("kid") });
     assert.equal(url.pathname, "/v1/ping");
     if (url.searchParams.get("kid") !== active.kid) return Response.json({ error: "key_changed" }, { status: 401 });
-    if (url.hostname === "100.64.0.2") await wait(15_000, undefined, { signal });
+    if (stall && url.hostname === "100.64.0.2") await wait(15_000, undefined, { signal });
     const proof = createHmac("sha256", Buffer.from(active.inboxKey, "base64url"))
       .update("hifabu-inbox-proof\n" + url.searchParams.get("nonce")).digest("hex");
     return Response.json({ deviceId, kid: active.kid, proof: wrongProof ? "0".repeat(64) : proof, now: Date.now() });
@@ -295,6 +296,7 @@ test("ACC-direct-04: staggered probes, group and recency priority, cached route,
   assert.equal((await inbox.select(cfg, { group, deviceId })).route, undefined);
   assert.equal(reads, 3);
   assert.equal(signed, before, "proof failure never sends an authenticated request");
+  stall = false;
   time += 3600_001;
   wrongProof = false;
   await inbox.select(cfg, { group: "缺失的组" });
@@ -315,7 +317,7 @@ test("ACC-direct-08: a fresh roster miss refreshes once, even for a pinned publi
   save(publisherCache(dataDir), { at, available: true, publishers: [other] });
   assert.deepEqual(await inbox.select(cfg, { group }), { name: undefined, refreshed: true, hasPublisherDirectory: true });
   assert.equal(reads, 1);
-  assert.deepEqual(inbox.details(cfg).attempts, []);
+  assert.deepEqual(inbox.details(cfg).attempts.map(({ deviceId, result }) => [deviceId, result]), [["other", "inbox_unauthorized"]]);
 
   roster = [other, { deviceId, name, inbox: registration, groupSnapshot: snapshot() }];
   assert.equal((await inbox.select(cfg, { deviceId })).route, undefined);
@@ -405,6 +407,7 @@ test("ACC-direct-10: both makers read group edits live and merge snapshots when 
   await publisher.start();
   const { port, kid, inboxKey } = read(join(stateDir, "inbox.json"));
   const registration = { v: 1, port, kid, inboxKey, addresses: [remoteHost] };
+  const disconnected = join(directory, "disconnect");
   const cachePath = publisherCache(fixture.dataDir);
   const routesPath = join(fixture.dataDir, `inbox-${accountId}-routes.json`);
   const registered = { deviceId, name, lastSeenAt: old.reportedAt, inbox: registration, groupSnapshot: old };
@@ -414,12 +417,15 @@ test("ACC-direct-10: both makers read group edits live and merge snapshots when 
   const requests = join(directory, "requests.log");
   const preload = join(directory, "network.mjs");
   writeFileSync(preload, `
-    import { appendFileSync } from "node:fs";
+    import { appendFileSync, existsSync } from "node:fs";
     const realFetch = globalThis.fetch;
     globalThis.fetch = (input, options) => {
       const url = new URL(input);
       appendFileSync(${JSON.stringify(requests)}, url.pathname + "\\n");
-      if (url.hostname === ${JSON.stringify(remoteHost)}) url.hostname = "127.0.0.1";
+      if (url.hostname === ${JSON.stringify(remoteHost)}) {
+        if (existsSync(${JSON.stringify(disconnected)})) throw new Error("fixture publisher disconnected");
+        url.hostname = "127.0.0.1";
+      }
       if (url.hostname !== "127.0.0.1") throw new Error("unexpected network request");
       return realFetch(url, options);
     };
@@ -456,25 +462,122 @@ test("ACC-direct-10: both makers read group edits live and merge snapshots when 
     current = { ...old, groups: [second], reportedAt: Date.now() };
     await publisher.identityChanged();
     await run(entry, "group", "list", "--json");
+    const listed = read(cachePath);
+    assert.equal(listed.groupSnapshotSource, "direct");
+    assert.equal(listed.publishers[0].groupSnapshotSource, "direct");
 
-    for (const expired of [true, false]) {
-      for (const newer of [false, true]) {
-        const updated = newer ? { ...current, reportedAt: current.reportedAt + 1 } : current;
-        roster = { ...registered, groupSnapshot: newer ? updated : old };
+    for (const ahead of [false, true]) {
+      const stale = { ...old, reportedAt: current.reportedAt + (ahead ? 300_000 : -300_000) };
+      roster = { ...registered, groupSnapshot: stale };
+      for (const expired of [true, false]) {
         const inbox = expired ? registration : { ...registration, kid: "expired-key" };
-        save(cachePath, { at: expired ? old.reportedAt : Date.now(), available: true,
-          publishers: [{ ...registered, inbox, groupSnapshot: current }], groupSnapshot: current });
+        save(cachePath, { ...listed, at: expired ? old.reportedAt : Date.now(),
+          publishers: [{ ...listed.publishers[0], inbox }] });
         if (expired) rmSync(routesPath, { force: true });
         else save(routesPath, { [deviceId]: { kind: "remote", address: remoteHost, port, kid: inbox.kid, at: Date.now(), name } });
         writeFileSync(requests, "");
-        await run(entry, "work", "push", manifest, "--dry-run");
+        const preview = await run(entry, "work", "push", manifest, "--dry-run");
+        assert.equal(preview.route, "direct");
         const after = read(cachePath);
-        assert.deepEqual(after.groupSnapshot, updated);
-        assert.deepEqual(after.publishers[0].groupSnapshot, updated);
+        assert.deepEqual(after.groupSnapshot, current);
+        assert.deepEqual(after.publishers[0].groupSnapshot, current);
         assert.deepEqual(after.publishers[0].inbox, registration);
-        assert.match(readFileSync(requests, "utf8"), /\/api\/devices\/inbox\n.*\/v1\/ping\n\/v1\/group-snapshot\n/s);
+        assert.equal(after.publishers[0].groupSnapshotSource, "direct");
+        const log = readFileSync(requests, "utf8");
+        assert.match(log, /\/api\/devices\/inbox\n.*\/v1\/ping\n\/v1\/group-snapshot\n/s);
+        assert.equal(log.match(/\/v1\/group-snapshot/g)?.length, 1, "delivery preview uses the snapshot read during routing");
       }
+
+      writeFileSync(disconnected, "");
+      writeFileSync(requests, "");
+      const fallback = await run(entry, "group", "list", "--json");
+      assert.deepEqual(fallback.groups, stale.groups);
+      assert.equal(fallback.reportedAt, stale.reportedAt);
+      assert.equal(readFileSync(requests, "utf8").match(/\/api\/devices\/inbox/g)?.length, 1);
+      const after = read(cachePath);
+      assert.equal(after.groupSnapshotSource, "registered");
+      assert.equal(after.publishers[0].groupSnapshotSource, "registered");
+      assert.deepEqual(after.groupSnapshot, stale);
+      assert.deepEqual(after.publishers[0].groupSnapshot, stale);
+      rmSync(disconnected);
+
+      writeFileSync(requests, "");
+      const preview = await run(entry, "work", "push", manifest, "--dry-run");
+      assert.equal(preview.route, "direct", "try a publisher whose registered snapshot lacks the target");
+      assert.equal(read(cachePath).groupSnapshotSource, "direct");
+      assert.deepEqual(read(cachePath).groupSnapshot, current);
+      assert.deepEqual(read(cachePath).publishers[0].groupSnapshot, current);
+      const log = readFileSync(requests, "utf8");
+      assert.match(log, /\/v1\/ping\n\/v1\/group-snapshot\n/);
+      assert.equal(log.match(/\/v1\/group-snapshot/g)?.length, 1);
     }
+
+    current = { ...old, groups: [{ ...second, accounts: [{ platform: "bilibili", name: "测试号" }] }],
+      features: ["cut-targets"], reportedAt: Date.now() };
+    await publisher.identityChanged();
+    const delivery = read(manifest);
+    save(manifest, { ...delivery, cuts: [{ ...delivery.cuts[0], platforms: ["bilibili"] }] });
+    writeFileSync(requests, "");
+    const targeted = await run(entry, "work", "push", manifest, "--dry-run");
+    assert.equal(targeted.route, "direct");
+    assert.equal(readFileSync(requests, "utf8").match(/\/v1\/group-snapshot/g)?.length, 1);
+    save(manifest, delivery);
+  }
+});
+
+test("ACC-direct-10: forced refresh retains unprobed direct snapshots and a multi-address publisher is read once", async (t) => {
+  const dataDir = temp();
+  const cachePath = publisherCache(dataDir);
+  const registration = { v: 1, port: 9982, kid: "fixture", inboxKey: secret(), addresses: ["100.64.0.2", "100.64.0.3"] };
+  const current = { ...snapshot(), features: [] };
+  const backup = { ...snapshot("backup", "另一台发布机"), features: [] };
+  const row = { deviceId, name, lastSeenAt: current.reportedAt, inbox: registration, groupSnapshot: current };
+  const backupRow = { ...row, deviceId: backup.device.id, name: backup.device.name, groupSnapshot: backup };
+  const outdated = (view, ahead) => ({ ...view, reportedAt: view.reportedAt + (ahead ? 300_000 : -300_000),
+    groups: [{ name: "旧组", accounts: [] }] });
+  let addresses = [];
+  let reads = 0;
+  const fetchImpl = t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    if (url.pathname === "/v1/group-snapshot") {
+      reads++;
+      return Response.json({ snapshot: current });
+    }
+    addresses.push(url.hostname);
+    const proof = createHmac("sha256", Buffer.from(registration.inboxKey, "base64url"))
+      .update("hifabu-inbox-proof\n" + url.searchParams.get("nonce")).digest("hex");
+    return Response.json({ deviceId, kid: registration.kid, proof, now: Date.now() });
+  });
+  const options = { dataDir, pointerPath: join(dataDir, "missing"), saveJson: save, interfaces: () => ({}), fetchImpl };
+  const inbox = createMakerInbox(options);
+  for (const ahead of [false, true]) {
+    const roster = [{ ...row, groupSnapshot: outdated(current, ahead) },
+      { ...backupRow, lastSeenAt: backup.reportedAt + 1, groupSnapshot: outdated(backup, ahead) }];
+    const cfg = { accountId, listInboxes: async () => roster };
+    save(cachePath, { at: Date.now(), available: true, groupSnapshot: current, groupSnapshotSource: "direct",
+      publishers: [{ ...row, groupSnapshotSource: "direct" }, { ...backupRow, groupSnapshotSource: "direct" }] });
+    const normal = await inbox.select(cfg, { group, deviceId });
+    assert.deepEqual(normal.route.snapshot, current);
+    assert.equal(normal.refreshed, false);
+    const forced = await inbox.select(cfg, { group, deviceId, refresh: true });
+    assert.deepEqual(forced.route.snapshot, current);
+    assert.equal(forced.refreshed, true);
+    const unprobed = read(cachePath).publishers.find((publisher) => publisher.deviceId === backup.device.id);
+    assert.deepEqual(unprobed.groupSnapshot, backup);
+    assert.equal(unprobed.groupSnapshotSource, "direct");
+    assert.equal(unprobed.lastSeenAt, roster[1].lastSeenAt);
+
+    addresses = [];
+    reads = 0;
+    const missing = { group: "缺失的组", deviceId, refresh: true };
+    assert.equal((await inbox.select(cfg, missing)).route, undefined);
+    assert.deepEqual(addresses, registration.addresses);
+    assert.equal(reads, 1);
+    assert.deepEqual(read(cachePath).groupSnapshot, current);
+    const offline = createMakerInbox({ ...options, offline: true });
+    assert.equal((await offline.select(cfg, missing)).route, undefined);
+    assert.equal(reads, 1);
+    assert.deepEqual(addresses, registration.addresses);
   }
 });
 

@@ -323,10 +323,7 @@ async function makerGroupList(inbox, cfg, connection) {
   const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
   const groupListView = (view) => view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
   const snapshot = route?.snapshot ?? registeredSnapshot;
-  if (snapshot) {
-    const saved = inbox.rememberGroupSnapshot(cfg, snapshot, route ? "direct" : "registry");
-    return groupListView(projectGroupSnapshot(saved, snapshot.device.id));
-  }
+  if (snapshot) return groupListView(snapshot);
   const cachedView = (saved) => {
     const view = projectGroupSnapshot(saved);
     const time = new Date(view.reportedAt).toISOString();
@@ -432,10 +429,10 @@ function makerDirectDelivery({ inbox, state, offline }) {
     relayAvailable,
     owns: makerOwnsDelivery,
     async choose(cfg, group) {
-      const { route, name: publisherName, hasPublisherDirectory } = await inbox.select(cfg, { group });
+      const { route, name: publisherName, hasPublisherDirectory, directSnapshot } = await inbox.select(cfg, { group });
       usingRelay = !route && relayAvailable(cfg);
       return {
-        direct: Boolean(route), publisherName, hasPublisherDirectory,
+        direct: Boolean(route), publisherName, hasPublisherDirectory, directSnapshot,
         connection: route?.connection ?? (usingRelay ? cfg : null),
         pendingMessage: DIRECT_QUEUE_MESSAGE,
       };
