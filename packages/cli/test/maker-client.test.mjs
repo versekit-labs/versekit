@@ -361,21 +361,23 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
   }
 });
 
-test("ACC-direct-10(c–d): both makers read the registry once and label cached groups when offline", async (t) => {
+test("ACC-direct-10(c–d): both makers read the registry once and preserve the local cache over an old relay snapshot", async (t) => {
   const directory = temp(t);
   const fixture = await localFixture(directory, {});
   t.after(() => fixture.close());
   const credential = JSON.parse(readFileSync(fixture.credentialPath, "utf8"));
-  writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled: false, relayUrl: null }));
   const cachePath = join(fixture.dataDir, `inbox-${credential.accountId}-publishers.json`);
   const device = { id: "publisher", name: "剪辑室发布机" };
   const old = { device, reportedAt: Date.now() - 60_000, groups: [{ name: "旧组", accounts: [] }] };
   const current = { device, reportedAt: Date.now(), groups: [{ name: "改名组", accounts: [] }] };
+  fixture.groupSnapshot = { ...old, groups: [{ name: "中转旧组", accounts: [] }] };
   const row = { deviceId: device.id, name: device.name, lastSeenAt: current.reportedAt,
     inbox: { v: 1, port: 9982, kid: "fixture", inboxKey: Buffer.alloc(32).toString("base64url"), addresses: ["100.64.0.2"] } };
   let reachable;
   let reads;
+  let relayReads;
   fixture.response = (url) => {
+    if (url.pathname.startsWith("/v1/")) relayReads++;
     if (url.pathname !== "/api/devices/inbox") return;
     reads++;
     return reachable ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: current }] } } : "disconnect";
@@ -397,9 +399,11 @@ test("ACC-direct-10(c–d): both makers read the registry once and label cached 
     writeFileSync(cachePath, JSON.stringify({ at: Date.now(), available: true, publishers: [{ ...row, groupSnapshot: old }] }), { mode: 0o600 });
     reachable = true;
     reads = 0;
+    relayReads = 0;
     assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
     assert.equal(reads, 1);
-    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")).publishers[0].groupSnapshot, current);
+    const saved = readFileSync(cachePath, "utf8");
+    assert.deepEqual(JSON.parse(saved).publishers[0].groupSnapshot, current);
 
     reachable = false;
     const cached = JSON.parse(await run("--json"));
@@ -412,6 +416,8 @@ test("ACC-direct-10(c–d): both makers read the registry once and label cached 
     assert.equal(reads, 3);
     assert.deepEqual(JSON.parse(await run("--offline", "--json")), cached);
     assert.equal(reads, 3);
+    assert.equal(relayReads, 0);
+    assert.equal(readFileSync(cachePath, "utf8"), saved);
   }
 });
 

@@ -321,35 +321,32 @@ const groupNextSteps = {
 async function makerGroupList(inbox, cfg, connection) {
   const { route, registeredSnapshot, cachedSnapshot } = await inbox.select(cfg, { freshGroups: true });
   const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
-  const fresh = (view) => {
-    inbox.rememberGroupSnapshot(cfg, view);
-    return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
-  };
+  const groupListView = (view) => view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
   const snapshot = route?.snapshot ?? registeredSnapshot;
-  if (snapshot) return fresh(snapshot);
-
-  let unavailable = { ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" };
-  if (connection) {
-    try {
-      // Older publishers may only report their groups through the relay.
-      const info = await ping({ ...connection, details: true });
-      if (!info.relay?.features?.includes("group-snapshot")) unavailable = empty("service_outdated");
-      else {
-        const relaySnapshot = await getGroupSnapshot(connection, { requireRoute: true });
-        if (relaySnapshot) return fresh(projectGroupSnapshot(relaySnapshot));
-        unavailable = empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
-      }
-    } catch (err) {
-      if (err.status === 404) unavailable = empty("service_outdated");
-      else if (err.retryable || relayQueueBlockMessage(err.code) || err.code === "unauthorized") {
-        unavailable = { ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" };
-      } else if (!cachedSnapshot || err.code !== "invalid_group_snapshot") throw err;
-    }
+  if (snapshot) {
+    inbox.rememberGroupSnapshot(cfg, snapshot);
+    return groupListView(snapshot);
   }
-  if (!cachedSnapshot) return unavailable;
-  const view = projectGroupSnapshot(cachedSnapshot);
-  const time = new Date(view.reportedAt).toISOString();
-  return { ...view, nextStep: `暂时读不到发布机的当前账号组。以下是 ${time} 保存的列表，可能不是最新。` };
+  if (cachedSnapshot) {
+    const view = projectGroupSnapshot(cachedSnapshot);
+    const time = new Date(view.reportedAt).toISOString();
+    return { ...view, nextStep: `暂时读不到发布机的当前账号组。以下是 ${time} 保存的列表，可能不是最新。` };
+  }
+  if (!connection) return { ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" };
+  try {
+    // Older publishers that have no inbox snapshot may still report through the relay.
+    const info = await ping({ ...connection, details: true });
+    if (!info.relay?.features?.includes("group-snapshot")) return empty("service_outdated");
+    const relaySnapshot = await getGroupSnapshot(connection, { requireRoute: true });
+    if (relaySnapshot) return groupListView(projectGroupSnapshot(relaySnapshot));
+    return empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
+  } catch (err) {
+    if (err.status === 404) return empty("service_outdated");
+    if (err.retryable || relayQueueBlockMessage(err.code) || err.code === "unauthorized") {
+      return { ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" };
+    }
+    throw err;
+  }
 }
 
 function fileUploadState(directory) {
