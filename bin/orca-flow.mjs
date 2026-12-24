@@ -1543,10 +1543,16 @@ export async function tick({ dryRun = false } = {}) {
   //    by:coordinator 的单由协调器自己返工：不认领，只提醒一次（ACC-harness-orca-08）。
   const selfOwned = Object.entries(state.issues).filter(([n, st]) => st === "changes" && hasLabel(state, Number(n), "by:coordinator"));
   for (const [n] of selfOwned) log(`  ⚠ #${n} 验收打回，是协调器自己实现的单（by:coordinator）：不派返工 agent，等协调器自己改`);
+  const loggedReworkSkips = new Set();
   while (free.freeBuild > 0) {
     const res = agentctlJson(["claim", "--role", "rework", ...(dryRun ? ["--dry-run"] : [])]);
     const c = dryRun ? res.wouldClaim?.[0] : res.claimed;
     for (const b of res.blocked ?? res.wouldBlock ?? []) log(`  ⚠ #${b.number} 返工到顶，转人工：${b.why}`);
+    for (const s of res.skipped ?? []) {
+      if (loggedReworkSkips.has(s.number)) continue;
+      loggedReworkSkips.add(s.number);
+      log(`  · #${s.number} 跳过：${s.why}`);
+    }
     if (!c) break;
     try {
       const spec = reworkSpec({ number: c.number, title: c.title, pull: c.pull, branch: c.branch, round: c.round, commentUrl: c.commentUrl, commentBody: c.commentBody, body: c.body ?? "", notes: c.reasonComments ? "" : fetchNotes(c.number, c.commentCreatedAt), reason: reasonText(c.reasonComments), lastVerdict: c.lastVerdict ?? "" });
