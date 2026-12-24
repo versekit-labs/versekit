@@ -1,7 +1,7 @@
 // bin/orca-flow.mjs 的纯逻辑与离线派工测试。
 import { after, test } from "node:test";
 import { execFile, execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, chmodSync, existsSync, rmSync } from "node:fs";
+import { copyFileSync, readFileSync, realpathSync, writeFileSync, mkdtempSync, mkdirSync, chmodSync, existsSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -719,6 +719,60 @@ test("ACC-harness-orca-20：没有本单目录的返工新建子 worktree，已�
     [1024, "new-child", "origin/main", "term_coordinator"],
     [1025, `id:${existing.id}`, null, "term_coordinator"],
   ]);
+});
+
+test("ACC-harness-orca-23：返工跳过原因每轮每单只记一次，空跑也记", { skip: posixOnly }, async () => {
+  const dir = mkdtempSync(join(testState, "rework-skips-"));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const script = join(bin, "orca-flow.mjs");
+  copyFileSync(flowScript, script);
+  const why = "与 #1131 涉及同一文件（packages/cli/src/），串行";
+  const claimed = {
+    number: 1154, title: "另一张返工单", pull: 1170, branch: "issue-1154", round: 1,
+    reasonComments: [],
+  };
+  writeFileSync(join(bin, "agentctl.mjs"), `
+import { readFileSync } from "node:fs";
+export function effectiveFailCount() {}
+export function latestVerdict() {}
+export function latestVoidedFailId() {}
+const [command, , role] = process.argv.slice(2);
+if (command === "claim" && role === "rework") {
+  const { starts } = JSON.parse(readFileSync(process.env.FAKE_ORCA_STATE, "utf8"));
+  const claimed = process.env.FIXTURE_CLAIM_REWORK === "1" && starts.length === 0 ? ${JSON.stringify(claimed)} : null;
+  console.log(JSON.stringify({ claimed, skipped: ${JSON.stringify([{ number: 1155, why }])} }));
+} else console.log("{}");
+`);
+  writeFileSync(join(bin, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "worker-channel.sh"), "#!/bin/sh\necho 'codex|gpt-6.2-sol|fixture'\n", { mode: 0o755 });
+  const state = join(dir, "orca.json");
+  const log = join(dir, "flow.log");
+  const runFile = join(dir, "run");
+  writeFileSync(runFile, "offline-run");
+  const env = {
+    ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: dir, FAKE_ORCA_STATE: state,
+    FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_ACCEPT_MAX: "0",
+    FLOW_STATE_DIR: dir, FLOW_LOG: log, STATE_DIR: dir, RUN_FILE: runFile,
+  };
+  for (const { flags, lanes, expected } of [
+    { flags: [], lanes: "2", expected: [] },
+    { flags: [], lanes: "1", expected: [1154] },
+    { flags: [], lanes: "2", expected: [1154] },
+    { flags: ["--dry-run"], lanes: "2", expected: [] },
+  ]) {
+    writeFileSync(state, JSON.stringify({ tasks: [], workers: [], worktrees: [], starts: [], fail: {}, taskCreateDeps: [] }));
+    writeFileSync(log, "");
+    const { stdout } = await promisify(execFile)(process.execPath, [realpathSync(script), "tick", "--json", ...flags], {
+      env: { ...env, FLOW_LANES: lanes, FIXTURE_CLAIM_REWORK: expected.length ? "1" : "0" }, timeout: 10_000,
+    });
+    assert.deepEqual(lastJson(stdout)?.errors, []);
+    assert.deepEqual(JSON.parse(readFileSync(state, "utf8")).starts.map(({ issue }) => issue), expected);
+    assert.deepEqual(
+      readFileSync(log, "utf8").split("\n").filter((line) => line.includes("· #1155 跳过：")).map((line) => line.slice(line.indexOf("·"))),
+      [`· #1155 跳过：${why}`],
+    );
+  }
 });
 
 test("ACC-harness-void-01：void 后同 head 补派一次，补派任务完成后也不会重复派", { skip: posixOnly }, async (t) => {
