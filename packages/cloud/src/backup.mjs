@@ -3,7 +3,6 @@ import {
   chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync,
   readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openAccountDeletions } from "./account-deletions.mjs";
@@ -41,8 +40,18 @@ function withBackupDirectory({ dataDir, backupDir }, run) {
   if (inside(data, actual) || inside(actual, data)) throw new Error("备份目录须与账号数据目录独立。");
   privateDirectory(backup);
   const unlock = databaseLock(backup, ".backup-lock", true, "另一项备份或恢复正在运行，请稍后重试。");
+  const work = join(data, ".backup-work");
   try {
-    return run(data, backup);
+    privateDirectory(work);
+    for (const entry of readdirSync(work)) {
+      if (entry.startsWith("job-")) removePair(join(work, entry));
+    }
+    const scratch = mkdtempSync(join(work, "job-"));
+    try {
+      return run(data, backup, scratch);
+    } finally {
+      removePair(scratch);
+    }
   } finally {
     unlock();
   }
@@ -177,13 +186,25 @@ function publishPair(stage, backupDir, kind, at) {
   return { id, at, ...counts };
 }
 
-function copyLivePair(dataDir, stage) {
+function copyPair(dataDir, stage, rawDir) {
   for (const definition of databases) {
     const { name } = definition;
     const source = join(dataDir, name);
     const target = join(stage, name);
-    vacuumInto(source, target);
-    if (name === "control.db") eraseSamples(target);
+    if (name === "control.db" && rawDir) {
+      // The live control database contains samples. Keep the raw intermediate within
+      // the primary data directory, and compact only the sample-free result to backup.
+      const raw = join(rawDir, "raw-control.db");
+      try {
+        vacuumInto(source, raw);
+        eraseSamples(raw);
+        vacuumInto(raw, target);
+      } finally {
+        rmSync(raw, { force: true });
+      }
+    } else {
+      vacuumInto(source, target);
+    }
     checkFile(target, definition);
   }
 }
@@ -195,7 +216,7 @@ function discardUnpublished(backupDir) {
 }
 
 export function createBackup({ dataDir, backupDir = defaultBackupDir, clock = Date.now }) {
-  return withBackupDirectory({ dataDir, backupDir }, (data, backup) => {
+  return withBackupDirectory({ dataDir, backupDir }, (data, backup, scratch) => {
     discardUnpublished(backup);
     // Enforce retention even if opening or copying the live databases fails today.
     pruneBackups(backup, data, clock());
@@ -203,7 +224,7 @@ export function createBackup({ dataDir, backupDir = defaultBackupDir, clock = Da
     const at = clock();
     const stage = mkdtempSync(join(backup, ".staging-"));
     try {
-      copyLivePair(data, stage);
+      copyPair(data, stage, scratch);
       const result = publishPair(stage, backup, "daily", at);
       pruneBackups(backup, data, clock(), { scrub: false });
       return result;
@@ -281,7 +302,7 @@ function replacePair(preview, dataDir, backupDir, quarantineId) {
     privateDirectory(next);
     writeFileSync(join(pending, "restore.json"), JSON.stringify({ files, quarantineId }) + "\n",
       { mode: 0o600, flush: true });
-    copyLivePair(preview, next);
+    copyPair(preview, next);
     sealPair(next);
     syncPath(pending);
     syncPath(dataDir);
@@ -318,7 +339,7 @@ function replacePair(preview, dataDir, backupDir, quarantineId) {
   }
 }
 
-function saveCurrentPair(data, backup, clock, quarantineDamaged) {
+function saveCurrentPair(data, backup, scratch, clock, quarantineDamaged) {
   const files = liveFiles(data);
   if (!files.length) return { previousId: null, quarantineId: null };
   const stage = mkdtempSync(join(backup, ".staging-"));
@@ -326,14 +347,14 @@ function saveCurrentPair(data, backup, clock, quarantineDamaged) {
     try {
       // SQLite can rebuild -shm even on a read-only connection. Inspect an offline
       // working copy so that a failed preflight leaves every original byte intact.
-      const inspection = mkdtempSync(join(stage, "inspection-"));
+      const inspection = mkdtempSync(join(scratch, "inspection-"));
       try {
         for (const name of files.filter((name) => !name.endsWith("-shm"))) {
           const target = join(inspection, name);
           reservePrivateFile(target);
           copyFileSync(join(data, name), target);
         }
-        copyLivePair(inspection, stage);
+        copyPair(inspection, stage, scratch);
       } finally {
         removePair(inspection);
       }
@@ -357,19 +378,19 @@ export function restoreBackup({
   dataDir, backupDir = defaultBackupDir, backupId, confirm = false, quarantineDamaged = false, clock = Date.now,
 }) {
   if (!["daily", "before-restore"].includes(snapshotId.exec(backupId)?.[1])) throw new Error("备份编号无效。");
-  return withBackupDirectory({ dataDir, backupDir }, (data, backup) => {
+  return withBackupDirectory({ dataDir, backupDir }, (data, backup, scratch) => {
     const source = join(backup, backupId);
     if (!lstatSync(source).isDirectory()) throw new Error("找不到可恢复的备份目录。");
     const unlock = confirm ? lockCloudData(data, true) : () => {};
     try {
       checkPair(source);
-      const preview = mkdtempSync(join(tmpdir(), "hifabu-restore-"));
+      const preview = mkdtempSync(join(scratch, "preview-"));
       try {
-        copyLivePair(source, preview);
+        copyPair(source, preview);
         replayDeletions(preview, data);
         const counts = checkPair(preview);
         if (!confirm) return { backupId, restored: false, ...counts };
-        const { previousId, quarantineId } = saveCurrentPair(data, backup, clock, quarantineDamaged);
+        const { previousId, quarantineId } = saveCurrentPair(data, backup, scratch, clock, quarantineDamaged);
         replacePair(preview, data, backup, quarantineId);
         return { backupId, restored: true, previousId, quarantineId, ...counts };
       } finally {

@@ -6,7 +6,6 @@ import { reservePrivateFile, transaction } from "./control-store.mjs";
 // device.refresh wait on (docs/design/ACCOUNT-DATA-2026-12-05.md §5.4).
 const schema = readFileSync(new URL("./stats.sql", import.meta.url), "utf8");
 export const statsApplicationId = 0x48495354; // HIST
-const applicationId = statsApplicationId;
 const schemaVersion = 1;
 const hourMs = 3_600_000;
 const dayMs = 86_400_000;
@@ -66,10 +65,10 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
     transaction(db, () => {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
       const { user_version: version } = db.prepare("PRAGMA user_version").get();
-      if (id === applicationId && version === schemaVersion) return;
+      if (id === statsApplicationId && version === schemaVersion) return;
       const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
       if (id !== 0 || version !== 0 || hasObjects) throw new Error("文件不是受支持的 Hifabu 数据库。");
-      db.exec(`${schema}\nPRAGMA application_id = ${applicationId}; PRAGMA user_version = ${schemaVersion};`);
+      db.exec(`${schema}\nPRAGMA application_id = ${statsApplicationId}; PRAGMA user_version = ${schemaVersion};`);
     });
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 

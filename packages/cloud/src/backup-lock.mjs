@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { reservePrivateFile } from "./control-store.mjs";
 
+export class BackupLockError extends Error {}
+
 export function databaseLock(directory, name, exclusive, busyMessage) {
   const filename = join(directory, name);
   reservePrivateFile(filename, "备份操作锁");
@@ -13,7 +15,7 @@ export function databaseLock(directory, name, exclusive, busyMessage) {
   } catch (error) {
     db.close();
     if (error.errcode !== 5) throw error;
-    throw new Error(busyMessage, { cause: error });
+    throw new BackupLockError(busyMessage, { cause: error });
   }
 }
 
@@ -21,7 +23,7 @@ export const restorePendingPath = (dataDir) => join(dataDir, ".restore-pending")
 
 export function assertNoPendingRestore(dataDir) {
   if (existsSync(restorePendingPath(dataDir))) {
-    throw new Error("上次恢复未完成，请按部署文档检查 .restore-pending 后再试。");
+    throw new BackupLockError("上次恢复未完成，请按部署文档检查 .restore-pending 后再试。");
   }
 }
 
