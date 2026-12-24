@@ -10,8 +10,9 @@ import { assertNoPendingRestore, databaseLock, lockCloudData, restorePendingPath
 import { controlApplicationId, openControlStore, reservePrivateFile } from "./control-store.mjs";
 import { openStatsStore, statsApplicationId } from "./stats-store.mjs";
 
-// Allow the day-15 job to start earlier than the one that created the backup.
-const retentionMs = 14 * 86_400_000 - 3_600_000;
+// Expire backups before another daily run would take them past 14 days,
+// with five minutes of leeway for scheduling drift.
+const retentionMs = 13 * 86_400_000 + 5 * 60_000;
 export const backupWarningMs = 36 * 3_600_000;
 export const defaultBackupDir = "/var/lib/hifabu-cloud-backups";
 const databases = [
