@@ -1,5 +1,6 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { constants, readFileSync, openSync, closeSync, fstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { constants, readFileSync, openSync, closeSync, fstatSync, rmSync } from "node:fs";
+import { atomicWrite, retryFile } from "./atomic-file.mjs";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -52,16 +53,6 @@ function readPrivate(file) {
   }
 }
 
-function writePrivate(file, value) {
-  const temp = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temp, value, { mode: 0o600, flag: "wx" });
-    renameSync(temp, file);
-  } finally {
-    rmSync(temp, { force: true });
-  }
-}
-
 function newKey(at, previous) {
   return {
     kid: randomBytes(12).toString("base64url"),
@@ -110,19 +101,24 @@ export function createPublisherInbox({
     error = failure;
   }
 
+  let saving = Promise.resolve();
   function saveState() {
-    const text = JSON.stringify(saved);
-    if (text === savedText) return;
-    writePrivate(keyFile, text);
-    savedText = text;
+    const next = saving.then(async () => {
+      const text = JSON.stringify(saved);
+      if (text === savedText) return;
+      await atomicWrite(keyFile, text);
+      savedText = text;
+    });
+    saving = next.catch(() => {});
+    return next;
   }
 
-  function writePointer(active) {
+  async function writePointer(active) {
     const { port } = active;
     const { accountId, deviceId, keys: { kid, inboxKey } } = saved;
     const text = JSON.stringify({ v: 1, port, deviceId, accountId, kid, inboxKey, pid: process.pid });
     if (text === pointerText) return;
-    writePrivate(pointer, text);
+    await atomicWrite(pointer, text);
     pointerText = text;
   }
 
@@ -207,7 +203,7 @@ export function createPublisherInbox({
         if (!validPort(active.port)) throw new Error("收件服务未分配到可用端口");
       }
       saved.port = active.port;
-      saveState();
+      await saveState();
     } catch (err) {
       current = undefined;
       await active.relay.close();
@@ -234,12 +230,12 @@ export function createPublisherInbox({
     }
   }
 
-  function updateKeys(at) {
+  async function updateKeys(at) {
     const { keys } = saved;
     if (!validKey(keys) || !Number.isSafeInteger(keys.createdAt)) saved.keys = newKey(at);
     else if (at - keys.createdAt >= KEY_AGE_MS) saved.keys = newKey(at, keys);
     else if (keys.previous && (!validKey(keys.previous) || keys.previous.until <= at)) delete keys.previous;
-    saveState();
+    await saveState();
   }
 
   function register(active, device, groupSnapshot, at) {
@@ -258,7 +254,7 @@ export function createPublisherInbox({
         if (saved.hash !== inboxHash) {
           saved.hash = inboxHash;
           saved.registeredAt = now();
-          saveState();
+          await saveState();
         }
         active.lastRegistration = { at: saved.registeredAt, ok: true };
         active.retries = 0;
@@ -274,12 +270,13 @@ export function createPublisherInbox({
         active.lastRegistration = { at: now(), ok: false, ...failure };
       }
     })().finally(() => { active.registering = null; });
+    return active.registering;
   }
 
   async function reconcile({ probe, beat }) {
     const device = identity();
     if (saved === undefined) {
-      saved = readPrivate(keyFile);
+      saved = await retryFile(() => readPrivate(keyFile));
       if (saved) savedText = JSON.stringify(saved);
     }
     if (current && !sameDevice(current, device)) {
@@ -293,8 +290,8 @@ export function createPublisherInbox({
       if (saved?.keys) {
         removePointer();
         saved = { v: 1, port: saved.port };
-        saveState();
       }
+      if (saved) await saveState();
       error = signedOut;
       return;
     }
@@ -303,8 +300,9 @@ export function createPublisherInbox({
     const active = current;
     if (stopping || !sameDevice(active, identity())) return;
     const at = now();
-    updateKeys(at);
-    writePointer(active);
+    await updateKeys(at);
+    if (stopping || !sameDevice(active, identity())) return;
+    await writePointer(active);
     error = null;
     if (started || probe) await syncAddresses(active);
     if (stopping || !sameDevice(active, identity())) return;
@@ -329,7 +327,7 @@ export function createPublisherInbox({
         active.sweepFailed = true;
       }
     }
-    register(active, device, groupSnapshot, at);
+    await register(active, device, groupSnapshot, at);
   }
 
   function sync(options = {}) {

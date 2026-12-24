@@ -1,6 +1,7 @@
+import { atomicWrite, atomicWriteSync, retryFile, retryFileSync } from "../../core/src/atomic-file.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { hostname, type } from "node:os";
 import { join } from "node:path";
 import { readEnv } from "../../core/src/env.mjs";
@@ -39,6 +40,14 @@ function credentialFrom(data, origin, refreshToken, checkedAt) {
 }
 
 function readCredentialFile(filename) {
+  try {
+    return retryFileSync(() => readCredentialOnce(filename));
+  } catch {
+    throw unreadableCredential();
+  }
+}
+
+function readCredentialOnce(filename) {
   let fd;
   try {
     fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -49,7 +58,7 @@ function readCredentialFile(filename) {
     return data;
   } catch (err) {
     if (err.code === "ENOENT") return null;
-    throw unreadableCredential();
+    throw err;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
@@ -65,14 +74,7 @@ function readCredential(filename) {
 }
 
 function writeCredential(filename, data, { replace = true } = {}) {
-  const temporary = `${filename}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, JSON.stringify(data), { mode: 0o600, flag: "wx" });
-    if (replace) renameSync(temporary, filename);
-    else linkSync(temporary, filename);
-  } finally {
-    removeFile(temporary);
-  }
+  atomicWriteSync(filename, JSON.stringify(data), replace ? undefined : { replace: linkSync });
 }
 
 function runSecretTool(command, args, input) {
@@ -311,16 +313,25 @@ export function createCloudHandlers({
     }), delay).unref();
   }
 
-  function save(data, attempt) {
+  async function save(data, attempt, expected = credential) {
     if (persistMachineToken || attempt) {
       mkdirSync(credentialsDir, { recursive: true, mode: 0o700 });
       if (makerStore) Object.assign(data, makerStore.write(data, attempt.name, attempt.storage));
-      else writeCredential(credentialFile, data);
+      else {
+        await atomicWrite(credentialFile, JSON.stringify(data), { replace(from, to) {
+          if (attempt ? pending !== attempt : credential !== expected) {
+            throw error("cloud_credential_changed", "Hifabu 登录状态已改变。");
+          }
+          renameSync(from, to);
+        } });
+        if (attempt ? pending !== attempt : credential !== expected) return false;
+      }
     }
     credential = data;
     reachable = true;
     nextStatusCheckAt = data.checkedAt + statusCheckMs;
     scheduleRefresh(data);
+    return true;
   }
 
   async function prepareEnvironmentCredential() {
@@ -337,7 +348,7 @@ export function createCloudHandlers({
           const response = await request(origin, "device.refresh", {}, environmentToken);
           const data = credentialFrom(response, origin, environmentToken, Date.now());
           if (data.expiresAt <= Date.now() + refreshAheadMs) throw new Error();
-          save({ ...data, credentialStorage: "env" });
+          await save({ ...data, credentialStorage: "env" });
         } catch {
           throw error("cloud_environment_credential_failed", "无法使用环境变量 HIFABU_DEVICE_TOKEN 登录。请检查网络和设备凭据。");
         } finally {
@@ -362,7 +373,7 @@ export function createCloudHandlers({
         updated.credentialStorage = data.credentialStorage;
         updated.deviceId = data.deviceId;
       }
-      save(updated);
+      if (!await save(updated, undefined, data)) return;
       if (registration && response.inboxRegistrationRequired) {
         const result = await request(data.origin, "device.inbox.register", registration, data.refreshToken);
         if (result?.registered !== true) throw error("cloud_response_invalid", "Hifabu 未确认收件登记。");
@@ -555,7 +566,7 @@ export function createCloudHandlers({
       if (result.state !== "linked" || data.role !== attempt.role || data.expiresAt <= Date.now() + refreshAheadMs) {
         throw error("cloud_response_invalid", "Hifabu 账号服务返回的登录资料有误。");
       }
-      save(data, attempt);
+      if (!await save(data, attempt)) return;
       finish(attempt, "linked");
       if (data.role === "executor") {
         if (publisherInbox) onPublisherIdentityChange();
@@ -639,7 +650,14 @@ export function createCloudHandlers({
   return {
     relayConnection,
     ...(makerStore && { statsAccess, feedbackAccess }),
-    ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh, publisherStatsAccess }),
+    ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh, publisherStatsAccess, async preparePublisherCredential() {
+      if (credential !== undefined) return;
+      const saved = await retryFile(() => readCredentialOnce(credentialFile)).then((data) =>
+        data === null ? null : credentialFrom(data, publicOrigin(data.origin), data.refreshToken, data.checkedAt)).catch(() => {
+        throw unreadableCredential();
+      });
+      if (credential === undefined) credential = saved;
+    } }),
     ...(makerStore && { prepareEnvironmentCredential }),
     async "cloud.login"(args) {
       if (logoutRequest) await logoutRequest;

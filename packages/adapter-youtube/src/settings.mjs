@@ -1,3 +1,4 @@
+import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readStateFileSync } from "../../core/src/atomic-file.mjs";
 // 应用凭证可来自环境变量、本机配置或发版时生成的安装包文件。
 // token 只落发布机本地凭证目录（经 core 的 paths()），
 // 账号表只存 credential_ref（BLUEPRINT D6）。哪个 Google 号授权由用户在网页上点，适配器不写死。
@@ -8,7 +9,7 @@
 //   GOOGLE_TOKEN_BASE（默认 https://oauth2.googleapis.com）、YOUTUBE_ANALYTICS_BASE
 //     —— 开发机测试时指向本地 mock，不连真实服务。
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
 import { readConfig, updateConfig, writeConfig } from "../../core/src/config.mjs";
@@ -38,7 +39,7 @@ const BUILTIN_APP = new URL("./builtin-app.json", import.meta.url);
 function builtinClientCredentials() {
   let contents;
   try {
-    contents = readFileSync(BUILTIN_APP, "utf8");
+    contents = readStateFileSync(BUILTIN_APP);
   } catch (error) {
     if (error.code === "ENOENT") return null;
     throw new Error("无法读取 YouTube 内置应用凭证");
@@ -135,23 +136,39 @@ export function credentialPath(ref) {
 
 export const credentialRefFor = (accountId) => `youtube/${String(accountId).replace(/[^A-Za-z0-9_-]/g, "_")}.json`;
 
+function tokenReadError(err) {
+  if (isWindowsFileBusy(err)) throw err;
+  return null;
+}
+
 export function readJsonFile(ref) {
   const file = credentialPath(ref);
-  if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    return null;
+    return JSON.parse(readStateFileSync(file));
+  } catch (err) {
+    return tokenReadError(err);
+  }
+}
+
+export async function readTokensAsync(ref) {
+  const file = credentialPath(ref);
+  try {
+    return JSON.parse(await readStateFile(file));
+  } catch (err) {
+    return tokenReadError(err);
   }
 }
 
 export function writeJsonFile(ref, data) {
   const file = credentialPath(ref);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, file);
+  atomicWriteSync(file, JSON.stringify(data, null, 2) + "\n", { chmodMode: 0o600 });
+}
+
+export async function writeTokensAsync(ref, data) {
+  const file = credentialPath(ref);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  await atomicWrite(file, JSON.stringify(data, null, 2) + "\n", { chmodMode: 0o600 });
 }
 
 export const readTokens = readJsonFile;
@@ -160,7 +177,8 @@ export const writeTokens = writeJsonFile;
 export function usesBuiltinToken(ref) {
   try {
     return readTokens(ref)?.client_source === "builtin";
-  } catch {
+  } catch (err) {
+    if (isWindowsFileBusy(err)) throw err;
     // 旧记录可能引用了不合法的凭证路径，这个账号也要重新授权。
     return false;
   }

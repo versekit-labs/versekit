@@ -652,9 +652,9 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       if (!/^dl_[0-9a-f]{12,32}$/.test(id)) fail("投递号不合法：请核对投递列表里的编号", "vk delivery list");
       const cfg = makerConnection();
       const active = uploadQueue ? uploadQueue.list(cfg).find((row) => row.id === id) : uploading.get(id);
-      if (active && sameMaker(active, cfg)) return localStatus(active);
       const direct = await directDelivery?.show(cfg, id);
       if (direct) return withNotice(direct, makerNotices(cfg));
+      if (active && sameMaker(active, cfg)) return localStatus(active);
       const failed = makerFailures(cfg).find((row) => row.id === id);
       if (directDelivery && !directDelivery.relayAvailable(cfg)) {
         if (failed) return localStatus(failed);
