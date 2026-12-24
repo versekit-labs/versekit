@@ -606,6 +606,134 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
   assert.deepEqual(readFileSync(submissions, "utf8").trim().split("\n"), [first.id, third.id, second.id]);
 });
 
+for (const publisherReachable of [true, false]) {
+  test(`ACC-win-10 ③: work push survives an unreadable queue record with publisher ${publisherReachable ? "reachable" : "unreachable"}`, async (t) => {
+    const directory = temp();
+    const stateDir = join(directory, ".local", "state", "versekit");
+    mkdirSync(stateDir, { recursive: true });
+    const relay = await localFixture(directory, { maker: bundle });
+    t.after(() => relay.close());
+    const { preload: timing, record } = observeWorker(relay.dataDir, t);
+    const inbox = createPublisherInbox({
+      stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), interfaces: () => ({}),
+      snapshot: () => snapshot(), refresh: async () => true, pull: async () => {},
+      createRelay: (options) => createRelayServer({ ...options, freeBytes: () => 5 * 1024 ** 3 }),
+      preventSleep: () => () => {},
+    });
+    t.after(() => inbox.close());
+    await inbox.start();
+
+    const fault = join(directory, "queue-locked");
+    const accepted = join(directory, "publisher-accepted");
+    const posts = join(directory, "delivery-posts");
+    const queries = join(directory, "foreground-queries");
+    const updateCheck = join(directory, "update-check");
+    const queue = join(relay.dataDir, "queue");
+    const preload = join(directory, "foreground-read-failure.mjs");
+    writeFileSync(fault, "");
+    writeFileSync(preload, `
+      import fs from "node:fs";
+      import childProcess from "node:child_process";
+      import { basename, dirname } from "node:path";
+      import { syncBuiltinESMExports } from "node:module";
+
+      const busy = () => Object.assign(new Error("exclusive queue file"), { code: "EPERM" });
+      const useWindows = () => Object.defineProperty(process, "platform", { value: "win32" });
+      const originalFetch = fetch;
+      if (process.argv[2] === "_uploader") {
+        let confirmed;
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          if (basename(to) === confirmed + ".json" && fs.existsSync(${JSON.stringify(fault)})) throw busy();
+          return rename(from, to);
+        };
+        globalThis.fetch = async (input, options) => {
+          if (options?.method !== "POST" || new URL(input).pathname !== "/v1/deliveries") return originalFetch(input, options);
+          const { id } = JSON.parse(options.body);
+          const response = await originalFetch(input, options);
+          fs.appendFileSync(${JSON.stringify(posts)}, JSON.stringify({ id, status: response.status }) + "\\n");
+          if (response.status === 201) {
+            useWindows();
+            confirmed = id;
+            fs.writeFileSync(${JSON.stringify(accepted)}, JSON.stringify({ id, pid: process.pid }));
+          }
+          return response;
+        };
+      } else {
+        const spawn = childProcess.spawn;
+        const read = fs.readFileSync;
+        const list = fs.readdirSync;
+        const rename = fs.renameSync;
+        const write = fs.writeFileSync;
+        let registered = false;
+        let kicked = false;
+        process.env.CLAUDE_CONFIG_DIR = ${JSON.stringify(directory)};
+        process.env.HIFABU_PLUGIN_MARKETPLACE_URL = "http://127.0.0.1:1/marketplace.json";
+        fs.writeFileSync = (file, ...options) => {
+          if (typeof file === "string" && dirname(file) === ${JSON.stringify(join(relay.dataDir, "plugin-updates"))}) {
+            write(${JSON.stringify(updateCheck)}, "");
+            throw busy();
+          }
+          return write(file, ...options);
+        };
+        fs.renameSync = (from, to) => {
+          rename(from, to);
+          if (dirname(to) === ${JSON.stringify(queue)}) registered = true;
+        };
+        fs.readdirSync = (path, ...options) => {
+          if (registered && !${publisherReachable} && path === ${JSON.stringify(queue)}) throw busy();
+          return list(path, ...options);
+        };
+        childProcess.spawn = (file, args, ...options) => {
+          const child = spawn(file, args, ...options);
+          if (args?.[1] === "_uploader") {
+            kicked = true;
+            useWindows();
+          }
+          return child;
+        };
+        const sleep = new Int32Array(new SharedArrayBuffer(4));
+        fs.readFileSync = (path, ...options) => {
+          if (kicked && typeof path === "string" && /^dl_.*\\.json$/.test(basename(path))) {
+            const deadline = performance.now() + 5000;
+            while (!fs.existsSync(${JSON.stringify(accepted)})) {
+              if (performance.now() >= deadline) throw new Error("fixture did not observe HTTP 201");
+              Atomics.wait(sleep, 0, 0, 20);
+            }
+            throw busy();
+          }
+          return read(path, ...options);
+        };
+        globalThis.fetch = (input, options) => {
+          if (kicked) {
+            fs.appendFileSync(${JSON.stringify(queries)}, JSON.stringify({ method: options?.method, path: new URL(input).pathname }) + "\\n");
+            if (!${publisherReachable}) throw new TypeError("publisher unavailable after local read failure");
+          }
+          return originalFetch(input, options);
+        };
+      }
+      syncBuiltinESMExports();
+    `);
+    const run = makerCommand(relay.dataDir, directory, { offline: true, preloads: [timing, preload] });
+    const result = await run(bundle, "work", "push", makeManifest(directory, 1));
+    assert.equal(result.ok, true);
+    assert.ok(existsSync(updateCheck), "update-check write failure must be exercised before successful output");
+    if (publisherReachable) assert.match(result.message, /已交到发布机，但本机记录没保存上/);
+    else {
+      assert.match(result.message, /已排进队列，暂时读不到进度，后台会接着交/);
+      assert.doesNotMatch(result.message, /已交到发布机/);
+    }
+    const { id, pid } = read(accepted);
+    assert.equal(result.id, id);
+    assert.equal(record(id).job.uploaderPid, pid);
+    assert.equal(record(id).receipt, undefined);
+    assert.deepEqual(readFileSync(queries, "utf8").trim().split("\n").map(JSON.parse), [{ method: "GET", path: `/v1/deliveries/${id}` }]);
+    rmSync(fault);
+    await eventually(t, "original uploader saved the receipt after unlock", () => record(id)?.receipt);
+    assert.deepEqual(readFileSync(posts, "utf8").trim().split("\n").map(JSON.parse), [{ id, status: 201 }]);
+  });
+}
+
 test("ACC-win-10 ⑤: Windows directory replacement errors mean an existing reaper owns the guard", async () => {
   const directory = temp();
   const projectDir = join(directory, ".hifabu");
