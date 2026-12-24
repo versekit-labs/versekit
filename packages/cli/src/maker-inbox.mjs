@@ -5,6 +5,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { getGroupSnapshot } from "../../relay/src/client.mjs";
+import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 
 const hour = 3600_000;
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
@@ -76,8 +77,9 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
   const diagnose = (cfg, selected, attempts) => {
     saveJson(cachePath(cfg, "details"), { at: now(), selected, attempts });
   };
+  const publisherCache = (cfg) => privateJson(cachePath(cfg, "publishers"));
 
-  async function probe(candidate, signal, attempts, group) {
+  async function probe(candidate, signal, attempts, group, freshGroups) {
     const { deviceId, inbox, address, snapshot, kind } = candidate;
     const url = `http://${isIP(address) === 6 ? `[${address}]` : address}:${inbox.port}`;
     const start = performance.now();
@@ -110,10 +112,17 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         return { authorization: `Hifabu-Inbox v=1, device=${deviceId}, kid=${inbox.kid}, ts=${ts}, sig=${sig}` };
       };
       const connection = { url, token };
-      const groups = !group && snapshot ? snapshot : await getGroupSnapshot({ ...connection, signal: deadline }).catch((err) => {
+      let groups = !group && snapshot && !freshGroups ? snapshot : await getGroupSnapshot({ ...connection, signal: deadline }).catch((err) => {
         if (group || err.status === 401) throw err;
         return null;
       });
+      if (freshGroups) {
+        if (groups?.device?.id !== deviceId) {
+          result = "group_snapshot_unavailable";
+          return {};
+        }
+        groups = projectGroupSnapshot(groups);
+      }
       if (!matchesGroup(groups, group)) {
         result = "group_not_found";
         return {};
@@ -129,13 +138,15 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     }
   }
 
-  async function select(cfg, { group, deviceId, signal, refresh = false } = {}) {
+  async function select(cfg, { group, deviceId, signal, refresh = false, freshGroups = false } = {}) {
     const attempts = [];
     const local = readLocal(cfg);
-    const cache = privateJson(cachePath(cfg, "publishers"));
+    const cache = publisherCache(cfg);
     let publishers = onlinePublishers(cache);
     let hasPublisherDirectory = cache?.available === true;
     const routes = privateJson(cachePath(cfg, "routes")) ?? {};
+    const cachedSnapshot = freshGroups ? cache?.groupSnapshot ?? publishers[0]?.groupSnapshot : undefined;
+    let registeredSnapshot;
     const tried = new Set();
     let verifyAgain = refresh;
     let refreshed = false;
@@ -155,7 +166,7 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
       const identity = `${deviceId}/${address}/${inbox.port}/${inbox.kid}/${inbox.inboxKey}`;
       if (tried.has(identity)) return;
       tried.add(identity);
-      const reply = await probe(candidate, combined, attempts, group);
+      const reply = await probe(candidate, combined, attempts, group, freshGroups);
       verifyAgain ||= reply.verifyAgain;
       return reply.connection && reply;
     };
@@ -188,29 +199,42 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
       try {
         publishers = registeredPublishers(await cfg.listInboxes());
         hasPublisherDirectory = true;
+        if (freshGroups) {
+          for (const { deviceId, groupSnapshot } of publishers) {
+            try {
+              registeredSnapshot = projectGroupSnapshot(groupSnapshot, deviceId);
+              break;
+            } catch (err) {
+              if (err.code !== "invalid_group_snapshot") throw err;
+            }
+          }
+        }
+        const { groupSnapshot = cachedSnapshot } = publisherCache(cfg) ?? {};
         // Account data is written atomically, and retains the same permissions as the local pointer.
-        saveJson(cachePath(cfg, "publishers"), { at: now(), available: true, publishers });
+        saveJson(cachePath(cfg, "publishers"), { at: now(), available: true, publishers, groupSnapshot });
       } catch (err) {
         if (err.status === 401 || err.status === 404) {
           publishers = [];
           hasPublisherDirectory ||= err.status === 401;
-          saveJson(cachePath(cfg, "publishers"), { at: now(), available: hasPublisherDirectory, publishers });
+          const { groupSnapshot = cachedSnapshot } = publisherCache(cfg) ?? {};
+          saveJson(cachePath(cfg, "publishers"), { at: now(), available: hasPublisherDirectory, publishers, groupSnapshot });
         }
       }
     };
     const finish = (route) => {
       signal?.throwIfAborted();
+      const snapshots = freshGroups ? { registeredSnapshot, cachedSnapshot } : {};
       if (route) {
         const { address, kid, kind, deviceId, name } = route;
         const remembered = { address, kid, kind, port: Number(new URL(route.connection.url).port) || 80, name, at: now() };
         const current = privateJson(cachePath(cfg, "routes")) ?? {};
         saveJson(cachePath(cfg, "routes"), { ...current, [deviceId]: remembered });
         diagnose(cfg, { kind, deviceId, name }, attempts);
-        return { route, name, refreshed, hasPublisherDirectory };
+        return { route, name, refreshed, hasPublisherDirectory, ...snapshots };
       }
       diagnose(cfg, null, attempts);
       const publisher = eligible()[0] ?? cachedEligible[0];
-      return { name: routes[deviceId ?? local?.deviceId]?.name ?? publisher?.name, refreshed, hasPublisherDirectory };
+      return { name: routes[deviceId ?? local?.deviceId]?.name ?? publisher?.name, refreshed, hasPublisherDirectory, ...snapshots };
     };
 
     let route;
@@ -231,7 +255,13 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     }
     route ??= await tryLocal();
     if (route || offline) return finish(route);
-    if (verifyAgain || !cache || now() - cache.at >= hour || !cachedEligible.length) await update();
+    if (freshGroups) {
+      for (const publisher of cachedEligible) {
+        route = await tryRemote(publisher);
+        if (route) return finish(route);
+      }
+      await update();
+    } else if (verifyAgain || !cache || now() - cache.at >= hour || !cachedEligible.length) await update();
     for (;;) {
       for (const publisher of eligible()) {
         route = await tryRemote(publisher);
@@ -245,6 +275,13 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
 
   return {
     select,
+    rememberGroupSnapshot(cfg, groupSnapshot) {
+      const current = publisherCache(cfg) ?? { at: 0, publishers: [] };
+      const publishers = onlinePublishers(current).map((publisher) => publisher.deviceId === groupSnapshot.device.id
+        ? { ...publisher, groupSnapshot }
+        : publisher);
+      saveJson(cachePath(cfg, "publishers"), { ...current, publishers, groupSnapshot });
+    },
     details: (cfg) => privateJson(cachePath(cfg, "details")),
     recordRelay(cfg) {
       const { attempts = [] } = privateJson(cachePath(cfg, "details")) ?? {};

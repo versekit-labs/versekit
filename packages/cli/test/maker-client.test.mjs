@@ -361,6 +361,60 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
   }
 });
 
+test("ACC-direct-10(c–d): both makers read the registry once and label cached groups when offline", async (t) => {
+  const directory = temp(t);
+  const fixture = await localFixture(directory, {});
+  t.after(() => fixture.close());
+  const credential = JSON.parse(readFileSync(fixture.credentialPath, "utf8"));
+  writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled: false, relayUrl: null }));
+  const cachePath = join(fixture.dataDir, `inbox-${credential.accountId}-publishers.json`);
+  const device = { id: "publisher", name: "剪辑室发布机" };
+  const old = { device, reportedAt: Date.now() - 60_000, groups: [{ name: "旧组", accounts: [] }] };
+  const current = { device, reportedAt: Date.now(), groups: [{ name: "改名组", accounts: [] }] };
+  const row = { deviceId: device.id, name: device.name, lastSeenAt: current.reportedAt,
+    inbox: { v: 1, port: 9982, kid: "fixture", inboxKey: Buffer.alloc(32).toString("base64url"), addresses: ["100.64.0.2"] } };
+  let reachable;
+  let reads;
+  fixture.response = (url) => {
+    if (url.pathname !== "/api/devices/inbox") return;
+    reads++;
+    return reachable ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: current }] } } : "disconnect";
+  };
+  const preload = join(directory, "loopback-only.mjs");
+  writeFileSync(preload, `
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+      if (new URL(input).origin !== ${JSON.stringify(fixture.origin)}) throw new Error("fixture publisher is unreachable");
+      return realFetch(input, options);
+    };
+  `);
+  const env = { ...process.env, HIFABU_HOME: directory,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload)].filter(Boolean).join(" ") };
+  delete env.HIFABU_DEVICE_TOKEN;
+  for (const entry of [join(root, "packages/cli/src/maker.mjs"), join(artifact, "lib/hifabu.mjs")]) {
+    const run = async (...args) => (await exec(process.execPath, [entry, "--data", fixture.dataDir, "group", "list", ...args],
+      { env, timeout: 15_000 })).stdout;
+    writeFileSync(cachePath, JSON.stringify({ at: Date.now(), available: true, publishers: [{ ...row, groupSnapshot: old }] }), { mode: 0o600 });
+    reachable = true;
+    reads = 0;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
+    assert.equal(reads, 1);
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")).publishers[0].groupSnapshot, current);
+
+    reachable = false;
+    const cached = JSON.parse(await run("--json"));
+    assert.equal(reads, 2);
+    assert.deepEqual(cached.groups, current.groups);
+    assert.equal(cached.reportedAt, current.reportedAt);
+    assert.ok(cached.nextStep.includes(new Date(current.reportedAt).toISOString()));
+    assert.match(cached.nextStep, /可能不是最新/);
+    assert.ok((await run()).includes(cached.nextStep));
+    assert.equal(reads, 3);
+    assert.deepEqual(JSON.parse(await run("--offline", "--json")), cached);
+    assert.equal(reads, 3);
+  }
+});
+
 test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out of ps, output and logs", {
   skip: process.platform === "win32" && "requires POSIX credential store fixtures and ps", timeout: 90_000,
 }, async (t) => {

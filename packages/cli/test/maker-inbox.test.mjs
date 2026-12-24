@@ -386,6 +386,70 @@ test("ACC-direct-04: the local probe times out after 500 ms before trying the pu
   assert.ok(attempt.elapsedMs >= 450 && attempt.elapsedMs < 2000, attempt.elapsedMs);
 });
 
+test("ACC-direct-10(a–b): both makers refresh the remembered direct route after group and account edits", async (t) => {
+  const directory = temp();
+  const stateDir = join(directory, "publisher");
+  mkdirSync(stateDir);
+  const fixture = await localFixture(directory, { maker: bundle });
+  t.after(() => fixture.close());
+  const remoteHost = "100.64.7.22";
+  const old = { ...snapshot(), features: [], reportedAt: Date.now() - 7_200_000 };
+  const second = { name: "新组", accounts: [] };
+  let current = old;
+  const publisher = createPublisherInbox({
+    stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), interfaces: () => ({}),
+    snapshot: () => current, refresh: async () => true, pull: async () => {},
+    createRelay: createRelayServer, preventSleep: () => () => {},
+  });
+  t.after(() => publisher.close());
+  await publisher.start();
+  const { port, kid, inboxKey } = read(join(stateDir, "inbox.json"));
+  const registration = { v: 1, port, kid, inboxKey, addresses: [remoteHost] };
+  const cachePath = publisherCache(fixture.dataDir);
+  const routesPath = join(fixture.dataDir, `inbox-${accountId}-routes.json`);
+  const requests = join(directory, "requests.log");
+  const preload = join(directory, "network.mjs");
+  writeFileSync(preload, `
+    import { appendFileSync } from "node:fs";
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+      const url = new URL(input);
+      appendFileSync(${JSON.stringify(requests)}, url.pathname + "\\n");
+      if (url.hostname === ${JSON.stringify(remoteHost)}) url.hostname = "127.0.0.1";
+      if (url.hostname !== "127.0.0.1") throw new Error("unexpected network request");
+      return realFetch(url, options);
+    };
+  `);
+  const run = makerCommand(fixture.dataDir, directory, { preloads: [preload] });
+  for (const entry of [source, bundle]) {
+    save(cachePath, { at: old.reportedAt, available: true, publishers: [
+      { deviceId, name, lastSeenAt: old.reportedAt, inbox: registration, groupSnapshot: old },
+    ] });
+    save(routesPath, { [deviceId]: { kind: "remote", address: remoteHost, port, kid, at: Date.now(), name } });
+    const renamed = { ...second, name: "改名组" };
+    const account = { platform: "bilibili", name: "测试号" };
+    for (const groups of [
+      [...old.groups, second],
+      [...old.groups, renamed],
+      [renamed],
+      [{ ...renamed, accounts: [account] }],
+      [renamed],
+      [],
+    ]) {
+      current = { ...old, groups, reportedAt: Date.now() };
+      await publisher.identityChanged();
+      writeFileSync(requests, "");
+      const result = await run(entry, "group", "list", "--json");
+      assert.deepEqual(result.groups, groups);
+      assert.equal(result.reportedAt, current.reportedAt);
+      assert.equal(result.reason, groups.length ? undefined : "no_groups");
+      assert.deepEqual(read(cachePath).publishers[0].groupSnapshot, current);
+      assert.equal(read(cachePath).at, old.reportedAt, "direct snapshots do not renew the publisher directory");
+      assert.equal(readFileSync(requests, "utf8"), "/v1/ping\n/v1/group-snapshot\n");
+    }
+  }
+});
+
 test("ACC-direct-04: an interrupted remote path stays pinned, and the living worker retries and delivers", async (t) => {
   const directory = temp();
   const stateDir = join(directory, "publisher");
