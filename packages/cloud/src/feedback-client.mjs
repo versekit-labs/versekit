@@ -64,12 +64,12 @@ export async function callFeedback(origin, name, input = {}, headers = {}, binar
   } catch {
     if (binaryInput) {
       throw Object.assign(new Error("暂未确认 Hifabu 收到这张截图，请检查网络后按原位置补传。"), {
-        code: "feedback_image_failed", id: input.id, position: input.position, imageStatus: "missing",
+        code: "feedback_image_failed", status: response?.status, id: input.id, position: input.position, imageStatus: "missing",
         ...(input.round !== undefined && { round: input.round }),
       });
     }
     throw Object.assign(new Error("暂未确认 Hifabu 收到反馈请求，请检查网络，并用原请求号查询或重试。"), {
-      code: "feedback_unreachable",
+      code: "feedback_unreachable", status: response?.status,
     });
   }
   if (!response.ok) {

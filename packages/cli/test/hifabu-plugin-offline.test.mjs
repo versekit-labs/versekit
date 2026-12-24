@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { delimiter, dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { claudeConversation, isolatedClaudeEnv, scriptedModel } from "../../../test/plugin/claude-driver.mjs";
 import { offlineCase } from "../../../test/plugin/offline-case.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
+import { openControlStore } from "../../cloud/src/control-store.mjs";
+import { feedbackPolicyVersion } from "../../cloud/src/feedback-api.mjs";
+import { callFeedback } from "../../cloud/src/feedback-client.mjs";
+import { tokenHash } from "../../cloud/src/google.mjs";
+import { createCloudServer, sessionCookieName } from "../../cloud/src/server.mjs";
+import { close, fakeGoogle } from "../../cloud/test/fake-google.mjs";
+import { demoPng } from "../../cloud/test/feedback-image-fixture.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const plugin = join(root, "plugins/hifabu");
@@ -29,6 +38,217 @@ const read = (path) => tool("Read", { file_path: path });
 const skill = tool("Skill", { skill: "hifabu:handoff" });
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const observed = (trace, regex) => trace.tools.some(({ input }) => regex.test(input.command ?? ""));
+
+function feedbackRunner(fixture, directory, origin, token) {
+  const env = { ...process.env, HIFABU_DEVICE_TOKEN: token ?? "", HIFABU_ORIGIN: origin };
+  return async (args, input) => {
+    const child = fixture.spawn(process.execPath, [makerEntry, "--data", join(directory, "maker"),
+      "--offline", "user-feedback", ...args, "--json"], { env });
+    const output = text(child.stdout);
+    const errors = text(child.stderr);
+    const closed = once(child, "close");
+    child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
+    const [stdout, stderr, [code]] = await Promise.all([output, errors, closed]);
+    const data = JSON.parse(stdout);
+    assert.equal(code, data.ok ? 0 : 1, stderr);
+    return data;
+  };
+}
+
+test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, privacy and real loopback progress", { timeout: 30_000 }, async (t) => {
+  const fixture = offlineCase(t);
+  const directory = fixture.temp();
+  const dataDir = join(directory, "cloud");
+  const requests = [];
+  const submissions = [];
+  let service;
+  let lostReceipt = true;
+  let failImage = true;
+  let legacy = false;
+  const listener = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    requests.push([req.method, url.pathname, url.searchParams.get("position")]);
+    if (legacy === "blocked") {
+      req.resume();
+      res.writeHead(404, { "Content-Type": "text/html" });
+      res.end("<html>演示网关未开放</html>");
+      return;
+    }
+    if (legacy || (failImage && url.searchParams.get("position") === "2")) {
+      req.resume();
+      res.writeHead(legacy ? 404 : 503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(legacy ? { error_code: "not_found", message: "演示旧服务" }
+        : { error_code: "feedback_image_failed", message: "演示截图暂存失败" }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/feedback") {
+      const chunks = [];
+      req.on("data", (part) => chunks.push(part));
+      req.on("end", () => submissions.push(JSON.parse(Buffer.concat(chunks))));
+      if (lostReceipt) {
+        lostReceipt = false;
+        res.end = () => res.destroy();
+      }
+    }
+    service.emit("request", req, res);
+  });
+  await fixture.listen(listener, "feedback loopback service");
+  const origin = `http://127.0.0.1:${listener.address().port}`;
+  const google = await fakeGoogle(Date.now);
+  fixture.defer(() => close(google.server));
+  const start = (policy = feedbackPolicyVersion) => createCloudServer({
+    origin, dataDir, google: google.config, ownerEmail: "owner@example.test",
+    feedbackPolicyVersion: policy, feedbackQuotas: { burstCount: 2 },
+  });
+  service = start();
+  fixture.defer(() => service.emit("close"));
+  const store = openControlStore(join(dataDir, "control.db"));
+  fixture.defer(() => store.close());
+  const owner = store.signIn({ provider: "google", subject: "owner", email: "owner@example.test" });
+  const alice = store.signIn({ provider: "google", subject: "maker", email: "maker@example.test" });
+  const token = randomBytes(32).toString("base64url");
+  store.addMachine(alice.user.id, { name: "演示工作台", role: "maker", refreshTokenHash: tokenHash(token) });
+  const run = feedbackRunner(fixture, directory, origin, token);
+  const anonymous = feedbackRunner(fixture, directory, origin);
+  const admin = (operation, args) => callFeedback(origin, "feedback.admin." + operation, args, {
+    Cookie: `${sessionCookieName}=${owner.token}`,
+  });
+  const files = ["演示一.png", "演示二.png", "未选择.png"].map((name) => join(directory, name));
+  for (const path of files) writeFileSync(path, demoPng());
+  const input = { title: "演示标题", body: "演示第一行\n演示第二行", files: files.slice(0, 2) };
+  const preview = await run(["preview"], input);
+  assert.equal(preview.ok, true, JSON.stringify(preview.error));
+  assert.deepEqual(preview.payload, {
+    clientId: preview.draftId, policyVersion: feedbackPolicyVersion, expectedImages: 2,
+    body: input.title + "\n\n" + input.body, environment: { pluginVersion: version, os: process.platform },
+  });
+  assert.deepEqual(preview.images.map(({ path }) => path), input.files);
+  assert.match(preview.notice, /会发给 Hifabu，由 Hifabu 的人查看/);
+  assert.match(preview.notice, /不会把这些反馈材料交给 AI 模型/);
+  assert.match(preview.imageNotice, /不想给人看的内容/);
+  const cancelled = await run(["preview"], { body: "演示撤销草稿" });
+  assert.equal((await run(["cancel", cancelled.draftId])).cancelled, true);
+  assert.equal((await run(["send", cancelled.draftId])).error.code, "feedback_draft_not_found");
+  assert.equal((await anonymous(["send", preview.draftId])).error.code, "feedback_login_required");
+  assert.deepEqual(requests, []);
+  const send = () => run(["send", preview.draftId]);
+  const outage = await send();
+  assert.equal(outage.error.code, "feedback_unreachable");
+  assert.match(outage.error.hint, new RegExp(preview.draftId));
+  assert.deepEqual((await run(["preview", preview.draftId])).payload, preview.payload);
+
+  const partial = await send();
+  assert.equal(partial.id, "F-1");
+  assert.equal(partial.status, "received");
+  assert.deepEqual(partial.missingImages.map(({ position, name, code }) => [position, name, code]), [
+    [2, "演示二.png", "feedback_image_failed"],
+  ]);
+  assert.match(partial.retry, /补传/);
+  assert.match(partial.nextStep, /account\/feedback/);
+  failImage = false;
+  const complete = await send();
+  assert.equal(complete.id, partial.id);
+  assert.deepEqual(complete.missingImages, []);
+  assert.equal((await send()).id, complete.id);
+  assert.deepEqual(submissions, [preview.payload, preview.payload, preview.payload]);
+  assert.deepEqual(requests.filter(([, path]) => path.endsWith("/images")).map(([, path, position]) => [path, position]),
+    [["/api/feedback/F-1/images", "1"], ["/api/feedback/F-1/images", "2"], ["/api/feedback/F-1/images", "2"]]);
+  const own = await run(["list", "--limit", "1", "--offset", "0"]);
+  assert.deepEqual(own.feedback.map(({ id }) => id), ["F-1"]);
+  await admin("ask", { id: complete.id, revision: 1, body: "请补充演示版本" });
+  const beforeReply = await run(["show", complete.id]);
+  assert.equal(beforeReply.status, "needs_info");
+  assert.equal(beforeReply.messages[0].body, "请补充演示版本");
+  const reply = await run(["preview"], { operation: "reply", id: complete.id,
+    revision: beforeReply.revision, round: beforeReply.activeRound, body: "演示补充", files: [files[2]] });
+  assert.equal((await run(["show", complete.id])).status, "needs_info");
+  assert.equal((await run(["send", reply.draftId])).id, complete.id);
+  assert.equal((await run(["show", complete.id])).messages.at(-1).body, "演示补充");
+  const erase = await run(["preview"], { operation: "erase", id: complete.id });
+  assert.match(erase.notice, /不能恢复/);
+  assert.equal((await run(["send", erase.draftId])).erased, true);
+  assert.equal((await run(["show", complete.id])).body, null);
+
+  const another = await run(["preview"], { body: "演示第二条" });
+  const next = await run(["send", another.draftId]);
+  const withdraw = await run(["preview"], { operation: "withdraw", id: next.id, revision: 1 });
+  assert.equal((await run(["send", withdraw.draftId])).withdrawn, true);
+  assert.equal((await run(["show", "F-2"])).error.code, "feedback_not_found");
+  const waiting = await run(["preview"], { body: "演示保留的文字" });
+  const retry = () => run(["send", waiting.draftId]);
+  const limited = await retry();
+  assert.equal(limited.error.code, "feedback_rate_limited");
+  assert.match(limited.error.hint, /后可重试/);
+  assert.equal((await run(["preview", waiting.draftId])).payload.body, "演示保留的文字");
+  const oversized = await run(["preview"], { body: "例".repeat(4001) });
+  assert.equal(oversized.error.code, "feedback_too_large");
+  service.emit("close");
+  service = start("");
+  assert.equal((await retry()).error.code, "feedback_closed");
+  legacy = true;
+  assert.equal((await retry()).error.code, "feedback_service_outdated");
+  legacy = "blocked";
+  const previous = requests.length;
+  const blocked = await retry();
+  assert.equal(requests.length, previous + 1);
+  assert.equal(blocked.error.code, "feedback_closed");
+  assert.match(blocked.error.message, /提问题的功能还没开放/);
+  assert.match(blocked.error.hint, /开放后/);
+  assert.equal((await run(["preview", waiting.draftId])).payload.body, "演示保留的文字");
+});
+
+test("ACC-userfb-plugin-01: offline screenshot selection rejects directories, links and replacement", { timeout: 30_000 }, async (t) => {
+  const fixture = offlineCase(t);
+  const directory = fixture.temp();
+  const outside = join(directory, "outside");
+  mkdirSync(outside);
+  const project = join(directory, "project");
+  mkdirSync(project);
+  const screenshot = join(project, "演示.png");
+  const link = join(project, "linked");
+  writeFileSync(screenshot, demoPng());
+  writeFileSync(join(outside, "演示.png"), demoPng());
+  symlinkSync(outside, link, "junction");
+  let requests = 0;
+  const listener = createServer((_, res) => { requests++; res.end("{}"); });
+  await fixture.listen(listener, "no upload observer");
+  const run = feedbackRunner(fixture, directory, `http://127.0.0.1:${listener.address().port}`, "a".repeat(43));
+  const choose = (file) => run(["preview"], { body: "演示截图", files: [file] });
+  assert.equal((await choose(outside)).error.code, "feedback_image_rejected");
+  assert.equal((await choose(join(link, "演示.png"))).error.code, "feedback_image_rejected");
+  const large = join(project, "大图.png");
+  writeFileSync(large, demoPng());
+  truncateSync(large, 4 * 1024 ** 2 + 1);
+  assert.match((await choose(large)).error.message, /超过 4 MiB/);
+  const preview = await choose(screenshot);
+  assert.equal(preview.ok, true, JSON.stringify(preview.error));
+  const original = screenshot + ".old";
+  renameSync(screenshot, original);
+  writeFileSync(screenshot, readFileSync(original));
+  assert.equal((await run(["send", preview.draftId])).error.code, "feedback_image_changed");
+  assert.equal(requests, 0);
+});
+
+test("ACC-userfb-submit-06: product requests and published-work questions have disjoint skill triggers", () => {
+  const products = ["提个问题", "我有个需求", "给 Hifabu 报个故障", "我想建议一个功能", "反馈 F-21 到哪了"];
+  const stats = ["那期比平时高还是低", "按涨粉排序", "评论区在问什么", "这期播放有多少", "哪期收藏率最高"];
+  const load = (name) => readFileSync(join(plugin, "skills", name, "SKILL.md"), "utf8");
+  const examples = (skill) => skill.match(/^when_to_use: ([^。]+)/m)[1];
+  const productSkill = load("user-feedback");
+  const statsSkill = load("feedback");
+  assert.match(productSkill, /^name: user-feedback$/m);
+  assert.match(statsSkill, /^name: feedback$/m);
+  for (const [skill, phrase] of [[productSkill, products], [statsSkill, stats]]) {
+    const other = skill === productSkill ? statsSkill : productSkill;
+    for (const question of phrase) {
+      assert.ok(examples(skill).includes(`「${question}」`), question);
+      assert.ok(!examples(other).includes(`「${question}」`), question);
+    }
+  }
+  assert.match(productSkill, /用户看到这份预览、明确同意后才发送/);
+  assert.match(productSkill, /没有可用的本地文件路径，让用户通过宿主选文件/);
+  assert.match(statsSkill, /hifabu .* stats feedback --json/);
+});
 
 test("ACC-plugin-v2-03: scan bounds metadata by type and modification time", { timeout: 30_000 }, async (t) => {
   const { exec, temp } = offlineCase(t);
@@ -374,8 +594,8 @@ esac
     const installed = await run("install", "hifabu@hifabu");
     const details = await run("details", "hifabu@hifabu");
     const tokens = Number(details.match(/Always-on:\s+~?(\d+)\s+tok/)?.[1]);
-    assert.ok(tokens <= 100, details);
-    for (const skill of ["handoff", "feedback"]) {
+    assert.ok(tokens <= 180, details);
+    for (const skill of ["handoff", "feedback", "user-feedback"]) {
       assert.ok(Number(details.match(new RegExp(`^\\s*${skill}\\s+~?(\\d+)`, "m"))?.[1]) <= 60, details);
     }
     const selected = JSON.parse(await run("list", "--json")).find(({ id }) => id === "hifabu@hifabu");
