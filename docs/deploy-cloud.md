@@ -19,9 +19,9 @@ npm run ci
 
 签名私钥首次在服务器生成，放在 `/etc/hifabu-cloud/machine-signing-key.pem`，由服务用户持有，权限 600。备份私钥与独立状态目录 `/var/lib/hifabu-cloud`，按私密数据保管。恢复时沿用同一把私钥，因为 volc1 已安装对应公钥。
 
-systemd 以 `hifabu-cloud` 用户运行 `packages/cloud`，在 `127.0.0.1:8791` 监听。脚本只在现有的 `/etc/nginx/conf.d/hifabu.conf` 的 server 块内写带标记的账号路由。该块继续只监听 `127.0.0.1:8081`，cloudflared 继续转到这个入口，其余路径继续由 `/var/www/hifabu` 提供静态页。脚本预检既有监听和静态根目录。遇到不匹配的配置，协调器先核对这个站点实际使用的 server 块再续跑。
+systemd 以 `hifabu-cloud` 用户运行 `packages/cloud`，在 `127.0.0.1:8791` 监听。脚本在现有的 `/etc/nginx/conf.d/hifabu.conf` 的 server 块内管理带标记的账号路由和 `.ps1` 下载规则。该块继续只监听 `127.0.0.1:8081`，cloudflared 继续转到这个入口，静态文件由 `/var/www/hifabu` 提供。首次采用托管的 `.ps1` 规则时，由协调器在部署前移除线上手工添加的 `location ~ \.ps1$` 规则。脚本预检既有监听和静态根目录。遇到不匹配的配置，协调器先核对这个站点实际使用的 server 块再续跑。
 
-脚本先检查 `nginx -t`，再检查 assurelane.ai 与 hifabu.com 首页均为 200、公开公钥与服务器私钥对应，以及 `/login` 的表单请求返回 303 到 `https://accounts.google.com`，其 `redirect_uri` 为已注册的回调。检查只读取 OAuth 跳转地址。所有者另用浏览器登录一次，并确认回到「我的 Hifabu」，再从「管理」为相同账号开通传片。
+脚本先检查 `nginx -t`，再检查 assurelane.ai 与 hifabu.com 首页均为 200、公开公钥与服务器私钥对应，以及 `/login` 的表单请求返回 303 到 `https://accounts.google.com`，其 `redirect_uri` 为已注册的回调。自检也对 `/download/install.ps1` 和 `latest.json` 指向的版本安装脚本发出 HEAD 请求，两者都须返回 200 和 `Content-Type: text/plain; charset=utf-8`。检查只读取 OAuth 跳转地址。所有者另用浏览器登录一次，并确认回到「我的 Hifabu」，再从「管理」为相同账号开通传片。
 
 **回退。** 脚本失败会尝试还原原来的 nginx 文件和服务。首次部署后需要回退时，从脚本输出的 `hifabu.conf.pre-hifabu.*` 备份还原原站点配置，跑 `nginx -t && systemctl reload nginx`，再执行 `systemctl disable --now hifabu-cloud.service`。升级后回退时，优先用原 Git 提交重新执行部署脚本，或将 `/opt/hifabu-cloud/current` 原子切回原发布目录并重启服务。回退后复核两个首页都返回 200。保留数据目录、环境文件和签名私钥。
 
@@ -99,7 +99,7 @@ claude plugin marketplace update hifabu && claude plugin update hifabu@hifabu
 
 协调器在一批改动合并并验收后发版。首发时先就位并验证正式版，再切换 main 上的旧安装入口与后台更新。发版使用含本版 `package.json` 的 `app-v<版本>` tag，由协调器检出干净的 tag。版本日期取 tag 日期（UTC）。程序包直接读取 Git 中的字节，固定归档元数据，保留可执行位，并限制在 5 MB 内。包内文件包括各工作区的运行代码和包元数据、Web 静态文件、`bin/`、演示数据入口及许可文件。
 
-准备本版发版说明，通过 `--installer-template` 指定 Bash 模板，通过 `--windows-installer` 指定本版可发布的 PowerShell 安装脚本。发布脚本把清单嵌入 Bash 安装器并执行 `bash -n`，PowerShell 脚本按原始字节复制为同一版本目录下的 `install.ps1`。两份安装脚本都列在 `SHA256SUMS` 中，历史版本页 `/download/versions/` 提供安装脚本和校验和链接。说明见[发版说明骨架](../CHANGELOG.md)。Bash 模板见 [deploy/hifabu/install-template.sh](../deploy/hifabu/install-template.sh)。
+准备本版发版说明，通过 `--installer-template` 指定 Bash 模板，通过 `--windows-installer` 指定 PowerShell 模板或已渲染脚本。发布脚本把清单嵌入两个模板，并对 Bash 安装器执行 `bash -n`。PowerShell 模板以 UTF-8 保存，发版时连同含中文说明的清单包装为无 BOM 的 ASCII 安装脚本。Windows PowerShell 5.1 在运行时还原 UTF-8 内容，因此通过无编码声明的 HTTP 管道执行或保存后用 `powershell -File` 执行，都能正确读取中文。已渲染的 ASCII 脚本按原始字节发布，Unicode 脚本接受 UTF-8 或带 BOM 的 UTF-16 并使用相同的包装。两份安装脚本都列在 `SHA256SUMS` 中，历史版本页 `/download/versions/` 提供安装脚本和校验和链接。说明见[发版说明骨架](../CHANGELOG.md)。模板见 [Bash 模板](../deploy/hifabu/install-template.sh)和 [PowerShell 模板](../deploy/hifabu/install-template.ps1)。
 
 ### 准备上游文件与离线预览
 

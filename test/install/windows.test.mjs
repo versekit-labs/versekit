@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { renderWindowsInstaller } from "../../deploy/hifabu/publish-release.mjs";
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -16,13 +17,14 @@ const json = (value) => JSON.stringify(value, null, 2) + "\n";
 const listen = (server) => new Promise((done) => server.listen(0, "127.0.0.1", done));
 const close = (server) => new Promise((done) => server.close(done));
 const powershell = (command, options = {}) => {
-  const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + command;
+  // PowerShell serializes progress to stderr when launched with -EncodedCommand.
+  const script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; " + command;
   return exec("powershell.exe", [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
   ], { windowsHide: true, timeout: 120_000, ...options });
 };
 
-test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using a local release", {
+test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and rolls back using a local release", {
   skip: process.platform !== "win32" && "requires Windows Task Scheduler",
   timeout: 260_000,
 }, async (t) => {
@@ -33,8 +35,8 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     requested.push(req.url);
     const bytes = files.get(req.url);
     if (!bytes) return res.writeHead(404).end();
-    const mime = req.url.endsWith(".ps1") ? "text/plain; charset=utf-8" : "application/octet-stream";
-    res.writeHead(200, { "Content-Type": mime, "Content-Length": Buffer.byteLength(bytes) }).end(bytes);
+    // Match the download server that served .ps1 without a charset.
+    res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": Buffer.byteLength(bytes) }).end(bytes);
   });
   const busyPort = createServer((req, res) => res.writeHead(503).end());
   const oldPath = (await powershell("[Environment]::GetEnvironmentVariable('Path', 'User')")).stdout.trim();
@@ -80,7 +82,20 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       env, windowsHide: true, timeout: 70_000,
     })).stdout);
     service = (...args) => command("service", ...args);
-    const oneLine = "Invoke-RestMethod ($env:HIFABU_DOWNLOAD_URL + '/install.ps1') | Invoke-Expression";
+    assert.equal((await powershell("$PSVersionTable.PSVersion.ToString(2)")).stdout.trim(), "5.1");
+    const oneLine = (path) => `irm ($env:HIFABU_DOWNLOAD_URL + '${path}') | iex`;
+    const entry = oneLine("/install.ps1");
+    const assertChineseOutput = (result, { floating, port }) => {
+      assert.equal(result.stderr, "");
+      const lines = result.stdout.split(/\r?\n/);
+      if (floating) assert.equal(lines[0], "› 正在下载 latest.json");
+      for (const line of [
+        "› lark-cli 在 Windows 上暂不可用，已跳过",
+        "› 正在初始化数据库（hifabu init）",
+        "› 正在等待控制台（最多 30 秒）",
+      ]) assert.ok(lines.includes(line), result.stdout);
+      assert.ok(lines.includes(`装好了，控制台地址 http://127.0.0.1:${port}，终端可以关了`), result.stdout);
+    };
     const tar = (...args) => execFileSync(join(process.env.SystemRoot, "System32", "tar.exe"), args, {
       cwd: scratch, windowsHide: true,
     });
@@ -111,7 +126,8 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     });
     const appCli = join(appDir, "packages", "cli", "src", "vk.mjs");
     const cliSource = readFileSync(appCli, "utf8");
-    const template = readFileSync(join(root, "deploy", "hifabu", "install-template.ps1"), "utf8");
+    const template = readFileSync(join(root, "deploy", "hifabu", "install-template.ps1"));
+    const notes = "发版说明：中文与全角标点。";
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
     const publish = (version, { badDigest = false, badStart = false, missingBiliup = false } = {}) => {
       writeFileSync(join(appDir, "package.json"), json({ ...pkg, version }));
@@ -124,6 +140,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
         schema: "hifabu.release/1",
         version,
         commit: sha(version).slice(0, 40),
+        notes,
         app: setAsset(`/${version}/app.tar.gz`, readFileSync(archive), badDigest),
         node: { version: process.version, files: { "win32-x64": setAsset(nodeAssetPath, nodeBytes) } },
         components: {
@@ -134,7 +151,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
         },
       };
       const manifestText = json(manifest);
-      const installer = template.replace("@HIFABU_RELEASE_MANIFEST@", () => manifestText.trimEnd());
+      const installer = renderWindowsInstaller(template, manifest);
       files.set("/install.ps1", readFileSync(join(root, "install.ps1")));
       files.set(`/${version}/manifest.json`, manifestText);
       files.set(`/${version}/install.ps1`, installer);
@@ -143,7 +160,7 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
     };
 
     publish("97.0.0", { badDigest: true, missingBiliup: true });
-    await assert.rejects(powershell(oneLine, { env: {
+    await assert.rejects(powershell(entry, { env: {
       ...env, HIFABU_PREFIX: failedPrefix, HIFABU_HOME: failedHome, HIFABU_SERVICE_LABEL: failedLabel,
     } }), (error) => {
       assert.equal(error.code, 1);
@@ -158,10 +175,11 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
 
     publish("97.0.1");
     const installRequestStart = requested.length;
-    const installed = await powershell(oneLine, { env });
+    const installed = await powershell(entry, { env });
     assert.ok(requested.slice(installRequestStart).includes(nodeAssetPath));
     t.diagnostic("首次安装输出\n" + installed.stdout.trim());
     const status = await service("status");
+    assertChineseOutput(installed, { floating: true, port: status.port });
     assert.ok(status.running && status.reachable);
     assert.notEqual(status.port, occupied);
     assert.match(installed.stdout, /端口 .* 被占用，改用/);
@@ -185,7 +203,8 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
 
     publish("97.0.2", { missingBiliup: true });
     const marker = requested.length;
-    const upgraded = await powershell(oneLine, { env });
+    const upgraded = await powershell(oneLine("/97.0.2/install.ps1"), { env });
+    assertChineseOutput(upgraded, { floating: false, port: (await service("status")).port });
     t.diagnostic("升级输出\n" + upgraded.stdout.trim());
     assert.match(upgraded.stdout, /已升级 97\.0\.1 → 97\.0\.2/);
     assert.ok(!requested.slice(marker).includes("/biliup.zip"));
@@ -220,8 +239,22 @@ test("ACC-win-04 Windows PowerShell 5.1 installs, upgrades and rolls back using 
       assert.equal(readFileSync(join(directory, "keep.txt"), "utf8"), directory);
     }
 
+    for (const path of ["/install.ps1", "/97.0.2/install.ps1"]) {
+      const response = await fetch(url + path);
+      assert.equal(response.status, 200);
+      const savedInstaller = join(scratch, "saved-install.ps1");
+      writeFileSync(savedInstaller, Buffer.from(await response.arrayBuffer()));
+      const reinstalled = await exec("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", savedInstaller,
+      ], { env, windowsHide: true, timeout: 120_000 });
+      assertChineseOutput(reinstalled, { floating: path === "/install.ps1", port: (await service("status")).port });
+      assert.ok(reinstalled.stdout.split(/\r?\n/).includes("› 已重新安装 97.0.2（数据、配置、凭证和登录保留）"));
+      const manifest = JSON.parse(readFileSync(join(app, "release-manifest.json"), "utf8"));
+      assert.equal(manifest.notes, notes);
+    }
+
     publish("97.0.3", { badStart: true });
-    await assert.rejects(powershell(oneLine, { env }), (error) => {
+    await assert.rejects(powershell(entry, { env }), (error) => {
       assert.equal(error.code, 1);
       assert.match(error.stderr, /fixture: failure after registration/);
       assert.match(error.stdout, /已恢复升级前的后台服务/);

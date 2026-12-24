@@ -7,7 +7,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 
@@ -320,13 +320,33 @@ function renderInstaller(path, manifest) {
   return script;
 }
 
-function renderWindowsInstaller(path, manifest) {
-  const installer = localFile(path);
+export function renderWindowsInstaller(installer, manifest) {
   if (!installer.length) fail("release_installer", "请提供非空的 PowerShell 安装脚本。");
-  const [before, after, extra] = installer.toString().split(manifestMarker);
-  if (after === undefined) return installer; // Keep supporting pre-rendered scripts.
+  let source;
+  try {
+    const encoding = installer[0] === 0xff && installer[1] === 0xfe ? "utf-16le"
+      : installer[0] === 0xfe && installer[1] === 0xff ? "utf-16be" : "utf-8";
+    source = new TextDecoder(encoding, { fatal: true }).decode(installer);
+  } catch {
+    fail("release_installer", "PowerShell 安装脚本须使用 UTF-8 或带 BOM 的 UTF-16。");
+  }
+  if (!source.trim()) fail("release_installer", "请提供非空的 PowerShell 安装脚本。");
+  const [before, after, extra] = source.split(manifestMarker);
   if (extra !== undefined) fail("release_installer", `PowerShell 模板只可含一个 ${manifestMarker}。`);
-  return before + json(manifest).trimEnd() + after;
+  if (after === undefined && installer.every((byte) => byte < 0x80)) return installer;
+  const script = after === undefined ? source : before + json(manifest).trimEnd() + after;
+  // Windows PowerShell 5.1 can decode both HTTP and local files using legacy code pages.
+  // Encode the UTF-8 source (including release notes) in an ASCII-only entry point.
+  const payload = Buffer.from(script, "utf8").toString("base64").match(/.{1,76}/g).join("\n");
+  return `# Hifabu Windows installer. Decode the UTF-8 release script before PowerShell parses it.
+& {
+    $payload = @'
+${payload}
+'@
+    $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload))
+    & ([ScriptBlock]::Create($source))
+}
+`;
 }
 
 function build(root, release, options, online) {
@@ -348,7 +368,7 @@ function build(root, release, options, online) {
   writeFileSync(join(directory, "CHANGELOG.md"), notes + "\n");
   writeFileSync(join(directory, "manifest.json"), json(manifest));
   writeFileSync(join(directory, "install.sh"), renderInstaller(options["installer-template"], manifest));
-  writeFileSync(join(directory, "install.ps1"), renderWindowsInstaller(options["windows-installer"], manifest));
+  writeFileSync(join(directory, "install.ps1"), renderWindowsInstaller(localFile(options["windows-installer"]), manifest));
   copyFileSync(fileURLToPath(new URL("../../install.ps1", import.meta.url)), join(root, "install.ps1"));
   const sums = readdirSync(directory).sort().map((file) => `${digest(localFile(join(directory, file)))}  ${file}`);
   writeFileSync(join(directory, "SHA256SUMS"), sums.join("\n") + "\n");
@@ -789,7 +809,7 @@ async function main() {
 
 try {
   if (process.argv[1] === "-" && process.argv[2] === "--receive-release") receiveRelease(JSON.parse(process.argv[3]));
-  else await main();
+  else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
 } catch (error) {
   console.error(`[${error.code ?? "release_failed"}] 发版失败：${error.message}`);
   process.exitCode = 1;

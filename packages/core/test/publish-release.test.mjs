@@ -348,13 +348,34 @@ test("ACC-ytapp-01 发版凭证只给一项时报错且不回显值", { skip: po
 test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板", { skip: posixOnly }, (t) => {
   const f = fixture(t);
   const output = join(f.root, "release");
-  const inputs = f.inputs.map((arg) => arg === f.template ? join(repository, "deploy/hifabu/install-template.sh") : arg);
+  const templates = new Map([
+    [f.template, join(repository, "deploy/hifabu/install-template.sh")],
+    [f.windowsInstaller, join(repository, "deploy/hifabu/install-template.ps1")],
+  ]);
+  const notes = "发版说明：中文、全角标点和表情 🎉";
+  put(f.changelog, notes + "\n");
+  const inputs = f.inputs.map((arg) => templates.get(arg) ?? arg);
   success(f.invoke(["--dry-run", "--output-dir", output, ...inputs]));
   const script = readFileSync(join(output, version, "install.sh"), "utf8");
   const inspect = script.replace(/\nmain "\$@"\n$/, "\nprintf '%s' \"$HIFABU_RELEASE_MANIFEST\"\n");
   assert.notEqual(inspect, script);
   const embedded = JSON.parse(execFileSync("bash", [], { input: inspect, encoding: "utf8" }));
-  assert.deepEqual(embedded, json(join(output, version, "manifest.json")));
+  const manifest = json(join(output, version, "manifest.json"));
+  assert.deepEqual(embedded, manifest);
+
+  const entry = readFileSync(join(output, "install.ps1"));
+  const installer = readFileSync(join(output, version, "install.ps1"));
+  for (const bytes of [entry, installer]) {
+    assert.ok(bytes.every((byte) => byte < 0x80), "ACC-win-09: installers must be ASCII without a BOM");
+  }
+  assert.deepEqual(entry, readFileSync(join(repository, "install.ps1")));
+  const [, payload] = /\$payload = @'\r?\n([\s\S]+?)\r?\n'@/.exec(installer.toString("ascii"));
+  const source = Buffer.from(payload, "base64").toString("utf8");
+  assert.equal(source, readFileSync(templates.get(f.windowsInstaller), "utf8")
+    .replace("@HIFABU_RELEASE_MANIFEST@", () => JSON.stringify(manifest, null, 2)));
+  assert.equal(manifest.notes, notes);
+  assert.ok(readFileSync(join(output, version, "SHA256SUMS"), "utf8")
+    .includes(`${sha(join(output, version, "install.ps1"))}  install.ps1\n`));
 });
 
 test("ACC-release-01 缺发版说明、缺安装模板或占位符不正确时退出", { skip: posixOnly }, (t) => {
