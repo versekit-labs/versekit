@@ -13,6 +13,7 @@
 //   2. 封面弹窗里有两个上传控件，传错那个封面就不会生效，「完成」还会一直灰着；
 //   3. 风控页面（验证码 / 滑块 / 操作太频繁）一旦出现必须立即停手，不能重试。
 
+import { cancelQrLogin, loginQr, qrLoginStatus, QR_LOGIN } from "./login.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { emit, newId } from "../../core/src/index.mjs";
@@ -735,6 +736,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
   return {
     platform: PLATFORM,
     capabilities: {
+      qrLogin: QR_LOGIN,
       cover: { slots: BUILTIN_COVER_SLOTS.douyin },
       publish: "web",
       collect: "none",
@@ -757,6 +759,9 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
     },
     check,
     loginStatus,
+    loginQr,
+    qrLoginStatus,
+    cancelQrLogin,
     publish,
     verifyPublish,
     sample: createBrowserSample({

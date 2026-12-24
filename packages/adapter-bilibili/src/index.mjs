@@ -20,7 +20,7 @@ import { componentBinary, componentUnavailable } from "../../core/src/components
 import { resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { openAccount } from "../../driver-browser/src/index.mjs";
-import { login, loginStatus, clearCredentials } from "./login.mjs";
+import { createBilibiliQrLogin, login, loginStatus, clearCredentials, QR_LOGIN } from "./login.mjs";
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
 const ARCHIVES = "https://member.bilibili.com/x/web/archives";
@@ -428,6 +428,7 @@ async function check({ accountId }) {
 export default {
   platform: "bilibili",
   capabilities: {
+    qrLogin: QR_LOGIN,
     cover: { slots: BUILTIN_COVER_SLOTS.bilibili },
     publish: "cli", // biliup 是模拟官方客户端的 CLI，按契约归 cli 路线
     collect: "web", // 指标读创作中心接口，不是 biliup
@@ -447,6 +448,7 @@ export default {
   // `biliup login` 本身必须有 TTY（实测 0.2.4 报 not a terminal），所以不再要求人开终端。
   login,
   loginStatus,
+  ...createBilibiliQrLogin(),
   /** 退出登录 / 换号：删掉这个账号的 biliup 登录文件。 */
   logout: ({ accountId, credentialRef = null }) => ({ removed: clearCredentials(accountId, credentialRef) }),
   check,

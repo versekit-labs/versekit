@@ -595,6 +595,10 @@ export function setAccountState(accountId, state) {
   return { id: accountId, state };
 }
 
+export function recordAccountCredentialRef(accountId, credentialRef) {
+  open().prepare("UPDATE account SET credential_ref = ? WHERE id = ?").run(credentialRef, accountId);
+}
+
 export function recordAccountHealth(accountId, patch, now = Date.now()) {
   const sets = Object.keys(patch).map((key) => `${key} = ?`).join(", ");
   return withReloginScheduling(accountId, patch.state, now, () =>

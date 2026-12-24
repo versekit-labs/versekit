@@ -10,6 +10,7 @@
 //   2. 话题必须从编辑器的「话题面板」选，纯文本 #tag 不会变成可点话题；
 //   3. 发布按钮是 <xhs-publish-btn> 的 closed shadow root，页面 JS 看不见，要走 CDP 穿透点击。
 
+import { cancelQrLogin, loginQr, qrLoginStatus, QR_LOGIN } from "./login.mjs";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -1269,7 +1270,11 @@ async function check(ctx = {}) {
 
 export default {
   platform: "xiaohongshu",
+  loginQr,
+  qrLoginStatus,
+  cancelQrLogin,
   capabilities: {
+    qrLogin: QR_LOGIN,
     cover: { slots: BUILTIN_COVER_SLOTS.xiaohongshu },
     publish: "web",
     collect: "none",

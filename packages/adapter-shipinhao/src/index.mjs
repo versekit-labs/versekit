@@ -23,7 +23,7 @@ import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserRea
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { planDraft } from "./copy.mjs";
 import { fillDraft, CREATE } from "./form.mjs";
-import { cancelQrLogin, probeLogin, startQrLogin, qrLoginStatus, EXPIRED_DETAIL } from "./login.mjs";
+import { cancelQrLogin, probeLogin, startQrLogin, qrLoginStatus, QR_LOGIN, EXPIRED_DETAIL } from "./login.mjs";
 
 export { planDraft, checkShortTitle, checkDescription, shipinhaoParams } from "./copy.mjs";
 
@@ -158,6 +158,7 @@ async function check(ctx = {}) {
 export default {
   platform: "shipinhao",
   capabilities: {
+    qrLogin: QR_LOGIN,
     cover: { slots: BUILTIN_COVER_SLOTS.shipinhao },
     publish: "web",
     collect: "none",
@@ -179,8 +180,9 @@ export default {
   preflight,
   publish,
   sample: createBrowserSample({ platform: "shipinhao", label: "视频号", loginDetail: EXPIRED_DETAIL }, { open: openCreatorTab }),
-  /** 网页扫码（ACC-v3-login-01 的做法）：vk 的 account.login.qr / login.status 委托到这两个。 */
+  /** 网页扫码和可见登录窗口共用平台首页判定。 */
   loginQr: startQrLogin,
   cancelQrLogin,
+  qrLoginStatus,
   loginStatus: qrLoginStatus,
 };

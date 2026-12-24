@@ -7,27 +7,28 @@
 // one writer, many faces.
 
 import { readEnv } from "../../core/src/env.mjs";
-import { writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import { paths, migrate, open, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
+import { paths, migrate, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
-import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
+import { createCoreHandlers, isLocalRelay, qrLoginCapability } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { DIRECT_TRANSFER_SETUP, formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
-import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
+import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordAccountCredentialRef, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
-import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, qrProbe, switchToQr, readQr, refreshQr, qrStateOf, readCreatorId, QR_ACCOUNT_HINT } from "./login-xhs.mjs";
+import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, readCreatorId } from "./login-xhs.mjs";
 import { doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
 import channelFeishu from "../../channel-feishu/src/index.mjs";
-import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, hasLiveBrowser, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
+import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
 import { call, send, ensureDaemon } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
@@ -329,31 +330,7 @@ async function creatorLoggedIn(accountId, knownTab = null) {
   }
 }
 
-// ---------------------------------------------------------------- 小红书扫码登录（#101）
-//
-// 后台用该账号自己的 Chrome profile **无头**打开创作平台登录页 → 切到「APP扫一扫登录」→
-// 把页面里的二维码图片（data:image/png）原样交给前端/CLI。人不需要看到任何浏览器窗口。
-// 会话只放进程内存（与短信登录一样）：daemon 重启后二维码自然作废，重新点一次即可。
-
-const XHS_CREATOR = "https://creator.xiaohongshu.com";
 const XHS_LOGIN = LOGIN_URL.xiaohongshu;
-const QR_SESSION_MS = 10 * 60e3; // 一次扫码会话最长 10 分钟（中间自动换码）
-const QR_PERSIST_MS = 60e3; // 登录成功后最多等 60 秒让会话 cookie 落成持久 cookie
-const QR_STALE_MS = 150e3; // 同一张码最多挂 150 秒（平台约 1–2 分钟过期），再久就主动换新
-const SESSION_COOKIES = ["web_session", "access-token", "customer-session"];
-
-function setQr(session, qr) {
-  session.qr = qr;
-  session.qrAt = Date.now();
-}
-
-/** 整页重开登录页 → 切扫码 → 取新码。用于「刷新」按钮点不动或页面不显示过期时。 */
-async function reloadQr(session) {
-  await session.tab.goto(XHS_LOGIN, { waitUntil: "domcontentloaded" });
-  await session.tab.waitFor(`/短信登录|扫一扫登录|发送验证码/.test(document.body.innerText || '')`, [], { timeout: 20e3, every: 200, what: "小红书登录页" });
-  await switchToQr(session.tab);
-  setQr(session, await readQr(session.tab));
-}
 
 /**
  * 登录成功后核对平台身份（ACC-acct-iso-02）：读出创作者 id 存到账号上；
@@ -369,132 +346,6 @@ async function bindXhsIdentity(accountId, tab, log = () => {}) {
   const r = recordPlatformUid(accountId, uid);
   if (!r.ok) log(`[identity] ${accountId} 与 ${r.other.accountId} 是同一个小红书号`);
   return r;
-}
-
-/** 备用入口：扫码失败（风控、页面改版）时页面和 CLI 都给出这两条，不让人卡住。 */
-const QR_FALLBACK = [
-  { mode: "sms", label: "短信验证码登录", cli: "hifabu account login <id> --phone <11 位手机号>" },
-  { mode: "window", label: "打开登录窗口", cli: "hifabu account login <id> --open" },
-];
-const fallbackFor = (accountId) => QR_FALLBACK.map((f) => ({ ...f, cli: f.cli.replace("<id>", accountId) }));
-
-/** 只看有没有「持久」会话 cookie（expires>0），绝不读取或返回 cookie 的值。 */
-async function sessionPersisted(tab) {
-  const cookies = await tab.cookies(XHS_CREATOR).catch(() => []);
-  return cookies.some((c) => SESSION_COOKIES.includes(c.name) && Boolean(c.value) && c.expires > 0);
-}
-
-/** 收尾：只关自己开的东西。账号原本就有活着的浏览器（例如用户的登录窗口）时只关二维码标签页。 */
-async function endQrSession(accountId, session) {
-  if (loginSessions.get(accountId) === session) loginSessions.delete(accountId);
-  if (!session?.tab) return;
-  if (session.ownsBrowser) {
-    // 自己起的无头实例：整个关掉，Browser.close 会把 cookie 刷到磁盘（关 Chrome 后检查仍为 ok）。
-    await closeAccount(accountId).catch(() => {});
-  } else {
-    await session.tab.close().catch(() => {});
-  }
-}
-
-function qrFailed(accountId, reason, note) {
-  return { mode: "qr", state: "failed", reason, note, fallback: fallbackFor(accountId) };
-}
-
-/** account.login.status 的扫码分支。拆出来是为了让 status 主体保持「窗口登录」那条原样。 */
-async function qrStatus(accountId, account, session, log = () => {}) {
-  // 排队期间会话已被前一次轮询收尾（成功/失败）或被新会话替换：按库里的结果回答，不再碰旧标签页。
-  if (loginSessions.get(accountId) !== session) {
-    return getAccount(accountId)?.state === "ok"
-      ? { mode: "qr", state: "ok", persisted: true, next: "登录成功" }
-      : { mode: "qr", state: "idle", note: "这次扫码会话已结束。点「刷新二维码」重新开始。" };
-  }
-  if (Date.now() - session.startedAt > QR_SESSION_MS) {
-    await endQrSession(accountId, session);
-    return qrFailed(accountId, "timeout", "10 分钟内没有完成扫码，二维码已作废。点「刷新二维码」重新开始。");
-  }
-  let probe;
-  try {
-    probe = await qrProbe(session.tab);
-  } catch (err) {
-    await endQrSession(accountId, session);
-    return qrFailed(accountId, "session_lost", `扫码页面已断开（${err.message}）。点「刷新二维码」重新开始。`);
-  }
-  const state = session.loggedInAt ? "ok" : qrStateOf(probe);
-
-  if (state === "ok") {
-    // 成功判定沿用 creatorLoggedIn 的口径（pageLoggedIn），再要求会话 cookie 已是持久 cookie。
-    if (!session.loggedInAt) {
-      if (!(await creatorLoggedIn(accountId, session.tab))) return { mode: "qr", state: "pending", note: "已在手机上确认，正在进入创作平台…" };
-      session.loggedInAt = Date.now();
-    }
-    if (await sessionPersisted(session.tab)) {
-      const identity = await bindXhsIdentity(accountId, session.tab, log);
-      if (!identity.ok) {
-        await endQrSession(accountId, session);
-        return { mode: "qr", state: "failed", reason: "identity_conflict", note: identity.message, conflict: true };
-      }
-      // 登录成功的这一刻记出口国家作为这个账号平时的位置（#310，ACC-v3-egress-03）。
-      await recordConfirmedLogin(accountId, account.state);
-      await endQrSession(accountId, session);
-      log(`[login.qr] ${accountId} 扫码登录成功，登录态已保存`);
-      return { mode: "qr", state: "ok", persisted: true, next: "登录成功，登录态已保存到这个账号的浏览器资料里" };
-    }
-    if (Date.now() - session.loggedInAt > QR_PERSIST_MS) {
-      await endQrSession(accountId, session);
-      return qrFailed(accountId, "not_persisted", "登录成功了，但小红书只给了临时会话（关掉浏览器就会丢）。请改用「打开登录窗口」登录一次。");
-    }
-    return { mode: "qr", state: "pending", note: "登录成功，正在确认登录态已保存…" };
-  }
-
-  if (state === "expired") {
-    // 先点页面自己的「刷新」；点不动再整页重开取新码。两条都不行才停下让人点。
-    try {
-      setQr(session, await refreshQr(session.tab, session.qr));
-    } catch {
-      try {
-        await reloadQr(session);
-      } catch (err) {
-        return { mode: "qr", state: "expired", qr: null, note: `二维码已过期，自动换新失败（${err.message}）。点「刷新二维码」再来一次。`, fallback: fallbackFor(accountId) };
-      }
-    }
-    session.refreshes += 1;
-    return { mode: "qr", state: "waiting", qr: session.qr, refreshed: true, note: "二维码过期了，已自动换成新的，请重新扫码" };
-  }
-
-  if (state === "failed") {
-    // 没有风控文案、只是一拍没找到二维码（页面重绘中）时多给两拍，别把正常的刷新当成改版。
-    if (!probe.risk && (session.misses = (session.misses ?? 0) + 1) < 3) {
-      return { mode: "qr", state: "waiting", qr: session.qr, note: "等待二维码…" };
-    }
-    await endQrSession(accountId, session);
-    const note = probe.risk
-      ? `小红书拦下了这次扫码登录：「${probe.risk.trim().slice(0, 60)}」。请改用短信验证码登录，或打开登录窗口自己登录。`
-      : "扫码登录页面变了样，没找到二维码。请改用短信验证码登录，或打开登录窗口自己登录。";
-    log(`[login.qr] ${accountId} 扫码失败：${probe.risk ? "风控" : "页面结构变化"}`);
-    return qrFailed(accountId, probe.risk ? "risk_control" : "page_changed", note);
-  }
-  session.misses = 0;
-
-  if (state === "scanned") return { mode: "qr", state: "scanned", note: "已扫码，请在手机上确认登录" };
-
-  // 页面自己换了码时把新码带上，前端只在变化时更新图片。
-  let refreshed = false;
-  if (probe.qr && probe.qr !== session.qr) {
-    setQr(session, probe.qr);
-    refreshed = true;
-  }
-  // 兜底：无头页面不一定显示「已失效」（2026-11-14 实测 4 分钟文案不变），
-  // 同一张码挂太久还没被扫就主动整页重开换新，免得人扫一张早已作废的码。
-  if (!refreshed && Date.now() - session.qrAt > QR_STALE_MS) {
-    try {
-      await reloadQr(session);
-      session.refreshes += 1;
-      refreshed = true;
-    } catch (err) {
-      return { mode: "qr", state: "expired", qr: null, note: `二维码可能已过期，换新失败（${err.message}）。点「刷新二维码」再来一次。`, fallback: fallbackFor(accountId) };
-    }
-  }
-  return { mode: "qr", state: "waiting", qr: session.qr, ...(refreshed ? { refreshed: true } : {}), note: "等待用手机小红书扫码…" };
 }
 
 function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, offline, publisherStatsAccess }) {
@@ -514,22 +365,72 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   // 没有的继续走下面写死的网页登录地址。命令定义不新增，复用 account.login.* / account.reauth。
   const adapterOf = (platform) => adapters.find((a) => a.platform === platform)?.adapter ?? null;
 
+  async function pollQrLogin(account, session) {
+    const accountId = account.id;
+    const saving = { mode: "qr", state: "pending", note: "正在保存登录信息…" };
+    if (session.finishResult) {
+      loginSessions.delete(accountId);
+      return session.finishResult;
+    }
+    if (session.finishing) return saving;
+    const adapter = adapterOf(account.platform);
+    const result = await adapter.qrLoginStatus({
+      accountId, credentialRef: account.credential_ref ?? null,
+      bindIdentity: (tab) => bindXhsIdentity(accountId, tab, log),
+    });
+    if (loginSessions.get(accountId) !== session) return { mode: "qr", state: "idle" };
+    if (result.state === "ok") {
+      session.finishing = finishQrLogin(account, adapter, result).then((out) => { session.finishResult = out; });
+      return saving;
+    }
+    if (result.state === "failed" || result.state === "idle") loginSessions.delete(accountId);
+    return result;
+  }
+
+  async function finishQrLogin(account, adapter, { credentialRef, ...result }) {
+    const accountId = account.id;
+    try {
+      if (credentialRef && credentialRef !== account.credential_ref) {
+        recordAccountCredentialRef(accountId, credentialRef);
+      }
+      if (credentialRef || adapter.loginTracked) {
+        const check = await checkAccount(adapters, accountId);
+        if (check.state !== "ok") throw new Error("登录检查未通过");
+      } else {
+        await recordConfirmedLogin(accountId, account.state);
+      }
+      return { ...result, checked: true };
+    } catch {
+      const reason = "login_check_failed";
+      const note = `${platformLabelOf(account.platform)}登录信息已保存，但检查没通过。请重新登录。`;
+      reportLoginFailure(account)({ error_code: reason, note });
+      return { mode: "qr", state: "failed", reason, note };
+    }
+  }
+
+  async function cancelQr(accountId, adapter) {
+    const session = loginSessions.get(accountId);
+    if (session?.mode !== "qr") return false;
+    loginSessions.delete(accountId);
+    await adapter?.cancelQrLogin?.({ accountId });
+    await session.finishing;
+    return true;
+  }
+
   /** 退出登录与换号共用：浏览器资料 + 平台凭据文件 + 官方接口令牌，一个都不留。 */
   async function logoutEverything(accountId, what) {
     const account = getAccount(accountId);
     if (!account) throw new Error(`没有这个账号：${accountId}`);
-    const session = loginSessions.get(accountId);
-    loginSessions.delete(accountId);
-    if (session?.mode === "qr") await endQrSession(accountId, session).catch(() => {});
     // 平台凭据：适配器自己知道文件在哪；账号行的 credential_ref 清空，发布与检查就不会再用旧号。
     const adapter = adapterOf(account.platform);
-    await adapter?.cancelQrLogin?.({ accountId });
+    await cancelQr(accountId, adapter);
+    loginSessions.delete(accountId);
     const r = await logoutAccount(accountId);
     let credentialsRemoved = false;
     if (typeof adapter?.logout === "function") {
       const out = await adapter.logout({ accountId, credentialRef: account.credential_ref ?? null });
       credentialsRemoved = Array.isArray(out?.removed) ? out.removed.length > 0 : Boolean(out?.removed);
-      open().prepare("UPDATE account SET credential_ref = NULL WHERE id = ?").run(accountId);
+      recordAccountCredentialRef(accountId, null);
     }
     markAccountLoggedOut(accountId);
     log(`[logout] ${accountId} ${what}（浏览器资料${r.removed ? "已删除" : "本来就没有"}，平台凭据${credentialsRemoved ? "已删除" : "本来就没有"}）`);
@@ -566,10 +467,8 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       // 从扫码切到登录窗口（备用入口）：无头的二维码页先收掉，再起可见窗口。
-      const qrSession = loginSessions.get(accountId);
-      if (qrSession?.mode === "qr") await endQrSession(accountId, qrSession);
       const adapter = adapterOf(account.platform);
-      await adapter?.cancelQrLogin?.({ accountId });
+      await cancelQr(accountId, adapter);
       if (typeof adapter?.login === "function") {
         const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
         rememberLogin(account);
@@ -608,8 +507,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       const phone = String(rawPhone ?? "").trim();
       if (!/^\d{11}$/.test(phone)) throw new Error("手机号要填 11 位数字");
       // 从扫码切到短信（备用入口）：先收掉二维码那一页，免得两个登录页抢同一个会话。
-      const qrSession = loginSessions.get(accountId);
-      if (qrSession?.mode === "qr") await endQrSession(accountId, qrSession);
+      await cancelQr(accountId, adapterOf(account.platform));
 
       const tab = await creatorLoginTab(accountId, { fresh: true });
       await fillAndSendCode(tab, phone);
@@ -618,66 +516,24 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       return { mode: "sms", phone: `${phone.slice(0, 3)}****${phone.slice(-4)}`, sent: true, next: "验证码已发送，填进页面上的输入框" };
     },
 
-    /**
-     * 小红书扫码登录：开始（或重来）。返回二维码图片的 data URL，之后由 account.login.status 轮询。
-     * 页面上「刷新二维码」也走这里：旧会话的标签页先收掉，再开一个新的。
-     */
     "account.login.qr": async ({ accountId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
-      // 适配器自己会取二维码就交给它（视频号）：会话、轮询状态都在适配器里，这里只转发。
-      const delegate = adapterOf(account.platform);
-      if (typeof delegate?.loginQr === "function") {
-        const result = await delegate.loginQr({ accountId, onFailure: reportLoginFailure(account) });
-        if (result.state === "waiting") rememberLogin(account);
-        return result;
-      }
-      if (account.platform !== "xiaohongshu") {
+      const adapter = adapterOf(account.platform);
+      if (!qrLoginCapability(adapter)) {
         throw new Error(`${account.platform} 不走这条扫码登录：在账号卡上点「重新登录」`);
       }
       const previous = loginSessions.get(accountId);
-      if (previous?.mode === "qr") await endQrSession(accountId, previous);
-
-      const ownsBrowser = !hasLiveBrowser(accountId);
-      let tab;
-      try {
-        tab = await openLoginBrowser("xiaohongshu", { accountId, headless: true });
-        await tab.clearSiteCookies(LOGIN_SITE.xiaohongshu);
-        await tab.goto(XHS_LOGIN, { waitUntil: "domcontentloaded" });
-        // 登录页是 SPA：等卡片渲染出来（短信或扫码任一），或者已经被跳走（本来就登录着）。
-        await tab.waitFor(`!location.pathname.includes('/login') || /短信登录|扫一扫登录|发送验证码/.test(document.body.innerText || '')`, [], {
-          timeout: 30e3,
-          every: 200,
-          what: "小红书创作平台登录页",
-        });
-      } catch (err) {
-        if (tab) await endQrSession(accountId, { tab, ownsBrowser });
-        throw new Error(`打不开小红书创作平台登录页：${err.message}`);
-      }
-      const session = { mode: "qr", tab, ownsBrowser, startedAt: Date.now(), qr: null, qrAt: Date.now(), refreshes: 0, misses: 0, loggedInAt: null };
+      if (previous?.finishing) await previous.finishing;
+      const session = { mode: "qr" };
       rememberLogin(account, session);
-
-      if (await pageLoggedIn(tab)) {
-        await endQrSession(accountId, session);
-        return qrFailed(accountId, "session_not_cleared", "登录页仍在使用上次的登录状态，没有给出新二维码。可以打开登录窗口重新扫码。");
+      const result = await adapter.loginQr({ accountId, onFailure: reportLoginFailure(account) });
+      if (result.state !== "waiting" && loginSessions.get(accountId) === session) {
+        if (result.reason === "login_window_open" && previous?.mode !== "qr" && previous) {
+          loginSessions.set(accountId, previous);
+        } else loginSessions.delete(accountId);
       }
-      try {
-        await switchToQr(tab);
-        setQr(session, await readQr(tab));
-      } catch (err) {
-        await endQrSession(accountId, session);
-        log(`[login.qr] ${accountId} 取二维码失败：${err.message}`);
-        return qrFailed(accountId, "page_changed", `取不到二维码：${err.message}。可以改用短信验证码登录，或打开登录窗口自己登录。`);
-      }
-      log(`[login.qr] ${accountId} 已生成二维码（无头）`);
-      return {
-        mode: "qr",
-        state: "waiting",
-        qr: session.qr,
-        startedAt: session.startedAt,
-        next: "用手机小红书扫一扫这个二维码，并在手机上确认登录",
-        hint: QR_ACCOUNT_HINT,
-      };
+      return result;
     },
 
     "account.login.resend": async ({ accountId }) => {
@@ -695,6 +551,11 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       const session = loginSessions.get(accountId);
       if (session) session.activityAt = Date.now();
 
+      if (session?.mode === "qr") {
+        session.polling ??= pollQrLogin(account, session).finally(() => delete session.polling);
+        return session.polling;
+      }
+
       // 适配器能读自己的登录窗口时以它为准（B站：cookie 写文件）。写入路径回填到账号行，
       // 之后的 check / 发布 / 采集都只用这一条 credential_ref。
       const adapter = adapterOf(account.platform);
@@ -708,7 +569,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         if ((result?.state === "idle" || (session?.windowTab && result?.state === "failed")) &&
             loginSessions.get(accountId) === session) loginSessions.delete(accountId);
         if (result?.state === "ok" && result.credentialRef && result.credentialRef !== account.credential_ref) {
-          open().prepare("UPDATE account SET credential_ref=? WHERE id=?").run(result.credentialRef, accountId);
+          recordAccountCredentialRef(accountId, result.credentialRef);
         }
         return finishWindowLogin({
           accountId,
@@ -726,15 +587,6 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       // 下面的页面检测是小红书专用的（creator.xiaohongshu.com）。别的平台没有 loginStatus 就只报状态，
       // 不能落进来：creatorLoggedIn 会 newTab 开一个空白页，2 秒一次永远关不掉（#386）。
       if (account.platform !== "xiaohongshu") return fallbackLoginStatus({ hasSession: loginSessions.has(accountId) });
-
-      // 扫码会话：读无头页面的状态；过期就地换新码，成功后确认持久 cookie 再收尾。
-      const qrSession = loginSessions.get(accountId);
-      if (qrSession?.mode === "qr") {
-        // 页面和 CLI 可能同时在问：串行化，免得两次轮询同时去点「刷新」或整页重开。
-        const run = (qrSession.chain ?? Promise.resolve()).then(() => qrStatus(accountId, account, qrSession, log));
-        qrSession.chain = run.catch(() => {});
-        return run;
-      }
 
       // 只认页面：人在窗口里登录成功后，这里自然变成 ok，不依赖任何内存会话。
       if (await creatorLoggedIn(accountId)) {
@@ -793,15 +645,9 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     },
 
     "account.login.cancel": async ({ accountId }) => {
-      const session = loginSessions.get(accountId);
       const account = getAccount(accountId);
       const adapter = account && adapterOf(account.platform);
-      await adapter?.cancelQrLogin?.({ accountId });
-      // 扫码会话只收自己开的东西，不碰用户可能正开着的登录窗口。
-      if (session?.mode === "qr") {
-        await endQrSession(accountId, session);
-        return { canceled: true };
-      }
+      if (await cancelQr(accountId, adapter)) return { canceled: true };
       loginSessions.delete(accountId);
       await closeAccount(accountId).catch(() => {});
       return { canceled: true };
@@ -953,11 +799,8 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     "account.reauth": async ({ accountId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
-      const qrSession = loginSessions.get(accountId);
-      if (qrSession?.mode === "qr") await endQrSession(accountId, qrSession);
-      // 适配器自带登录流程时用它：B站会打开扫码窗口，不再回一句「去终端跑 biliup」。
       const adapter = adapterOf(account.platform);
-      await adapter?.cancelQrLogin?.({ accountId });
+      await cancelQr(accountId, adapter);
       if (typeof adapter?.login === "function") {
         const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
         rememberLogin(account);
@@ -1262,65 +1105,84 @@ function cmdCommands() {
   return data;
 }
 
-/** data:image/png;base64,… → 写成本机文件（0600），返回路径。同一账号覆盖同一个文件，换码时路径不变。 */
-function writeQrImage(accountId, dataUrl) {
-  const m = /^data:image\/(png|jpe?g|gif|webp);base64,(.+)$/.exec(String(dataUrl ?? ""));
-  if (!m) throw new Error("服务端返回的二维码不是图片");
-  const dir = join(tmpdir(), "versekit-login");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, `${accountId.replace(/[^\w.-]/g, "_")}-qr.${m[1] === "jpeg" ? "jpg" : m[1]}`);
-  writeFileSync(file, Buffer.from(m[2], "base64"), { mode: 0o600 });
-  return file;
+/** 给终端用户一个只在本机打开的地址，二维码留在进程内存。 */
+async function serveQr(qr) {
+  const path = `/${randomUUID()}`;
+  const server = createServer((req, res) => {
+    res.setHeader("cache-control", "no-store");
+    res.setHeader("referrer-policy", "no-referrer");
+    if (req.method !== "GET" || req.url !== path || req.headers.host !== `127.0.0.1:${server.address().port}`) {
+      res.writeHead(404).end();
+      return;
+    }
+    const valid = /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(qr);
+    res.setHeader("content-security-policy", "default-src 'none'; img-src data:; frame-ancestors 'none'");
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="refresh" content="3">
+      <title>Hifabu 扫码登录</title><h1>Hifabu 扫码登录</h1>${valid ? `<img alt="登录二维码" src="${qr}">` : "<p>正在等待登录完成</p>"}</html>`);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    url: `http://127.0.0.1:${server.address().port}${path}`,
+    update(nextQr) { qr = nextQr; },
+    close() { qr = null; server.close(); },
+  };
 }
 
 const LOGIN_STATUS_TIMEOUT_MS = 90_000;
 const ACCOUNT_CHECK_TIMEOUT_MS = 90_000;
 
-/**
- * hifabu account login <id> --qr：取二维码 → 写成图片文件并打印路径 → 每 2 秒问一次状态，
- * 直到成功、失败或整场会话过期。过程信息在 JSON 模式下走 stderr，stdout 只留最终结果。
- */
+/** 扫码过程走 stderr，stdout 只留最终结果。 */
 async function cmdLoginQr(accountId) {
   const say = (m) => (human ? console.log(m) : process.stderr.write(m + "\n"));
   const start = await send("account.login.qr", { accountId }, { timeout: 90e3 });
-  if (start.state === "failed") {
-    const tips = (start.fallback ?? []).map((f) => `  备用：${f.label} → ${f.cli}`).join("\n");
-    throw new Error(`${start.note}${tips ? "\n" + tips : ""}`);
-  }
-  let qrPath = null;
-  if (start.qr) {
-    qrPath = writeQrImage(accountId, start.qr);
-    say(`二维码图片：${qrPath}`);
+  const terminal = (status) => ["failed", "expired", "idle"].includes(status.state);
+  const fail = (status) => {
+    const tips = (status.fallback ?? []).map((f) => `  备用：${f.label} → ${f.cli}`).join("\n");
+    throw new Error(`${status.note ?? "扫码登录没有完成"}${tips ? "\n" + tips : ""}`);
+  };
+  if (terminal(start)) fail(start);
+  let display;
+  let needsCancel = true;
+  try {
+    display = await serveQr(start.qr);
+    say(`扫码地址：${display.url}`);
     say(start.next ?? "用手机扫一扫这张图，并在手机上确认登录");
     if (start.hint) say(start.hint);
-  } else if (start.note) say(start.note);
 
-  const deadline = Date.now() + 10 * 60e3;
-  let lastNote = "";
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 2000));
-    const status = await send("account.login.status", { accountId }, { timeout: LOGIN_STATUS_TIMEOUT_MS });
-    if (status.qr && status.refreshed) {
-      qrPath = writeQrImage(accountId, status.qr);
-      say(`二维码已换新：${qrPath}`);
+    const deadline = Date.now() + 10 * 60e3;
+    let lastNote = "";
+    while (Date.now() < deadline) {
+      await wait(2000);
+      const status = await send("account.login.status", { accountId }, { timeout: LOGIN_STATUS_TIMEOUT_MS });
+      if (status.mode !== "qr") {
+        needsCancel = false;
+        throw new Error("扫码已结束，请在当前打开的登录流程里继续。");
+      }
+      if (status.state === "ok") {
+        needsCancel = false;
+        const data = { accountId, state: "ok", mode: "qr", persisted: status.persisted === true, qrPath: null, next: status.next ?? "登录成功" };
+        if (human) console.log(data.next);
+        else out(data);
+        return data;
+      }
+      if (terminal(status)) {
+        needsCancel = status.state === "expired";
+        fail(status);
+      }
+      display.update(status.qr ?? null);
+      if (status.refreshed) say("二维码已换新，扫码地址保持不变。");
+      if (status.note && status.note !== lastNote) {
+        lastNote = status.note;
+        say(status.note);
+      }
     }
-    if (status.state === "ok") {
-      const data = { accountId, state: "ok", mode: "qr", persisted: status.persisted === true, qrPath, next: status.next ?? "登录成功" };
-      if (human) console.log(data.next);
-      else out(data);
-      return data;
-    }
-    if (status.state === "failed" || status.state === "expired" || status.state === "idle") {
-      const tips = (status.fallback ?? []).map((f) => `  备用：${f.label} → ${f.cli}`).join("\n");
-      throw new Error(`${status.note ?? "扫码登录没有完成"}${tips ? "\n" + tips : ""}`);
-    }
-    if (status.note && status.note !== lastNote) {
-      lastNote = status.note;
-      say(status.note);
-    }
+    throw new Error("10 分钟内没有完成扫码，已取消。重新运行 hifabu account login " + accountId + " --qr");
+  } finally {
+    display?.close();
+    if (needsCancel) await send("account.login.cancel", { accountId }).catch(() => {});
   }
-  await send("account.login.cancel", { accountId }).catch(() => {});
-  throw new Error("10 分钟内没有完成扫码，已取消。重新运行 hifabu account login " + accountId + " --qr");
 }
 
 async function cmdAccount() {
@@ -2260,7 +2122,10 @@ async function cmdSetup() {
 async function cmdPlatforms() {
   const data = await send("platform.list", {});
   if (human) {
-    for (const p of data.platforms) console.log(`${p.platform.padEnd(12)}发布=${p.publish.padEnd(5)}采集=${p.collect.padEnd(5)}${p.ready ? `  不可用：${p.ready}` : "  可用"}`);
+    for (const p of data.platforms) {
+      const login = p.qrLogin ? `  扫码登录：${p.qrLogin.scanWith}` : "";
+      console.log(`${p.platform.padEnd(12)}发布=${p.publish.padEnd(5)}采集=${p.collect.padEnd(5)}${p.ready ? `  不可用：${p.ready}` : "  可用"}${login}`);
+    }
   } else out(data);
   return data;
 }
