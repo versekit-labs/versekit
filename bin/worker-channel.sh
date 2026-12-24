@@ -121,12 +121,24 @@ self_accept_open() {
   SELF_ACCEPT_UNTIL="${until_text:-$until_ts}"
 }
 
-# 用现有 DeepSeek 选路：volc 优先，qwen 兜底。结果写 DSH_CHANNEL / DSH_MODEL。
+# 用现有 DeepSeek 选路：volc 优先，qwen 兜底。结果写 DSH_CHANNEL / DSH_MODEL，探测失败的原因写 DSH_REASON。
 DSH_CHANNEL=""
 DSH_MODEL=""
+DSH_REASON=""
 dsh_choice() {
-  local ch
-  ch=$("$HERE/dsh-model.sh") || return 1
+  local ch out rc=0
+  DSH_REASON=""
+  # dsh-model.sh 最后一行才是选中的通道，前面的探测说明照旧转到 stderr。
+  out=$("$HERE/dsh-model.sh" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
+    # 派工只读 stdout 的原因，所以把两条通道各自的失败原因并成一行；「|」是输出分隔符，要去掉。
+    DSH_REASON=$(printf '%s\n' "$out" | grep -E '不可用：|额度用尽' | sed -e 's/^dsh-model: //' -e 's/|/ /g' |
+      awk '{ printf "%s%s", (NR > 1 ? "；" : ""), $0 }')
+    return 1
+  fi
+  ch=${out##*$'\n'}
+  [ "$ch" = "$out" ] || printf '%s\n' "${out%$'\n'*}" >&2
   case "$ch" in
     volc) DSH_MODEL="deepseek-v4.1-flash" ;;
     qwen) DSH_MODEL="deepseek-v4.1-flash-1017" ;;
@@ -247,6 +259,9 @@ for candidate in "${PREFERRED[@]}"; do
     antigravity) name="Neon"; ch="antigravity"; model="$NEON_MODEL" ;;
     opencode) name="DeepSeek" ;;
   esac
+  if [ "$late_rework" -eq 1 ] && [ -z "$REPLACING_AGENT" ] && [ "$candidate" = "$PREVIOUS_AGENT" ] && has_label model:deepseek; then
+    add_reason "DeepSeek 不选（model:deepseek 的单第 2 轮返工起只用 Codex 或 Neon）"
+  fi
   if [[ ",${AVOID_AGENTS}," == *",${candidate},"* ]]; then
     add_reason "本轮停用 ${name}"
   elif [ "$ROLE" = "acceptance" ] && [ "$candidate" != "opencode" ] &&
@@ -264,7 +279,7 @@ for candidate in "${PREFERRED[@]}"; do
         else
           if [ "$ROLE" = "acceptance" ]; then acceptance_deepseek; else dsh_choice; fi
           available=$?
-          failure="没有独立且可用的 DeepSeek 候选通道"
+          failure="没有独立且可用的 DeepSeek 候选通道${DSH_REASON:+：$DSH_REASON}"
           ch="$DSH_CHANNEL"; model="$DSH_MODEL"
         fi
         ;;
