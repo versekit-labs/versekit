@@ -12,23 +12,37 @@ const pluginPath = "plugins/hifabu";
 const pluginDir = join(root, pluginPath);
 const launchers = ["bin/hifabu", "bin/hifabu-runtime"];
 const byteLimit = 256 * 1024;
-const cloudNames = new Set(["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self", "stats.query"]);
+const cloudNames = new Set(["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self", "stats.query",
+  "feedback.submit", "feedback.list", "feedback.show", "feedback.reply", "feedback.image.upload", "feedback.withdraw", "feedback.erase"]);
 const namedImport = /^import \{([^}]+)\} from "([^"]+)";$/;
 const namedDeclaration = /^export ((?:async )?(?:const|function|class) (\w+))/;
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const commandTable = (name, commands) =>
+  `export const ${name} = [\n${commands.map((command) => JSON.stringify(command)).join(",\n")}\n];`;
 
 function projectRegistry(source) {
   const parser = source.indexOf("const EMPTY_STRING_MEANS_VALUE =");
   if (parser === -1) throw new Error("找不到命令参数校验");
   const cloud = CLOUD_COMMANDS.filter((command) => cloudNames.has(command.name));
   if (cloud.length !== cloudNames.size) throw new Error("制作机所需的云端命令不完整");
+  const maker = MAKER_COMMANDS.map(({ name, summary, args, http, cli }) => ({ name, summary, args, http, cli: { usage: cli.usage } }));
   return [
-    `export const MAKER_COMMANDS = ${JSON.stringify(MAKER_COMMANDS, null, 2)};`,
+    commandTable("MAKER_COMMANDS", maker),
     `export const COMMANDS = MAKER_COMMANDS.filter(({ http }) => http != null);`,
-    `export const CLOUD_COMMANDS = ${JSON.stringify(cloud, null, 2)};`,
+    commandTable("CLOUD_COMMANDS", cloud.map(({ name, args, http }) => ({ name, args, http }))),
     source.slice(parser),
   ].join("\n\n");
+}
+
+function projectFeedbackImage(source) {
+  // The shared HTTP client uses only these limits. The image receiver and SQLite
+  // store run on the account service.
+  return ["imageMaxBytes", "imageTimeoutMs"].map((name) => {
+    const declaration = source.match(new RegExp(`^export const ${name} = [0-9_ *]+;$`, "m"));
+    if (!declaration) throw new Error(`找不到反馈截图限制：${name}`);
+    return declaration[0];
+  }).join("\n");
 }
 
 // The maker sources use static named imports and named declarations. Preserve one
@@ -45,7 +59,8 @@ function link(entryFile) {
     }
     visiting.add(file);
     const source = readFileSync(join(root, file), "utf8");
-    const input = (file === registry ? projectRegistry(source) : source).trimEnd();
+    const input = (file === registry ? projectRegistry(source) :
+      file === "packages/cloud/src/feedback-image.mjs" ? projectFeedbackImage(source) : source).trimEnd();
     const exports = [];
     const body = input.split("\n").map((line) => {
       const imported = namedImport.exec(line);
@@ -100,7 +115,8 @@ const header = [
   `// SHA-256 (body): ${sha256(body)}`,
 ].join("\n");
 artifacts.set("lib/hifabu.mjs", `${header}\n\n${body}`);
-if (Buffer.byteLength(artifacts.get("lib/hifabu.mjs")) > byteLimit) throw new Error("制作机单文件超过 256 KiB");
+const bundleBytes = Buffer.byteLength(artifacts.get("lib/hifabu.mjs"));
+if (bundleBytes > byteLimit) throw new Error(`制作机单文件超过 256 KiB（${bundleBytes} 字节）`);
 for (const [file, bytes] of artifacts) {
   const path = join(out, file);
   mkdirSync(dirname(path), { recursive: true });

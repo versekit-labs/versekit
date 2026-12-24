@@ -1316,6 +1316,17 @@ export const findCommand = (name) => COMMANDS.find((c) => c.name === name) ?? nu
 // This projection includes commands that act on a project on the maker's computer.
 export const MAKER_COMMANDS = [
   ...COMMANDS.filter(({ roles }) => roles?.includes("maker")),
+  ...[
+    ["preview", "在本机预览并保留反馈草稿", { id: "string?" }, " [草稿号]（没有草稿号时从 stdin 读取 JSON）"],
+    ["send", "发送已确认的反馈草稿或用原请求号继续", { id: "string" }, " <草稿号>"],
+    ["cancel", "删除本机反馈草稿", { id: "string" }, " <草稿号>"],
+    ["list", "列出自己的反馈", { limit: "number?", offset: "number?" }, " [--limit N] [--offset N]"],
+    ["show", "查看自己的反馈和待补充问题", { id: "string" }, " <反馈号>"],
+  ].map(([action, summary, args, suffix]) => ({
+    name: `user-feedback.${action}`, roles: ["maker"], summary, args,
+    permission: "local", remote: false, localOnly: true, http: null,
+    cli: { usage: `hifabu user-feedback ${action}${suffix}` }, card: null, audit: "never",
+  })),
   {
     name: "scan",
     roles: ["maker"],

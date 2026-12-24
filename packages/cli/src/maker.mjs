@@ -20,10 +20,11 @@ import { createMakerInbox, directRetryDelay, publisherUnreachable } from "./make
 import { scanProject } from "./maker-scan.mjs";
 import { checkPluginUpdate } from "./maker-update.mjs";
 import { makerFeedback, statsCacheDir } from "./maker-stats.mjs";
+import { createUserFeedback } from "./maker-feedback.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 
 const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
-  ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments"].map((name) => [`--${name}`, name])]);
+  ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments", "limit", "offset"].map((name) => [`--${name}`, name])]);
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
 const updateCheckCommands = new Set(["cloud.status", "work.push", "delivery.list", "delivery.show"]);
 const queueFilename = /^dl_[0-9a-f]{12,32}\.json$/;
@@ -789,7 +790,7 @@ function usage() {
 function commandArgs(command, target, flags) {
   const args = {};
   if (command.name === "work.push" && target) args.manifest = resolve(target);
-  if (["delivery.show", "delivery.retarget"].includes(command.name) && target) args.id = target;
+  if (target && Object.hasOwn(command.args, "id")) args.id = target;
   if (command.name === "project.prepare" && target) args.recipe = target;
   if (command.name === "scan" && target) args.root = resolve(target);
   if (target && !Object.keys(args).length) throw new Error(command.cli.usage);
@@ -803,7 +804,9 @@ function commandArgs(command, target, flags) {
 }
 
 function printHuman(name, data) {
-  if (name.startsWith("cloud.")) {
+  if (name.startsWith("user-feedback.")) {
+    out(data);
+  } else if (name.startsWith("cloud.")) {
     if (data.loggedIn) {
       console.log(`${data.email} · ${data.role === "maker" ? "制作机" : "发布机"} · ${data.relayEnabled ? "传片可用" : DIRECT_TRANSFER_SETUP}`);
       const storage = { keychain: "macOS 钥匙串", "secret-service": "Secret Service" };
@@ -923,7 +926,8 @@ try {
       const singleWord = command?.name === area;
       if (!command || pos.length > (singleWord ? 2 : 3)) throw new Error("未知制作机命令，运行 hifabu --help 查看。");
       const args = commandArgs(command, singleWord ? action : target, flags);
-      if (command.name !== "scan" && !(command.name === "cloud.logout" && process.env.HIFABU_DEVICE_TOKEN !== undefined)) {
+      const userFeedback = command.name.startsWith("user-feedback.");
+      if (command.name !== "scan" && !userFeedback && !(command.name === "cloud.logout" && process.env.HIFABU_DEVICE_TOKEN !== undefined)) {
         await kickUploader();
       }
       if (["work.push", "delivery.list", "delivery.show", "delivery.retarget", "group.list", "status"].includes(command.name)) {
@@ -931,6 +935,7 @@ try {
       }
       const handlers = {
         ...cloud,
+        ...(userFeedback && createUserFeedback({ dataDir, cloud, readJson, saveJson, acquireLock, pluginClientName, log })),
         ...createDeliveryHandlers({
           makerConnection, state, uploadQueue, directDelivery, copyAdvisories: copyLinkAdvisories,
           defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
@@ -1019,6 +1024,7 @@ try {
   }
 } catch (error) {
   const { code = "error", hint } = error;
+  if (pos[0] === "user-feedback") console.error(`[user-feedback] ${code}`);
   const message = code === "unauthorized" ? "请重新登录 Hifabu，已排队的投递会接着传。"
     : relayInterrupted(code) || code === "cloud_token_expired" ? "暂时连不上 Hifabu。" : error.message;
   if (human) console.error(`出错：${message}${hint ? "\n下一步：" + hint : ""}`);

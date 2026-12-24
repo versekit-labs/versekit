@@ -29,6 +29,7 @@ const packageFiles = [
   "skills/handoff/references/project-setup.md",
   "skills/handoff/references/setup.md",
   "skills/handoff/references/status.md",
+  "skills/user-feedback/SKILL.md",
 ];
 const publicUrl = "https://hifabu.com/plugin/";
 const destination = "/var/www/hifabu/plugin";

@@ -87,7 +87,7 @@ test("ACC-userfb-store-01 分库、私有截图、幂等、保留旧数据", (t)
     assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ?").get(user).n, 1);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((r) => r.name),
       ["feedback", "feedback_cleanup", "feedback_daily_usage", "feedback_event", "feedback_image", "feedback_image_reservation", "feedback_image_slot",
-    "feedback_message", "feedback_reply_images", "feedback_usage"]);
+      "feedback_message", "feedback_number", "feedback_reply_images", "feedback_usage"]);
   });
 });
 
@@ -182,7 +182,7 @@ test("ACC-userfb-store-01 旧库只补当天全站次数，重复打开不会再
   fixture.store.submit(user, text("previous-day"));
   fixture.now = start;
   const { id } = fixture.store.submit(user, text("existing"));
-  fixture.db((db) => db.exec("DROP TABLE feedback_daily_usage; PRAGMA user_version = 1;"));
+  fixture.db((db) => db.exec("DROP TABLE feedback_daily_usage; DROP TABLE feedback_number; PRAGMA user_version = 1;"));
   fixture.restart();
   fixture.restart();
   assert.deepEqual(fixture.store.submit(user, text("existing")), { id });
@@ -192,6 +192,59 @@ test("ACC-userfb-store-01 旧库只补当天全站次数，重复打开不会再
     const daily = db.prepare("SELECT utc_day_start, submissions FROM feedback_daily_usage").all();
     assert.deepEqual(daily.map((row) => ({ ...row })), [{ utc_day_start: Date.UTC(2027, 11, 31), submissions: 2 }]);
   });
+});
+
+test("ACC-userfb-submit-03 旧反馈迁移短号，保留请求、补充、截图、事件及清理任务", (t) => {
+  const fixture = setup(t);
+  const { store } = fixture;
+  const request = { ...text("legacy-request"), expectedImages: 1 };
+  const { id } = store.submit(user, request);
+  const question = store.ask(id, { revision: 1, body: "演示问题" }, "owner");
+  store.reply(user, id, {
+    revision: question.revision, round: question.round, clientId: "legacy-reply", body: "演示补充",
+    policyVersion: request.policyVersion, expectedImages: 1,
+  });
+  const upload = { requestId: request.clientId, policyVersion: request.policyVersion, position: 1 };
+  const bytes = image("legacy-image").bytes;
+  const lease = store.reserveImage(user, id, upload, bytes.length, burst);
+  store.finishImage(user, id, upload, lease.ticket, "image/png", bytes, bytes);
+  const oldDetail = store.show(null, id);
+  fixture.now = start + 1;
+  const erased = store.submit(user, text("awaiting-cleanup")).id;
+  const uuid = "00000000-1111-4222-8333-444444444444";
+  const erasedUuid = "00000000-1111-4222-8333-555555555555";
+  fixture.db((db) => {
+    db.prepare("UPDATE feedback SET erased_at = ?, body = NULL WHERE id = ?").run(start, erased);
+    db.prepare("INSERT INTO feedback_cleanup VALUES (?, ?)").run(erased, start);
+    db.exec("BEGIN; PRAGMA defer_foreign_keys = ON;");
+    for (const [shortId, oldId] of [[id, uuid], [erased, erasedUuid]]) {
+      db.prepare("UPDATE feedback SET id = ? WHERE id = ?").run(oldId, shortId);
+      for (const table of ["feedback_message", "feedback_image", "feedback_event", "feedback_usage", "feedback_cleanup",
+        "feedback_reply_images", "feedback_image_slot", "feedback_image_reservation"]) {
+        db.prepare(`UPDATE ${table} SET feedback_id = ? WHERE feedback_id = ?`).run(oldId, shortId);
+      }
+    }
+    db.exec("DROP TABLE feedback_number; PRAGMA user_version = 2; COMMIT;");
+  });
+  fixture.restart();
+  assert.equal(id, "F-1");
+  assert.deepEqual(fixture.store.show(null, id), oldDetail);
+  assert.deepEqual(fixture.store.readImage(user, id, "slot-0-1").bytes, bytes);
+  assert.equal(fixture.store.submit(user, request).id, id);
+  assert.equal(fixture.store.show(user, uuid), null);
+  assert.equal(fixture.store.show(other, id), null);
+  fixture.db((db) => {
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    assert.equal(db.prepare("SELECT feedback_id FROM feedback_cleanup").get().feedback_id, "F-2");
+  });
+
+  fixture.store.deleteUser(user);
+  fixture.restart();
+  fixture.db((db) => db.exec(`CREATE TRIGGER demo_failed_submission BEFORE INSERT ON feedback_event
+    BEGIN SELECT RAISE(ABORT, 'demo rollback'); END;`));
+  assert.throws(() => fixture.store.submit(other, text("new")), /demo rollback/);
+  fixture.db((db) => db.exec("DROP TRIGGER demo_failed_submission;"));
+  assert.deepEqual(fixture.store.submit(other, text("new")), { id: "F-3" });
 });
 
 test("ACC-userfb-store-01 截图累计张数、单张字节和两级容量各自限额", (t) => {
@@ -246,6 +299,7 @@ test("ACC-userfb-store-01 独立连接并发提交，账号和全站额度不会
   assert.equal(new Set(same.flat()).size, 3);
   const site = await Promise.all([send(other, "a"), send("demo-third", "b")]);
   assert.equal(new Set(site.flat()).size, 2);
+  assert.deepEqual([...new Set([...same.flat(), ...site.flat()])].sort(), ["F-1", "F-2", "F-3", "F-4", "F-5"]);
   fixture.db((db) => {
     assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage").get().n, 5);
     assert.equal(db.prepare("SELECT submissions FROM feedback_daily_usage").get().submissions, 5);

@@ -507,6 +507,27 @@ export function createCloudHandlers({
     };
   }
 
+  function feedbackAccess() {
+    const saved = environmentToken === undefined ? currentCredential() :
+      secretPattern.test(environmentToken) && {
+        role: "maker", refreshToken: environmentToken, origin: publicOrigin(readEnv("HIFABU_ORIGIN") ?? defaultOrigin),
+      };
+    if (saved?.role !== "maker") return null;
+    const { origin, refreshToken, email } = saved;
+    if (origin !== defaultOrigin && !isLoopback(new URL(origin))) {
+      throw error("feedback_destination_invalid", "反馈只能发送给 Hifabu。请重新登录后再发送。");
+    }
+    const account = saved.accountId ?? (saved.machineToken && machineAccountId(saved.machineToken));
+    return {
+      origin, email,
+      identity: createHash("sha256").update(`${origin}\n${account ?? refreshToken}`).digest("hex"),
+      authorize() {
+        checkOffline(origin);
+        return { Authorization: `Bearer ${refreshToken}` };
+      },
+    };
+  }
+
   function schedulePoll(attempt) {
     pollTimer = setTimeout(() => void poll(attempt), Math.max(0, Math.min(pollIntervalMs, attempt.expiresAt - Date.now()))).unref();
   }
@@ -617,7 +638,7 @@ export function createCloudHandlers({
 
   return {
     relayConnection,
-    ...(makerStore && { statsAccess }),
+    ...(makerStore && { statsAccess, feedbackAccess }),
     ...(publisherInbox && { publisherIdentity, refreshPublisherInbox: refresh, publisherStatsAccess }),
     ...(makerStore && { prepareEnvironmentCredential }),
     async "cloud.login"(args) {
