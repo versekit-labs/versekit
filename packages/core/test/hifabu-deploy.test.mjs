@@ -35,7 +35,7 @@ function newSigner() {
   return { pem, signer: createMachineSigner(pem) };
 }
 
-test("ACC-deploy-cloud-01 nginx 仅增加账号服务路径，重复渲染结果一致", () => {
+test("ACC-deploy-cloud-01 / ACC-win-09 nginx 管理账号路由和 PowerShell 下载，重复渲染结果一致", () => {
   const snippet = read("nginx-account.conf.snippet");
   const staticSite = "server {\n    listen 127.0.0.1:8081;\n    root /var/www/hifabu;\n    location / { try_files $uri $uri/ =404; }\n}\n";
   const rendered = renderNginx(staticSite, snippet);
@@ -61,6 +61,7 @@ test("ACC-deploy-cloud-01 nginx 仅增加账号服务路径，重复渲染结果
   }
   assert.match(snippet, /location = \/api\/samples\/push \{[^}]*client_max_body_size 2m;[^}]*proxy_pass http:\/\/127\.0\.0\.1:8791;/);
   assert.match(snippet, /proxy_pass http:\/\/127\.0\.0\.1:8791;/);
+  assert.match(rendered, /location ~ \\\.ps1\$ \{\s*types \{ \}\s*default_type "text\/plain; charset=utf-8";\s*try_files \$uri =404;/);
 });
 
 test("ACC-deploy-cloud-01 systemd 与环境模板覆盖现有服务配置", () => {
@@ -89,7 +90,7 @@ test("ACC-deploy-cloud-02 dry-run 可从空目录运行，只执行本地预览�
   assert.deepEqual(readdirSync(dir).sort(), ["cat", "dirname"]);
   for (const item of ["/etc/hifabu-cloud/cloud.env", "machine-signing-key.pem", "read -rs", "openssl genpkey",
     "/etc/nginx/conf.d/hifabu.conf", "nginx -t", "systemctl reload nginx", "systemctl restart hifabu-cloud.service",
-    "https://assurelane.ai/", publicOrigin + "/login/google/callback", asset("cloud.env.example")]) {
+    "https://assurelane.ai/", publicOrigin + "/download/install.ps1", publicOrigin + "/login/google/callback", asset("cloud.env.example")]) {
     assert.ok(result.stdout.includes(item), item);
   }
 });
@@ -107,15 +108,29 @@ test("ACC-deploy-cloud-02 部署后自检使用本地账号服务，收到 Googl
   t.after(() => new Promise((resolve) => cloud.close(resolve)));
   const local = `http://127.0.0.1:${cloud.address().port}`;
   const seen = [];
+  const latestPath = publicOrigin + "/download/latest.json";
+  const installers = [publicOrigin + "/download/install.ps1", publicOrigin + "/download/0.3.0/install.ps1"];
   const request = (url, options) => {
     assert.equal(options.redirect, "manual");
     seen.push(url);
     if (url === "https://assurelane.ai/" || url === publicOrigin + "/") return Promise.resolve(new Response("home"));
+    if (url === latestPath) return Promise.resolve(Response.json({ version: "0.3.0" }));
+    if (installers.includes(url)) {
+      assert.equal(options.method, "HEAD");
+      return Promise.resolve(new Response(null, { headers: { "Content-Type": "text/plain; charset=utf-8" } }));
+    }
     return fetch(local + new URL(url).pathname, options);
   };
   await verifyDeployment(signer.publicPem, request);
-  assert.deepEqual(seen, ["https://assurelane.ai/", publicOrigin + "/", publicOrigin + "/.well-known/hifabu-machine-key.pem",
-    publicOrigin + "/login", publicOrigin + "/login/google"]);
+  assert.deepEqual(seen, ["https://assurelane.ai/", publicOrigin + "/", installers[0], latestPath, installers[1],
+    publicOrigin + "/.well-known/hifabu-machine-key.pem", publicOrigin + "/login", publicOrigin + "/login/google"]);
+  for (const path of installers) {
+    for (const headers of [{}, { "Content-Type": "application/octet-stream" }, { "Content-Type": "text/plain; charset=gbk" }]) {
+      const wrongType = (url, options) => url === path ?
+        Promise.resolve(new Response(null, { headers })) : request(url, options);
+      await assert.rejects(verifyDeployment(signer.publicPem, wrongType), /Content-Type.*text\/plain; charset=utf-8/);
+    }
+  }
   await assert.rejects(verifyDeployment(newSigner().signer.publicPem, request), /公钥/);
   const wrongCallback = (url, options) => url.endsWith("/login/google") ?
     Promise.resolve(new Response(null, { status: 303, headers: { Location: "https://accounts.google.com/?redirect_uri=https://example.test/" } })) :

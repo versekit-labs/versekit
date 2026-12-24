@@ -32,6 +32,7 @@ Hifabu 部署预览
   cmp 检查站点配置；如有改动，mktemp + cp -p 备份为 ${NGINX}.pre-hifabu.*，用 cat 写候选文件并 mv；nginx -t；systemctl reload nginx
   自检：${NODE} ${SOURCE}/verify.mjs ${KEY}
     GET https://assurelane.ai/ 和 https://hifabu.com/ → 200
+    HEAD https://hifabu.com/download/install.ps1 与 latest.json 指向的版本安装脚本 → 200，Content-Type: text/plain; charset=utf-8
     GET https://hifabu.com${KEY_URL} → 与私钥对应的公钥
     GET https://hifabu.com/login → 200；POST https://hifabu.com/login/google → 303
     Location 指向 https://accounts.google.com，redirect_uri=https://hifabu.com/login/google/callback
