@@ -300,6 +300,9 @@ test("ACC-shipinhao-06 二维码过期 → 换一个：新码和旧码不一样"
   page.expireQr();
   const st = await qrLoginStatus({ accountId: "acc_qr2" });
   assert.equal(st.state, "expired");
+  page.loginPhase = "waiting";
+  page.rebuild();
+  assert.equal((await qrLoginStatus({ accountId: "acc_qr2" })).state, "expired", "不会重新显示旧码");
   page.refreshQr();
   const next = await qrLoginStatus({ accountId: "acc_qr2" });
   assert.equal(next.state, "waiting");

@@ -23,7 +23,7 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
   let frameSite;
   const qr = fixture("offline-qr");
   const nextQr = fixture("offline-qr-new");
-  const server = createServer(async (req, res) => {
+  const serveFixture = async (req, res) => {
     const url = new URL(req.url, mainSite);
     if (url.pathname === "/qrcode.png") {
       if (url.searchParams.has("slow")) {
@@ -54,12 +54,16 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
       body.textContent = ${JSON.stringify(url.searchParams.has("shadow") ? "视频号ID：离线演示" : "")};
       root.append(body);
     </script><p ${url.searchParams.has("hidden") ? 'style="opacity:0"' : ""}>${url.searchParams.has("shadow") ? "" : "视频号ID：离线演示"}</p>`);
-  });
+  };
+  const server = createServer(serveFixture);
+  const sameSiteFrame = createServer(serveFixture);
   t.after(async () => {
     await cancelQrLogin({ accountId });
     await browser.closeAccount(accountId);
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
+    for (const fixtureServer of [server, sameSiteFrame]) {
+      fixtureServer.closeAllConnections();
+      await new Promise((resolve) => fixtureServer.close(resolve));
+    }
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   server.listen(0, "127.0.0.1");
@@ -111,4 +115,12 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
   assert.equal((await qrLoginStatus({ accountId, windowTab })).state, "ok");
   await windowTab.goto(mainSite + "/platform?hidden");
   assert.equal((await qrLoginStatus({ accountId, windowTab })).state, "pending");
+
+  // 微信的两个子域也可能共用一个进程。不同端口保持跨源，同时覆盖驱动的进程内分支。
+  sameSiteFrame.listen(0, "127.0.0.1");
+  await once(sameSiteFrame, "listening");
+  frameSite = `http://127.0.0.1:${sameSiteFrame.address().port}`;
+  await windowTab.goto(mainSite + "/login.html");
+  assert.ok(await windowTab.eval("document.querySelector('iframe').contentDocument === null"));
+  assert.equal(await windowTab.evalFrame("iframe", "document.querySelector('#status').id"), "status");
 });

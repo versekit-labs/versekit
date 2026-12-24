@@ -705,7 +705,8 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
           windowTab: session?.windowTab,
           onFailure: reportLoginFailure(account),
         });
-        if ((result?.state === "idle" || result?.state === "failed") && loginSessions.get(accountId) === session) loginSessions.delete(accountId);
+        if ((result?.state === "idle" || (session?.windowTab && result?.state === "failed")) &&
+            loginSessions.get(accountId) === session) loginSessions.delete(accountId);
         if (result?.state === "ok" && result.credentialRef && result.credentialRef !== account.credential_ref) {
           open().prepare("UPDATE account SET credential_ref=? WHERE id=?").run(result.credentialRef, accountId);
         }

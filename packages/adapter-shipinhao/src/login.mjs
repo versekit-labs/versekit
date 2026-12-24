@@ -208,6 +208,7 @@ export async function qrLoginStatus({ accountId, windowTab, onFailure }) {
   }
   const session = sessions.get(accountId);
   const idle = { mode: "qr", state: "idle", note: "这次扫码会话已结束。点「重新登录」重新开始。" };
+  const expired = { mode: "qr", state: "expired", qr: null, note: "二维码过期了，换一个" };
   if (!session || session.closing) return idle;
   if (!session.qr) return { mode: "qr", state: "pending", note: "正在取二维码…" };
   if (Date.now() - session.startedAt > QR_SESSION_MS) {
@@ -220,7 +221,7 @@ export async function qrLoginStatus({ accountId, windowTab, onFailure }) {
   } catch (err) {
     if (sessions.get(accountId) !== session) return idle;
     // Frame 换码或主页面跳转时，执行上下文会暂时消失；交给下一次轮询重读。
-    if (!session.tab.closed) return { mode: "qr", state: "waiting", qr: session.qr, note: "正在确认二维码状态…" };
+    if (!session.tab.closed) return session.expired ? expired : { mode: "qr", state: "waiting", qr: session.qr, note: "正在确认二维码状态…" };
     await endSession(accountId, session);
     const note = `扫码页面已断开（${err.message}）。点「重新登录」重新开始。`;
     onFailure?.({ error_code: "session_lost", note });
@@ -233,10 +234,15 @@ export async function qrLoginStatus({ accountId, windowTab, onFailure }) {
   }
   if (result.state === "expired") {
     // 留住页面，平台自行加载新码时，下一轮状态能读到。
-    return { mode: "qr", state: "expired", qr: null, note: "二维码过期了，换一个" };
+    session.expired = true;
+    return expired;
   }
   if (result.state === "scanned") return { mode: "qr", state: "scanned", note: "已扫码，请在手机上确认登录" };
   const refreshed = result.qr && result.qr !== session.qr;
-  if (refreshed) session.qr = result.qr;
+  if (refreshed) {
+    session.qr = result.qr;
+    session.expired = false;
+  }
+  if (session.expired) return expired;
   return { mode: "qr", state: "waiting", qr: session.qr, ...(refreshed ? { refreshed: true } : {}), note: "等待用微信扫码…" };
 }
