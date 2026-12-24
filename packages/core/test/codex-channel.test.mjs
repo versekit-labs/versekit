@@ -251,6 +251,55 @@ test('route-09(d)：验收 DeepSeek → Neon → Codex，跳过实际交活模�
   assert.equal(calls(dir, 'agy.calls'), '');
 });
 
+test('route-10：限期内独立通道都不可用时，才让 Codex 验收 Codex 的单', { skip: posixOnly }, () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const review = (args = ['--previous-agent', 'codex'], env) => channel(dir, ['--role', 'acceptance', ...args], env);
+  const allow = (content) => writeFileSync(join(dir, 'state', 'codex-self-accept'), content);
+  const now = Math.floor(Date.now() / 1000);
+  const open = `${now + 3600}\t2026-12-28 01:20:38\n`;
+
+  // 有独立通道时，例外不起作用。
+  allow(open);
+  assert.match(review().stdout, /^antigravity\|/);
+  assert.match(review(undefined, { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|/);
+
+  cooldown(dir, 'neon');
+  assert.match(review().stdout, /^codex\|gpt-6\.2-sol\|.*实现方使用 Codex.*限期由另一个 Codex 会话验收，到 2026-12-28 01:20:38 为止/);
+  assert.match(review(['--labels', 'model:codex']).stdout, /^codex\|.*限期由另一个 Codex 会话验收/);
+  assert.match(review(undefined, { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|/);
+
+  // 只放行 Codex：Neon 实现的单照常由 Codex 验收，不带例外说明。
+  assert.doesNotMatch(review(['--previous-agent', 'antigravity']).stdout, /限期/);
+  // 本轮停用或正在改派离开 Codex 时不绕回 Codex。
+  assert.equal(review(['--previous-agent', 'codex', '--avoid-agents', 'codex']).status, 1);
+  assert.equal(review(['--previous-agent', 'codex', '--replacing-agent', 'codex']).status, 1);
+
+  // 到期、内容无法识别、文件为空：恢复原规则。
+  for (const content of [`${now - 5}\t已到期\n`, 'forever\n', '']) {
+    allow(content);
+    const closed = review();
+    assert.equal(closed.status, 1, content);
+    assert.match(closed.stderr, /实现方使用 Codex/);
+  }
+
+  allow(open);
+  cooldown(dir, 'codex');
+  const exhausted = review();
+  assert.equal(exhausted.status, 1);
+  assert.match(exhausted.stderr, /Codex 额度用完/);
+
+  // Codex 未登录：期限内也不放行。
+  const loggedOut = sandbox({ codex: 'loggedout' });
+  withAgy(loggedOut);
+  cooldown(loggedOut, 'neon');
+  writeFileSync(join(loggedOut, 'state', 'codex-self-accept'), open);
+  const blocked = channel(loggedOut, ['--role', 'acceptance', '--previous-agent', 'codex']);
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, '');
+  assert.match(blocked.stderr, /实现方使用 Codex.*Codex 未登录/);
+});
+
 test('route-09(c)：在跑的验收改派也排除实际交活模型', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);

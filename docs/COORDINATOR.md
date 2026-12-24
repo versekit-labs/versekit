@@ -160,6 +160,7 @@ orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这�
 
 - 派工只用 Codex、Neon（agy）和 DeepSeek（opencode）。验收依次尝试火山 DeepSeek `deepseek-v4.1-flash`、千问 DeepSeek `deepseek-v4.1-flash-1017`、Neon、Codex，跳过最近一次实际交活的模型。
 - 验收改派仍排除交活模型。Codex 或 Neon 额度耗尽时先试对侧，再试 DeepSeek，DeepSeek 额度耗尽时依次试 Neon 和 Codex。改派沿用原任务书和 head。没有可用的独立验收模型时保留 `s:review` 并提示协调器。
+- 所有者同意时可以限期让 Codex 验收 Codex 的单：在 `~/.orca/versekit-state/codex-self-accept` 写「到期 epoch 秒<TAB>到期时间文本」。只在独立通道都不可用时生效，验收另开 Codex 会话，日志写明期限。到期自动恢复原规则，没有所有者同意不写这个文件。
 
 ## 7. 汇报格式
 
