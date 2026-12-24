@@ -9,7 +9,8 @@ import { lastBackupAt } from "./backup.mjs";
 import { lockCloudData } from "./backup-lock.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
-import { createFeedbackApi } from "./feedback-api.mjs";
+import { createFeedbackApi, feedbackPolicyVersion as currentFeedbackPolicyVersion } from "./feedback-api.mjs";
+import { accountFeedbackPath, adminFeedbackPath, feedbackPage, feedbackPageCsp } from "./feedback-page.mjs";
 import { openFeedbackStore } from "./feedback-store.mjs";
 import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
 import { linkPage, loginPage, loginStyleHash } from "./login-page.mjs";
@@ -593,6 +594,18 @@ export function createCloudServer({
       if (req.method === "GET" && url.pathname === machineKeyPath && signer) {
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
         return res.end(signer.publicPem);
+      }
+      if (req.method === "GET" && [adminFeedbackPath, accountFeedbackPath].includes(url.pathname)) {
+        const session = sessionFor(req);
+        const admin = url.pathname === adminFeedbackPath;
+        if (admin && !isOwner(session)) return accountFailure(req, res, 403, "owner_required", session, "/account");
+        if (!session) return redirect(res, "/login");
+        if (isDeleting(session.id) || deletions.has(session.id)) {
+          return accountFailure(req, res, 409, "account_delete_in_progress", session, "/account");
+        }
+        res.setHeader("Content-Security-Policy", feedbackPageCsp);
+        const policyVersion = feedbackPolicyVersion === currentFeedbackPolicyVersion ? feedbackPolicyVersion : null;
+        return html(res, 200, feedbackPage({ admin, session, policyVersion }));
       }
       if (req.method === "GET" && url.pathname === "/account") {
         const session = sessionFor(req);

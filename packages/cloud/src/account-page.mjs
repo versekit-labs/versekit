@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { backupWarningMs } from "./backup.mjs";
+import { accountFeedbackPath, adminFeedbackPath } from "./feedback-page.mjs";
 import { escapeHtml, page, roleLabel } from "./login-page.mjs";
 import { cloudRoute } from "./transport.mjs";
 
@@ -197,7 +198,8 @@ function relayPanel({ enabled, capacityBytes, usedBytes }) {
 export function accountPage({ session, owner, grant, machines, downloadPlatform, downloadUrl, now }) {
   const download = downloadPanel(downloadPlatform, downloadUrl);
   return render("我的 Hifabu", `<h1>我的 Hifabu</h1>
-    ${session ? `<div class="two">${download}${pluginPanel()}</div>
+    ${session ? `<div><a class="link-secondary" href="${accountFeedbackPath}">我的反馈</a></div>
+      <div class="two">${download}${pluginPanel()}</div>
       ${machinesPanel(machines, now)}${relayPanel(grant)}` : download}`, { session, owner, script: accountScript });
 }
 
@@ -227,6 +229,7 @@ export function adminPage({ session, users, freeBytes, relayConfigured, pending,
   const backupOverdue = backupAt == null || now - backupAt > backupWarningMs;
   const sampleQuotaTime = lastSampleQuotaRejection == null ? null : new Date(lastSampleQuotaRejection).toISOString();
   return render("管理", `<h1>管理</h1><p class="sub">这里是所有用户的 Hifabu 账号，只有你能看到。</p>
+    <div><a class="link-secondary" href="${adminFeedbackPath}">反馈</a></div>
     <p class="actions"><span class="pill${backupOverdue ? " warn" : ""}">上次备份
       ${backupTime ? `<time datetime="${backupTime}">${backupTime.slice(0, 16).replace("T", " ")} UTC</time>` : "暂无成功备份"}
       ${backupTime && backupOverdue ? " · 已超过 36 小时" : ""}</span></p>
