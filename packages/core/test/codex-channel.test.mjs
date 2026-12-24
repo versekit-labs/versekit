@@ -235,6 +235,9 @@ test('route-11：换不了模型时由上一轮的通道返工，它也不可用
   assert.match(rework('codex').stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*DeepSeek 不可用（.*volc 不可用：HTTP 429.*qwen 不可用：HTTP 403）.*改派 Codex\n$/);
   assert.match(rework('codex', ['--labels', 'model:deepseek']).stdout, /^codex\|.*Neon 额度用完.*DeepSeek 不选（model:deepseek .*只用 Codex 或 Neon）.*改派 Codex\n$/);
   assert.match(rework('codex', [], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|/);
+  // 没有交活记录时按 label 推断上一轮的通道，同样兜底。
+  assert.match(rework('', ['--labels', 'model:codex']).stdout, /^codex\|.*Neon 额度用完.*DeepSeek 不可用.*改派 Codex\n$/);
+  assert.match(rework('').stdout, /^codex\|/);
   const avoided = rework('codex', ['--avoid-agents', 'codex']);
   assert.equal(avoided.status, 1);
   assert.equal(avoided.stdout, '');
@@ -244,6 +247,7 @@ test('route-11：换不了模型时由上一轮的通道返工，它也不可用
   assert.match(none.stderr, /没有可用的非 Claude 通道.*Codex 额度用完/);
   cooldown(dir, 'neon', -5);
   assert.match(rework('antigravity').stdout, /^antigravity\|.*Codex 额度用完.*DeepSeek 不可用（.*HTTP 403）.*改派 Neon\n$/);
+  assert.match(rework('', ['--labels', 'model:neon']).stdout, /^antigravity\|.*改派 Neon\n$/);
 
   // 上一轮的通道未登录（Codex）或命令缺失（Neon）时也不选它。
   const loggedOut = sandbox({ codex: 'loggedout' });

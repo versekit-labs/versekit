@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { browserDownloadPlatform } from "../../packages/cloud/src/account-page.mjs";
 
 const DEFAULT_PUBLIC_URL = "https://hifabu.com/download/";
 const TEMPLATE_PATH = new URL("./template.html", import.meta.url);
@@ -165,6 +166,7 @@ export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAUL
   const larkSource = describeSource(larkFile);
 
   const tokens = {
+    BROWSER_DOWNLOAD_PLATFORM: browserDownloadPlatform,
     VERSION: escapeHtml(version),
     RELEASED_AT: escapeHtml(manifest.releasedAt),
     WITHDRAWAL_NOTICE: withdrawnVersion ? `
