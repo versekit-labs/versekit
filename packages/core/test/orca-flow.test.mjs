@@ -129,6 +129,8 @@ test("验收任务书：在共用 worktree 里切到 PR head、验完恢复干�
   assert.match(s, /round: 2/);
   assert.match(s, /bin\/ghx pr view 4 --comments.*最近一条判定 YAML/);
   assert.match(s, /不另发 escalation \/ merge_ready/);
+  assert.match(s, /有一个例外：第 4 步那一条判定评论必须发到 PR #4，不用再问协调器/, "ACC-harness-accept-01");
+  assert.match(s, /不发别的评论、不改 PR 和 issue/);
 });
 
 test("项目名：FLOW_PROJECT 优先，否则取 origin 仓库名（https / ssh / 带不带 .git），都没有用目录名", () => {
