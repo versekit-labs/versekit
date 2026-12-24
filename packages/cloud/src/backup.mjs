@@ -198,7 +198,7 @@ function copyPair(dataDir, stage, rawDir) {
     const source = join(dataDir, name);
     const target = join(stage, name);
     if (name === "control.db" && rawDir) {
-      // The live control database contains samples. Keep the raw intermediate within
+      // A control database from before the migration can still contain samples. Keep the raw intermediate within
       // the primary data directory, and compact only the sample-free result to backup.
       const raw = join(rawDir, "raw-control.db");
       try {

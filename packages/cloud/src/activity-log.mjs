@@ -37,6 +37,7 @@ const entries = Object.freeze({
   account_delete_in_progress: ["account.delete.busy", "这个账号正在删除，请稍后重试。"],
   account_relay_busy: ["account.delete.failed", "这个账号正在传片，请稍后重试删除。"],
   account_relay_unavailable: ["account.relay_cleanup.pending", "传片服务未确认删除，已列入旧传片服务器待清理名单。"],
+  account_sample_cleanup_failed: ["account.delete.failed", "暂时无法清理这个账号的样本，请在样本库恢复后重试删除。"],
   account_deletions_unavailable: ["account.deletions.failed", "无法读取或保存账号删除记录，请检查账号服务数据目录后重试。"],
   relay_cleanup_not_found: ["account.relay_cleanup.failed", "找不到这个账号的删除记录。"],
   relay_cleanup_marked: ["account.relay_cleanup.marked", "已标记旧传片服务器上的账号清理完成。"],

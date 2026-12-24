@@ -110,13 +110,15 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
     function counts() {
       const control = new DatabaseSync(controlPath, { readOnly: true });
       const stats = new DatabaseSync(join(dataDir, "stats.db"), { readOnly: true });
+      const samples = new DatabaseSync(join(dataDir, "samples.db"), { readOnly: true });
       try {
         const count = (db, table, column, id) => db.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${column} = ?`).get(id).n;
         const info = {
           user: count(control, "user", "id", accountId),
           device_inbox: count(control, "device_inbox", "device_id", deviceId),
+          sample: count(samples, "sample", "user_id", accountId),
         };
-        for (const table of ["identity", "session", "device", "relay_grant", "sample"]) {
+        for (const table of ["identity", "session", "device", "relay_grant"]) {
           info[table] = count(control, table, "user_id", accountId);
         }
         for (const { name } of stats.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'stat_%'").all()) {
@@ -126,6 +128,7 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
       } finally {
         control.close();
         stats.close();
+        samples.close();
       }
     }
     if (mode === "absent") {

@@ -6,7 +6,11 @@ const failures = {
   samples_too_large: [413, "样本请求超过 2 MiB。"],
   samples_id_conflict: [409, "同一账号的样本 id 已用于不同的内容。"],
   samples_not_found: [404, "找不到这份样本，可能已过期。"],
-  samples_cleanup_failed: [500, "过期样本清理失败，请检查账号服务数据目录。"],
+  samples_daily_quota: [429, "今天的样本已经够了，明天再发"],
+  samples_account_quota: [507, "样本存满了，旧的满 30 天会自动清掉，到时再发"],
+  samples_total_quota: [503, "服务器暂时收不了样本，过几天再试"],
+  samples_unavailable: [503, "暂时无法访问样本，请稍后再试。"],
+  samples_cleanup_failed: [500, "过期样本清理失败，请检查样本库。"],
 };
 
 export class SamplesError extends Error {

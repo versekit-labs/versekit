@@ -131,6 +131,7 @@ export function createCloudServer({
   ownerEmail: configuredOwnerEmail,
   downloadUrl: configuredDownloadUrl,
   clock = Date.now,
+  sampleQuotas,
 }) {
   const origin = publicOrigin(configuredOrigin);
   if (typeof dataDir !== "string" || !dataDir.trim()) throw new Error("请配置 Hifabu 独立数据目录。");
@@ -144,21 +145,39 @@ export function createCloudServer({
   let store;
   let stats;
   let samples;
+  let lastSampleQuotaRejection = null;
   let unlock;
+  const controlPath = join(dataDir, "control.db");
+  const samplesPath = join(dataDir, "samples.db");
+
+  function withSamples(run) {
+    try {
+      samples ??= openSamplesStore(samplesPath, {
+        legacyPath: controlPath, clock, quotas: sampleQuotas,
+        onCleanupError: () => recordSampleFailure(new SamplesError("samples_cleanup_failed")),
+      });
+      return run(samples);
+    } catch (error) {
+      if (error instanceof SamplesError) throw error;
+      throw new SamplesError("samples_unavailable");
+    }
+  }
+
   try {
     unlock = lockCloudData(dataDir);
-    const controlPath = join(dataDir, "control.db");
     store = openControlStore(controlPath, { clock });
     stats = openStatsStore(join(dataDir, "stats.db"), { clock, onCleanupError: () => log.record("stats_cleanup_failed") });
-    samples = openSamplesStore(controlPath, {
-      clock, onCleanupError: () => recordSampleFailure(new SamplesError("samples_cleanup_failed")),
-    });
   } catch (error) {
     stats?.close();
     store?.close();
     unlock?.();
     log.close();
     throw error;
+  }
+  try {
+    withSamples(() => {});
+  } catch (error) {
+    recordSampleFailure(error);
   }
   const deletions = openAccountDeletions(dataDir);
   const deleting = new Set();
@@ -206,7 +225,7 @@ export function createCloudServer({
     const sample = parseSample(command, raw);
     // The machine can be revoked or its account deleted while the upload is in flight.
     const { userId } = samplePublisher(req, command);
-    const receipt = samples.save(userId, sample);
+    const receipt = withSamples((samples) => samples.save(userId, sample));
     if (!receipt) throw new SamplesError("samples_id_conflict");
     json(res, 200, receipt);
   }
@@ -377,11 +396,11 @@ export function createCloudServer({
     "admin.samples.list"(req, res, { accountId }) {
       if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
       if (!store.findUser(accountId)) return fail(res, 404, "account_not_found");
-      json(res, 200, { samples: samples.list(accountId) });
+      json(res, 200, { samples: withSamples((samples) => samples.list(accountId)) });
     },
     "admin.samples.get"(req, res, { accountId, id }) {
       if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
-      const sample = samples.get(accountId, id);
+      const sample = withSamples((samples) => samples.get(accountId, id));
       if (!sample) throw new SamplesError("samples_not_found");
       json(res, 200, sample);
     },
@@ -444,7 +463,13 @@ export function createCloudServer({
         }
         if (!relayCleaned && relayUrl) log.record("account_relay_unavailable");
         const links = pairing?.linksFor(accountId) ?? [];
-        // Stats go first: if either database write fails the account can still be deleted on retry.
+        // Remove dependent data before the account so a failed deletion can be retried.
+        try {
+          withSamples((samples) => samples.deleteUser(accountId));
+        } catch (error) {
+          recordSampleFailure(error);
+          return accountFailure(req, res, 503, "account_sample_cleanup_failed", session, "/admin", user);
+        }
         stats.deleteUser(accountId);
         store.deleteUser(accountId, links);
         pairing?.forget(links);
@@ -546,13 +571,15 @@ export function createCloudServer({
           log.record("backup_status_unavailable");
         }
         return html(res, 200, adminPage({
-          session, ...(await userOverview()), relayConfigured: Boolean(relayUrl), pending, backupAt, now: clock(),
+          session, ...(await userOverview()), relayConfigured: Boolean(relayUrl), pending, backupAt,
+          lastSampleQuotaRejection, now: clock(),
         }));
       }
       json(res, 404, { error_code: "not_found", message: "找不到这一页。" });
     } catch (error) {
       if (error instanceof GoogleLoginError) return fail(res, 400, error.code);
       if (error instanceof SamplesError) {
+        if (error.code === "samples_total_quota") lastSampleQuotaRejection = clock();
         recordSampleFailure(error);
         return json(res, error.status, { error_code: error.code, message: error.message });
       }
@@ -573,7 +600,7 @@ export function createCloudServer({
     }
   });
   server.once("close", () => {
-    samples.close();
+    samples?.close();
     stats.close();
     store.close();
     unlock();
