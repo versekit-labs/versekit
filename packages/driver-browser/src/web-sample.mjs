@@ -8,17 +8,23 @@ const HTTP_METHOD = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/;
 const LOGIN_PATH = /\/(?:login|signin)(?:[./?#]|$)/i;
 const RISK_PATH = /\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:[./?#]|$)/i;
 
-function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, loginHosts, loginNotice, inlineLoginNotice }, scroll) {
+function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, loginHosts, loginRoutes, loginNotice, inlineLoginNotice }, scroll) {
   const result = (state) => ({ state, url: location.href });
   if (location.href === "about:blank") return result(null);
+  const knownPage = (url) => url?.protocol === "https:" && !url.port &&
+    (hosts.includes(url.hostname) || loginHosts.includes(url.hostname));
+  if (!knownPage(location)) return result("unexpected");
   const route = location.pathname + location.hash;
   if (new RegExp(riskPath, "i").test(route)) return result("risk");
   if (loginHosts.includes(location.hostname) || new RegExp(loginPath, "i").test(route)) return result("auth");
   const roots = [document, document.querySelector("wujie-app")?.shadowRoot].filter(Boolean);
+  const frames = roots.flatMap((root) => [...root.querySelectorAll("iframe[src]")]);
+  if (frames.some((frame) => /captcha|verifycenter/i.test(frame.src) &&
+      knownPage(URL.parse(frame.src)) && frame.getClientRects().length)) return result("risk");
   const notices = [document.title];
   let inlineLogin = false;
   for (const root of roots) {
-    const challenge = root.querySelector("#captcha-verify-container, #captcha_container, iframe[src*='captcha'], iframe[src*='verifycenter']");
+    const challenge = root.querySelector("#captcha-verify-container, #captcha_container");
     if (challenge?.getClientRects().length) return result("risk");
     const body = root.querySelector("body")?.innerText?.trim();
     if (body && body.length < 500) notices.push(body);
@@ -37,9 +43,17 @@ function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, log
   }
   const matches = (pattern) => notices.some((notice) => new RegExp(pattern, "i").test(notice.trim()));
   if (matches(riskText)) return result("risk");
-  if (inlineLogin || (loginNotice && matches(loginNotice))) return result("auth");
+  const hasLoginFrame = () => loginRoutes.length > 0 && frames.some((frame) => {
+    const url = URL.parse(frame.src);
+    if (!knownPage(url) || url.username || url.password ||
+        !loginRoutes.some(({ host, path }) => url.hostname === host && new RegExp(path).test(url.pathname))) return false;
+    const { width, height } = frame.getBoundingClientRect();
+    return width > 0 && height > 0 && frame.checkVisibility({
+      opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true,
+    });
+  });
+  if (inlineLogin || (loginNotice && matches(loginNotice)) || hasLoginFrame()) return result("login_hint");
   if (matches(codePrompt)) return result("risk");
-  if (location.protocol !== "https:" || location.port || !hosts.includes(location.hostname)) return result("unexpected");
   if (document.readyState === "loading" || !document.body) return result(null);
   if (scroll) {
     let target = document.scrollingElement;
@@ -59,7 +73,7 @@ function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, log
 const allowed = (url, hosts) => url?.protocol === "https:" && !url.port && !url.username && !url.password && hosts.includes(url.hostname);
 
 /** Listen on the sample tab only. Keep request method and URL, never headers or request body. */
-function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoint, diagnostic }) {
+function observeJson(tab, hosts, { onRisk, noteLogin, isLoginRequest, isDataEndpoint, diagnostic }) {
   const requests = new Map();
   const ready = [];
   let lastActivity = Date.now();
@@ -89,8 +103,8 @@ function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoin
         const { url, method: verb } = params.request;
         if (params.redirectResponse) count(params.redirectResponse, params.type);
         const target = URL.parse(url);
-        if (target?.protocol === "https:" && !target.port && isLoginRequest?.(target)) {
-          onAuth("login_request");
+        if (isLoginRequest(target)) {
+          noteLogin("login_request");
           break;
         }
         if (allowed(target, hosts) && HTTP_METHOD.test(verb) && isDataEndpoint(target)) {
@@ -104,7 +118,7 @@ function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoin
         const url = URL.parse(response.url);
         if (!allowed(url, hosts)) break;
         if ([412, 429].includes(response.status)) return onRisk(response.status);
-        if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) return onAuth("login_http");
+        if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) return noteLogin("login_http");
         const json = response.status >= 200 && response.status < 300 && JSON_MIME.test(response.mimeType);
         if (json) lastActivity = Date.now();
         const entry = requests.get(requestId);
@@ -143,7 +157,7 @@ function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoin
 /** Run the page's own requests in a disposable background tab. The core owns accounting and redaction. */
 export function createBrowserSample({
   platform, label, loginDetail, loginHosts = [], loginNotice, inlineLoginNotice,
-  isLoginRequest, isDataEndpoint = () => true, isDataResponse = () => true, checkJson, riskError, findDetail,
+  loginRoutes = [], isLoginRequest, isDataEndpoint = () => true, isDataResponse = () => true, checkJson, riskError, findDetail,
 }, {
   open = openAccount, pollMs = 200, settleMs = 2500,
 } = {}) {
@@ -161,6 +175,7 @@ export function createBrowserSample({
     let observer;
     let closing;
     let pageError;
+    let loginHint;
     let bytes = 0;
     let responses = 0;
     const close = () => {
@@ -179,9 +194,15 @@ export function createBrowserSample({
       pageError ??= new AdapterError("auth", loginDetail);
       close();
     };
+    // QR widgets can preload on a signed-in page. Let work-list responses settle first.
+    const noteLogin = (reason) => { loginHint ??= { reason, at: Date.now() }; };
+    const knownHosts = [...hosts, ...loginHosts];
+    const matchesLoginRequest = (url) => allowed(url, knownHosts) &&
+      (isLoginRequest?.(url) || loginRoutes.some(({ host, path }) =>
+        url.hostname === host && new RegExp(path).test(url.pathname)));
     const pageStateOptions = {
       hosts, riskText: RISK_TEXT.source, codePrompt: CODE_PROMPT.source, riskPath: RISK_PATH.source,
-      loginHosts, loginPath: LOGIN_PATH.source, loginNotice, inlineLoginNotice,
+      loginHosts, loginRoutes, loginPath: LOGIN_PATH.source, loginNotice, inlineLoginNotice,
     };
     const navigate = async (url) => {
       diagnostic.stage = "open_page";
@@ -207,6 +228,10 @@ export function createBrowserSample({
       if (url !== "about:blank") diagnostic.url = url;
       if (state === "risk") onRisk();
       if (state === "auth") onAuth("login_page");
+      if (state === "login_hint") {
+        noteLogin("login_page");
+        return "ready";
+      }
       if (state === "unexpected") {
         diagnostic.reason = "unexpected_site";
         throw new AdapterError("flaky_ui", `${label}取样页面跳到了其他站点`);
@@ -218,7 +243,7 @@ export function createBrowserSample({
       tab = await open({ accountId, background: true, preserveWindow: true });
       if (stop.aborted) return;
       stop.addEventListener("abort", close, { once: true });
-      observer = observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoint, diagnostic });
+      observer = observeJson(tab, hosts, { onRisk, noteLogin, isLoginRequest: matchesLoginRequest, isDataEndpoint, diagnostic });
       await tab.send("Network.enable", { maxResourceBufferSize: limits.bytes, maxTotalBufferSize: limits.bytes * 2 });
       if (stop.aborted) return;
       await navigate(page);
@@ -275,6 +300,14 @@ export function createBrowserSample({
         if (pageError || stop.aborted) break;
         diagnostic.stage = "wait_for_api";
         const now = Date.now();
+        if (state === "ready" && loginHint && !responses) {
+          if (!observer.pending && now >= Math.max(nextScroll, loginHint.at + settleMs)) {
+            onAuth(loginHint.reason);
+            break;
+          }
+          await delay(pollMs, undefined, { signal: stop });
+          continue;
+        }
         if (findingDetail && state === "ready" && now >= nextScroll) {
           const detail = URL.parse(await tab.eval(findDetail));
           if (pageError || stop.aborted) break;
@@ -291,7 +324,7 @@ export function createBrowserSample({
           nextScroll = now + settleMs;
         }
         if (pageError) break;
-        if (state === "ready" && scrolls === 2 && !observer.pending && now >= Math.max(nextScroll, observer.lastActivity + settleMs)) {
+        if ((responses || !loginHint) && state === "ready" && scrolls === 2 && !observer.pending && now >= Math.max(nextScroll, observer.lastActivity + settleMs)) {
           if (!responses && bodyFailure) {
             diagnostic.stage = "read_response";
             diagnostic.reason = bodyFailure;

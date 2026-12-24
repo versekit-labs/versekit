@@ -155,6 +155,7 @@ async function check(ctx = {}) {
   }
 }
 
+const WECHAT_LOGIN_HOST = "open.weixin.qq.com";
 const isWorkListEndpoint = ({ pathname }) => pathname.endsWith("/mmfinderassistant-bin/post/post_list");
 
 export function createShipinhaoSample({ open = openCreatorTab, ...options } = {}) {
@@ -163,6 +164,11 @@ export function createShipinhaoSample({ open = openCreatorTab, ...options } = {}
     label: "视频号",
     loginDetail: EXPIRED_DETAIL,
     inlineLoginNotice: "扫码登录|扫描二维码登录|使用微信扫码",
+    loginHosts: [WECHAT_LOGIN_HOST],
+    loginRoutes: [{
+      host: WECHAT_LOGIN_HOST,
+      path: /^\/connect\/(?:qrconnect|qrcode\/[^/]+)\/?$/.source,
+    }],
     isDataEndpoint: isWorkListEndpoint,
     isDataResponse: (url, json) => isWorkListEndpoint(url) && json?.errCode === 0 && Array.isArray(json.data?.list),
   }, { ...options, open });

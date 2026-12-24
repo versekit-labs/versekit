@@ -250,8 +250,10 @@ export function createBilibiliSample({ open = openAccount, ...options } = {}) {
     loginDetail: "B 站登录过期，请重新扫码",
     loginHosts: ["passport.bilibili.com"],
     inlineLoginNotice: "扫码登录|扫描二维码登录",
-    isLoginRequest: ({ hostname, pathname }) => hostname === "passport.bilibili.com" &&
-      /^\/x\/passport-login\/web\/qrcode\/(?:generate|poll)\/?$/.test(pathname),
+    loginRoutes: [{
+      host: "passport.bilibili.com",
+      path: /^\/x\/passport-login\/web\/qrcode\/(?:generate|poll)\/?$/.source,
+    }],
     isDataEndpoint: ({ origin, pathname }) => [ARCHIVES, RELATION_STATS].includes(origin + pathname),
     isDataResponse({ origin, pathname }, json) {
       if (json?.code !== 0) return false;

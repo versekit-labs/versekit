@@ -224,7 +224,7 @@ for (const fixture of [
     name: "QR polling with a ready-looking page",
     page: { responses: Array.from({ length: 30 }, () =>
       json(`${dyUrl}/passport/web/check_qrconnect/?token=PRIVATE_QUERY`, '{"msg":"PRIVATE_BODY"}')) },
-    state: "expired", code: "samples_login_required", message: loginCopy, stage: "open_page",
+    state: "expired", code: "samples_login_required", message: loginCopy, stage: "wait_for_api",
     reason: "login_request", path: "/creator-micro/content/manage", responses: responseCount(dyHost, 30),
   },
   {
@@ -337,6 +337,129 @@ for (const { platform, makeSample, configUrl, configBody, workUrl, workList } of
     });
   }
 }
+
+const wechatFrame = "https://open.weixin.qq.com/connect/qrconnect";
+for (const fixture of [
+  {
+    platform: "bilibili",
+    loginPage: "https://passport.bilibili.com/login",
+    qrResponses: [json("https://passport.bilibili.com/x/passport-login/web/qrcode/generate")],
+  },
+  {
+    platform: "douyin",
+    loginPage: `${dyUrl}/creator-micro/login`,
+    qrResponses: [json(`${dyUrl}/passport/web/get_qrcode/`)],
+  },
+  {
+    platform: "shipinhao",
+    loginPage: `https://${wxHost}/login.html`,
+    qrResponses: [
+      json(wechatFrame, "", { mimeType: "text/html", type: "Document" }),
+      json("https://open.weixin.qq.com/connect/qrcode/fixture", "", { mimeType: "image/png", type: "Image" }),
+    ],
+  },
+]) {
+  const { platform, loginPage, qrResponses } = fixture;
+  const { makeSample, workUrl, workList } = sampleResponseFixtures.find((entry) => entry.platform === platform);
+  const loginPath = new URL(loginPage).pathname;
+  const platformPage = new URL(SAMPLE_REQUESTS[platform].page);
+  for (const { name, page, code, reason, location, state } of [
+    {
+      name: "foreign login redirect",
+      page: { redirect: "https://example.invalid/login?token=fixture" },
+      code: "samples_capture_failed", reason: "unexpected_site",
+      location: { domain: "example.invalid", path: "/login" }, state: "ok",
+    },
+    {
+      name: "foreign challenge redirect",
+      page: { redirect: "https://example.invalid/captcha", title: "请完成安全验证" },
+      code: "samples_capture_failed", reason: "unexpected_site",
+      location: { domain: "example.invalid", path: "/captcha" }, state: "ok",
+    },
+    {
+      name: "platform login page", page: { redirect: loginPage },
+      code: "samples_login_required", reason: "login_page",
+      location: { domain: new URL(loginPage).hostname, path: loginPath }, state: "expired",
+    },
+    {
+      name: "embedded QR requests only", page: { responses: qrResponses },
+      code: "samples_login_required", reason: "login_request",
+      location: { domain: platformPage.hostname, path: platformPage.pathname }, state: "expired",
+    },
+    {
+      name: "valid list alongside QR requests",
+      page: { responses: [...qrResponses, json(workUrl, JSON.stringify(workList(0)), { method: "POST" })] },
+      state: "ok",
+    },
+  ]) {
+    test(`ACC-bi-13: ${platform} classifies ${name}`, async () => {
+      open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      const browser = mockBrowser({ [platformPage.href]: page });
+      const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
+      const read = () => browser.actions.filter(([action]) => action === "read");
+      if (code) {
+        const message = state === "expired" ? loginCopy : failureCopy;
+        await assert.rejects(capture(handlers), { code, message });
+        assert.deepEqual(list(handlers).samples, []);
+        const { rows } = handlers["event.list"]({});
+        const { payload, payload_json } = rows.find(({ type }) => type === "component.failed");
+        assert.equal(payload.error_code, code);
+        assert.equal(payload.message, message);
+        assert.equal(payload.diagnostic.stage, "wait_for_api");
+        assert.equal(payload.diagnostic.reason, reason);
+        assert.deepEqual(payload.diagnostic.location, location);
+        assert.deepEqual(payload.diagnostic.responses, (page.responses ?? []).map(({ url, type = "XHR" }) => ({
+          domain: new URL(url).hostname, type, status: 200, count: 1,
+        })));
+        assert.doesNotMatch(payload_json, /token=|\?token|SECRET_BODY/);
+        assert.deepEqual(read(), []);
+      } else {
+        const { sample } = await capture(handlers);
+        assert.equal(sample.responseCount, 1);
+        assert.deepEqual(sample.responses[0].response, workList(0));
+        assert.deepEqual(list(handlers).samples, [sample]);
+        assert.deepEqual(read(), [["read", workUrl]]);
+        assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
+      }
+      assert.equal(getAccount(account).state, state);
+      assert.ok(!getAccount(account).paused_until);
+    });
+  }
+}
+
+test("ACC-bi-13: shipinhao detects a visible QR frame without its network event", async () => {
+  open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
+  const browser = mockBrowser({ [SAMPLE_REQUESTS.shipinhao.page]: { frames: [{ src: wechatFrame }] } });
+  const sample = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
+  const handlers = handlersFor(sample, { samplePlatform: "shipinhao" });
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message: loginCopy });
+  assert.deepEqual(list(handlers).samples, []);
+  const { rows } = handlers["event.list"]({});
+  const { payload } = rows.find(({ type }) => type === "component.failed");
+  assert.equal(payload.diagnostic.reason, "login_page");
+  assert.deepEqual(payload.diagnostic.responses, []);
+  assert.equal(getAccount(account).state, "expired");
+});
+
+test("ACC-bi-13: shipinhao ignores hidden and foreign QR frames", async () => {
+  open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
+  const foreign = "https://example.invalid/connect/qrconnect";
+  const browser = mockBrowser({
+    [SAMPLE_REQUESTS.shipinhao.page]: {
+      frames: [{ src: wechatFrame, visible: false }, { src: foreign }],
+      responses: [json(foreign, "", { mimeType: "text/html", type: "Document" })],
+    },
+  });
+  const sample = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
+  const handlers = handlersFor(sample, { samplePlatform: "shipinhao" });
+  await assert.rejects(capture(handlers), { code: "samples_empty", message: failureCopy });
+  assert.deepEqual(list(handlers).samples, []);
+  assert.equal(getAccount(account).state, "ok");
+  const { rows } = handlers["event.list"]({});
+  const { payload } = rows.find(({ type }) => type === "component.failed");
+  assert.equal(payload.diagnostic.reason, "no_data_responses");
+  assert.deepEqual(payload.diagnostic.responses, [{ domain: "example.invalid", type: "Document", status: 200, count: 1 }]);
+});
 
 test("ACC-bi-13: video channel can sample the work list after more than 30 irrelevant JSON responses", async () => {
   open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);

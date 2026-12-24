@@ -774,8 +774,10 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       loginDetail: LOGIN_DETAIL,
       loginNotice: "手机号登录|扫码登录|scan to log in",
       inlineLoginNotice: "扫码登录|扫描二维码登录|使用抖音(?:APP|App)?扫码|scan (?:the QR code )?to log in",
-      isLoginRequest: ({ hostname, pathname }) => hostname === CREATOR_HOST &&
-        /^\/passport\/web\/(?:get_qrcode|check_qrconnect)\/?$/.test(pathname),
+      loginRoutes: [{
+        host: CREATOR_HOST,
+        path: /^\/passport\/web\/(?:get_qrcode|check_qrconnect)\/?$/.source,
+      }],
       isDataEndpoint: isWorkListEndpoint,
       isDataResponse: (url, json) => isWorkListEndpoint(url) && json?.status_code === 0 && Array.isArray(json.aweme_list),
       riskError: () => riskError("需要验证", "作品管理页"),

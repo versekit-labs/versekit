@@ -16,11 +16,11 @@ export function mockBrowser(pages, { openError } = {}) {
     for (const listener of listeners) listener({ method, params });
   }
 
-  function sendFixture({ url, body, method = "GET", mimeType = "application/json", status = 200, bytes, base64Encoded, from }) {
+  function sendFixture({ url, body, method = "GET", mimeType = "application/json", status = 200, type = "XHR", bytes, base64Encoded, from }) {
     const requestId = String(++requestNumber);
     if (from) emit("Network.requestWillBeSent", { requestId, request: { url: from, method: "POST" } });
     emit("Network.requestWillBeSent", { requestId, request: { url, method, headers: { Cookie: "secret" }, postData: "private" } });
-    emit("Network.responseReceived", { requestId, type: "XHR", response: { url, status, mimeType } });
+    emit("Network.responseReceived", { requestId, type, response: { url, status, mimeType } });
     emit("Network.dataReceived", { requestId, dataLength: bytes ?? Buffer.byteLength(body) });
     bodies.set(requestId, { url, body: base64Encoded ? Buffer.from(body).toString("base64") : body, base64Encoded });
     emit("Network.loadingFinished", { requestId });
@@ -68,6 +68,9 @@ export function mockBrowser(pages, { openError } = {}) {
         querySelector: (selector) => selector === "body" ? body : null,
         querySelectorAll: (selector) => {
           if (selector === "a[href]") return (current.links ?? []).map((href) => ({ href }));
+          if (selector === "iframe[src]") return (current.frames ?? []).map(({ src, visible = true }) => ({
+            src, checkVisibility: () => visible, getClientRects: () => visible ? [{}] : [], getBoundingClientRect: () => ({ width: 340, height: 320 }),
+          }));
           if (selector.startsWith("p, span")) return (current.inline ?? []).map((textContent) => ({
             textContent, childElementCount: 0, getClientRects: () => [{}],
           }));
