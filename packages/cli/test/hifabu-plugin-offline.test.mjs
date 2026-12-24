@@ -77,19 +77,18 @@ test("ACC-plugin-v2-01: runtime surface and on-demand skill references", { timeo
   }
 });
 
-test("ACC-plugin-flow-10/11 and ACC-direct-04: skill documents direct delivery and cross-chat status", { timeout: 30_000 }, () => {
+test("ACC-plugin-flow-11 and ACC-direct-04/09: skill documents direct delivery and cross-chat status", { timeout: 30_000 }, () => {
   const skill = readFileSync(join(plugin, "skills/handoff/SKILL.md"), "utf8");
   const trigger = skill.match(/^when_to_use: (.+)$/m)[1];
   const setup = readFileSync(join(plugin, refs, "setup.md"), "utf8");
   const status = readFileSync(join(plugin, refs, "status.md"), "utf8");
   const site = readFileSync(join(root, "site/plugin/index.html"), "utf8");
-  assert.match(setup, /同一个 Hifabu 账号后即可尝试直接交付/);
+  assert.match(setup, /两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。/);
   assert.match(setup, /照常[^。\n]*排队/);
   assert.doesNotMatch(setup, /申请开通|重新交付|再说一声/);
   assert.match(status, /原发布机查回报。.*最后一次查到的状态/);
-  // The public site still describes the plugin version available for download.
-  assert.match(site, /照常[^。\n]*排队/);
-  assert.match(site, /点「申请开通」，通常一个工作日。开通后会自动接着传，不用再说/);
+  assert.match(site, /暂时连不上发布机时，这一期先在制作机排队，Claude 会给你投递号。连上后会自动送过去，不用再说/);
+  assert.doesNotMatch(site, /申请开通|还没开通|人工开通|通常一个工作日|request transfer|working day/i);
   assert.doesNotMatch(site, /重新交付|再说一声|when you ask again/);
   for (const question of ["Hifabu 到了吗", "发布机收到了吗", "上次交的到了吗"]) {
     assert.ok(trigger.includes(question), question);

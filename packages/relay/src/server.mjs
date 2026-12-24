@@ -644,8 +644,8 @@ export function createRelayServer({
     }
     if (auth.relayEnabled === false) {
       drain(req);
-      log("[relay] relay_disabled Hifabu 账号未开通传片");
-      return send(res, 403, { error: "relay_disabled", message: "你的 Hifabu 账号还没开通两台电脑之间传片。请到我的 Hifabu 申请开通。" });
+      log("[relay] relay_disabled 这台电脑无法通过 Hifabu 中转传片");
+      return send(res, 403, { error: "relay_disabled", message: "两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。" });
     }
     const { accountId } = auth;
     if (!accountId) return handleDelivery(req, res, url, auth, deny);

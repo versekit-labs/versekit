@@ -391,17 +391,17 @@ function publisherRoutes() {
 const noticesOf = (html) => html.split('<div class="panel pub">')[0].split('class="note pub-note').slice(1);
 const buttonsOf = (html) => [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
 
-test("ACC-sysfix-10 ［协调器更正］去我的 Hifabu 申请传片，开通后自动更新", async (t) => {
+test("ACC-direct-09 未启用中转时只显示直接传片指引", async (t) => {
   const { state, open } = publisherRoutes();
   state.cloud.relayEnabled = false;
   const ui = await open(t);
-  assert.match(ui.main.innerHTML, /href="https:\/\/hifabu\.com\/account"[^>]*>申请开通<\/a>/);
-  assert.match(ui.main.innerHTML, /在打开的页面点「申请开通」，通常一个工作日，开通后这里会自己变/);
+  assert.match(ui.main.innerHTML, /<dt>接收成片<\/dt><dd><span>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。<\/span><\/dd>/);
+  assert.doesNotMatch(ui.main.innerHTML, /申请开通|还没开通|人工开通|通常一个工作日/);
   assert.equal(ui.requests.some(({ method }) => method === "POST"), false);
   state.cloud.relayEnabled = true;
   t.mock.timers.tick(30_000);
   await settle();
-  assert.doesNotMatch(ui.main.innerHTML, /申请开通/);
+  assert.doesNotMatch(ui.main.innerHTML, /两台电脑都装上 Tailscale/);
   assert.match(ui.main.innerHTML, /正常 · 上次收到/);
 });
 

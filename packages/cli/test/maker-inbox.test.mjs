@@ -386,7 +386,7 @@ test("ACC-direct-04: the local probe times out after 500 ms before trying the pu
   assert.ok(attempt.elapsedMs >= 450 && attempt.elapsedMs < 2000, attempt.elapsedMs);
 });
 
-test("ACC-direct-04: an interrupted remote path stays pinned, and the living worker retries and delivers", async (t) => {
+test("ACC-direct-04/09: an interrupted remote path stays pinned, and the living worker retries and delivers", async (t) => {
   const directory = temp();
   const stateDir = join(directory, "publisher");
   mkdirSync(stateDir);
@@ -395,6 +395,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   const { preload: timingPreload, record } = observeWorker(relay.dataDir, t);
   const online = join(directory, "online");
   const failUpload = join(directory, "fail-upload");
+  const deliveredIds = join(directory, "delivered-ids");
   const clock = join(directory, "clock");
   const preload = join(directory, "network.mjs");
   const remoteHost = "100.64.7.22";
@@ -420,7 +421,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
       inbox: { v: 1, port, kid, inboxKey, addresses: [remoteHost] }, groupSnapshot: snapshot() }] } };
   };
   writeFileSync(preload, `
-    import { existsSync, readFileSync } from "node:fs";
+    import { appendFileSync, existsSync, readFileSync } from "node:fs";
     const { fetch: realFetch } = globalThis;
     globalThis.fetch = async (input, options) => {
       const url = new URL(input);
@@ -428,6 +429,9 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
         if (!existsSync(${JSON.stringify(online)})) throw new Error("disconnected");
         if (options?.method === "PUT" && existsSync(${JSON.stringify(failUpload)})) {
           return Response.json({ error: "inbox_busy" }, { status: 503 });
+        }
+        if (options?.method === "POST" && url.pathname === "/v1/deliveries") {
+          appendFileSync(${JSON.stringify(deliveredIds)}, JSON.parse(options.body).id + "\\n");
         }
         url.hostname = "127.0.0.1";
       }
@@ -450,7 +454,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   writeFileSync(clock, "40000");
   const disconnected = await eventually(t, "remote disconnected", () => record(submitted.id)?.job?.errorCode === "publisher_unavailable" && record(submitted.id).job);
   assert.equal(disconnected.uploaderPid, pid);
-  assert.match(disconnected.reason, new RegExp(name + "现在连不上"));
+  assert.match(disconnected.reason, /^暂时连不上发布机，.*连上后会自动送过去/);
   assert.ok(disconnected.retryAt - disconnected.updatedAt >= 48_000 && disconnected.retryAt - disconnected.updatedAt <= 72_000);
   assert.equal(relay.blobs.size, 0);
   assert.equal(relay.deliveries.size, 0);
@@ -467,13 +471,20 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   const accountResponse = relay.response;
   relay.response = (url, req) => url.pathname.startsWith("/v1/") ? "disconnect" : accountResponse(url, req);
   const queued = await run(bundle, "work", "push", makeManifest(directory, 2));
-  assert.match(queued.message, new RegExp(name + "现在连不上，这一期先在这台电脑上排着"));
-  assert.doesNotMatch(queued.message, humanDiagnostics);
+  const queueMessage = "暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。";
+  assert.equal(queued.message, `${queueMessage}投递 ${queued.id}。`);
+  assert.doesNotMatch(queued.message, /申请开通|还没开通|人工开通|通常一个工作日/);
   const noRoute = await eventually(t, "remote queued", () => record(queued.id)?.job?.directQueue && record(queued.id).job);
+  assert.equal(noRoute.reason, queueMessage);
   assert.ok(noRoute.retryAt - noRoute.updatedAt >= 24_000 && noRoute.retryAt - noRoute.updatedAt <= 36_000);
   writeFileSync(online, "true");
   writeFileSync(clock, "180000");
-  assert.equal((await eventually(t, "queued remote receipt", () => record(queued.id)?.receipt)).publisherId, deviceId);
+  const recovered = await eventually(t, "queued remote receipt", () => record(queued.id)?.receipt);
+  assert.equal(recovered.publisherId, deviceId);
+  assert.match(recovered.view.message, new RegExp(`已经直接交到${name}`));
+  await eventually(t, "queued remote lock released", () => !existsSync(relay.lock));
+  assert.equal(record(queued.id).job ?? null, null);
+  assert.deepEqual(readFileSync(deliveredIds, "utf8").trim().split("\n"), [submitted.id, queued.id]);
   assert.equal(relay.deliveries.size, 0);
 
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => directRetryDelay(n, () => 0.5)),

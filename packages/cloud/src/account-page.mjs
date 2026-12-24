@@ -44,7 +44,6 @@ table { border-collapse: collapse; width: 100%; min-width: 740px; font-size: 14p
 th, td { padding: 8px; text-align: left; border-bottom: 1px solid var(--line); }
 th { color: var(--ink-muted); font-size: 12px; white-space: nowrap; }
 td:first-child { overflow-wrap: anywhere; width: 25%; }
-tr.pending td { background: var(--mark-bg); }
 .table-wrap .actions { flex-wrap: nowrap; gap: 8px; }
 .table-wrap :is(button, a, td:nth-child(5), time) { white-space: nowrap; }
 input { font: inherit; min-height: 36px; padding: 4px 8px; background: var(--paper); color: var(--ink); border: 1px solid var(--control); border-radius: 8px; }
@@ -139,15 +138,10 @@ function usageText(usedBytes, capacityBytes) {
   return `${number.format(usedBytes / factor)} / ${number.format(capacityBytes / factor)} ${unit}`;
 }
 
-function relayPanel({ enabled, requestedAt, closedAt, capacityBytes, usedBytes }) {
+function relayPanel({ enabled, capacityBytes, usedBytes }) {
   let content;
-  if (!enabled && requestedAt != null) {
-    content = '<p class="message warn" role="status">已经申请，等开通。开通后这里会变，机器不用重新登录。</p>';
-  } else if (!enabled) {
-    content = `${closedAt == null ? "" : '<p class="message warn" role="status">传片已被关闭。</p>'}
-      <p>在同一台电脑上做片和发布，不需要这个。</p>
-      <p class="sub">分在两台电脑上时，成片要经过我们的服务器传过去。服务器空间有限，现在按人开通。</p>
-      <div class="actions"><form method="post" action="${cloudRoute("relay.grant.request").path}"><button class="link-secondary" type="submit">申请开通</button></form></div>`;
+  if (!enabled) {
+    content = '<p>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</p>';
   } else if (usedBytes == null) {
     content = '<div><span class="pill good">已开通</span></div><p class="sub">暂时查不到传片用量，请稍后刷新。</p>';
   } else {
@@ -167,15 +161,14 @@ export function accountPage({ session, owner, grant, machines, downloadUrl, now 
       ${machinesPanel(machines, now)}${relayPanel(grant)}` : downloadPanel(downloadUrl)}`, { session, owner, copy: Boolean(session) });
 }
 
-function adminRow({ id, email, providers, machines, enabled, requestedAt, closedAt, capacityBytes, usedBytes, lastActivityAt }, now) {
-  const pending = !enabled && requestedAt != null;
+function adminRow({ id, email, providers, machines, enabled, closedAt, capacityBytes, usedBytes, lastActivityAt }, now) {
   const grantPath = cloudRoute("relay.grant.set", { accountId: id }).path;
   const clearName = escapeHtml(email);
-  return `<tr${pending ? ' class="pending"' : ""}><td>${clearName}</td>
+  return `<tr><td>${clearName}</td>
     <td>${providers.map((provider) => provider === "google" ? "Google" : provider === "email" ? "邮箱" : escapeHtml(provider)).join("、")}</td>
     <td>${machines}</td>
-    <td><div class="actions"><span class="pill ${enabled ? "good" : pending ? "warn" : ""}">${enabled ? "已开通" : pending ? "申请了" : closedAt == null ? "没开" : "已关闭"}</span>
-      <form method="post" action="${grantPath}"><button class="${pending ? "link-secondary" : "link-text"}" type="submit" name="state" value="${enabled ? "off" : "on"}">${enabled ? "关闭" : "开通"}</button></form>
+    <td><div class="actions"><span class="pill ${enabled ? "good" : ""}">${enabled ? "已开通" : closedAt == null ? "没开" : "已关闭"}</span>
+      <form method="post" action="${grantPath}"><button class="link-text" type="submit" name="state" value="${enabled ? "off" : "on"}">${enabled ? "关闭" : "开通"}</button></form>
     </div></td>
     <td>${usedBytes == null ? "暂不可用" : usageText(usedBytes, capacityBytes)}</td>
     <td><div class="actions"><form method="post" action="${grantPath}">
@@ -186,12 +179,11 @@ function adminRow({ id, email, providers, machines, enabled, requestedAt, closed
 
 export function adminPage({ session, users, freeBytes, now }) {
   const enabled = users.filter((user) => user.enabled).length;
-  const pending = users.filter((user) => !user.enabled && user.requestedAt != null).length;
-  return render("管理", `<h1>管理</h1><div class="top"><h2>用户</h2><p class="sub">${pending} 条待处理申请 · 已开通 ${enabled} 人${freeBytes == null ? "" : ` · 服务器还剩 ${number.format(freeBytes / gb)} GB`}</p></div>
+  return render("管理", `<h1>管理</h1><p class="sub">这里是所有用户的 Hifabu 账号，只有你能看到。</p><div class="top"><h2>用户</h2><p class="sub">已开通 ${enabled} 人${freeBytes == null ? "" : ` · 服务器还剩 ${number.format(freeBytes / gb)} GB`}</p></div>
     <div class="table-wrap" tabindex="0" role="region" aria-label="Hifabu 账号列表"><table>
     <thead><tr><th scope="col">Hifabu 账号</th><th scope="col">登录方式</th><th scope="col">机器</th><th scope="col">传片</th><th scope="col">已用</th><th scope="col">容量</th><th scope="col">最近活动</th><th scope="col">账号操作</th></tr></thead>
     <tbody>${users.map((user) => adminRow(user, now)).join("")}</tbody></table></div>
-    <p class="sub note">关闭传片后，新的成片送不出去，已经送到发布机的不受影响。</p>`, { session, owner: true, admin: true });
+    <p class="sub note">关闭后，成片仍可直接送到发布机。</p>`, { session, owner: true, admin: true });
 }
 
 export function deleteAccountPage(session, user, message) {

@@ -26,7 +26,7 @@ async function until(check, description) {
 }
 
 const cliTimeout = process.platform === "win32" ? 20_000 : 8_000;
-test("ACC-deliver-03 / ACC-plugin-flow-10: CLI 断网或传片未开通仍保留原投递", { timeout: process.platform === "win32" ? 75_000 : 30_000 }, async (t) => {
+test("ACC-deliver-03 / ACC-direct-09: CLI 断网或无可用中转仍保留原投递", { timeout: process.platform === "win32" ? 75_000 : 30_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk402-"));
   const cleanup = [() => rmSync(home, { recursive: true, force: true })];
   t.after(async () => { for (const dispose of cleanup.reverse()) await dispose(); });
@@ -160,7 +160,7 @@ test("ACC-deliver-03 / ACC-plugin-flow-10: CLI 断网或传片未开通仍保留
 
   relayDisabled = true;
   const disabledPath = manifest("等待开通", "另一条作品");
-  const message = "传片还没开通：到 hifabu.com 的「我的 Hifabu」点「申请开通」，通常一个工作日。开通后会自动接着传，不用再说";
+  const message = "暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。";
   const preview = await cli("work", "push", disabledPath, "--dry-run");
   assert.ok(preview.warnings.some((warning) => warning.code === "relay_disabled" && warning.message === message));
   const disabled = await cli("work", "push", disabledPath);
