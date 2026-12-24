@@ -25,6 +25,7 @@ permissions:
   contents: read
 
 concurrency:
+  # 同一个 PR 的新提交仍使用 refs/pull/<编号>/merge，main 使用 refs/heads/main。
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
