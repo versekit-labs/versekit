@@ -5,7 +5,8 @@ import { reservePrivateFile, transaction } from "./control-store.mjs";
 // Stats live apart from the control database so bulk writes never hold the lock that login and
 // device.refresh wait on (docs/design/ACCOUNT-DATA-2026-12-05.md §5.4).
 const schema = readFileSync(new URL("./stats.sql", import.meta.url), "utf8");
-const applicationId = 0x48495354; // HIST
+export const statsApplicationId = 0x48495354; // HIST
+const applicationId = statsApplicationId;
 const schemaVersion = 1;
 const hourMs = 3_600_000;
 const dayMs = 86_400_000;
@@ -55,11 +56,12 @@ const detailRow = (next, old) => ({
 
 const commentRow = (next) => ({ comments_json: encode(next.comments) });
 
-export function openStatsStore(filename, { clock = Date.now, onCleanupError = () => {} } = {}) {
+export function openStatsStore(filename, { clock = Date.now, onCleanupError = () => {}, maintenance = false } = {}) {
   reservePrivateFile(filename, "数据库");
   const db = new DatabaseSync(filename);
   let timer;
   try {
+    if (maintenance) db.exec("PRAGMA secure_delete = ON;");
     db.exec("PRAGMA busy_timeout = 5000;");
     transaction(db, () => {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
@@ -182,7 +184,7 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
       }
       timer = setTimeout(scheduledCleanup, dayMs).unref();
     }
-    scheduledCleanup();
+    if (!maintenance) scheduledCleanup();
 
     return {
       cleanup,

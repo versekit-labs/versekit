@@ -80,6 +80,22 @@ test("ACC-deploy-cloud-01 systemd 与环境模板覆盖现有服务配置", () =
   assert.match(template, /^HIFABU_GOOGLE_CLIENT_SECRET=$/m);
 });
 
+test("ACC-cloud-12 备份 timer 每日补跑，独立放行备份库目录", () => {
+  const backup = read("hifabu-cloud-backup.service");
+  assert.match(backup, /^Type=oneshot$/m);
+  assert.match(backup, /^User=hifabu-cloud$/m);
+  assert.match(backup, /^ExecStart=.*\/packages\/cloud\/src\/cli\.mjs backup create$/m);
+  assert.match(backup, /^ProtectSystem=strict$/m);
+  assert.match(backup, /^StateDirectory=hifabu-cloud hifabu-cloud-backups$/m);
+  assert.match(backup, /^StateDirectoryMode=0700$/m);
+  assert.match(backup, /^UMask=0077$/m);
+  const timer = read("hifabu-cloud-backup.timer");
+  assert.match(timer, /^OnCalendar=\*-\*-\* 03:15:00 UTC$/m);
+  assert.match(timer, /^Persistent=true$/m);
+  assert.match(timer, /^WantedBy=timers\.target$/m);
+  assert.match(read("deploy.sh"), /^systemctl enable --now "\$BACKUP_TIMER"$/m);
+});
+
 test("ACC-deploy-cloud-02 dry-run 可从空目录运行，只执行本地预览命令", { skip: posixOnly }, (t) => {
   const dir = temp(t);
   symlinkSync("/bin/cat", join(dir, "cat"));
@@ -92,7 +108,9 @@ test("ACC-deploy-cloud-02 dry-run 可从空目录运行，只执行本地预览�
   assert.deepEqual(readdirSync(dir).sort(), ["cat", "dirname"]);
   for (const item of ["/etc/hifabu-cloud/cloud.env", "machine-signing-key.pem", "read -rs", "openssl genpkey",
     "/etc/nginx/conf.d/hifabu.conf", "nginx -t", "systemctl reload nginx", "systemctl restart hifabu-cloud.service",
-    "https://assurelane.ai/", publicOrigin + "/download/install.ps1", publicOrigin + "/login/google/callback", asset("cloud.env.example")]) {
+    "https://assurelane.ai/", publicOrigin + "/download/install.ps1", publicOrigin + "/login/google/callback", asset("cloud.env.example"),
+    "systemctl enable --now hifabu-cloud-backup.timer", asset("hifabu-cloud-backup.service"),
+    asset("hifabu-cloud-backup.timer"), "/var/lib/hifabu-cloud-backups"]) {
     assert.ok(result.stdout.includes(item), item);
   }
 });

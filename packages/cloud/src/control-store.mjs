@@ -6,7 +6,8 @@ import { randomToken, tokenHash } from "./google.mjs";
 
 const schema = readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
 const deviceInboxSchema = readFileSync(new URL("./device-inbox.sql", import.meta.url), "utf8");
-const applicationId = 0x48494641; // HIFA
+export const controlApplicationId = 0x48494641; // HIFA
+const applicationId = controlApplicationId;
 const schemaVersion = 1;
 const loginTtlMs = 10 * 60_000;
 export const sessionTtlMs = 30 * 86_400_000;
@@ -50,10 +51,11 @@ export function reservePrivateFile(filename, label = "控制库") {
   if (!lstatSync(filename).isFile()) throw new Error(`Hifabu ${label}必须是普通文件。`);
 }
 
-export function openControlStore(filename, { clock = Date.now } = {}) {
+export function openControlStore(filename, { clock = Date.now, secureDelete = false } = {}) {
   reservePrivateFile(filename);
   const db = new DatabaseSync(filename);
   try {
+    if (secureDelete) db.exec("PRAGMA secure_delete = ON;");
     db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     transaction(db, () => {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
