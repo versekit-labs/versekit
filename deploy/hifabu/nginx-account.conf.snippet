@@ -12,6 +12,26 @@
         access_log off;
     }
 
+    # Feedback pages and commands. The account service controls new writes.
+    location ~ ^/(?:account/feedback|admin/feedback|api/feedback(?:/[^/]+(?:/(?:reply|withdraw|erase|images/[^/]+))?)?|api/admin/feedback(?:/[^/]+(?:/(?:ask|move|undo))?)?)$ {
+        proxy_pass http://127.0.0.1:8791;
+        proxy_set_header Host $host;
+        access_log off;
+    }
+
+    # Stream one raw screenshot so the service can enforce its upload deadline.
+    location ~ ^/api/feedback/[^/]+/images$ {
+        client_max_body_size 4m;
+        client_body_timeout 15s;
+        proxy_send_timeout 15s;
+        proxy_read_timeout 15s;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_pass http://127.0.0.1:8791;
+        proxy_set_header Host $host;
+        access_log off;
+    }
+
     location ~ \.ps1$ {
         types { }
         default_type "text/plain; charset=utf-8";

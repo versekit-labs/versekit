@@ -7,7 +7,7 @@ repo="$PWD"
 preview="$(mktemp -d)"
 (cd "$preview" && "$repo/deploy/hifabu/deploy.sh" --dry-run)
 rmdir "$preview"
-node --test packages/core/test/hifabu-deploy.test.mjs
+node --test packages/core/test/hifabu-deploy.test.mjs packages/cloud/test/feedback-integration.test.mjs
 npm run ci
 ```
 
@@ -23,7 +23,7 @@ systemd 以 `hifabu-cloud` 用户运行 `packages/cloud`，在 `127.0.0.1:8791` 
 
 脚本先检查 `nginx -t`，再检查 assurelane.ai 与 hifabu.com 首页均为 200、公开公钥与服务器私钥对应，以及 `/login` 的表单请求返回 303 到 `https://accounts.google.com`，其 `redirect_uri` 为已注册的回调。自检也对 `/download/install.ps1` 和 `latest.json` 指向的版本安装脚本发出 HEAD 请求，两者都须返回 200 和 `Content-Type: text/plain; charset=utf-8`。检查只读取 OAuth 跳转地址。所有者另用浏览器登录一次，并确认回到「我的 Hifabu」，如配置了中转，再从「管理」核对该账号的传片状态。
 
-**回退。** 脚本失败会尝试还原原来的 nginx 文件和服务。首次部署后需要回退时，从脚本输出的 `hifabu.conf.pre-hifabu.*` 备份还原原站点配置，跑 `nginx -t && systemctl reload nginx`，再执行 `systemctl disable --now hifabu-cloud.service`。升级后回退时，优先用原 Git 提交重新执行部署脚本，或将 `/opt/hifabu-cloud/current` 原子切回原发布目录并重启服务。回退后复核两个首页都返回 200。保留数据目录、环境文件和签名私钥。
+**回退。** 脚本失败会尝试还原原来的 nginx 文件和服务。首次部署后需要回退时，从脚本输出的 `hifabu.conf.pre-hifabu.*` 备份还原原站点配置，跑 `nginx -t && systemctl reload nginx`，再执行 `systemctl disable --now hifabu-cloud.service`。升级后回退时，优先用原 Git 提交重新执行部署脚本，或将 `/opt/hifabu-cloud/current` 原子切回原发布目录并重启服务。回退后复核两个首页都返回 200。保留数据目录、环境文件和签名私钥。用户反馈开放后按[反馈关闭与回退](#关闭与回退)执行。
 
 ### R7 部署窗口
 
@@ -39,7 +39,7 @@ seoul-vps 的 `hifabu-cloud.service`、`/opt/hifabu-cloud`、`/var/lib/hifabu-cl
 
 ### 用户反馈
 
-`HIFABU_FEEDBACK_POLICY_VERSION` 默认为空，关闭新提交和补充。开放时先核对已上线的隐私页及其 `feedback-policy-version` 标识，再设置环境变量并重启账号服务。第一批服务只接受 `2026-12-24.1`。客户端提交或补充时也要传入已向用户展示的同一版本。留空或填写不匹配的版本会返回「反馈功能还没开放」。查询、撤回、删除和到期清理照常。反馈 API 已注册到账号服务，公开代理由 #1133 精确放行。
+`HIFABU_FEEDBACK_POLICY_VERSION` 默认为空，关闭新提交和补充。开放时先核对已上线的隐私页及其 `feedback-policy-version` 标识，再设置环境变量并重启账号服务。第一批服务只接受 `2026-12-24.1`。客户端提交或补充时也要传入已向用户展示的同一版本。留空或填写不匹配的版本会返回「反馈功能还没开放」。查询、撤回、删除和到期清理照常。nginx 精确匹配我的反馈、所有者反馈页和已注册的反馈命令。截图上传使用单独路由，每次最多 4 MiB，读取客户端请求体、发送请求及读取上游响应的间隔超时均为 15 秒。两个样本管理接口继续只允许回环访问。
 
 本人命令使用 `HIFABU_DEVICE_CREDENTIAL`（制作机）或 `HIFABU_SESSION_TOKEN`（网页会话）。所有者命令使用所有者会话。用 `HIFABU_ORIGIN` 指定账号服务来源。提交、补充、提问、改进度和改回上一步从 stdin 读取 JSON。以下是提交用的演示数据：
 
@@ -134,6 +134,20 @@ cloud_backup restore "$backup_id" --confirm && systemctl start hifabu-cloud.serv
    如公开地址仍返回旧版，清除该路径的 CDN 缓存后重新请求同一地址。以返回的 HTML 内容和唯一的版本标识为准。
 3. 在无痕窗口打开公开页面，逐项核对中英文的收集范围、用途、人工查看和 AI 告知、存放地点、保留期、撤回和删除、每日备份范围、公开问题单边界和生效日期。核对原有删号承诺和账号数据备份保留说明。
 4. 留存公开地址、部署提交、已核验的生效版本、生效日期、UTC 核对时间及每项内容的核对结果。全部通过后，把该版本用于后续提交入口的配置核对。页面缺少标识、返回旧内容或与配置版本不一致时，保持新提交、回复和补传关闭。
+
+### 分步开放用户反馈
+
+以下操作由协调器执行，开发机只跑本页开头的离线检查。联验使用演示账号、演示截图和假时钟。公开证据只记提交号、配置版本和核对结果。
+
+1. **先部署关闭入口的版本。** 在 `/etc/hifabu-cloud/cloud.env` 保持 `HIFABU_FEEDBACK_POLICY_VERSION=`，用本节的部署脚本更新账号服务和 nginx。核对部署脚本自检通过。自检确认反馈路由到达账号服务并要求对应身份，样本管理接口仍返回静态站的 404，登录、统计、配对和下载入口可达。再用演示制作机直接调用提交接口，确认收到 `feedback_closed`，所有者列表中没有新增记录。
+2. **核对开放条件。** 按[上线并核对用户反馈政策](#上线并核对用户反馈政策)部署并核对公开政策，记录已验证的版本。核对离线联验中的删号与重启结果、线上数据盘和 inode 可用量，并为反馈图片的 2 GiB 上限、反馈库和其他服务预留空间。记录当前服务和 nginx 的提交、允许恢复的版本及下方关闭步骤。将结果和计划开放时间告知所有者。
+3. **最后开放。** 在环境文件中将 `HIFABU_FEEDBACK_POLICY_VERSION` 设置为已核验的版本，重启 `hifabu-cloud.service`。从 seoul-vps 重跑 `/usr/local/bin/node deploy/hifabu/verify.mjs /etc/hifabu-cloud/machine-signing-key.pem`。在装有反馈入口的已打包插件里，用演示制作机先预览再提交，核对反馈号及截图回执，在我的反馈和所有者页核对同一条记录。用演示账号撤回，确认原文和截图不可再访问。发现异常立即关闭新写入。
+
+#### 关闭与回退
+
+1. 清空 `HIFABU_FEEDBACK_POLICY_VERSION` 并重启账号服务。用演示身份确认提交、回复、补传返回 `feedback_closed`。保留反馈代理路由和现有数据目录，核对已收记录可查、可撤回或删材料，删号与到期清理仍能运行。
+2. 如需退回代码或代理，选择已验证同时保留反馈读删路由、删号清理和到期清理的服务与 nginx 版本。部署脚本出错会自动尝试恢复前一版，所以开放后升级前先核对当前版本具备这些能力。禁止切回缺少反馈删号清理的旧发布目录和会移除反馈读删路由的 nginx 备份。找不到同时满足条件的版本时，保持入口关闭，在具备清理能力的版本上修复。
+3. 保留 `feedback.db`、`feedback-files/` 和账号删除记录。修复并通过联验后，重新核对公开政策和配置版本，按分步开放流程恢复提交。
 
 ## 2. volc1 接入中转
 
