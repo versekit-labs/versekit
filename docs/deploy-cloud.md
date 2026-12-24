@@ -17,7 +17,7 @@ npm run ci
 
 从 seoul-vps 的 root 终端运行 `deploy/hifabu/deploy.sh`。首次输入 Google OAuth 客户端密钥，输入不回显。环境文件 `/etc/hifabu-cloud/cloud.env` 为 root 持有，权限 600。部署日可在服务器上编辑其它字段，例如把 `HIFABU_OWNER_EMAIL` 设置为所有者的已验证邮箱、填写可选的 `HIFABU_MAC_DOWNLOAD_URL`，再重跑脚本。原密钥继续使用。端口 8791、公开来源、密钥路径及数据目录与部署材料对应。
 
-签名私钥首次在服务器生成，放在 `/etc/hifabu-cloud/machine-signing-key.pem`，由服务用户持有，权限 600。备份私钥与独立状态目录 `/var/lib/hifabu-cloud`，按私密数据保管。恢复时沿用同一把私钥，因为 volc1 已安装对应公钥。
+签名私钥首次在服务器生成，放在 `/etc/hifabu-cloud/machine-signing-key.pem`，由服务用户持有，权限 600。签名私钥要单独备份和保管，权限 600。恢复时沿用同一把私钥，因为 volc1 已安装对应公钥。
 
 systemd 以 `hifabu-cloud` 用户运行 `packages/cloud`，在 `127.0.0.1:8791` 监听。脚本在现有的 `/etc/nginx/conf.d/hifabu.conf` 的 server 块内管理带标记的账号路由和 `.ps1` 下载规则。该块继续只监听 `127.0.0.1:8081`，cloudflared 继续转到这个入口，静态文件由 `/var/www/hifabu` 提供。首次采用托管的 `.ps1` 规则时，由协调器在部署前移除线上手工添加的 `location ~ \.ps1$` 规则。脚本预检既有监听和静态根目录。遇到不匹配的配置，协调器先核对这个站点实际使用的 server 块再续跑。
 
@@ -36,6 +36,44 @@ seoul-vps 的 `hifabu-cloud.service`、`/opt/hifabu-cloud`、`/var/lib/hifabu-cl
 所有者可以从 `/admin` 输入账号的完整邮箱确认删除，也可以用 `hifabu-cloud user delete <账号 id> <完整邮箱>`。两种入口都会删除账号库里的身份、会话、设备、收件、传片开通记录和样本，以及 `stats.db` 里的同步作品数据。若中转返回正在传片，待传完后重试。中转不可用时，账号照常删除，旧中转文件由所有者照[清理步骤](deploy-relay.md#清理旧传片服务器上的账号目录)在 30 天内处理。
 
 `$HIFABU_DATA_DIR/account-deletions.json` 独立于 SQLite 数据库，权限为 600。它以 `{"version":1,"deletions":[...]}` 保存记录，每条包含随机 `accountId`、毫秒 UTC 时间戳 `deletedAt` 和布尔值 `relayCleaned`。旧中转确认删除或人工确认清理后，`relayCleaned` 为 `true`，记录继续保留。恢复旧库时保留现有的删除记录文件，勿用备份里的旧版本覆盖它。恢复流程需要用该文件中的账号 ID 对恢复的两个数据库重放删除，再开放服务。
+
+### 每日备份和恢复
+
+部署脚本启用 `hifabu-cloud-backup.timer`，每天 03:15 UTC 运行。服务器关机漏跑时，timer 启动后补跑一次。服务在线时用 SQLite `VACUUM INTO` 保存已提交数据，两个库各自取一致快照，通过 `integrity_check` 后一起发布。目录 `/var/lib/hifabu-cloud-backups` 权限 700，库文件权限 600。签名私钥、样本和账号删除记录各自独立管理，均不纳入数据库备份。备份和原库在同一台机器，能防误删和库损坏，整台服务器坏掉时也可能一起丢失。
+
+每日任务清理年龄达到 13 天加 5 分钟的日备份、恢复前另存的库和故障隔离件，避免再等一天超过 14 天。准点生成的备份通常在第 15 天清理，补跑或手动生成的备份可能在第 14 天清理。只有最近一次成功的日备份可以超期保留，直到产生新备份。这份备份到期后，即使当天备份失败，也要按删除记录每天清除其中的已删除账号。如果清理失败，则删除那份过期快照。保留 `account-deletions.json`，直到所有早于该删除记录的日备份、恢复前另存库及故障隔离件都已清理。本实现持续保留删除记录。
+
+部署后由协调器跑一次备份，并预演恢复。输出中的 `accounts` 和 `posts` 分别是两个库的账号行数和作品行数，使用备份时相同的数据时间点核对。管理页显示最近成功的备份时间，超过 36 小时会标黄。运行失败时查看以下命令输出的结构化事件和原因。
+
+```bash
+systemctl start hifabu-cloud-backup.service
+journalctl -u hifabu-cloud-backup.service -n 30 --no-pager
+systemctl list-timers hifabu-cloud-backup.timer
+```
+
+在 seoul-vps 的 root 终端运行下列命令。若运维配置过数据或备份目录，替换为实际路径，并为备份单元放行该备份目录。
+
+```bash
+cloud_backup() {
+  runuser -u hifabu-cloud -- env \
+    HIFABU_DATA_DIR=/var/lib/hifabu-cloud \
+    HIFABU_BACKUP_DIR=/var/lib/hifabu-cloud-backups \
+    /usr/local/bin/node /opt/hifabu-cloud/current/packages/cloud/src/cli.mjs backup "$@"
+}
+backup_id='从备份日志中取 daily-… 或 before-restore-… 的完整 id'
+cloud_backup restore "$backup_id"
+```
+
+预演在私有临时目录解出两个库，重放删除记录并回读完整性和行数。确认后再停服替换。替换前另存的库编号在 `previousId` 字段，到期前可用同一流程回退。恢复时重放最新的删除记录，确认完成后才重新启动服务。
+
+```bash
+systemctl stop hifabu-cloud.service
+cloud_backup restore "$backup_id" --confirm && systemctl start hifabu-cloud.service
+```
+
+当前库损坏到无法另存时，命令默认停止并保留原件。核对故障和预演结果后，可追加 `--quarantine-damaged`。确认恢复仍要求停服。命令把现有数据库及其 `-wal`、`-shm` 原件移到备份根目录中的 `damaged-…` 隔离目录。跨文件系统时先复制并逐字节核对，再删除原件。隔离件可能包含样本或已删除账号的数据，目录权限 700、文件权限 600，到期后由同一 timer 清除。隔离件无法作为恢复源。
+
+异常或断电后如果数据目录还有 `.restore-pending`，服务会拒绝启动。先保持停服并查看其中的 `restore.json`。其中 `files` 是替换前存在的文件清单，原件可能还在数据目录、`originals/` 或 `quarantineId` 指向的隔离目录。先保留这些文件现场并核对两个库及其 WAL 文件，再由协调器完成原件回退。确认回退后将 `.restore-pending` 移出数据目录，重新预演并恢复。回退到尚未支持备份的旧代码时，同时停用 `hifabu-cloud-backup.timer`，升级后重新启用。
 
 ## 2. volc1 接入中转
 

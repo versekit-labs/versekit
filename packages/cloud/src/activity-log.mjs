@@ -47,6 +47,7 @@ const entries = Object.freeze({
   stats_too_large: ["stats.request.failed", "作品数据请求过大，请分批上传。"],
   stats_rate_limited: ["stats.request.limited", "作品数据请求过于频繁，请稍后再试。"],
   stats_cleanup_failed: ["stats.cleanup.failed", "过期作品数据清理失败，请检查数据目录。"],
+  backup_status_unavailable: ["backup.status.failed", "无法读取上次备份时间，请检查备份目录权限。"],
   internal_error: ["request.failed", "Hifabu 账号服务暂时无法处理请求，请重试。"],
 });
 const successfulEvents = new Set([

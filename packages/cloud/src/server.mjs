@@ -5,6 +5,8 @@ import { matchRoute } from "../../core/src/routes.mjs";
 import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage, downloadPlatformFor } from "./account-page.mjs";
 import { openAccountDeletions } from "./account-deletions.mjs";
 import { activityMessage, createActivityLog } from "./activity-log.mjs";
+import { lastBackupAt } from "./backup.mjs";
+import { lockCloudData } from "./backup-lock.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
 import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
@@ -120,6 +122,7 @@ function macDownloadUrl(value) {
 export function createCloudServer({
   origin: configuredOrigin,
   dataDir,
+  backupDir,
   logRetentionDays,
   google: googleConfig,
   resolveLink = () => null,
@@ -141,7 +144,9 @@ export function createCloudServer({
   let store;
   let stats;
   let samples;
+  let unlock;
   try {
+    unlock = lockCloudData(dataDir);
     const controlPath = join(dataDir, "control.db");
     store = openControlStore(controlPath, { clock });
     stats = openStatsStore(join(dataDir, "stats.db"), { clock, onCleanupError: () => log.record("stats_cleanup_failed") });
@@ -151,6 +156,7 @@ export function createCloudServer({
   } catch (error) {
     stats?.close();
     store?.close();
+    unlock?.();
     log.close();
     throw error;
   }
@@ -533,8 +539,14 @@ export function createCloudServer({
         } catch {
           return accountFailure(req, res, 503, "account_deletions_unavailable", session, "/account");
         }
+        let backupAt = null;
+        try {
+          if (backupDir) backupAt = lastBackupAt(backupDir);
+        } catch {
+          log.record("backup_status_unavailable");
+        }
         return html(res, 200, adminPage({
-          session, ...(await userOverview()), relayConfigured: Boolean(relayUrl), pending, now: clock(),
+          session, ...(await userOverview()), relayConfigured: Boolean(relayUrl), pending, backupAt, now: clock(),
         }));
       }
       json(res, 404, { error_code: "not_found", message: "找不到这一页。" });
@@ -564,6 +576,7 @@ export function createCloudServer({
     samples.close();
     stats.close();
     store.close();
+    unlock();
     log.close();
   });
   return server;

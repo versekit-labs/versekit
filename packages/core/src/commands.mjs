@@ -1561,6 +1561,24 @@ export const CLOUD_COMMANDS = [
   },
 ];
 
+// Database maintenance is authorized by host filesystem access and has no HTTP projection.
+export const CLOUD_HOST_COMMANDS = [
+  {
+    name: "backup.create",
+    summary: "在线备份账号和作品数据库并清理过期备份",
+    permission: "host",
+    args: {},
+    cli: { usage: "hifabu-cloud backup create" },
+  },
+  {
+    name: "backup.restore",
+    summary: "在临时目录检查备份；停服后可确认替换",
+    permission: "host",
+    args: { backupId: "string", confirm: "boolean?", quarantineDamaged: "boolean?" },
+    cli: { usage: "hifabu-cloud backup restore <备份编号> [--confirm [--quarantine-damaged]]" },
+  },
+];
+
 /**
  * 卡片上的「翻页」按钮（开始确认、切换按时间/现在发、取消回到确认卡）。它们只换卡片、不改数据，
  * 所以不是命令；但它们也必须在这张表里声明，并指明服务于哪条远程命令（`serves`）。

@@ -49,6 +49,9 @@ export function openAccountDeletions(dataDir) {
       records.set(accountId, { accountId, deletedAt: existing?.deletedAt ?? deletedAt, relayCleaned });
       save(records);
     },
+    all() {
+      return [...read().values()];
+    },
     pending() {
       return [...read().values()].filter(({ relayCleaned }) => !relayCleaned)
         .sort((a, b) => a.deletedAt - b.deletedAt);

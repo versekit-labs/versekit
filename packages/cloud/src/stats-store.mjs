@@ -5,7 +5,7 @@ import { reservePrivateFile, transaction } from "./control-store.mjs";
 // Stats live apart from the control database so bulk writes never hold the lock that login and
 // device.refresh wait on (docs/design/ACCOUNT-DATA-2026-12-05.md §5.4).
 const schema = readFileSync(new URL("./stats.sql", import.meta.url), "utf8");
-const applicationId = 0x48495354; // HIST
+export const statsApplicationId = 0x48495354; // HIST
 const schemaVersion = 1;
 const hourMs = 3_600_000;
 const dayMs = 86_400_000;
@@ -55,19 +55,20 @@ const detailRow = (next, old) => ({
 
 const commentRow = (next) => ({ comments_json: encode(next.comments) });
 
-export function openStatsStore(filename, { clock = Date.now, onCleanupError = () => {} } = {}) {
+export function openStatsStore(filename, { clock = Date.now, onCleanupError = () => {}, maintenance = false } = {}) {
   reservePrivateFile(filename, "数据库");
   const db = new DatabaseSync(filename);
   let timer;
   try {
+    if (maintenance) db.exec("PRAGMA secure_delete = ON;");
     db.exec("PRAGMA busy_timeout = 5000;");
     transaction(db, () => {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
       const { user_version: version } = db.prepare("PRAGMA user_version").get();
-      if (id === applicationId && version === schemaVersion) return;
+      if (id === statsApplicationId && version === schemaVersion) return;
       const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
       if (id !== 0 || version !== 0 || hasObjects) throw new Error("文件不是受支持的 Hifabu 数据库。");
-      db.exec(`${schema}\nPRAGMA application_id = ${applicationId}; PRAGMA user_version = ${schemaVersion};`);
+      db.exec(`${schema}\nPRAGMA application_id = ${statsApplicationId}; PRAGMA user_version = ${schemaVersion};`);
     });
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 
@@ -182,7 +183,7 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
       }
       timer = setTimeout(scheduledCleanup, dayMs).unref();
     }
-    scheduledCleanup();
+    if (!maintenance) scheduledCleanup();
 
     return {
       cleanup,
