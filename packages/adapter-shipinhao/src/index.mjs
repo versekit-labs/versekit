@@ -23,7 +23,7 @@ import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserRea
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { planDraft } from "./copy.mjs";
 import { fillDraft, CREATE } from "./form.mjs";
-import { probeLogin, startQrLogin, qrLoginStatus, EXPIRED_DETAIL } from "./login.mjs";
+import { cancelQrLogin, probeLogin, startQrLogin, qrLoginStatus, EXPIRED_DETAIL } from "./login.mjs";
 
 export { planDraft, checkShortTitle, checkDescription, shipinhaoParams } from "./copy.mjs";
 
@@ -94,6 +94,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   try {
     if (!tab) {
       tab = await openCreatorTab({ accountId, onNote });
+      if (await probeLogin(tab) === "expired") throw new AdapterError("auth", EXPIRED_DETAIL);
       await tab.goto(CREATE);
     }
     const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, { step, dryRun: dryRun === "form", signal, onUploadProgress, ...fillOptions });
@@ -149,6 +150,7 @@ async function check(ctx = {}) {
   } finally {
     if (!ctx.tab) {
       if (!reusedVisible) await closeAccount(accountId).catch(() => {});
+      else await tab?.close().catch(() => {});
     }
   }
 }
@@ -179,5 +181,6 @@ export default {
   sample: createBrowserSample({ platform: "shipinhao", label: "视频号", loginDetail: EXPIRED_DETAIL }, { open: openCreatorTab }),
   /** 网页扫码（ACC-v3-login-01 的做法）：vk 的 account.login.qr / login.status 委托到这两个。 */
   loginQr: startQrLogin,
+  cancelQrLogin,
   loginStatus: qrLoginStatus,
 };

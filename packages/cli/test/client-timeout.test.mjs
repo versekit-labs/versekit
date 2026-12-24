@@ -34,6 +34,9 @@ test("ACC-login-status-01: CLI 对登录状态和其他命令使用各自的超�
     if (req.url === "/api/accounts/slow/login/status") {
       setTimeout(() => res.end(JSON.stringify(loginResult)), 35_000 / timeScale);
     }
+    if (req.url === "/api/accounts/slow/check") {
+      setTimeout(() => res.end(JSON.stringify({ state: "ok" })), 60_000 / timeScale);
+    }
   });
   const closeDaemon = () => new Promise((resolve) => {
     daemon.close(resolve);
@@ -85,10 +88,25 @@ test("ACC-login-status-01: CLI 对登录状态和其他命令使用各自的超�
       });
     });
 
+    await t.test("视频号首页等到 60 秒才答复时，账号检查仍能拿到结果", async () => {
+      const { stdout } = await run(90_000, "account", "check", "slow");
+      assert.deepEqual(JSON.parse(stdout), { state: "ok" });
+    });
+
+    await t.test("账号检查超过 90 秒提示稍后再查", async () => {
+      await assert.rejects(run(90_000, "account", "check", "pending"), (error) => {
+        assert.equal(error.code, 1);
+        assert.equal(JSON.parse(error.stdout).error.message, "账号检查还没完成，稍后再查一次");
+        return true;
+      });
+    });
+
     assert.deepEqual(requests, [
       "POST /api/accounts/slow/login/status",
       "POST /api/accounts/pending/login/status",
       "GET /api/today",
+      "POST /api/accounts/slow/check",
+      "POST /api/accounts/pending/check",
     ]);
   } finally {
     await closeDaemon();
