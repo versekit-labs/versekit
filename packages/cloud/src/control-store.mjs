@@ -100,9 +100,6 @@ export function openControlStore(filename, { clock = Date.now } = {}) {
         coalesce(capacity_bytes, ?) AS capacityBytes
       FROM user LEFT JOIN relay_grant ON relay_grant.user_id = user.id WHERE user.id = ?
     `);
-    const requestGrant = db.prepare(`
-      UPDATE relay_grant SET requested_at = ? WHERE user_id = ? AND enabled = 0 AND requested_at IS NULL
-    `);
     const updateGrant = db.prepare(`
       UPDATE relay_grant SET enabled = coalesce($enabled, enabled), capacity_bytes = coalesce($capacity, capacity_bytes),
         requested_at = CASE WHEN $enabled IS NULL THEN requested_at ELSE NULL END,
@@ -119,7 +116,7 @@ export function openControlStore(filename, { clock = Date.now } = {}) {
             coalesce((SELECT max(last_seen_at) FROM device WHERE user_id = u.id), 0),
             coalesce((SELECT max(created_at) FROM session WHERE user_id = u.id), 0)) AS lastActivityAt
       FROM user u LEFT JOIN relay_grant g ON g.user_id = u.id
-      ORDER BY (g.requested_at IS NULL), g.requested_at, u.email
+      ORDER BY u.email
     `);
     const deleteUser = db.prepare("DELETE FROM user WHERE id = ?");
     const addDevice = db.prepare(`
@@ -269,15 +266,6 @@ export function openControlStore(filename, { clock = Date.now } = {}) {
       },
 
       relayGrant,
-
-      requestRelay(userId) {
-        return transaction(db, () => {
-          if (!findUser.get(userId)) return null;
-          ensureGrant.run(userId);
-          const { changes } = requestGrant.run(clock(), userId);
-          return { grant: relayGrant(userId), changed: changes > 0 };
-        });
-      },
 
       setRelayGrant(userId, { enabled, capacityBytes }) {
         return transaction(db, () => {

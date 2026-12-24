@@ -129,15 +129,15 @@ function refreshFixtureVersionLock(plugin, versionHelper) {
   writeFileSync(join(plugin, "version-lock.json"), contentLock);
 }
 
-test("ACC-sitefix-01：插件页双语说明传片开通，以及经同意下载 Node.js 的唯一额外域名", () => {
+test("ACC-sitefix-01 / ACC-direct-09：插件页双语说明直接传片，以及经同意下载 Node.js 的唯一额外域名", () => {
   const html = renderPluginHtml({}, { allowPlaceholders: true });
   const before = html.match(/<section id="before-you-start">([\s\S]*?)<\/section>/)[1];
-  assert.match(before, /href="\.\.\/account">My Hifabu.*turn it on manually.*one working day/i);
-  assert.match(before, /href="\.\.\/account">「我的 Hifabu」.*申请开通.*人工开通.*通常一个工作日/);
+  assert.match(before, /install Tailscale on both and sign in to the same Hifabu account/i);
+  assert.match(before, /两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。/);
   assert.match(html, /downloads it once from nodejs\.org with your consent/);
   assert.match(html, /经你同意从 nodejs\.org 下载一次/);
-  assert.match(html, /your upload resumes automatically/);
-  assert.match(html, /开通后会自动接着传/);
+  assert.match(html, /sends it automatically when the computers can connect/);
+  assert.match(html, /连上后会自动送过去/);
   assert.deepEqual(manifest.network.hosts, ["hifabu.com", "nodejs.org"]);
 
   const notes = renderInstallTxt({}, { allowPlaceholders: true });

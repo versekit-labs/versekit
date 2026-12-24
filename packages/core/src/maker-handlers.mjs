@@ -176,11 +176,11 @@ function alignDeliveryCovers(cuts, pathOf) {
 
 export const OFFLINE_QUEUE_MESSAGE = "已经排队。这台电脑开着就会接着传；重启后，下次用 Hifabu 时接着传。";
 const SPACE_QUEUE_MESSAGE = "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。";
-const RELAY_DISABLED_MESSAGE = "传片还没开通：到 hifabu.com 的「我的 Hifabu」点「申请开通」，通常一个工作日。";
-export const RELAY_DISABLED_QUEUE_MESSAGE = RELAY_DISABLED_MESSAGE + "开通后会自动接着传，不用再说";
+export const DIRECT_TRANSFER_SETUP = "两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。";
+export const DIRECT_QUEUE_MESSAGE = "暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。";
 const PUBLISHER_UPDATE_MESSAGE = "发布机上的 Hifabu 版本旧，暂时收不了这一期：在那台电脑的「系统」页点「现在更新」，更新后会自动收下，不用重新交。";
 export function relayQueueBlockMessage(code) {
-  if (code === "relay_disabled") return RELAY_DISABLED_QUEUE_MESSAGE;
+  if (code === "relay_disabled") return DIRECT_QUEUE_MESSAGE;
   if (code === "disk_low" || code === "quota_exceeded") return SPACE_QUEUE_MESSAGE;
 }
 export const relayInterrupted = (code) => code === "unreachable" || code === "interrupted";
@@ -309,7 +309,7 @@ async function estimateTransfer(cfg, files, details) {
   const warning = error && {
     code: error.code,
     message: cfg.direct ? "暂时查不到发布机上已有的文件，未确认的文件按需要上传估算。"
-      : error.code === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。",
+      : error.code === "relay_disabled" ? DIRECT_QUEUE_MESSAGE : "未能核对 Hifabu 上的已有文件，未确认的文件按需要上传估算。",
   };
   const totalBytes = files.reduce((n, { size }) => n + size, 0);
   const bytes = estimates.reduce((n, estimate) => n + estimate.bytes, 0);
@@ -347,10 +347,10 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       ...(row.deliveryRoute === "direct" && { route: "direct" }), ...(row.publisherName && { publisherName: row.publisherName }) };
     if (state === "queued") {
       const { errorCode, retryAt } = row;
-      const reason = errorCode === "relay_disabled" ? RELAY_DISABLED_QUEUE_MESSAGE : row.reason;
+      const reason = errorCode === "relay_disabled" || (row.directQueue && errorCode === "publisher_unavailable")
+        ? DIRECT_QUEUE_MESSAGE : row.reason;
       let message = "已登记，等后台上传。";
-      if (row.directQueue) message = row.reason;
-      else if (errorCode === "relay_disabled") message = reason;
+      if (row.directQueue || errorCode === "relay_disabled") message = reason;
       else if (uploadQueue?.background && (row.hold || relayQueueBlockMessage(errorCode) || relayInterrupted(errorCode) ||
           ["group_not_found", "publisher_unavailable"].includes(errorCode))) {
         message = reason ?? message;
@@ -592,7 +592,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         const message = noReachableRoute && pendingMessage ? `${pendingMessage}投递 ${job.id}。`
           : direct ? `已登记，后台会交给${publisherName || "发布机"}。投递 ${job.id}。`
           : relayDisabled
-          ? `已排队，投递 ${job.id}。${RELAY_DISABLED_QUEUE_MESSAGE}`
+          ? `${DIRECT_QUEUE_MESSAGE}投递 ${job.id}。`
           : warnings.some(({ code }) => relayInterrupted(code)) && uploadQueue.background
           ? `${OFFLINE_QUEUE_MESSAGE}发布机连上后会自动收下。投递 ${job.id}。`
           : warnings.some(({ code }) => relayQueueBlockMessage(code)) && uploadQueue.background
@@ -601,7 +601,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
           ? `已排队，投递 ${job.id}。下次交付会继续${needsUpload ? "上传" : "提交清单"}。`
           : `已登记，投递 ${job.id}，后台会${needsUpload ? "上传" : "提交清单"}。` +
             (warnings.some(({ code }) => code === "group_snapshot_unavailable") ? "发布机连上后会自动收下。" : "");
-        const warning = relayDisabled ? { code: "relay_disabled", message: RELAY_DISABLED_QUEUE_MESSAGE }
+        const warning = relayDisabled ? { code: "relay_disabled", message: DIRECT_QUEUE_MESSAGE }
           : warnings[0] ?? (sent?.failure && { code: sent.failure.code, message: sent.failure.message });
         return { id: job.id, state: "pending", group: groupName, ...result, ...deliveryNotes(), message: advisory + message,
           ...(direct && { route: "direct" }), ...(publisherName && { publisherName }), ...(warning ? { warning } : {}) };
@@ -616,13 +616,13 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         return submitted(delivery);
       } catch (err) {
         const errorCode = err.code ?? "upload_failed";
-        const nextStep = err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "等 Hifabu 有足够的传片空间后再试。"
-          : errorCode === "relay_disabled" ? RELAY_DISABLED_MESSAGE
+        const nextStep = errorCode === "relay_disabled" ? DIRECT_TRANSFER_SETUP : err.hint ?? (errorCode === "disk_low" || errorCode === "quota_exceeded" ? "等 Hifabu 有足够的传片空间后再试。"
           : "请在 Hifabu 查看这条投递的失败原因。");
-        const failed = { ...upload, updatedAt: Date.now(), errorCode, reason: err.message, nextStep };
+        const reason = errorCode === "relay_disabled" ? DIRECT_TRANSFER_SETUP : err.message;
+        const failed = { ...upload, updatedAt: Date.now(), errorCode, reason, nextStep };
         state.finishJob(id, failed, Date.now() - RETENTION_MS);
         onFailure(id, failed);
-        throw Object.assign(err, { hint: `${nextStep} 投递号 ${id}` });
+        throw Object.assign(err, { message: reason, hint: `${nextStep} 投递号 ${id}` });
       } finally {
         uploading.delete(id);
       }

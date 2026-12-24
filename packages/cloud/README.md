@@ -22,7 +22,7 @@
 
 已登录的用户可以在「我的 Hifabu」查看自己接入的机器，并点「退出这台」。CLI 对应 `hifabu-cloud device list` 和 `hifabu-cloud device revoke <机器 id>`，会话通过 `HIFABU_SESSION_TOKEN` 提供。退出后，机器刷新会被拒绝，已签发令牌在一小时内到期。
 
-`hifabu-cloud relay grant status` 查看当前账号传片状态，`hifabu-cloud relay grant request` 提交开通申请。申请显示在管理页。所有者用 `hifabu-cloud user list` 查看账号 ID 和用量，用 `hifabu-cloud relay grant set <账号 id> on` 或 `off` 开关传片。关闭后，账号页显示「传片已被关闭」，用户可再次申请。新账号容量默认为 10 GB。指定 `keep <容量 GB>` 可单独修改容量。机器在下次刷新时取得新设置。
+`hifabu-cloud relay grant status` 查看当前账号传片状态。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。所有者用 `hifabu-cloud user list` 查看账号 ID 和用量，用 `hifabu-cloud relay grant set <账号 id> on` 或 `off` 开关传片。开关只控制中转。新账号容量默认为 10 GB。指定 `keep <容量 GB>` 可单独修改容量。机器在下次刷新时取得新设置。
 
 所有者在管理页点「删除账号」后输入待删除账号的完整邮箱。CLI 对应 `hifabu-cloud user delete <账号 id> <完整邮箱>`。账号服务先等中转确认删除目录，再删除控制库里的账号及关联行。若中转暂不可用或仍有请求正在处理，页面显示失败并可重试。中转的用量及删除接口以既有 Ed25519 公钥验证短期控制凭据，每个凭据绑定一个账号和一种操作。删除后，中转保留一小时的散列撤销记录，阻止已签发的机器令牌重建目录。
 

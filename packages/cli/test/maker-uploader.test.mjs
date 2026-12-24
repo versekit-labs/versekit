@@ -285,7 +285,7 @@ if (process.argv[2] === "--interactive-fixture") {
   test("ACC-plugin-flow-03/10: capacity and a disabled upload stay queued with a longer delay", { timeout: 15_000 }, async (t) => {
     for (const [code, status, message] of [
       ["disk_low", 507, "Hifabu 传片空间暂时满了，已排队，空出来会自动接着传。"],
-      ["relay_disabled", 403, "传片还没开通：到 hifabu.com 的「我的 Hifabu」点「申请开通」，通常一个工作日。开通后会自动接着传，不用再说"],
+      ["relay_disabled", 403, "暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。"],
     ]) {
       await t.test(code, async (t) => {
         const { directory, fixture } = await setup(t);

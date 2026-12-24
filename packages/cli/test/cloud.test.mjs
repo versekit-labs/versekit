@@ -152,7 +152,13 @@ test("CLI 等待本地 IPC 就绪，慢 HTTP 响应也不会触发重复启动",
     return this;
   });
 
-  startup = startDaemon({ port: 0, offline: true, handlers: { now: () => ({ fixture: "ready" }) } });
+  startup = startDaemon({
+    port: 0, offline: true,
+    handlers: {
+      now: () => ({ fixture: "ready" }),
+      "cloud.status": () => ({ email: "demo@example.test", role: "maker", loggedIn: true, relayEnabled: false }),
+    },
+  });
   await Promise.race([socketRequested.promise, startup]);
   assert.equal(readDaemonReady(socket), null);
   const rejectSpawn = () => assert.fail("CLI 试图另起一个 serve");

@@ -995,7 +995,8 @@
   // ── 接收成片 ───────────────────────────────────────────────────────────────
   const relayFailures = () => ui.relay?.failures ?? [];
   const relayWaiting = () => ui.relay?.waiting ?? [];
-  const receiveBroken = () => Boolean((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error"));
+  const directTransferOnly = () => Boolean(ui.cloud?.loggedIn && ui.cloud.relayEnabled === false);
+  const receiveBroken = () => Boolean(!directTransferOnly() && ((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error")));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
 
   function relayFailureRows() {
@@ -1026,13 +1027,13 @@
   function relayRows() {
     const r = ui.relay;
     const s = ui.cloud;
+    if (directTransferOnly()) return "<span>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</span>";
     if (r?.offline) return "<span>离线模式，不接收</span>";
-    if (s?.loggedIn && s.reachable !== false && !s.relayEnabled) return '<span>没开通 <a class="btn" href="https://hifabu.com/account" target="_blank" rel="noopener noreferrer">申请开通</a></span><span class="sub">在打开的页面点「申请开通」，通常一个工作日，开通后这里会自己变。</span>';
     if (receiveBroken()) {
       const why = r?.lastError?.message;
       return `<span>连不上</span>${why ? `<span class="sub">${esc(why.replace(/中转/g, "传片服务"))}</span>` : ""}`;
     }
-    if (!r?.configured && !s?.relayEnabled) return `<span>${r ? "没开通" : "读不到"}</span>`;
+    if (!r?.configured && !s?.relayEnabled) return `<span>${r ? "还没接入" : "读不到"}</span>`;
     const recent = r?.recent?.find((x) => x.state === "ingested") ?? ui.cloudRecent;
     const got = recent ? `上次收到${recent.title ? `「${esc(recent.title)}」` : ""} ${esc(whenText(recent.at))}` : "还没收到过";
     const dl = r?.downloading?.length

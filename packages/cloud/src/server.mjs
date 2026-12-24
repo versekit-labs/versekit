@@ -369,12 +369,6 @@ export function createCloudServer({
     async "relay.grant.status"(req, res, args, session) {
       json(res, 200, await grantFor(session.id));
     },
-    "relay.grant.request"(req, res, args, session) {
-      if (isDeleting(session.id)) return accountFailure(req, res, 409, "account_delete_in_progress", session, "/account");
-      const { grant, changed } = store.requestRelay(session.id);
-      if (changed) log.record("relay_requested");
-      return wantsHtml(req) ? redirect(res, "/account") : json(res, 200, grant);
-    },
     "relay.grant.set"(req, res, { accountId, state, capacityGb }, session) {
       const flag = state === "on" || state === "off";
       const capacityBytes = capacityGb == null ? undefined : Math.round(capacityGb * 1_000_000_000);

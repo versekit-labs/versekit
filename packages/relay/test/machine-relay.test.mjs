@@ -72,7 +72,7 @@ test("ACC-cloud-08 离线验签，拒绝过期、篡改、其他签名方、未�
   }
   const disabled = await send(issue(A, "executor", 1000, false), "GET", "/deliveries");
   assert.equal(disabled.status, 403);
-  assert.match((await disabled.json()).message, /还没开通.*申请开通/);
+  assert.deepEqual(await disabled.json(), { error: "relay_disabled", message: "两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。" });
   for (const res of [await send(maker, "GET", "/deliveries"), await send(executor, "POST", "/deliveries", "{}")]) {
     assert.equal(res.status, 401);
   }

@@ -352,7 +352,7 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
     relayEnabled = false;
     writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled, relayUrl: null }), { mode: 0o600 });
     const queued = await push(3);
-    assert.equal(queued.message, `发布机现在连不上，这一期先在这台电脑上排着。两台都开着、连得上时会自动交过去。投递 ${queued.id}。`);
+    assert.equal(queued.message, `暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。投递 ${queued.id}。`);
     await eventually(() => {
       const path = join(fixture.dataDir, "queue", `${queued.id}.json`);
       return existsSync(path) && JSON.parse(readFileSync(path, "utf8")).job?.directQueue;
