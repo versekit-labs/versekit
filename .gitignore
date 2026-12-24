@@ -5,6 +5,8 @@ node_modules/
 *.db-wal
 *.db-shm
 coverage/
+# 本仓库没有运行时依赖，不跟踪锁文件；建 worktree 时的 npm install 会生成它。
+/package-lock.json
 
 # 发版时生成的 YouTube 应用凭证随安装包分发。
 /packages/adapter-youtube/src/builtin-app.json

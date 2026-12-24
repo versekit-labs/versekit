@@ -656,7 +656,7 @@ export function dirtyReason(porcelainIgnored, unpushed) {
   const lines = String(porcelainIgnored ?? "").split("\n").filter(Boolean);
   if (lines.some((l) => !l.startsWith("!!") && l !== "?? package-lock.json")) return "有未提交的改动";
   if (Number(unpushed) > 0) return `有 ${unpushed} 个提交不在任何远端`;
-  const kept = lines.filter((l) => l.startsWith("!!")).map((l) => l.slice(3)).filter((f) => !disposable(f));
+  const kept = lines.filter((l) => l.startsWith("!!")).map((l) => l.slice(3)).filter((f) => f !== "package-lock.json" && !disposable(f));
   if (kept.length) return `有被忽略但可能要留的文件（${kept.slice(0, 3).join("、")}${kept.length > 3 ? " 等" : ""}）`;
   return null;
 }

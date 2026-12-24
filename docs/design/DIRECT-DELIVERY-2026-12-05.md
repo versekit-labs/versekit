@@ -165,7 +165,9 @@
 - 旧制作机遇到新发布机：照旧走中转。
 - **中转关掉之前**，要给制作机插件设最低版本，否则旧插件没有路可走。这一条进中转下线的检查单。
 
-## 6. 要在真机上测的（未核实）
+## 6. 真机验证
+
+### 两台 Mac（待测）
 
 做完 ACC-direct-03、04 后，所有者在两台 Mac 上各测一次，结果写回本节：
 
@@ -176,6 +178,71 @@
 - Tailscale 走中继时 188MB 成片的实际耗时。
 
 如果防火墙会弹：系统页那句状态在没收到过任何直连时加一句「如果系统问是否允许 Hifabu 接收连接，选允许」。不做别的处理。
+
+### Windows 发布机 0.4.21（#1071，2026-12-24）
+
+在所有者的 Windows 测试机上验证。Windows 安装 Tailscale，Clash 开着 TUN，WSL Ubuntu 与发布机在同一台电脑。WSL 里的测试制作机使用独立数据目录。Mac 制作机用的是原有登录和默认数据目录，没有按 #1071 的要求隔离，期间临时移开过它的发布机列表缓存，程序随后自动重建。三期素材由 FFmpeg 生成，标题均含「测试」。Windows 收件命令从 WSL 的 `/mnt/c` 调用 Windows PowerShell，先设置 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。保留原网络和防火墙设置。
+
+1. **版本与收件监听通过。** 本轮开始时已升级。Windows `hifabu version --json` 返回 `version=0.4.21`、`display=0.4.21+1eda7ac`。`hifabu inbox status --human` 返回：
+
+   ```text
+   收件服务正在运行 · 端口 23498 · 监听 127.0.0.1、<Windows Tailscale IPv4>、<Windows Tailscale IPv6>
+   上次登记 2026/12/23 22:33:36 · 成功
+   ```
+
+2. **Mac 到 Windows 端口可达，无签名被拒，通过。** `curl --noproxy '*' -i 'http://<Windows Tailscale IPv4>:23498/api/deliveries'` 返回以下结果，首测耗时约 13 ms。Windows 入站规则未见新增 Node 或 Hifabu 规则。远程操作看不到 Windows 桌面，**未确认**是否弹防火墙询问，选「取消」后能否收件**没测**。
+
+   ```text
+   HTTP/1.1 401 Unauthorized
+   {"error":"unauthorized","message":"发布机无法验证收件请求"}
+   ```
+
+3. **同一账号登录通过。** 三台登录的是同一个 Hifabu 账号，是所有者自己的账号，不是专用测试账号。Windows 发布机和 WSL 测试制作机由所有者当天授权，Mac 制作机用原有登录。作品只交到这台 Windows 独有的账号组 `win1041`，全部停在待确认，以免误发。Windows `hifabu cloud status --json` 的脱敏字段为 `{"loggedIn":true,"role":"executor","reachable":true,"relayEnabled":true}`。
+
+4. **另一台电脑 Mac，小视频直交不通过。** 制作机 `hifabu work push <清单.json>` 登记投递 `dl_6ecf75696c88ef34`（11,697,022 字节），回复「发布机现在连不上，这一期先在这台电脑上排着…」，`warning.code=unreachable`。`hifabu status --details` 的对应字段为 `{"selected":{"kind":"relay"},"attempts":[]}`。6 秒后 `hifabu delivery list` 已显示 `uploading`、52%。制作机的发布机列表在 Windows 登录前取过，当时只有一台 Mac 发布机，缓存有效期为一小时。`maker-inbox.mjs` 的 `select()` 在缓存里找不到合适的发布机时未重新获取列表。协调器在 Windows 执行 `hifabu relay pull` 后，用本机 `GET /api/works` 和 `GET /api/publishes` 确认 `work_3ce768r9as`、`pub_omv7tg69hl` 已到，稿件状态为 `pending_confirm`。
+
+5. **同机 WSL Ubuntu（镜像网络）直交不通过。** `wslinfo --networking-mode` 返回 `mirrored`。制作机 `hifabu work push <清单.json>` 登记 `dl_4453a27986174773`（13,721,089 字节，约 13.1 MiB）。两次远端探测均为 `unreachable`，分别用时 21 ms、3 ms，选路诊断的 `selected.kind` 为 `relay`。Windows 上 `work_tk0hom9a1c`、`pub_cvgrayg2hw` 已到，稿件状态为 `pending_confirm`。从该 WSL 执行 `curl -s -o /dev/null -m 6 --noproxy '*' -w '%{http_code}' 'http://<Mac Tailscale IPv4>:50165/'` 返回 `401`，耗时约 33 ms，验证了跨机端口可达。**另一台电脑的 WSL 向 Windows 发布机交付没测，WSL 默认 NAT 网络模式没测。** 在同机 WSL 只读复核的输出如下：
+
+   ```text
+   $ curl --noproxy '*' -sS -o /dev/null -w 'HTTP %{http_code}\n' 'http://<Windows Tailscale IPv4>:23498/api/deliveries'
+   curl: (7) Failed to connect to <Windows Tailscale IPv4> port 23498 after 0 ms: Couldn't connect to server
+   HTTP 000
+   $ curl --noproxy '*' -sS -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:23498/api/deliveries
+   HTTP 401
+   ```
+
+6. **超过 100 MB 的视频直交通过。** 暂时移开该 Mac 制作机默认数据目录里的发布机列表缓存后，`hifabu work push <清单.json>` 登记 `dl_a757c2e44ef437a3`（134,889,319 字节，约 128.6 MiB），回复「已登记，后台会交给Dorothy。投递 dl_a757c2e44ef437a3。」`route=direct`，唯一一次探测为 `kind=remote`、`result=connected`、`elapsedMs=42`。从 03:35:29.7 UTC 开始执行命令，到同一台 Mac 在 03:35:47.9 UTC 前由 `hifabu delivery show dl_a757c2e44ef437a3` 看到 `awaiting_confirmation`，端到端用时上限约 18 秒。按两端实测约 38 秒的时钟差推算，从选中直连到 Windows 建出作品约 8 秒，估计误差数秒。
+
+   ```text
+   已经直接交到Dorothy。到了。新增 1 条、更新 0 条，1 条等你确认。
+   ```
+
+   Windows 的 `work_3kjqz9cfyk`、`pub_tdbycx8nis` 已到，稿件状态为 `pending_confirm`。两次 `hifabu relay status` 都只记录了另两期传片，未出现这一期。传片服务端列表未单独核对。`tailscale ping <Windows Tailscale IPv6>` 观测到 Mac 到 Windows 的 Tailscale 直连，约 4 ms，未经过 Tailscale 中继。
+
+以上是修复前的结果。第 4、5 项由 #1074（PR #1076，完整插件 0.3.27）修复，协调器在同一天用同样的机器和账号复测。
+
+#### 修复后复测（完整插件 0.3.27，发布机仍是 0.4.21）
+
+两次复测前都把制作机的发布机列表缓存改成「5 分钟前取过、里面没有这台 Windows」，重现第 4 项的起因。素材与修复前相同，只换了作品标识和标题。
+
+| 制作机 | 投递 | 结果 |
+|---|---|---|
+| 另一台电脑（Mac，合并后的 main `30f92c3`） | `dl_b677d39fa9b777df`，11,697,022 字节 | **直交通过。** `route=direct`，唯一一次探测 `kind=remote`、`result=connected`、`elapsedMs=43`。命令约 1.6 秒返回，回复「已登记，后台会交给Dorothy。…」。6 秒后查询已是 `awaiting_confirmation`，消息「到了。新增 1 条、更新 0 条，1 条等你确认。」 |
+| 同机 WSL Ubuntu（镜像网络，合并前的 `5f8168b`） | `dl_6e69e15802bc00f4`，13,721,089 字节 | **直交通过。** `route=direct`，25 ms 连上，命令约 3.5 秒返回，回复「已经直接交到Dorothy。…」 |
+
+Windows 上对应的 `work_446wfrsa7s` / `pub_ywqe01139p` 和 `work_anppbq9maz` / `pub_bzuvexph78` 均为 `pending_confirm`。Mac 那一期的成片路径在 `inbox-files` 下，WSL 那一期同样在 `inbox-files`，不在 `relay-inbox`。`hifabu relay status` 的记录里只有修复前走传片的两期，没有这两期。Mac 的列表缓存在交付时自动刷新，重新出现这台 Windows。
+
+#### 没测的
+
+- 另一台电脑里的 WSL 交到 Windows 发布机。只分别测了另一台电脑（Mac）和同机 WSL。
+- WSL 默认的 NAT 网络模式。没有改所有者机器的网络模式。
+- Windows 首次接收时有没有弹防火墙询问，以及选「取消」后还能不能收。远程操作看不到桌面，只确认了入站规则没有新增 Node 或 Hifabu 条目。
+- 修复后改走传片时的新提示文案，只有离线测试，没有真机记录。
+- 传片服务端的投递列表没有单独核对，「没走传片」依据的是选路记录、成片所在目录和发布机的传片记录。
+
+#### 清理
+
+五期测试稿件都没有发布到内容平台，已用 `hifabu work settle` 收起，平台稿状态为 `canceled`。WSL 测试制作机已退出登录，测试目录已删除。Windows 发布机保留登录。
 
 ## 7. 验收口径
 
