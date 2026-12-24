@@ -368,7 +368,7 @@ test("ACC-direct-10(c–d): both makers read the registry once and preserve the 
   const credential = JSON.parse(readFileSync(fixture.credentialPath, "utf8"));
   const cachePath = join(fixture.dataDir, `inbox-${credential.accountId}-publishers.json`);
   const device = { id: "publisher", name: "剪辑室发布机" };
-  const old = { device, reportedAt: Date.now() - 60_000, groups: [{ name: "旧组", accounts: [] }] };
+  const old = { device, reportedAt: Date.now() - 25 * 60 * 60_000, groups: [{ name: "旧组", accounts: [] }] };
   const current = { device, reportedAt: Date.now(), groups: [{ name: "改名组", accounts: [] }] };
   fixture.groupSnapshot = { ...old, groups: [{ name: "中转旧组", accounts: [] }] };
   const row = { deviceId: device.id, name: device.name, lastSeenAt: current.reportedAt,
