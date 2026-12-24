@@ -27,6 +27,7 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
+import { flushOperationFailures, recordOperationFailure } from "./events.mjs";
 import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
@@ -145,31 +146,24 @@ function firstImageOf(p) {
 
 /** Resolve a saved version or platform draft to its local media file. */
 function resolveMediaPath(versionId, { cover = false, publishId = null, slot = null } = {}) {
-  try {
-    if (publishId) return publishCoverFile(publishId, slot);
-    if (typeof versionId !== "string" || !versionId.trim()) return null;
-    const row = open().prepare("SELECT asset_path, meta_json FROM cut_version WHERE id = ?").get(versionId);
-    // 入库封面（ACC-v3-fid-10 / ACC-layout-03）：只认库里这个版本 meta.cover / meta.covers 指向的文件，URL 不带任何路径。
-    let c = null;
-    if (cover) {
-      let meta = null;
-      try { meta = JSON.parse(row?.meta_json ?? "null"); } catch { meta = null; }
-      if (slot) {
-        const bySlot = meta?.covers && typeof meta.covers === "object" && Object.hasOwn(meta.covers, slot) ? meta.covers[slot] : null;
-        return typeof bySlot === "string" && bySlot ? bySlot : null;
-      }
-      c = meta?.cover;
-      if (typeof c === "string" && c) return c;
+  if (publishId) return publishCoverFile(publishId, slot);
+  if (typeof versionId !== "string" || !versionId.trim()) return null;
+  const row = open({ readonly: true }).prepare("SELECT asset_path, meta_json FROM cut_version WHERE id = ?").get(versionId);
+  // 入库封面（ACC-v3-fid-10 / ACC-layout-03）：只认库里这个版本 meta.cover / meta.covers 指向的文件，URL 不带任何路径。
+  if (cover) {
+    const meta = JSON.parse(row?.meta_json ?? "null");
+    if (slot) {
+      const bySlot = meta?.covers && typeof meta.covers === "object" && Object.hasOwn(meta.covers, slot) ? meta.covers[slot] : null;
+      return typeof bySlot === "string" && bySlot ? bySlot : null;
     }
-    const asset = row?.asset_path ?? null;
-    if (!asset) return null;
-    // 图片目录：不管要封面还是要素材，都给第一张图；视频与单图没有入库封面时 cover=1 保持 404（页面退首帧）。
-    const img = firstImageOf(asset);
-    if (cover && img === asset) return null;
-    return img;
-  } catch {
-    return null;
+    if (typeof meta?.cover === "string" && meta.cover) return meta.cover;
   }
+  const asset = row?.asset_path ?? null;
+  if (!asset) return null;
+  // 图片目录：不管要封面还是要素材，都给第一张图；视频与单图没有入库封面时 cover=1 保持 404（页面退首帧）。
+  const img = firstImageOf(asset);
+  if (cover && img === asset) return null;
+  return img;
 }
 
 /** `bytes=0-1023` → { start, end }；不合法返回 null（调用方回 416）。 */
@@ -474,6 +468,36 @@ function audit({ command, args, origin, actor, result, reason }) {
   }
 }
 
+const FAILURE_TRACES = {
+  "cut.edit": ["cut_edit_failed", "没能保存成片修改，请重新打开作品后再试。"],
+  "publish.edit": ["publish_edit_failed", "没能保存平台稿修改，请重新打开作品后再试。"],
+  "publish.approve": ["publish_approve_failed", "暂时没能确认这些平台稿，请稍后重试。"],
+  "publish.list": ["calendar_read_failed", "暂时读不到日历里的发布记录，请稍后重试。", true],
+  "relay.disconnect": ["relay_disconnect_failed", "没能保存传片服务的断开状态，请稍后重试。"],
+  "relay.pull": ["relay_pull_failed", "发布机暂时收不了成片，请稍后重试。"],
+  "account.login.cancel": ["login_cancel_failed", "发布机没能结束这次登录，请稍后再试。"],
+  "stats.works": ["stats_works_failed", "暂时读不到作品的统计数据，请稍后重试。", true],
+  "stats.posts": ["stats_posts_failed", "暂时读不到各平台的作品数据，请稍后重试。", true],
+  "stats.daily": ["stats_daily_failed", "暂时读不到按天的统计数据，请稍后重试。", true],
+  "collect.status": ["collect_status_failed", "暂时读不到账号的采集状态，请稍后重试。", true],
+  "work.list": ["work_list_failed", "暂时读不到作品列表和封面，请稍后重试。", true],
+  "work.add": ["work_ingest_failed", "没能把作品入库，请检查清单和素材。"],
+};
+const PUBLIC_EDIT_CODES = new Set(["E_REV_CONFLICT", "E_COPY_LIMIT", "E_TIME_PAST", "plan_daily_cap", "plan_min_gap"]);
+
+function traceCommandFailure({ name, args, refs, error, invalid = false, log }) {
+  const spec = FAILURE_TRACES[name];
+  if (!spec || (name === "publish.list" && args?.from == null && args?.to == null)) return null;
+  const [fallback, message, repeated] = spec;
+  const isPublicEdit = (name === "cut.edit" || name === "publish.edit") && PUBLIC_EDIT_CODES.has(error.code);
+  const error_code = error.traceCode ?? (isPublicEdit ? error.code : invalid && name === "publish.list" ? "calendar_invalid_range" : fallback);
+  const reason = error.traceMessage ?? (isPublicEdit ? error.message : invalid
+    ? name === "publish.list" ? "请同时填写有效的开始和结束日期。" : "提交的信息不完整或格式不对，请检查后重试。"
+    : message);
+  recordOperationFailure({ operation: name, error_code, message: reason, refs, repeated, log });
+  return { error_code, reason };
+}
+
 /** 页面不出现命令（ACC-v3-nocli-02）：成功结果里写给命令行看的 next / checkHint 提示，给页面时去掉。 */
 const COMMAND_RE = /\bvk [a-z]|\bnpm (?:run|install|test)\b|\bcurl \S|config\.json/;
 export function withoutCommandHints(result) {
@@ -580,6 +604,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     if (!loopback && !pathname.startsWith("/a/")) {
       return send(res, 403, { ok: false, error: { code: "forbidden", message: "这个接口只允许本机访问" } });
     }
+    flushOperationFailures();
 
     // 手机审批页：唯一允许从局域网访问的页面（安全边界见 serve 的 host 设置）。
     if (pathname.startsWith("/a/") && (req.method === "GET" || req.method === "POST")) {
@@ -589,16 +614,22 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     // 素材文件（今天页看片）。只在这里按 id 查库，URL 里的任何路径片段都不会被当成路径用。
     if ((req.method === "GET" || req.method === "HEAD") && pathname.startsWith("/media/")) {
       const publishEvidence = /^\/media\/publish-attempt\/([a-zA-Z0-9_-]+)\/(screenshot|description)$/.exec(pathname);
-      if (publishEvidence) return servePublishEvidence(req, res, publishEvidence[1], publishEvidence[2]);
       const publishCover = /^\/media\/publish\/([a-zA-Z0-9_-]+)\/cover$/.exec(pathname);
-      if (publishCover) return serveMedia(req, res, { publishId: publishCover[1], slot: url.searchParams.get("slot") });
-      let versionId = "";
+      const cover = Boolean(publishCover) || url.searchParams.get("cover") === "1";
       try {
-        versionId = decodeURIComponent(pathname.slice("/media/".length)).replace(/\/+$/, "");
-      } catch {
-        versionId = "";
+        if (publishEvidence) return servePublishEvidence(req, res, publishEvidence[1], publishEvidence[2]);
+        if (publishCover) return serveMedia(req, res, { publishId: publishCover[1], slot: url.searchParams.get("slot") });
+        let versionId = "";
+        try { versionId = decodeURIComponent(pathname.slice("/media/".length)).replace(/\/+$/, ""); } catch { /* 无效地址按找不到素材处理。 */ }
+        return serveMedia(req, res, { versionId, cover, slot: url.searchParams.get("slot") });
+      } catch (err) {
+        const code = "media_lookup_failed";
+        const message = `没能读取${publishEvidence ? "发布现场" : cover ? "封面" : "素材"}：暂时读不到作品库，请稍后重试。`;
+        const operation = publishEvidence ? "media.evidence" : cover ? "media.cover" : "media.asset";
+        log(`[daemon] ${operation} 失败（${err.code ?? err.name}）：${err.message}`);
+        recordOperationFailure({ operation, error_code: code, message, repeated: true, log });
+        return send(res, 500, { ok: false, error: { code, error_code: code, message } });
       }
-      return serveMedia(req, res, { versionId, cover: url.searchParams.get("cover") === "1", slot: url.searchParams.get("slot") });
     }
 
     // 浏览器打开的是本地控制台；/api/* 之外只有静态页。
@@ -641,17 +672,23 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
 
     if (!handler) {
       audit({ command, origin, actor, result: "error", reason: "not_implemented" });
-      return send(res, 501, { ok: false, error: { code: "not_implemented", message: `命令 ${hit.command} 还没有实现` } });
+      const trace = traceCommandFailure({ name: command.name, refs: hit.params, error: {}, log });
+      const message = trace && origin === "web" ? trace.reason : `命令 ${hit.command} 还没有实现`;
+      return send(res, 501, { ok: false, error: { code: "not_implemented", message, ...(trace && { error_code: trace.error_code }) } });
     }
 
     let args;
+    let input;
     try {
       const body = req.method === "GET" || req.method === "DELETE" ? {} : await readBody(req);
       const query = Object.fromEntries(url.searchParams.entries());
-      args = parseArgs(command, coerceArgs(command, { ...query, ...body, ...hit.params }));
+      input = { ...query, ...body, ...hit.params };
+      args = parseArgs(command, coerceArgs(command, input));
     } catch (err) {
       audit({ command, origin, actor, result: "rejected", reason: err.message });
-      return send(res, err.status ?? 400, { ok: false, error: { code: err.status === 413 ? "too_large" : "bad_request", message: err.message } });
+      const trace = traceCommandFailure({ name: command.name, args: input, refs: hit.params, error: err, invalid: true, log });
+      const message = trace && origin === "web" ? trace.reason : err.message;
+      return send(res, err.status ?? 400, { ok: false, error: { code: err.status === 413 ? "too_large" : "bad_request", message, ...(trace && { error_code: trace.error_code }) } });
     }
 
     try {
@@ -660,10 +697,15 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       log(`[daemon] ${command.name} ok ${Date.now() - started}ms`);
       return send(res, 200, { ...(origin === "web" ? withoutCommandHints(result) : result), ok: result.ok ?? true });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      audit({ command, args, origin, actor, result: "error", reason: message });
-      log(`[daemon] ${command.name} 失败：${message}`);
-      // 带上页面要用的结构化细节（只在有值时）：最近能排的时间、哪条平台稿、超限清单。code / message 不变。
+      const original = err instanceof Error ? err.message : String(err);
+      audit({ command, args, origin, actor, result: "error", reason: original });
+      log(`[daemon] ${command.name} 失败：${original}`);
+      const trace = traceCommandFailure({ name: command.name, args, refs: hit.params, error: err, log });
+      const keepReason = ["cut.edit", "publish.edit", "publish.approve", "relay.pull"].includes(command.name);
+      const systemError = !(err instanceof Error) || /^(?:ERR_|E[A-Z]+$)/.test(err.code ?? err.cause?.code ?? "");
+      const message = trace && (systemError || (origin === "web" && !keepReason)) ? trace.reason : original;
+      const includeTraceCode = trace && (origin === "web" || systemError || err.code == null || err.traceCode || PUBLIC_EDIT_CODES.has(err.code));
+      // 带上页面要用的结构化细节（只在有值时）：最近能排的时间、哪条平台稿、超限清单。
       const detail = {};
       if (Number.isFinite(err.suggestedAt)) detail.suggestedAt = err.suggestedAt;
       if (typeof err.publishId === "string") detail.publishId = err.publishId;
@@ -676,7 +718,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
         detail.blockers = err.blockers;
         for (const key of ["platform", "reason", "nextStep"]) if (typeof err[key] === "string") detail[key] = err[key];
       }
-      return send(res, 400, { ok: false, error: { code: err.code ?? "command_failed", message, ...detail, ...(err.hint && origin !== "web" ? { hint: String(err.hint) } : {}) } });
+      return send(res, 400, { ok: false, error: { code: err.code ?? "command_failed", message, ...detail, ...(includeTraceCode && { error_code: trace.error_code }), ...(err.hint && origin !== "web" ? { hint: String(err.hint) } : {}) } });
     }
   };
 }
@@ -838,6 +880,7 @@ export function isOfflineBlocked(name) {
 export function offlineError(name) {
   const err = new Error(`离线模式：不会访问任何平台，「${name}」已拒绝（要真实操作，请用正常模式启动）`);
   err.code = "offline_mode";
+  if (name === "account.login.cancel") err.traceMessage = "发布机处于离线模式，无法取消平台登录。";
   return err;
 }
 
@@ -960,7 +1003,13 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   let stopSweeper = () => {};
   let stuckTimer = null;
   let stuckSweep = null;
-  let heartbeatTimer = null;
+  function beat() {
+    try {
+      recordHeartbeat();
+    } catch (err) {
+      log(`[daemon] 写心跳失败：${err.message}`);
+    }
+  }
   await inbox?.start();
   if (runQueue) {
     void stats?.pulse();
@@ -992,22 +1041,17 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     stuckTimer = setInterval(sweep, 30e3);
     stuckTimer.unref?.();
 
-    // 发布机心跳：系统页「发布机」块靠它判断在线（meta.daemon_heartbeat，30 秒一次）。
-    const beat = () => {
-      try {
-        recordHeartbeat();
-      } catch (err) {
-        log(`[daemon] 写心跳失败：${err.message}`);
-      }
-    };
     beat();
-    heartbeatTimer = setInterval(() => {
-      beat();
-      void inbox?.beat();
-      void stats?.pulse();
-    }, 30e3);
-    heartbeatTimer.unref?.();
   }
+  // 复用 30 秒的守护进程心跳周期，离线模式也补写本机失败事件。
+  const heartbeatTimer = setInterval(() => {
+    flushOperationFailures();
+    if (!runQueue) return;
+    beat();
+    void inbox?.beat();
+    void stats?.pulse();
+  }, 30e3);
+  heartbeatTimer.unref?.();
 
   // 后台自动更新（#217）：启动后不久查一次，之后每 update.interval_hours 小时一次，只在空闲时更新。
   // 离线模式不联网，除非明确指了 HIFABU_UPDATE_API（开发机上对着本地假服务器验证）。
@@ -1045,9 +1089,9 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
 
   const deliverAll = async () => {
     for (const channel of channels) {
-      const binding = getBinding(channel.channel);
-      if (!binding) continue;
       try {
+        const binding = getBinding(channel.channel);
+        if (!binding) continue;
         const res = await deliverPending({ channel, binding, handlers, log });
         if (res.sent) log(`[channel] ${channel.channel} 发出 ${res.sent} 张卡片`);
       } catch (err) {
@@ -1059,24 +1103,24 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   const ensureChannels = () => {
     for (const channel of channels) {
       if (startedChannels.has(channel.channel)) continue;
-      const missing = channel.ready?.();
-      if (missing) {
-        if (channelState.get(channel.channel) !== missing) log(`[channel] ${channel.channel} 不可用：${missing}`);
-        channelState.set(channel.channel, missing);
-        continue;
-      }
-      const binding = getBinding(channel.channel);
-      if (!binding) {
-        if (channelState.get(channel.channel) !== "unbound") log(`[channel] ${channel.channel} 还没有配对：vk channel bind ${channel.channel}`);
-        channelState.set(channel.channel, "unbound");
-        continue;
-      }
-      channelState.set(channel.channel, "ready");
       try {
+        const missing = channel.ready?.();
+        if (missing) {
+          if (channelState.get(channel.channel) !== missing) log(`[channel] ${channel.channel} 不可用：${missing}`);
+          channelState.set(channel.channel, missing);
+          continue;
+        }
+        const binding = getBinding(channel.channel);
+        if (!binding) {
+          if (channelState.get(channel.channel) !== "unbound") log(`[channel] ${channel.channel} 还没有配对：vk channel bind ${channel.channel}`);
+          channelState.set(channel.channel, "unbound");
+          continue;
+        }
+        channelState.set(channel.channel, "ready");
         const stop = channel.start({
           log,
           // 新作品确认流程与旧按钮的分流都在 notify.mjs 的 handleCardEvent 里。
-          onAction: (evt) => handleCardEvent({ evt, channel, binding: getBinding(channel.channel), handlers, log }),
+          onAction: (evt) => handleCardEvent({ evt, channel, readBinding: () => getBinding(channel.channel), handlers, log }),
         });
         startedChannels.set(channel.channel, stop);
         log(`[channel] ${channel.channel} 事件监听已启动`);
@@ -1106,7 +1150,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       stopRelayPull();
       stats?.stop();
       if (stuckTimer) clearInterval(stuckTimer);
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      clearInterval(heartbeatTimer);
       if (deliveryTimer) clearInterval(deliveryTimer);
       if (channelTimer) clearInterval(channelTimer);
       if (deliveryTimer) clearInterval(deliveryTimer);

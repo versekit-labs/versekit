@@ -6,7 +6,7 @@
 //   · 动作幂等：同一张卡点两次只会执行一次（command_audit.idempotency_key 唯一）
 
 import { open, newId, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
-import { EVENTS, relayArrivalMessage } from "./events.mjs";
+import { EVENTS, recordOperationFailure, relayArrivalMessage } from "./events.mjs";
 import { findCommand, findCardView, parseArgs } from "./commands.mjs";
 import {
   accountReauthGuide,
@@ -357,13 +357,14 @@ const isStripLinks = (cmd, args) => cmd === "publish.edit" && args?.stripLinks =
 const isNav = (cmd) => Boolean(findCardView(cmd));
 const STATE_COMMANDS = new Set(["publish.approve", "publish.skip", "publish.now", "publish.manual"]);
 
-const peekCmd = (action) => {
+const peekAction = (action) => {
   try {
-    return (typeof action === "string" ? JSON.parse(action) : action)?.cmd;
+    return typeof action === "string" ? JSON.parse(action) : action;
   } catch {
     return undefined;
   }
 };
+const peekCmd = (action) => peekAction(action)?.cmd;
 
 const jsonOr = (text, fallback = {}) => {
   try {
@@ -622,7 +623,23 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
  * `evt` 是通道交回来的：{ action_value, operator_id, message_id, form_value? }。
  * 新作品确认流程里的按钮在这里处理；其余按钮（重试、重新授权…）照旧走 executeAction 再原地更新成一句结论。
  */
-export async function handleCardEvent({ evt, channel, binding, handlers = {}, log = () => {}, now = Date.now() } = {}) {
+export async function handleCardEvent({ evt, channel, binding, readBinding = () => binding, handlers = {}, log = () => {}, now = Date.now() } = {}) {
+  const submitted = peekAction(evt.action_value);
+  const editForm = isFormSubmit(submitted?.cmd, submitted?.args);
+  function formStorageFailure(err, cutId = null) {
+    if (!editForm) throw err;
+    const error_code = "edit_form_storage_unavailable";
+    const message = "发布机暂时读不到作品资料，请稍后重新打开改单表单。";
+    log(`[card] 没能处理改单：${err.message}`);
+    recordOperationFailure({ operation: "publish.edit.form", error_code, message, refs: { cutId }, repeated: true, log });
+    return { ok: false, error_code, message };
+  }
+  try {
+    binding = readBinding();
+  } catch (err) {
+    // 没读到配对关系时不能把卡片当成已授权。
+    return formStorageFailure(err);
+  }
   const gate = preflight({ action: evt.action_value, operator: evt.operator_id, binding, now });
   const cmd = gate.parsed?.cmd ?? peekCmd(evt.action_value);
   const inFlow = isNav(cmd) || isFormSubmit(cmd, gate.parsed?.args) || STATE_COMMANDS.has(cmd);
@@ -664,11 +681,17 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   const op = evt.operator_id;
 
   if (isNav(cmd) || isFormSubmit(cmd, args)) {
-    if (parsed.key && open().prepare("SELECT 1 FROM command_audit WHERE idempotency_key=?").get(parsed.key)) {
-      log(`[channel] 重复点击已忽略：${cmd}`);
-      return { ok: true, duplicate: true, message: "已经处理过。" };
+    let formCut;
+    try {
+      if (parsed.key && open().prepare("SELECT 1 FROM command_audit WHERE idempotency_key=?").get(parsed.key)) {
+        log(`[channel] 重复点击已忽略：${cmd}`);
+        return { ok: true, duplicate: true, message: "已经处理过。" };
+      }
+      if (editForm) formCut = loadCut(args.cutId);
+    } catch (err) {
+      return formStorageFailure(err, args.cutId);
     }
-    return handleNav({ cmd, parsed, args, evt, channel, binding, log, now, handlers });
+    return handleNav({ cmd, parsed, args, evt, channel, binding, log, now, handlers, formCut });
   }
 
   // publish.* 真命令：四道闸、审计、幂等都在 executeAction 里。
@@ -849,7 +872,7 @@ function recordNav({ cmd, parsed, args, operator, now, text }) {
     .run(newId("cmd"), cmd, `feishu:${operator}`, "feishu", JSON.stringify(args), text, parsed.key, now);
 }
 
-async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, handlers }) {
+async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, handlers, formCut }) {
   const done = { ok: true, message: "已处理。" };
   const gone = async (cutId) => {
     const first = loadCut(cutId).first;
@@ -885,17 +908,20 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   async function submitForm() {
     const cutId = args.cutId;
     // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
-    const { rows, batch } = loadCut(cutId);
+    const { first, rows, batch } = formCut;
     if (!batch.length) return gone(cutId);
     const form = evt.form_value ?? {};
     const when = whenOf(args);
+    async function rejectForm(error_code, message, text = message) {
+      recordOperationFailure({ operation: "publish.edit.form", error_code, message, refs: { cutId, workId: first?.work_id }, log });
+      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text } }), log);
+      return { ok: false, error_code, message: text === message ? message : text.replaceAll("\n", "；") };
+    }
     const rendered = Array.isArray(args.publishIds)
       ? args.publishIds.map((id) => rows.find((r) => r.publish_id === id)).filter(Boolean)
       : batch;
     if (Array.isArray(args.publishIds) && rendered.length !== args.publishIds.length) {
-      const message = "平台稿已经变了，请在刷新后的表单里重新修改。";
-      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: message } }), log);
-      return { ok: false, message };
+      return rejectForm("edit_form_stale", "平台稿已经变了，请在刷新后的表单里重新修改。");
     }
     const names = new Map(editFieldNames(rendered.map((r) => ({ publishId: r.publish_id, platform: r.platform }))).map((field) => [field.publishId, field]));
     const edits = [];
@@ -928,8 +954,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       if (Object.keys(change).length > 2) edits.push(change);
     }
     if (problems.length) {
-      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: problems.join("\n") } }), log);
-      return { ok: false, message: problems.join("；") };
+      return rejectForm("edit_form_invalid", "改单表单上的标题或时间格式有误，请按提示修改。", problems.join("\n"));
     }
     const failures = [];
     for (const { label, ...value } of edits) {
@@ -943,8 +968,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       if (!res.ok) failures.push(`${label}：${cardGuidance(res.message, WORK_PAGE_GUIDE)}`);
     }
     if (failures.length) {
-      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: failures.join("\n") } }), log);
-      return { ok: false, message: failures.join("；") };
+      return rejectForm("edit_form_save_failed", "有平台稿没保存成功，请按卡片里的说明修改后重试。", failures.join("\n"));
     }
     recordNav({ cmd: "publish.edit", parsed, args, operator: evt.operator_id, now, text: `edited ${edits.length}` });
     const card = renderConfirm(cutId, { handlers, now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });

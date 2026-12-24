@@ -40,6 +40,28 @@ window.VKPanel = function createPanel(state) {
     v.className = img.className;
     img.replaceWith(v);
   };
+  async function coverFailed(img) {
+    let reason = "封面图片读不到，稍后再试。";
+    try {
+      // 图片的 error 没有 HTTP 状态，取一个字节辨别无封面和读取失败。
+      const response = await fetch(img.src, { headers: { Range: "bytes=0-0" } });
+      if (response.ok) await response.body?.cancel();
+      else {
+        const { error } = await response.json();
+        if (response.status === 404 && error?.code === "not_found") {
+          if (img.isConnected) toFrame(img);
+          return;
+        }
+        if (error?.message && [404, 500].includes(response.status)) reason = error.message;
+      }
+    } catch { /* 网络或响应格式出错，使用上面的提示。 */ }
+    if (!img.isConnected) return;
+    img.removeAttribute("data-cover-try");
+    img.alt = reason;
+    img.title = reason;
+    img.src = BLANK;
+    window.VKShell?.toast(reason);
+  }
   if (!window.__vkCoverBig) {
     window.__vkCoverBig = true;
     // 封面大图：页面里的浮层，点空白或按 Esc 关，不跳转（ACC-cover-03）。
@@ -63,7 +85,7 @@ window.VKPanel = function createPanel(state) {
     // error 不冒泡，用捕获：视频读不了 → 试图片 → 再不行才占位。
     document.addEventListener("error", (e) => {
       const t = e.target;
-      if (t?.matches?.("img[data-cover-try]")) toFrame(t);
+      if (t?.matches?.("img[data-cover-try]")) void coverFailed(t);
       else if (t?.matches?.("video[data-cut-thumb]")) {
         if (t.closest(".cut-th")) { t.remove(); return; }
         const img = document.createElement("img");

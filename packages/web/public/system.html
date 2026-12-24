@@ -2089,8 +2089,14 @@
     }
     else if (d.cancel) {
       const id = d.cancel;
-      stopPoll(id); delete ui.login[id]; draw();
-      post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
+      try {
+        await post(accPath(id, "login/cancel"), { accountId: id });
+        stopPoll(id);
+        delete ui.login[id];
+        draw();
+      } catch (err) {
+        toast(`没取消登录：${err.message}`);
+      }
     }
     else if ("add" in d) addAccount();
     else if (d.credopen) { ui.menuAcc = null; if (acc(d.credopen)?.platform === "youtube") ui.builtinAsk = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }
