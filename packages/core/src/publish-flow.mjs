@@ -5,7 +5,9 @@
 // for the state machine. Without it, five adapters each invent their own transition order and the
 // "never silently fail" guarantee becomes five different guarantees.
 
-import { open, transitionPublish, emit, enqueue, newId } from "./index.mjs";
+import { open, transitionPublish, emit, enqueue, newId, paths } from "./index.mjs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
@@ -17,6 +19,55 @@ import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
 // 适配器取文案的入口：标题、正文、话题由 core 按平台稿解析（ACC-v2-copy-03），适配器不 JOIN work 表。
 export { resolvePublishCopy, copyRowFields };
+
+/** 本机发布机账本。原子替换文件，并保留旧版写入的账号数据。 */
+export function publishClickLedger(platform, label) {
+  const file = () => join(paths().credentials, platform, "_state.json");
+
+  function readAll() {
+    try {
+      const data = JSON.parse(readFileSync(file(), "utf8"));
+      if (!data?.accounts || (data.publishClicks !== undefined && (!data.publishClicks || typeof data.publishClicks !== "object" || Array.isArray(data.publishClicks)))) {
+        throw new Error("记账格式无效");
+      }
+      return { ...data, publishClicks: data.publishClicks ?? {} };
+    } catch (cause) {
+      if (cause.code === "ENOENT") return { version: 1, accounts: {}, publishClicks: {} };
+      throw new AdapterError("asset_invalid", `${label}本机发布记账无法读取，请检查发布机上的记账文件`, { cause });
+    }
+  }
+
+  function writeAll(data) {
+    const path = file();
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flush: true });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  }
+
+  function hasPublishClick(publishId) {
+    return Object.hasOwn(readAll().publishClicks, publishId);
+  }
+
+  /** 在发出鼠标点击前占位。进程在点击前后任意时刻中断，都不会再次点击。 */
+  function recordPublishClick(publishId, at) {
+    const data = readAll();
+    if (Object.hasOwn(data.publishClicks, publishId)) return false;
+    Object.defineProperty(data.publishClicks, publishId, { value: at, enumerable: true });
+    writeAll(data);
+    return true;
+  }
+
+  function clearPublishClick(publishId) {
+    const data = readAll();
+    if (!Object.hasOwn(data.publishClicks, publishId)) return;
+    delete data.publishClicks[publishId];
+    writeAll(data);
+  }
+
+  return { hasPublishClick, recordPublishClick, clearPublishClick };
+}
 
 const SNAPSHOT_SOURCES = ["api", "intercept", "csv"];
 const SNAPSHOT_STATUSES = ["ok", "partial", "failed"];
@@ -230,9 +281,9 @@ export function applyPublishError(publishId, err) {
     .prepare("UPDATE publish SET error_code=?, error_message=?, updated_at=? WHERE id=?")
     .run(error.code, String(error.message).slice(0, 500), Date.now(), publishId);
 
-  if (error.code === "auth") {
+  if (error.code === "auth" || (row.platform === "shipinhao" && error.loginExpired === true)) {
     open().prepare("UPDATE account SET state='expired' WHERE id=?").run(row.account_id);
-    if (["queued", "auto_running", "draft_running", "draft_pending"].includes(row.state)) {
+    if (error.code === "auth" && ["queued", "auto_running", "draft_running", "draft_pending"].includes(row.state)) {
       transitionPublish(publishId, "blocked", { reason: "auth", patch: { error_code: "auth" } });
     }
     emit({
@@ -242,7 +293,7 @@ export function applyPublishError(publishId, err) {
       payload: { accountId: row.account_id, platform: row.platform, handle: row.handle },
       dedupeKey: `account:${row.account_id}:expired`,
     });
-    return { terminal: true, retryable: false, code: "auth" };
+    if (error.code === "auth") return { terminal: true, retryable: false, code: "auth" };
   }
 
   if (error.code === "platform_reject") {

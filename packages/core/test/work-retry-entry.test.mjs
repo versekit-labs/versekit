@@ -29,7 +29,7 @@ async function renderWork(work, commands = {}, page = "work") {
     for (const listener of documentListeners.click) await listener(event);
   };
   const submit = async (publishId, url) => {
-    const form = { elements: { url: { value: url } }, closest: () => ({ dataset: { reviewId: publishId } }) };
+    const form = { elements: url == null ? {} : { url: { value: url } }, closest: () => ({ dataset: { reviewId: publishId } }) };
     for (const listener of documentListeners.submit) await listener({ target: { closest: () => form }, preventDefault() {} });
   };
   const withdraw = async (publishId) => {
@@ -143,6 +143,28 @@ test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个�
   await submit(manual.id, "https://example.test/work");
   assert.deepEqual(calls.at(-1), [`/api/publishes/${manual.id}/confirm`, "https://example.test/work"]);
   assert.doesNotMatch(main.innerHTML, /条要你核对/);
+});
+
+test("ACC-shipinhao-pub-01/02 作品页核对视频号结果，管理页链接标明去视频号助手", async () => {
+  const publish = reviewDraft("shipinhao");
+  const list = "https://channels.weixin.qq.com/platform/post/list";
+  const requests = [];
+  const { main, reviewClick, submit } = await renderWork({
+    id: "w", title: "测试作品", cuts: [{ id: "c", title: "成片", publishes: [publish] }],
+  }, {
+    async request(path, options) {
+      if (!path.endsWith("/confirm")) return {};
+      requests.push([path, Object.keys(options.body)]);
+      Object.assign(publish, { state: "published", url: list, error: null });
+      return { state: "published" };
+    },
+  });
+  assert.match(main.innerHTML, /结果待确认[\s\S]*请到视频号助手「内容管理 → 视频」核对/);
+  await reviewClick(publish.id, "confirm");
+  assert.doesNotMatch(main.innerHTML, /作品链接（选填）/);
+  await submit(publish.id);
+  assert.deepEqual(requests, [[`/api/publishes/${publish.id}/confirm`, []]]);
+  assert.ok(main.innerHTML.includes(`href="${list}" target="_blank" rel="noopener noreferrer">到视频号助手查看`));
 });
 
 test("ACC-unconfirmed-01/04 今天页要核对的作品各占一块，写要你核对几条，带三个出口", async () => {

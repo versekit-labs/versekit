@@ -457,6 +457,25 @@ test("ACC-douyin-pub-04 旧草稿照常进入今天页，可逐条取消而不�
   assert.deepEqual(rows().map(({ publishId, state }) => ({ publishId, state })), [{ publishId: pending, state: "pending_confirm" }]);
 });
 
+test("ACC-shipinhao-pub-05 视频号旧草稿照常进入今天页，可逐条取消而不影响其他平台稿", () => {
+  const g = group("视频号草稿组");
+  const dy = account(g, "shipinhao", "旧稿视频号");
+  const sph = account(g, "douyin", "抖音");
+  const w = newWork("视频号草稿作品");
+  const cutId = w.work.cuts[0].id;
+  const pid = insertPublish({ workId: w.id, accountId: dy, state: "draft_pending", cutId });
+  const pending = insertPublish({ workId: w.id, accountId: sph, state: "pending_confirm", cutId });
+
+  const today = () => handlers["today"]({ group: g.name });
+  const rows = () => today().awaiting.flatMap((x) => x.cuts).flatMap((c) => c.publishes);
+  const old = rows().find((p) => p.publishId === pid);
+  assert.equal(old.platform, "shipinhao");
+  assert.equal(old.state, "draft_pending");
+  assert.doesNotMatch(today().definitions.awaiting, /视频号草稿箱|去手机上发/);
+  assert.deepEqual(handlers["publish.drop"]({ publishId: pid }), { publishId: pid, state: "canceled" });
+  assert.deepEqual(rows().map(({ publishId, state }) => ({ publishId, state })), [{ publishId: pending, state: "pending_confirm" }]);
+});
+
 test("ACC-unconfirmed-01/04 今天读模型按结果码区分三平台的待核对稿", () => {
   const g = group("发布回读组");
   const w = newWork("回读作品");
@@ -557,7 +576,19 @@ test("ACC-douyin-pub-04 今天页、Web 确认面板和飞书卡片只对旧抖�
   assert.equal(buildEventCard(oldDraft, { publish: { ...publish, state: "canceled" } }), null);
 
   cut.publishes.push({ ...publish, id: "p_sph", platform: "shipinhao" });
-  assert.match(panel.confirmPanel(work, cut), /已送到草稿箱，去手机上发/);
+  const sph = cut.publishes.at(-1);
+  const sphWords = /这条是之前送进视频号草稿箱的，在手机上发，或者在这里取消/;
+  assert.match(panel.confirmPanel(work, cut), sphWords);
+  assert.match(await renderedToday(), sphWords);
+  assert.match(panel.progressText(work), /1 条视频号旧草稿/);
+  assert.match(JSON.stringify(buildEventCard(oldDraft, { publish: sph })), sphWords);
+  sph.state = "pending_confirm";
+  assert.doesNotMatch(await renderedToday(), /视频号草稿箱/);
+  assert.doesNotMatch(panel.confirmPanel(work, cut), /视频号草稿箱/);
+  assert.match(panel.confirmPanel(work, cut), /视频号[\s\S]*?公开发布/);
+  const sphCard = JSON.stringify(buildConfirmCard({ cut, index: 1, total: 1, workTitle: work.title, rows: [sph] }));
+  assert.doesNotMatch(sphCard, /视频号草稿箱|去手机上发/);
+  assert.match(sphCard, /公开发布/);
 });
 
 test("ACC-douyin-pub-03 飞书结果待确认卡片在重试前要求先到抖音核对", () => {
@@ -569,6 +600,9 @@ test("ACC-douyin-pub-03 飞书结果待确认卡片在重试前要求先到抖�
   const retry = actions.find((action) => action.value?.cmd === "publish.retry");
   assert.match(retry.confirm.text.content, /先到抖音「内容管理 → 作品」核对.*可能发两次/);
   assert.ok(!actions.some((action) => action.url));
+  const sphCard = buildEventCard(event, { publish: { ...publish, platform: "shipinhao" } });
+  const sphRetry = sphCard.elements.find((element) => element.tag === "action").actions.find((action) => action.value?.cmd === "publish.retry");
+  assert.match(sphRetry.confirm.text.content, /先到视频号助手「内容管理 → 视频」核对.*可能发两次/);
 });
 
 test("ACC-edit-14、ACC-partial-01 文案或预检有问题时打开编辑并聚焦命中的字段", () => {
