@@ -6,34 +6,50 @@ import { MAKER_COMMANDS, CLOUD_COMMANDS } from "../packages/core/src/commands.mj
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = "packages/cli/src/maker.mjs";
+const feedbackEntry = "packages/cli/src/maker-feedback.mjs";
+const sharedTransport = "packages/cloud/src/transport.mjs";
 const registry = "packages/core/src/commands.mjs";
 const buildScript = "scripts/build-maker-client.mjs";
 const pluginPath = "plugins/hifabu";
 const pluginDir = join(root, pluginPath);
 const launchers = ["bin/hifabu", "bin/hifabu-runtime"];
 const byteLimit = 256 * 1024;
-const cloudNames = new Set(["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self", "stats.query"]);
+const cloudNames = new Set(["device.link.start", "device.link.poll", "device.refresh", "device.inbox.list", "device.revoke.self", "stats.query",
+  "feedback.submit", "feedback.list", "feedback.show", "feedback.reply", "feedback.image.upload", "feedback.withdraw", "feedback.erase"]);
 const namedImport = /^import \{([^}]+)\} from "([^"]+)";$/;
 const namedDeclaration = /^export ((?:async )?(?:const|function|class) (\w+))/;
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const commandTable = (name, commands) =>
+  `export const ${name} = [\n${commands.map((command) => JSON.stringify(command)).join(",\n")}\n];`;
 
 function projectRegistry(source) {
   const parser = source.indexOf("const EMPTY_STRING_MEANS_VALUE =");
   if (parser === -1) throw new Error("找不到命令参数校验");
   const cloud = CLOUD_COMMANDS.filter((command) => cloudNames.has(command.name));
   if (cloud.length !== cloudNames.size) throw new Error("制作机所需的云端命令不完整");
+  const maker = MAKER_COMMANDS.map(({ name, summary, args, http, cli }) => ({ name, summary, args, http, cli: { usage: cli.usage } }));
   return [
-    `export const MAKER_COMMANDS = ${JSON.stringify(MAKER_COMMANDS, null, 2)};`,
+    commandTable("MAKER_COMMANDS", maker),
     `export const COMMANDS = MAKER_COMMANDS.filter(({ http }) => http != null);`,
-    `export const CLOUD_COMMANDS = ${JSON.stringify(cloud, null, 2)};`,
+    commandTable("CLOUD_COMMANDS", cloud.map(({ name, args, http }) => ({ name, args, http }))),
     source.slice(parser),
   ].join("\n\n");
 }
 
+function projectFeedbackImage(source) {
+  // The shared HTTP client uses only these limits. The image receiver and SQLite
+  // store run on the account service.
+  return ["imageMaxBytes", "imageTimeoutMs"].map((name) => {
+    const declaration = source.match(new RegExp(`^export const ${name} = [0-9_ *]+;$`, "m"));
+    if (!declaration) throw new Error(`找不到反馈截图限制：${name}`);
+    return declaration[0];
+  }).join("\n");
+}
+
 // The maker sources use static named imports and named declarations. Preserve one
 // lexical scope per module and fail the build if a source uses a different form.
-function link(entryFile) {
+function link(entryFile, { feedback = false } = {}) {
   const builtins = new Map();
   const modules = new Map();
   const visiting = new Set();
@@ -45,7 +61,8 @@ function link(entryFile) {
     }
     visiting.add(file);
     const source = readFileSync(join(root, file), "utf8");
-    const input = (file === registry ? projectRegistry(source) : source).trimEnd();
+    const input = (file === registry ? projectRegistry(source) :
+      file === "packages/cloud/src/feedback-image.mjs" ? projectFeedbackImage(source) : source).trimEnd();
     const exports = [];
     const body = input.split("\n").map((line) => {
       const imported = namedImport.exec(line);
@@ -58,6 +75,7 @@ function link(entryFile) {
         }
         if (!specifier.startsWith(".")) throw new Error(`制作机模块 ${file} 引用了 ${specifier}`);
         const dependency = posix.normalize(posix.join(posix.dirname(file), specifier));
+        if (feedback && dependency === sharedTransport) return `const { ${names} } = transport;`;
         visit(dependency);
         return `const { ${names} } = modules[${JSON.stringify(dependency)}];`;
       }
@@ -67,10 +85,11 @@ function link(entryFile) {
         return line.slice("export ".length);
       }
       if (/^(?:import|export)\b/.test(line)) throw new Error(`制作机模块 ${file} 有无法构建的声明：${line}`);
+      if (file === entry) return line.replace('import("./maker-feedback.mjs")', 'import("./user-feedback.mjs")');
       return line;
     });
     visiting.delete(file);
-    const isEntry = file === entryFile;
+    const isEntry = !feedback && file === entryFile;
     if (isEntry && exports.length) throw new Error("制作机入口不能有导出");
     const declaration = isEntry ? "await (async () => {" : `modules[${JSON.stringify(file)}] = (() => {`;
     const content = body.join("\n");
@@ -80,7 +99,13 @@ function link(entryFile) {
   visit(entryFile);
   const imports = [...builtins].map(([name, binding]) => `import * as ${binding} from ${JSON.stringify(name)};`);
   const outputs = [...modules.values()].map(({ output }) => output);
-  const body = [...imports, "", "const modules = Object.create(null);", "", ...outputs].join("\n\n") + "\n";
+  const moduleBody = ["const modules = Object.create(null);", ...outputs];
+  const sections = feedback
+    ? ["export function createUserFeedback(options, transport) {",
+      ...moduleBody.map((section) => section.split("\n").map((line) => line ? "  " + line : line).join("\n")),
+      `  return modules[${JSON.stringify(entryFile)}].createUserFeedback(options);\n}`]
+    : moduleBody;
+  const body = [...imports, ...sections].join("\n\n") + "\n";
   return { body, inputHashes: new Map([...modules].map(([file, { digest }]) => [file, digest])) };
 }
 
@@ -89,18 +114,25 @@ if (args.length && (args.length !== 2 || args[0] !== "--out-dir" || !args[1])) {
   throw new Error("用法：node scripts/build-maker-client.mjs [--out-dir <目录>]");
 }
 const out = args.length ? resolve(args[1]) : pluginDir;
-const { body, inputHashes } = link(entry);
 const artifacts = new Map(launchers.map((file) => [file, readFileSync(join(pluginDir, file))]));
-inputHashes.set(buildScript, sha256(readFileSync(join(root, buildScript))));
-for (const [file, bytes] of artifacts) inputHashes.set(posix.join(pluginPath, file), sha256(bytes));
-const inputs = [...inputHashes.keys()].sort().map((file) => [file, inputHashes.get(file)]);
-const header = [
-  `// Generated by ${buildScript}`,
-  `// SHA-256 (inputs): ${sha256(JSON.stringify(inputs))}`,
-  `// SHA-256 (body): ${sha256(body)}`,
-].join("\n");
-artifacts.set("lib/hifabu.mjs", `${header}\n\n${body}`);
-if (Buffer.byteLength(artifacts.get("lib/hifabu.mjs")) > byteLimit) throw new Error("制作机单文件超过 256 KiB");
+function bundle(file, { body, inputHashes }) {
+  inputHashes.set(buildScript, sha256(readFileSync(join(root, buildScript))));
+  const inputs = [...inputHashes.keys()].sort().map((file) => [file, inputHashes.get(file)]);
+  const header = [
+    `// Generated by ${buildScript}`,
+    `// SHA-256 (inputs): ${sha256(JSON.stringify(inputs))}`,
+    `// SHA-256 (body): ${sha256(body)}`,
+  ].join("\n");
+  const contents = `${header}\n\n${body}`;
+  const bytes = Buffer.byteLength(contents);
+  if (bytes > byteLimit) throw new Error(`制作机文件 ${file} 超过 256 KiB（${bytes} 字节）`);
+  artifacts.set(file, contents);
+}
+
+const main = link(entry);
+for (const [file, bytes] of artifacts) main.inputHashes.set(posix.join(pluginPath, file), sha256(bytes));
+bundle("lib/hifabu.mjs", main);
+bundle("lib/user-feedback.mjs", link(feedbackEntry, { feedback: true }));
 for (const [file, bytes] of artifacts) {
   const path = join(out, file);
   mkdirSync(dirname(path), { recursive: true });

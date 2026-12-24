@@ -7,7 +7,7 @@ import { reservePrivateFile, transaction } from "./control-store.mjs";
 
 const schema = readFileSync(new URL("./feedback.sql", import.meta.url), "utf8");
 const applicationId = 0x48494642;
-const schemaVersion = 2;
+const schemaVersion = 3;
 const dayMs = 86_400_000;
 const burstWindowMs = 10 * 60_000;
 const afterCompletionMs = 90 * dayMs;
@@ -101,7 +101,7 @@ export function openFeedbackStore(dataDir, {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
       const { user_version: version } = db.prepare("PRAGMA user_version").get();
       const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
-      const supported = id === applicationId && (version === 1 || version === schemaVersion);
+      const supported = id === applicationId && version >= 1 && version <= schemaVersion;
       if (!supported && (id !== 0 || version !== 0 || hasObjects)) {
         throw new Error("文件不是受支持的 Hifabu 反馈库。");
       }
@@ -115,12 +115,31 @@ export function openFeedbackStore(dataDir, {
           HAVING count(*) > 0
         `).run(day, day, day + dayMs);
       }
+      if (version === 1 || version === 2) {
+        // The old IDs are UUIDs, so no old primary key can collide with a new ID.
+        db.exec(`
+          PRAGMA defer_foreign_keys = ON;
+          CREATE TEMP TABLE feedback_number_migration (old_id TEXT PRIMARY KEY, new_id TEXT NOT NULL);
+          INSERT INTO feedback_number_migration
+            SELECT id, 'F-' || row_number() OVER (ORDER BY submitted_at, id) FROM feedback;
+          UPDATE feedback SET id = (SELECT new_id FROM feedback_number_migration WHERE old_id = feedback.id);
+        `);
+        for (const table of ["feedback_message", "feedback_image", "feedback_event", "feedback_usage", "feedback_cleanup",
+          "feedback_reply_images", "feedback_image_slot", "feedback_image_reservation"]) {
+          db.exec(`UPDATE ${table} SET feedback_id =
+            (SELECT new_id FROM feedback_number_migration WHERE old_id = ${table}.feedback_id)`);
+        }
+        db.exec(`
+          UPDATE feedback_number SET last_number = (SELECT count(*) FROM feedback_number_migration);
+          DROP TABLE temp.feedback_number_migration;
+        `);
+      }
       db.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = ${schemaVersion};`);
     });
 
     const find = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND id = ?");
     const findAny = db.prepare("SELECT * FROM feedback WHERE id = ?");
-    const listOrder = "ORDER BY (status = 'needs_info') DESC, submitted_at DESC, id DESC LIMIT ? OFFSET ?";
+    const listOrder = "ORDER BY (status = 'needs_info') DESC, submitted_at DESC, CAST(substr(id, 3) AS INTEGER) DESC LIMIT ? OFFSET ?";
     const listOwn = db.prepare(`SELECT * FROM feedback WHERE user_id = ? AND withdrawn_at IS NULL ${listOrder}`);
     const listAll = db.prepare(`SELECT * FROM feedback WHERE withdrawn_at IS NULL ${listOrder}`);
     const byRequest = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND client_id = ?");
@@ -139,6 +158,7 @@ export function openFeedbackStore(dataDir, {
       INSERT INTO feedback (id, user_id, client_id, request_hash, body, environment_json, policy_version, expected_images, submitted_at, expires_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const allocateNumber = db.prepare("UPDATE feedback_number SET last_number = last_number + 1 RETURNING 'F-' || last_number AS id");
     const usage = db.prepare("INSERT INTO feedback_usage (feedback_id, user_id, submitted_at) VALUES (?, ?, ?)");
     const event = db.prepare(`
       INSERT INTO feedback_event (feedback_id, at, kind, actor, from_status, to_status, revision, evidence_json, undoes_event_id)
@@ -464,7 +484,7 @@ export function openFeedbackStore(dataDir, {
             reject("feedback_rate_limited", { retryAt: dayEnd });
           }
           if (accountOpen.get(userId, now).n >= limits.openCount) reject("feedback_full");
-          const id = randomUUID();
+          const { id } = allocateNumber.get();
           insert.run(id, userId, clientId, requestHash, body, environmentJson, policyVersion, expectedImages, now, oneYearAfter(now));
           usage.run(id, userId, now);
           countSubmission.run(dayStart);
