@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { parseArgs } from "../../core/src/commands.mjs";
 import { matchRoute } from "../../core/src/routes.mjs";
-import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage } from "./account-page.mjs";
+import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage, downloadPlatformFor } from "./account-page.mjs";
 import { activityMessage, createActivityLog } from "./activity-log.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
@@ -472,7 +472,15 @@ export function createCloudServer({
         const session = sessionFor(req);
         const grant = session && await grantFor(session.id);
         const machines = session ? store.listMachines(session.id) : [];
-        return html(res, 200, accountPage({ session, owner: isOwner(session), grant, machines, downloadUrl, now: clock() }));
+        res.setHeader("Vary", "User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile");
+        const downloadPlatform = downloadPlatformFor({
+          userAgent: req.headers["user-agent"],
+          platform: req.headers["sec-ch-ua-platform"]?.replace(/^"(.*)"$/, "$1"),
+          mobile: req.headers["sec-ch-ua-mobile"] === "?1",
+        });
+        return html(res, 200, accountPage({
+          session, owner: isOwner(session), grant, machines, downloadPlatform, downloadUrl, now: clock(),
+        }));
       }
       if (req.method === "GET" && url.pathname === "/admin") {
         const session = sessionFor(req);

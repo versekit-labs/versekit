@@ -10,8 +10,11 @@
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="stylesheet" href="../style.css">
 <style>
-.platform-heading{font-size:17px;margin:18px 0 10px}
-.platform-install{margin-top:28px;padding-top:24px;border-top:1px solid var(--line);scroll-margin-top:24px}
+.download-actions{display:flex;flex-wrap:wrap;gap:8px}
+.download-actions a{display:inline-flex;align-items:center;min-height:36px;padding:6px 12px;border:1px solid var(--fg);border-radius:8px;color:var(--fg);text-decoration:none}
+.download-actions a:hover{text-decoration:underline}
+.download-actions .primary{background:var(--fg);color:var(--bg)}
+.home .platform-install{margin-top:28px;padding-top:24px;border-top:1px solid var(--line);scroll-margin-top:24px}
 .platform-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin:0 0 10px}
 .platform-head h3{font-size:17px;margin:0}
 .platform-note{color:var(--muted);font-size:14px}
@@ -66,41 +69,49 @@
 
 <section id="install">
   <h2>Install</h2>
-  <h3 id="install-macos" class="platform-heading">macOS</h3>
-  <p>Open <strong>Terminal</strong> (search for "Terminal" in Spotlight or Launchpad), paste this single line, and press Return:</p>
-  <div class="cmd wrap"><code>{{INSTALL_CMD}}</code><button type="button" data-copy="{{INSTALL_CMD_ATTR}}">Copy</button></div>
-  <figure class="term-figure">
-    <svg class="term-svg" viewBox="0 0 680 208" role="img" aria-labelledby="term-title term-desc" xmlns="http://www.w3.org/2000/svg">
-      <title id="term-title">macOS Terminal installing Hifabu {{VERSION}}</title>
-      <desc id="term-desc">Paste the install command into Terminal and press Return. When finished, Hifabu opens the local console in your browser.</desc>
-      <rect width="680" height="208" rx="10" fill="#1b1c1f"/>
-      <rect width="680" height="32" rx="10" fill="#26282c"/>
-      <rect y="22" width="680" height="10" fill="#26282c"/>
-      <circle cx="20" cy="16" r="5.5" fill="#e05d53"/>
-      <circle cx="38" cy="16" r="5.5" fill="#e4b343"/>
-      <circle cx="56" cy="16" r="5.5" fill="#52b859"/>
-      <text x="340" y="20" text-anchor="middle" fill="#a8aab2" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12">Terminal — zsh</text>
-      <text x="20" y="64" fill="#8ad895" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">%</text>
-      <text x="36" y="64" fill="#f3f3ef" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">{{TERMINAL_CMD}}</text>
-      <text x="20" y="96" fill="#a8aab2" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">▸ 下载 Node {{NODE_VERSION}} 并校验 SHA-256……</text>
-      <text x="20" y="120" fill="#a8aab2" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">▸ 准备 Hifabu {{VERSION}} 并校验 SHA-256……</text>
-      <text x="20" y="144" fill="#a8aab2" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">▸ 后台服务 com.hifabu.daemon 已启动</text>
-      <text x="20" y="176" fill="#f0c869" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">装好了，控制台地址 http://127.0.0.1:8787，终端可以关了</text>
-    </svg>
-    <figcaption>Terminal illustration · 终端示意图：粘贴命令并回车，等待提示「装好了」即可关闭终端。</figcaption>
-  </figure>
-  <p>When installation finishes, your browser opens the publishing computer console automatically. Sign in to your Hifabu account on the <strong>System</strong> page if you work across two computers.</p>
-  <p class="zh" lang="zh-CN">打开「终端」（在启动台里搜「终端」），粘贴上面那一行，回车。装好后浏览器会自动打开发布机的控制台，在「系统」页登录你的 Hifabu 账号。</p>
+  <div class="download-actions" id="download-actions">
+    <a href="#install-macos" lang="zh-CN">下载 Mac 版</a>
+    <a href="#install-windows" lang="zh-CN">下载 Windows 版</a>
+  </div>
+  <div id="install-platforms">
+    <section id="install-macos" class="platform-install" aria-labelledby="macos-heading">
+      <div class="platform-head"><h3 id="macos-heading">macOS</h3></div>
+      <p>Open <strong>Terminal</strong> (search for "Terminal" in Spotlight or Launchpad), paste this single line, and press Return:</p>
+      <div class="cmd wrap"><code>{{INSTALL_CMD}}</code><button type="button" data-copy="{{INSTALL_CMD_ATTR}}">Copy</button></div>
+      <figure class="term-figure">
+        <svg class="term-svg" viewBox="0 0 680 208" role="img" aria-labelledby="term-title term-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="term-title">macOS Terminal installing Hifabu {{VERSION}}</title>
+          <desc id="term-desc">Paste the install command into Terminal and press Return. When finished, Hifabu opens the local console in your browser.</desc>
+          <rect width="680" height="208" rx="10" fill="#1b1c1f"/>
+          <rect width="680" height="32" rx="10" fill="#26282c"/>
+          <rect y="22" width="680" height="10" fill="#26282c"/>
+          <circle cx="20" cy="16" r="5.5" fill="#e05d53"/>
+          <circle cx="38" cy="16" r="5.5" fill="#e4b343"/>
+          <circle cx="56" cy="16" r="5.5" fill="#52b859"/>
+          <text x="340" y="20" text-anchor="middle" fill="#a8aab2" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12">Terminal — zsh</text>
+          <text x="20" y="64" fill="#8ad895" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">%</text>
+          <text x="36" y="64" fill="#f3f3ef" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">{{TERMINAL_CMD}}</text>
+          <text x="20" y="96" fill="#a8aab2" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">▸ 下载 Node {{NODE_VERSION}} 并校验 SHA-256……</text>
+          <text x="20" y="120" fill="#a8aab2" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">▸ 准备 Hifabu {{VERSION}} 并校验 SHA-256……</text>
+          <text x="20" y="144" fill="#a8aab2" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">▸ 后台服务 com.hifabu.daemon 已启动</text>
+          <text x="20" y="176" fill="#f0c869" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">装好了，控制台地址 http://127.0.0.1:8787，终端可以关了</text>
+        </svg>
+        <figcaption>Terminal illustration · 终端示意图：粘贴命令并回车，等待提示「装好了」即可关闭终端。</figcaption>
+      </figure>
+      <p>When installation finishes, your browser opens the publishing computer console automatically. Sign in to your Hifabu account on the <strong>System</strong> page if you work across two computers.</p>
+      <p class="zh" lang="zh-CN">打开「终端」（在启动台里搜「终端」），粘贴上面那一行，回车。装好后浏览器会自动打开发布机的控制台，在「系统」页登录你的 Hifabu 账号。</p>
+    </section>
 
-  <div id="install-windows" class="platform-install">
-    <div class="platform-head">
-      <h3>Windows</h3>
-      <span class="platform-note">Windows 10 (1809+) / Windows 11 · 64-bit · No admin needed</span>
-    </div>
-    <p>Right-click the <strong>Start</strong> button and choose <strong>Terminal</strong> (or <strong>Windows PowerShell</strong> on Windows 10) — no administrator privileges are needed. Paste this single line and press Enter:</p>
-    <div class="cmd wrap"><code>{{WIN_INSTALL_CMD}}</code><button type="button" data-copy="{{WIN_INSTALL_CMD_ATTR}}">Copy</button></div>
-    <p>Hifabu installs for your current user only and never asks for an administrator password. When installation finishes, your default browser opens the publishing computer console automatically. Sign in to your Hifabu account on the <strong>System</strong> page if you work across two computers.</p>
-    <p class="zh" lang="zh-CN">系统要求：Windows 10 1809 或更新、Windows 11（64 位）。右键点击开始菜单选「终端」（Windows 10 选「Windows PowerShell」，<strong>不需要管理员</strong>），粘贴上面那一行，回车。全程只装在当前用户下，不需要管理员权限；装好后浏览器会自动打开发布机的控制台，在「系统」页登录你的 Hifabu 账号。</p>
+    <section id="install-windows" class="platform-install" aria-labelledby="windows-heading">
+      <div class="platform-head">
+        <h3 id="windows-heading">Windows</h3>
+        <span class="platform-note">Windows 10 (1809+) / Windows 11 · 64-bit · No admin needed</span>
+      </div>
+      <p>Right-click the <strong>Start</strong> button and choose <strong>Terminal</strong> (or <strong>Windows PowerShell</strong> on Windows 10) — no administrator privileges are needed. Paste this single line and press Enter:</p>
+      <div class="cmd wrap"><code>{{WIN_INSTALL_CMD}}</code><button type="button" data-copy="{{WIN_INSTALL_CMD_ATTR}}">Copy</button></div>
+      <p>Hifabu installs for your current user only and never asks for an administrator password. When installation finishes, your default browser opens the publishing computer console automatically. Sign in to your Hifabu account on the <strong>System</strong> page if you work across two computers.</p>
+      <p class="zh" lang="zh-CN">系统要求：Windows 10 1809 或更新、Windows 11（64 位）。右键点击开始菜单选「终端」（Windows 10 选「Windows PowerShell」，<strong>不需要管理员</strong>），粘贴上面那一行，回车。全程只装在当前用户下，不需要管理员权限；装好后浏览器会自动打开发布机的控制台，在「系统」页登录你的 Hifabu 账号。</p>
+    </section>
   </div>
 </section>
 
@@ -224,6 +235,28 @@
 
 </main>
 <script>
+const actions = document.getElementById('download-actions');
+const platforms = document.getElementById('install-platforms');
+const recommended = {{BROWSER_DOWNLOAD_PLATFORM}};
+if (recommended) {
+  const action = actions.querySelector(`[href="#install-${recommended}"]`);
+  action.classList.add('primary');
+  actions.prepend(action);
+}
+
+function orderInstallSteps() {
+  const anchor = location.hash;
+  const requested = anchor === '#install-windows' || anchor === '#install-macos';
+  const first = document.getElementById(requested ? anchor.slice(1) : `install-${recommended || 'macos'}`);
+  if (first !== platforms.firstElementChild) {
+    platforms.prepend(first);
+    if (requested) first.scrollIntoView();
+  }
+}
+
+orderInstallSteps();
+window.addEventListener('hashchange', orderInstallSteps);
+
 document.addEventListener('click', function (e) {
   var b = e.target.closest('button[data-copy]');
   if (!b || !navigator.clipboard) return;
