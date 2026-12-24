@@ -460,6 +460,7 @@ export function acceptSpec({ number, title, pull, head, branch, acc, round, file
 - PR head 落后 main 时，如果某条口径只在 head 上失败、失败来自本 PR 没改过的文件、main 上已修好，且 PR 与 main 的合并状态为 CLEAN，按合并 main 后的结果判定，并在该条 note 里记录两边现象与复现命令；失败来自本 PR 改过的文件时按 head 判定
 - 不改实现代码、不合并 PR、不改 s:* label；不看实现方的思考过程，自己跑、留自己的证据
 - 需要协调器回答才能继续时，用任务书前言里给出的 ask 命令提问并等回答
+- 前言里「不要在 GitHub 上发言」的要求有一个例外：第 4 步那一条判定评论必须发到 PR #${pull}，不用再问协调器。除此之外不发别的评论、不改 PR 和 issue
 ${projectRules("accept")}
 归属：你和实现方共用本单的 worktree。开始前 git status 必须为空；git fetch origin && git switch --detach ${head}（即 origin/${branch} 的当前 head）；验收完 git switch ${branch} 并保证 git status 为空。
 
