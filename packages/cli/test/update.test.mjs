@@ -469,10 +469,46 @@ test("ACC-brand-04 安装 hifabu 与 vk 别名，兼容制作机的 --data", { s
 
 test("ACC-update-02 已是最新时 vk update 什么都不动", { skip: posixOnly, timeout: 60000 }, async () => {
   servedRelease = "app-1";
-  const r = json(await vk(main, "update"));
+  const command = await vk(main, "update");
+  assert.equal(command.code, 0, command.stdout + command.stderr);
+  const r = json(command);
   assert.equal(r.updated, false);
   assert.equal(r.message, "已是最新");
   assert.equal(appVersion(main), "0.1.0");
+});
+
+test("ACC-update-11 CLI 退出后状态立刻空闲，再点更新拿到新请求", { skip: posixOnly, timeout: 30000 }, async (t) => {
+  const fixture = await newHome(t);
+  await installV1(fixture);
+  const entry = join(fixture.prefix, "app/packages/cli/src/vk.mjs");
+  const original = readFileSync(entry, "utf8");
+  // Block the old daemon's unref'ed result poll. CLI and child can still finish.
+  const patched = original.replace('import { setTimeout as wait } from "node:timers/promises";', `
+    import { setTimeout as realWait } from "node:timers/promises";
+    const wait = (ms, value, options) => ms === 250 && options?.ref === false
+      ? new Promise(() => {})
+      : realWait(ms, value, options);
+  `);
+  assert.notEqual(patched, original);
+  writeFileSync(entry, patched);
+  const restart = await vk(fixture, "service", "restart");
+  assert.equal(restart.code, 0, restart.stdout + restart.stderr);
+  const endpoint = `http://127.0.0.1:${fixture.port}/api/update`;
+  const cmd = await vk(fixture, "update");
+  assert.equal(cmd.code, 0, cmd.stdout + cmd.stderr);
+  assert.equal(json(cmd).updated, false);
+  const state = await (await fetch(endpoint)).json();
+  assert.equal(state.inProgress, false);
+  assert.ok(state.lastManualResult.id);
+  const response = await fetch(endpoint, { method: "POST", headers: { "content-type": "application/json", "x-vk-origin": "web" }, body: "{}" });
+  const next = await response.json();
+  assert.equal(response.status, 200);
+  assert.ok(next.requestId);
+  assert.notEqual(next.requestId, state.lastManualResult.id);
+  await waitFor(async () => {
+    const nextState = await (await fetch(endpoint)).json();
+    return nextState.lastManualResult?.id === next.requestId;
+  }, () => "第二次更新应保存自己的结果");
 });
 
 test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，发完自动启动更新", { skip: posixOnly, timeout: 60000 }, async (t) => {
@@ -618,7 +654,7 @@ test("ACC-update-04 新包故意坏掉（起得来、/api 不通过自检）：�
   assert.equal(v.lastFailure.to, C);
 });
 
-test("ACC-release-03 校验不通过时拒绝执行安装脚本", { skip: posixOnly, timeout: 120000 }, async (t) => {
+test("ACC-release-03 / ACC-update-11 校验不通过时拒绝执行安装脚本，每次只记一条失败", { skip: posixOnly, timeout: 120000 }, async (t) => {
   servedRelease = "app-bad";
   const versionDir = "/10.0.0";
   const sums = `${versionDir}/SHA256SUMS`;
@@ -631,6 +667,11 @@ test("ACC-release-03 校验不通过时拒绝执行安装脚本", { skip: posixO
     [installer, (value) => value + "\n# unexpected change\n", /install\.sh 的 SHA-256 校验不通过/],
   ]) {
     await t.test(path, async (t) => {
+      const failureEvents = async () => {
+        const events = json(await vk(main, "events"));
+        return (events.events ?? events.rows ?? events).filter((e) => e.type === "update.failed");
+      };
+      const previousIds = new Set((await failureEvents()).map((e) => e.id));
       overrides.set(path, damage(releases["app-bad"][path]));
       t.after(() => overrides.delete(path));
       requests.length = 0;
@@ -647,12 +688,13 @@ test("ACC-release-03 校验不通过时拒绝执行安装脚本", { skip: posixO
       assert.equal(appVersion(main), "9.9.9");
       assert.equal(json(await vk(main, "service", "status")).pid, initial.pid);
       assert.equal(await status(main.port), 200);
+      const failures = (await failureEvents()).filter((e) => !previousIds.has(e.id));
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0].payload.error_code, "update_failed");
+      assert.match(failures[0].payload.reason, expected);
+      if (path === installer) assert.match(failures[0].payload.message, /继续运行.*install\.sh 的 SHA-256 校验不通过/);
     });
   }
-  const events = json(await vk(main, "events"));
-  const event = (events.events ?? events.rows ?? events).find((e) => e.type === "update.failed" && e.payload.reason.includes("install.sh"));
-  assert.equal(event?.payload.error_code, "update_failed");
-  assert.match(event.payload.message, /继续运行.*install\.sh 的 SHA-256 校验不通过/);
 });
 
 test("ACC-release-03 下载断线只记日志，不产生更新失败事件或提醒", { skip: posixOnly, timeout: 120000 }, async (t) => {

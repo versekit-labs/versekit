@@ -112,23 +112,59 @@ export function setAuto(on) {
 /** 上次检查、上次更新、上次失败：放在 meta 表里，不改 schema。 */
 export function readState() {
   try {
-    return JSON.parse(getMeta(STATE_KEY) ?? "{}") ?? {};
+    return parseState(getMeta(STATE_KEY));
   } catch {
     return {};
   }
 }
 
+function parseState(value) {
+  try {
+    return JSON.parse(value ?? "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function writeState(update) {
+  const conn = open();
+  const { timeout } = conn.prepare("PRAGMA busy_timeout").get();
+  conn.exec("PRAGMA busy_timeout = 5000");
+  try {
+    conn.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = parseState(conn.prepare("SELECT value FROM meta WHERE key = ?").get(STATE_KEY)?.value);
+      const next = update(previous);
+      if (next !== previous) {
+        conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(STATE_KEY, JSON.stringify(next));
+      }
+      conn.exec("COMMIT");
+      return next;
+    } catch (error) {
+      conn.exec("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+  }
+}
+
 export function patchState(patch) {
-  const next = { ...readState(), ...patch };
-  open().prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(STATE_KEY, JSON.stringify(next));
-  return next;
+  return writeState((previous) => ({ ...previous, ...patch }));
 }
 
 // The detached process records its result even if updating restarted the daemon.
-export function recordManualResult(id, result) {
-  const recent = readState().manual_results ?? [];
+export function recordManualResult(id, result, { failure } = {}) {
   const record = { id, at: Date.now(), result };
-  patchState({ manual_results: [record, ...recent.filter((r) => r.id !== id)].slice(0, 4) });
+  const state = writeState((previous) => {
+    const recent = previous.manual_results ?? [];
+    if (recent.some((item) => item.id === id)) return previous;
+    if (failure) {
+      emit({ type: "update.failed", severity: "warn", payload: failure, dedupeKey: `update.failed:${id}` });
+    }
+    return { ...previous, manual_results: [record, ...recent].slice(0, 4) };
+  });
+  return state.manual_results[0] === record;
 }
 
 export function manualResult(id) {
@@ -383,6 +419,13 @@ export function createManualUpdate({ apply, platformLabel, log, now = Date.now, 
   let active = null;
   let timer = null;
 
+  function activeUpdate() {
+    // The CLI can see the committed result as soon as the child writes it.
+    // Consult that same record before reporting activity or reusing the request.
+    if (active?.requestId && (manualResult(active.requestId) || now() >= active.until)) active = null;
+    return active;
+  }
+
   function waitStatus(publish) {
     const label = publish?.platform ? platformLabel(publish.platform) : null;
     return {
@@ -394,14 +437,23 @@ export function createManualUpdate({ apply, platformLabel, log, now = Date.now, 
   }
 
   function launch(force) {
-    if (active) return active;
+    if (active) return active.response;
     clearTimeout(timer);
     waiting = null;
-    const job = Promise.resolve().then(() => apply({ now: force }));
-    active = job.then(({ finished, ...result }) => result);
-    const release = () => { active = null; };
-    void job.then((result) => result.finished).then(release, release);
-    return active;
+    const job = {};
+    const release = () => { if (active === job) active = null; };
+    job.response = Promise.resolve().then(() => apply({ now: force })).then(({ finished, ...result }) => {
+      job.requestId = result.requestId;
+      job.until = now() + MANUAL_UPDATE_WAIT_MS;
+      if (finished) void Promise.resolve(finished).then(release, release);
+      else if (!job.requestId) release();
+      return result;
+    }, (error) => {
+      release();
+      throw error;
+    });
+    active = job;
+    return job.response;
   }
 
   function checkWaiting() {
@@ -416,6 +468,7 @@ export function createManualUpdate({ apply, platformLabel, log, now = Date.now, 
         await launch(false);
       } catch (error) {
         waiting = null;
+        if (error.updateFailureRecorded) return;
         const at = now();
         const message = `没能开始更新：${error.message}`;
         log(`[update] ${message}`);
@@ -428,7 +481,7 @@ export function createManualUpdate({ apply, platformLabel, log, now = Date.now, 
 
   return {
     request(force) {
-      if (active || force) return launch(force);
+      if (activeUpdate() || force) return launch(force);
       if (waiting) return waitStatus(waiting.publish);
       const [publish] = runningPublishes();
       if (!publish) return launch(false);
@@ -437,8 +490,8 @@ export function createManualUpdate({ apply, platformLabel, log, now = Date.now, 
       return waitStatus(publish);
     },
     waiting: () => waiting ? waitStatus(waiting.publish) : null,
-    inProgress: () => Boolean(active),
-    canClaimPublish: () => !waiting && !active,
+    inProgress: () => Boolean(activeUpdate()),
+    canClaimPublish: () => !waiting && !activeUpdate(),
   };
 }
 

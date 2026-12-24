@@ -1017,7 +1017,7 @@ async function restorePrev(layout, previous, env) {
  * 更新一次。`now` 为 true 时调用方已经决定不看空闲（CLI --now / 守护进程已判过）。
  * 返回 { updated, message, ... }；安装后自检失败时退回旧版本。
  */
-export async function applyUpdate({ log = () => {}, env = process.env } = {}) {
+export async function applyUpdate({ log = () => {}, env = process.env, requestId = null } = {}) {
   const layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的（在源码目录里直接跑），没法自动更新：用 git pull");
   const meta = readMeta();
@@ -1049,7 +1049,8 @@ export async function applyUpdate({ log = () => {}, env = process.env } = {}) {
     const outcome = extra.untouched ? `继续运行 ${oldLabel}`
       : rolledBack ? `已回到 ${oldLabel}` : `未能恢复 ${oldLabel} 的后台服务`;
     const message = `自动更新失败，${outcome}：${reason}`;
-    emit({ type: "update.failed", severity: "warn", payload: { error_code: "update_failed", from: current.commit, to: check.latest, from_version: current.version, reason, message } });
+    const payload = { error_code: "update_failed", from: current.commit, to: check.latest, from_version: current.version, reason, message };
+    emit({ type: "update.failed", severity: "warn", payload, dedupeKey: requestId ? `update.failed:${requestId}` : null });
     updates.patchState({ last_failure: { at: Date.now(), from: current.commit, to: check.latest, from_version: current.version, reason, message } });
     log(message);
     return { ok: false, updated: false, rolledBack, message, reason, ...extra };
@@ -1130,7 +1131,6 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
       return { started: true, pid, message };
     } catch (err) {
       rmSync(launcher, { force: true });
-      onFailure(err);
       throw err;
     }
   }

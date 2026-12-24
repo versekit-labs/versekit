@@ -1146,28 +1146,33 @@ async function cmdVersion() {
 }
 
 /** CLI 继续等即时更新的安装结果。排上的更新由守护进程接手，CLI 立即返回。 */
-async function waitForManualResult(requestId, { ref = true } = {}) {
+async function waitForManualResult(requestId) {
   const until = Date.now() + updates.MANUAL_UPDATE_WAIT_MS;
   while (Date.now() < until) {
     const record = updates.manualResult(requestId);
     if (record?.id === requestId) return record.result;
-    await wait(250, undefined, { ref });
+    await wait(250);
   }
   throw new Error("还没收到更新结果，过一会儿在系统页查看版本");
 }
 
 function startManualUpdate(log) {
   const requestId = randomUUID();
-  const result = service.startDetachedUpdate({ requestId, onFailure(error) {
+  const onFailure = (error) => {
     // 安装器自己的失败已有结果和事件。这里处理连安装器都没运行起来的情况。
-    if (updates.manualResult(requestId)) return;
     const code = "update_start_failed";
     const message = `没能开始更新：${error.message}`;
-    log(`[update] ${message}`);
-    emit({ type: "update.failed", severity: "warn", payload: { error_code: code, message } });
-    updates.recordManualResult(requestId, { ok: false, error: { code, message } });
-  } });
-  return { ...result, requestId, finished: waitForManualResult(requestId, { ref: false }) };
+    const result = { ok: false, error: { code, message } };
+    const failure = { error_code: code, reason: error.message, message };
+    if (updates.recordManualResult(requestId, result, { failure })) log(`[update] ${message}`);
+  };
+  try {
+    return { ...service.startDetachedUpdate({ requestId, onFailure }), requestId };
+  } catch (error) {
+    onFailure(error);
+    error.updateFailureRecorded = true;
+    throw error;
+  }
 }
 
 async function cmdUpdate() {
@@ -1182,18 +1187,22 @@ async function cmdUpdate() {
     else out(r);
     return r;
   }
-  const apply = () => service.applyUpdate({ log: (m) => console.error(m) });
+  const apply = (requestId) => service.applyUpdate({ requestId, log: (m) => console.error(m) });
   let r;
   if (has("--now")) {
     const id = has("--detached-update") ? pos[1] : null;
     try {
       if (offline && !updates.hasLocalUpdateSource()) throw offlineError("update");
-      r = await apply();
-      if (id) updates.recordManualResult(id, r);
+      r = await apply(id);
     } catch (err) {
-      if (id) updates.recordManualResult(id, { ok: false, error: { code: err.code ?? "error", message: err.message } });
+      if (id) {
+        const result = { ok: false, error: { code: err.code ?? "error", message: err.message } };
+        const failure = { error_code: "update_failed", reason: err.message, message: err.message };
+        updates.recordManualResult(id, result, { failure });
+      }
       throw err;
     }
+    if (id) updates.recordManualResult(id, r);
   } else {
     try {
       r = await call("update");
