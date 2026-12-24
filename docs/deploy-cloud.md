@@ -57,6 +57,8 @@ seoul-vps 的 `hifabu-cloud.service`、`/opt/hifabu-cloud`、`/var/lib/hifabu-cl
 
 部署脚本启用 `hifabu-cloud-backup.timer`，每天 03:15 UTC 运行。服务器关机漏跑时，timer 启动后补跑一次。服务在线时用 SQLite `VACUUM INTO` 保存已提交数据，两个库各自取一致快照，通过 `integrity_check` 后一起发布。目录 `/var/lib/hifabu-cloud-backups` 权限 700，库文件权限 600。签名私钥、样本、反馈库、截图和账号删除记录各自独立管理，均不纳入数据库备份。备份和原库在同一台机器，能防误删和库损坏，整台服务器坏掉时也可能一起丢失。
 
+第一批用户反馈的独立数据库和私有截图目录不纳入每日备份，也不会随账号和作品库恢复。
+
 每日任务清理年龄达到 13 天加 5 分钟的日备份、恢复前另存的库和故障隔离件，避免再等一天超过 14 天。准点生成的备份通常在第 15 天清理，补跑或手动生成的备份可能在第 14 天清理。只有最近一次成功的日备份可以超期保留，直到产生新备份。这份备份到期后，即使当天备份失败，也要按删除记录每天清除其中的已删除账号。如果清理失败，则删除那份过期快照。保留 `account-deletions.json`，直到所有早于该删除记录的日备份、恢复前另存库及故障隔离件都已清理。本实现持续保留删除记录。
 
 部署后由协调器跑一次备份，并预演恢复。输出中的 `accounts` 和 `posts` 分别是两个库的账号行数和作品行数，使用备份时相同的数据时间点核对。管理页显示最近成功的备份时间，超过 36 小时会标黄。运行失败时查看以下命令输出的结构化事件和原因。
@@ -90,6 +92,31 @@ cloud_backup restore "$backup_id" --confirm && systemctl start hifabu-cloud.serv
 当前库损坏到无法另存时，命令默认停止并保留原件。核对故障和预演结果后，可追加 `--quarantine-damaged`。确认恢复仍要求停服。命令把现有数据库及其 `-wal`、`-shm` 原件移到备份根目录中的 `damaged-…` 隔离目录。跨文件系统时先复制并逐字节核对，再删除原件。隔离件可能包含样本或已删除账号的数据，目录权限 700、文件权限 600，到期后由同一 timer 清除。隔离件无法作为恢复源。
 
 异常或断电后如果数据目录还有 `.restore-pending`，服务会拒绝启动。先保持停服并查看其中的 `restore.json`。其中 `files` 是替换前存在的文件清单，原件可能还在数据目录、`originals/` 或 `quarantineId` 指向的隔离目录。先保留这些文件现场并核对两个库及其 WAL 文件，再由协调器完成原件回退。确认回退后将 `.restore-pending` 移出数据目录，重新预演并恢复。回退到尚未支持备份的旧代码时，同时停用 `hifabu-cloud-backup.timer`，升级后重新启用。
+
+### 上线并核对用户反馈政策
+
+`site/privacy/index.html` 的 `<head>` 中只有一个 `<meta name="feedback-policy-version" content="2026-12-24.1">`。`content` 的格式是 `YYYY-MM-DD.N`，日期用 ISO 生效日，`N` 是从 1 开始的当日修订号。新生效日从 `.1` 开始，同日修订递增。页面中英文的生效日须与版本中的日期一致。提交入口使用完整的 `content` 字符串做精确匹配。
+
+以下步骤由协调器执行并记录，开发机仅检查仓库里的静态源码。
+
+1. 从已审阅的提交按静态站发布流程部署 `site/privacy/index.html` 到 seoul-vps 的 `/var/www/hifabu/privacy/index.html`。核对通过前保持新提交、回复和补传关闭。
+2. 从公开 HTTPS 地址获取用户正常访问时看到的页面，核对 HTML 与已审阅提交中的源文件一致。可用下面的命令。
+
+   ```bash
+   (
+     set -e
+     policy_html="$(mktemp)"
+     trap 'rm -f "$policy_html"' EXIT
+     curl --fail --silent --show-error -H 'Cache-Control: no-cache' \
+       --output "$policy_html" https://hifabu.com/privacy/
+     cmp site/privacy/index.html "$policy_html"
+     grep -F '<meta name="feedback-policy-version"' "$policy_html"
+   )
+   ```
+
+   如公开地址仍返回旧版，清除该路径的 CDN 缓存后重新请求同一地址。以返回的 HTML 内容和唯一的版本标识为准。
+3. 在无痕窗口打开公开页面，逐项核对中英文的收集范围、用途、人工查看和 AI 告知、存放地点、保留期、撤回和删除、每日备份范围、公开问题单边界和生效日期。核对原有删号承诺和账号数据备份保留说明。
+4. 留存公开地址、部署提交、已核验的生效版本、生效日期、UTC 核对时间及每项内容的核对结果。全部通过后，把该版本用于后续提交入口的配置核对。页面缺少标识、返回旧内容或与配置版本不一致时，保持新提交、回复和补传关闭。
 
 ## 2. volc1 接入中转
 
