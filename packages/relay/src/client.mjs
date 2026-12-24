@@ -55,9 +55,14 @@ async function request({ url, token, method = "GET", path, body, headers = {}, d
   try {
     res = await fetch(`${base(url)}${path}`, {
       method,
-      // Avoid pooling relay connections that the peer may close between requests.
-      // Pull reports publisher state via POST, so a reset is not safe to replay.
-      headers: { authorization, connection: "close", ...(body && typeof body === "string" ? { "content-type": "application/json" } : {}), ...headers },
+      // Avoid stale connections for pull reports, which are unsafe to replay.
+      // Streamed uploads keep their transport so early 401/507 replies can arrive before the body ends.
+      headers: {
+        authorization,
+        ...(!duplex && { connection: "close" }),
+        ...(body && typeof body === "string" ? { "content-type": "application/json" } : {}),
+        ...headers,
+      },
       ...(rotating && { redirect: "error" }),
       body,
       duplex,
