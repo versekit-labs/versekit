@@ -79,3 +79,33 @@ CREATE TABLE IF NOT EXISTS feedback_cleanup (
   feedback_id TEXT PRIMARY KEY REFERENCES feedback(id) ON DELETE CASCADE,
   queued_at INTEGER NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS feedback_reply_images (
+  feedback_id TEXT NOT NULL REFERENCES feedback(id) ON DELETE CASCADE,
+  round INTEGER NOT NULL CHECK (round > 0),
+  client_id TEXT NOT NULL,
+  expected_images INTEGER NOT NULL CHECK (expected_images > 0),
+  policy_version TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  PRIMARY KEY (feedback_id, round),
+  UNIQUE (feedback_id, client_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS feedback_image_slot (
+  feedback_id TEXT NOT NULL REFERENCES feedback(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL,
+  error_code TEXT,
+  source_hash TEXT,
+  CHECK ((error_code IS NULL) <> (source_hash IS NULL)),
+  PRIMARY KEY (feedback_id, client_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS feedback_image_reservation (
+  id TEXT PRIMARY KEY,
+  feedback_id TEXT NOT NULL REFERENCES feedback(id) ON DELETE CASCADE,
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  expires_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS feedback_image_reservation_feedback ON feedback_image_reservation(feedback_id);
+CREATE INDEX IF NOT EXISTS feedback_image_reservation_expiry ON feedback_image_reservation(expires_at);

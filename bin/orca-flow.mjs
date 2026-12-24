@@ -212,13 +212,16 @@ export function inboxVerdict(messages) {
   return needs.length ? { ack: false, needs } : { ack: true, needs: [] };
 }
 
-/** 拉 issue 评论取协调器裁定；GitHub 失败返回空（最坏少带裁定，不阻断派工）。 */
+/** 拉 issue 评论取协调器裁定；读取失败留日志，继续派工。 */
 function fetchNotes(issue, since) {
   const r = run(join(ROOT, "bin/ghx"), ["api", "--paginate", "--slurp", `repos/{owner}/{repo}/issues/${issue}/comments`]);
-  if (r.code !== 0) return "";
   try {
-    return coordinatorNotes(JSON.parse(r.stdout).flat(), since ?? "");
-  } catch {
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `gh api 退出码 ${r.code}`);
+    const pages = JSON.parse(r.stdout);
+    if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("issue 评论响应格式错误");
+    return coordinatorNotes(pages.flat(), since);
+  } catch (err) {
+    log(`  ⚠ #${issue} 没取到裁定：${err.message.slice(0, 200)}`);
     return "";
   }
 }
@@ -376,18 +379,19 @@ ${body}`;
 }
 
 /**
- * 协调器裁定：上一轮验收评论之后、以「协调器裁定」「协调器：」开头的 issue 评论，最多取最近 3 条，原文带进返工任务书
- * （market-research ACC 同口径，移进通用脚本：ACC-harness-orca-10）。comments 是 GitHub issue 评论数组。
+ * 取仓库成员写的最近 3 条协调器裁定，原文带进验收和返工任务书。
+ * 返工传入上一轮验收时间作为下限，验收读取完整的 issue 评论历史。
  */
 export function coordinatorNotes(comments, since = "") {
   if (!Array.isArray(comments)) return "";
-  const out = [];
-  for (const c of comments) {
-    if (since && String(c.created_at ?? "") <= since) continue;
-    const b = String(c.body ?? "").trimStart();
-    if (/^协调器(裁定|：|:)/.test(b)) out.push(`${c.html_url ?? ""}\n${String(c.body ?? "").trim()}`);
-  }
-  return out.slice(-3).join("\n\n");
+  return comments
+    .filter((c) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association)
+      && (!since || String(c.created_at ?? "") > since)
+      && /^协调器(裁定|：|:)/.test(String(c.body ?? "").trimStart()))
+    .sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")))
+    .slice(-3)
+    .map((c) => `${c.html_url ?? ""}\n${c.body}`)
+    .join("\n\n");
 }
 
 /** agentctl 认领结果里自带的返工原因（trustbridge #737：最近验收之后的评论，含所有者的）。 */
@@ -427,7 +431,7 @@ ${commonConstraints()}
 ${body}`;
 }
 
-export function acceptSpec({ number, title, pull, head, branch, acc, round, files, previousVerdict }) {
+export function acceptSpec({ number, title, pull, head, branch, acc, round, files, previousVerdict, notes = "" }) {
   const ids = acc.length ? acc : ["ACC-example-01"];
   const docsOnly = files?.length > 0 && files.every((path) => path.startsWith("docs/"));
   const localChecks = docsOnly
@@ -454,6 +458,7 @@ export function acceptSpec({ number, title, pull, head, branch, acc, round, file
   return `目标：验收 issue #${number} ${title} 的 PR #${pull}（head ${head}）。
 
 改动：不改实现代码，只产出判定。
+${notes ? `\n协调器裁定（原文，解释或收窄 docs/design/ACCEPTANCE.md 的对应条目，两者冲突时以裁定为准）：\n${notes}\n` : ""}
 
 约束：
 - 只按 docs/design/ACCEPTANCE.md 的条目判定（本单：${ids.join(", ")}），条目外的「我觉得」不阻塞 PR
@@ -1508,11 +1513,12 @@ export async function tick({ dryRun = false } = {}) {
         const labels = (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [];
         const route = { role: "acceptance", labels, previousAgent: previous?.id, previousModel: previous?.model };
         const channel = startup.routeNew(route);
+        const notes = fetchNotes(q.number);
         log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}，${channel.reason}）`);
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
           display: buildDisplay(`#${q.number} 验收`, channel),
-          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict }) + voidMarker,
+          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict, notes }) + voidMarker,
           dryRun,
         });
         const wt = worktreeFor(q.number, branch);

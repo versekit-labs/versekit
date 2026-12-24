@@ -229,7 +229,7 @@ export function createCloudServer({
   const feedbackApi = createFeedbackApi({
     store, withFeedback, sessionFor, isOwner, readSmallBody, json, log,
     isDeleting: (id) => isDeleting(id) || deletions.has(id),
-    configuredVersion: feedbackPolicyVersion,
+    configuredVersion: feedbackPolicyVersion, clock, quotas: feedbackQuotas,
   });
   const wantsHtml = (req) => req.headers.accept?.includes("text/html");
 

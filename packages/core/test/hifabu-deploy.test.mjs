@@ -60,6 +60,8 @@ test("ACC-deploy-cloud-01 / ACC-win-09 nginx 管理账号路由和 PowerShell �
     "feedback.list",
     "feedback.show",
     "feedback.reply",
+    "feedback.image.upload",
+    "feedback.image.get",
     "feedback.withdraw",
     "feedback.erase",
     "feedback.admin.list",
