@@ -17,12 +17,15 @@ export function openAccountDeletions(dataDir) {
     const { version, deletions } = JSON.parse(raw);
     if (version !== 1 || !Array.isArray(deletions)) throw new Error("账号删除记录格式无效。");
     const records = new Map();
-    for (const { accountId, deletedAt, relayCleaned } of deletions) {
+    for (const { accountId, deletedAt, relayCleaned, localCleanupPending } of deletions) {
       if (typeof accountId !== "string" || !relayAccountId.test(accountId) || records.has(accountId) ||
-          !Number.isSafeInteger(deletedAt) || deletedAt < 0 || deletedAt > 8.64e15 || typeof relayCleaned !== "boolean") {
+          !Number.isSafeInteger(deletedAt) || deletedAt < 0 || deletedAt > 8.64e15 || typeof relayCleaned !== "boolean" ||
+          (localCleanupPending !== undefined && typeof localCleanupPending !== "boolean")) {
         throw new Error("账号删除记录格式无效。");
       }
-      records.set(accountId, { accountId, deletedAt, relayCleaned });
+      const entry = { accountId, deletedAt, relayCleaned };
+      if (localCleanupPending) entry.localCleanupPending = true;
+      records.set(accountId, entry);
     }
     return records;
   }
@@ -42,11 +45,16 @@ export function openAccountDeletions(dataDir) {
     has(accountId) {
       return read().has(accountId);
     },
-    record(accountId, deletedAt, relayCleaned) {
+    record(accountId, deletedAt, relayCleaned, { localCleanupPending = false } = {}) {
       const records = read();
       const existing = records.get(accountId);
-      if (existing && (existing.relayCleaned || !relayCleaned)) return;
-      records.set(accountId, { accountId, deletedAt: existing?.deletedAt ?? deletedAt, relayCleaned });
+      const entry = {
+        accountId,
+        deletedAt: existing?.deletedAt ?? deletedAt,
+        relayCleaned: existing?.relayCleaned || relayCleaned,
+      };
+      if (localCleanupPending || existing?.localCleanupPending) entry.localCleanupPending = true;
+      records.set(accountId, entry);
       save(records);
     },
     all() {
@@ -54,7 +62,22 @@ export function openAccountDeletions(dataDir) {
     },
     pending() {
       return [...read().values()].filter(({ relayCleaned }) => !relayCleaned)
+        .map(({ accountId, deletedAt, relayCleaned }) => ({ accountId, deletedAt, relayCleaned }))
         .sort((a, b) => a.deletedAt - b.deletedAt);
+    },
+    pendingLocal() {
+      return [...read().values()].filter(({ localCleanupPending }) => localCleanupPending);
+    },
+    localPending(accountId) {
+      return read().get(accountId)?.localCleanupPending === true;
+    },
+    markLocalCleaned(accountId) {
+      const records = read();
+      const entry = records.get(accountId);
+      if (entry?.localCleanupPending) {
+        delete entry.localCleanupPending;
+        save(records);
+      }
     },
     markCleaned(accountId) {
       const records = read();

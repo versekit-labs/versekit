@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { createRelayServer } from "../../relay/src/server.mjs";
+import { openAccountDeletions } from "../src/account-deletions.mjs";
 import { openControlStore } from "../src/control-store.mjs";
+import { openFeedbackStore } from "../src/feedback-store.mjs";
 import { loadMachineSigner, createMachineTokenVerifier } from "../src/machine-token.mjs";
 import { createCloudServer, sessionCookieName } from "../src/server.mjs";
 import { callCloud, cloudCommands, cloudRoute } from "../src/transport.mjs";
@@ -23,6 +25,84 @@ const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const exec = promisify(execFile);
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
 const cookie = (token) => ({ Cookie: `${sessionCookieName}=${token}` });
+
+test("ACC-userfb-store-02 / ACC-userfb-mine-06 启动续清真实账户的反馈截图及控制数据", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "hifabu-account-feedback-"));
+  const currentTime = Date.UTC(2027, 2, 15);
+  let now = currentTime;
+  const clock = () => now;
+  const listener = createServer();
+  const origin = await listen(listener);
+  let cloud;
+  let feedback;
+  t.after(async () => {
+    await close(listener);
+    cloud?.emit("close");
+    feedback?.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const controls = openControlStore(join(dataDir, "control.db"), { clock });
+  const owner = controls.signIn({ provider: "google", subject: "demo-owner", email: "owner@example.test" });
+  const target = controls.signIn({ provider: "google", subject: "demo-user", email: "demo@example.test" });
+  controls.close();
+  const accountId = target.user.id;
+  const ledger = openAccountDeletions(dataDir);
+  const start = () => {
+    cloud = createCloudServer({
+      origin, dataDir, clock, ownerEmail: owner.user.email, google: { clientId: "demo", clientSecret: "demo" },
+    });
+    listener.on("request", cloud.listeners("request")[0]);
+  };
+  const request = { clientId: "demo-request", body: "演示原文", policyVersion: "demo-v1" };
+  const screenshot = { clientId: "demo-image", bytes: Buffer.from("demo private image"), mediaType: "image/png" };
+  feedback = openFeedbackStore(dataDir, { clock, isDeleting: (id) => ledger.has(id) });
+  now = Date.UTC(2026, 2, 14);
+  const expired = feedback.submit("demo-expired", request).id;
+  feedback.saveImage("demo-expired", expired, screenshot);
+  const expiredFolder = join(dataDir, "feedback-files", "demo-expired");
+  now = currentTime;
+  const { id } = feedback.submit(accountId, request);
+  const keep = feedback.submit(owner.user.id, request).id;
+  feedback.saveImage(accountId, id, screenshot);
+  feedback.saveImage(owner.user.id, keep, screenshot);
+  const folder = join(dataDir, "feedback-files", accountId);
+  const path = join(folder, readdirSync(folder)[0]);
+  const saved = path + ".saved";
+  renameSync(path, saved);
+  mkdirSync(path);
+  const control = new DatabaseSync(join(dataDir, "control.db"), { readOnly: true });
+  try {
+    assert.equal(control.prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'feedback%'").get(), undefined);
+  } finally {
+    control.close();
+  }
+  start();
+  assert.deepEqual(readdirSync(expiredFolder), []);
+  assert.equal(feedback.get("demo-expired", expired).body, null);
+  const cmd = (name, args) => callCloud(origin, name, args, cookie(owner.token));
+  const deleteArgs = { accountId, confirmEmail: target.user.email };
+  const deleteRequest = cmd("user.delete", deleteArgs);
+  await assert.rejects(deleteRequest, { status: 503, code: "account_feedback_cleanup_failed" });
+  assert.equal(ledger.localPending(accountId), true);
+  assert.equal(feedback.get(accountId, id), null);
+  assert.throws(() => feedback.saveImage(accountId, id, { ...screenshot, clientId: "in-flight" }), { code: "account_delete_in_progress" });
+  assert.equal(feedback.get(owner.user.id, keep).body, request.body);
+  listener.removeAllListeners("request");
+  cloud.emit("close");
+  cloud = null;
+  rmdirSync(path);
+  renameSync(saved, path);
+  start();
+  assert.equal(ledger.localPending(accountId), false);
+  assert.equal(existsSync(folder), false);
+  assert.deepEqual(await cmd("user.delete", deleteArgs), { deleted: true });
+  assert.deepEqual(await callCloud(origin, "session.get", {}, cookie(target.token)), { user: null });
+  assert.deepEqual(feedback.readImage(owner.user.id, keep, screenshot.clientId).bytes, screenshot.bytes);
+  const log = readFileSync(join(dataDir, "logs", "activity-2027-03-15.ndjson"), "utf8");
+  assert.match(log, /account_feedback_cleanup_failed/);
+  assert.match(log, /account\.deleted/);
+  assert.doesNotMatch(log, /演示原文|demo private image/);
+});
 
 test("ACC-cloud-05/06、ACC-direct-09：公开下载、直接传片、按账号统计、所有者开关和隐私删除", { skip: posixKeyFile }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-account-"));

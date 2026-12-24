@@ -9,6 +9,7 @@ import { lastBackupAt } from "./backup.mjs";
 import { lockCloudData } from "./backup-lock.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
+import { openFeedbackStore } from "./feedback-store.mjs";
 import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
 import { linkPage, loginPage, loginStyleHash } from "./login-page.mjs";
 import { loadMachineSigner } from "./machine-token.mjs";
@@ -132,6 +133,7 @@ export function createCloudServer({
   downloadUrl: configuredDownloadUrl,
   clock = Date.now,
   sampleQuotas,
+  feedbackQuotas,
 }) {
   const origin = publicOrigin(configuredOrigin);
   if (typeof dataDir !== "string" || !dataDir.trim()) throw new Error("请配置 Hifabu 独立数据目录。");
@@ -145,6 +147,7 @@ export function createCloudServer({
   let store;
   let stats;
   let samples;
+  let feedback;
   let lastSampleQuotaRejection = null;
   let unlock;
   const controlPath = join(dataDir, "control.db");
@@ -184,6 +187,21 @@ export function createCloudServer({
   const isDeleting = (id) => deleting.has(id);
   const pairing = signer && createDeviceFlow({ store, signer, relayUrl, origin, clock, isDeleting });
   const statsApi = createStatsApi({ store, stats, isDeleting });
+
+  function withFeedback(run) {
+    if (!feedback) {
+      try {
+        feedback = openFeedbackStore(dataDir, {
+          clock, quotas: feedbackQuotas, onError: (code) => log.record(code),
+          isDeleting: (id) => isDeleting(id) || deletions.has(id),
+        });
+      } catch {
+        log.record("feedback_unavailable");
+        throw new DeviceFlowError("feedback_unavailable", 503);
+      }
+    }
+    return run(feedback);
+  }
 
   const headers = {
     "Cache-Control": "no-store",
@@ -392,6 +410,48 @@ export function createCloudServer({
     }
   }
 
+  function finishAccountDeletion(accountId) {
+    try {
+      withFeedback((feedback) => feedback.deleteUser(accountId));
+    } catch {
+      throw new DeviceFlowError("account_feedback_cleanup_failed", 503);
+    }
+    try {
+      withSamples((samples) => samples.deleteUser(accountId));
+    } catch (error) {
+      recordSampleFailure(error);
+      throw new DeviceFlowError("account_sample_cleanup_failed", 503);
+    }
+    const links = pairing?.linksFor(accountId) ?? [];
+    stats.deleteUser(accountId);
+    store.deleteUser(accountId, links);
+    pairing?.forget(links);
+    withDeletionRecords(() => deletions.markLocalCleaned(accountId));
+    log.record("account_deleted");
+  }
+
+  function maintainFeedback() {
+    try {
+      for (const { accountId } of withDeletionRecords(() => deletions.pendingLocal())) {
+        if (isDeleting(accountId)) continue;
+        try {
+          finishAccountDeletion(accountId);
+        } catch (error) {
+          log.record(error.code ?? "internal_error");
+        }
+      }
+    } catch (error) {
+      log.record(error.code ?? "internal_error");
+    }
+    try {
+      withFeedback((feedback) => feedback.cleanup());
+    } catch (error) {
+      if (error.code !== "feedback_unavailable") log.record("feedback_cleanup_failed");
+    }
+  }
+  maintainFeedback();
+  const feedbackTimer = setInterval(maintainFeedback, 60_000).unref();
+
   const accountActions = {
     "admin.samples.list"(req, res, { accountId }) {
       if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
@@ -436,44 +496,34 @@ export function createCloudServer({
     },
     async "user.delete"(req, res, { accountId, confirmEmail }, session) {
       const user = store.findUser(accountId);
-      if (!user) {
+      if (isDeleting(accountId)) return accountFailure(req, res, 409, "account_delete_in_progress", session, "/admin", user);
+      const pending = withDeletionRecords(() => deletions.localPending(accountId));
+      if (!user && !pending) {
         if (!withDeletionRecords(() => deletions.has(accountId))) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
         return wantsHtml(req) ? redirect(res, "/admin") : json(res, 200, { deleted: true });
       }
-      if (confirmEmail.trim().toLowerCase() !== user.email) {
+      if (user && confirmEmail.trim().toLowerCase() !== user.email) {
         return accountFailure(req, res, 400, "delete_confirmation_invalid", session, "/admin", user);
       }
-      if (isDeleting(accountId)) return accountFailure(req, res, 409, "account_delete_in_progress", session, "/admin", user);
       deleting.add(accountId);
       try {
-        let relayCleaned = false;
-        if (relayUrl) {
-          try {
-            await relayControl.deleteAccount(accountId);
-            relayCleaned = true;
-          } catch (error) {
-            if (error.status === 409) return accountFailure(req, res, 409, "account_relay_busy", session, "/admin", user);
+        if (!pending) {
+          let relayCleaned = false;
+          if (relayUrl) {
+            try {
+              await relayControl.deleteAccount(accountId);
+              relayCleaned = true;
+            } catch (error) {
+              if (error.status === 409) return accountFailure(req, res, 409, "account_relay_busy", session, "/admin", user);
+            }
           }
+          withDeletionRecords(() => deletions.record(accountId, clock(), relayCleaned, { localCleanupPending: true }));
+          if (!relayCleaned && relayUrl) log.record("account_relay_unavailable");
         }
-        // Preserve the deletion record before mutating either database so a restore can replay it.
-        try {
-          deletions.record(accountId, clock(), relayCleaned);
-        } catch {
-          return accountFailure(req, res, 503, "account_deletions_unavailable", session, "/admin", user);
-        }
-        if (!relayCleaned && relayUrl) log.record("account_relay_unavailable");
-        const links = pairing?.linksFor(accountId) ?? [];
-        // Remove dependent data before the account so a failed deletion can be retried.
-        try {
-          withSamples((samples) => samples.deleteUser(accountId));
-        } catch (error) {
-          recordSampleFailure(error);
-          return accountFailure(req, res, 503, "account_sample_cleanup_failed", session, "/admin", user);
-        }
-        stats.deleteUser(accountId);
-        store.deleteUser(accountId, links);
-        pairing?.forget(links);
-        log.record("account_deleted");
+        finishAccountDeletion(accountId);
+      } catch (error) {
+        if (!(error instanceof DeviceFlowError)) throw error;
+        return accountFailure(req, res, error.status, error.code, session, "/admin", user);
       } finally {
         deleting.delete(accountId);
       }
@@ -600,6 +650,8 @@ export function createCloudServer({
     }
   });
   server.once("close", () => {
+    clearInterval(feedbackTimer);
+    feedback?.close();
     samples?.close();
     stats.close();
     store.close();
