@@ -17,7 +17,8 @@
 | 判断 | 协调器（你） | 回答 worker 提问、裁定口径、向人汇报；不写业务代码 |
 
 Orca 不做验收、不管合并（核实过 1.4.237 全部命令）：验收是派一个独立的 DeepSeek worker 写判定，合并只走 `agentctl merge` 的闸门。
-本仓库是免费组织的私有仓库，GitHub 分支保护不生效（所有者 2026-11-23 决定先不升级），**任何 PR 都不手动 `gh pr merge`**，包括协调器自己的文档 PR。
+本仓库是**公开**的，谁都能看到 issue、PR、评论和附图。里面不写：用户说的原话、邮箱、姓名、账号名、机器名和地址、密钥；截图先遮掉这些再贴。要引用用户反馈时，用自己的话写现象。
+main 上有一条规则集（必须走 PR、只能 squash、四项检查必过），但它不检查验收判定，也不含两项 `npm test`，所以**任何 PR 都不手动 `gh pr merge`**，包括协调器自己的文档 PR，合并只走 `agentctl merge`。
 
 | 能做 | 不能做 |
 |---|---|
@@ -160,7 +161,7 @@ orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这�
 
 - 派工只用 Codex、Neon（agy）和 DeepSeek（opencode）。验收依次尝试火山 DeepSeek `deepseek-v4.1-flash`、千问 DeepSeek `deepseek-v4.1-flash-1017`、Neon、Codex，跳过最近一次实际交活的模型。
 - 验收改派仍排除交活模型。Codex 或 Neon 额度耗尽时先试对侧，再试 DeepSeek，DeepSeek 额度耗尽时依次试 Neon 和 Codex。改派沿用原任务书和 head。没有可用的独立验收模型时保留 `s:review` 并提示协调器。
-- 第 2 轮返工起先换一个模型。另外两个通道都不可用时，仍由上一轮的 Codex 或 Neon 返工，日志写明另外两个为什么不可用。上一轮的通道也额度用完、未登录或本轮停用时才停派。`model:deepseek` 的单从这一轮起不选 DeepSeek（完整规则见 §5.1）。
+- 第 2 轮返工起先换一个模型。另外两个通道都不可用时，仍由上一轮的 Codex 或 Neon 返工，日志写明另外两个为什么不可用。没有交活记录时按 label 推断上一轮的通道。上一轮的通道也额度用完、本轮停用、Codex 未登录或找不到 `agy` 命令时才停派；选路不查 `agy` 的登录，没登录要到启动时才会发现，启动失败时按 §5.1 改派。`model:deepseek` 的单从这一轮起不选 DeepSeek（完整规则见 §5.1）。
 - 所有者同意时可以限期让 Codex 验收 Codex 的单：在 `~/.orca/versekit-state/codex-self-accept` 写「到期 epoch 秒<TAB>到期时间文本」。只在独立通道都不可用时生效，验收另开 Codex 会话，日志写明期限。到期自动恢复原规则，没有所有者同意不写这个文件。
 
 ## 7. 汇报格式
