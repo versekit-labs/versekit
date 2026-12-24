@@ -24,6 +24,9 @@ if [[ ",$FIXTURE_DSH_CHANNEL," == *,volc,* ]] && [ -n "$ARKCLI_CODING_PLAN_API_K
 elif [[ ",$FIXTURE_DSH_CHANNEL," == *,qwen,* ]] && [ -n "$QWEN_TOKEN_PLAN_CN_API_KEY" ]; then
   echo qwen
 else
+  echo 'dsh-model: volc 不可用：HTTP 429（限流或额度用尽）' >&2
+  echo 'dsh-model: qwen 不可用：HTTP 403' >&2
+  echo 'dsh-model: 火山与千问都不可用，本轮不派工' >&2
   exit 1
 fi`);
   exe('opencode', 'exit 99');
@@ -222,6 +225,34 @@ test('route-09(b)：返工第 2 轮起按上一轮实际通道双向切换，切
   cooldown(dir, 'neon', -5);
   cooldown(dir, 'codex');
   assert.match(rework('3', 'antigravity'), /^volc\|deepseek-v4.1-flash\|.*Codex 额度用完.*改派 DeepSeek/);
+});
+
+test('route-11：换不了模型时由上一轮的通道返工，它也不可用才停派', { skip: posixOnly }, () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const rework = (previous, extra = [], env) => channel(dir, ['--role', 'rework', '--round', '2', '--previous-agent', previous, ...extra], env);
+  cooldown(dir, 'neon');
+  assert.match(rework('codex').stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*DeepSeek 不可用（.*volc 不可用：HTTP 429.*qwen 不可用：HTTP 403）.*改派 Codex\n$/);
+  assert.match(rework('codex', ['--labels', 'model:deepseek']).stdout, /^codex\|.*Neon 额度用完.*DeepSeek 不选（model:deepseek .*只用 Codex 或 Neon）.*改派 Codex\n$/);
+  assert.match(rework('codex', [], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|/);
+  const avoided = rework('codex', ['--avoid-agents', 'codex']);
+  assert.equal(avoided.status, 1);
+  assert.equal(avoided.stdout, '');
+  cooldown(dir, 'codex');
+  const none = rework('codex');
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /没有可用的非 Claude 通道.*Codex 额度用完/);
+  cooldown(dir, 'neon', -5);
+  assert.match(rework('antigravity').stdout, /^antigravity\|.*Codex 额度用完.*DeepSeek 不可用（.*HTTP 403）.*改派 Neon\n$/);
+
+  // 上一轮的通道未登录（Codex）或命令缺失（Neon）时也不选它。
+  const loggedOut = sandbox({ codex: 'loggedout' });
+  for (const [previous, reason] of [['codex', /找不到 agy 命令.*Codex 未登录/], ['antigravity', /Codex 未登录.*找不到 agy 命令/]]) {
+    const r = channel(loggedOut, ['--role', 'rework', '--round', '2', '--previous-agent', previous]);
+    assert.equal(r.status, 1, previous);
+    assert.equal(r.stdout, '', previous);
+    assert.match(r.stderr, reason);
+  }
 });
 
 test('route-09(d)：验收 DeepSeek → Neon → Codex，跳过实际交活模型', { skip: posixOnly }, () => {
