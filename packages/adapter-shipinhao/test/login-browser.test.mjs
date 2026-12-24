@@ -17,7 +17,8 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
   const home = mkdtempSync(join(tmpdir(), "vk-sph-browser-"));
   process.env.HIFABU_HOME = home;
   const accountId = "acc_offline_wechat";
-  let firstImageRequestedAt;
+  let firstQrRequested = false;
+  let firstQrSent = false;
   let framePath = "/connect/qrconnect";
   let mainSite;
   let frameSite;
@@ -25,18 +26,27 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
   const nextQr = fixture("offline-qr-new");
   const serveFixture = async (req, res) => {
     const url = new URL(req.url, mainSite);
-    if (url.pathname === "/qrcode.png") {
-      if (url.searchParams.has("slow")) {
-        firstImageRequestedAt = Date.now();
-        await new Promise((resolve) => setTimeout(resolve, 5000));
+    if (url.pathname === "/loading.svg") {
+      res.writeHead(200, { "content-type": "image/svg+xml" });
+      res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216">
+        <rect width="216" height="216" fill="white"/><text x="75" y="108">Loading</text>
+      </svg>`);
+      return;
+    }
+    if (url.pathname.startsWith("/connect/qrcode/")) {
+      const first = url.pathname === "/connect/qrcode/first";
+      if (first) {
+        firstQrRequested = true;
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        firstQrSent = true;
       }
       res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
-      res.end(url.searchParams.has("new") ? nextQr : qr);
+      res.end(first ? qr : nextQr);
       return;
     }
     res.setHeader("content-type", "text/html; charset=utf-8");
     if (url.pathname === "/login.html") {
-      res.end(`<img class="logo" width="192" height="192" src="/qrcode.png">
+      res.end(`<img class="logo" width="216" height="216" src="/loading.svg">
         <p style="opacity:0">加载失败，点击重试，点击刷新</p>
         <iframe src="${frameSite}${framePath}" style="width:340px;height:320px"></iframe>`);
       return;
@@ -44,8 +54,13 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
     if (url.pathname === "/connect/qrconnect") {
       res.end(`<p style="visibility:hidden">二维码已过期</p>
         <div id="status"></div>
-        ${url.searchParams.has("empty") ? "" :
-          `<img class="web_qrcode_img" width="192" height="192" src="${mainSite}/qrcode.png?slow">`}`);
+        <img class="web_qrcode_img" width="216" height="216" src="${mainSite}/loading.svg">
+        ${url.searchParams.has("placeholder-only") ? "" : `<script>
+          const image = document.querySelector('img');
+          image.addEventListener('load', () => {
+            setTimeout(() => { image.src = '${mainSite}/connect/qrcode/first'; }, 5000);
+          }, { once: true });
+        </script>`}`);
       return;
     }
     res.end(`<wujie-app></wujie-app><script>
@@ -79,20 +94,35 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
     return { tab, ownsBrowser: false };
   };
   const start = await startQrLogin({ accountId, tabFor });
+  assert.ok(firstQrRequested, "发出真正的二维码请求之前不能返回");
+  assert.ok(firstQrSent, "必须等二维码收到响应");
   assert.equal(start.state, "waiting", start.note);
-  assert.ok(Date.now() - firstImageRequestedAt >= 5000, "必须等图片本身收到响应");
-  const png = Buffer.from(start.qr.split(",")[1], "base64");
-  assert.equal(png.readUInt32BE(16), 192);
-  assert.equal(png.readUInt32BE(20), 192);
   assert.ok(await tab.eval("document.querySelector('iframe').contentDocument === null"));
   const { targetInfos } = await tab.send("Target.getTargets", { filter: [{ type: "iframe" }] });
   assert.ok(targetInfos.some((target) => target.type === "iframe" && target.url.startsWith(frameSite)), "Chrome 将跨站 iframe 放在自己的进程");
   const frame = (expression) => tab.evalFrame("iframe", expression);
+  const pixels = (src) => frame(`(async () => {
+    const image = new Image();
+    image.src = ${JSON.stringify(src)};
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    canvas.getContext('2d').drawImage(image, 0, 0);
+    return canvas.toDataURL();
+  })()`);
+  assert.ok(await pixels(start.qr) === await pixels(`data:image/png;base64,${qr.toString("base64")}`),
+    "裁剪返回的像素必须与二维码一致");
   assert.equal((await qrLoginStatus({ accountId })).qr, start.qr);
 
   await frame("document.querySelector('#status').textContent = '二维码已过期'");
   assert.equal((await qrLoginStatus({ accountId })).state, "expired");
-  await frame("document.querySelector('#status').textContent = ''; document.querySelector('img').src = '/qrcode.png?new'");
+  await frame(`document.querySelector('#status').textContent = ''; document.querySelector('img').src = '${mainSite}/loading.svg'`);
+  await frame("document.querySelector('img').decode()");
+  const waitingForNewQr = await qrLoginStatus({ accountId });
+  assert.equal(waitingForNewQr.state, "expired");
+  assert.equal(waitingForNewQr.qr, null);
+  await frame("document.querySelector('img').src = '/connect/qrcode/next'");
   await frame("document.querySelector('img').decode()");
   const refreshed = await qrLoginStatus({ accountId });
   assert.equal(refreshed.state, "waiting");
@@ -103,7 +133,7 @@ test("ACC-shipinhao-07 跨站 iframe 延迟 5 秒出码、裁剪、换码、状�
   await tab.goto(mainSite + "/platform?shadow");
   assert.equal((await qrLoginStatus({ accountId })).state, "ok");
 
-  framePath += "?empty";
+  framePath += "?placeholder-only";
   const timeout = await startQrLogin({ accountId, tabFor, qrTimeoutMs: 1500 });
   assert.equal(timeout.state, "failed");
   assert.equal(timeout.reason, "qr_timeout");

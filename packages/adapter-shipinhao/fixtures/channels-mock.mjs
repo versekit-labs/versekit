@@ -107,6 +107,14 @@ export class ChannelsMock {
   get document() {
     const self = this;
     return {
+      createElement: (tag) => {
+        if (tag !== "canvas") throw new Error(`迷你 DOM 不支持创建 ${tag}`);
+        let src;
+        return {
+          getContext: () => ({ drawImage: (img) => { src = img.currentSrc; } }),
+          toDataURL: () => `data:image/png;base64,${new URL(src).pathname.split("/").at(-1)}`,
+        };
+      },
       querySelector: (sel) => (sel === "wujie-app" ? self.host : self.top.querySelector(sel)),
       querySelectorAll: (sel) => self.top.querySelectorAll(sel),
       get body() { return self.top; },
@@ -208,7 +216,7 @@ export class ChannelsMock {
     if (this.loginPhase === "expired") kids.push(leaf("tip", "二维码已失效，点击刷新"));
     else if (this.loginPhase === "scanned") kids.push(leaf("tip", "已扫码，请在手机上确认"));
     else kids.push(leaf("tip", "微信扫码登录视频号助手"));
-    const img = el("img", { class: "qrcode", src: `data:image/png;base64,QR${this.qrSerial}` });
+    const img = el("img", { class: "qrcode", src: `http://localhost/connect/qrcode/QR${this.qrSerial}` });
     img.complete = true; img.naturalWidth = 200; img.naturalHeight = 200; img.currentSrc = img.attrs.src;
     kids.push(img);
     const iframe = el("iframe", { src: "/connect/qrconnect" });
@@ -292,7 +300,7 @@ export class ChannelsMock {
 export function fakeTab(page, { hooks = {} } = {}) {
   const run = (expr) => {
     page.tick();
-    const ctx = vm.createContext({ document: page.document, location: page.location, scrollX: 0, scrollY: 0 });
+    const ctx = vm.createContext({ document: page.document, location: page.location, scrollX: 0, scrollY: 0, URL });
     return vm.runInContext(expr, ctx);
   };
   const plain = async (v) => { const x = await v; return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); };

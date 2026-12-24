@@ -53,17 +53,19 @@ const VISIBLE_QR_STATE = `() => {
   return 'waiting';
 }`;
 
-const FRAME_QR = `(() => {
+const FRAME_QR = String.raw`(() => {
   const state = (${VISIBLE_QR_STATE})();
   if (state !== 'waiting') return { state };
   const visible = ${VISIBLE};
-  const image = [...document.querySelectorAll('img')].find(img =>
-    img.complete && img.naturalWidth >= 100 && img.naturalWidth === img.naturalHeight &&
-    /qrcode|qr_code|qr-code/i.test(img.currentSrc + ' ' + img.className) && visible(img)
-  );
+  const image = [...document.querySelectorAll('img')].find(img => {
+    if (!img.complete || !img.naturalWidth || img.naturalWidth !== img.naturalHeight || !visible(img)) return false;
+    const url = URL.parse(img.currentSrc);
+    // 加载占位图也会用 web_qrcode_img 类名，只有正式出码的 URL 才能取图。
+    return url && (url.protocol === 'https:' || url.protocol === 'http:') &&
+      /^\/connect\/qrcode\/[^/]+$/.test(url.pathname);
+  });
   if (!image) return { state };
   const src = image.currentSrc;
-  if (src.startsWith('data:image/')) return { state, src, qr: src };
   try {
     const canvas = document.createElement('canvas');
     canvas.width = image.naturalWidth;
@@ -99,7 +101,7 @@ async function inspectQrPage(tab, deadline) {
   if (frame?.qr) return frame;
   if (frame?.rect && Date.now() < deadline) {
     const { x, y, width, height } = frame.rect;
-    if (x >= 0 && y >= 0 && width >= 100 && height >= 100 &&
+    if (x >= 0 && y >= 0 && width > 0 && height > 0 &&
         x + width <= bounds.width && y + height <= bounds.height && Date.now() < deadline) {
       const clip = { x: bounds.x + x, y: bounds.y + y, width, height };
       const png = await tab.screenshot({ clip, timeout: Math.max(1, deadline - Date.now()) });
