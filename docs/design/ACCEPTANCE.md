@@ -1341,6 +1341,91 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-win-07] 账号的 Chrome 还开着、但驱动的标记文件不在时，登录、体检和发布能接回这个窗口（12-23 真机：正常登录入口报「Chrome 启动即退出（0）」。现场是同一个 profile 已有 Chrome 在跑而标记缺失，新进程随后以 0 退出，符合 Chrome 把请求交给已有实例的行为，驱动判为启动失败）：① 新进程以 0 退出时，按 profile 完整路径查找正在运行的 Chrome；进程命令行里的 `--user-data-dir` 与本账号的 profile 完全一致、它监听的本机调试端口能回答 CDP、监听进程就是它，三项都满足才接回，并重写标记。② 接回后沿用现有的有头、无头和网络方式规则：需要可见窗口而现有的是无头实例，或网络方式不一致时，先正常关闭再重开；从命令行判断不出网络方式的，按不一致处理。③ 找到了同 profile 的 Chrome，但它没有调试端口或核对不上：不结束它，报错写明「这个账号的浏览器窗口还开着，请关掉它再试」，不再出现「启动即退出（0）」。④ 一次启动失败不能删掉仍然有效的标记；Windows 上查监听进程超时或失败，不能当作「标记过期」。⑤ 用户自己的 Chrome 和其他账号的 Chrome 绝不接管、绝不结束。⑥ 离线回归测试用临时 profile 和本机假页面，覆盖：标记缺失后接回、无调试端口、别的账号占着端口、查询监听进程失败；在 Windows CI 上真跑。
 - [ACC-win-06] Windows 真机（由 worker 从制作机 SSH 远程做；扫码只请所有者用测试手机扫，其余步骤不找人）：在所有者的 Windows 11 家庭版上用正式发版的一行命令安装；装完关掉终端，注销重登后控制台还在，Chrome 出现在桌面上；用测试号扫码登录抖音，发一条测试视频并能看到经过；再运行一次安装命令完成升级，测试号的登录状态还在；`hifabu service uninstall` 后任务和程序都不在了，数据保留。结果写进本节，作为本节的收尾。
 
+#### #1041 正式版 0.4.19 真机结果（2026-12-21 至 12-23）
+
+在 Windows 11 家庭中文版、用户 `zhcic`、Windows PowerShell 5.1.26100.10248 上执行。worker 经 WSL 的 SSH 会话调用 Windows PowerShell，抖音仅使用测试号。
+
+1. **首次安装不通过（安装成功，体检提示不符）。** 在 PowerShell 运行 `irm https://hifabu.com/download/install.ps1 | iex`，退出码 0。`hifabu version --json` 返回 `"display": "0.4.19+7cedc7b"`。程序入口是 `C:\Users\zhcic\.versekit\bin\hifabu.cmd`，控制台是 `http://127.0.0.1:8787`，任务计划程序显示 `com.hifabu.daemon` 为 `Running`，用户为 `zhcic`，`LogonType` 为 `Interactive`。工单预期 B 站和飞书显示「Windows 上暂不可用」，实测提示见 `doctor` 摘录。
+
+   ```text
+   › 正在注册并启动后台服务 com.hifabu.daemon（端口 8787），用于运行控制台、处理排期和采集发布数据
+   › 已安装 0.4.19
+   装好了，控制台地址 http://127.0.0.1:8787，终端可以关了
+
+   ✓ node              v26.13.1
+   ✓ config_dir        C:\Users\zhcic\.config\versekit
+   ✓ database          C:\Users\zhcic\.local\state\versekit\vk.db
+   ✓ chrome            已找到 Chrome
+   ✓ biliup            C:\Users\zhcic\.versekit\bin\biliup.exe
+   ✗ channel_feishu    未配对
+                        → vk channel bind feishu
+   14/18 项通过
+   ```
+
+2. **安装会话退出后控制台通过。** 关闭安装用的 SSH 和 PowerShell 会话后，另起 SSH 会话运行 `hifabu service status --human` 与 `(iwr http://127.0.0.1:8787/today -UseBasicParsing).StatusCode`。服务仍为「运行中（pid 21852）」，与安装时 PID 相同，`/today` 返回 `200`。
+
+3. **扫码登录不通过（测试号扫码成功，产品入口重开失败）。** 首次运行 `hifabu account login acc_qtkjdep6ya --open` 返回 `"opened": true`，测试 Chrome 在 Session 7 打开「抖音创作者中心」。所有者事后在 Session 3 扫码，重开时同一命令两次退出 1，主动 `hifabu account check acc_qtkjdep6ya` 首次也退出 1。失败时 PID 18116 已经占用同一账号的 `--user-data-dir`，其调试端口 9688 可用，账号目录中没有 `.vk-driver.json`。现象与仍运行的 Chrome 接管了新启动请求、产品未能接回原实例相符。实际报错如下。
+
+   ```text
+   code: command_failed
+   Chrome 启动即退出（0），profile: C:\Users\zhcic\.local\state\versekit\browser\acc_qtkjdep6ya
+   ```
+
+   为继续实测，通过原测试 Chrome 的本机调试接口打开并激活创作者中心标签页。所有者用测试号扫码后，页面跳转到 `/creator-micro/home`，显示「发布视频」「内容管理」。产品的 `hifabu account login acc_qtkjdep6ya --status` 仍返回 `"state": "idle"`。正常关闭这个测试 Chrome 后再次运行 `hifabu account check acc_qtkjdep6ya`，实测退出 0 并返回 `"state": "ok"`。随后同一账号的新 Chrome 由后台服务启动，保留了扫码后的登录态。
+
+4. **本轮未按工单顺序核验扫码后注销重登。** 所有者确认 12-22 21:03 左右曾重新登录 Windows，早于本次扫码。该次登录后，`Get-ScheduledTask -TaskName 'com.hifabu.daemon'` 返回 `State=Running`、`LogonType=Interactive`、`Trigger=MSFT_TaskLogonTrigger`。`Get-ScheduledTaskInfo -TaskName 'com.hifabu.daemon'` 返回 `LastRunTime=2026/12/22 21:03:29`，与 Session 3 的 Explorer 启动时间一致。后台 Node 于 21:03:35 和 21:03:37 启动，Chrome PID 18116 于 21:03:45 启动。`Get-CimInstance Win32_Process` 确认当时的 Chrome 使用测试账号 `acc_qtkjdep6ya` 的 `.local\state\versekit\browser` 下目录和 `--remote-debugging-port=9688`，桌面上的窗口标题为「新标签页 - Google Chrome」。`(iwr http://127.0.0.1:8787/today -UseBasicParsing).StatusCode` 返回 `200`。
+
+5. **测试视频发布不通过。** 用 FFmpeg 生成 7 秒、720×1280 的 H.264/AAC MP4，只含测试图案和静音。在测试机上运行 `hifabu publish <测试视频路径> --to douyin --group win1041 --title "测试 Hifabu 0.4.19 Windows #1041"`，返回 `publishId=pub_xdv91gmndh` 和 `state=pending_confirm`。`hifabu publish now pub_xdv91gmndh` 返回 `state=queued`、`runId=run_kvfrk1zafs`。`hifabu events --since 1798013180000` 记录 `pending_confirm → queued → auto_running`，三次执行的原始原因如下。
+
+   ```text
+   flaky_ui: 抖音上传页没有出现文件控件，页面可能改版了
+   [runner] ↻ publish pub_xdv91gmndh 第 1 次失败，60s 后重试
+   network_unreachable: 抖音：打不开 https://creator.douyin.com/creator-micro/content/upload：net::ERR_CONNECTION_RESET
+   [runner] ↻ publish pub_xdv91gmndh 第 2 次失败，300s 后重试
+   [runner] ✗ publish pub_xdv91gmndh: 抖音：打不开 https://creator.douyin.com/creator-micro/content/upload：net::ERR_CONNECTION_CLOSED
+   ```
+
+   第一次的现场截图 `douyin-publish-1798013266859.png` 保留在测试机。截图显示「页面暂时无法打开」「为保护账号安全，请刷新重试。如果仍无法打开，请重新登录。」为核对一则可能的人工发布回报，在第二次失败后用 `hifabu service stop` 和 `hifabu service start` 短暂停启服务。回报确认属于另一个测试，Windows 原任务按原定时间继续，一直使用同一个发布 ID 和任务 ID。
+
+   最终 `hifabu runs --group win1041` 返回 `state=failed`、`attempts=3`，`hifabu publish list --platform douyin --group win1041` 返回 `state=notify_pending`、`error_code=network_unreachable`，`external_id` 和 `external_url` 都为 `null`。事件 `publish.needs_human` 记录 `auto_running → notify_pending`、`reason=flaky_automation`。本次没有发出测试视频，故没有发布成功页或作品链接可附。
+
+6. **首次重装不通过。** 两次重跑 `irm https://hifabu.com/download/install.ps1 | iex` 都在请求安装入口时返回 `基础连接已经关闭: 发送时发生错误。`。同机访问相同 URL 的 `curl.exe` 返回 `curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed`、HTTP `000`。`hifabu version --json` 仍为 `0.4.19+7cedc7b`，`installedAt` 前后均是 `2026-12-21T02:56:35Z`。账号浏览器目录仍在，重装前后执行 `hifabu account check acc_qtkjdep6ya` 分别遇到 `net::ERR_CONNECTION_RESET` 与 `net::ERR_CONNECTION_CLOSED`，未能核验重装后登录态。
+
+7. **首次卸载受测试方法干扰，结果无效。** `hifabu service uninstall` 退出 1，返回 `后台服务停机后端口 8787 仍在响应`。计划任务停到了 `Ready`，`Get-NetTCPConnection -LocalPort 8787 -State Listen` 显示监听 PID 为 12348。该进程在机器本地 03:13:44 以 `vk.mjs serve` 启动，早于任务计划最后一次启动的 03:14:07。后一次计划任务的 `LastTaskResult=1`，日志出现「守护进程已经在启动或运行」。worker 在暂停服务后仍运行 `hifabu publish list` 轮询，该命令会在后台服务不在时自动启动独立守护进程。这段轮询干扰了卸载测试。`app`、`node`、`bin\hifabu.cmd`、`vk.db` 和测试号浏览器目录均仍存在。
+
+#### #1041 正式版 0.4.20 补测（2026-12-23）
+
+同一台 Windows 测试机恢复网络后，依次做产品内升级、官网同版本重装、扫码与抖音补发，最后复测卸载。
+
+1. **产品内升级通过。** 在 0.4.19 运行 `hifabu update --now`，退出 0，返回 `"updated": true`、`"display": "0.4.20+1eeacd5"`。`hifabu version --json` 显示 `installedAt=2026-12-23T12:12:00Z`，计划任务为 `Running`，`/today` 返回 `200`。数据库、账号浏览器目录和测试作品 `work_dfnebp2vtt` 仍在，`hifabu account check acc_qtkjdep6ya` 退出 0、返回 `state=ok`。有一次 `hifabu service status` 返回 PowerShell `ETIMEDOUT`，随后用 `Get-ScheduledTask` 和 HTTP 请求核对服务仍正常。
+2. **官网同版本重装通过。** 重跑 `irm https://hifabu.com/download/install.ps1 | iex`，退出 0，打印「› 已重新安装 0.4.20（数据、配置、凭证和登录保留）」。`installedAt` 更新为 `2026-12-23T12:16:46Z`，`/today` 返回 `200`。数据库、浏览器目录和测试作品仍在，`hifabu account check acc_qtkjdep6ya` 退出 0、返回 `state=ok`。
+3. **正常入口扫码通过。** 用保留的登录态打开作品管理页时，页面提示暂时无法打开。所有者就位后，执行 `hifabu account login acc_qtkjdep6ya --open`，退出 0、返回 `"opened": true`。Windows 桌面上打开「抖音创作者中心」，复用了原 Chrome PID 22620、调试端口 9688。所有者扫码后，页面进入 `/creator-micro/home`，显示「发布视频」「内容管理」。第一次 `hifabu account login acc_qtkjdep6ya --status` 在客户端等待 30 秒后超时，后台日志为 `[daemon] account.login.status ok 35447ms`。再次执行退出 0，返回 `{"state":"ok","mode":"manual","ok":true}` 的对应字段。此次打开时 `.vk-driver.json` 已存在，ACC-win-07 的标记缺失场景未在这轮真机补测复现。
+4. **测试视频补发通过。** 扫码后，抖音创作者中心作品管理页返回 HTTP 200、业务码 0，现有 1 条作品，标题精确匹配 0 条。对原发布记录执行一次 `hifabu publish retry pub_xdv91gmndh`，退出 0，返回 `state=queued`、`runId=run_phoexz2cya`。记录里另有 12:37 UTC 创建、发起者未确认的重试 `run_77ytc7x0bg`，已失败且未产生作品 ID。此次补发的经过和结果如下。
+
+   | UTC | 命令或接口 | 实测结果 |
+   | --- | --- | --- |
+   | 12:48:55 | `hifabu publish retry pub_xdv91gmndh` | `notify_pending → queued`，`reason=manual_retry` |
+   | 12:48:55 | `GET /api/events` | `queued → auto_running` |
+   | 12:50:15 | `GET /api/events` | `publish.published`，`auto_running → published`，事件 `evt_jm1hz95pa8` |
+   | 发布后 | `GET /api/runs?group=win1041` | `run_phoexz2cya` 为 `done`、`last_error=null` |
+   | 发布后 | `GET /api/publishes?platform=douyin&group=win1041` | `state=published`，`external_id=7722480904513277218`，错误字段仍带上一轮网络错误 |
+
+   抖音作品管理页复核返回 HTTP 200、业务码 0，共 2 条作品，标题「测试 Hifabu 0.4.19 Windows #1041」精确匹配 1 条，作品 ID 与控制台一致。[抖音测试作品](https://www.douyin.com/video/7722480904513277218)
+
+5. **卸载复测通过。** 先结束发布监测，单独运行 `hifabu service uninstall`，退出 0。返回 `ok=true`、`manager=schtasks`、`purged=[]`，`removed` 列出 `com.hifabu.daemon` 及安装目录的 `app`、`node`、`bin`。卸载后仅用 Windows 命令核对。`Get-ScheduledTask` 找不到该任务，`Get-NetTCPConnection -LocalPort 8787 -State Listen` 无监听，`Test-Path` 确认 `C:\Users\zhcic\.versekit` 已删除，当前用户 PATH 已无其 `bin`，`Get-CimInstance Win32_Process` 未发现本次测试的 Chrome 或守护进程。配置目录 `C:\Users\zhcic\.config\versekit`、数据目录 `C:\Users\zhcic\.local\state\versekit`、`vk.db` 和测试号浏览器目录均保留。
+
+6. **卸载后重新安装及保留数据通过。** 为补测登录后恢复，再跑 `irm https://hifabu.com/download/install.ps1 | iex`，退出 0，打印「› 已安装 0.4.20」。`hifabu version --json` 显示 `0.4.20+1eeacd5` 和 `installedAt=2026-12-23T12:59:00Z`，`/today` 返回 `200`。`hifabu work show work_dfnebp2vtt` 退出 0，原发布记录仍为 `published`，作品 ID 仍为 `7722480904513277218`。第一次 `hifabu account check acc_qtkjdep6ya` 退出 1，报「连不上端口 9688 的 Chrome：fetch failed」。同一命令第二次退出 0、返回 `state=ok`。
+
+#### #1041 重启后登录补测（2026-12-24）
+
+所有者用重启后登录代替单独注销重登。操作前最后一轮远程检查中，Windows 会话日志记录 Session 1 于 12-23 11:44:11 UTC 登录，Explorer PID 8904 于 11:44:12 启动。`com.hifabu.daemon` 为 `Running`，最后启动于 12:59:14 UTC，监听 8787 的守护进程 PID 508 于 12:59:19 UTC 启动。
+
+1. **重启后登录时后台自动启动通过。** 首次检查仅用 Windows 系统命令和本机 HTTP 请求。`Get-CimInstance Win32_OperatingSystem` 记录开机时间为 03:17:27 UTC。Windows 会话日志事件 21 记录 03:17:35.568 UTC 登录，Explorer PID 8820 于 03:17:36.064 UTC 在 Session 1 启动。`Get-ScheduledTaskInfo` 显示任务运行时间为 03:17:35 UTC，`Get-ScheduledTask` 显示状态为 `Running`。`Get-NetTCPConnection -LocalPort 8787 -State Listen` 记录监听进程 PID 19448，`Get-Process` 记录其于 03:17:42.837 UTC 在 Session 1 启动。此时 `/today` 返回 `200`，所有者与 worker 均未手动启动 Hifabu。
+2. **桌面打开测试 Chrome 和保留登录通过。** 首次检查时，`Get-CimInstance Win32_Process` 未发现使用测试号浏览器目录的 Chrome。随后执行 `hifabu account login acc_qtkjdep6ya --open`，退出 0，返回 `"opened": true`。Chrome PID 22812 于 03:19:33.524 UTC 在 Session 1 启动，主窗口可见，标题为「抖音创作者中心 - Google Chrome」。没有重新扫码，`hifabu account check acc_qtkjdep6ya` 退出 0，返回 `state=ok`。
+3. **实际版本和网络。** `hifabu version --json` 显示 `0.4.21+1eda7ac`、`installedAt=2026-12-23T19:00:24Z`，更新记录为从 `0.4.20+1eeacd5` 升至 `0.4.21+1eda7ac`。同时只读查询 Clash 的 `/rules` 和 `/connections`，看到 `douyin.com` 的 `DomainSuffix` 规则指向 `DIRECT`，实际 `creator.douyin.com` 连接命中该规则并走 `DIRECT`。
+
+**ACC-win-06 补测通过。** 0.4.19 首测问题如上。0.4.20 补齐了扫码、发布、升级、同版重装、卸载及重装后的数据保留，0.4.21 用重启后登录核验任务计划的用户登录触发、可见 Chrome 和账号登录保留。
+
 ### 小红书发布：地理位置弹窗和扫码验证不再卡住（2026-12-23）
 
 所有者 12-23，Mac 发布机：小红书「一直发布不成功」。经过是：先卡在网页申请地理位置权限，手动点掉；再卡在扫码安全验证，扫完之后流程停住，最后手动点了「发布」。代码里小红书发布没有处理这两种情况：没有预先设定位置权限；`publish()` 不识别安全验证，点「发布」后 120 秒没结果就离开发表页去笔记管理核对。
