@@ -14,6 +14,7 @@ const afterCompletionMs = 90 * dayMs;
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const policyIdentifier = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 const imageFilename = /^[0-9a-f-]{36}\.img$/;
+const imageSlotId = (round, position) => `slot-${round}-${position}`;
 const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const nextStatuses = {
   received: ["needs_info", "scheduled", "declined"],
@@ -192,6 +193,35 @@ export function openFeedbackStore(dataDir, {
       INSERT INTO feedback_image (feedback_id, client_id, filename, media_type, hash, bytes, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
+    const replyImages = db.prepare("SELECT * FROM feedback_reply_images WHERE feedback_id = ? ORDER BY round");
+    const replyImagesAt = db.prepare("SELECT * FROM feedback_reply_images WHERE feedback_id = ? AND round = ?");
+    const replyImagesByRequest = db.prepare("SELECT * FROM feedback_reply_images WHERE feedback_id = ? AND client_id = ?");
+    const addReplyImages = db.prepare("INSERT INTO feedback_reply_images VALUES (?, ?, ?, ?, ?, ?)");
+    const removeReplyImagesAt = db.prepare("DELETE FROM feedback_reply_images WHERE feedback_id = ? AND round = ?");
+    const imageSlot = db.prepare("SELECT error_code, source_hash FROM feedback_image_slot WHERE feedback_id = ? AND client_id = ?");
+    const recordImageFailure = db.prepare(`
+      INSERT INTO feedback_image_slot VALUES (?, ?, ?, NULL)
+      ON CONFLICT (feedback_id, client_id) DO UPDATE SET error_code = excluded.error_code
+    `);
+    const recordImageReceipt = db.prepare(`
+      INSERT INTO feedback_image_slot VALUES (?, ?, NULL, ?)
+      ON CONFLICT (feedback_id, client_id) DO UPDATE SET error_code = NULL, source_hash = excluded.source_hash
+    `);
+    const clearImageFailure = db.prepare("DELETE FROM feedback_image_slot WHERE feedback_id = ? AND client_id = ? AND source_hash IS NULL");
+    const addReservation = db.prepare("INSERT INTO feedback_image_reservation VALUES (?, ?, ?, ?)");
+    const reservation = db.prepare("SELECT * FROM feedback_image_reservation WHERE id = ? AND feedback_id = ?");
+    const removeReservation = db.prepare("DELETE FROM feedback_image_reservation WHERE id = ?");
+    const expireReservations = db.prepare("DELETE FROM feedback_image_reservation WHERE expires_at <= ?");
+    const accountReserved = db.prepare(`
+      SELECT coalesce(sum(r.bytes), 0) AS n FROM feedback_image_reservation r
+        JOIN feedback f ON f.id = r.feedback_id WHERE f.user_id = ?
+    `);
+    const totalReserved = db.prepare("SELECT coalesce(sum(bytes), 0) AS n FROM feedback_image_reservation");
+    const clearImageRequests = [
+      db.prepare("DELETE FROM feedback_reply_images WHERE feedback_id = ?"),
+      db.prepare("DELETE FROM feedback_image_slot WHERE feedback_id = ?"),
+      db.prepare("DELETE FROM feedback_image_reservation WHERE feedback_id = ?"),
+    ];
     const expired = db.prepare("SELECT * FROM feedback WHERE erased_at IS NULL AND expires_at <= ?");
     const userFeedback = db.prepare("SELECT * FROM feedback WHERE user_id = ?");
     const scrub = db.prepare(`
@@ -230,6 +260,7 @@ export function openFeedbackStore(dataDir, {
       if (row.erased_at !== null && (kind !== "withdrawn" || row.withdrawn_at !== null)) return;
       scrub.run(now, kind === "withdrawn" ? now : null, row.id);
       scrubMessages.run(row.id);
+      for (const clear of clearImageRequests) clear.run(row.id);
       enqueue.run(row.id, now);
       event.run(row.id, now, kind, kind === "erased" || kind === "withdrawn" ? "submitter" : "system",
         row.status, row.status, row.revision + 1, null, null);
@@ -277,11 +308,35 @@ export function openFeedbackStore(dataDir, {
       return { id: row.id, status: row.status, revision: row.revision, submittedAt: row.submitted_at, expiresAt: row.expires_at };
     }
 
+    function imageSlots(id, expected, round) {
+      return Array.from({ length: expected ?? 0 }, (_, index) => {
+        const position = index + 1;
+        const clientId = imageSlotId(round, position);
+        const saved = image.get(id, clientId);
+        if (saved) return { position, clientId, status: "received", mediaType: saved.media_type };
+        const errorCode = imageSlot.get(id, clientId)?.error_code;
+        return { position, clientId, status: "missing", ...(errorCode && { error_code: errorCode, message: activityMessage(errorCode) }) };
+      });
+    }
+
+    function requestsWithImages(row) {
+      const requests = [];
+      if (row.expected_images) {
+        requests.push({ requestId: row.client_id, images: imageSlots(row.id, row.expected_images, 0) });
+      }
+      for (const request of replyImages.all(row.id)) {
+        requests.push({ requestId: request.client_id, round: request.round,
+          images: imageSlots(row.id, request.expected_images, request.round) });
+      }
+      return requests;
+    }
+
     function details(row, admin) {
       const showMaterials = visible(row, clock());
       const thread = showMaterials ? messages.all(row.id) : [];
       const activeRound = row.status === "needs_info" ? latestQuestion.get(row.id)?.round ?? null : null;
       const evidence = JSON.parse(row.evidence_json);
+      const imageRequests = showMaterials ? requestsWithImages(row) : [];
       return {
         ...summary(row),
         body: showMaterials ? row.body : null,
@@ -289,6 +344,7 @@ export function openFeedbackStore(dataDir, {
         policyVersion: showMaterials ? row.policy_version : null,
         expectedImages: showMaterials ? row.expected_images : null,
         messages: thread,
+        ...(imageRequests.length && { imageRequests }),
         activeRound: showMaterials ? activeRound : null,
         ...(admin ? {
           userId: row.user_id,
@@ -326,6 +382,59 @@ export function openFeedbackStore(dataDir, {
       return row;
     }
 
+    function completeReply(row, { round, clientId, body, policyVersion, revision }, now) {
+      const result = transition(row, { revision, status: "received", evidence: { round }, actor: "submitter", kind: "replied" }, now);
+      addMessage.run(row.id, round, "submitter", clientId, body, policyVersion, now);
+      return { id: row.id, status: result.status, revision: result.revision };
+    }
+
+    function requireImageSlot(userId, id, { requestId, position, round = 0, policyVersion }) {
+      checkWritable(userId);
+      const row = requireRow(userId, id);
+      const now = clock();
+      if (!visible(row, now)) reject("feedback_not_found");
+      const request = round ? replyImagesAt.get(id, round) : null;
+      const expected = round ? request?.expected_images : row.expected_images;
+      if (!expected || position < 1 || position > expected ||
+          requestId !== (round ? request.client_id : row.client_id)) reject("feedback_not_found");
+      if (round && !priorReply.get(id, requestId) &&
+          (row.status !== "needs_info" || row.revision !== request.revision || latestQuestion.get(id)?.round !== round)) {
+        reject("feedback_progress_conflict");
+      }
+      if (policyVersion !== (round ? request.policy_version : row.policy_version)) reject("feedback_closed");
+      return { row, request, clientId: imageSlotId(round, position), now };
+    }
+
+    function writeImage(userId, id, { clientId, mediaType, bytes, hash, now }, assignPath) {
+      sweepOrphans(userId);
+      if (images.all(id).length >= limits.imageCount ||
+          accountBytes.get(userId).n + bytes.length > limits.accountImageBytes ||
+          totalBytes.get().n + bytes.length > limits.totalImageBytes) reject("feedback_full");
+      const filename = randomUUID() + ".img";
+      const directory = directoryFor(userId, true);
+      insertImage.run(id, clientId, filename, mediaType, hash, bytes.length, now);
+      const path = join(directory, filename);
+      assignPath(path);
+      writeFileSync(path, bytes, { flag: "wx", mode: 0o600, flush: true });
+    }
+
+    function imageTransaction(run) {
+      let path;
+      try {
+        return transaction(db, () => run((value) => { path = value; }));
+      } catch (error) {
+        if (path && error.code !== "EEXIST") {
+          try {
+            unlinkIfPresent(path);
+          } catch {
+            onError("feedback_cleanup_failed");
+          }
+        }
+        if (error instanceof FeedbackError) throw error;
+        reject("feedback_image_failed");
+      }
+    }
+
     return {
       submit(userId, { clientId, body, environment = null, policyVersion, expectedImages = 0 }) {
         if (typeof userId !== "string" || !identifier.test(userId) || typeof clientId !== "string" || !identifier.test(clientId) ||
@@ -342,7 +451,7 @@ export function openFeedbackStore(dataDir, {
           if (old) {
             if (!visible(old, now)) reject("feedback_gone");
             if (old.request_hash !== requestHash) reject("feedback_conflict");
-            return { id: old.id };
+            return { id: old.id, ...(expectedImages > 0 && { images: imageSlots(old.id, expectedImages, 0) }) };
           }
           const dayStart = utcDayStart(now);
           const dayEnd = dayStart + dayMs;
@@ -360,7 +469,7 @@ export function openFeedbackStore(dataDir, {
           usage.run(id, userId, now);
           countSubmission.run(dayStart);
           event.run(id, now, "submitted", "submitter", null, "received", 1, null, null);
-          return { id };
+          return { id, ...(expectedImages > 0 && { images: imageSlots(id, expectedImages, 0) }) };
         });
       },
 
@@ -410,23 +519,46 @@ export function openFeedbackStore(dataDir, {
         });
       },
 
-      reply(userId, id, { revision, round, clientId, body, policyVersion }) {
+      reply(userId, id, { revision, round, clientId, body, policyVersion, expectedImages = 0 }) {
+        const hasText = Boolean(body.trim());
         if (!identifier.test(clientId) || !policyIdentifier.test(policyVersion) ||
-            !body.trim() || [...body].length > limits.textChars) reject("feedback_invalid");
+            (!hasText && !expectedImages) || [...body].length > limits.textChars ||
+            !Number.isInteger(expectedImages) || expectedImages < 0 || expectedImages > limits.imageCount) reject("feedback_invalid");
+        if (!hasText) body = "";
         return transaction(db, () => {
           checkWritable(userId);
           const row = requireRow(userId, id);
           const now = clock();
           if (!visible(row, now)) reject("feedback_progress_conflict");
           const prior = priorReply.get(id, clientId);
-          if (prior) {
-            if (prior.round !== round || prior.body !== body || prior.policy_version !== policyVersion) reject("feedback_conflict");
-            return { id, status: "received", revision: replyRevision.get(id, round).revision };
+          const manifest = replyImagesByRequest.get(id, clientId);
+          const receipt = () => expectedImages > 0 ? { images: imageSlots(id, expectedImages, round) } : {};
+          if (prior || manifest) {
+            if ((manifest?.expected_images ?? 0) !== expectedImages ||
+                (prior ?? manifest).round !== round || (prior ?? manifest).policy_version !== policyVersion ||
+                (prior?.body ?? "") !== body) reject("feedback_conflict");
+            if (prior) return { id, status: "received", revision: replyRevision.get(id, round).revision, ...receipt() };
           }
-          if (row.status !== "needs_info" || latestQuestion.get(id)?.round !== round) reject("feedback_progress_conflict");
-          const result = transition(row, { revision, status: "received", evidence: { round }, actor: "submitter", kind: "replied" }, now);
-          addMessage.run(id, round, "submitter", clientId, body, policyVersion, now);
-          return { id, status: result.status, revision: result.revision };
+          if (row.status !== "needs_info" || row.revision !== revision || latestQuestion.get(id)?.round !== round) {
+            reject("feedback_progress_conflict");
+          }
+          if (!manifest) {
+            const sameRound = replyImagesAt.get(id, round);
+            const reserved = replyImages.all(id)
+              .filter((request) => request.round !== round)
+              .reduce((count, request) => count + request.expected_images, row.expected_images ?? 0);
+            if (expectedImages > 0 && reserved + expectedImages > limits.imageCount) reject("feedback_full");
+            if (sameRound) {
+              // A new confirmed reply can replace an image-only request that never received an image.
+              removeReplyImagesAt.run(id, round);
+              for (let position = 1; position <= sameRound.expected_images; position++) {
+                clearImageFailure.run(id, imageSlotId(round, position));
+              }
+            }
+            if (expectedImages > 0) addReplyImages.run(id, round, clientId, expectedImages, policyVersion, revision);
+          }
+          if (!hasText) return { id, status: row.status, revision, ...receipt() };
+          return { ...completeReply(row, { round, clientId, body, policyVersion, revision }, now), ...receipt() };
         });
       },
 
@@ -450,44 +582,90 @@ export function openFeedbackStore(dataDir, {
         if (typeof clientId !== "string" || !identifier.test(clientId) || !mediaTypes.has(mediaType) ||
             !Buffer.isBuffer(bytes) || !bytes.length || bytes.length > limits.imageBytes) reject("feedback_image_rejected");
         const hash = checksum(bytes);
-        try {
-          return transaction(db, () => {
-            checkWritable(userId);
-            const now = clock();
-            if (!visible(find.get(userId, id), now)) reject("feedback_gone");
-            const old = image.get(id, clientId);
-            if (old) {
-              if (old.hash !== hash || old.media_type !== mediaType) reject("feedback_conflict");
-              return { clientId };
-            }
-            sweepOrphans(userId);
-            if (images.all(id).length >= limits.imageCount ||
-                accountBytes.get(userId).n + bytes.length > limits.accountImageBytes ||
-                totalBytes.get().n + bytes.length > limits.totalImageBytes) reject("feedback_full");
-            const filename = randomUUID() + ".img";
-            const directory = directoryFor(userId, true);
-            insertImage.run(id, clientId, filename, mediaType, hash, bytes.length, now);
-            writeFileSync(join(directory, filename), bytes, { flag: "wx", mode: 0o600, flush: true });
+        return imageTransaction((setPath) => {
+          checkWritable(userId);
+          const now = clock();
+          if (!visible(find.get(userId, id), now)) reject("feedback_gone");
+          const old = image.get(id, clientId);
+          if (old) {
+            if (old.hash !== hash || old.media_type !== mediaType) reject("feedback_conflict");
             return { clientId };
-          });
-        } catch (error) {
-          if (error instanceof FeedbackError) throw error;
-          reject("feedback_image_failed");
-        }
+          }
+          writeImage(userId, id, { clientId, mediaType, bytes, hash, now }, setPath);
+          return { clientId };
+        });
+      },
+
+      reserveImage(userId, id, input, requestedBytes, leaseMs) {
+        return transaction(db, () => {
+          const { clientId, now } = requireImageSlot(userId, id, input);
+          expireReservations.run(now);
+          const old = image.get(id, clientId);
+          const available = Math.min(
+            limits.accountImageBytes - accountBytes.get(userId).n - accountReserved.get(userId).n,
+            limits.totalImageBytes - totalBytes.get().n - totalReserved.get().n,
+          );
+          const limit = old ? requestedBytes : Math.min(requestedBytes, available);
+          if (limit <= 0) reject("feedback_full");
+          const ticket = randomUUID();
+          addReservation.run(ticket, id, old ? 0 : limit, now + leaseMs);
+          return { ticket, limit };
+        });
+      },
+
+      finishImage(userId, id, input, ticket, mediaType, bytes, raw) {
+        const hash = checksum(bytes);
+        const sourceHash = checksum(raw);
+        return imageTransaction((setPath) => {
+          const { row, request, clientId, now } = requireImageSlot(userId, id, input);
+          const lease = reservation.get(ticket, id);
+          if (!lease || lease.expires_at <= now) reject("feedback_image_failed");
+          const old = image.get(id, clientId);
+          if (old) {
+            const previousSource = imageSlot.get(id, clientId)?.source_hash;
+            if (old.hash !== hash || old.media_type !== mediaType ||
+                (previousSource && previousSource !== sourceHash)) reject("feedback_conflict");
+          } else {
+            if (bytes.length > lease.bytes) reject("feedback_full");
+            writeImage(userId, id, { clientId, mediaType, bytes, hash, now }, setPath);
+            recordImageReceipt.run(id, clientId, sourceHash);
+            if (request && !priorReply.get(id, input.requestId)) {
+              completeReply(row, { round: request.round, clientId: request.client_id, body: "",
+                policyVersion: request.policy_version, revision: request.revision }, now);
+            }
+          }
+          removeReservation.run(ticket);
+          return { id, position: input.position, clientId, status: "received", mediaType };
+        });
+      },
+
+      releaseImage(ticket) {
+        removeReservation.run(ticket);
+      },
+
+      noteImageFailure(userId, id, input, code) {
+        return transaction(db, () => {
+          const { clientId } = requireImageSlot(userId, id, input);
+          if (!image.get(id, clientId)) recordImageFailure.run(id, clientId, code);
+        });
       },
 
       readImage(userId, id, clientId) {
         // Serialize with writes and cleanup so the visibility check and read
         // share a single point in time, including across SQLite connections.
         return transaction(db, () => {
-          if (isDeleting(userId) || !visible(find.get(userId, id), clock())) return null;
+          const owner = liveRow(userId, id);
+          if (!visible(owner, clock())) return null;
           const row = image.get(id, clientId);
           if (!row) return null;
-          const directory = directoryFor(userId);
+          const directory = directoryFor(owner.user_id);
           if (!directory || !imageFilename.test(row.filename)) reject("feedback_unavailable");
           const path = join(directory, row.filename);
-          if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) reject("feedback_unavailable");
-          return { mediaType: row.media_type, bytes: readFileSync(path) };
+          const file = lstatSync(path, { throwIfNoEntry: false });
+          if (!file?.isFile() || file.size !== row.bytes) reject("feedback_unavailable");
+          const bytes = readFileSync(path);
+          if (checksum(bytes) !== row.hash) reject("feedback_unavailable");
+          return { mediaType: row.media_type, bytes };
         });
       },
 
@@ -526,6 +704,7 @@ export function openFeedbackStore(dataDir, {
           const dayStart = utcDayStart(now);
           pruneUsage.run(Math.min(now - burstWindowMs, dayStart));
           pruneDaily.run(dayStart);
+          expireReservations.run(now);
         });
         const failures = [];
         for (const { feedback_id } of pending.all()) {
