@@ -227,9 +227,11 @@ failed:
   assert.deepEqual(nearMisses.acceptance.map(({ status }) => status), [null, null, null]);
 });
 
+const windowsGateName = "test / npm test (Windows)";
 const greenChecks = {
   check_runs: [
     "test / npm test",
+    windowsGateName,
     "parity / 命令表 = 路由 = 卡片 = CLI",
     "adapter-contract / 形状 + ready + dry-run 无副作用",
     "no-backdoor / web 与 channel 不得直连数据库",
@@ -308,7 +310,7 @@ test("merge --pending --dry-run：五种写法都通过覆盖检查，缺项仍�
   assert.equal(parseVerdict(body).verdict, "FAIL");
 });
 
-async function mergeFixture(t, { head = verdictHead, base, mergeable, env } = {}) {
+async function mergeFixture(t, { head = verdictHead, base, mergeable, env, checks = greenChecks } = {}) {
   const issue = { number: 1, labels: ["s:accept", "model:codex"], body: "ACC-harness-merge-01", state: "open" };
   const pull = {
     number: 101, state: "open", body: "Closes #1",
@@ -326,7 +328,7 @@ async function mergeFixture(t, { head = verdictHead, base, mergeable, env } = {}
     ["issues/1", issue],
     ["pulls", [pull]],
     ["pulls/101", detail],
-    [`commits/${head}/check-runs`, greenChecks],
+    [`commits/${head}/check-runs`, checks],
     ["issues/101/comments", comments],
     ["POST issues/101/comments", record("comment", ({ body }) => {
       const comment = { id: 2, created_at: "2026-01-03", html_url: "https://example.test/comment/2", body };
@@ -504,6 +506,26 @@ test("ACC-harness-merge-01：mergeable 为 null 时跳过，下轮为 true 时�
   assert.deepEqual(issue.labels.sort(), ["model:codex", "s:done"]);
   assert.equal(issue.state, "closed");
 });
+
+for (const conclusion of [null, "failure"]) {
+  const reason = conclusion ?? "缺失";
+  test(`ACC-testenv-07：Windows 门禁为 ${reason} 时不合并`, async (t) => {
+    const checkRuns = greenChecks.check_runs.filter(({ name }) => name !== windowsGateName);
+    if (conclusion) checkRuns.push({ name: windowsGateName, status: "completed", conclusion });
+    const { run, issue, writes } = await mergeFixture(t, {
+      mergeable: true,
+      checks: { check_runs: checkRuns },
+    });
+
+    const { results } = await run("merge", "--pending");
+    assert.deepEqual(results, [{
+      issue: 1, merged: false,
+      problems: [`门禁未全绿：${windowsGateName}=${reason}`],
+    }]);
+    assert.deepEqual(writes, []);
+    assert.equal(issue.state, "open");
+  });
+}
 
 const coreIssue = (path, acceptance = "- [ACC-arch-09]") =>
   `## 验收口径\n- [ACC-account-01]\n${acceptance}\n\n## 涉及与不可动\n- 改：\`${path}\``;
