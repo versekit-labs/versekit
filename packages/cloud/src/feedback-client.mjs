@@ -1,3 +1,4 @@
+import { imageMaxBytes, imageTimeoutMs } from "./feedback-image.mjs";
 import { cloudCommands, cloudRoute } from "./transport.mjs";
 
 function feedbackRoute(name, input) {
@@ -23,25 +24,50 @@ function feedbackRoute(name, input) {
     if (typeof id !== "string" || !id) return { ...cloudRoute(name, { id: "!" }), fields };
     if (id === "." || id === "..") return cloudRoute(name, { ...fields, id: "!" });
   }
+  if (cloudCommands.get(name).http.binaryOutput && !/^[A-Za-z0-9_-]{1,128}$/.test(fields.clientId ?? "")) {
+    return cloudRoute(name, { ...fields, clientId: "!" });
+  }
   return cloudRoute(name, fields);
 }
 
-export async function callFeedback(origin, name, input = {}, headers = {}) {
+export async function callFeedback(origin, name, input = {}, headers = {}, binary) {
+  const command = cloudCommands.get(name);
+  const { binaryInput, binaryOutput } = command.http;
   const { path, method, fields, body: raw } = feedbackRoute(name, input);
   const url = new URL(path, origin);
-  const body = method === "POST" ? raw ?? JSON.stringify(fields) : undefined;
-  if (method === "GET") {
+  const body = binaryInput ? binary : method === "POST" ? raw ?? JSON.stringify(fields) : undefined;
+  let contentType = body && "application/json";
+  if (binaryInput) {
+    contentType = fields.mediaType;
+    delete fields.mediaType;
+    if (!Buffer.isBuffer(body) || body.length > imageMaxBytes) {
+      throw Object.assign(new Error("截图格式或大小超出限制。请修正后补传这一张。"), {
+        code: "feedback_image_rejected", id: input.id, position: input.position, imageStatus: "missing",
+        ...(input.round !== undefined && { round: input.round }),
+      });
+    }
+  }
+  if (method === "GET" || binaryInput) {
     for (const [key, value] of Object.entries(fields)) url.searchParams.set(key, value);
   }
   let response;
   let data;
   try {
     response = await fetch(url, {
-      method, redirect: "error", signal: AbortSignal.timeout(10_000), body,
-      headers: { Origin: origin, ...headers, ...(body && { "Content-Type": "application/json" }) },
+      method, redirect: "error", signal: AbortSignal.timeout(binaryInput ? imageTimeoutMs + 5000 : 10_000), body,
+      headers: { Origin: origin, ...headers, ...(contentType && { "Content-Type": contentType }) },
     });
+    if (binaryOutput && response.ok) {
+      return { bytes: Buffer.from(await response.arrayBuffer()), mediaType: response.headers.get("content-type") };
+    }
     data = await response.json();
   } catch {
+    if (binaryInput) {
+      throw Object.assign(new Error("暂未确认 Hifabu 收到这张截图，请检查网络后按原位置补传。"), {
+        code: "feedback_image_failed", id: input.id, position: input.position, imageStatus: "missing",
+        ...(input.round !== undefined && { round: input.round }),
+      });
+    }
     throw Object.assign(new Error("暂未确认 Hifabu 收到反馈请求，请检查网络，并用原请求号查询或重试。"), {
       code: "feedback_unreachable",
     });
@@ -50,6 +76,8 @@ export async function callFeedback(origin, name, input = {}, headers = {}) {
     throw Object.assign(new Error(data.message), { code: data.error_code, status: response.status,
       ...(data.field && { field: data.field }),
       ...(Object.hasOwn(data, "retryAt") && { retryAt: data.retryAt }),
+      ...(data.id && { id: data.id, position: data.position, imageStatus: data.status }),
+      ...(data.round !== undefined && { round: data.round }),
     });
   }
   return data;

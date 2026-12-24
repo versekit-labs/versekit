@@ -62,7 +62,8 @@ test("ACC-userfb-store-01 分库、私有截图、幂等、保留旧数据", (t)
   const { store, dir, recordCodes } = fixture;
   const request = { ...text("request"), environment: { system: "demo", plugin: "1" }, expectedImages: 1 };
   const { id } = store.submit(user, request);
-  assert.deepEqual(store.submit(user, { ...request, environment: { plugin: "1", system: "demo" } }), { id });
+  assert.deepEqual(store.submit(user, { ...request, environment: { plugin: "1", system: "demo" } }),
+    { id, images: [{ position: 1, clientId: "slot-0-1", status: "missing" }] });
   assert.throws(() => store.submit(user, { ...request, body: "变更文字" }), { code: "feedback_conflict" });
   assert.notEqual(store.submit(other, request).id, id);
   assert.equal(store.get(other, id), null);
@@ -85,7 +86,8 @@ test("ACC-userfb-store-01 分库、私有截图、幂等、保留旧数据", (t)
   fixture.db((db) => {
     assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ?").get(user).n, 1);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((r) => r.name),
-      ["feedback", "feedback_cleanup", "feedback_daily_usage", "feedback_event", "feedback_image", "feedback_message", "feedback_usage"]);
+      ["feedback", "feedback_cleanup", "feedback_daily_usage", "feedback_event", "feedback_image", "feedback_image_reservation", "feedback_image_slot",
+    "feedback_message", "feedback_reply_images", "feedback_usage"]);
   });
 });
 

@@ -1,5 +1,6 @@
 import { parseArgs } from "../../core/src/commands.mjs";
 import { activityMessage } from "./activity-log.mjs";
+import { createImageReceiver, imageMaxBytes, imageTimeoutMs, sanitizeFeedbackImage } from "./feedback-image.mjs";
 import { FeedbackError } from "./feedback-store.mjs";
 import { cloudTextArgs } from "./transport.mjs";
 
@@ -19,6 +20,8 @@ const statuses = {
   feedback_gone: 409,
   account_delete_in_progress: 409,
   feedback_too_large: 413,
+  feedback_image_rejected: 422,
+  feedback_image_failed: 503,
   feedback_rate_limited: 429,
   feedback_closed: 503,
   feedback_full: 503,
@@ -69,26 +72,33 @@ function moveEvidence(status, evidence = {}) {
 function checkedArgs(command, params, fields) {
   if (!fields || typeof fields !== "object" || Array.isArray(fields) ||
       Object.keys(fields).some((key) => !Object.hasOwn(command.args, key) || Object.hasOwn(params, key))) throw invalid();
+  if (Object.hasOwn(fields, "expectedImages") && !Number.isInteger(fields.expectedImages)) throw invalid();
+  // Only the image-capable reply may use an empty body. Preserve the existing argument
+  // parser's required-string behavior for all text-only replies.
+  const imageOnly = command.name === "feedback.reply" && fields.expectedImages > 0 &&
+    (fields.body === undefined || fields.body === "");
   let args;
   try {
-    args = parseArgs(command, { ...fields, ...params });
+    args = parseArgs(command, { ...fields, ...(imageOnly && { body: " " }), ...params });
   } catch {
     throw invalid();
   }
   if (args.id !== undefined && !identifier.test(args.id)) throw absent();
   if (command.args.revision && !positiveInteger(args.revision)) throw invalid();
-  if (command.args.round && !positiveInteger(args.round)) throw invalid();
+  if (args.round !== undefined && !positiveInteger(args.round)) throw invalid();
   return args;
 }
 
-async function readFields(req, url, command, readSmallBody) {
+function queryFields(url, command) {
   const query = [...url.searchParams];
-  if (req.method === "GET") {
-    const fields = Object.fromEntries(query);
-    if (query.length !== Object.keys(fields).length) throw invalid();
-    return cloudTextArgs(command, fields);
-  }
-  if (query.length || (req.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity") throw invalid();
+  const fields = Object.fromEntries(query);
+  if (query.length !== Object.keys(fields).length) throw invalid();
+  return cloudTextArgs(command, fields);
+}
+
+async function readFields(req, url, command, readSmallBody) {
+  if (req.method === "GET") return queryFields(url, command);
+  if (url.searchParams.size || (req.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity") throw invalid();
   const raw = await readSmallBody(req, () => new FeedbackError("feedback_too_large"), maxBodyBytes);
   if (!raw) return {};
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") throw invalid();
@@ -136,7 +146,8 @@ const handlers = {
     feedback.changeProgress(id, { revision, undo: true, evidence: { reason: evidenceText(reason, "reason", "请填写改回原因。") } }, actor),
 };
 
-export function createFeedbackApi({ store, withFeedback, sessionFor, isOwner, isDeleting, configuredVersion, readSmallBody, json, log }) {
+export function createFeedbackApi({ store, withFeedback, sessionFor, isOwner, isDeleting, configuredVersion, readSmallBody, json, log, clock, quotas }) {
+  const receiveImage = createImageReceiver({ clock, quotas });
   function authorize(req, command) {
     if (req.headers.authorization !== undefined) {
       if (command.permission !== "feedback") throw new FeedbackError("forbidden");
@@ -157,22 +168,78 @@ export function createFeedbackApi({ store, withFeedback, sessionFor, isOwner, is
     return session.id;
   }
 
+  function imageRead(req, res, url, route, command, actor) {
+    if (url.search) throw invalid();
+    const { id, clientId } = checkedArgs(command, route.params, {});
+    if (!identifier.test(clientId)) throw absent();
+    const owner = req.headers.authorization === undefined && isOwner(sessionFor(req));
+    const image = withFeedback((feedback) => feedback.readImage(owner ? null : actor, id, clientId));
+    if (!image) throw absent();
+    res.writeHead(200, {
+      "Content-Type": image.mediaType,
+      "Content-Length": image.bytes.length,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    });
+    res.end(image.bytes);
+  }
+
+  async function imageUpload(req, res, url, route, command, actor) {
+    const fields = queryFields(url, command);
+    if (Object.hasOwn(fields, "mediaType")) throw invalid();
+    const mediaType = req.headers["content-type"]?.toLowerCase() ?? "";
+    const args = checkedArgs(command, route.params, { ...fields, mediaType });
+    if (!identifier.test(args.requestId) || !positiveInteger(args.position)) throw invalid();
+    if (args.policyVersion !== configuredVersion) throw new FeedbackError("feedback_closed");
+    const cap = Math.min(imageMaxBytes, quotas?.imageBytes ?? imageMaxBytes);
+    const length = Number(req.headers["content-length"]);
+    const requested = Number.isSafeInteger(length) && length > 0 ? Math.min(length, cap) : cap;
+    let lease;
+    try {
+      lease = withFeedback((feedback) => feedback.reserveImage(actor, args.id, args, requested, imageTimeoutMs + 5000));
+      const raw = await receiveImage(req, actor, lease.limit);
+      if (authorize(req, command) !== actor) throw new FeedbackError("feedback_login_required");
+      if ((req.headers["content-encoding"] ?? "identity").toLowerCase() !== "identity") throw invalid();
+      const bytes = sanitizeFeedbackImage(mediaType, raw);
+      json(res, 200, withFeedback((feedback) =>
+        feedback.finishImage(actor, args.id, args, lease.ticket, mediaType, bytes, raw)));
+    } catch (error) {
+      if (["feedback_image_failed", "feedback_image_rejected", "feedback_full", "feedback_rate_limited"].includes(error.code)) {
+        try {
+          withFeedback((feedback) => feedback.noteImageFailure(actor, args.id, args, error.code));
+        } catch {
+          // The slot may have become inaccessible before the request failed.
+        }
+        if (error instanceof FeedbackError) Object.assign(error.details, { id: args.id, position: args.position,
+          ...(args.round !== undefined && { round: args.round }), status: "missing" });
+      }
+      throw error;
+    } finally {
+      if (lease) withFeedback((feedback) => feedback.releaseImage(lease.ticket));
+    }
+  }
+
   return async function feedbackRequest(req, res, url, route, command) {
     try {
-      authorize(req, command);
+      const initialActor = authorize(req, command);
       const needsPolicy = Object.hasOwn(command.args, "policyVersion");
       if (needsPolicy && configuredVersion !== feedbackPolicyVersion) throw new FeedbackError("feedback_closed");
+      if (command.http.binaryInput) return await imageUpload(req, res, url, route, command, initialActor);
+      if (command.http.binaryOutput) return imageRead(req, res, url, route, command, initialActor);
       const fields = await readFields(req, url, command, readSmallBody);
       const actor = authorize(req, command);
       const args = checkedArgs(command, route.params, fields);
       if (needsPolicy && args.policyVersion !== configuredVersion) throw new FeedbackError("feedback_closed");
       json(res, 200, withFeedback((feedback) => handlers[command.name](feedback, actor, args)));
     } catch (error) {
-      req.resume();
+      if (!command.http.binaryInput) req.resume();
       const code = error.code === "feedback_progress_conflict" ? "feedback_state_conflict" :
         Object.hasOwn(statuses, error.code) ? error.code : "feedback_unavailable";
       const { hint, ...details } = error instanceof FeedbackError ? error.details : {};
       log.record(code);
+      if (res.destroyed || res.headersSent) return;
+      if (command.http.binaryInput && !req.readableEnded) res.setHeader("Connection", "close");
       json(res, statuses[code], { error_code: code, message: activityMessage(code) + (hint ?? ""), ...details });
     }
   };

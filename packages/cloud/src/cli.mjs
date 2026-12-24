@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readSync } from "node:fs";
 import { CLOUD_COMMANDS, CLOUD_HOST_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { activityMessage } from "./activity-log.mjs";
 import { callFeedback } from "./feedback-client.mjs";
+import { imageMaxBytes } from "./feedback-image.mjs";
 import { sessionCookieName } from "./server.mjs";
 import { callCloud, cloudTextArgs, publicOrigin } from "./transport.mjs";
 
@@ -60,6 +61,17 @@ function stdinArgs() {
   throw new Error("请从 stdin 提供 JSON 格式的参数对象。");
 }
 
+function stdinImage() {
+  const bytes = Buffer.alloc(imageMaxBytes + 1);
+  let length = 0;
+  while (length < bytes.length) {
+    const read = readSync(0, bytes, length, bytes.length - length);
+    if (!read) break;
+    length += read;
+  }
+  return bytes.subarray(0, length);
+}
+
 try {
   if (!args.length || (args.length === 1 && args[0] === "--help")) {
     console.log(["hifabu-cloud serve", ...[...CLOUD_COMMANDS, ...CLOUD_HOST_COMMANDS].map(({ cli, summary }) => `${usage(cli)}  ${summary}`)].join("\n"));
@@ -93,7 +105,9 @@ try {
           const params = bodyFromStdin ? (feedback ? readFileSync(0) : stdinArgs()) :
             cloudTextArgs(command, Object.fromEntries(values.map((value, index) => [keys[index], value])));
           const call = feedback ? callFeedback : callCloud;
-          console.log(JSON.stringify(await call(origin, command.name, params, headers)));
+          const result = await call(origin, command.name, params, headers, command.http.binaryInput ? stdinImage() : undefined);
+          if (command.http.binaryOutput) process.stdout.write(result.bytes);
+          else console.log(JSON.stringify(result));
         } catch (error) {
           if (!feedback && !error.status) throw error;
           const code = error.code ?? "feedback_invalid";
@@ -101,6 +115,8 @@ try {
           console.log(JSON.stringify({ error_code: code, message,
             ...(feedback && error.field && { field: error.field }),
             ...(feedback && Object.hasOwn(error, "retryAt") && { retryAt: error.retryAt }),
+            ...(feedback && error.id && { id: error.id, position: error.position, status: error.imageStatus }),
+            ...(feedback && error.round !== undefined && { round: error.round }),
           }));
           process.exitCode = 1;
         }

@@ -53,7 +53,7 @@ const entries = Object.freeze({
   feedback_gone: ["feedback.write.failed", "反馈材料已清除，请用新请求号提交新的反馈。"],
   feedback_rate_limited: ["feedback.write.limited", "反馈发送太频繁，请稍后再试。"],
   feedback_full: ["feedback.write.limited", "反馈已达容量上限，请稍后再试。"],
-  feedback_image_rejected: ["feedback.write.failed", "截图格式或大小超出限制。"],
+  feedback_image_rejected: ["feedback.write.failed", "截图格式或大小超出限制。请修正后补传这一张。"],
   feedback_image_failed: ["feedback.write.failed", "暂时无法保存截图，请稍后补传。"],
   feedback_progress_conflict: ["feedback.write.failed", "反馈进度已变化，请刷新后重试。"],
   account_deletions_unavailable: ["account.deletions.failed", "无法读取或保存账号删除记录，请检查账号服务数据目录后重试。"],
