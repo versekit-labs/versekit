@@ -31,6 +31,8 @@ export class El {
   }
   add(k) { k.parent = this; this.children.push(k); return k; }
   get shown() { return !this.hidden && (!this.parent || this.parent.shown); }
+  checkVisibility() { return this.shown; }
+  get childNodes() { return [...this.children, { nodeType: 3, textContent: this.text }]; }
   get parentElement() { return this.parent; }
   get offsetParent() { return this.shown ? (this.parent ?? this) : null; }
   getAttribute(name) { return this.attrs[name] ?? null; }
@@ -42,6 +44,7 @@ export class El {
   getBoundingClientRect() { return { x: 20, y: 20 + this.id * 40, width: 60, height: 20 }; }
   scrollIntoView() {}
   matches(sel) {
+    if (sel.includes(",")) return sel.split(",").some((part) => this.matches(part));
     const s = parseSelector(sel);
     if (s.tag && this.tag !== s.tag) return false;
     const cls = this.className.split(/\s+/);
@@ -120,7 +123,7 @@ export class ChannelsMock {
     this.host.shadowRoot = el("root", {}, [body]);
     this.body = body;
     if (this.path === HOME_PATH) {
-      body.add(leaf("account", "视频号ID：sph_test"));
+      if (this.o.homeId !== "missing") (this.o.homeId === "document" ? this.top : body).add(leaf("account", "视频号ID：sph_test"));
       return;
     }
     if (this.path === LIST_PATH) {
@@ -206,8 +209,11 @@ export class ChannelsMock {
     else if (this.loginPhase === "scanned") kids.push(leaf("tip", "已扫码，请在手机上确认"));
     else kids.push(leaf("tip", "微信扫码登录视频号助手"));
     const img = el("img", { class: "qrcode", src: `data:image/png;base64,QR${this.qrSerial}` });
-    img.naturalWidth = 200; img.naturalHeight = 200; img.src = img.attrs.src;
+    img.complete = true; img.naturalWidth = 200; img.naturalHeight = 200; img.currentSrc = img.attrs.src;
     kids.push(img);
+    const iframe = el("iframe", { src: "/connect/qrconnect" });
+    Object.assign(iframe, { clientWidth: 300, clientHeight: 300, clientTop: 0, clientLeft: 0 });
+    kids.push(iframe);
     this.top = el("body", {}, kids);
     this.host = null;
   }
@@ -286,7 +292,7 @@ export class ChannelsMock {
 export function fakeTab(page, { hooks = {} } = {}) {
   const run = (expr) => {
     page.tick();
-    const ctx = vm.createContext({ document: page.document, location: page.location, fetch: async () => { throw new Error("离线"); }, FileReader: class {} });
+    const ctx = vm.createContext({ document: page.document, location: page.location, scrollX: 0, scrollY: 0 });
     return vm.runInContext(expr, ctx);
   };
   const plain = async (v) => { const x = await v; return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); };
@@ -298,6 +304,7 @@ export function fakeTab(page, { hooks = {} } = {}) {
       // 页面上「处理中」的字样跟着读的次数走：把它织进 body 的文字里。
       return plain(run(withProgress(page, expr)));
     },
+    async evalFrame(_selector, expr) { return plain(run(expr)); },
     async waitFor(fn, args = [], options = {}) {
       if (!Array.isArray(args)) { options = args ?? {}; args = []; }
       const { timeout = 30e3, what = "页面元素" } = options;

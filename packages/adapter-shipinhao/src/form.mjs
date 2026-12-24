@@ -14,6 +14,7 @@
 import { statSync } from "node:fs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { waitForVideoUpload } from "../../core/src/publish-flow.mjs";
+import { EXPIRED_DETAIL as EXPIRED } from "./login.mjs";
 
 export const CREATE = "https://channels.weixin.qq.com/platform/post/create";
 export const DRAFT_LIST = "https://channels.weixin.qq.com/platform/post/list";
@@ -24,7 +25,6 @@ const R = `document.querySelector('wujie-app')?.shadowRoot`;
 let pace = 1;
 export const setPace = (n) => { pace = n; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * pace));
-export const EXPIRED = "视频号登录过期了，请重新扫码";
 const ON_LOGIN = `location.pathname.includes('login')`;
 const q = (s) => JSON.stringify(s);
 
