@@ -248,6 +248,9 @@ test("回收 worktree：有改动、有不在远端的提交、有要留的被�
   assert.match(dirtyReason(" M a.js", "0"), /未提交/);
   assert.match(dirtyReason("?? new.txt", "0"), /未提交/);
   assert.equal(dirtyReason("?? package-lock.json\n!! node_modules/", "0"), null);
+  assert.equal(dirtyReason("!! package-lock.json\n!! node_modules/", "0"), null);
+  assert.match(dirtyReason("!! packages/cli/package-lock.json", "0"), /被忽略但可能要留/);
+  assert.match(dirtyReason("!! package-lock.json", "2"), /2 个提交不在任何远端/);
   assert.match(dirtyReason(" M package-lock.json", "0"), /未提交/);
   assert.match(dirtyReason("?? packages/cli/package-lock.json", "0"), /未提交/);
   assert.match(dirtyReason("?? package-lock.json\n?? new.txt", "0"), /未提交/);

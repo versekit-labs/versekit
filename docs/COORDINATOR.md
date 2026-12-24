@@ -60,7 +60,7 @@ pgrep -fl 'orca-flow\[versekit\]'                   # 后台 watch 在不在
 
 实现、返工、验收都优先复用本单已有 worktree。需要创建时，`worker-start --from <协调器终端> --worktree new-child --base-branch origin/main` 让 Orca 使用协调器所在的 worktree 作父级，用 `orca worktree list --json` 的 `parentWorktreeId` 核对。
 
-回收时允许丢掉未跟踪的根目录 `package-lock.json`，以及受忽略的依赖、构建产物和缓存。已跟踪的锁文件改动、子目录里未跟踪的锁文件、其他待提交改动和远端没有的提交都会拦住回收。旧 worker 已结算、没有资源记录，且 Orca 查证其终端句柄已失效时，历史保留状态不会拦住回收。
+根目录 `package-lock.json` 由建 worktree 时的 `npm install` 生成，已在 `.gitignore` 里，worker 不用处理。回收时允许丢掉它（未跟踪或被忽略都算），以及受忽略的依赖、构建产物和缓存。已跟踪的锁文件改动、子目录里未跟踪的锁文件、其他待提交改动和远端没有的提交都会拦住回收。旧 worker 已结算、没有资源记录，且 Orca 查证其终端句柄已失效时，历史保留状态不会拦住回收。
 
 Task 标题 `vk#<issue> <实现|返工 r<k>|验收 <head7>>` 是脚本与 Orca 之间唯一的对应关系，不要手建同名 Task。
 任务书里 versekit 专属的约束（8788 端口、真机红线、登录窗口）在 `.orca-kit/flow-rules.md`，改约束改这个文件，不改脚本。
