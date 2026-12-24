@@ -85,7 +85,7 @@ test("ACC-userfb-store-01 分库、私有截图、幂等、保留旧数据", (t)
   fixture.db((db) => {
     assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ?").get(user).n, 1);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((r) => r.name),
-      ["feedback", "feedback_cleanup", "feedback_event", "feedback_image", "feedback_message", "feedback_usage"]);
+      ["feedback", "feedback_cleanup", "feedback_daily_usage", "feedback_event", "feedback_image", "feedback_message", "feedback_usage"]);
   });
 });
 
@@ -118,6 +118,78 @@ test("ACC-userfb-store-01 默认提交限额的精确边界及 UTC 日界线", (
   assert.throws(() => store.submit(other, text("daily")), { code: "feedback_rate_limited" });
   fixture.now = dayStart + 3 * day;
   assert.ok(store.submit(other, text("daily")).id);
+});
+
+test("ACC-userfb-store-01 第 201 条提交在同日删号和重启后仍拒绝，UTC 零点恢复额度", (t) => {
+  const fixture = setup(t);
+  const noon = Date.UTC(2026, 11, 24, 12);
+  fixture.now = noon;
+  const submit = (n) => fixture.store.submit("user-" + n, { clientId: "first", body: "test", policyVersion: "v1" });
+  for (let n = 0; n < 200; n++) submit(n);
+  assert.throws(() => submit(200), { code: "feedback_rate_limited" });
+  fixture.store.deleteUser("user-0");
+  assert.throws(() => submit(200), { code: "feedback_rate_limited" });
+  fixture.restart();
+  assert.throws(() => submit(200), { code: "feedback_rate_limited" });
+  fixture.db((db) => {
+    for (const table of ["feedback", "feedback_usage"]) {
+      assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table} WHERE user_id = ?`).get("user-0").n, 0);
+    }
+    assert.equal(db.prepare("SELECT submissions FROM feedback_daily_usage").get().submissions, 200);
+  });
+  fixture.now = noon + day / 2;
+  assert.ok(submit(200).id);
+  fixture.store.cleanup();
+  fixture.db((db) => {
+    const daily = db.prepare("SELECT utc_day_start, submissions FROM feedback_daily_usage").all();
+    assert.deepEqual(daily.map((row) => ({ ...row })), [{ utc_day_start: noon + day / 2, submissions: 1 }]);
+  });
+});
+
+test("ACC-userfb-store-01 撤回、删除材料和到期不退次数，撤回或结案释放未处理额度", (t) => {
+  const fixture = setup(t, { quotas: { accountDailyCount: 3, openCount: 1 } });
+  const { store } = fixture;
+  const today = Date.UTC(2027, 11, 31);
+  const noon = today + day / 2;
+  fixture.now = Date.UTC(2026, 11, 31, 12);
+  const expired = store.submit(other, text("past")).id;
+  fixture.now = noon;
+  const first = store.submit(user, text("first")).id;
+  assert.throws(() => store.submit(user, text("second")), { code: "feedback_full" });
+  store.erase(user, first, { withdraw: true });
+  const second = store.submit(user, text("second")).id;
+  store.erase(user, second);
+  assert.throws(() => store.submit(user, text("third")), { code: "feedback_full" });
+  store.updateProgress(user, second, { status: "declined", revision: store.get(user, second).revision });
+  const third = store.submit(user, text("third"));
+  assert.deepEqual(store.submit(user, text("third")), third);
+  assert.throws(() => store.submit(user, text("fourth")), { code: "feedback_rate_limited", details: { retryAt: noon + burst } });
+  fixture.now = noon + burst;
+  assert.throws(() => store.submit(user, text("fourth")), { code: "feedback_rate_limited", details: { retryAt: today + day } });
+  store.cleanup();
+  assert.equal(store.get(other, expired).body, null);
+  fixture.db((db) => {
+    assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ?").get(user).n, 3);
+    assert.equal(db.prepare("SELECT submissions FROM feedback_daily_usage").get().submissions, 3);
+  });
+});
+
+test("ACC-userfb-store-01 旧库只补当天全站次数，重复打开不会再加", (t) => {
+  const fixture = setup(t, { quotas: { totalDailyCount: 2 } });
+  fixture.now = start - day;
+  fixture.store.submit(user, text("previous-day"));
+  fixture.now = start;
+  const { id } = fixture.store.submit(user, text("existing"));
+  fixture.db((db) => db.exec("DROP TABLE feedback_daily_usage; PRAGMA user_version = 1;"));
+  fixture.restart();
+  fixture.restart();
+  assert.deepEqual(fixture.store.submit(user, text("existing")), { id });
+  assert.ok(fixture.store.submit(other, text("second")).id);
+  assert.throws(() => fixture.store.submit(other, text("third")), { code: "feedback_rate_limited" });
+  fixture.db((db) => {
+    const daily = db.prepare("SELECT utc_day_start, submissions FROM feedback_daily_usage").all();
+    assert.deepEqual(daily.map((row) => ({ ...row })), [{ utc_day_start: Date.UTC(2027, 11, 31), submissions: 2 }]);
+  });
 });
 
 test("ACC-userfb-store-01 截图累计张数、单张字节和两级容量各自限额", (t) => {
@@ -172,7 +244,10 @@ test("ACC-userfb-store-01 独立连接并发提交，账号和全站额度不会
   assert.equal(new Set(same.flat()).size, 3);
   const site = await Promise.all([send(other, "a"), send("demo-third", "b")]);
   assert.equal(new Set(site.flat()).size, 2);
-  fixture.db((db) => assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage").get().n, 5));
+  fixture.db((db) => {
+    assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage").get().n, 5);
+    assert.equal(db.prepare("SELECT submissions FROM feedback_daily_usage").get().submissions, 5);
+  });
 });
 
 test("ACC-userfb-store-02 / ACC-userfb-mine-06 假时钟验证跨年到期、重开与撤回", (t) => {
@@ -232,7 +307,7 @@ test("ACC-userfb-store-02 / ACC-userfb-mine-06 假时钟验证跨年到期、重
 });
 
 test("ACC-userfb-store-02 删号挡住在途截图，文件删除失败后重启继续，另一个账号保持可读", async (t) => {
-  const fixture = setup(t);
+  const fixture = setup(t, { quotas: { totalImageBytes: 2 * image("original").bytes.length } });
   const { store, ledger, dir } = fixture;
   const { id } = store.submit(user, text("delete"));
   const kept = store.submit(other, text("keep")).id;
@@ -283,6 +358,7 @@ test("ACC-userfb-store-02 删号挡住在途截图，文件删除失败后重启
     assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_cleanup").get().n, 1);
   });
   assert.ok(store.readImage(other, kept, "keep"));
+  assert.throws(() => store.saveImage(other, kept, image("additional")), { code: "feedback_full" });
   fixture.restart();
   assert.equal(fixture.store.get(user, id), null);
   rmdirSync(path);
@@ -296,5 +372,6 @@ test("ACC-userfb-store-02 删号挡住在途截图，文件删除失败后重启
     }
   });
   assert.deepEqual(fixture.store.readImage(other, kept, "keep").bytes, image("keep").bytes);
+  assert.deepEqual(fixture.store.saveImage(other, kept, image("additional")), { clientId: "additional" });
   assert.throws(() => fixture.store.submit(user, text("delete")), { code: "account_delete_in_progress" });
 });

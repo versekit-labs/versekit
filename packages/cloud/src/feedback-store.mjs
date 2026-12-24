@@ -7,6 +7,7 @@ import { reservePrivateFile, transaction } from "./control-store.mjs";
 
 const schema = readFileSync(new URL("./feedback.sql", import.meta.url), "utf8");
 const applicationId = 0x48494642;
+const schemaVersion = 2;
 const dayMs = 86_400_000;
 const burstWindowMs = 10 * 60_000;
 const afterCompletionMs = 90 * dayMs;
@@ -69,6 +70,7 @@ function oneYearAfter(now) {
 }
 
 const checksum = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const utcDayStart = (now) => Math.floor(now / dayMs) * dayMs;
 const stableJson = (value) => JSON.stringify(value, (key, item) =>
   item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map((name) => [name, item[name]]))
@@ -97,17 +99,32 @@ export function openFeedbackStore(dataDir, {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
       const { user_version: version } = db.prepare("PRAGMA user_version").get();
       const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
-      if (!(id === applicationId && version === 1) && (id !== 0 || version !== 0 || hasObjects)) {
+      const supported = id === applicationId && (version === 1 || version === schemaVersion);
+      if (!supported && (id !== 0 || version !== 0 || hasObjects)) {
         throw new Error("文件不是受支持的 Hifabu 反馈库。");
       }
-      db.exec(`${schema}\nPRAGMA application_id = ${applicationId}; PRAGMA user_version = 1;`);
+      db.exec(schema);
+      if (version === 1) {
+        const day = utcDayStart(clock());
+        db.prepare(`
+          INSERT INTO feedback_daily_usage (utc_day_start, submissions)
+          SELECT ?, count(*) FROM feedback_usage
+          WHERE submitted_at >= ? AND submitted_at < ?
+          HAVING count(*) > 0
+        `).run(day, day, day + dayMs);
+      }
+      db.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = ${schemaVersion};`);
     });
 
     const find = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND id = ?");
     const byRequest = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND client_id = ?");
     const accountRecent = db.prepare("SELECT count(*) AS n, min(submitted_at) AS first FROM feedback_usage WHERE user_id = ? AND submitted_at > ?");
     const accountDaily = db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ? AND submitted_at >= ? AND submitted_at < ?");
-    const totalDaily = db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE submitted_at >= ? AND submitted_at < ?");
+    const totalDaily = db.prepare("SELECT submissions FROM feedback_daily_usage WHERE utc_day_start = ?");
+    const countSubmission = db.prepare(`
+      INSERT INTO feedback_daily_usage (utc_day_start, submissions) VALUES (?, 1)
+      ON CONFLICT (utc_day_start) DO UPDATE SET submissions = submissions + 1
+    `);
     const accountOpen = db.prepare(`
       SELECT count(*) AS n FROM feedback WHERE user_id = ? AND withdrawn_at IS NULL
         AND status NOT IN ('released', 'declined') AND expires_at > ?
@@ -158,6 +175,7 @@ export function openFeedbackStore(dataDir, {
     const dequeue = db.prepare("DELETE FROM feedback_cleanup WHERE feedback_id = ?");
     const eraseAccount = db.prepare("DELETE FROM feedback WHERE user_id = ?");
     const pruneUsage = db.prepare("DELETE FROM feedback_usage WHERE submitted_at < ?");
+    const pruneDaily = db.prepare("DELETE FROM feedback_daily_usage WHERE utc_day_start < ?");
 
     function reject(code, details) {
       onError(code);
@@ -235,18 +253,21 @@ export function openFeedbackStore(dataDir, {
             if (old.request_hash !== requestHash) reject("feedback_conflict");
             return { id: old.id };
           }
-          const dayStart = Math.floor(now / dayMs) * dayMs;
+          const dayStart = utcDayStart(now);
           const dayEnd = dayStart + dayMs;
           const recent = accountRecent.get(userId, now - burstWindowMs);
           if (recent.n >= limits.burstCount) {
             reject("feedback_rate_limited", { retryAt: recent.first === null ? null : recent.first + burstWindowMs });
           }
           if (accountDaily.get(userId, dayStart, dayEnd).n >= limits.accountDailyCount ||
-              totalDaily.get(dayStart, dayEnd).n >= limits.totalDailyCount) reject("feedback_rate_limited", { retryAt: dayEnd });
+              (totalDaily.get(dayStart)?.submissions ?? 0) >= limits.totalDailyCount) {
+            reject("feedback_rate_limited", { retryAt: dayEnd });
+          }
           if (accountOpen.get(userId, now).n >= limits.openCount) reject("feedback_full");
           const id = randomUUID();
           insert.run(id, userId, clientId, requestHash, body, environmentJson, policyVersion, expectedImages, now, oneYearAfter(now));
           usage.run(id, userId, now);
+          countSubmission.run(dayStart);
           event.run(id, now, "submitted", "submitter", null, "received", 1, null, null);
           return { id };
         });
@@ -364,7 +385,9 @@ export function openFeedbackStore(dataDir, {
         transaction(db, () => {
           const now = clock();
           for (const row of expired.all(now)) hide(row, now, "expired");
-          pruneUsage.run(Math.min(now - burstWindowMs, Math.floor(now / dayMs) * dayMs));
+          const dayStart = utcDayStart(now);
+          pruneUsage.run(Math.min(now - burstWindowMs, dayStart));
+          pruneDaily.run(dayStart);
         });
         const failures = [];
         for (const { feedback_id } of pending.all()) {

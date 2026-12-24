@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS feedback_usage (
 CREATE INDEX IF NOT EXISTS feedback_usage_user_time ON feedback_usage(user_id, submitted_at);
 CREATE INDEX IF NOT EXISTS feedback_usage_time ON feedback_usage(submitted_at);
 
+CREATE TABLE IF NOT EXISTS feedback_daily_usage (
+  utc_day_start INTEGER PRIMARY KEY,
+  submissions INTEGER NOT NULL CHECK (submissions > 0)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS feedback_cleanup (
   feedback_id TEXT PRIMARY KEY REFERENCES feedback(id) ON DELETE CASCADE,
   queued_at INTEGER NOT NULL
