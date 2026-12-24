@@ -60,6 +60,7 @@ function makeManifest(directory, number) {
 
 const snapshot = (id = deviceId, machine = name, target = group) =>
   ({ device: { id, name: machine }, groups: [{ name: target, accounts: [] }], reportedAt: Date.now(), features: ["direct-inbox"] });
+const publisherCache = (dataDir) => join(dataDir, `inbox-${accountId}-publishers.json`);
 
 function makerCommand(dataDir, home, { offline = false, preload } = {}) {
   return async (entry, ...args) => {
@@ -189,7 +190,7 @@ test("ACC-direct-04: staggered probes, group and recency priority, cached route,
       .update("hifabu-inbox-proof\n" + url.searchParams.get("nonce")).digest("hex");
     return Response.json({ deviceId, kid: active.kid, proof: wrongProof ? "0".repeat(64) : proof, now: Date.now() });
   });
-  const inbox = createMakerInbox({ dataDir, pointerPath: join(dataDir, "missing"), saveJson: save, now: () => time });
+  const inbox = createMakerInbox({ dataDir, pointerPath: join(dataDir, "missing"), saveJson: save, interfaces: () => ({}), now: () => time });
 
   assert.equal((await inbox.select(cfg, { group })).route.deviceId, deviceId);
   assert.deepEqual(probes.map(({ host }) => host), ["100.64.0.2", "[fd7a:115c:a1e0::2]"]);
@@ -214,6 +215,74 @@ test("ACC-direct-04: staggered probes, group and recency priority, cached route,
   wrongProof = false;
   await inbox.select(cfg, { group: "缺失的组" });
   assert.equal(reads, 4);
+});
+
+test("ACC-direct-08: a fresh roster miss refreshes once, even for a pinned publisher, and offline never lists", async () => {
+  const dataDir = temp();
+  const registration = { v: 1, port: 9982, kid: "initial", inboxKey: secret(), addresses: ["100.64.0.2"] };
+  const other = { deviceId: "other", name: "另一台", inbox: registration, groupSnapshot: snapshot("other", "另一台", "其他组") };
+  const at = Date.now();
+  let reads = 0;
+  let roster = [other];
+  const cfg = { accountId, async listInboxes() { reads++; return roster; } };
+  const options = { dataDir, pointerPath: join(dataDir, "missing"), saveJson: save, now: () => at, interfaces: () => ({}),
+    fetchImpl: async () => new Response(null, { status: 401 }) };
+  const inbox = createMakerInbox(options);
+  save(publisherCache(dataDir), { at, available: true, publishers: [other] });
+  assert.deepEqual(await inbox.select(cfg, { group }), { name: undefined, refreshed: true, hasPublisherDirectory: true });
+  assert.equal(reads, 1);
+  assert.deepEqual(inbox.details(cfg).attempts, []);
+
+  roster = [other, { deviceId, name, inbox: registration, groupSnapshot: snapshot() }];
+  assert.equal((await inbox.select(cfg, { deviceId })).route, undefined);
+  assert.equal(reads, 2, "a 401 after refreshing for a pinned device miss must not refresh again");
+  assert.deepEqual(inbox.details(cfg).attempts.map(({ deviceId, result }) => [deviceId, result]), [[deviceId, "inbox_unauthorized"]]);
+
+  const offline = createMakerInbox({ ...options, offline: true });
+  assert.equal((await offline.select(cfg, { group: "缺失的组", refresh: true })).route, undefined);
+  assert.equal(reads, 2);
+  assert.deepEqual(offline.details(cfg).attempts, []);
+});
+
+test("ACC-direct-08: only a registered local interface enables loopback, and loopback must prove its identity", async () => {
+  const dataDir = temp();
+  const address = "fd7a:115c:a1e0::2";
+  const registration = { v: 1, port: 9982, kid: "initial", inboxKey: secret(), addresses: [address] };
+  const publisher = { deviceId, name, inbox: registration, groupSnapshot: snapshot() };
+  const cfg = { accountId, listInboxes: async () => [publisher] };
+  const pings = [];
+  let answeringDevice = deviceId;
+  let localInterface = "fd7a:115c:a1e0::3";
+  let remoteReachable = true;
+  const inbox = createMakerInbox({ dataDir, pointerPath: join(dataDir, "missing"), saveJson: save,
+    interfaces: () => ({ fixture: [{ address: localInterface }] }),
+    async fetchImpl(input) {
+      const url = new URL(input);
+      assert.equal(url.port, String(registration.port));
+      pings.push(url.hostname);
+      if (url.hostname !== "127.0.0.1" && !remoteReachable) throw new Error("unreachable");
+      const proof = createHmac("sha256", Buffer.from(registration.inboxKey, "base64url"))
+        .update("hifabu-inbox-proof\n" + url.searchParams.get("nonce")).digest("hex");
+      return Response.json({ deviceId: answeringDevice, kid: registration.kid, proof, now: Date.now() });
+    },
+  });
+  assert.equal((await inbox.select(cfg)).route.address, address);
+  assert.deepEqual(pings.splice(0), [`[${address}]`]);
+  localInterface = "fd7a:115c:a1e0:0:0:0:0:2";
+  remoteReachable = false;
+  const selection = await inbox.select(cfg);
+  assert.equal(selection.route.address, "127.0.0.1");
+  assert.equal(selection.route.connection.url, "http://127.0.0.1:9982");
+  assert.deepEqual(pings.splice(0), ["127.0.0.1"]);
+
+  answeringDevice = "other";
+  assert.equal((await inbox.select(cfg)).route, undefined, "a different publisher must never receive a delivery connection");
+  assert.deepEqual(pings.splice(0), ["127.0.0.1", `[${address}]`]);
+  assert.equal(inbox.details(cfg).attempts[0].result, "inbox_identity_mismatch");
+
+  localInterface = "fd7a:115c:a1e0::3";
+  assert.equal((await inbox.select(cfg)).route, undefined);
+  assert.deepEqual(pings, [`[${address}]`]);
 });
 
 test("ACC-direct-04: the local probe times out after 500 ms before trying the publisher list", async () => {
@@ -256,6 +325,8 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   t.after(() => inbox.close());
   await inbox.start();
   const { port, kid, inboxKey } = read(join(stateDir, "inbox.json"));
+  save(publisherCache(relay.dataDir), { at: Date.now(), available: true, publishers: [{ deviceId: "other", name: "另一台",
+    inbox: { v: 1, port, kid, inboxKey, addresses: [remoteHost] }, groupSnapshot: snapshot("other", "另一台", "其他组") }] });
   let rosterRequests = 0;
   relay.response = (url, req) => {
     if (url.pathname !== "/api/devices/inbox") return;
@@ -284,6 +355,8 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   `);
   const run = makerCommand(relay.dataDir, directory, { preload });
   const submitted = await run(bundle, "work", "push", makeManifest(directory, 1));
+  assert.equal(submitted.route, "direct");
+  assert.equal(rosterRequests, 1, "the first delivery refreshes a fresh roster that lacks its group");
   const first = await eventually(() => record(submitted.id)?.job?.errorCode === "inbox_busy" && record(submitted.id).job);
   const pid = first.uploaderPid;
   assert.equal(first.publisherId, deviceId);

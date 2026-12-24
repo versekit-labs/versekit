@@ -31,7 +31,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 ### 运行时与传片
 
 - 插件含本机 `bin/`，因此网页版 Claude 和 Cowork 无法安装。启动器先找系统 Node.js ≥ 22.13，再找插件数据目录里的 Node。两处均不可用时，经用户同意才调用 `hifabu-runtime` 从 nodejs.org 下载固定版本，校验 SHA-256 后安装到插件数据目录。
-- 浏览器授权使用 hifabu.com。后台进程核对发布机身份后直接交付素材和 v1 清单。通过已开通的 Hifabu 传片时，发布机来取素材和交付清单。用 `hifabu status --details` 查看最近一次选路的结果和耗时。后台进程由使用 Hifabu 的操作启动。
+- 浏览器授权使用 hifabu.com。找不到匹配的发布机时先更新列表，后台进程核对发布机身份后直接交付素材和 v1 清单。直接连不上且已开通传片时，会提示改走 Hifabu 传片并在后台上传，发布机再来取。用 `hifabu status --details` 查看最近一次选路的结果和耗时。后台进程由使用 Hifabu 的操作启动。
 
 ### 数据、凭据与退出
 
@@ -43,7 +43,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 ### 源码与校验
 
-此版本对应源码标签 [hifabu--v0.3.26](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.26)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.27](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.27)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild

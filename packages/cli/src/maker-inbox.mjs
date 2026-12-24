@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { getGroupSnapshot } from "../../relay/src/client.mjs";
@@ -50,6 +51,8 @@ function allowedRemoteAddress(address) {
   return isIP(address) === 6 && /^fd7a:115c:a1e0:/i.test(address) && !address.includes("%");
 }
 
+const addressKey = (address) => isIP(address) === 6 ? new URL(`http://[${address}]`).hostname : address;
+
 function registeredPublishers(rows) {
   if (!Array.isArray(rows)) return [];
   return rows.filter((row) => identifier.test(row?.deviceId ?? "") && validInbox(row.inbox) &&
@@ -61,7 +64,7 @@ function connectedName(snapshot) {
   return typeof snapshot?.device?.name === "string" ? snapshot.device.name : null;
 }
 
-export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidAlive, fetchImpl = fetch, now = Date.now }) {
+export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidAlive, fetchImpl = fetch, interfaces = networkInterfaces, now = Date.now }) {
   const cachePath = (cfg, kind) => join(dataDir, `inbox-${cfg.accountId}-${kind}.json`);
   const onlinePublishers = (cache) => registeredPublishers(cache?.publishers);
   const matchesGroup = (snapshot, group) => !group || snapshot?.groups?.some((entry) => entry?.name === group);
@@ -138,6 +141,15 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     let refreshed = false;
     const eligible = () => offline ? [] : publishers.filter((row) =>
       (!deviceId || deviceId === row.deviceId) && matchesGroup(row.groupSnapshot, group));
+    const cachedEligible = eligible();
+    let localAddresses;
+    const remoteAddresses = (publisher) => {
+      localAddresses ??= new Set(Object.values(interfaces()).flatMap((entries) => entries ?? []).map(({ address }) => address)
+        .filter(allowedRemoteAddress).map(addressKey));
+      const addresses = [...new Set(publisher.inbox.addresses.filter(allowedRemoteAddress))];
+      if (addresses.some((address) => localAddresses.has(addressKey(address)))) addresses.unshift("127.0.0.1");
+      return addresses;
+    };
     const tryOne = async (candidate, combined = signal) => {
       const { address, deviceId, inbox } = candidate;
       const identity = `${deviceId}/${address}/${inbox.port}/${inbox.kid}/${inbox.inboxKey}`;
@@ -151,7 +163,7 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
       ? tryOne({ deviceId: local.deviceId, inbox: local, address: "127.0.0.1", kind: "local" })
       : null;
     const tryRemote = async (publisher) => {
-      const addresses = [...new Set(publisher.inbox.addresses.filter(allowedRemoteAddress))];
+      const addresses = remoteAddresses(publisher);
       const candidate = { ...publisher, kind: "remote", snapshot: publisher.groupSnapshot };
       const winner = new AbortController();
       const combined = signal ? AbortSignal.any([signal, winner.signal]) : winner.signal;
@@ -170,9 +182,9 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         await Promise.allSettled(probes);
       }
     };
-    const update = async (retrying) => {
+    const update = async () => {
       verifyAgain = false;
-      refreshed ||= retrying;
+      refreshed = true;
       try {
         publishers = registeredPublishers(await cfg.listInboxes());
         hasPublisherDirectory = true;
@@ -197,12 +209,12 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         return { route, name, refreshed, hasPublisherDirectory };
       }
       diagnose(cfg, null, attempts);
-      const publisher = eligible()[0];
+      const publisher = eligible()[0] ?? cachedEligible[0];
       return { name: routes[deviceId ?? local?.deviceId]?.name ?? publisher?.name, refreshed, hasPublisherDirectory };
     };
 
     let route;
-    const lastRemote = eligible().filter(({ deviceId }) => routes[deviceId]?.kind === "remote")
+    const lastRemote = cachedEligible.filter(({ deviceId }) => routes[deviceId]?.kind === "remote")
       .sort((a, b) => routes[b.deviceId].at - routes[a.deviceId].at)[0];
     const lastLocal = routes[local?.deviceId];
     if (local && lastLocal?.kind === "local" && lastLocal.kid === local.kid && lastLocal.port === local.port &&
@@ -210,15 +222,16 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     if (!route && lastRemote && !refresh) {
       const { deviceId, inbox } = lastRemote;
       const last = routes[deviceId];
-      if (last?.kind === "remote" && last.kid === inbox.kid && last.port === inbox.port &&
-          inbox.addresses.includes(last.address) && allowedRemoteAddress(last.address)) {
-        route = await tryOne({ ...lastRemote, kind: "remote", address: last.address, snapshot: lastRemote.groupSnapshot });
+      const addresses = remoteAddresses(lastRemote);
+      if (last.kid === inbox.kid && last.port === inbox.port && addresses.includes(last.address)) {
+        const candidate = { ...lastRemote, kind: "remote", snapshot: lastRemote.groupSnapshot };
+        if (addresses[0] === "127.0.0.1") route = await tryOne({ ...candidate, address: addresses[0] });
+        route ??= await tryOne({ ...candidate, address: last.address });
       }
     }
     route ??= await tryLocal();
     if (route || offline) return finish(route);
-    if (refresh || verifyAgain) await update(true);
-    else if (!cache || now() - cache.at >= hour) await update(false);
+    if (verifyAgain || !cache || now() - cache.at >= hour || !cachedEligible.length) await update();
     for (;;) {
       for (const publisher of eligible()) {
         route = await tryRemote(publisher);
@@ -226,7 +239,7 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         if (verifyAgain && !refreshed) break;
       }
       if (!verifyAgain || refreshed) return finish(null);
-      await update(true);
+      await update();
     }
   }
 

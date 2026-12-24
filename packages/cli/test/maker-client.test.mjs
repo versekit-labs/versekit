@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
 import { createCloudServer, sessionCookieName } from "../../cloud/src/server.mjs";
 import { callCloud, cloudRoute } from "../../cloud/src/transport.mjs";
@@ -279,6 +280,87 @@ async function eventually(probe, timeout = 15_000) {
   }
   assert.fail("等待本机测试服务超时");
 }
+
+test("ACC-direct-08: maker source and plugin distinguish relay fallback from local queueing", async (t) => {
+  for (const entry of [join(root, "packages/cli/src/maker.mjs"), join(artifact, "lib/hifabu.mjs")]) {
+    const directory = mkdtempSync(join(tmpdir(), "hf-maker-route-"));
+    const fixture = await localFixture(directory, { maker: entry });
+    t.after(async () => {
+      if (existsSync(fixture.lock)) {
+        const pid = Number(readFileSync(fixture.lock, "utf8"));
+        if (pid > 0) {
+          try { process.kill(pid, "SIGTERM"); } catch (err) { if (err.code !== "ESRCH") throw err; }
+        }
+      }
+      await fixture.close();
+      rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const credential = JSON.parse(readFileSync(fixture.credentialPath, "utf8"));
+    const group = "剪辑组";
+    const name = "剪辑室发布机";
+    fixture.groupSnapshot = { device: { name }, reportedAt: Date.now(), groups: [{ name: group, accounts: [] }] };
+    let relayEnabled = true;
+    let hasPublisher = true;
+    let rosterReads = 0;
+    fixture.response = (url) => {
+      if (url.pathname === "/api/devices/inbox") {
+        rosterReads++;
+        return { status: 200, body: { publishers: hasPublisher ? [{ deviceId: "publisher", name, lastSeenAt: Date.now(),
+          inbox: { v: 1, port: 9982, kid: "fixture", inboxKey: Buffer.alloc(32).toString("base64url"), addresses: ["100.64.0.2"] },
+          groupSnapshot: fixture.groupSnapshot }] : [] } };
+      }
+      if (url.pathname === "/api/devices/refresh" && !relayEnabled) {
+        return { status: 200, body: { email: credential.email, role: "maker", relayEnabled: false, relayUrl: null } };
+      }
+    };
+    const preload = join(directory, "loopback-only.mjs");
+    writeFileSync(preload, `
+      import os from "node:os";
+      import { syncBuiltinESMExports } from "node:module";
+      os.networkInterfaces = () => ({});
+      syncBuiltinESMExports();
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (input, options) => {
+        if (new URL(input).hostname !== "127.0.0.1") throw new Error("unreachable fixture publisher");
+        return realFetch(input, options);
+      };
+    `);
+    const env = { ...process.env, HIFABU_HOME: directory, CLAUDE_CONFIG_DIR: directory,
+      HIFABU_PLUGIN_MARKETPLACE_URL: fixture.origin, NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload)].filter(Boolean).join(" ") };
+    delete env.HIFABU_DEVICE_TOKEN;
+    const push = async (number) => {
+      const bytes = `video-${number}`;
+      const videoName = `${number}.mp4`;
+      const path = join(directory, `${number}.json`);
+      writeFileSync(join(directory, videoName), bytes);
+      writeFileSync(path, JSON.stringify({ schema: "hifabu.delivery/1", work: { key: `fallback/${number}`, title: `第 ${number} 期` },
+        target: { group }, cuts: [{ title: "成片", video: { name: videoName, size: Buffer.byteLength(bytes), sha256: hash(bytes) } }] }));
+      const { stdout } = await exec(process.execPath, [entry, "--data", fixture.dataDir, "work", "push", path], { env, timeout: 15_000 });
+      return JSON.parse(stdout);
+    };
+
+    const relayed = await push(1);
+    assert.equal(relayed.message, `${name}现在直接连不上，这一期改走 Hifabu 传片，正在后台上传。投递 ${relayed.id}。`);
+    await eventually(() => fixture.deliveries.has(relayed.id) && !existsSync(fixture.lock));
+    assert.equal(rosterReads, 1);
+
+    hasPublisher = false;
+    rmSync(join(fixture.dataDir, `inbox-${credential.accountId}-publishers.json`));
+    const unnamed = await push(2);
+    assert.equal(unnamed.message, `发布机现在直接连不上，这一期改走 Hifabu 传片，正在后台上传。投递 ${unnamed.id}。`);
+    await eventually(() => fixture.deliveries.has(unnamed.id) && !existsSync(fixture.lock));
+
+    relayEnabled = false;
+    writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled, relayUrl: null }), { mode: 0o600 });
+    const queued = await push(3);
+    assert.equal(queued.message, `发布机现在连不上，这一期先在这台电脑上排着。两台都开着、连得上时会自动交过去。投递 ${queued.id}。`);
+    await eventually(() => {
+      const path = join(fixture.dataDir, "queue", `${queued.id}.json`);
+      return existsSync(path) && JSON.parse(readFileSync(path, "utf8")).job?.directQueue;
+    });
+    assert.equal(fixture.deliveries.size, 2);
+  }
+});
 
 test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out of ps, output and logs", {
   skip: process.platform === "win32" && "requires POSIX credential store fixtures and ps", timeout: 90_000,
