@@ -543,6 +543,13 @@ function runFeedbackPage(routes) {
     }
   }
 
+  // Recheck access after history navigation restores a page with old material.
+  window.addEventListener("pageshow", ({ persisted }) => {
+    if (persisted) {
+      root.replaceChildren();
+      location.reload();
+    }
+  });
   if (id === null) loadList();
   else loadDetail();
 }
