@@ -2,10 +2,13 @@
 // 全部在本机临时目录、127.0.0.1 随机端口：不碰 volc1，不碰任何平台。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, writeFileSync, readdirSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { createRelayServer, hashFile, pushBlob, pushDelivery, downloadBlob, listDeliveries, listDeliveryStatus, getDeliveryStatus, reportState, pullOnce, ping, RETENTION_MS } from "../src/index.mjs";
 import { deliveryStatusView } from "../src/status.mjs";
 
@@ -43,6 +46,58 @@ const manifest = (f) => ({ title: "作品", cuts: [{ title: "长片", versions: 
 
 test("ACC-relay-01 只监听 127.0.0.1，由反代提供 HTTPS", () => {
   assert.equal(relay.server.address().address, "127.0.0.1");
+});
+
+test("#1166 拉取在空闲连接关闭后使用新连接，回报请求只到达一次", async (t) => {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, path: req.url, socket: req.socket, connection: req.headers.connection });
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, deliveries: [] }));
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  await once(server, "listening");
+  const cfg = { url: `http://127.0.0.1:${server.address().port}`, token: PULL };
+
+  assert.equal((await ping(cfg)).ok, true);
+  // Expire idle connections at the request boundary without waiting for a platform timer.
+  server.closeIdleConnections();
+  await setImmediate();
+  assert.deepEqual(await listDeliveries({ ...cfg, accepts: ["hifabu.delivery/1"] }), []);
+  assert.deepEqual(requests.map(({ method, path, connection }) => [method, path, connection]), [
+    ["GET", "/v1/ping", "close"],
+    ["POST", "/v1/deliveries/pull", "close"],
+  ]);
+  assert.notEqual(requests[0].socket, requests[1].socket);
+});
+
+test("#1166 中转收到发布机能力回报后断开时，客户端留出错误且不重交", async (t) => {
+  const requests = [];
+  const server = createServer(async (req) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push([req.method, req.url, body]);
+    req.socket.resetAndDestroy();
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  await once(server, "listening");
+  const accepts = ["hifabu.delivery/1"];
+  const cfg = { url: `http://127.0.0.1:${server.address().port}`, token: PULL, accepts };
+
+  await assert.rejects(listDeliveries(cfg), {
+    code: "unreachable",
+    message: /^连不上 Hifabu（(?:ECONNRESET|UND_ERR_SOCKET)）$/,
+  });
+  assert.deepEqual(requests, [["POST", "/v1/deliveries/pull", JSON.stringify({ accepts })]]);
 });
 
 test("ACC-relay-01 没有 token 或 token 错一律 401，回答一模一样，不泄露有哪些投递；推送 token 拉不了，拉取 token 推不了", async () => {
