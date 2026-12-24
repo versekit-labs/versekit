@@ -699,9 +699,10 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       log(`[daemon] ${command.name} 失败：${original}`);
       const trace = traceCommandFailure({ name: command.name, args, refs: hit.params, error: err, log });
       const edit = command.name === "cut.edit" || command.name === "publish.edit";
-      const explain = !edit || (!(err instanceof Error) || /^(?:ERR_|E[A-Z]+$)/.test(err.code ?? ""));
-      const message = trace && origin === "web" && explain ? trace.reason : original;
-      // 带上页面要用的结构化细节（只在有值时）：最近能排的时间、哪条平台稿、超限清单。code / message 不变。
+      const systemError = !(err instanceof Error) || /^(?:ERR_|E[A-Z]+$)/.test(err.code ?? err.cause?.code ?? "");
+      const message = trace && (systemError || (origin === "web" && !edit)) ? trace.reason : original;
+      const includeTraceCode = trace && (origin === "web" || systemError || err.code == null || err.traceCode || PUBLIC_EDIT_CODES.has(err.code));
+      // 带上页面要用的结构化细节（只在有值时）：最近能排的时间、哪条平台稿、超限清单。
       const detail = {};
       if (Number.isFinite(err.suggestedAt)) detail.suggestedAt = err.suggestedAt;
       if (typeof err.publishId === "string") detail.publishId = err.publishId;
@@ -714,7 +715,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
         detail.blockers = err.blockers;
         for (const key of ["platform", "reason", "nextStep"]) if (typeof err[key] === "string") detail[key] = err[key];
       }
-      return send(res, 400, { ok: false, error: { code: err.code ?? "command_failed", message, ...detail, ...(trace && (origin === "web" || err.code == null) && { error_code: trace.error_code }), ...(err.hint && origin !== "web" ? { hint: String(err.hint) } : {}) } });
+      return send(res, 400, { ok: false, error: { code: err.code ?? "command_failed", message, ...detail, ...(includeTraceCode && { error_code: trace.error_code }), ...(err.hint && origin !== "web" ? { hint: String(err.hint) } : {}) } });
     }
   };
 }

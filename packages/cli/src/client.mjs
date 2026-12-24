@@ -54,7 +54,13 @@ function rawCall({ path, method, body, socketPath, timeout = 30_000, timeoutMess
             return reject(new Error(`守护进程返回了非 JSON（HTTP ${res.statusCode}）：${data.slice(0, 200)}`));
           }
           if (res.statusCode >= 400 || parsed.ok === false) {
-            return reject(Object.assign(new Error(parsed.error?.message ?? `HTTP ${res.statusCode}`), { code: parsed.error?.code, status: res.statusCode, ...(parsed.error?.hint ? { hint: parsed.error.hint } : {}) }));
+            const error = parsed.error;
+            return reject(Object.assign(new Error(error?.message ?? `HTTP ${res.statusCode}`), {
+              code: error?.code,
+              status: res.statusCode,
+              ...(error?.error_code != null && { error_code: error.error_code }),
+              ...(error?.hint ? { hint: error.hint } : {}),
+            }));
           }
           resolve(parsed);
         });

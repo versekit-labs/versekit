@@ -2667,6 +2667,6 @@ try {
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   if (human) console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
-  else out({ ok: false, error: { code: err.code ?? "error", message, ...(err.hint ? { hint: err.hint } : {}) } });
+  else out({ ok: false, error: { code: err.code ?? "error", message, ...(err.error_code != null && { error_code: err.error_code }), ...(err.hint ? { hint: err.hint } : {}) } });
   process.exit(1);
 }

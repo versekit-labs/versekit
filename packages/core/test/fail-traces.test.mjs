@@ -1,21 +1,26 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const home = mkdtempSync(join(tmpdir(), "vk-fail-traces-"));
 process.env.HIFABU_HOME = home;
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
-const { createDispatcher, offlineHandlers } = await import("../src/daemon.mjs");
+const { createDispatcher, offlineHandlers, startDaemon } = await import("../src/daemon.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { handleCardEvent } = await import("../src/notify.mjs");
 const { buildEditCard, callbackValues } = await import("../src/cards.mjs");
 const { createRelayServer, hashFile, pushDelivery } = await import("../../relay/src/index.mjs");
 const { updateConfig } = await import("../src/config.mjs");
+const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const runCli = promisify(execFile);
 
 const log = [];
 const handlers = offlineHandlers(createCoreHandlers({ offline: true }));
@@ -44,8 +49,8 @@ after(async () => {
   rmSync(home, { recursive: true, force: true });
 });
 
-async function request(path, body) {
-  const options = { headers: { "x-vk-origin": "web", "content-type": "application/json" } };
+async function request(path, body, origin = "web") {
+  const options = { headers: { "x-vk-origin": origin, "content-type": "application/json" } };
   if (body !== undefined) Object.assign(options, { method: "POST", body: JSON.stringify(body) });
   const response = await fetch(base + path, options);
   return { status: response.status, body: await response.json() };
@@ -73,6 +78,10 @@ test("网页拒绝过期的编辑，保留专用码和原因，事件不含提�
   const error = await expectFailure(`/api/cuts/${cutId}/edit`, { rev: 999, generic: { title } },
     "cut.edit", "E_REV_CONFLICT", /刚在别处改过/);
   assert.equal(error.code, "E_REV_CONFLICT");
+  const cliError = (await request(`/api/cuts/${cutId}/edit`, { rev: 999, generic: { title } }, "cli")).body.error;
+  assert.equal(cliError.message, error.message);
+  assert.equal(cliError.code, error.code);
+  assert.equal(cliError.error_code, error.error_code);
   assert.equal(traces("cut.edit", "E_REV_CONFLICT")[0].cutId, cutId);
   assert.doesNotMatch(JSON.stringify(traces("cut.edit", "E_REV_CONFLICT")), new RegExp(title));
 });
@@ -102,16 +111,53 @@ test("飞书改单格式被拒，原表单说明原因，事件不含表单输�
 test("日历参数和查询失败都有原因，重复读取只记一条事件", async () => {
   await expectFailure("/api/publishes?from=坏&to=100", undefined, "publish.list", "calendar_invalid_range", /有效的开始和结束日期/);
   await expectFailure("/api/publishes?from=100&to=99", undefined, "publish.list", "calendar_invalid_range", /晚于/);
+  const rejected = await request("/api/publishes?from=50", undefined, "cli");
+  assert.match(rejected.body.error.message, /要同时给开始和结束日期/);
+  assert.equal(rejected.body.error.error_code, "calendar_invalid_range");
+  assert.match(rejected.body.error.hint, /publish list/);
   const conn = core.open();
+  const daemon = await startDaemon({ offline: true, port: 0, handlers, log: (line) => log.push(line) });
   const before = Math.floor(Date.now() / 60_000);
-  conn.exec("DROP INDEX idx_publish_effective_at");
   try {
+    conn.exec("DROP INDEX idx_publish_effective_at");
+    await assert.rejects(
+      runCli(process.execPath, [cli, "publish", "list", "--from", "2026-11-16", "--to", "2026-11-22", "--json"], { timeout: 10_000 }),
+      (err) => {
+        assert.equal(err.code, 1);
+        const result = JSON.parse(err.stdout);
+        assert.equal(result.ok, false);
+        assert.equal(result.error.code, "ERR_SQLITE_ERROR");
+        assert.equal(result.error.error_code, "calendar_read_failed");
+        assert.match(result.error.message, /暂时读不到日历里的发布记录/);
+        assert.deepEqual(traces("publish.list", "calendar_read_failed"), [{
+          operation: "publish.list", error_code: "calendar_read_failed", message: result.error.message,
+        }]);
+        return true;
+      },
+    );
     for (let i = 0; i < 4; i++) {
       await expectFailure("/api/publishes?from=50&to=100", undefined, "publish.list", "calendar_read_failed", /读不到日历里的发布记录/);
     }
     assert.ok(traces("publish.list", "calendar_read_failed").length <= Math.floor(Date.now() / 60_000) - before + 1);
   } finally {
+    await daemon.close();
     core.migrate();
+  }
+});
+
+test("其他有失败留痕的命令遇到系统错误时，CLI 也拿到专用错误码和人话", async () => {
+  const conn = core.open();
+  conn.exec("ALTER TABLE publish RENAME COLUMN external_url TO unavailable");
+  try {
+    const { status, body } = await request("/api/stats/works", undefined, "cli");
+    assert.equal(status, 400);
+    assert.equal(body.error.code, "ERR_SQLITE_ERROR");
+    assert.equal(body.error.error_code, "stats_works_failed");
+    assert.match(body.error.message, /读不到作品的统计数据/);
+    assert.equal(traces("stats.works", "stats_works_failed").at(-1).message, body.error.message);
+    assert.ok(log.some((line) => line.includes("stats.works") && line.includes("external_url")));
+  } finally {
+    conn.exec("ALTER TABLE publish RENAME COLUMN unavailable TO external_url");
   }
 });
 

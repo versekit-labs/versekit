@@ -50,8 +50,8 @@ const fail = (message, hint) => {
   throw Object.assign(new Error(message), hint ? { hint } : {});
 };
 
-function rejectWithTrace(traceCode, traceMessage, { message = traceMessage, hint } = {}) {
-  throw Object.assign(new Error(message), { traceCode, traceMessage, hint });
+function rejectWithTrace(traceCode, traceMessage, { message = traceMessage, hint, cause } = {}) {
+  throw Object.assign(new Error(message, { cause }), { traceCode, traceMessage, hint });
 }
 
 export function isLocalRelay(url) {
@@ -1434,7 +1434,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         try {
           if (statSync(cover, { throwIfNoEntry: false })?.isFile()) continue;
         } catch (err) {
-          rejectWithTrace("cover_ingest_failed", "发布机无法读取封面图片，请检查图片的读取权限。", { message: err.message });
+          rejectWithTrace("cover_ingest_failed", "发布机无法读取封面图片，请检查图片的读取权限。", { message: err.message, cause: err });
         }
         rejectWithTrace("cover_ingest_failed", "找不到封面图片，请检查图片是否还在这台电脑上。", {
           message: `找不到封面图片：${cover}（路径要在本机）`,
