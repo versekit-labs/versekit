@@ -44,14 +44,12 @@ function seed(dataDir) {
   const control = join(dataDir, "control.db");
   const stats = join(dataDir, "stats.db");
   openControlStore(control).close();
-  openSamplesStore(control, { clock: () => start, onCleanupError: assert.fail }).close();
   openStatsStore(stats, { maintenance: true }).close();
   withDb(control, (controlDb) => withDb(stats, (statsDb) => {
     insertAccount(controlDb, statsDb, deleted);
     insertAccount(controlDb, statsDb, keep);
-    controlDb.prepare("INSERT INTO sample VALUES (?, 'sample', 'test', ?, ?, ?, ?)").run(
-      deleted, start, start, start + day, JSON.stringify([{ sample }]),
-    );
+    controlDb.exec("CREATE TABLE sample (user_id TEXT REFERENCES user(id) ON DELETE CASCADE, responses_json TEXT);");
+    controlDb.prepare("INSERT INTO sample VALUES (?, ?)").run(deleted, JSON.stringify([{ sample }]));
   }));
 }
 
@@ -90,6 +88,12 @@ test("ACC-cloud-12 在线备份读取提交到 WAL 的数据，隔离未提交�
   const options = setup(t);
   const { dataDir, backupDir } = options;
   writeFileSync(join(dataDir, "machine-signing-key.pem"), "private key marker");
+  const samples = openSamplesStore(join(dataDir, "samples.db"), { clock: () => start, onCleanupError: assert.fail });
+  try {
+    samples.save(keep, { id: "separate-sample", platform: "test", capturedAt: start, responsesJson: JSON.stringify([{ sample }]) });
+  } finally {
+    samples.close();
+  }
   const control = new DatabaseSync(join(dataDir, "control.db"));
   const stats = new DatabaseSync(join(dataDir, "stats.db"));
   try {
