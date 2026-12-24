@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { callFeedback } from "../../cloud/src/feedback-client.mjs";
 import { imageMaxBytes } from "../../cloud/src/feedback-image.mjs";
 
@@ -27,15 +27,21 @@ async function readInput() {
 }
 
 function readImage(path) {
+  const windows = process.platform === "win32";
   if (typeof path !== "string" || !isAbsolute(path) || path.length > 4096 ||
-      (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(path))) throw invalid();
+      (windows && (!/^[a-z]:[\\/]/i.test(path) || path.slice(2).includes(":") || path.split(/[\\/]/).includes("..")))) throw invalid();
   const selected = path;
   path = resolve(selected);
   const name = basename(path);
   const denied = () => problem("feedback_image_rejected", `无法使用截图「${name}」。请选择可读取的本地普通图片文件。`);
-  const comparable = (value) => process.platform === "win32" ? value.toLowerCase() : value;
   const sourceStat = () => {
-    if (comparable(realpathSync.native(selected)) !== comparable(path)) throw denied();
+    if (windows) {
+      // Native realpath expands legitimate 8.3 short names. Reject links
+      // and junctions component by component instead of comparing spellings.
+      for (let parent = dirname(path); parent !== dirname(parent); parent = dirname(parent)) {
+        if (!lstatSync(parent).isDirectory()) throw denied();
+      }
+    } else if (realpathSync.native(selected) !== path) throw denied();
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile()) throw denied();
     return stat;

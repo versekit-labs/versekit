@@ -117,6 +117,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
   for (const path of files) writeFileSync(path, demoPng());
   const input = { title: "演示标题", body: "演示第一行\n演示第二行", files: files.slice(0, 2) };
   const preview = await run(["preview"], input);
+  assert.equal(preview.ok, true, JSON.stringify(preview.error));
   assert.deepEqual(preview.payload, {
     clientId: preview.draftId, policyVersion: feedbackPolicyVersion, expectedImages: 2,
     body: input.title + "\n\n" + input.body, environment: { pluginVersion: version, os: process.platform },
@@ -220,6 +221,7 @@ test("ACC-userfb-plugin-01: offline screenshot selection rejects directories, li
   truncateSync(large, 4 * 1024 ** 2 + 1);
   assert.match((await choose(large)).error.message, /超过 4 MiB/);
   const preview = await choose(screenshot);
+  assert.equal(preview.ok, true, JSON.stringify(preview.error));
   const original = screenshot + ".old";
   renameSync(screenshot, original);
   writeFileSync(screenshot, readFileSync(original));
