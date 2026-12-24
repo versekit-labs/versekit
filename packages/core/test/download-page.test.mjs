@@ -203,6 +203,7 @@ test("ACC-win-08: 下载入口按系统推荐，锚点优先，静态页面保�
   const cases = [
     ["Windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0", 0, "windows"],
     ["Mac", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15", 0, "macos"],
+    ["Mac, one touch point", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15", 1, "macos"],
     ["iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 Safari/604.1", 5, null],
     ["Android", "Mozilla/5.0 (Linux; Android 15) Chrome/131.0.0.0 Mobile Safari/537.36", 5, null],
     ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15", 5, null],

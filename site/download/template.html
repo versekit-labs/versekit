@@ -235,20 +235,9 @@
 
 </main>
 <script>
-function downloadPlatform() {
-  const { userAgent, userAgentData, maxTouchPoints } = navigator;
-  if (userAgentData?.mobile || /Android|iPhone|iPad|iPod|Mobile/i.test(userAgent)) return null;
-  const platform = userAgentData?.platform;
-  if (platform === 'Windows' || (!platform && /\bWindows NT\b/.test(userAgent))) return 'windows';
-  // iPadOS Safari can report the same Macintosh user agent as desktop Safari.
-  if (maxTouchPoints !== 0) return null;
-  if (platform === 'macOS' || (!platform && /\(Macintosh;[^)]*Mac OS X\b/.test(userAgent))) return 'macos';
-  return null;
-}
-
 const actions = document.getElementById('download-actions');
 const platforms = document.getElementById('install-platforms');
-const recommended = downloadPlatform();
+const recommended = {{BROWSER_DOWNLOAD_PLATFORM}};
 if (recommended) {
   const action = actions.querySelector(`[href="#install-${recommended}"]`);
   action.classList.add('primary');

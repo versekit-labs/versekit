@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { parseArgs } from "../../core/src/commands.mjs";
 import { matchRoute } from "../../core/src/routes.mjs";
-import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage } from "./account-page.mjs";
+import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage, downloadPlatformFor } from "./account-page.mjs";
 import { activityMessage, createActivityLog } from "./activity-log.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
@@ -114,19 +114,6 @@ function macDownloadUrl(value) {
     throw new Error("Mac 安装包地址必须是 HTTPS 或本地回环地址。");
   }
   return url.href;
-}
-
-function accountDownloadPlatform(headers) {
-  const agent = headers["user-agent"] ?? "";
-  if (headers["sec-ch-ua-mobile"] === "?1" || /Android|iPhone|iPad|iPod|Mobile/i.test(agent)) return null;
-  const platform = headers["sec-ch-ua-platform"];
-  if (platform === '"Windows"') return "windows";
-  if (platform === '"macOS"') return "macos";
-  if (platform) return null;
-  if (/\bWindows NT\b/.test(agent)) return "windows";
-  // Safari's desktop user agent alone cannot distinguish an iPad from a Mac.
-  if (/\(Macintosh;[^)]*Mac OS X\b/.test(agent) && /\b(?:Chrome|Chromium|Firefox)\//.test(agent)) return "macos";
-  return null;
 }
 
 export function createCloudServer({
@@ -492,9 +479,13 @@ export function createCloudServer({
         const grant = session && await grantFor(session.id);
         const machines = session ? store.listMachines(session.id) : [];
         res.setHeader("Vary", "User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile");
+        const downloadPlatform = downloadPlatformFor({
+          userAgent: req.headers["user-agent"],
+          platform: req.headers["sec-ch-ua-platform"]?.replace(/^"(.*)"$/, "$1"),
+          mobile: req.headers["sec-ch-ua-mobile"] === "?1",
+        });
         return html(res, 200, accountPage({
-          session, owner: isOwner(session), grant, machines, downloadUrl,
-          downloadPlatform: accountDownloadPlatform(req.headers), now: clock(),
+          session, owner: isOwner(session), grant, machines, downloadPlatform, downloadUrl, now: clock(),
         }));
       }
       if (req.method === "GET" && url.pathname === "/admin") {

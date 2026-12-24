@@ -55,29 +55,57 @@ button.danger { border-color: var(--error); background: var(--error-bg); }
 .note { padding-left: 12px; border-left: 3px solid var(--line); }
 `;
 
-const copyScript = `
-const copyButton = document.querySelector("#copy-install");
-const copyStatus = document.querySelector("#copy-status");
-copyButton.hidden = false;
-copyButton.addEventListener("click", async () => {
-  const sentence = document.querySelector("#install-sentence");
-  try {
-    await navigator.clipboard.writeText(sentence.textContent);
-    copyStatus.textContent = "已复制";
-  } catch {
-    const range = document.createRange();
-    range.selectNodeContents(sentence);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    copyStatus.textContent = "已选中这句话，请手动复制。";
+export function downloadPlatformFor({ userAgent = "", platform, mobile, maxTouchPoints }) {
+  if (mobile || /Android|iPhone|iPad|iPod|Mobile/i.test(userAgent)) return null;
+  if (platform === "Windows" || (!platform && /\bWindows NT\b/.test(userAgent))) return "windows";
+  if (platform === "macOS" || (!platform && /\(Macintosh;[^)]*Mac OS X\b/.test(userAgent))) {
+    // iPadOS Safari can send the same desktop UA as macOS Safari.
+    return maxTouchPoints > 1 ? null : "macos";
   }
-});
+  return null;
+}
+
+// The release renderer embeds this same function in the static download page.
+export const browserDownloadPlatform = `(${downloadPlatformFor.toString()})({
+  userAgent: navigator.userAgent,
+  platform: navigator.userAgentData?.platform,
+  mobile: navigator.userAgentData?.mobile,
+  maxTouchPoints: navigator.maxTouchPoints,
+})`;
+
+const accountScript = `
+const actions = document.getElementById("download-actions");
+const recommended = ${browserDownloadPlatform};
+for (const link of actions.querySelectorAll("a")) {
+  const primary = link.hash === "#install-" + recommended;
+  link.className = primary ? "primary" : "link-secondary";
+  if (primary && link !== actions.firstElementChild) actions.prepend(link);
+}
+
+const copyButton = document.querySelector("#copy-install");
+if (copyButton) {
+  const copyStatus = document.querySelector("#copy-status");
+  copyButton.hidden = false;
+  copyButton.addEventListener("click", async () => {
+    const sentence = document.querySelector("#install-sentence");
+    try {
+      await navigator.clipboard.writeText(sentence.textContent);
+      copyStatus.textContent = "已复制";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(sentence);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      copyStatus.textContent = "已选中这句话，请手动复制。";
+    }
+  });
+}
 `;
 
 const cspHash = (source) => createHash("sha256").update(source).digest("base64");
 export const accountStyleHash = cspHash(style);
-export const accountScriptHash = cspHash(copyScript);
+export const accountScriptHash = cspHash(accountScript);
 
 const gb = 1_000_000_000;
 const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
@@ -92,7 +120,7 @@ function timeLabel(timestamp, now) {
   return `<time datetime="${date.toISOString()}" title="${date.toISOString()}">${label}</time>`;
 }
 
-function render(title, content, { session, owner, admin = false, copy = false } = {}) {
+function render(title, content, { session, owner, admin = false, script = "" } = {}) {
   const current = (selected) => selected ? ' aria-current="page"' : "";
   const identity = session ? `<div class="who"><span class="avatar" aria-hidden="true">${escapeHtml([...session.email][0].toUpperCase())}</span>${escapeHtml(session.email)}
     <form method="post" action="${cloudRoute("session.revoke").path}"><button class="link-text" type="submit">退出</button></form></div>` : "";
@@ -100,12 +128,12 @@ function render(title, content, { session, owner, admin = false, copy = false } 
     <nav aria-label="Hifabu"><a class="link-text" href="/download/">下载</a>${owner ? `<a class="link-text" href="/account"${current(!admin)}>我的 Hifabu</a>
     <a class="link-text" href="/admin"${current(admin)}>管理</a>` : ""}
     ${session ? identity : '<a href="/login" class="link-text">登录</a>'}</nav></header>`;
-  return page(title, content, { header, extraStyle: style, mainClass: admin ? "wide admin" : "wide", script: copy ? copyScript : "" });
+  return page(title, content, { header, extraStyle: style, mainClass: admin ? "wide admin" : "wide", script });
 }
 
-function downloadPanel(downloadUrl, downloadPlatform) {
+function downloadPanel(downloadPlatform, downloadUrl) {
   const options = [
-    { platform: "macos", href: downloadUrl || "/download/#install-macos", label: "下载 Mac 版" },
+    { platform: "macos", href: "/download/#install-macos", label: "下载 Mac 版" },
     { platform: "windows", href: "/download/#install-windows", label: "下载 Windows 版" },
   ];
   if (downloadPlatform === "windows") options.reverse();
@@ -113,9 +141,12 @@ function downloadPanel(downloadUrl, downloadPlatform) {
     const style = platform === downloadPlatform ? "primary" : "link-secondary";
     return `<a class="${style}" href="${escapeHtml(href)}">${label}</a>`;
   }).join("");
+  const directDownload = downloadUrl
+    ? `<p><a class="link-text" href="${escapeHtml(downloadUrl)}">直接下载 Mac 安装包</a></p>` : "";
   return `<section class="panel"><h2>下载发布机</h2>
     <p class="sub">装在和你手机同一个网络的那台电脑上。平台账号只在这台电脑上登录。</p>
-    <div class="actions">${links}</div>
+    <div class="actions" id="download-actions">${links}</div>
+    ${directDownload}
     <p class="sub">打开下载页查看当前版本、校验值和安装步骤。</p></section>`;
 }
 
@@ -168,11 +199,11 @@ function relayPanel({ enabled, requestedAt, closedAt, capacityBytes, usedBytes }
   return `<section class="panel"><h2>两台电脑之间传片</h2>${content}</section>`;
 }
 
-export function accountPage({ session, owner, grant, machines, downloadUrl, downloadPlatform, now }) {
-  const download = downloadPanel(downloadUrl, downloadPlatform);
+export function accountPage({ session, owner, grant, machines, downloadPlatform, downloadUrl, now }) {
+  const download = downloadPanel(downloadPlatform, downloadUrl);
   return render("我的 Hifabu", `<h1>我的 Hifabu</h1>
     ${session ? `<div class="two">${download}${pluginPanel()}</div>
-      ${machinesPanel(machines, now)}${relayPanel(grant)}` : download}`, { session, owner, copy: Boolean(session) });
+      ${machinesPanel(machines, now)}${relayPanel(grant)}` : download}`, { session, owner, script: accountScript });
 }
 
 function adminRow({ id, email, providers, machines, enabled, requestedAt, closedAt, capacityBytes, usedBytes, lastActivityAt }, now) {
