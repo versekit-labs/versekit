@@ -288,6 +288,16 @@ test('route-10：限期内独立通道都不可用时，才让 Codex 验收 Code
   const exhausted = review();
   assert.equal(exhausted.status, 1);
   assert.match(exhausted.stderr, /Codex 额度用完/);
+
+  // Codex 未登录：期限内也不放行。
+  const loggedOut = sandbox({ codex: 'loggedout' });
+  withAgy(loggedOut);
+  cooldown(loggedOut, 'neon');
+  writeFileSync(join(loggedOut, 'state', 'codex-self-accept'), open);
+  const blocked = channel(loggedOut, ['--role', 'acceptance', '--previous-agent', 'codex']);
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, '');
+  assert.match(blocked.stderr, /实现方使用 Codex.*Codex 未登录/);
 });
 
 test('route-09(c)：在跑的验收改派也排除实际交活模型', { skip: posixOnly }, () => {
