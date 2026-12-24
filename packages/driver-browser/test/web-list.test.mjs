@@ -164,23 +164,25 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   const studio = createTikTokList(offlineDriver("https://www.tiktok.com"));
   const dashboard = createXiaohongshuList(offlineDriver("https://creator.xiaohongshu.com"));
 
-  const timeline = [];
-  const studioResult = await studio({
-    accountId, since: SINCE, pageBudget: 3, deadline: deadline(),
-    beforePage: () => timeline.push(["charge", requests.length]),
-    onPage: (posts) => timeline.push(["save", requests.length, posts.length]),
+  await withDiagnostics("studio", async () => {
+    const timeline = [];
+    const result = await studio({
+      accountId, since: SINCE, pageBudget: 3, deadline: deadline(),
+      beforePage: () => timeline.push(["charge", requests.length]),
+      onPage: (posts) => timeline.push(["save", requests.length, posts.length]),
+    });
+    assert.deepEqual(requests.splice(0), [[TIKTOK_LIST, 1], [TIKTOK_LIST, 2]]);
+    assert.deepEqual(timeline, [["charge", 0], ["save", 1, 3], ["charge", 1], ["save", 2, 2]]);
+    assert.equal(result.posts[0].pinned, true);
+    assert.deepEqual(result.posts[1], {
+      externalId: "7000000000000000002", url: "https://www.tiktok.com/@fixture/video/7000000000000000002",
+      title: "Studio 视频", publishedAt: SINCE + 100e3, durationS: 30, coverUrl: "https://example.invalid/tiktok.jpg",
+      metrics: { play: 1200, like: 0 }, source: "intercept", pinned: false,
+    });
+    assert.equal(result.oldestSeenAt, SINCE - 20e3);
+    assert.equal(result.stopReason, "since");
+    assert.equal(result.complete, true);
   });
-  assert.deepEqual(requests.splice(0), [[TIKTOK_LIST, 1], [TIKTOK_LIST, 2]]);
-  assert.deepEqual(timeline, [["charge", 0], ["save", 1, 3], ["charge", 1], ["save", 2, 2]]);
-  assert.equal(studioResult.posts[0].pinned, true);
-  assert.deepEqual(studioResult.posts[1], {
-    externalId: "7000000000000000002", url: "https://www.tiktok.com/@fixture/video/7000000000000000002",
-    title: "Studio 视频", publishedAt: SINCE + 100e3, durationS: 30, coverUrl: "https://example.invalid/tiktok.jpg",
-    metrics: { play: 1200, like: 0 }, source: "intercept", pinned: false,
-  });
-  assert.equal(studioResult.oldestSeenAt, SINCE - 20e3);
-  assert.equal(studioResult.stopReason, "since");
-  assert.equal(studioResult.complete, true);
 
   const dashboardResult = await withDiagnostics("dashboard", async () => {
     const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline() });
