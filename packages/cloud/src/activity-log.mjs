@@ -36,8 +36,11 @@ const entries = Object.freeze({
   delete_confirmation_invalid: ["account.delete.failed", "请输入此账号的完整邮箱以确认删除。"],
   account_delete_in_progress: ["account.delete.busy", "这个账号正在删除，请稍后重试。"],
   account_relay_busy: ["account.delete.failed", "这个账号正在传片，请稍后重试删除。"],
-  account_relay_unavailable: ["account.delete.failed", "传片服务未确认删除，账号已保留。请检查服务后重试。"],
-  account_deleted: ["account.deleted", "已删除 Hifabu 账号及其传片目录。"],
+  account_relay_unavailable: ["account.relay_cleanup.pending", "传片服务未确认删除，已列入旧传片服务器待清理名单。"],
+  account_deletions_unavailable: ["account.deletions.failed", "无法读取或保存账号删除记录，请检查账号服务数据目录后重试。"],
+  relay_cleanup_not_found: ["account.relay_cleanup.failed", "找不到这个账号的删除记录。"],
+  relay_cleanup_marked: ["account.relay_cleanup.marked", "已标记旧传片服务器上的账号清理完成。"],
+  account_deleted: ["account.deleted", "已删除 Hifabu 账号数据。"],
   device_role_required: ["stats.request.failed", "这台机器的接入角色无法执行该数据操作。"],
   stats_request_invalid: ["stats.request.failed", "作品数据请求格式有误。"],
   stats_record_invalid: ["stats.request.failed", "有一条作品数据包含不支持的字段或值。"],
@@ -48,7 +51,7 @@ const entries = Object.freeze({
 });
 const successfulEvents = new Set([
   "login.started", "login.succeeded", "logout.succeeded", "device.link.started", "device.link.allowed", "device.revoked",
-  "device.inbox.registered", "relay.grant.updated", "account.deleted",
+  "device.inbox.registered", "relay.grant.updated", "account.deleted", "account.relay_cleanup.marked",
 ]);
 
 const dateStamp = (timestamp) => new Date(timestamp).toISOString().slice(0, 10);

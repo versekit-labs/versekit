@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { parseArgs } from "../../core/src/commands.mjs";
 import { matchRoute } from "../../core/src/routes.mjs";
 import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage, downloadPlatformFor } from "./account-page.mjs";
+import { openAccountDeletions } from "./account-deletions.mjs";
 import { activityMessage, createActivityLog } from "./activity-log.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
@@ -153,6 +154,7 @@ export function createCloudServer({
     log.close();
     throw error;
   }
+  const deletions = openAccountDeletions(dataDir);
   const deleting = new Set();
   const isDeleting = (id) => deleting.has(id);
   const pairing = signer && createDeviceFlow({ store, signer, relayUrl, origin, clock, isDeleting });
@@ -222,13 +224,16 @@ export function createCloudServer({
 
   async function grantFor(accountId) {
     const grant = store.relayGrant(accountId);
+    if (!relayUrl) return { ...grant, enabled: false, usedBytes: null };
     const usedBytes = grant.enabled ? (await usage(accountId)).usedBytes : null;
     if (grant.enabled && usedBytes == null) log.record("relay_usage_unavailable");
     return { ...grant, usedBytes };
   }
 
   async function userOverview() {
-    const rows = await Promise.all(store.listUsers().map(async (user) => ({ user, ...(await usage(user.id)) })));
+    const users = store.listUsers();
+    if (!relayUrl) return { users: users.map((user) => ({ ...user, usedBytes: null })), freeBytes: null };
+    const rows = await Promise.all(users.map(async (user) => ({ user, ...(await usage(user.id)) })));
     if (rows.some(({ usedBytes }) => usedBytes == null)) log.record("relay_usage_unavailable");
     return {
       users: rows.map(({ user, usedBytes }) => ({ ...user, usedBytes })),
@@ -354,6 +359,14 @@ export function createCloudServer({
     },
   };
 
+  function withDeletionRecords(operation) {
+    try {
+      return operation();
+    } catch {
+      throw new DeviceFlowError("account_deletions_unavailable", 503);
+    }
+  }
+
   const accountActions = {
     "admin.samples.list"(req, res, { accountId }) {
       if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
@@ -385,23 +398,47 @@ export function createCloudServer({
     async "user.list"(req, res) {
       json(res, 200, await userOverview());
     },
+    "relay.cleanup.list"(req, res) {
+      json(res, 200, { pending: withDeletionRecords(() => deletions.pending()) });
+    },
+    "relay.cleanup.mark"(req, res, { accountId }) {
+      if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
+      if (store.findUser(accountId) || !withDeletionRecords(() => deletions.markCleaned(accountId))) {
+        return fail(res, 404, "relay_cleanup_not_found");
+      }
+      log.record("relay_cleanup_marked");
+      json(res, 200, { cleaned: true });
+    },
     async "user.delete"(req, res, { accountId, confirmEmail }, session) {
       const user = store.findUser(accountId);
-      if (!user) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
+      if (!user) {
+        if (!withDeletionRecords(() => deletions.has(accountId))) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
+        return wantsHtml(req) ? redirect(res, "/admin") : json(res, 200, { deleted: true });
+      }
       if (confirmEmail.trim().toLowerCase() !== user.email) {
         return accountFailure(req, res, 400, "delete_confirmation_invalid", session, "/admin", user);
       }
       if (isDeleting(accountId)) return accountFailure(req, res, 409, "account_delete_in_progress", session, "/admin", user);
       deleting.add(accountId);
       try {
-        try {
-          await relayControl.deleteAccount(accountId);
-        } catch (error) {
-          const busy = error.status === 409;
-          return accountFailure(req, res, busy ? 409 : 502, busy ? "account_relay_busy" : "account_relay_unavailable", session, "/admin", user);
+        let relayCleaned = false;
+        if (relayUrl) {
+          try {
+            await relayControl.deleteAccount(accountId);
+            relayCleaned = true;
+          } catch (error) {
+            if (error.status === 409) return accountFailure(req, res, 409, "account_relay_busy", session, "/admin", user);
+          }
         }
+        // Preserve the deletion record before mutating either database so a restore can replay it.
+        try {
+          deletions.record(accountId, clock(), relayCleaned);
+        } catch {
+          return accountFailure(req, res, 503, "account_deletions_unavailable", session, "/admin", user);
+        }
+        if (!relayCleaned && relayUrl) log.record("account_relay_unavailable");
         const links = pairing?.linksFor(accountId) ?? [];
-        // Stats go first: if either step fails the account remains and deletion can be run again.
+        // Stats go first: if either database write fails the account can still be deleted on retry.
         stats.deleteUser(accountId);
         store.deleteUser(accountId, links);
         pairing?.forget(links);
@@ -490,7 +527,15 @@ export function createCloudServer({
           if (!user) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
           return html(res, 200, deleteAccountPage(session, user));
         }
-        return html(res, 200, adminPage({ session, ...(await userOverview()), now: clock() }));
+        let pending;
+        try {
+          pending = deletions.pending();
+        } catch {
+          return accountFailure(req, res, 503, "account_deletions_unavailable", session, "/account");
+        }
+        return html(res, 200, adminPage({
+          session, ...(await userOverview()), relayConfigured: Boolean(relayUrl), pending, now: clock(),
+        }));
       }
       json(res, 404, { error_code: "not_found", message: "找不到这一页。" });
     } catch (error) {

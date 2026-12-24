@@ -21,7 +21,7 @@ npm run ci
 
 systemd 以 `hifabu-cloud` 用户运行 `packages/cloud`，在 `127.0.0.1:8791` 监听。脚本在现有的 `/etc/nginx/conf.d/hifabu.conf` 的 server 块内管理带标记的账号路由和 `.ps1` 下载规则。该块继续只监听 `127.0.0.1:8081`，cloudflared 继续转到这个入口，静态文件由 `/var/www/hifabu` 提供。首次采用托管的 `.ps1` 规则时，由协调器在部署前移除线上手工添加的 `location ~ \.ps1$` 规则。脚本预检既有监听和静态根目录。遇到不匹配的配置，协调器先核对这个站点实际使用的 server 块再续跑。
 
-脚本先检查 `nginx -t`，再检查 assurelane.ai 与 hifabu.com 首页均为 200、公开公钥与服务器私钥对应，以及 `/login` 的表单请求返回 303 到 `https://accounts.google.com`，其 `redirect_uri` 为已注册的回调。自检也对 `/download/install.ps1` 和 `latest.json` 指向的版本安装脚本发出 HEAD 请求，两者都须返回 200 和 `Content-Type: text/plain; charset=utf-8`。检查只读取 OAuth 跳转地址。所有者另用浏览器登录一次，并确认回到「我的 Hifabu」，再从「管理」为相同账号开通传片。
+脚本先检查 `nginx -t`，再检查 assurelane.ai 与 hifabu.com 首页均为 200、公开公钥与服务器私钥对应，以及 `/login` 的表单请求返回 303 到 `https://accounts.google.com`，其 `redirect_uri` 为已注册的回调。自检也对 `/download/install.ps1` 和 `latest.json` 指向的版本安装脚本发出 HEAD 请求，两者都须返回 200 和 `Content-Type: text/plain; charset=utf-8`。检查只读取 OAuth 跳转地址。所有者另用浏览器登录一次，并确认回到「我的 Hifabu」，如配置了中转，再从「管理」核对该账号的传片状态。
 
 **回退。** 脚本失败会尝试还原原来的 nginx 文件和服务。首次部署后需要回退时，从脚本输出的 `hifabu.conf.pre-hifabu.*` 备份还原原站点配置，跑 `nginx -t && systemctl reload nginx`，再执行 `systemctl disable --now hifabu-cloud.service`。升级后回退时，优先用原 Git 提交重新执行部署脚本，或将 `/opt/hifabu-cloud/current` 原子切回原发布目录并重启服务。回退后复核两个首页都返回 200。保留数据目录、环境文件和签名私钥。
 
@@ -31,9 +31,15 @@ seoul-vps 的 `hifabu-cloud.service`、`/opt/hifabu-cloud`、`/var/lib/hifabu-cl
 
 服务器管理命令的新名称为 `hifabu-cloud`，从仓库可运行 `node packages/cloud/src/cli.mjs --help`。已安装 workspace bin 时，`vk-cloud` 在两个小版本内仍可调用，并在 stderr 提示改名。
 
+### 删除账号和保留删除记录
+
+所有者可以从 `/admin` 输入账号的完整邮箱确认删除，也可以用 `hifabu-cloud user delete <账号 id> <完整邮箱>`。两种入口都会删除账号库里的身份、会话、设备、收件、传片开通记录和样本，以及 `stats.db` 里的同步作品数据。若中转返回正在传片，待传完后重试。中转不可用时，账号照常删除，旧中转文件由所有者照[清理步骤](deploy-relay.md#清理旧传片服务器上的账号目录)在 30 天内处理。
+
+`$HIFABU_DATA_DIR/account-deletions.json` 独立于 SQLite 数据库，权限为 600。它以 `{"version":1,"deletions":[...]}` 保存记录，每条包含随机 `accountId`、毫秒 UTC 时间戳 `deletedAt` 和布尔值 `relayCleaned`。旧中转确认删除或人工确认清理后，`relayCleaned` 为 `true`，记录继续保留。恢复旧库时保留现有的删除记录文件，勿用备份里的旧版本覆盖它。恢复流程需要用该文件中的账号 ID 对恢复的两个数据库重放删除，再开放服务。
+
 ## 2. volc1 接入中转
 
-按 [中转部署和 Hifabu 迁移](deploy-relay.md#hifabu-机器令牌与迁移) 更新中转与验签配置。核对服务器时钟同步，且 `relay.allow_legacy_tokens` 为 `true`。在所有者账号的「我的 Hifabu」核对传片用量可读，确认已登录的所有者可以在「管理」看到该账号的开通状态和用量。验证管理查询即可。
+无需中转的部署可以省略 `HIFABU_RELAY_URL` 或留空。关停前按[中转关停步骤](deploy-relay.md#关停旧中转)操作。仍使用中转时，按 [中转部署和 Hifabu 迁移](deploy-relay.md#hifabu-机器令牌与迁移) 更新中转与验签配置。核对服务器时钟同步，且 `relay.allow_legacy_tokens` 为 `true`。在所有者账号的「我的 Hifabu」核对传片用量可读，确认已登录的所有者可以在「管理」看到该账号的开通状态和用量。验证管理查询即可。
 
 **回退。** 暂停账号令牌投递后，还原更新前的中转配置备份并重启 `hifabu-relay`。需要回退中转代码时，使用上一个已知正常的提交重跑中转部署。不清理原固定令牌队列或新增的按账号目录。
 
