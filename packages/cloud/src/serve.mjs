@@ -15,6 +15,7 @@ try {
     signingKeyFile: env.HIFABU_SIGNING_KEY_FILE,
     relayUrl: env.HIFABU_RELAY_URL,
     ownerEmail: env.HIFABU_OWNER_EMAIL,
+    feedbackPolicyVersion: env.HIFABU_FEEDBACK_POLICY_VERSION,
     downloadUrl: env.HIFABU_MAC_DOWNLOAD_URL,
     google: {
       clientId: env.HIFABU_GOOGLE_CLIENT_ID,

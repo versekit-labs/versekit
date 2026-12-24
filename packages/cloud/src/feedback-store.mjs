@@ -12,6 +12,7 @@ const dayMs = 86_400_000;
 const burstWindowMs = 10 * 60_000;
 const afterCompletionMs = 90 * dayMs;
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
+const policyIdentifier = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 const imageFilename = /^[0-9a-f-]{36}\.img$/;
 const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const nextStatuses = {
@@ -117,6 +118,10 @@ export function openFeedbackStore(dataDir, {
     });
 
     const find = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND id = ?");
+    const findAny = db.prepare("SELECT * FROM feedback WHERE id = ?");
+    const listOrder = "ORDER BY (status = 'needs_info') DESC, submitted_at DESC, id DESC LIMIT ? OFFSET ?";
+    const listOwn = db.prepare(`SELECT * FROM feedback WHERE user_id = ? AND withdrawn_at IS NULL ${listOrder}`);
+    const listAll = db.prepare(`SELECT * FROM feedback WHERE withdrawn_at IS NULL ${listOrder}`);
     const byRequest = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND client_id = ?");
     const accountRecent = db.prepare("SELECT count(*) AS n, min(submitted_at) AS first FROM feedback_usage WHERE user_id = ? AND submitted_at > ?");
     const accountDaily = db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ? AND submitted_at >= ? AND submitted_at < ?");
@@ -138,12 +143,40 @@ export function openFeedbackStore(dataDir, {
       INSERT INTO feedback_event (feedback_id, at, kind, actor, from_status, to_status, revision, evidence_json, undoes_event_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const progress = db.prepare("UPDATE feedback SET status = ?, revision = ?, evidence_json = ?, expires_at = ? WHERE id = ?");
+    const progress = db.prepare(`
+      UPDATE feedback SET status = ?, revision = ?, evidence_json = ?, expires_at = ?
+      WHERE id = ? AND status = ? AND revision = ?
+    `);
     const previousProgress = db.prepare(`
       SELECT e.id, e.from_status, e.to_status FROM feedback_event e
       WHERE e.feedback_id = ? AND e.kind = 'progress'
         AND NOT EXISTS (SELECT 1 FROM feedback_event undo WHERE undo.undoes_event_id = e.id)
       ORDER BY e.id DESC LIMIT 1
+    `);
+    const history = db.prepare(`
+      SELECT id, at, kind, actor, from_status AS fromStatus, to_status AS toStatus, revision,
+        evidence_json, undoes_event_id AS undoesEventId
+      FROM feedback_event WHERE feedback_id = ? ORDER BY id
+    `);
+    const messages = db.prepare(`
+      SELECT round, sender, body, created_at AS createdAt
+      FROM feedback_message WHERE feedback_id = ? ORDER BY round, created_at, sender
+    `);
+    const hasReply = db.prepare("SELECT 1 FROM feedback_message WHERE feedback_id = ? AND sender = 'submitter' LIMIT 1");
+    const latestQuestion = db.prepare(`
+      SELECT round FROM feedback_message WHERE feedback_id = ? AND sender = 'owner' ORDER BY round DESC LIMIT 1
+    `);
+    const addMessage = db.prepare(`
+      INSERT INTO feedback_message (feedback_id, round, sender, client_id, body, policy_version, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const priorReply = db.prepare(`
+      SELECT round, body, policy_version FROM feedback_message
+      WHERE feedback_id = ? AND sender = 'submitter' AND client_id = ?
+    `);
+    const replyRevision = db.prepare(`
+      SELECT revision FROM feedback_event
+      WHERE feedback_id = ? AND kind = 'replied' AND json_extract(evidence_json, '$.round') = ?
     `);
     const image = db.prepare("SELECT * FROM feedback_image WHERE feedback_id = ? AND client_id = ?");
     const accountBytes = db.prepare(`
@@ -235,11 +268,69 @@ export function openFeedbackStore(dataDir, {
       if (isDeleting(userId)) reject("account_delete_in_progress");
     }
 
+    function liveRow(userId, id) {
+      const row = userId === null ? findAny.get(id) : find.get(userId, id);
+      return row && row.withdrawn_at === null && !isDeleting(row.user_id) ? row : null;
+    }
+
+    function summary(row) {
+      return { id: row.id, status: row.status, revision: row.revision, submittedAt: row.submitted_at, expiresAt: row.expires_at };
+    }
+
+    function details(row, admin) {
+      const showMaterials = visible(row, clock());
+      const thread = showMaterials ? messages.all(row.id) : [];
+      const activeRound = row.status === "needs_info" ? latestQuestion.get(row.id)?.round ?? null : null;
+      const evidence = JSON.parse(row.evidence_json);
+      return {
+        ...summary(row),
+        body: showMaterials ? row.body : null,
+        environment: showMaterials ? JSON.parse(row.environment_json) : null,
+        policyVersion: showMaterials ? row.policy_version : null,
+        expectedImages: showMaterials ? row.expected_images : null,
+        messages: thread,
+        activeRound: showMaterials ? activeRound : null,
+        ...(admin ? {
+          userId: row.user_id,
+          evidence,
+          supplemented: row.status === "received" && thread.some(({ sender }) => sender === "submitter"),
+          events: history.all(row.id).map(({ evidence_json, ...entry }) => ({ ...entry, evidence: JSON.parse(evidence_json) })),
+        } : {
+          declineReason: row.status === "declined" ? evidence?.reason ?? null : null,
+          releasedComponents: row.status === "released" ? evidence?.components ?? null : null,
+        }),
+      };
+    }
+
+    function transition(row, { revision, status, evidence = null, undo = false, actor = "owner", kind = "progress" }, now) {
+      const previous = undo ? previousProgress.get(row.id) : null;
+      const target = status ?? previous?.from_status;
+      const allowed = undo
+        ? previous?.from_status === target && previous?.to_status === row.status
+        : nextStatuses[row.status].includes(target);
+      if (row.revision !== revision || !allowed) reject("feedback_progress_conflict");
+
+      const done = target === "released" || target === "declined";
+      const expiresAt = done ? Math.min(row.expires_at, now + afterCompletionMs) : row.expires_at;
+      const nextRevision = revision + 1;
+      const evidenceJson = stableJson(evidence);
+      const { changes } = progress.run(target, nextRevision, undo ? null : evidenceJson, expiresAt, row.id, row.status, revision);
+      if (!changes) reject("feedback_progress_conflict");
+      event.run(row.id, now, undo ? "progress_undone" : kind, actor, row.status, target, nextRevision, evidenceJson, previous?.id ?? null);
+      return { id: row.id, status: target, revision: nextRevision, expiresAt };
+    }
+
+    function requireRow(userId, id) {
+      const row = liveRow(userId, id);
+      if (!row) reject("feedback_not_found");
+      return row;
+    }
+
     return {
       submit(userId, { clientId, body, environment = null, policyVersion, expectedImages = 0 }) {
         if (typeof userId !== "string" || !identifier.test(userId) || typeof clientId !== "string" || !identifier.test(clientId) ||
             typeof body !== "string" || [...body].length > limits.textChars ||
-            typeof policyVersion !== "string" || !identifier.test(policyVersion) ||
+            typeof policyVersion !== "string" || !policyIdentifier.test(policyVersion) ||
             !Number.isInteger(expectedImages) || expectedImages < 0 || expectedImages > limits.imageCount ||
             (!body.trim() && !expectedImages)) reject("feedback_invalid");
         const environmentJson = stableJson(environment);
@@ -288,26 +379,72 @@ export function openFeedbackStore(dataDir, {
         };
       },
 
-      updateProgress(userId, id, { revision, status, evidence = null, undo = false }) {
+      list(userId, { limit, offset }) {
+        if (userId !== null && isDeleting(userId)) return { feedback: [], nextOffset: null };
+        const candidates = userId === null ? listAll.all(limit + 1, offset) : listOwn.all(userId, limit + 1, offset);
+        const feedback = candidates.slice(0, limit).filter((row) => !isDeleting(row.user_id)).map((row) => ({
+          ...summary(row),
+          ...(userId === null && {
+            supplemented: row.status === "received" && visible(row, clock()) &&
+              Boolean(hasReply.get(row.id)),
+          }),
+        }));
+        return { feedback, nextOffset: candidates.length > limit ? offset + limit : null };
+      },
+
+      show(userId, id) {
+        const row = liveRow(userId, id);
+        return row ? details(row, userId === null) : null;
+      },
+
+      ask(id, { revision, body }, actor) {
+        if (!body.trim() || [...body].length > limits.textChars) reject("feedback_invalid");
+        return transaction(db, () => {
+          const row = requireRow(null, id);
+          const now = clock();
+          if (!visible(row, now) || row.status !== "received") reject("feedback_progress_conflict");
+          const result = transition(row, { revision, status: "needs_info", actor }, now);
+          const round = result.revision;
+          addMessage.run(id, round, "owner", String(round), body, null, now);
+          return { ...result, round };
+        });
+      },
+
+      reply(userId, id, { revision, round, clientId, body, policyVersion }) {
+        if (!identifier.test(clientId) || !policyIdentifier.test(policyVersion) ||
+            !body.trim() || [...body].length > limits.textChars) reject("feedback_invalid");
+        return transaction(db, () => {
+          checkWritable(userId);
+          const row = requireRow(userId, id);
+          const now = clock();
+          if (!visible(row, now)) reject("feedback_progress_conflict");
+          const prior = priorReply.get(id, clientId);
+          if (prior) {
+            if (prior.round !== round || prior.body !== body || prior.policy_version !== policyVersion) reject("feedback_conflict");
+            return { id, status: "received", revision: replyRevision.get(id, round).revision };
+          }
+          if (row.status !== "needs_info" || latestQuestion.get(id)?.round !== round) reject("feedback_progress_conflict");
+          const result = transition(row, { revision, status: "received", evidence: { round }, actor: "submitter", kind: "replied" }, now);
+          addMessage.run(id, round, "submitter", clientId, body, policyVersion, now);
+          return { id, status: result.status, revision: result.revision };
+        });
+      },
+
+      changeProgress(id, args, actor) {
+        return transaction(db, () => {
+          const row = requireRow(null, id);
+          return transition(row, { ...args, actor }, clock());
+        });
+      },
+
+      updateProgress(userId, id, args) {
         return transaction(db, () => {
           checkWritable(userId);
           const row = find.get(userId, id);
           if (!row || row.withdrawn_at !== null) reject("feedback_gone");
-          const previous = undo ? previousProgress.get(id) : null;
-          const allowed = undo
-            ? previous?.from_status === status && previous?.to_status === row.status
-            : nextStatuses[row.status].includes(status);
-          if (row.revision !== revision || !allowed) reject("feedback_progress_conflict");
-          const now = clock();
-          const done = status === "released" || status === "declined";
-          const expiresAt = done ? Math.min(row.expires_at, now + afterCompletionMs) : row.expires_at;
-          const evidenceJson = stableJson(evidence);
-          progress.run(status, revision + 1, evidenceJson, expiresAt, id);
-          event.run(id, now, undo ? "progress_undone" : "progress", "owner", row.status, status, revision + 1, evidenceJson, previous?.id ?? null);
-          return { id, status, revision: revision + 1, expiresAt };
+          return transition(row, args, clock());
         });
       },
-
       // The caller supplies a bounded, validated and sanitized image buffer.
       saveImage(userId, id, { clientId, mediaType, bytes }) {
         if (typeof clientId !== "string" || !identifier.test(clientId) || !mediaTypes.has(mediaType) ||
@@ -354,12 +491,13 @@ export function openFeedbackStore(dataDir, {
         });
       },
 
-      erase(userId, id, { withdraw = false } = {}) {
+      erase(userId, id, { withdraw = false, revision } = {}) {
         const found = transaction(db, () => {
           checkWritable(userId);
           const row = find.get(userId, id);
           if (!row) return false;
-          if (withdraw && row.status !== "received" && row.status !== "needs_info") reject("feedback_progress_conflict");
+          if (withdraw && ((row.status !== "received" && row.status !== "needs_info") ||
+              (revision !== undefined && row.revision !== revision))) reject("feedback_progress_conflict");
           hide(row, clock(), withdraw ? "withdrawn" : "erased");
           return true;
         });

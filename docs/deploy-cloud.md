@@ -37,6 +37,21 @@ seoul-vps 的 `hifabu-cloud.service`、`/opt/hifabu-cloud`、`/var/lib/hifabu-cl
 
 `$HIFABU_DATA_DIR/account-deletions.json` 独立于 SQLite 数据库，权限为 600。它以 `{"version":1,"deletions":[...]}` 保存记录，每条包含随机 `accountId`、毫秒 UTC 时间戳 `deletedAt` 和布尔值 `relayCleaned`。旧中转确认删除或人工确认清理后，`relayCleaned` 为 `true`，记录继续保留。账号服务确认删除后，先记录 `localCleanupPending: true` 并屏蔽此账号的反馈读写，清理完本地反馈、样本、作品和账号后才移除该字段并返回成功。清理失败时服务返回错误，在每次启动和之后的每分钟继续清理，也可以重试原删除命令。恢复时保留当前删除记录文件，恢复命令会把记录重放到账号和作品库，再开放服务。
 
+### 用户反馈
+
+`HIFABU_FEEDBACK_POLICY_VERSION` 默认为空，关闭新提交和补充。开放时先核对已上线的隐私页及其 `feedback-policy-version` 标识，再设置环境变量并重启账号服务。第一批服务只接受 `2026-12-24.1`。客户端提交或补充时也要传入已向用户展示的同一版本。留空或填写不匹配的版本会返回「反馈功能还没开放」。查询、撤回、删除和到期清理照常。反馈 API 已注册到账号服务，公开代理由 #1133 精确放行。
+
+本人命令使用 `HIFABU_DEVICE_CREDENTIAL`（制作机）或 `HIFABU_SESSION_TOKEN`（网页会话）。所有者命令使用所有者会话。用 `HIFABU_ORIGIN` 指定账号服务来源。提交、补充、提问、改进度和改回上一步从 stdin 读取 JSON。以下是提交用的演示数据：
+
+```sh
+hifabu-cloud feedback submit <<'JSON'
+{"clientId":"demo-feedback-01","body":"演示反馈","policyVersion":"2026-12-24.1","environment":{"pluginVersion":"0.4.22","os":"macOS"}}
+JSON
+```
+
+- 本人可用 `feedback list [条数] [偏移]`、`feedback show <反馈号>`、`feedback withdraw <反馈号> <修订号>` 和 `feedback erase <反馈号>`。补充时从详情取 `id`、`revision`、`activeRound`（作为 `round`），连同本次的 `clientId`、`body` 和 `policyVersion` 传给 `feedback reply`。回执丢失时可用原请求号和原参数重试。
+- 所有者可用 `feedback admin list` 和 `feedback admin show <反馈号>`。提问传入 `id`、`revision`、`body`。改进度传入 `id`、`revision`、`status`，按目标状态填写 `evidence`。`scheduled` 填 `basis`，`declined` 填 `reason`，`released` 填 `components`（键为 `plugin`、`executor` 或 `website`，每项填写版本或上线时间）和 `confirmation`。改回上一步传入 `id`、`revision`、`reason`。
+
 ### 诊断样本
 
 账号服务启动时将旧 `control.db` 中的样本复制到同一数据目录下的 `samples.db`。新库核对行数和内容并提交后才删除旧样本表。升级中断后再次启动会自动核对并继续迁移。样本库无法打开时，登录、机器刷新和直接交付照常。检查数据目录的文件权限和剩余空间，并查看服务日志中的样本错误码。
