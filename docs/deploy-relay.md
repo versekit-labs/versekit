@@ -137,6 +137,34 @@ deploy/volc1/e2e.sh
 投递会落成「没入库：一条平台稿都没生成」。这里的「离线」靠 `HIFABU_OFFLINE=1` 标记 + 没有任何账号凭证来保证；
 拉取入库只生成待确认稿，不发布、不采集。
 
+## 关停旧中转
+
+由协调器在服务器侧按顺序执行。
+
+1. 先在 seoul-vps 部署支持独立删账号的版本，在线上验证有中转和无中转时的删除行为。使用专门的验证账号。
+2. 核实没有机器还在走中转、没有还没取走的成片，同时检查账号目录和固定令牌使用的旧队列。发现任一情况先告诉所有者，处理完再继续。
+3. 停服务之前通知所有者。
+4. 在 seoul-vps 把 `/etc/hifabu-cloud/cloud.env` 的 `HIFABU_RELAY_URL` 留空或移除，重启 `hifabu-cloud.service`。刷新两端登录状态，确认机器令牌禁用中转、制作机能直接投递或排队、发布机不再显示旧中转提醒。
+5. 在 volc1 执行 `systemctl disable --now hifabu-relay`，保留数据、配置、公钥及反代配置。发布机的直接收件仍使用仓库中的中转组件。
+
+需要恢复时，在 volc1 检查原配置、数据和公钥，并按下节处理待清理记录，再执行 `systemctl enable --now hifabu-relay`。确认服务健康后，在 seoul-vps 恢复原来的 `HIFABU_RELAY_URL`、重启账号服务、刷新两端的机器令牌，核对仍开通的账号可以投递和接收。
+
+## 清理旧传片服务器上的账号目录
+
+用所有者会话设置 `HIFABU_SESSION_TOKEN`，并用 `HIFABU_ORIGIN` 指向账号服务。运行 `hifabu-cloud relay cleanup list`，从最早的记录处理，确保在账号删除后 30 天内完成。管理页有数量和最早日期，超过 20 天会警示。清理应覆盖所有还保留该账号目录的旧中转服务器。
+
+在 volc1 上，确认中转已停止，或安排停机窗口，避免旧令牌在清理时写回文件。如需重新开放旧中转，先确保删除前签出的机器令牌均已过期（最长 1 小时），再启动。核对 `/var/lib/hifabu-relay/config.json` 的 `relay.data_dir` 和 systemd 启动参数中的 `--data`，后者优先。两处均未指定时，使用 `/var/lib/hifabu-relay/.local/state/versekit/relay`。只删除当前待清理 ID 对应的一级目录（含其中的成片、临时上传和投递清单），一次处理一个：
+
+```bash
+# 在 volc1 上执行。先把变量设为已核实的绝对目录、待清理列表中的一个账号 ID。
+[[ "$relay_dir" = /* && "$relay_dir" != / && -d "$relay_dir" ]] &&
+  [[ "$account_id" =~ ^[0-9A-HJKMNP-TV-Z]{26}$ ]] &&
+  rm -rf -- "${relay_dir%/}/$account_id" &&
+  test ! -e "${relay_dir%/}/$account_id"
+```
+
+确认目录已清理后，回到有所有者会话的管理终端运行 `hifabu-cloud relay cleanup mark <账号 id>`。再次列出待清理名单核对。清理失败时保留待处理记录，账号服务继续保留删除时间供备份恢复使用。
+
 ## 日常运维
 
 ```bash

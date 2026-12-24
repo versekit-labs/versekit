@@ -290,9 +290,9 @@ test("ACC-cloud-05/06、ACC-direct-09：公开下载、直接传片、按账号�
       { ...ownerCookie, Origin: origin, Accept: "text/html" }, {
         method: "POST", body: new URLSearchParams({ confirmEmail: other.user.email }),
       });
-    assert.equal(missingRelay.status, 502);
-    assert.match(await missingRelay.text(), /账号已保留/);
-    assert.equal((await cmd("session.get", {}, cookie(other.token))).user.email, other.user.email);
+    assert.equal(missingRelay.status, 303);
+    assert.equal(missingRelay.headers.get("Location"), "/admin");
+    assert.deepEqual(await cmd("session.get", {}, cookie(other.token)), { user: null });
   });
 });
 

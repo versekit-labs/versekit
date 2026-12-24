@@ -46,11 +46,12 @@ export function createDeviceFlow({ store, signer, relayUrl, origin, clock = Date
     if (inboxHash !== undefined && !isInboxHash(inboxHash)) throw invalidInbox();
     const machine = store.refreshMachine(refreshToken);
     requireMachine(machine);
-    const { email, role, relayEnabled } = machine;
+    const { email, role } = machine;
+    const relayEnabled = Boolean(relayUrl && machine.relayEnabled);
     const inboxRegistrationRequired = role === "executor" && inboxHash !== undefined &&
       store.inboxHash(machine.deviceId) !== inboxHash;
     return {
-      email, role, relayEnabled, relayUrl, ...signer.issue(machine),
+      email, role, relayEnabled, relayUrl, ...signer.issue({ ...machine, relayEnabled }),
       ...(inboxRegistrationRequired && { inboxRegistrationRequired }),
     };
   }

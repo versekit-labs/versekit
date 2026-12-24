@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { createCloudServer } from "../../cloud/src/server.mjs";
 import { createMachineSigner } from "../../cloud/src/machine-token.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
@@ -56,7 +57,7 @@ test("ACC-deploy-cloud-01 / ACC-win-09 nginx 管理账号路由和 PowerShell �
   for (const cmd of CLOUD_COMMANDS) assert.equal(isProxied(commandPath(cmd)), !cmd.cli.loopbackOnly, cmd.name);
   for (const path of ["/", "/download/index.html", "/admin.html", "/login/other",
     "/api/anything-else", "/api/devices/test-id/unrelated", "/api/devices/inbox/unrelated", "/.well-known/another.pem",
-    "/api/samples/push/other"]) {
+    "/api/samples/push/other", "/api/admin/relay-cleanup/test-id/unrelated"]) {
     assert.ok(!isProxied(path), path);
   }
   assert.match(snippet, /location = \/api\/samples\/push \{[^}]*client_max_body_size 2m;[^}]*proxy_pass http:\/\/127\.0\.0\.1:8791;/);
@@ -74,6 +75,7 @@ test("ACC-deploy-cloud-01 systemd 与环境模板覆盖现有服务配置", () =
   const expected = [...new Set(serve.match(/HIFABU_[A-Z_]+/g))].sort();
   const template = read("cloud.env.example");
   assert.deepEqual([...template.matchAll(/^(HIFABU_[A-Z_]+)=/gm)].map(([, name]) => name).sort(), expected);
+  assert.match(template, /^HIFABU_RELAY_URL=$/m);
   assert.match(template, /^HIFABU_GOOGLE_CLIENT_ID=877087769526-u44jrpc2fie2p3meh6s6b2oto8cuqrv0\.apps\.googleusercontent\.com$/m);
   assert.match(template, /^HIFABU_GOOGLE_CLIENT_SECRET=$/m);
 });
@@ -185,4 +187,27 @@ test("ACC-deploy-cloud-03 中转合并配置后同时接受两种令牌和账号
   const response = await get(control, signer.relayControl("GET", userId));
   assert.equal(response.status, 200);
   assert.equal((await response.json()).usedBytes, 0);
+});
+
+
+test("ACC-cloud-11 发布机切到直接传片后隐藏旧中转提醒", () => {
+  const page = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
+  const script = page.slice(page.indexOf("  const directTransferOnly ="), page.indexOf("  // ── Hifabu 账号："));
+  const ui = {
+    cloud: { loggedIn: true, relayEnabled: true },
+    relay: {
+      configured: true, connection: "error", lastError: { message: "中转连不上" },
+      failures: [{ title: "旧失败投递", message: "上传失败" }],
+      waiting: [{ id: "1", title: "旧待处理投递", errorCode: "delivery_group_empty", action: {} }],
+    },
+  };
+  const rows = runInNewContext(`${script}
+() => [relayRows(), receiveNotice(), relayFailureRows(), relayWaitingRows()].join("")`, {
+    ui, esc: String, whenText: String, B: () => "", notice: (_tone, content) => content,
+  });
+  assert.match(rows(), /发布机暂时收不到新内容/);
+  assert.match(rows(), /旧失败投递/);
+  assert.match(rows(), /旧待处理投递/);
+  ui.cloud.relayEnabled = false;
+  assert.equal(rows(), "<span>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</span>");
 });
