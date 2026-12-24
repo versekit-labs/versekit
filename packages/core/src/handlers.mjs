@@ -1323,8 +1323,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const cfg = readConfig().relay ?? {};
       if (!cfg.url) rejectWithTrace("relay_not_connected", "这台发布机当前没有连接传片服务。", { message: "本来就没有连中转" });
       // 只清「怎么连」：地址和两个令牌；拉取间隔等偏好留着，下次接入不用重填。
-      updateConfig({ relay: { url: null, pull_token: null, push_token: null } });
       store.patchRelayState({ pending: 0 });
+      updateConfig({ relay: { url: null, pull_token: null, push_token: null } });
       log(`[relay] 已断开 ${cfg.url}`);
       return { disconnected: true, message: "已断开中转，已经送到的作品不受影响" };
     },

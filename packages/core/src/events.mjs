@@ -10,7 +10,8 @@
 //
 // The second kind is deliberately internal: it feeds the log and the audit trail, not the phone.
 
-import { emit } from "./index.mjs";
+import { existsSync } from "node:fs";
+import { emit, paths } from "./index.mjs";
 
 export const EVENTS = {
   "operation.failed": { severity: "warn", required: false, internal: true },
@@ -116,15 +117,50 @@ export const relayArrivalMessage = (title, count) => `新到 1 期：${title}，
 
 export const isKnownEvent = (type) => type in EVENTS;
 
+const pendingFailures = [];
+const MAX_PENDING_FAILURES = 100;
+
 /** Record only a safe reason and opaque IDs. Keep retrying readers from flooding the event table. */
-export function recordOperationFailure({ operation, error_code, message, refs = {}, repeated = false, log }) {
+export function recordOperationFailure({ operation, error_code, message, refs = {}, repeated = false, log = () => {} }) {
+  const createdAt = Date.now();
   const ids = Object.fromEntries(Object.entries(refs).filter(([, id]) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id)));
   const payload = { operation, error_code, message, ...ids };
-  const dedupeKey = repeated ? JSON.stringify([operation, error_code, message, ids, Math.floor(Date.now() / 60_000)]) : null;
+  const dedupeKey = repeated ? JSON.stringify([operation, error_code, message, ids, Math.floor(createdAt / 60_000)]) : null;
+  const event = { type: "operation.failed", severity: "warn", payload, dedupeKey };
+  const db = paths().db;
+  if (dedupeKey && pendingFailures.some((entry) => entry.db === db && entry.event.dedupeKey === dedupeKey)) return;
   try {
-    emit({ type: "operation.failed", severity: "warn", payload, dedupeKey });
+    // An unavailable database may have been moved aside for recovery.
+    if (!existsSync(db)) throw new Error("作品库文件暂时不可用");
+    emit(event);
   } catch (err) {
+    if (pendingFailures.length === MAX_PENDING_FAILURES) {
+      const { event: dropped } = pendingFailures.shift();
+      log(`[event] 失败事件待补列表已满（${MAX_PENDING_FAILURES} 条），移除最早一条（${dropped.payload.operation}，${dropped.payload.error_code}）`);
+    }
+    pendingFailures.push({ db, event, createdAt });
     log(`[event] 无法保存失败事件（${operation}，${error_code}，${err.code ?? err.name}）：${message}`);
+  }
+}
+
+/** Retry the original events for this database. If it is still unavailable, keep the entries. */
+export function flushOperationFailures() {
+  if (!pendingFailures.length) return;
+  const db = paths().db;
+  if (!existsSync(db)) return;
+  for (let i = 0; i < pendingFailures.length;) {
+    const entry = pendingFailures[i];
+    if (entry.db !== db) {
+      i++;
+      continue;
+    }
+    try {
+      // A null result means the dedupe key was already stored.
+      emit({ ...entry.event, createdAt: entry.createdAt });
+      pendingFailures.splice(i, 1);
+    } catch {
+      return;
+    }
   }
 }
 

@@ -27,7 +27,7 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { recordOperationFailure } from "./events.mjs";
+import { flushOperationFailures, recordOperationFailure } from "./events.mjs";
 import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
@@ -471,8 +471,10 @@ function audit({ command, args, origin, actor, result, reason }) {
 const FAILURE_TRACES = {
   "cut.edit": ["cut_edit_failed", "没能保存成片修改，请重新打开作品后再试。"],
   "publish.edit": ["publish_edit_failed", "没能保存平台稿修改，请重新打开作品后再试。"],
+  "publish.approve": ["publish_approve_failed", "暂时没能确认这些平台稿，请稍后重试。"],
   "publish.list": ["calendar_read_failed", "暂时读不到日历里的发布记录，请稍后重试。", true],
   "relay.disconnect": ["relay_disconnect_failed", "没能保存传片服务的断开状态，请稍后重试。"],
+  "relay.pull": ["relay_pull_failed", "发布机暂时收不了成片，请稍后重试。"],
   "account.login.cancel": ["login_cancel_failed", "发布机没能结束这次登录，请稍后再试。"],
   "stats.works": ["stats_works_failed", "暂时读不到作品的统计数据，请稍后重试。", true],
   "stats.posts": ["stats_posts_failed", "暂时读不到各平台的作品数据，请稍后重试。", true],
@@ -602,6 +604,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     if (!loopback && !pathname.startsWith("/a/")) {
       return send(res, 403, { ok: false, error: { code: "forbidden", message: "这个接口只允许本机访问" } });
     }
+    flushOperationFailures();
 
     // 手机审批页：唯一允许从局域网访问的页面（安全边界见 serve 的 host 设置）。
     if (pathname.startsWith("/a/") && (req.method === "GET" || req.method === "POST")) {
@@ -698,9 +701,9 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       audit({ command, args, origin, actor, result: "error", reason: original });
       log(`[daemon] ${command.name} 失败：${original}`);
       const trace = traceCommandFailure({ name: command.name, args, refs: hit.params, error: err, log });
-      const edit = command.name === "cut.edit" || command.name === "publish.edit";
+      const keepReason = ["cut.edit", "publish.edit", "publish.approve", "relay.pull"].includes(command.name);
       const systemError = !(err instanceof Error) || /^(?:ERR_|E[A-Z]+$)/.test(err.code ?? err.cause?.code ?? "");
-      const message = trace && (systemError || (origin === "web" && !edit)) ? trace.reason : original;
+      const message = trace && (systemError || (origin === "web" && !keepReason)) ? trace.reason : original;
       const includeTraceCode = trace && (origin === "web" || systemError || err.code == null || err.traceCode || PUBLIC_EDIT_CODES.has(err.code));
       // 带上页面要用的结构化细节（只在有值时）：最近能排的时间、哪条平台稿、超限清单。
       const detail = {};
@@ -1000,7 +1003,13 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   let stopSweeper = () => {};
   let stuckTimer = null;
   let stuckSweep = null;
-  let heartbeatTimer = null;
+  function beat() {
+    try {
+      recordHeartbeat();
+    } catch (err) {
+      log(`[daemon] 写心跳失败：${err.message}`);
+    }
+  }
   await inbox?.start();
   if (runQueue) {
     void stats?.pulse();
@@ -1032,22 +1041,17 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     stuckTimer = setInterval(sweep, 30e3);
     stuckTimer.unref?.();
 
-    // 发布机心跳：系统页「发布机」块靠它判断在线（meta.daemon_heartbeat，30 秒一次）。
-    const beat = () => {
-      try {
-        recordHeartbeat();
-      } catch (err) {
-        log(`[daemon] 写心跳失败：${err.message}`);
-      }
-    };
     beat();
-    heartbeatTimer = setInterval(() => {
-      beat();
-      void inbox?.beat();
-      void stats?.pulse();
-    }, 30e3);
-    heartbeatTimer.unref?.();
   }
+  // 复用 30 秒的守护进程心跳周期，离线模式也补写本机失败事件。
+  const heartbeatTimer = setInterval(() => {
+    flushOperationFailures();
+    if (!runQueue) return;
+    beat();
+    void inbox?.beat();
+    void stats?.pulse();
+  }, 30e3);
+  heartbeatTimer.unref?.();
 
   // 后台自动更新（#217）：启动后不久查一次，之后每 update.interval_hours 小时一次，只在空闲时更新。
   // 离线模式不联网，除非明确指了 HIFABU_UPDATE_API（开发机上对着本地假服务器验证）。
@@ -1085,9 +1089,9 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
 
   const deliverAll = async () => {
     for (const channel of channels) {
-      const binding = getBinding(channel.channel);
-      if (!binding) continue;
       try {
+        const binding = getBinding(channel.channel);
+        if (!binding) continue;
         const res = await deliverPending({ channel, binding, handlers, log });
         if (res.sent) log(`[channel] ${channel.channel} 发出 ${res.sent} 张卡片`);
       } catch (err) {
@@ -1099,24 +1103,24 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   const ensureChannels = () => {
     for (const channel of channels) {
       if (startedChannels.has(channel.channel)) continue;
-      const missing = channel.ready?.();
-      if (missing) {
-        if (channelState.get(channel.channel) !== missing) log(`[channel] ${channel.channel} 不可用：${missing}`);
-        channelState.set(channel.channel, missing);
-        continue;
-      }
-      const binding = getBinding(channel.channel);
-      if (!binding) {
-        if (channelState.get(channel.channel) !== "unbound") log(`[channel] ${channel.channel} 还没有配对：vk channel bind ${channel.channel}`);
-        channelState.set(channel.channel, "unbound");
-        continue;
-      }
-      channelState.set(channel.channel, "ready");
       try {
+        const missing = channel.ready?.();
+        if (missing) {
+          if (channelState.get(channel.channel) !== missing) log(`[channel] ${channel.channel} 不可用：${missing}`);
+          channelState.set(channel.channel, missing);
+          continue;
+        }
+        const binding = getBinding(channel.channel);
+        if (!binding) {
+          if (channelState.get(channel.channel) !== "unbound") log(`[channel] ${channel.channel} 还没有配对：vk channel bind ${channel.channel}`);
+          channelState.set(channel.channel, "unbound");
+          continue;
+        }
+        channelState.set(channel.channel, "ready");
         const stop = channel.start({
           log,
           // 新作品确认流程与旧按钮的分流都在 notify.mjs 的 handleCardEvent 里。
-          onAction: (evt) => handleCardEvent({ evt, channel, binding: getBinding(channel.channel), handlers, log }),
+          onAction: (evt) => handleCardEvent({ evt, channel, readBinding: () => getBinding(channel.channel), handlers, log }),
         });
         startedChannels.set(channel.channel, stop);
         log(`[channel] ${channel.channel} 事件监听已启动`);
@@ -1146,7 +1150,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       stopRelayPull();
       stats?.stop();
       if (stuckTimer) clearInterval(stuckTimer);
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      clearInterval(heartbeatTimer);
       if (deliveryTimer) clearInterval(deliveryTimer);
       if (channelTimer) clearInterval(channelTimer);
       if (deliveryTimer) clearInterval(deliveryTimer);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -17,8 +17,9 @@ const { createDispatcher, offlineHandlers, startDaemon } = await import("../src/
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { handleCardEvent } = await import("../src/notify.mjs");
 const { buildEditCard, callbackValues } = await import("../src/cards.mjs");
+const { recordOperationFailure } = await import("../src/events.mjs");
 const { createRelayServer, hashFile, pushDelivery } = await import("../../relay/src/index.mjs");
-const { updateConfig } = await import("../src/config.mjs");
+const { readConfig, updateConfig } = await import("../src/config.mjs");
 const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
 const runCli = promisify(execFile);
 
@@ -56,10 +57,27 @@ async function request(path, body, origin = "web") {
   return { status: response.status, body: await response.json() };
 }
 
+function failureRows(operation, error_code) {
+  return core.open().prepare("SELECT payload_json, created_at FROM event WHERE type = 'operation.failed' ORDER BY rowid").all()
+    .map(({ payload_json, created_at }) => ({ payload: JSON.parse(payload_json), created_at }))
+    .filter(({ payload }) => payload.operation === operation && (error_code == null || payload.error_code === error_code));
+}
+
 function traces(operation, error_code) {
-  return core.open().prepare("SELECT payload_json FROM event WHERE type = 'operation.failed'").all()
-    .map(({ payload_json }) => JSON.parse(payload_json))
-    .filter((event) => event.operation === operation && event.error_code === error_code);
+  return failureRows(operation, error_code).map(({ payload }) => payload);
+}
+
+function obstructDatabase() {
+  const { db } = core.paths();
+  const backup = `${db}.good`;
+  core.close();
+  renameSync(db, backup);
+  mkdirSync(db);
+  return () => {
+    core.close();
+    rmdirSync(db);
+    renameSync(backup, db);
+  };
 }
 
 async function expectFailure(path, body, operation, code, reason, status = 400) {
@@ -218,7 +236,7 @@ test("投递清单引用的封面没有收到时拒绝入库，并把原因记�
   }
 });
 
-test("/media 无封面是 404，查询故障是 500 且限频，库打不开时保留原错误并写日志", async () => {
+test("/media 无封面是 404，查询故障是 500 且限频", async () => {
   const url = `/media/${versionId}?cover=1`;
   const missing = await request(url);
   assert.equal(missing.status, 404);
@@ -236,17 +254,159 @@ test("/media 无封面是 404，查询故障是 500 且限频，库打不开时�
     db.exec("ALTER TABLE cut_version RENAME COLUMN unavailable TO asset_path");
   }
 
-  core.close();
-  const broken = join(home, "broken");
-  writeFileSync(broken, "not a directory");
-  process.env.HIFABU_HOME = broken;
+});
+
+test("/media 开库失败返回 500，恢复后一次 404 补写一条原时刻的事件", async (t) => {
+  const started = Date.UTC(2026, 10, 22, 12, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: started });
+  const url = "/media/acceptance?cover=1";
+  const restore = obstructDatabase();
+  let reason;
   try {
-    const response = await request(url);
-    assert.equal(response.status, 500);
-    assert.equal(response.body.error.error_code, "media_lookup_failed");
-    assert.match(response.body.error.message, /读不到作品库/);
+    for (let i = 0; i < 3; i++) {
+      t.mock.timers.setTime(started + i * 1000);
+      const response = await request(url);
+      assert.equal(response.status, 500);
+      assert.equal(response.body.error.error_code, "media_lookup_failed");
+      reason = response.body.error.message;
+      assert.match(reason, /读不到作品库/);
+    }
     assert.ok(log.some((line) => line.includes("无法保存失败事件") && line.includes("media_lookup_failed")));
   } finally {
-    process.env.HIFABU_HOME = home;
+    restore();
   }
+  assert.equal(failureRows("media.cover", "media_lookup_failed").filter((row) => row.created_at === started).length, 0);
+  t.mock.timers.setTime(started + 120_000);
+  assert.equal((await request(url)).status, 404);
+  assert.equal((await request(url)).status, 404);
+  const recovered = failureRows("media.cover", "media_lookup_failed").filter((row) => row.created_at >= started && row.created_at <= started + 120_000);
+  assert.deepEqual(recovered, [{
+    payload: { operation: "media.cover", error_code: "media_lookup_failed", message: reason },
+    created_at: started,
+  }]);
+});
+
+test("守护进程心跳在没有后续请求时补写，成功的普通 emit 仍用当前时间", async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  const daemon = await startDaemon({ offline: true, port: 0, handlers, log: (line) => log.push(line) });
+  try {
+    const restore = obstructDatabase();
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.port}/media/timer`);
+      assert.equal(response.status, 500);
+      await response.json();
+      t.mock.timers.tick(30_000);
+    } finally {
+      restore();
+    }
+    assert.equal(failureRows("media.asset", "media_lookup_failed").length, 0);
+    t.mock.timers.tick(30_000);
+    assert.equal(failureRows("media.asset", "media_lookup_failed").at(-1).created_at, now);
+    const id = core.emit({ type: "operation.failed", payload: { operation: "test.current_time" } });
+    assert.equal(core.open().prepare("SELECT created_at FROM event WHERE id = ?").get(id).created_at, now + 60_000);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("恢复时已有去重键视为补写成功", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 10, 22, 12, 0, 1) });
+  const data = { operation: "test.already_recorded", error_code: "sample", message: "同一个失败", repeated: true };
+  recordOperationFailure(data);
+  const restore = obstructDatabase();
+  try {
+    recordOperationFailure(data);
+  } finally {
+    restore();
+  }
+  assert.equal((await request("/api/works")).status, 200);
+  assert.equal(failureRows(data.operation).length, 1);
+  core.open().prepare("DELETE FROM event WHERE json_extract(payload_json, '$.operation') = ?").run(data.operation);
+  assert.equal((await request("/api/works")).status, 200);
+  assert.equal(failureRows(data.operation).length, 0, "重复键已从待补列表移除");
+});
+
+test("内存待补列表最多保留 100 条并记录丢弃最早一条", async () => {
+  const restore = obstructDatabase();
+  const overflowLog = [];
+  try {
+    for (let i = 0; i <= 100; i++) {
+      recordOperationFailure({
+        operation: "test.capacity", error_code: "sample", message: "测试失败",
+        refs: { cutId: `cut_${i}` }, repeated: true, log: (line) => overflowLog.push(line),
+      });
+    }
+  } finally {
+    restore();
+  }
+  assert.equal(overflowLog.filter((line) => line.includes("待补列表已满") && line.includes("移除最早一条")).length, 1);
+  assert.equal((await request("/api/works")).status, 200);
+  const rows = traces("test.capacity");
+  assert.equal(rows.length, 100);
+  assert.equal(rows[0].cutId, "cut_1");
+  assert.equal(rows.at(-1).cutId, "cut_100");
+});
+
+test("库打不开时，各命令和飞书改单入口的失败事件在库恢复后补写", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 120_000 });
+  const publishId = core.open().prepare("SELECT id FROM publish WHERE cut_id = ?").get(cutId).id;
+  const cut = { id: cutId, title: "短片" };
+  const action = callbackValues(buildEditCard({ cut, rows: [{ publishId, platform: "bilibili", title: "原来的标题" }] }))
+    .find((value) => value.cmd === "publish.edit");
+  const cover = join(home, "cover.png");
+  writeFileSync(cover, "offline cover fixture");
+  const relay = { url: "http://127.0.0.1:9", pull_token: "local-pull" };
+  updateConfig({ relay });
+  const cases = [
+    [`/api/cuts/${cutId}/edit`, { rev: 999, generic: { title: "新标题" } }, "cut.edit", "cut_edit_failed"],
+    [`/api/publishes/${publishId}/edit`, { title: "新标题" }, "publish.edit", "publish_edit_failed"],
+    ["/api/publishes/approve", { cutId, when: "now" }, "publish.approve", "publish_approve_failed"],
+    ["/api/publishes?from=50&to=100", undefined, "publish.list", "calendar_read_failed"],
+    ["/api/relay/pull", {}, "relay.pull", "relay_pull_failed"],
+    ["/api/relay/disconnect", {}, "relay.disconnect", "relay_disconnect_failed"],
+    ["/api/stats/works", undefined, "stats.works", "stats_works_failed"],
+    ["/api/stats/posts", undefined, "stats.posts", "stats_posts_failed"],
+    ["/api/stats/daily", undefined, "stats.daily", "stats_daily_failed"],
+    ["/api/collect/status", undefined, "collect.status", "collect_status_failed"],
+    ["/api/works", undefined, "work.list", "work_list_failed"],
+    ["/api/works", { title: "短片", cuts: [{ title: "短片", cover, versions: [{ language: "zh", asset }] }] }, "work.add", "work_ingest_failed"],
+    [`/api/accounts/${accountId}/login/cancel`, {}, "account.login.cancel", "login_cancel_failed"],
+  ];
+  const previous = cases.map(([, , operation, code]) => failureRows(operation, code).length);
+  const messages = [];
+  const restore = obstructDatabase();
+  try {
+    for (const [path, body, , code] of cases) {
+      const failed = await request(path, body);
+      assert.equal(failed.status, 400, path);
+      assert.equal(failed.body.error.error_code, code, path);
+      assert.match(failed.body.error.message, /[\u4e00-\u9fff]/);
+      messages.push(failed.body.error.message);
+    }
+    assert.equal(readConfig().relay.url, relay.url, "库不可用时仍可在恢复后重新断开");
+    const failCard = (auth) => handleCardEvent({
+      evt: { action_value: action, operator_id: "demo", message_id: "demo-card", form_value: { title_bilibili: "新标题" } },
+      handlers, ...auth, log: (line) => log.push(line),
+      channel: { channel: "feishu", async updateCard() { assert.fail("不可用时卡片应保留"); } },
+    });
+    for (const auth of [{ readBinding: () => store.getBinding("feishu") }, { binding: { external_user_id: "demo" } }]) {
+      const result = await failCard(auth);
+      assert.equal(result.error_code, "edit_form_storage_unavailable");
+      assert.match(result.message, /暂时读不到作品资料/);
+    }
+  } finally {
+    restore();
+    updateConfig({ relay: { url: null, pull_token: null } });
+  }
+  assert.equal((await request("/api/works")).status, 200);
+  for (const [i, [, , operation, code]] of cases.entries()) {
+    const rows = failureRows(operation, code);
+    assert.equal(rows.length, previous[i] + 1, operation);
+    assert.equal(rows.at(-1).payload.message, messages[i], operation);
+  }
+  const edits = traces("publish.edit.form", "edit_form_storage_unavailable");
+  assert.equal(edits.length, 2);
+  assert.equal(edits[0].cutId, undefined, "配对未验证时不能信任卡片里的引用");
+  assert.equal(edits[1].cutId, cutId);
 });

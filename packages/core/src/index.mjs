@@ -362,7 +362,7 @@ export const sha256 = (value) => createHash("sha256").update(value).digest("hex"
  * Every state change must leave an event (docs/ARCHITECTURE.md §4).
  * dedupeKey makes delivery idempotent — the same logical fact is never sent twice.
  */
-export function emit({ type, severity = "info", publishId = null, payload = null, dedupeKey = null }) {
+export function emit({ type, severity = "info", publishId = null, payload = null, dedupeKey = null, createdAt = Date.now() }) {
   // A typo'd event type used to land in the table and never be deliverable. The catalog is the
   // contract with the channels, so an unregistered type is a bug, not a row.
   if (!isKnownEvent(type)) throw new Error(`未登记的事件类型：${type}（见 core/src/events.mjs）`);
@@ -371,7 +371,7 @@ export function emit({ type, severity = "info", publishId = null, payload = null
   try {
     conn
       .prepare("INSERT INTO event (id, type, severity, publish_id, payload_json, dedupe_key, created_at) VALUES (?,?,?,?,?,?,?)")
-      .run(id, type, severity, publishId, payload ? JSON.stringify(payload) : null, dedupeKey, Date.now());
+      .run(id, type, severity, publishId, payload ? JSON.stringify(payload) : null, dedupeKey, createdAt);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) return null; // already emitted
     throw err;
