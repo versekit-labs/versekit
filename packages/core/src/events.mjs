@@ -10,7 +10,10 @@
 //
 // The second kind is deliberately internal: it feeds the log and the audit trail, not the phone.
 
+import { emit } from "./index.mjs";
+
 export const EVENTS = {
+  "operation.failed": { severity: "warn", required: false, internal: true },
   "account.expiring": { severity: "warn", required: true, card: "account" },
   "account.expired": { severity: "critical", required: true, card: "account" },
   "account.banned": { severity: "critical", required: true, card: "account" },
@@ -112,6 +115,18 @@ export const EVENT_TYPES = Object.keys(EVENTS);
 export const relayArrivalMessage = (title, count) => `新到 1 期：${title}，${count} 条等你确认`;
 
 export const isKnownEvent = (type) => type in EVENTS;
+
+/** Record only a safe reason and opaque IDs. Keep retrying readers from flooding the event table. */
+export function recordOperationFailure({ operation, error_code, message, refs = {}, repeated = false, log }) {
+  const ids = Object.fromEntries(Object.entries(refs).filter(([, id]) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id)));
+  const payload = { operation, error_code, message, ...ids };
+  const dedupeKey = repeated ? JSON.stringify([operation, error_code, message, ids, Math.floor(Date.now() / 60_000)]) : null;
+  try {
+    emit({ type: "operation.failed", severity: "warn", payload, dedupeKey });
+  } catch (err) {
+    log(`[event] 无法保存失败事件（${operation}，${error_code}，${err.code ?? err.name}）：${message}`);
+  }
+}
 
 /** The six (plus system.dead) that can never be turned off. */
 export const requiredEvents = () =>

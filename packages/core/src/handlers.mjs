@@ -50,6 +50,10 @@ const fail = (message, hint) => {
   throw Object.assign(new Error(message), hint ? { hint } : {});
 };
 
+function rejectWithTrace(traceCode, traceMessage, { message = traceMessage, hint } = {}) {
+  throw Object.assign(new Error(message), { traceCode, traceMessage, hint });
+}
+
 export function isLocalRelay(url) {
   const parsed = URL.parse(url ?? "");
   return Boolean(parsed && (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopback(parsed));
@@ -809,7 +813,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!local) fail("清单引用了没有上传的文件：" + (ref ?? "（空）"));
       return resolvePath(local);
     };
-    const coverOf = (o) => o?.cover ? { cover: blobPath(o.cover) } : {};
+    const coverOf = (o) => {
+      if (!o?.cover) return {};
+      try {
+        return { cover: blobPath(o.cover) };
+      } catch {
+        throw Object.assign(new Error("投递里的封面图片没有收到，请在制作机重新交一次。"), { code: "cover_ingest_failed" });
+      }
+    };
     const cuts = (Array.isArray(m.cuts) ? m.cuts : []).map((c) => ({
       ...c,
       ...coverOf(c),
@@ -828,6 +839,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const deliveryV1 = isVersionedDelivery(m);
     const plan = deliveryV1 ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
       : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+    if (deliveryV1 && m.cuts.some((cut, i) => (cut.cover && !plan.cuts[i].cover) || Object.values(plan.cuts[i].covers ?? {}).some((path) => !path))) {
+      throw Object.assign(new Error("投递里的封面图片没有收到，请在制作机重新交一次。"), { code: "cover_ingest_failed" });
+    }
     if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
     const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
     const accounts = group ? store.listAccounts({ groupId: group.id }) : [];
@@ -1002,7 +1016,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function emitDeliveryFailure(id, { errorCode, reason, nextStep }, key = id) {
-    emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${key}:failed` });
+    emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, error_code: errorCode, message: reason, nextStep }, dedupeKey: `delivery:${key}:failed` });
   }
 
   const deliveryKey = (accountId, id) => accountId ? `${accountId}.${id}` : id;
@@ -1307,7 +1321,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "relay.disconnect": () => {
       const cfg = readConfig().relay ?? {};
-      if (!cfg.url) fail("本来就没有连中转");
+      if (!cfg.url) rejectWithTrace("relay_not_connected", "这台发布机当前没有连接传片服务。", { message: "本来就没有连中转" });
       // 只清「怎么连」：地址和两个令牌；拉取间隔等偏好留着，下次接入不用重填。
       updateConfig({ relay: { url: null, pull_token: null, push_token: null } });
       store.patchRelayState({ pending: 0 });
@@ -1408,9 +1422,24 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // 封面（ACC-v3-fid-10）：路径要在本机且是文件；先过清单规则（必须是图片）再查文件在不在。
       const absCover = (o) => (typeof o?.cover === "string" && o.cover ? { cover: resolvePath(o.cover) } : {});
       plan.cuts = plan.cuts.map((c) => ({ ...c, ...absCover(c), versions: (c?.versions ?? []).map((v) => ({ ...v, ...absCover(v), asset: resolvePath(v.asset) })) }));
-      checkWorkPlan({ title: plan.title, source: plan.source, cuts: plan.cuts });
-      const noCover = [...new Set(plan.cuts.flatMap((c) => [c.cover, ...c.versions.map((v) => v.cover)]).filter(Boolean))].filter((a) => !existsSync(a) || !statSync(a).isFile());
-      if (noCover.length) fail(`找不到封面图片：${noCover.join("、")}（路径要在本机）`);
+      try {
+        checkWorkPlan(plan);
+      } catch (err) {
+        // 清单规则会在错误里标出字段，保留命令行的定位细节。
+        if (!/ 版本的封面(?:路径|要是图片)/.test(err.message)) throw err;
+        rejectWithTrace("cover_ingest_failed", "封面格式不对，请使用有效的 JPG、PNG、WebP 或 GIF 图片。", { message: err.message });
+      }
+      const covers = new Set(plan.cuts.flatMap((c) => [c.cover, ...c.versions.map((v) => v.cover)]).filter(Boolean));
+      for (const cover of covers) {
+        try {
+          if (statSync(cover, { throwIfNoEntry: false })?.isFile()) continue;
+        } catch (err) {
+          rejectWithTrace("cover_ingest_failed", "发布机无法读取封面图片，请检查图片的读取权限。", { message: err.message });
+        }
+        rejectWithTrace("cover_ingest_failed", "找不到封面图片，请检查图片是否还在这台电脑上。", {
+          message: `找不到封面图片：${cover}（路径要在本机）`,
+        });
+      }
       const { cutIds, refreshed, ...result } = store.upsertWork(plan);
       return readWorkWithCovers((options) => ({ ...result, work: store.showWork(result.id, options) }));
     },
@@ -2141,7 +2170,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     // 连同「天 × 平台」额度一起返回，额度的上限与排期用同一条 planRules。
     "publish.list": ({ state = null, platform = null, limit = 100, from = null, to = null, group = null }) => {
       if (from == null && to == null) return { rows: store.listPublishes({ state, platform, limit }) };
-      if (from == null || to == null) fail("看日历要同时给开始和结束日期", "vk publish list --from <日期> --to <日期>");
+      if (from == null || to == null) rejectWithTrace("calendar_invalid_range", "看日历要同时给开始和结束日期", { hint: "vk publish list --from <日期> --to <日期>" });
+      if (from > to) rejectWithTrace("calendar_invalid_range", "开始日期不能晚于结束日期。", { message: "from 不能晚于 to" });
       const g = group ? requireGroup(group) : store.currentGroup();
       const groupId = g?.id ?? null;
       const rows = store.listCalendarPublishes({ from, to, groupId }).filter((r) => (!state || r.state === state) && (!platform || r.platform === platform));

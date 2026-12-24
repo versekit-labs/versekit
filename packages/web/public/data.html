@@ -184,8 +184,9 @@
     view.loadedAt = Date.now();
     try {
       state.covers = new Map(((await VK.works()).works ?? []).map((w) => [w.id, w.coverVersionId]));
-    } catch {
-      state.covers = new Map();
+      view.coverError = null;
+    } catch (err) {
+      view.coverError = err.message;
     }
   }
 
@@ -223,8 +224,8 @@
     draw();
     try {
       await loadDaily();
-    } catch {
-      if (mine === reading) view.readError = { at: view.loadedAt };
+    } catch (err) {
+      if (mine === reading) view.readError = { at: view.loadedAt, message: err.code ? err.message : "没读到按天的数据。" };
     }
     if (mine !== reading) return;
     view.pending = false;
@@ -327,8 +328,9 @@
     }
     if (view.readError) {
       const missing = METRICS.some(([m]) => !daily(m));
-      out.push(`<div class="note bad" role="status" data-note="read"><span>${missing ? "没读到按天的数据。" : `没读到数据，已显示上次的结果（${clock(view.readError.at ?? Date.now())}）。`}</span><button type="button" class="link" data-retry>重试</button></div>`);
+      out.push(`<div class="note bad" role="status" data-note="read"><span>${esc(view.readError.message)}${missing ? "" : ` 已显示上次的结果（${clock(view.readError.at ?? Date.now())}）。`}</span><button type="button" class="link" data-retry>重试</button></div>`);
     }
+    if (view.coverError) out.push(`<div class="note bad" role="status"><span>${esc(view.coverError)}</span></div>`);
     return out.length ? `<div class="d-notes">${out.join("")}</div>` : "";
   }
 
@@ -781,13 +783,26 @@
 
   // 有账号正在回填时隔一会儿重读，取完那句提示自己消失。
   const backfilling = () => view.accounts.some((a) => a.backfill?.state === "running");
-  const snapshotOf = () => JSON.stringify([view.rows, view.posts, view.accounts, view.migrationWarning]);
+  const snapshotOf = () => JSON.stringify([view.rows, view.posts, view.accounts, view.migrationWarning, view.coverError]);
+  function retryData(read) {
+    let error;
+    return window.VKShell.retryRead(async () => {
+      try { return await read(); }
+      catch (err) { error = err; throw err; }
+    }, (waitingLong) => {
+      if (!error?.code) return window.VKShell.showReconnect(main, "数据", waitingLong);
+      main.innerHTML = `<div class="hd"><h1>数据</h1></div><div class="panel empty" role="status">读不到数据：${esc(error.message)}</div>`;
+    });
+  }
   function follow() {
     if (!backfilling()) return;
     setTimeout(async () => {
       const before = snapshotOf();
       let lost = false;
-      await window.VKShell.retryRead(load, (waitingLong) => { lost = true; window.VKShell.showReconnect(main, "数据", waitingLong); });
+      await retryData(async () => {
+        try { await load(); }
+        catch (err) { lost = true; throw err; }
+      });
       if (lost || snapshotOf() !== before) { view.daily.clear(); await refreshDaily(); }
       follow();
     }, 15000);
@@ -821,10 +836,10 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && view.post) closePost(); });
   window.addEventListener("hashchange", syncHash);
   view.post = hashOf();
-  await window.VKShell.retryRead(async () => {
+  await retryData(async () => {
     await VK.ready();
     await load();
-  }, (waitingLong) => window.VKShell.showReconnect(main, "数据", waitingLong));
+  });
   await refreshDaily();
   if (view.post) { view.anim = true; view.focusDrawer = true; draw(); const e = entries(Date.now()).find((x) => x.id === view.post); if (!e || e.post) loadDetail(view.post); }
   follow();

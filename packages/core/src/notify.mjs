@@ -6,7 +6,7 @@
 //   · 动作幂等：同一张卡点两次只会执行一次（command_audit.idempotency_key 唯一）
 
 import { open, newId, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
-import { EVENTS, relayArrivalMessage } from "./events.mjs";
+import { EVENTS, recordOperationFailure, relayArrivalMessage } from "./events.mjs";
 import { findCommand, findCardView, parseArgs } from "./commands.mjs";
 import {
   accountReauthGuide,
@@ -885,17 +885,20 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   async function submitForm() {
     const cutId = args.cutId;
     // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
-    const { rows, batch } = loadCut(cutId);
+    const { first, rows, batch } = loadCut(cutId);
     if (!batch.length) return gone(cutId);
     const form = evt.form_value ?? {};
     const when = whenOf(args);
+    async function rejectForm(error_code, message, text = message) {
+      recordOperationFailure({ operation: "publish.edit.form", error_code, message, refs: { cutId, workId: first?.work_id }, log });
+      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text } }), log);
+      return { ok: false, error_code, message: text === message ? message : text.replaceAll("\n", "；") };
+    }
     const rendered = Array.isArray(args.publishIds)
       ? args.publishIds.map((id) => rows.find((r) => r.publish_id === id)).filter(Boolean)
       : batch;
     if (Array.isArray(args.publishIds) && rendered.length !== args.publishIds.length) {
-      const message = "平台稿已经变了，请在刷新后的表单里重新修改。";
-      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: message } }), log);
-      return { ok: false, message };
+      return rejectForm("edit_form_stale", "平台稿已经变了，请在刷新后的表单里重新修改。");
     }
     const names = new Map(editFieldNames(rendered.map((r) => ({ publishId: r.publish_id, platform: r.platform }))).map((field) => [field.publishId, field]));
     const edits = [];
@@ -928,8 +931,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       if (Object.keys(change).length > 2) edits.push(change);
     }
     if (problems.length) {
-      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: problems.join("\n") } }), log);
-      return { ok: false, message: problems.join("；") };
+      return rejectForm("edit_form_invalid", "改单表单上的标题或时间格式有误，请按提示修改。", problems.join("\n"));
     }
     const failures = [];
     for (const { label, ...value } of edits) {
@@ -943,8 +945,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       if (!res.ok) failures.push(`${label}：${cardGuidance(res.message, WORK_PAGE_GUIDE)}`);
     }
     if (failures.length) {
-      await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: failures.join("\n") } }), log);
-      return { ok: false, message: failures.join("；") };
+      return rejectForm("edit_form_save_failed", "有平台稿没保存成功，请按卡片里的说明修改后重试。", failures.join("\n"));
     }
     recordNav({ cmd: "publish.edit", parsed, args, operator: evt.operator_id, now, text: `edited ${edits.length}` });
     const card = renderConfirm(cutId, { handlers, now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });
