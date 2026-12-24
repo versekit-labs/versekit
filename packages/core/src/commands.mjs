@@ -1501,6 +1501,22 @@ export const CLOUD_COMMANDS = [
     cli: { usage: "vk-cloud user delete <账号 id> <确认删除的完整邮箱>" },
   },
   {
+    name: "relay.cleanup.list",
+    summary: "列出旧传片服务器上待清理的账号",
+    permission: "owner",
+    args: {},
+    http: { method: "GET", path: "/api/admin/relay-cleanup" },
+    cli: { usage: "vk-cloud relay cleanup list" },
+  },
+  {
+    name: "relay.cleanup.mark",
+    summary: "标记旧传片服务器上的一个账号已清理",
+    permission: "owner",
+    args: { accountId: "string" },
+    http: { method: "POST", path: "/api/admin/relay-cleanup/:accountId" },
+    cli: { usage: "vk-cloud relay cleanup mark <账号 id>" },
+  },
+  {
     name: "stats.push",
     summary: "发布机上传账号作品数据",
     permission: "machine",

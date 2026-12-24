@@ -200,36 +200,47 @@ export function accountPage({ session, owner, grant, machines, downloadPlatform,
       ${machinesPanel(machines, now)}${relayPanel(grant)}` : download}`, { session, owner, script: accountScript });
 }
 
-function adminRow({ id, email, providers, machines, enabled, closedAt, capacityBytes, usedBytes, lastActivityAt }, now) {
+function adminRow({ id, email, providers, machines, enabled, closedAt, capacityBytes, usedBytes, lastActivityAt }, now, relayConfigured) {
   const grantPath = cloudRoute("relay.grant.set", { accountId: id }).path;
   const clearName = escapeHtml(email);
   return `<tr><td>${clearName}</td>
     <td>${providers.map((provider) => provider === "google" ? "Google" : provider === "email" ? "邮箱" : escapeHtml(provider)).join("、")}</td>
     <td>${machines}</td>
-    <td><div class="actions"><span class="pill ${enabled ? "good" : ""}">${enabled ? "已开通" : closedAt == null ? "没开" : "已关闭"}</span>
+    ${relayConfigured ? `<td><div class="actions"><span class="pill ${enabled ? "good" : ""}">${enabled ? "已开通" : closedAt == null ? "没开" : "已关闭"}</span>
       <form method="post" action="${grantPath}"><button class="link-text" type="submit" name="state" value="${enabled ? "off" : "on"}">${enabled ? "关闭" : "开通"}</button></form>
     </div></td>
     <td>${usedBytes == null ? "暂不可用" : usageText(usedBytes, capacityBytes)}</td>
     <td><div class="actions"><form method="post" action="${grantPath}">
       <input type="number" name="capacityGb" min="0" step="any" required value="${capacityBytes / gb}" aria-label="${clearName} 的传片容量（GB）">
-      <span class="sub">GB</span><button class="link-text" type="submit">保存</button></form></div></td>
+      <span class="sub">GB</span><button class="link-text" type="submit">保存</button></form></div></td>` : ""}
     <td>${timeLabel(lastActivityAt, now)}</td><td><a class="link-text danger" href="/admin?delete=${encodeURIComponent(id)}">删除账号</a></td></tr>`;
 }
 
-export function adminPage({ session, users, freeBytes, now }) {
+export function adminPage({ session, users, freeBytes, relayConfigured, pending, now }) {
   const enabled = users.filter((user) => user.enabled).length;
-  return render("管理", `<h1>管理</h1><p class="sub">这里是所有用户的 Hifabu 账号，只有你能看到。</p><div class="top"><h2>用户</h2><p class="sub">已开通 ${enabled} 人${freeBytes == null ? "" : ` · 服务器还剩 ${number.format(freeBytes / gb)} GB`}</p></div>
+  const available = freeBytes == null ? "" : ` · 服务器还剩 ${number.format(freeBytes / gb)} GB`;
+  const oldest = pending[0]?.deletedAt;
+  const oldestDate = oldest == null ? null : new Date(oldest).toISOString().slice(0, 10);
+  const overdue = oldest != null && now - oldest > 20 * 86_400_000;
+  return render("管理", `<h1>管理</h1><p class="sub">这里是所有用户的 Hifabu 账号，只有你能看到。</p>
+    <section class="panel" aria-labelledby="relay-cleanup-heading">
+      <h2 id="relay-cleanup-heading">旧传片服务器待清理</h2>
+      <div class="actions"><span class="pill${overdue ? " warn" : ""}">${pending.length} 条待清理</span>
+      ${oldestDate ? `<span class="sub">最早一条 <time datetime="${oldestDate}">${oldestDate}</time>${overdue ? "，已超过 20 天" : ""}</span>` : ""}</div>
+    </section>
+    <div class="top"><h2>用户</h2>${relayConfigured ? `<p class="sub">已开通 ${enabled} 人${available}</p>` : ""}</div>
     <div class="table-wrap" tabindex="0" role="region" aria-label="Hifabu 账号列表"><table>
-    <thead><tr><th scope="col">Hifabu 账号</th><th scope="col">登录方式</th><th scope="col">机器</th><th scope="col">传片</th><th scope="col">已用</th><th scope="col">容量</th><th scope="col">最近活动</th><th scope="col">账号操作</th></tr></thead>
-    <tbody>${users.map((user) => adminRow(user, now)).join("")}</tbody></table></div>
-    <p class="sub note">关闭后，成片仍可直接送到发布机。</p>`, { session, owner: true, admin: true });
+    <thead><tr><th scope="col">Hifabu 账号</th><th scope="col">登录方式</th><th scope="col">机器</th>${relayConfigured ?
+      '<th scope="col">传片</th><th scope="col">已用</th><th scope="col">容量</th>' : ""}<th scope="col">最近活动</th><th scope="col">账号操作</th></tr></thead>
+    <tbody>${users.map((user) => adminRow(user, now, relayConfigured)).join("")}</tbody></table></div>
+    ${relayConfigured ? '<p class="sub note">关闭后，成片仍可直接送到发布机。</p>' : ""}`, { session, owner: true, admin: true });
 }
 
 export function deleteAccountPage(session, user, message) {
   const email = escapeHtml(user.email);
   return render("删除账号", `<h1>删除账号</h1><form class="confirm" method="post" action="${cloudRoute("user.delete", { accountId: user.id }).path}">
     ${message ? `<p class="message" role="alert">${escapeHtml(message)}</p>` : ""}
-    <p>将永久删除 <strong>${email}</strong> 的 Hifabu 账号、会话、接入的机器、传片开通记录和服务器上的成片。这个操作无法撤销。</p>
+    <p>将永久删除 <strong>${email}</strong> 的 Hifabu 账号、登录与机器记录、收件信息、样本和同步的作品数据。旧传片服务器上剩余的成片会在账号删除后 30 天内清理。这个操作无法撤销。</p>
     <label for="confirm-email">输入 ${email} 以确认删除</label>
     <input id="confirm-email" name="confirmEmail" type="email" required autocomplete="off">
     <div class="actions"><button class="danger" type="submit">确认删除</button><a class="link-secondary" href="/admin">取消</a></div></form>`, { session, owner: true, admin: true });
