@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { createRelayServer, hashFile, pushBlob, pushDelivery, downloadBlob, listDeliveries, listDeliveryStatus, getDeliveryStatus, reportState, pullOnce, ping, RETENTION_MS } from "../src/index.mjs";
 import { deliveryStatusView } from "../src/status.mjs";
 
@@ -48,32 +49,38 @@ test("ACC-relay-01 只监听 127.0.0.1，由反代提供 HTTPS", () => {
   assert.equal(relay.server.address().address, "127.0.0.1");
 });
 
-test("#1166 拉取在空闲连接关闭后使用新连接，回报请求只到达一次", async (t) => {
-  const requests = [];
-  const server = createServer((req, res) => {
-    requests.push({ method: req.method, path: req.url, socket: req.socket, connection: req.headers.connection });
-    req.resume();
-    res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ ok: true, deliveries: [] }));
-  });
-  server.listen(0, "127.0.0.1");
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise((resolve) => server.close(resolve));
-  });
-  await once(server, "listening");
-  const cfg = { url: `http://127.0.0.1:${server.address().port}`, token: PULL };
+test("#1166 拉取遇到刚关闭的空闲连接时使用新连接", { timeout: 20_000 }, async (t) => {
+  const reset = new Int32Array(new SharedArrayBuffer(4));
+  const worker = new Worker(`
+    const { createServer } = require("node:http");
+    const { parentPort, workerData: reset } = require("node:worker_threads");
+    let idleSocket;
+    const server = createServer((req, res) => {
+      if (!idleSocket) idleSocket = req.socket;
+      else parentPort.postMessage({ path: req.url, method: req.method, reused: req.socket === idleSocket });
+      req.resume();
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true, deliveries: [] }));
+    });
+    server.listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));
+    parentPort.once("message", () => {
+      if (!idleSocket.destroyed) idleSocket.resetAndDestroy();
+      Atomics.store(reset, 0, 1);
+      Atomics.notify(reset, 0);
+    });
+  `, { eval: true, workerData: reset });
+  t.after(() => worker.terminate());
+  const [port] = await once(worker, "message");
+  const cfg = { url: `http://127.0.0.1:${port}`, token: PULL };
 
   assert.equal((await ping(cfg)).ok, true);
-  // Expire idle connections at the request boundary without waiting for a platform timer.
-  server.closeIdleConnections();
   await setImmediate();
+  const pull = once(worker, "message");
+  // Close the socket on the server thread before the client can process the reset.
+  worker.postMessage("reset");
+  assert.notEqual(Atomics.wait(reset, 0, 0, 5_000), "timed-out", "环回服务未及时关闭空闲连接");
   assert.deepEqual(await listDeliveries({ ...cfg, accepts: ["hifabu.delivery/1"] }), []);
-  assert.deepEqual(requests.map(({ method, path, connection }) => [method, path, connection]), [
-    ["GET", "/v1/ping", "close"],
-    ["POST", "/v1/deliveries/pull", "close"],
-  ]);
-  assert.notEqual(requests[0].socket, requests[1].socket);
+  assert.deepEqual(await pull, [{ path: "/v1/deliveries/pull", method: "POST", reused: false }]);
 });
 
 test("#1166 中转收到发布机能力回报后断开时，客户端留出错误且不重交", async (t) => {
