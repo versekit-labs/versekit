@@ -850,7 +850,6 @@
     return u?.notes ? { version: versionOf(u), text: u.notes } : null;
   };
   const updateBusy = () => Boolean(ui.upd || ui.update?.waiting || ui.update?.inProgress);
-  const waitingForPublisherUpdate = () => ui.relay?.waitingForPublisherUpdateCount ?? 0;
 
   const notice = (tone, html, acts = "", extra = "") =>
     `<div class="note pub-note${tone ? ` ${tone}` : ""}"><div class="grow">${html}</div>${acts ? `<span class="acts">${acts}</span>` : ""}${extra}</div>`;
@@ -996,6 +995,7 @@
   const directTransferOnly = (cloud = ui.cloud) => Boolean(cloud?.loggedIn && cloud.relayEnabled === false);
   const relayFailures = () => directTransferOnly() ? [] : ui.relay?.failures ?? [];
   const relayWaiting = () => directTransferOnly() ? [] : ui.relay?.waiting ?? [];
+  const waitingForPublisherUpdate = () => directTransferOnly() ? 0 : ui.relay?.waitingForPublisherUpdateCount ?? 0;
   const receiveBroken = () => Boolean(!directTransferOnly() && ((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error")));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
 

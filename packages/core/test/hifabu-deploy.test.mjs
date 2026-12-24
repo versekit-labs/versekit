@@ -197,17 +197,23 @@ test("ACC-cloud-11 发布机切到直接传片后隐藏旧中转提醒", () => {
     cloud: { loggedIn: true, relayEnabled: true },
     relay: {
       configured: true, connection: "error", lastError: { message: "中转连不上" },
+      waitingForPublisherUpdateCount: 1,
       failures: [{ title: "旧失败投递", message: "上传失败" }],
       waiting: [{ id: "1", title: "旧待处理投递", errorCode: "delivery_group_empty", action: {} }],
     },
   };
-  const rows = runInNewContext(`${script}
-() => [relayRows(), receiveNotice(), relayFailureRows(), relayWaitingRows()].join("")`, {
+  const view = runInNewContext(`${script}
+({
+    rows: () => [relayRows(), receiveNotice(), relayFailureRows(), relayWaitingRows()].join(""),
+    waitingForPublisherUpdate,
+  })`, {
     ui, esc: String, whenText: String, B: () => "", notice: (_tone, content) => content,
   });
-  assert.match(rows(), /发布机暂时收不到新内容/);
-  assert.match(rows(), /旧失败投递/);
-  assert.match(rows(), /旧待处理投递/);
+  assert.match(view.rows(), /发布机暂时收不到新内容/);
+  assert.match(view.rows(), /旧失败投递/);
+  assert.match(view.rows(), /旧待处理投递/);
+  assert.equal(view.waitingForPublisherUpdate(), 1);
   ui.cloud.relayEnabled = false;
-  assert.equal(rows(), "<span>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</span>");
+  assert.equal(view.waitingForPublisherUpdate(), 0);
+  assert.equal(view.rows(), "<span>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</span>");
 });
