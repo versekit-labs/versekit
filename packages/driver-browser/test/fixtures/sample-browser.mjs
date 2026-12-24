@@ -90,4 +90,3 @@ export function mockBrowser(pages, { openError } = {}) {
     },
   };
 }
-
