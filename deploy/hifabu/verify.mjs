@@ -49,6 +49,34 @@ export async function verifyDeployment(expectedPem, request = fetch) {
       location.searchParams.get("redirect_uri") !== callback) {
     throw new Error("Google 登录跳转的来源或回调地址不符。");
   }
+
+  const checkError = async (path, status, errorCode, options) => {
+    const response = await check(hifabu + path, status, options);
+    const data = await response.json().catch(() => null);
+    if (data?.error_code !== errorCode) {
+      throw new Error(`${path} 未返回账号服务的 ${errorCode}。`);
+    }
+  };
+  const post = { method: "POST", headers: { Origin: hifabu, "Content-Type": "application/json" }, body: "{}" };
+  await checkError("/api/devices/link/demo/decision", 401, "session_required", post);
+  for (const action of ["push", "query"]) await checkError("/api/stats/" + action, 401, "device_inactive", post);
+  const feedback = await check(hifabu + "/account/feedback", 303);
+  if (new URL(feedback.headers.get("Location") ?? "", hifabu).href !== hifabu + "/login") {
+    throw new Error("我的反馈页面未跳转到登录页。");
+  }
+  await check(hifabu + "/admin/feedback", 403);
+  await checkError("/api/feedback", 401, "feedback_login_required");
+  await checkError("/api/feedback", 401, "feedback_login_required", post);
+  await checkError("/api/feedback/demo/images", 401, "feedback_login_required", {
+    method: "POST", headers: { Origin: hifabu, "Content-Type": "image/png" }, body: new Uint8Array(),
+  });
+  await checkError("/api/admin/feedback", 403, "forbidden");
+  for (const path of ["/api/admin/samples/demo", "/api/admin/samples/demo/example"]) {
+    const response = await check(hifabu + path, 404);
+    if ((await response.text()).includes('"samples_not_found"')) {
+      throw new Error(`${path} 已被代理到账号服务。样本管理仅限本机。`);
+    }
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -56,7 +84,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const key = createPrivateKey(readFileSync(process.argv[2]));
     const expected = createPublicKey(key).export({ type: "spki", format: "pem" });
     await verifyDeployment(expected);
-    console.log("自检通过：两个首页、PowerShell 安装脚本响应头、公钥、Google 登录跳转与回调地址。");
+    console.log("自检通过：首页、下载、公钥、登录、配对、统计、反馈鉴权及样本管理隔离。");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

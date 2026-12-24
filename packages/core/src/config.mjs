@@ -4,22 +4,22 @@
 // 由钥匙串保管。这里只记 profile 名与 app_id，够用来做诊断和展示。
 
 import { readEnv } from "./env.mjs";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { atomicWriteSync, isWindowsFileBusy, readStateFileSync } from "./atomic-file.mjs";
 import { paths } from "./index.mjs";
 
 export function readConfig() {
   const p = paths();
-  if (!existsSync(p.configFile)) return {};
   try {
-    return JSON.parse(readFileSync(p.configFile, "utf8"));
-  } catch {
+    return JSON.parse(readStateFileSync(p.configFile));
+  } catch (err) {
+    if (isWindowsFileBusy(err)) throw err;
     return {};
   }
 }
 
 export function writeConfig(config) {
   const p = paths();
-  writeFileSync(p.configFile, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+  atomicWriteSync(p.configFile, JSON.stringify(config, null, 2) + "\n");
   return config;
 }
 

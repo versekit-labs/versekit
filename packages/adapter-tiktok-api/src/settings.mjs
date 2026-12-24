@@ -1,3 +1,4 @@
+import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readStateFileSync } from "../../core/src/atomic-file.mjs";
 // 配置与本地凭证。client_key / client_secret 只从环境变量或本地配置读，**不进仓库**；
 // token 只落发布机本地凭证目录，账号表只存 credential_ref（BLUEPRINT D6）。
 //
@@ -6,7 +7,7 @@
 //   TIKTOK_API_BASE（默认 https://open.tiktokapis.com）、TIKTOK_AUTH_BASE（默认 https://www.tiktok.com）
 //     —— 开发机测试时指向本地 mock，不连真实服务。
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
 import { readConfig, updateConfig } from "../../core/src/config.mjs";
@@ -75,23 +76,39 @@ export function credentialPath(ref) {
 
 export const credentialRefFor = (accountId) => `tiktok-api/${String(accountId).replace(/[^A-Za-z0-9_-]/g, "_")}.json`;
 
+function tokenReadError(err) {
+  if (isWindowsFileBusy(err)) throw err;
+  return null;
+}
+
 export function readTokens(ref) {
   const file = credentialPath(ref);
-  if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    return null;
+    return JSON.parse(readStateFileSync(file));
+  } catch (err) {
+    return tokenReadError(err);
+  }
+}
+
+export async function readTokensAsync(ref) {
+  const file = credentialPath(ref);
+  try {
+    return JSON.parse(await readStateFile(file));
+  } catch (err) {
+    return tokenReadError(err);
   }
 }
 
 export function writeTokens(ref, data) {
   const file = credentialPath(ref);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, file);
+  atomicWriteSync(file, JSON.stringify(data, null, 2) + "\n", { chmodMode: 0o600 });
+}
+
+export async function writeTokensAsync(ref, data) {
+  const file = credentialPath(ref);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  await atomicWrite(file, JSON.stringify(data, null, 2) + "\n", { chmodMode: 0o600 });
 }
 
 /** 退出登录 / 换号：删掉这个账号的授权令牌文件；引用不合法或文件本来就没有都算清干净。返回是否真删了文件。 */

@@ -47,11 +47,12 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 ### 源码与校验
 
-此版本对应源码标签 [hifabu--v0.3.30](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.30)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.31](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.31)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild
 shasum -a 256 ./rebuild/lib/hifabu.mjs ./plugins/hifabu/lib/hifabu.mjs
+shasum -a 256 ./rebuild/lib/user-feedback.mjs ./plugins/hifabu/lib/user-feedback.mjs
 ```
 
-两行 SHA-256 应一致。ESM 文件头还记录了构建所用源码提交和正文 SHA-256。发布包的 SHA-256 随 Hifabu 市场清单提供。版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+每条校验命令打印的两个 SHA-256 应一致。ESM 文件头还记录了构建所用源码提交和正文 SHA-256。发布包的 SHA-256 随 Hifabu 市场清单提供。版本记录见 [CHANGELOG.md](CHANGELOG.md)。

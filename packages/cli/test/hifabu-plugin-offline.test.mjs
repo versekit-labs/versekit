@@ -39,10 +39,10 @@ const skill = tool("Skill", { skill: "hifabu:handoff" });
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const observed = (trace, regex) => trace.tools.some(({ input }) => regex.test(input.command ?? ""));
 
-function feedbackRunner(fixture, directory, origin, token) {
+function feedbackRunner(fixture, directory, origin, token, entry = makerEntry) {
   const env = { ...process.env, HIFABU_DEVICE_TOKEN: token ?? "", HIFABU_ORIGIN: origin };
   return async (args, input) => {
-    const child = fixture.spawn(process.execPath, [makerEntry, "--data", join(directory, "maker"),
+    const child = fixture.spawn(process.execPath, [entry, "--data", join(directory, "maker"),
       "--offline", "user-feedback", ...args, "--json"], { env });
     const output = text(child.stdout);
     const errors = text(child.stderr);
@@ -58,6 +58,17 @@ function feedbackRunner(fixture, directory, origin, token) {
 test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, privacy and real loopback progress", { timeout: 30_000 }, async (t) => {
   const fixture = offlineCase(t);
   const directory = fixture.temp();
+  let entry = makerEntry;
+  if (process.platform !== "win32") {
+    const output = join(directory, "release");
+    const installed = join(directory, "installed");
+    await fixture.exec(process.execPath, [join(root, "deploy/hifabu/publish-plugin.mjs"), "--dry-run", "--output-dir", output], {
+      env: { ...process.env, HOME: directory, GIT_ALLOW_PROTOCOL: "" },
+    });
+    await fixture.exec("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", installed]);
+    entry = join(installed, "lib", "hifabu.mjs");
+    assert.ok(existsSync(join(installed, "lib", "user-feedback.mjs")));
+  }
   const dataDir = join(directory, "cloud");
   const requests = [];
   const submissions = [];
@@ -108,8 +119,8 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
   const alice = store.signIn({ provider: "google", subject: "maker", email: "maker@example.test" });
   const token = randomBytes(32).toString("base64url");
   store.addMachine(alice.user.id, { name: "演示工作台", role: "maker", refreshTokenHash: tokenHash(token) });
-  const run = feedbackRunner(fixture, directory, origin, token);
-  const anonymous = feedbackRunner(fixture, directory, origin);
+  const run = feedbackRunner(fixture, directory, origin, token, entry);
+  const anonymous = feedbackRunner(fixture, directory, origin, undefined, entry);
   const admin = (operation, args) => callFeedback(origin, "feedback.admin." + operation, args, {
     Cookie: `${sessionCookieName}=${owner.token}`,
   });

@@ -46,43 +46,34 @@ test("ACC-deploy-cloud-01 / ACC-win-09 nginx 管理账号路由和 PowerShell �
   assert.throws(() => renderNginx(staticSite + staticSite, snippet), /server/);
   assert.throws(() => renderNginx(rendered.replace("# <<< Hifabu", "# missing"), snippet), /标记/);
 
-  const route = new RegExp(/^\s*location ~ (\^.+\$) \{/m.exec(snippet)[1]);
-  const exact = [...snippet.matchAll(/^\s*location = (\/\S+) \{/gm)].map(([, path]) => path);
-  const isProxied = (path) => route.test(path) || exact.includes(path);
+  const routes = [...rendered.matchAll(/^\s*location ~ (\^.+\$) \{/gm)].map(([, pattern]) => new RegExp(pattern));
+  const exact = [...rendered.matchAll(/^\s*location = (\/\S+) \{/gm)].map(([, path]) => path);
+  const isProxied = (path) => routes.some((route) => route.test(path)) || exact.includes(path);
   const commandPath = (cmd) => cmd.http.path.replace(/:\w+/g, "test-id");
   for (const path of ["/login", "/login/google/callback", "/account", "/admin", "/link",
-    "/.well-known/hifabu-machine-key.pem"]) {
+    "/.well-known/hifabu-machine-key.pem", "/account/feedback", "/admin/feedback"]) {
     assert.ok(isProxied(path), path);
   }
-  // Remove this list once #1133 explicitly proxies the feedback commands.
-  const awaitingFeedbackProxy = new Set([
-    "feedback.submit",
-    "feedback.list",
-    "feedback.show",
-    "feedback.reply",
-    "feedback.image.upload",
-    "feedback.image.get",
-    "feedback.withdraw",
-    "feedback.erase",
-    "feedback.admin.list",
-    "feedback.admin.show",
-    "feedback.admin.ask",
-    "feedback.admin.move",
-    "feedback.admin.undo",
-  ]);
-  for (const name of awaitingFeedbackProxy) {
-    const command = CLOUD_COMMANDS.find((cmd) => cmd.name === name);
-    assert.ok(command, name);
-    assert.ok(!command.cli.loopbackOnly, name);
-    assert.equal(isProxied(commandPath(command)), false, name);
-  }
   for (const cmd of CLOUD_COMMANDS) {
-    if (!awaitingFeedbackProxy.has(cmd.name)) assert.equal(isProxied(commandPath(cmd)), !cmd.cli.loopbackOnly, cmd.name);
+    assert.equal(isProxied(commandPath(cmd)), !cmd.cli.loopbackOnly, cmd.name);
   }
-  for (const path of ["/", "/download/index.html", "/admin.html", "/login/other",
+  for (const path of ["/", "/download/index.html", "/privacy/", "/admin.html", "/login/other",
     "/api/anything-else", "/api/devices/test-id/unrelated", "/api/devices/inbox/unrelated", "/.well-known/another.pem",
-    "/api/samples/push/other", "/api/admin/relay-cleanup/test-id/unrelated"]) {
+    "/api/samples/push/other", "/api/admin/relay-cleanup/test-id/unrelated", "/api/admin/samples",
+    "/account/feedback/", "/admin/feedback/other", "/api/feedback/test-id/other",
+    "/api/feedback/test-id/images/test-id/other", "/api/admin/feedback/test-id/other",
+    "/api/admin/feedback/test-id/images", "/api/admin/feedback/test-id/move/other"]) {
     assert.ok(!isProxied(path), path);
+  }
+  const uploadPath = "/api/feedback/test-id/images";
+  const matchingUploadBlocks = [...rendered.matchAll(/^\s*location ~ (\^.+\$) \{([^}]+)\}/gm)]
+    .filter(([, pattern]) => new RegExp(pattern).test(uploadPath));
+  assert.equal(matchingUploadBlocks.length, 1);
+  const [, , upload] = matchingUploadBlocks[0];
+  for (const directive of ["client_max_body_size 4m;", "client_body_timeout 15s;", "proxy_send_timeout 15s;",
+    "proxy_read_timeout 15s;", "proxy_http_version 1.1;", "proxy_request_buffering off;",
+    "proxy_pass http://127.0.0.1:8791;", "access_log off;"]) {
+    assert.ok(upload.includes(directive), directive);
   }
   assert.match(snippet, /location = \/api\/samples\/push \{[^}]*client_max_body_size 2m;[^}]*proxy_pass http:\/\/127\.0\.0\.1:8791;/);
   assert.match(snippet, /proxy_pass http:\/\/127\.0\.0\.1:8791;/);
@@ -165,11 +156,16 @@ test("ACC-deploy-cloud-02 部署后自检使用本地账号服务，收到 Googl
       assert.equal(options.method, "HEAD");
       return Promise.resolve(new Response(null, { headers: { "Content-Type": "text/plain; charset=utf-8" } }));
     }
-    return fetch(local + new URL(url).pathname, options);
+    const { pathname } = new URL(url);
+    if (pathname.startsWith("/api/admin/samples/")) return Promise.resolve(new Response("Not found", { status: 404 }));
+    return fetch(local + pathname, options);
   };
   await verifyDeployment(signer.publicPem, request);
   assert.deepEqual(seen, ["https://assurelane.ai/", publicOrigin + "/", installers[0], latestPath, installers[1],
-    publicOrigin + "/.well-known/hifabu-machine-key.pem", publicOrigin + "/login", publicOrigin + "/login/google"]);
+    ...["/.well-known/hifabu-machine-key.pem", "/login", "/login/google", "/api/devices/link/demo/decision",
+      "/api/stats/push", "/api/stats/query", "/account/feedback", "/admin/feedback", "/api/feedback",
+      "/api/feedback", "/api/feedback/demo/images", "/api/admin/feedback",
+      "/api/admin/samples/demo", "/api/admin/samples/demo/example"].map((path) => publicOrigin + path)]);
   for (const path of installers) {
     for (const headers of [{}, { "Content-Type": "application/octet-stream" }, { "Content-Type": "text/plain; charset=gbk" }]) {
       const wrongType = (url, options) => url === path ?
@@ -182,6 +178,12 @@ test("ACC-deploy-cloud-02 部署后自检使用本地账号服务，收到 Googl
     Promise.resolve(new Response(null, { status: 303, headers: { Location: "https://accounts.google.com/?redirect_uri=https://example.test/" } })) :
     request(url, options);
   await assert.rejects(verifyDeployment(signer.publicPem, wrongCallback), /回调/);
+  const missingUpload = (url, options) => url.endsWith("/api/feedback/demo/images") ?
+    Promise.resolve(new Response(null, { status: 404 })) : request(url, options);
+  await assert.rejects(verifyDeployment(signer.publicPem, missingUpload), /images 返回 404/);
+  const exposedSamples = (url, options) => url.includes("/api/admin/samples/") ?
+    Promise.resolve(Response.json({ error_code: "samples_not_found" }, { status: 404 })) : request(url, options);
+  await assert.rejects(verifyDeployment(signer.publicPem, exposedSamples), /样本管理仅限本机/);
 });
 
 test("ACC-deploy-cloud-03 中转合并配置后同时接受两种令牌和账号控制签名", { skip: posixKeyFile }, async (t) => {

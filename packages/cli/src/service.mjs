@@ -1,3 +1,4 @@
+import { atomicWriteSync, isWindowsFileBusy, readStateFileSync, retryFile } from "../../core/src/atomic-file.mjs";
 // hifabu service：后台服务的安装 / 状态 / 启停 / 卸载（ACC-install-02 / 04）。
 //
 // 托管方式按环境自动选（HIFABU_SERVICE_MANAGER 可强制）：
@@ -82,8 +83,9 @@ const pidFile = () => join(paths().state, "service.pid");
 
 function readMeta() {
   try {
-    return JSON.parse(readFileSync(metaFile(), "utf8"));
-  } catch {
+    return JSON.parse(readStateFileSync(metaFile()));
+  } catch (err) {
+    if (isWindowsFileBusy(err)) throw err;
     return null;
   }
 }
@@ -93,8 +95,7 @@ function writeMeta(meta) {
   const dir = mkdtempSync(join(paths().state, ".service-"));
   try {
     const staged = join(dir, "service.json");
-    writeFileSync(staged, JSON.stringify(meta, null, 2) + "\n", { mode: 0o600 });
-    renameSync(staged, metaFile());
+    atomicWriteSync(metaFile(), JSON.stringify(meta, null, 2) + "\n", { staged });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -988,7 +989,7 @@ async function restorePrev(layout, previous, env) {
   }
   rmSync(metaFile(), { force: true });
   rmSync(layout.app, { recursive: true, force: true });
-  renameSync(prev, layout.app);
+  await retryFile(() => renameSync(prev, layout.app));
   // Let the restored version write the service template it knows how to read.
   const home = paths().root;
   const { label, port, offline, manager } = previous;
