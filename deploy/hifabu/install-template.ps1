@@ -1,4 +1,4 @@
-﻿# Hifabu Windows x64 release installer. The publisher embeds the release manifest.
+# Hifabu Windows x64 release installer. The publisher embeds the manifest and wraps the UTF-8 source.
 & {
     $ErrorActionPreference = 'Stop'
     $manifestText = @'
@@ -350,12 +350,14 @@ exit /b %ERRORLEVEL%
         if ($env:HIFABU_UPDATE -eq '1' -and (Test-Path -LiteralPath (Join-Path $stage 'old-app'))) {
             Move-Item -LiteralPath (Join-Path $stage 'old-app') -Destination $previous
         }
-        $success = $true
         if ($oldBuild) {
             if ($oldBuild.commit -eq $manifest.commit) {
                 Say "已重新安装 $($manifest.version)（数据、配置、凭证和登录保留）"
             } else { Say "已升级 $($oldBuild.version) → $($manifest.version)（数据、配置、凭证和登录保留）" }
         } else { Say "已安装 $($manifest.version)" }
+        Say '新开的终端里可以直接用 hifabu；日常管理：hifabu service status | restart | stop | uninstall'
+        [Console]::WriteLine("装好了，控制台地址 $address，终端可以关了")
+        $success = $true
     } catch {
         $reason = $_.Exception.Message
         [Console]::Error.WriteLine("安装失败 [install_failed]：$step`n原因：$reason`n怎么办：$remedy")
@@ -417,6 +419,4 @@ import(pathToFileURL(process.argv[2])).then(({emit}) => {
         [Net.ServicePointManager]::SecurityProtocol = $oldTls
     }
     if (!$success) { exit 1 }
-    Say '新开的终端里可以直接用 hifabu；日常管理：hifabu service status | restart | stop | uninstall'
-    [Console]::WriteLine("装好了，控制台地址 $address，终端可以关了")
 }

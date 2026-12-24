@@ -18,7 +18,7 @@ import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
-import { formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { DIRECT_TRANSFER_SETUP, formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
@@ -1686,7 +1686,7 @@ async function cmdCloud() {
   }
   if (!human) out(data);
   else if (data.offline) console.log(data.message);
-  else if (data.loggedIn) console.log(`${data.email} · ${data.role === "maker" ? "制作机" : "发布机"} · 传片${data.relayEnabled ? "已开通" : "未开通"}`);
+  else if (data.loggedIn) console.log(`${data.email} · ${data.role === "maker" ? "制作机" : "发布机"} · ${data.relayEnabled ? "传片可用" : DIRECT_TRANSFER_SETUP}`);
   else if (data.state === "waiting") console.log(`等待在浏览器里允许。核对码 ${data.code}：${data.url}`);
   else console.log(data.message ?? "这台机器未登录 Hifabu。");
 }

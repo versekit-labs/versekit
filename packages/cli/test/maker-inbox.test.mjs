@@ -386,7 +386,7 @@ test("ACC-direct-04: the local probe times out after 500 ms before trying the pu
   assert.ok(attempt.elapsedMs >= 450 && attempt.elapsedMs < 2000, attempt.elapsedMs);
 });
 
-test("ACC-direct-10(a–b): both makers refresh the remembered direct route after group and account edits", async (t) => {
+test("ACC-direct-10: both makers read group edits live and merge snapshots when delivery refreshes the directory", async (t) => {
   const directory = temp();
   const stateDir = join(directory, "publisher");
   mkdirSync(stateDir);
@@ -407,6 +407,10 @@ test("ACC-direct-10(a–b): both makers refresh the remembered direct route afte
   const registration = { v: 1, port, kid, inboxKey, addresses: [remoteHost] };
   const cachePath = publisherCache(fixture.dataDir);
   const routesPath = join(fixture.dataDir, `inbox-${accountId}-routes.json`);
+  const registered = { deviceId, name, lastSeenAt: old.reportedAt, inbox: registration, groupSnapshot: old };
+  let roster = registered;
+  fixture.response = (url) => url.pathname === "/api/devices/inbox"
+    ? { status: 200, body: { publishers: [roster] } } : undefined;
   const requests = join(directory, "requests.log");
   const preload = join(directory, "network.mjs");
   writeFileSync(preload, `
@@ -421,10 +425,12 @@ test("ACC-direct-10(a–b): both makers refresh the remembered direct route afte
     };
   `);
   const run = makerCommand(fixture.dataDir, directory, { preloads: [preload] });
+  const manifest = makeManifest(directory, 1);
+  save(manifest, { ...read(manifest), target: { group: second.name } });
   for (const entry of [source, bundle]) {
-    save(cachePath, { at: old.reportedAt, available: true, publishers: [
-      { deviceId, name, lastSeenAt: old.reportedAt, inbox: registration, groupSnapshot: old },
-    ] });
+    // A direct snapshot remains authoritative even when the saved timestamp is ahead.
+    const ahead = { ...old, reportedAt: Date.now() + 300_000 };
+    save(cachePath, { at: old.reportedAt, available: true, publishers: [{ ...registered, groupSnapshot: ahead }], groupSnapshot: ahead });
     save(routesPath, { [deviceId]: { kind: "remote", address: remoteHost, port, kid, at: Date.now(), name } });
     const renamed = { ...second, name: "改名组" };
     const account = { platform: "bilibili", name: "测试号" };
@@ -447,10 +453,32 @@ test("ACC-direct-10(a–b): both makers refresh the remembered direct route afte
       assert.equal(read(cachePath).at, old.reportedAt, "direct snapshots do not renew the publisher directory");
       assert.equal(readFileSync(requests, "utf8"), "/v1/ping\n/v1/group-snapshot\n");
     }
+    current = { ...old, groups: [second], reportedAt: Date.now() };
+    await publisher.identityChanged();
+    await run(entry, "group", "list", "--json");
+
+    for (const expired of [true, false]) {
+      for (const newer of [false, true]) {
+        const updated = newer ? { ...current, reportedAt: current.reportedAt + 1 } : current;
+        roster = { ...registered, groupSnapshot: newer ? updated : old };
+        const inbox = expired ? registration : { ...registration, kid: "expired-key" };
+        save(cachePath, { at: expired ? old.reportedAt : Date.now(), available: true,
+          publishers: [{ ...registered, inbox, groupSnapshot: current }], groupSnapshot: current });
+        if (expired) rmSync(routesPath, { force: true });
+        else save(routesPath, { [deviceId]: { kind: "remote", address: remoteHost, port, kid: inbox.kid, at: Date.now(), name } });
+        writeFileSync(requests, "");
+        await run(entry, "work", "push", manifest, "--dry-run");
+        const after = read(cachePath);
+        assert.deepEqual(after.groupSnapshot, updated);
+        assert.deepEqual(after.publishers[0].groupSnapshot, updated);
+        assert.deepEqual(after.publishers[0].inbox, registration);
+        assert.match(readFileSync(requests, "utf8"), /\/api\/devices\/inbox\n.*\/v1\/ping\n\/v1\/group-snapshot\n/s);
+      }
+    }
   }
 });
 
-test("ACC-direct-04: an interrupted remote path stays pinned, and the living worker retries and delivers", async (t) => {
+test("ACC-direct-04/09: an interrupted remote path stays pinned, and the living worker retries and delivers", async (t) => {
   const directory = temp();
   const stateDir = join(directory, "publisher");
   mkdirSync(stateDir);
@@ -459,6 +487,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   const { preload: timingPreload, record } = observeWorker(relay.dataDir, t);
   const online = join(directory, "online");
   const failUpload = join(directory, "fail-upload");
+  const deliveredIds = join(directory, "delivered-ids");
   const clock = join(directory, "clock");
   const preload = join(directory, "network.mjs");
   const remoteHost = "100.64.7.22";
@@ -484,7 +513,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
       inbox: { v: 1, port, kid, inboxKey, addresses: [remoteHost] }, groupSnapshot: snapshot() }] } };
   };
   writeFileSync(preload, `
-    import { existsSync, readFileSync } from "node:fs";
+    import { appendFileSync, existsSync, readFileSync } from "node:fs";
     const { fetch: realFetch } = globalThis;
     globalThis.fetch = async (input, options) => {
       const url = new URL(input);
@@ -492,6 +521,9 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
         if (!existsSync(${JSON.stringify(online)})) throw new Error("disconnected");
         if (options?.method === "PUT" && existsSync(${JSON.stringify(failUpload)})) {
           return Response.json({ error: "inbox_busy" }, { status: 503 });
+        }
+        if (options?.method === "POST" && url.pathname === "/v1/deliveries") {
+          appendFileSync(${JSON.stringify(deliveredIds)}, JSON.parse(options.body).id + "\\n");
         }
         url.hostname = "127.0.0.1";
       }
@@ -514,7 +546,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   writeFileSync(clock, "40000");
   const disconnected = await eventually(t, "remote disconnected", () => record(submitted.id)?.job?.errorCode === "publisher_unavailable" && record(submitted.id).job);
   assert.equal(disconnected.uploaderPid, pid);
-  assert.match(disconnected.reason, new RegExp(name + "现在连不上"));
+  assert.match(disconnected.reason, /^暂时连不上发布机，.*连上后会自动送过去/);
   assert.ok(disconnected.retryAt - disconnected.updatedAt >= 48_000 && disconnected.retryAt - disconnected.updatedAt <= 72_000);
   assert.equal(relay.blobs.size, 0);
   assert.equal(relay.deliveries.size, 0);
@@ -531,13 +563,20 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   const accountResponse = relay.response;
   relay.response = (url, req) => url.pathname.startsWith("/v1/") ? "disconnect" : accountResponse(url, req);
   const queued = await run(bundle, "work", "push", makeManifest(directory, 2));
-  assert.match(queued.message, new RegExp(name + "现在连不上，这一期先在这台电脑上排着"));
-  assert.doesNotMatch(queued.message, humanDiagnostics);
+  const queueMessage = "暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。";
+  assert.equal(queued.message, `${queueMessage}投递 ${queued.id}。`);
+  assert.doesNotMatch(queued.message, /申请开通|还没开通|人工开通|通常一个工作日/);
   const noRoute = await eventually(t, "remote queued", () => record(queued.id)?.job?.directQueue && record(queued.id).job);
+  assert.equal(noRoute.reason, queueMessage);
   assert.ok(noRoute.retryAt - noRoute.updatedAt >= 24_000 && noRoute.retryAt - noRoute.updatedAt <= 36_000);
   writeFileSync(online, "true");
   writeFileSync(clock, "180000");
-  assert.equal((await eventually(t, "queued remote receipt", () => record(queued.id)?.receipt)).publisherId, deviceId);
+  const recovered = await eventually(t, "queued remote receipt", () => record(queued.id)?.receipt);
+  assert.equal(recovered.publisherId, deviceId);
+  assert.match(recovered.view.message, new RegExp(`已经直接交到${name}`));
+  await eventually(t, "queued remote lock released", () => !existsSync(relay.lock));
+  assert.equal(record(queued.id).job ?? null, null);
+  assert.deepEqual(readFileSync(deliveredIds, "utf8").trim().split("\n"), [submitted.id, queued.id]);
   assert.equal(relay.deliveries.size, 0);
 
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => directRetryDelay(n, () => 0.5)),

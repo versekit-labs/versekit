@@ -1,7 +1,7 @@
 // 制作机投递队列。完整版由 hifabu serve 处理，小程序在交付命令里处理。
 import { pushDelivery, relayConnectionKey } from "../../relay/src/client.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
-import { RELAY_DISABLED_QUEUE_MESSAGE } from "../../core/src/maker-handlers.mjs";
+import { DIRECT_QUEUE_MESSAGE } from "../../core/src/maker-handlers.mjs";
 
 function forConnection(rows, cfg) {
   if (!cfg) return [];
@@ -70,7 +70,7 @@ export function createRelayUploadQueue({ log = () => {}, connection, state, onFa
         const attempts = job.attempts + 1;
         const backoff = 2 ** Math.min(attempts - 1, 5);
         const retryAt = updatedAt + (disabled ? 30_000 * backoff : Math.min(30_000, 1000 * backoff));
-        const reason = disabled ? RELAY_DISABLED_QUEUE_MESSAGE : failure.message;
+        const reason = disabled ? DIRECT_QUEUE_MESSAGE : failure.message;
         const retry = { ...job, attempts, retryAt, updatedAt, sent: progress.sent, errorCode: failure.code, reason };
         state.putJob(retry);
         log(`[relay] 投递 ${job.id} 已排队重试（${failure.code}）：${reason}`);

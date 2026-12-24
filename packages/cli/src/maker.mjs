@@ -8,7 +8,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, getDeliveryTargetGroup, formatDelivery, formatWorkPush, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, getDeliveryTargetGroup, formatDelivery, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted } from "../../core/src/maker-handlers.mjs";
 import { getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
@@ -16,7 +16,7 @@ import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
 import { confirmBlockMessage, copyFieldLabel, copyLabel, copyPlatformOf } from "../../core/src/plan-rules.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
-import { createMakerInbox, directRetryDelay, publisherQueued, publisherUnreachable } from "./maker-inbox.mjs";
+import { createMakerInbox, directRetryDelay, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
 import { checkPluginUpdate } from "./maker-update.mjs";
 import { makerFeedback, statsCacheDir } from "./maker-stats.mjs";
@@ -319,31 +319,37 @@ const groupNextSteps = {
 };
 
 async function makerGroupList(inbox, cfg, connection) {
-  const { route, registeredSnapshot, cachedSnapshot } = await inbox.select(cfg, { freshGroups: true });
+  const { route, registeredSnapshot, cachedSnapshot, cachedRelaySnapshot } = await inbox.select(cfg, { freshGroups: true });
   const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
   const groupListView = (view) => view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
   const snapshot = route?.snapshot ?? registeredSnapshot;
   if (snapshot) {
-    inbox.rememberGroupSnapshot(cfg, snapshot);
-    return groupListView(snapshot);
+    const saved = inbox.rememberGroupSnapshot(cfg, snapshot, route ? "direct" : "registry");
+    return groupListView(projectGroupSnapshot(saved, snapshot.device.id));
   }
-  if (cachedSnapshot) {
-    const view = projectGroupSnapshot(cachedSnapshot);
+  const cachedView = (saved) => {
+    const view = projectGroupSnapshot(saved);
     const time = new Date(view.reportedAt).toISOString();
     return { ...view, nextStep: `暂时读不到发布机的当前账号组。以下是 ${time} 保存的列表，可能不是最新。` };
-  }
-  if (!connection) return { ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" };
+  };
+  if (cachedSnapshot) return cachedView(cachedSnapshot);
+  const unavailable = (view) => cachedRelaySnapshot ? cachedView(cachedRelaySnapshot) : view;
+  if (!connection) return unavailable({ ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" });
   try {
     // Older publishers that have no inbox snapshot may still report through the relay.
     const info = await ping({ ...connection, details: true });
-    if (!info.relay?.features?.includes("group-snapshot")) return empty("service_outdated");
+    if (!info.relay?.features?.includes("group-snapshot")) return unavailable(empty("service_outdated"));
     const relaySnapshot = await getGroupSnapshot(connection, { requireRoute: true });
-    if (relaySnapshot) return groupListView(projectGroupSnapshot(relaySnapshot));
-    return empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
+    if (relaySnapshot) {
+      const view = projectGroupSnapshot(relaySnapshot);
+      const saved = inbox.rememberGroupSnapshot(cfg, view, "relay");
+      return saved.reportedAt > view.reportedAt ? cachedView(saved) : groupListView(saved);
+    }
+    return unavailable(empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher"));
   } catch (err) {
-    if (err.status === 404) return empty("service_outdated");
+    if (err.status === 404) return unavailable(empty("service_outdated"));
     if (err.retryable || relayQueueBlockMessage(err.code) || err.code === "unauthorized") {
-      return { ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" };
+      return unavailable({ ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" });
     }
     throw err;
   }
@@ -431,7 +437,7 @@ function makerDirectDelivery({ inbox, state, offline }) {
       return {
         direct: Boolean(route), publisherName, hasPublisherDirectory,
         connection: route?.connection ?? (usingRelay ? cfg : null),
-        pendingMessage: publisherQueued(publisherName),
+        pendingMessage: DIRECT_QUEUE_MESSAGE,
       };
     },
     formatSubmission(data) {
@@ -559,7 +565,7 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
     });
   };
   const isUnauthorized = (err) => err.code === "unauthorized" || err.status === 401;
-  const unavailable = () => new RelayError(publisherQueued(publisherName), { code: "publisher_unavailable", retryable: true });
+  const unavailable = () => new RelayError(DIRECT_QUEUE_MESSAGE, { code: "publisher_unavailable", retryable: true });
   const directConnection = (route) => ({
     ...route.connection,
     token(context) {
@@ -617,7 +623,7 @@ async function uploadJob(job, cfg, { state, signal, checkOwnership, progress, re
       if (err.retryable || isUnauthorized(err) || [507, 409].includes(err.status) || err.code === "group_not_found") {
         const attempts = job.attempts + 1;
         const reason = err.status === 507 ? "发布机磁盘快满了，空出空间后会自动接着交。"
-          : err.code === "inbox_busy" ? "发布机正在收其他文件，这一期会自动接着交。" : publisherQueued(publisherName);
+          : err.code === "inbox_busy" ? "发布机正在收其他文件，这一期会自动接着交。" : DIRECT_QUEUE_MESSAGE;
         state.putJob({ ...row, directQueue: true, attempts, retryAt: updatedAt + directRetryDelay(attempts), reason });
         return;
       }
@@ -813,7 +819,7 @@ function commandArgs(command, target, flags) {
 function printHuman(name, data) {
   if (name.startsWith("cloud.")) {
     if (data.loggedIn) {
-      console.log(`${data.email} · ${data.role === "maker" ? "制作机" : "发布机"} · 传片${data.relayEnabled ? "已开通" : "未开通"}`);
+      console.log(`${data.email} · ${data.role === "maker" ? "制作机" : "发布机"} · ${data.relayEnabled ? "传片可用" : DIRECT_TRANSFER_SETUP}`);
       const storage = { keychain: "macOS 钥匙串", "secret-service": "Secret Service" };
       if (data.message) console.log(data.message);
       else if (storage[data.credentialStorage]) console.log(`刷新凭据存于${storage[data.credentialStorage]}。`);

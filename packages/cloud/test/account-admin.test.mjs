@@ -13,7 +13,7 @@ import { createRelayServer } from "../../relay/src/server.mjs";
 import { openControlStore } from "../src/control-store.mjs";
 import { loadMachineSigner, createMachineTokenVerifier } from "../src/machine-token.mjs";
 import { createCloudServer, sessionCookieName } from "../src/server.mjs";
-import { callCloud, cloudRoute } from "../src/transport.mjs";
+import { callCloud, cloudCommands, cloudRoute } from "../src/transport.mjs";
 import { close, fakeGoogle, listen } from "./fake-google.mjs";
 
 const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
@@ -23,7 +23,7 @@ const exec = promisify(execFile);
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
 const cookie = (token) => ({ Cookie: `${sessionCookieName}=${token}` });
 
-test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者开关和隐私删除", { skip: posixKeyFile }, async (t) => {
+test("ACC-cloud-05/06、ACC-direct-09：公开下载、直接传片、按账号统计、所有者开关和隐私删除", { skip: posixKeyFile }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-account-"));
   const dataDir = join(root, "cloud");
   const relayDir = join(root, "relay");
@@ -85,6 +85,9 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
   };
   const relayRequest = (method, path, token, body) => fetch(`${relayOrigin}${path}`, { method, headers: auth(token), body });
 
+  const transferPanel = (page) => page.match(/<section class="panel"><h2>两台电脑之间传片<\/h2>(.*?)<\/section>/s)?.[1];
+  const directInstructions = "<p>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</p>";
+
   await t.test("下载链接可匿名打开，账号专属内容需先登录", async () => {
     const page = await html("/account");
     assert.ok(page.includes('href="/download/">下载</a>'));
@@ -95,7 +98,8 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
     const signedIn = await html("/account", account);
     assert.match(signedIn, /帮我安装 Hifabu 插件，地址是 hifabu\.com\/plugin/);
     assert.match(signedIn, /还没有机器/);
-    assert.match(signedIn, /申请开通/);
+    assert.equal(transferPanel(signedIn), directInstructions);
+    assert.doesNotMatch(signedIn, /申请开通|还没开通|人工开通|通常一个工作日/);
     assert.doesNotMatch(signedIn, /另一个账号|排期|作品库|管理<\/a>|传片已被关闭/);
     assert.equal((await req("/admin")).status, 403);
     assert.equal((await req("/admin", account)).status, 403);
@@ -115,22 +119,32 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
   assert.equal(verify(linked.machineToken).relayEnabled, false);
 
   let enabledMachine;
-  await t.test("同一个账号只记一条申请，开通后新签机器令牌带开关与容量", async () => {
-    const requestPath = cloudRoute("relay.grant.request").path;
-    assert.equal((await req(requestPath, account, { method: "POST" })).status, 403);
-    assert.equal((await req(requestPath, { ...account, Origin: origin, Accept: "text/html" }, { method: "POST" })).status, 303);
+  await t.test("旧申请不影响页面，申请命令与路由已删除，所有者仍可调整容量和开关", async () => {
+    const requestPath = "/api/relay/grant/request";
+    assert.equal(cloudCommands.has("relay.grant.request"), false);
+    const removed = await req(requestPath, { ...account, Origin: origin, Accept: "text/html" }, { method: "POST" });
+    assert.equal(removed.status, 404);
+    assert.deepEqual(await removed.json(), { error_code: "not_found", message: "找不到这一页。" });
+    await assert.rejects(cliCommand(["relay", "grant", "request"], creator.token),
+      (error) => error.code === 1 && /未知 Hifabu 命令/.test(error.stderr));
+
     const requestedAt = now;
+    const legacy = new DatabaseSync(dbFile);
+    try {
+      assert.equal(legacy.prepare("UPDATE relay_grant SET requested_at = ? WHERE user_id = ?").run(requestedAt, id).changes, 1);
+    } finally {
+      legacy.close();
+    }
     now += 3 * 60_000;
-    assert.equal((await cliCommand(["relay", "grant", "request"], creator.token)).requestedAt, requestedAt);
     const waiting = await html("/account", account);
-    assert.match(waiting, /已经申请，等开通/);
+    assert.equal(transferPanel(waiting), directInstructions);
+    assert.doesNotMatch(waiting, /申请开通|已经申请|等开通/);
     assert.match(waiting, /制作 Mac &lt;本地&gt;.*制作机/);
     assert.match(waiting, /3\s*分钟前<\/time>在线/);
     assert.doesNotMatch(await html("/account", cookie(other.token)), /制作 Mac/);
     const admin = await html("/admin", ownerCookie);
-    assert.match(admin, /1 条待处理申请/);
-    assert.match(admin, /class="pending"/);
-    assert.match(admin, /申请了/);
+    assert.match(admin, /<h1>管理<\/h1><p class="sub">这里是所有用户的 Hifabu 账号，只有你能看到。<\/p>/);
+    assert.doesNotMatch(admin, /待处理申请|class="pending"|申请了/);
     assert.match(admin, /value="10"/);
     assert.doesNotMatch(admin, /制作 Mac|platform|作品库|排期/);
     await assert.rejects(cmd("relay.grant.set", { ...grant, capacityGb: -1 }, ownerCookie), { status: 400 });
@@ -176,14 +190,8 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
     assert.equal(verify(closed.machineToken).relayEnabled, false);
     assert.equal(existsSync(join(relayDir, id)), true);
     const closedPage = await html("/account", account);
-    assert.match(closedPage, /传片已被关闭/);
-    assert.match(closedPage, /申请开通/);
-    now += 1000;
-    const reopened = await cmd("relay.grant.request", {}, account);
-    assert.equal(reopened.requestedAt, now);
-    const waiting = await html("/account", account);
-    assert.match(waiting, /已经申请，等开通/);
-    assert.doesNotMatch(waiting, /传片已被关闭/);
+    assert.equal(transferPanel(closedPage), directInstructions);
+    assert.doesNotMatch(closedPage, /传片已被关闭|申请开通/);
   });
 
   await t.test("确认前不删除，CLI 删除四类账号数据和文件，旧机器无法重建目录", async () => {
@@ -258,7 +266,8 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
     assert.deepEqual(await cmd("session.get", {}, cookie(other.token)).then((result) => result.user.email), other.user.email);
 
     const logs = readdirSync(join(dataDir, "logs")).map((file) => readFileSync(join(dataDir, "logs", file), "utf8")).join("");
-    assert.equal(logs.match(/relay\.grant\.requested/g).length, 2);
+    assert.doesNotMatch(logs, /relay\.grant\.requested/);
+    assert.match(logs, /relay\.grant\.updated/);
     assert.match(logs, /account\.deleted/);
     assert.match(logs, /delete_confirmation_invalid/);
     assert.ok(!logs.includes(creator.user.email) && !logs.includes(linked.refreshToken));

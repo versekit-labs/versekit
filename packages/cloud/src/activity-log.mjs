@@ -31,7 +31,6 @@ const entries = Object.freeze({
   owner_required: ["account.admin.denied", "只有 Hifabu 所有者可以访问管理页。"],
   account_request_invalid: ["account.request.failed", "请求格式有误，请检查传片状态、容量或确认邮箱。"],
   account_not_found: ["account.request.failed", "找不到这个 Hifabu 账号。"],
-  relay_requested: ["relay.grant.requested", "已记录传片申请。"],
   relay_grant_updated: ["relay.grant.updated", "已更新传片设置。"],
   relay_usage_unavailable: ["relay.usage.failed", "暂时查不到传片用量，请稍后刷新。"],
   delete_confirmation_invalid: ["account.delete.failed", "请输入此账号的完整邮箱以确认删除。"],
@@ -49,7 +48,7 @@ const entries = Object.freeze({
 });
 const successfulEvents = new Set([
   "login.started", "login.succeeded", "logout.succeeded", "device.link.started", "device.link.allowed", "device.revoked",
-  "device.inbox.registered", "relay.grant.requested", "relay.grant.updated", "account.deleted",
+  "device.inbox.registered", "relay.grant.updated", "account.deleted",
 ]);
 
 const dateStamp = (timestamp) => new Date(timestamp).toISOString().slice(0, 10);

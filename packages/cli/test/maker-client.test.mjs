@@ -352,7 +352,7 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
     relayEnabled = false;
     writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled, relayUrl: null }), { mode: 0o600 });
     const queued = await push(3);
-    assert.equal(queued.message, `发布机现在连不上，这一期先在这台电脑上排着。两台都开着、连得上时会自动交过去。投递 ${queued.id}。`);
+    assert.equal(queued.message, `暂时连不上发布机，这一期先在这台电脑上排着。两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，连上后会自动送过去，不用再说。投递 ${queued.id}。`);
     await eventually(() => {
       const path = join(fixture.dataDir, "queue", `${queued.id}.json`);
       return existsSync(path) && JSON.parse(readFileSync(path, "utf8")).job?.directQueue;
@@ -376,11 +376,12 @@ test("ACC-direct-10(c–d): both makers read the registry once and preserve the 
   let reachable;
   let reads;
   let relayReads;
+  let registeredSnapshot;
   fixture.response = (url) => {
     if (url.pathname.startsWith("/v1/")) relayReads++;
     if (url.pathname !== "/api/devices/inbox") return;
     reads++;
-    return reachable ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: current }] } } : "disconnect";
+    return reachable ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: registeredSnapshot }] } } : "disconnect";
   };
   const preload = join(directory, "loopback-only.mjs");
   writeFileSync(preload, `
@@ -398,6 +399,7 @@ test("ACC-direct-10(c–d): both makers read the registry once and preserve the 
       { env, timeout: 15_000 })).stdout;
     writeFileSync(cachePath, JSON.stringify({ at: Date.now(), available: true, publishers: [{ ...row, groupSnapshot: old }] }), { mode: 0o600 });
     reachable = true;
+    registeredSnapshot = current;
     reads = 0;
     relayReads = 0;
     assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
@@ -418,6 +420,25 @@ test("ACC-direct-10(c–d): both makers read the registry once and preserve the 
     assert.equal(reads, 3);
     assert.equal(relayReads, 0);
     assert.equal(readFileSync(cachePath, "utf8"), saved);
+
+    reachable = true;
+    registeredSnapshot = old;
+    assert.deepEqual(JSON.parse(await run("--json")), cached);
+    assert.equal(reads, 4);
+    const directoryCache = JSON.parse(readFileSync(cachePath, "utf8"));
+    assert.deepEqual(directoryCache.groupSnapshot, current);
+    assert.deepEqual(directoryCache.publishers[0].groupSnapshot, current);
+    assert.equal(relayReads, 0);
+
+    reachable = false;
+    rmSync(cachePath);
+    fixture.groupSnapshot = old;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...old, ok: true });
+    fixture.groupSnapshot = current;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
+    fixture.groupSnapshot = old;
+    assert.deepEqual(JSON.parse(await run("--json")), cached);
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")).groupSnapshot, current);
   }
 });
 
