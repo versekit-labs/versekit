@@ -60,11 +60,11 @@ async function service(t, initialVersion = feedbackPolicyVersion) {
   function call(name, args = {}, identity = alice) {
     return callFeedback(origin, name, args, identity?.headers);
   }
-  function raw(name, args, { identity = alice, fields, headers } = {}) {
+  function raw(name, args, { identity = alice, fields, body, headers } = {}) {
     const route = cloudRoute(name, args);
     return fetch(new URL(route.path, origin), {
       method: route.method,
-      body: fields === undefined ? undefined : JSON.stringify(fields),
+      body: body ?? JSON.stringify(fields),
       headers: { Origin: origin, "Content-Type": "application/json", ...identity?.headers, ...headers },
     });
   }
@@ -76,7 +76,7 @@ async function service(t, initialVersion = feedbackPolicyVersion) {
         HIFABU_SESSION_TOKEN: identity?.headers.Cookie ? identity.token : "" },
     });
     const exited = once(child, "exit");
-    child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
+    child.stdin.end(Buffer.isBuffer(input) ? input : JSON.stringify(input));
     const [output, err, [code]] = await Promise.all([text(child.stdout), text(child.stderr), exited]);
     return { data: JSON.parse(output), err, code };
   }
@@ -161,6 +161,63 @@ test("ACC-userfb-api-01 云端命令从注册表派生，CLI 与 HTTP 回执、�
   s.advance(sessionTtlMs);
   await assert.rejects(s.call("feedback.show", { id }), { code: "feedback_login_required" });
   assert.equal((await s.call("feedback.show", { id }, s.maker)).id, id);
+});
+
+test("ACC-userfb-api-01 CLI 和 HTTP 对无效提交使用同一鉴权、错误和活动事件", async (t) => {
+  const s = await service(t);
+  const logDirectory = join(s.directory, "logs");
+  function activity() {
+    return readdirSync(logDirectory).flatMap((name) =>
+      readFileSync(join(logDirectory, name), "utf8").trim().split("\n").map(JSON.parse));
+  }
+
+  const fields = { clientId: "missing-body", policyVersion: feedbackPolicyVersion };
+  const malformed = Buffer.from('{"body":');
+  for (const [stdin, requestBody] of [[fields, { fields }], [malformed, { body: malformed }]]) {
+    for (const [identity, status, errorCode, event] of [
+      [s.alice, 400, "feedback_invalid", "feedback.write.failed"],
+      [null, 401, "feedback_login_required", "feedback.request.rejected"],
+    ]) {
+      const before = activity().length;
+      const cli = await s.cli(["submit"], identity, stdin);
+      const cliEvents = activity().slice(before);
+      const response = await s.raw("feedback.submit", {}, { identity, ...requestBody });
+      const httpEvents = activity().slice(before + cliEvents.length);
+
+      assert.equal(response.status, status);
+      assert.deepEqual(cli, { code: 1, err: "", data: await response.json() });
+      assert.equal(cli.data.error_code, errorCode);
+      assert.equal(cliEvents.length, 1);
+      const [entry] = cliEvents;
+      assert.equal(entry.event, event);
+      assert.equal(entry.error_code, errorCode);
+      assert.equal(entry.message, cli.data.message);
+      assert.deepEqual(httpEvents, cliEvents);
+    }
+  }
+  assert.deepEqual((await s.call("feedback.list")).feedback, []);
+});
+
+test("ACC-userfb-api-01 CLI 路径参数只定位反馈，HTTP 校验提问正文", async (t) => {
+  const s = await service(t);
+  const { id } = await s.submit("ask-target");
+  const fields = { revision: 1 };
+  for (const [identity, status, errorCode] of [
+    [s.owner, 400, "feedback_invalid"],
+    [s.alice, 403, "forbidden"],
+  ]) {
+    const cli = await s.cli(["admin", "ask"], identity, { id, ...fields });
+    const response = await s.raw("feedback.admin.ask", { id }, { identity, fields });
+    assert.equal(response.status, status);
+    assert.deepEqual(cli, { code: 1, err: "", data: await response.json() });
+    assert.equal(cli.data.error_code, errorCode);
+  }
+
+  const invalidId = await s.cli(["admin", "ask"], s.owner, { id: [id], revision: 1, body: "演示追问" });
+  assert.equal(invalidId.data.error_code, "feedback_invalid");
+  const feedback = await s.show(id);
+  assert.equal(feedback.revision, 1);
+  assert.deepEqual(feedback.messages, []);
 });
 
 test("ACC-userfb-api-01 请求体传输中失效的制作机和网页会话不能写反馈", async (t) => {

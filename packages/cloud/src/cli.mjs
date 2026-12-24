@@ -90,7 +90,7 @@ try {
         }
         const headers = useBearer ? { Authorization: `Bearer ${credential}` } : token ? { Cookie: `${sessionCookieName}=${token}` } : {};
         try {
-          const params = bodyFromStdin ? stdinArgs() :
+          const params = bodyFromStdin ? (feedback ? readFileSync(0) : stdinArgs()) :
             cloudTextArgs(command, Object.fromEntries(values.map((value, index) => [keys[index], value])));
           const call = feedback ? callFeedback : callCloud;
           console.log(JSON.stringify(await call(origin, command.name, params, headers)));

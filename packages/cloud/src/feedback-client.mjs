@@ -1,10 +1,35 @@
-import { parseArgs } from "../../core/src/commands.mjs";
 import { cloudCommands, cloudRoute } from "./transport.mjs";
 
-export async function callFeedback(origin, name, args = {}, headers = {}) {
-  const { path, method, fields } = cloudRoute(name, parseArgs(cloudCommands.get(name), args));
+function feedbackRoute(name, input) {
+  const hasId = cloudCommands.get(name).http.path.includes("/:id");
+  const fromStdin = Buffer.isBuffer(input);
+  let fields = input;
+  if (fromStdin) {
+    if (!hasId) return { ...cloudRoute(name), body: input };
+    // Read only enough JSON structure to move the ID from stdin to the path.
+    // The service authenticates and validates the payload, including broken JSON.
+    try {
+      fields = JSON.parse(input.toString("utf8"));
+    } catch {
+      return { ...cloudRoute(name, { id: "!" }), body: input };
+    }
+    if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
+      return { ...cloudRoute(name, { id: "!" }), body: input };
+    }
+  }
+  if (hasId) {
+    const { id } = fields;
+    // An invalid ID must never select a different resource through coercion or URL normalization.
+    if (typeof id !== "string" || !id) return { ...cloudRoute(name, { id: "!" }), fields };
+    if (id === "." || id === "..") return cloudRoute(name, { ...fields, id: "!" });
+  }
+  return cloudRoute(name, fields);
+}
+
+export async function callFeedback(origin, name, input = {}, headers = {}) {
+  const { path, method, fields, body: raw } = feedbackRoute(name, input);
   const url = new URL(path, origin);
-  const body = method === "POST" ? JSON.stringify(fields) : undefined;
+  const body = method === "POST" ? raw ?? JSON.stringify(fields) : undefined;
   if (method === "GET") {
     for (const [key, value] of Object.entries(fields)) url.searchParams.set(key, value);
   }
