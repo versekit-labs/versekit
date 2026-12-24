@@ -36,6 +36,11 @@ test("ACC-browser-login-02：后台会话 + 关掉修复 → 用人话报「登�
 
 test("ACC-account-12：打开登录页前清本站 cookie，其他站点与账号的 cookie 仍在", { timeout: 120_000 }, async (t) => {
   process.env.HIFABU_CHROME_BIN = process.env.HIFABU_TEST_CHROME_BIN ?? findChrome();
+  const chromeLog = join(HOME, "relogin-chrome.log");
+  process.env.HIFABU_TEST_CHROME_ARGS = JSON.stringify([
+    "--enable-logging", `--log-file=${chromeLog}`, "--disable-background-networking",
+    "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+  ]);
   const requests = [];
   const server = createServer((req, res) => {
     if (req.url === "/login") requests.push(req.headers.cookie);
@@ -44,25 +49,50 @@ test("ACC-account-12：打开登录页前清本站 cookie，其他站点与账�
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const loginUrl = `http://127.0.0.1:${server.address().port}/login`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const loginUrl = `${origin}/login`;
   const accountId = "acc_relogin";
   const otherId = "acc_untouched";
   t.after(async () => {
-    await Promise.all([closeAccount(accountId), closeAccount(otherId)]);
-    await new Promise((resolve) => server.close(resolve));
+    delete process.env.HIFABU_TEST_CHROME_ARGS;
+    try {
+      await closeAccount(accountId);
+    } finally {
+      try {
+        await closeAccount(otherId);
+      } finally {
+        const closed = new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+        server.closeAllConnections();
+        await closed;
+      }
+    }
   });
-  const [tab, other] = await Promise.all([accountId, otherId].map((id) => openAccount({ accountId: id, headless: true })));
-  const stale = { name: "session", value: "old", url: loginUrl, path: "/login" };
-  const unrelated = { name: "other_site", value: "keep", url: "https://unrelated.example.test/" };
-  assert.equal((await tab.send("Network.setCookie", stale)).success, true);
-  assert.equal((await tab.send("Network.setCookie", unrelated)).success, true);
-  assert.equal((await other.send("Network.setCookie", stale)).success, true);
+  try {
+    // Give both tabs an explicit first-party cookie context before setting and querying cookies.
+    const tab = await openAccount({ accountId, headless: true, url: origin });
+    const other = await openAccount({ accountId: otherId, headless: true, url: origin });
+    assert.notEqual(tab.port, other.port, "两个账号必须连到不同的 Chrome 实例");
+    const stale = { name: "session", value: "old", url: loginUrl, path: "/login" };
+    const unrelated = { name: "other_site", value: "keep", url: "https://unrelated.example.test/" };
+    const value = async (target, cookie) => (await target.cookies(cookie.url)).find(({ name }) => name === cookie.name)?.value;
+    for (const [target, cookie] of [[tab, stale], [tab, unrelated], [other, stale]]) {
+      assert.equal((await target.send("Network.setCookie", cookie)).success, true);
+      assert.equal(await value(target, cookie), cookie.value, `CDP 必须在清理前读回 ${cookie.name}（端口 ${target.port}）`);
+    }
 
-  const login = await openAccount({ accountId, headless: true, url: loginUrl, loginWindow: true, clearCookiesFor: "127.0.0.1" });
-  assert.deepEqual(requests, [undefined], "首次导航不能带上旧登录 cookie");
-  assert.equal(await login.eval("document.body.textContent"), "扫码二维码");
-  assert.equal((await login.cookies(unrelated.url)).find(({ name }) => name === unrelated.name)?.value, "keep");
-  assert.equal((await other.cookies(loginUrl)).find(({ name }) => name === stale.name)?.value, "old");
+    const login = await openAccount({ accountId, headless: true, url: loginUrl, loginWindow: true, clearCookiesFor: "127.0.0.1" });
+    assert.deepEqual(requests, [undefined], "首次导航不能带上旧登录 cookie");
+    assert.equal(await login.eval("document.body.textContent"), "扫码二维码");
+    assert.equal(await value(login, unrelated), "keep");
+    assert.equal(await value(other, stale), "old");
+  } catch (error) {
+    for (const id of [accountId, otherId]) {
+      const marker = join(accountProfile(id), ".vk-driver.json");
+      t.diagnostic(`${id}: ${existsSync(marker) ? readFileSync(marker, "utf8") : "no Chrome process marker"}`);
+    }
+    if (existsSync(chromeLog)) t.diagnostic(readFileSync(chromeLog, "utf8").slice(-8000));
+    throw error;
+  }
 });
 
 test("ACC-browser-login-01/03：写入持久 cookie → closeAccount → Cookies 表有行、重开仍在", { timeout: 120_000 }, async () => {

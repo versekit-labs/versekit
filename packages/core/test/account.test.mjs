@@ -9,7 +9,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -18,6 +18,11 @@ import { promisify } from "node:util";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-account-"));
 process.env.HIFABU_HOME = HOME;
+
+let stage = "module initialization";
+process.on("exit", (code) => {
+  if (code !== 0) writeSync(2, `account.test.mjs: PID ${process.pid}, exit code ${code}, stage ${stage}, resources ${process.getActiveResourcesInfo().join(", ")}\n`);
+});
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
@@ -29,8 +34,22 @@ const { approvalPath } = await import("../src/approval.mjs");
 
 const h = createCoreHandlers();
 
-before(() => core.migrate());
-after(() => core.close());
+before(() => {
+  stage = "fixture migration";
+  core.migrate();
+  stage = "running account tests";
+});
+after(() => {
+  stage = "closing fixture database";
+  core.close();
+  stage = "fixture database closed";
+});
+
+function request(url, options = {}) {
+  // Each daemon is scoped to a test. Let its last request release the socket
+  // instead of keeping it in the global fetch pool during shutdown.
+  return fetch(url, { ...options, headers: { ...options.headers, Connection: "close" } });
+}
 
 test("account.add 必填 group：命令表、handler、store 三层都不允许无组账号", () => {
   assert.throws(() => parseArgs(findCommand("account.add"), { platform: "tiktok", name: "无组" }), /缺少参数：group/);
@@ -270,7 +289,7 @@ test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保
   t.after(() => daemon.close());
   const base = `http://127.0.0.1:${daemon.port}`;
   const json = async (res) => ({ status: res.status, body: await res.json() });
-  const post = (path, body) => fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const post = (path, body) => request(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
   const legacyGroup = store.addGroup({ name: "旧账号组" });
   const legacy = store.addAccount({ platform: "xiaohongshu", handle: "主号", displayName: "旧显示名", groupId: legacyGroup.id });
@@ -290,7 +309,7 @@ test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保
   assert.equal(second.body.existed, false);
   assert.notEqual(added.body.id, second.body.id);
 
-  const list = async (group) => (await fetch(`${base}/api/accounts?group=${encodeURIComponent(group.id)}`)).json();
+  const list = async (group) => (await request(`${base}/api/accounts?group=${encodeURIComponent(group.id)}`)).json();
   const listed = await list(group);
   const listedOther = await list(other);
   for (const [view, result] of [[listed, added], [listedOther, second]]) {
@@ -311,7 +330,7 @@ test("ACC-acctname-06：HTTP 接入的同名小红书各占自己的槽位，保
   store.createPublish(target);
   assert.throws(() => store.createPublish(target), /已经发过 小红书 主号/);
 
-  const removed = await json(await fetch(`${base}/api/accounts/${encodeURIComponent(added.body.id)}`, { method: "DELETE" }));
+  const removed = await json(await request(`${base}/api/accounts/${encodeURIComponent(added.body.id)}`, { method: "DELETE" }));
   assert.equal(removed.status, 200);
   assert.equal(removed.body.removed, true);
 
@@ -334,29 +353,32 @@ test("ACC-acctname-06：手机确认页、GET /api/setup 和 vk setup 显示账�
 
   const base = `http://127.0.0.1:${daemon.port}`;
   const approval = `${base}${approvalPath(id)}`;
-  const page = await fetch(approval);
+  const page = await request(approval);
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /小红书 主号 · notify_pending/);
   assert.ok(!html.includes(account.handle));
 
   const input = new URLSearchParams({ decision: "cancel" });
-  const resultPage = await fetch(approval, { method: "POST", body: input });
+  const resultPage = await request(approval, { method: "POST", body: input });
   assert.equal(resultPage.status, 200);
   assert.match(await resultPage.text(), /小红书 主号/);
 
   const expected = "1 个账号登录态失效（小红书 主号）";
-  const response = await fetch(`${base}/api/setup`);
+  const response = await request(`${base}/api/setup`);
   assert.equal(response.status, 200);
   const setup = await response.json();
   const checks = setup.steps.find((step) => step.id === "account").checks;
   assert.equal(checks.find((check) => check.id === "account.healthy").detail, expected);
   const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
-  const { stdout } = await promisify(execFile)(process.execPath, [cli, "setup", "--human"], {
+  const { stdout, stderr } = await promisify(execFile)(process.execPath, [cli, "setup", "--human"], {
     env: { ...process.env, HIFABU_OFFLINE: "1" },
     timeout: 10_000,
+  }).catch((error) => {
+    t.diagnostic(`vk setup: exit code ${error.code}, signal ${error.signal}, killed ${error.killed}\nstdout: ${error.stdout}\nstderr: ${error.stderr}`);
+    throw error;
   });
-  assert.ok(stdout.includes(expected), stdout);
+  assert.ok(stdout.includes(expected), `vk setup exited 0\nstdout: ${stdout}\nstderr: ${stderr}`);
   assert.ok(!stdout.includes(account.handle));
 });
 

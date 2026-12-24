@@ -41,7 +41,8 @@ async function waitUp(port, timeoutMs = 15000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/json/version`);
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(Math.max(1, end - Date.now())) });
+      await r.body?.cancel();
       if (r.ok) return;
     } catch {}
     await sleep(50);
@@ -88,8 +89,7 @@ test("ACC-browser-mem-04：池上限 2，第 3 个排队不报错", async () => 
   for (const id of ["acc_p1", "acc_p2"]) tabs.push(await d.openAccount({ accountId: id }));
   let third = null;
   const p = d.openAccount({ accountId: "acc_p3" }).then((t) => (third = t));
-  await sleep(1500);
-  assert.equal(third, null, "池满时应排队");
+  assert.equal(await until(() => third !== null, 1500), false, "池满时应排队");
   await d.closeAccount("acc_p1"); // 释放槽位
   await p;
   assert.ok(third, "槽位释放后第 3 个应拿到实例");
@@ -120,25 +120,33 @@ test("ACC-browser-mem-02：接管孤儿，空白的空闲后被关；有用户�
   const adopted = await d.adoptOrphanAccounts();
   assert.deepEqual(adopted.sort(), ["acc_orphan_blank", "acc_orphan_busy"]);
 
-  await until(() => !alive(blank), 15000); // 空闲时限 400ms，等到空白孤儿被关
-  await sleep(1000); // 再留几个周期，确认有用户页面的没被强关
-  assert.ok(!alive(blank), "空白孤儿空闲后应被关");
-  assert.ok(alive(busy), "有用户页面的窗口不能被强关");
+  assert.ok(await until(() => !alive(blank), 15000), "空白孤儿空闲后应被关");
+  assert.equal(await until(() => !alive(busy), 1000), false, "有用户页面的窗口不能被强关");
 
   await d.closeAllAccounts(); // 退出时一并收掉
   await until(() => !alive(busy));
   assert.ok(!alive(busy));
 });
 
-test("closeLoginWindow：无头/未知账号不动，有头账号延时后关闭", async () => {
-  assert.equal(await d.closeLoginWindow("acc_nobody"), false);
+test("closeLoginWindow：无头/未知账号不动，有头账号延时后关闭", async (t) => {
+  const accountId = "acc_login";
+  const log = join(HOME, "close-login-cdp.jsonl");
+  const previousIdle = process.env.HIFABU_BROWSER_IDLE_MS;
   process.env.HIFABU_BROWSER_IDLE_MS = "60000";
-  const tab = await d.openAccount({ accountId: "acc_login", headless: false });
-  assert.equal(await d.closeLoginWindow("acc_login", { delayMs: 50 }), true);
-  await sleep(1500);
-  assert.equal(d.hasLiveBrowser("acc_login"), false);
-  void tab;
-  await d.closeAllAccounts();
+  process.env.FAKE_CHROME_CDP_LOG = log;
+  t.after(async () => {
+    delete process.env.FAKE_CHROME_CDP_LOG;
+    process.env.HIFABU_BROWSER_IDLE_MS = previousIdle;
+    await d.closeAllAccounts();
+  });
+  assert.equal(await d.closeLoginWindow("acc_nobody"), false);
+  await d.openAccount({ accountId, headless: false });
+  const { pid, port } = JSON.parse(readFileSync(join(d.accountProfile(accountId), ".vk-driver.json"), "utf8"));
+  assert.equal(await d.closeLoginWindow(accountId, { delayMs: 50 }), true);
+  const closed = await until(() => !d.hasLiveBrowser(accountId) && !alive(pid), 30_000);
+  if (!closed) {
+    assert.fail(`假 Chrome 未退出（PID ${pid}，端口 ${port}，alive=${alive(pid)}）；CDP: ${readFileSync(log, "utf8")}`);
+  }
 });
 
 test("ACC-data-04：采集复用有头实例，后台建标签，且只关自己的标签", async (t) => {

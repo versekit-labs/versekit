@@ -15,6 +15,20 @@ import { promisify } from "node:util";
 
 import { TRANSITIONS, canTransition, issueAccIds, parseVerdict, planQueueRelease, validateScope } from "../../../bin/agentctl.mjs";
 
+const exec = promisify(execFile);
+
+async function runChild(file, args, options) {
+  try {
+    return await exec(file, args, options);
+  } catch (error) {
+    throw new Error([
+      `${file} ${args.join(" ")} failed (code=${error.code}, signal=${error.signal}, killed=${error.killed})`,
+      `stdout: ${error.stdout || "(empty)"}`,
+      `stderr: ${error.stderr || "(empty)"}`,
+    ].join("\n"), { cause: error });
+  }
+}
+
 test("迁移表：只放行定义过的边", () => {
   // 正常接力
   assert.equal(canTransition("triage", "ready"), true);
@@ -255,7 +269,7 @@ async function mockAgentctl(t, routes, overrides) {
   const env = await mockAgentctlEnv(t, routes, overrides);
   const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
   return async (...args) => {
-    const { stdout } = await promisify(execFile)(process.execPath, [script, ...args, "--json"], {
+    const { stdout } = await runChild(process.execPath, [script, ...args, "--json"], {
       env,
       timeout: 10_000,
     });
@@ -385,9 +399,8 @@ test("ACC-harness-verdict-04：已判定的 head 不复派，坏判定告警，�
     ...pulls.map(({ number }, i) => [`issues/${number}/comments`, comments[i]]),
   ]));
   const cwd = fileURLToPath(new URL("../../../", import.meta.url));
-  const exec = promisify(execFile);
   const args = ["bin/agentctl.mjs", "claim", "--role", "acceptance", "--dry-run", "--json"];
-  const { stdout } = await exec(process.execPath, args, { env, cwd, timeout: 10_000 });
+  const { stdout } = await runChild(process.execPath, args, { env, cwd, timeout: 10_000 });
   const eligible = issues.filter((_, i) => cases[i].eligible).map(({ number }) => number);
   assert.deepEqual(JSON.parse(stdout).queue.map(({ number }) => number), eligible);
 });
@@ -395,10 +408,11 @@ test("ACC-harness-verdict-04：已判定的 head 不复派，坏判定告警，�
 test("ACC-harness-merge-01：冲突转 s:changes，列出冲突文件且不增加质量返工轮次", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "agentctl-conflict-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const git = async (...args) => (await promisify(execFile)("git", [
+  const hooks = await mkdtemp(join(dir, "empty-hooks-"));
+  const git = async (...args) => (await runChild("git", [
     "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
-    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
-  ], { cwd: dir })).stdout.trim();
+    "-c", "commit.gpgSign=false", "-c", `core.hooksPath=${hooks}`, ...args,
+  ], { cwd: dir, timeout: 10_000 })).stdout.trim();
   const file = join(dir, "shared file.txt");
   await git("init", "-b", "main");
   await writeFile(file, "common\n");
@@ -411,8 +425,10 @@ test("ACC-harness-merge-01：冲突转 s:changes，列出冲突文件且不增�
   await git("commit", "-m", "head");
   const head = await git("rev-parse", "HEAD");
   await git("switch", "main");
-  await writeFile(file, "base\n");
-  await git("commit", "-am", "base");
+  // Give the checkout and the edit distinct sizes even on a coarse-grained filesystem clock.
+  await writeFile(file, "base-side change\n");
+  await git("add", "--", "shared file.txt");
+  await git("commit", "-m", "base");
   const base = await git("rev-parse", "HEAD");
   const cache = join(dir, ".coordinator.git");
   await git("init", "--bare", cache);
