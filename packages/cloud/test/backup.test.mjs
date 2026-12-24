@@ -62,7 +62,7 @@ function setup(t) {
   seed(dataDir);
   let now = start;
   return {
-    dataDir, backupDir, clock: () => now, at: (days) => { now = start + days * day; },
+    dataDir, backupDir, clock: () => now, at: (days, offsetMs = 0) => { now = start + days * day + offsetMs; },
   };
 }
 
@@ -117,25 +117,53 @@ test("ACC-cloud-12 在线备份读取提交到 WAL 的数据，隔离未提交�
   }
 });
 
+test("ACC-cloud-12 第 14 天保留旧备份，第 15 天启动早晚 35 秒都清理", async (t) => {
+  for (const offset of [-35_000, 35_000]) {
+    await t.test(offset < 0 ? "提前 35 秒" : "延后 35 秒", (t) => {
+      const options = setup(t);
+      const { dataDir, backupDir, at } = options;
+      at(0, 45_000);
+      const first = createBackup(options);
+      const old = join(backupDir, first.id);
+      dropAccount(dataDir);
+
+      at(13, 45_000 + offset);
+      createBackup(options);
+      assert.deepEqual(rows(old, "control.db", "user", "id"), [deleted, keep]);
+
+      at(14, 45_000 + offset);
+      const newest = createBackup(options);
+      assert.equal(newest.accounts, 1);
+      assert.equal(newest.posts, 1);
+      assert.ok(!existsSync(old));
+    });
+  }
+});
+
 test("ACC-cloud-12 两个库都通过检查才发布，删除旧快照并在连续失败期间每日清理超期的最后一份", (t) => {
   const options = setup(t);
   const { dataDir, backupDir, at } = options;
   const first = createBackup(options);
-  at(1);
+  at(1, 45_000);
   const last = createBackup(options);
   dropAccount(dataDir);
   const statsPath = join(dataDir, "stats.db");
   writeFileSync(statsPath, "bad SQLite file");
-  for (let days = 2; days <= 16; days++) {
-    at(days);
+  const fallback = join(backupDir, last.id);
+  for (let days = 2; days <= 15; days++) {
+    at(days, 10_000);
     assert.throws(() => createBackup(options), /database|SQLite/i);
-    assert.equal(lastBackupAt(backupDir), start + day);
+    assert.equal(lastBackupAt(backupDir), last.at);
     assert.ok(!readdirSync(backupDir).some((name) => name.startsWith(".staging-")));
+    if (days === 14) assert.deepEqual(rows(fallback, "control.db", "user", "id"), [deleted, keep]);
   }
   assert.ok(!existsSync(join(backupDir, first.id)));
-  const fallback = join(backupDir, last.id);
   assert.deepEqual(rows(fallback, "control.db", "user", "id"), [keep]);
   assert.deepEqual(rows(fallback, "stats.db", "stat_post", "user_id"), [keep]);
+
+  at(16, 10_000);
+  assert.throws(() => createBackup(options), /database|SQLite/i);
+  assert.equal(lastBackupAt(backupDir), last.at);
 
   writeFileSync(join(dataDir, "account-deletions.json"), "{}");
   at(17);
@@ -234,7 +262,10 @@ test("ACC-cloud-12 显式确认故障隔离，跨卷核对原件，替换失败�
   assert.deepEqual(rows(dataDir, "stats.db", "stat_post", "user_id"), [deleted, keep]);
   assert.throws(() => restoreBackup({ ...settings, backupId: restored.quarantineId }), /备份编号无效/);
   assert.equal(lastBackupAt(backupDir), daily.at);
-  at(14);
+  at(13, 35_000);
+  createBackup(options);
+  assert.ok(existsSync(quarantine));
+  at(14, -35_000);
   createBackup(options);
   assert.ok(!existsSync(quarantine));
 });

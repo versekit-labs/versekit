@@ -3,6 +3,7 @@ Description=Daily Hifabu account and post database backup
 
 [Timer]
 OnCalendar=*-*-* 03:15:00 UTC
+AccuracySec=1s
 Persistent=true
 
 [Install]

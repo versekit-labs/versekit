@@ -91,6 +91,8 @@ test("ACC-cloud-12 备份 timer 每日补跑，独立放行备份库目录", () 
   assert.match(backup, /^UMask=0077$/m);
   const timer = read("hifabu-cloud-backup.timer");
   assert.match(timer, /^OnCalendar=\*-\*-\* 03:15:00 UTC$/m);
+  assert.match(timer, /^AccuracySec=1s$/m);
+  assert.doesNotMatch(timer, /^RandomizedDelaySec=/m);
   assert.match(timer, /^Persistent=true$/m);
   assert.match(timer, /^WantedBy=timers\.target$/m);
   assert.match(read("deploy.sh"), /^systemctl enable --now "\$BACKUP_TIMER"$/m);

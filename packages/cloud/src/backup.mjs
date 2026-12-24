@@ -10,7 +10,8 @@ import { assertNoPendingRestore, databaseLock, lockCloudData, restorePendingPath
 import { controlApplicationId, openControlStore, reservePrivateFile } from "./control-store.mjs";
 import { openStatsStore, statsApplicationId } from "./stats-store.mjs";
 
-const retentionMs = 14 * 86_400_000;
+// Allow the day-15 job to start earlier than the one that created the backup.
+const retentionMs = 14 * 86_400_000 - 3_600_000;
 export const backupWarningMs = 36 * 3_600_000;
 export const defaultBackupDir = "/var/lib/hifabu-cloud-backups";
 const databases = [
@@ -155,14 +156,18 @@ function removePair(directory) {
   rmSync(directory, { recursive: true, force: true });
 }
 
+function isExpired(at, now) {
+  return now - at >= retentionMs;
+}
+
 function pruneBackups(backupDir, dataDir, now, { scrub = true } = {}) {
   const entries = snapshots(backupDir);
   const latest = entries.find(({ kind }) => kind === "daily");
   for (const entry of entries) {
-    if (now - entry.at < retentionMs || entry === latest) continue;
+    if (entry === latest || !isExpired(entry.at, now)) continue;
     removePair(join(backupDir, entry.id));
   }
-  if (!scrub || !latest || now - latest.at < retentionMs) return;
+  if (!scrub || !latest || !isExpired(latest.at, now)) return;
   const directory = join(backupDir, latest.id);
   try {
     checkPair(directory);
