@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,9 @@ async function packagedBundle(dir) {
   if (process.platform === "win32") {
     // Exercise the standalone bundle on runners without the POSIX release tools.
     await exec(process.execPath, [join(root, "scripts/build-maker-client.mjs"), "--out-dir", output], { timeout: 15_000 });
+    const metadata = join(output, ".claude-plugin");
+    mkdirSync(metadata);
+    copyFileSync(join(root, "plugins", "hifabu", ".claude-plugin", "plugin.json"), join(metadata, "plugin.json"));
     return join(output, "lib", "hifabu.mjs");
   }
   await exec(process.execPath, [join(root, "deploy/hifabu/publish-plugin.mjs"), "--dry-run", "--output-dir", output], {
