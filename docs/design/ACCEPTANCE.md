@@ -1371,7 +1371,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
    为继续实测，通过原测试 Chrome 的本机调试接口打开并激活创作者中心标签页。所有者用测试号扫码后，页面跳转到 `/creator-micro/home`，显示「发布视频」「内容管理」。产品的 `hifabu account login acc_qtkjdep6ya --status` 仍返回 `"state": "idle"`。正常关闭这个测试 Chrome 后再次运行 `hifabu account check acc_qtkjdep6ya`，实测退出 0 并返回 `"state": "ok"`。随后同一账号的新 Chrome 由后台服务启动，保留了扫码后的登录态。
 
-4. **扫码后注销重登待人工。** 所有者确认 12-22 21:03 左右曾重新登录 Windows，早于本次扫码，未按工单顺序在扫码后再次注销重登。`Get-ScheduledTask -TaskName 'com.hifabu.daemon'` 返回 `State=Running`、`LogonType=Interactive`、`Trigger=MSFT_TaskLogonTrigger`。`Get-ScheduledTaskInfo -TaskName 'com.hifabu.daemon'` 返回 `LastRunTime=2026/12/22 21:03:29`，与 Session 3 的 Explorer 启动时间一致。后台 Node 于 21:03:35 和 21:03:37 启动，Chrome PID 18116 于 21:03:45 启动。`Get-CimInstance Win32_Process` 确认当时的 Chrome 使用测试账号 `acc_qtkjdep6ya` 的 `.local\state\versekit\browser` 下目录和 `--remote-debugging-port=9688`，桌面上的窗口标题为「新标签页 - Google Chrome」。`(iwr http://127.0.0.1:8787/today -UseBasicParsing).StatusCode` 返回 `200`。
+4. **本轮未按工单顺序核验扫码后注销重登。** 所有者确认 12-22 21:03 左右曾重新登录 Windows，早于本次扫码。该次登录后，`Get-ScheduledTask -TaskName 'com.hifabu.daemon'` 返回 `State=Running`、`LogonType=Interactive`、`Trigger=MSFT_TaskLogonTrigger`。`Get-ScheduledTaskInfo -TaskName 'com.hifabu.daemon'` 返回 `LastRunTime=2026/12/22 21:03:29`，与 Session 3 的 Explorer 启动时间一致。后台 Node 于 21:03:35 和 21:03:37 启动，Chrome PID 18116 于 21:03:45 启动。`Get-CimInstance Win32_Process` 确认当时的 Chrome 使用测试账号 `acc_qtkjdep6ya` 的 `.local\state\versekit\browser` 下目录和 `--remote-debugging-port=9688`，桌面上的窗口标题为「新标签页 - Google Chrome」。`(iwr http://127.0.0.1:8787/today -UseBasicParsing).StatusCode` 返回 `200`。
 
 5. **测试视频发布不通过。** 用 FFmpeg 生成 7 秒、720×1280 的 H.264/AAC MP4，只含测试图案和静音。在测试机上运行 `hifabu publish <测试视频路径> --to douyin --group win1041 --title "测试 Hifabu 0.4.19 Windows #1041"`，返回 `publishId=pub_xdv91gmndh` 和 `state=pending_confirm`。`hifabu publish now pub_xdv91gmndh` 返回 `state=queued`、`runId=run_kvfrk1zafs`。`hifabu events --since 1798013180000` 记录 `pending_confirm → queued → auto_running`，三次执行的原始原因如下。
 
@@ -1412,7 +1412,15 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 5. **卸载复测通过。** 先结束发布监测，单独运行 `hifabu service uninstall`，退出 0。返回 `ok=true`、`manager=schtasks`、`purged=[]`，`removed` 列出 `com.hifabu.daemon` 及安装目录的 `app`、`node`、`bin`。卸载后仅用 Windows 命令核对。`Get-ScheduledTask` 找不到该任务，`Get-NetTCPConnection -LocalPort 8787 -State Listen` 无监听，`Test-Path` 确认 `C:\Users\zhcic\.versekit` 已删除，当前用户 PATH 已无其 `bin`，`Get-CimInstance Win32_Process` 未发现本次测试的 Chrome 或守护进程。配置目录 `C:\Users\zhcic\.config\versekit`、数据目录 `C:\Users\zhcic\.local\state\versekit`、`vk.db` 和测试号浏览器目录均保留。
 
-**ACC-win-06 结果为未全通过。** 0.4.19 体检提示不符，且产品登录入口重开失败。0.4.20 的扫码、发布、升级、同版重装及卸载均有真机结果。扫码后再注销重登仍待人工核验。
+6. **卸载后重新安装及保留数据通过。** 为补测登录后恢复，再跑 `irm https://hifabu.com/download/install.ps1 | iex`，退出 0，打印「› 已安装 0.4.20」。`hifabu version --json` 显示 `0.4.20+1eeacd5` 和 `installedAt=2026-12-23T12:59:00Z`，`/today` 返回 `200`。`hifabu work show work_dfnebp2vtt` 退出 0，原发布记录仍为 `published`，作品 ID 仍为 `7722480904513277218`。第一次 `hifabu account check acc_qtkjdep6ya` 退出 1，报「连不上端口 9688 的 Chrome：fetch failed」。同一命令第二次退出 0、返回 `state=ok`。
+
+#### #1041 重启后登录补测（2026-12-24）
+
+所有者用重启后登录代替单独注销重登。操作前最后一轮远程检查中，Windows 会话日志记录 Session 1 于 12-23 11:44:11 UTC 登录，Explorer PID 8904 于 11:44:12 启动。`com.hifabu.daemon` 为 `Running`，最后启动于 12:59:14 UTC，监听 8787 的守护进程 PID 508 于 12:59:19 UTC 启动。
+
+1. **重启后登录时后台自动启动通过。** 首次检查仅用 Windows 系统命令和本机 HTTP 请求。`Get-CimInstance Win32_OperatingSystem` 记录开机时间为 03:17:27 UTC。Windows 会话日志事件 21 记录 03:17:35.568 UTC 登录，Explorer PID 8820 于 03:17:36.064 UTC 在 Session 1 启动。`Get-ScheduledTaskInfo` 显示任务运行时间为 03:17:35 UTC，`Get-ScheduledTask` 显示状态为 `Running`。`Get-NetTCPConnection -LocalPort 8787 -State Listen` 记录监听进程 PID 19448，`Get-Process` 记录其于 03:17:42.837 UTC 在 Session 1 启动。此时 `/today` 返回 `200`，所有者与 worker 均未手动启动 Hifabu。
+2. **桌面打开测试 Chrome 和保留登录通过。** 首次检查时，`Get-CimInstance Win32_Process` 未发现使用测试号浏览器目录的 Chrome。随后执行 `hifabu account login acc_qtkjdep6ya --open`，退出 0，返回 `"opened": true`。Chrome PID 22812 于 03:19:33.524 UTC 在 Session 1 启动，主窗口可见，标题为「抖音创作者中心 - Google Chrome」。没有重新扫码，`hifabu account check acc_qtkjdep6ya` 退出 0，返回 `state=ok`。
+3. **实际版本和网络。** `hifabu version --json` 显示 `0.4.21+1eda7ac`、`installedAt=2026-12-23T19:00:24Z`，更新记录为从 `0.4.20+1eeacd5` 升至 `0.4.21+1eda7ac`。同时只读查询 Clash 的 `/rules` 和 `/connections`，看到 `douyin.com` 的 `DomainSuffix` 规则指向 `DIRECT`，实际 `creator.douyin.com` 连接命中该规则并走 `DIRECT`。
 
 ### 小红书发布：地理位置弹窗和扫码验证不再卡住（2026-12-23）
 
