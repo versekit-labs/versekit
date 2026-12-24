@@ -11,6 +11,7 @@ import { arch, platform, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { formatBytes, renderDownloadPage, renderUnavailablePage } from "../../../site/download/render.mjs";
 import { fakeRelease, installTestScope, NODE_VERSION } from "./install-fixtures.mjs";
 
@@ -113,7 +114,7 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.match(htmlB, /https:\/\/hifabu\.com\/download\/0\.9\.1\/install\.sh/);
 
   // 2) 设计稿 §3.1 的 9 块都在，且第一块（hero 之后、安装之前）讲同网络
-  const sectionIds = [...htmlA.matchAll(/<section\b[^>]*>/g)].map((m) => m[0]);
+  const sectionIds = [...htmlA.matchAll(/<section\b(?![^>]*class="platform-install")[^>]*>/g)].map((m) => m[0]);
   assert.equal(sectionIds.length, 9);
   assert.match(sectionIds[0], /class="hero"/);
   assert.match(sectionIds[1], /id="network"/);
@@ -169,7 +170,7 @@ test("ACC-win-05: 下载页包含 Windows 安装说明且文档已去掉「不�
   assert.doesNotMatch(htmlA, /不支持 Windows|Windows is not supported/i);
 
   // 独立 Windows 安装块（带锚点），包含打开方式、版本锁定的可复制一行命令、不需要管理员、自动开浏览器
-  const winBlock = htmlA.match(/<div id="install-windows"[^>]*>([\s\S]*?)<\/div>\s*<\/section>/)?.[1];
+  const winBlock = htmlA.match(/<section id="install-windows"[^>]*>([\s\S]*?)<\/section>/)?.[1];
   assert.ok(winBlock, "下载页应包含 #install-windows 安装说明块");
   assert.match(winBlock, /右键点击开始菜单选「终端」/);
   assert.match(winBlock, /不需要管理员/);
@@ -187,6 +188,64 @@ test("ACC-win-05: 下载页包含 Windows 安装说明且文档已去掉「不�
   const surfaceBrief = readFileSync(join(REPO, ".impeccable/surfaces/site-download-index-html.md"), "utf8");
   assert.doesNotMatch(designDoc, /不支持 Windows|Windows 不支持|不做 Windows/);
   assert.doesNotMatch(surfaceBrief, /不支持 Windows|Windows 不支持|不做 Windows/);
+});
+
+test("ACC-win-08: 下载入口按系统推荐，锚点优先，静态页面保留完整步骤", () => {
+  const html = renderDownloadPage({ manifest: sampleManifest(), installSha256: "c".repeat(64) });
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const ids = ["install-macos", "install-windows"];
+  assert.deepEqual([...html.matchAll(/<a href="#(install-(?:macos|windows))"[^>]*>下载 (?:Mac|Windows) 版<\/a>/g)]
+    .map((match) => match[1]), ids);
+  assert.deepEqual([...html.matchAll(/<section id="(install-(?:macos|windows))"(?![^>]*\bhidden\b)[^>]*>[\s\S]*?<code>(?:curl|irm)\b/g)]
+    .map((match) => match[1]), ids);
+  assert.doesNotMatch(html, /Windows 安装说明|<a[^>]*class="primary"/);
+
+  const cases = [
+    ["Windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0", 0, "windows"],
+    ["Mac", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15", 0, "macos"],
+    ["iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 Safari/604.1", 5, null],
+    ["Android", "Mozilla/5.0 (Linux; Android 15) Chrome/131.0.0.0 Mobile Safari/537.36", 5, null],
+    ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15", 5, null],
+    ["Linux", "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0", 0, null],
+    ["Unknown", "UnknownBrowser/1.0", 0, null],
+    ["Windows client hint", "UnknownBrowser/1.0", 10, "windows", { platform: "Windows", mobile: false }],
+  ];
+  for (const [label, userAgent, maxTouchPoints, expected, userAgentData] of cases) {
+    const recommended = new Set();
+    const scrolled = [];
+    const buttons = ids.map((id) => ({ id, classList: { add: () => recommended.add(id) } }));
+    const steps = ids.map((id) => ({ id, scrollIntoView: () => scrolled.push(id) }));
+    const group = (children) => ({
+      children,
+      get firstElementChild() { return children[0]; },
+      prepend(node) { children.unshift(...children.splice(children.indexOf(node), 1)); },
+    });
+    const groups = { "download-actions": group(buttons), "install-platforms": group(steps) };
+    groups["download-actions"].querySelector = (selector) => buttons.find(({ id }) => selector === `[href="#${id}"]`);
+    const location = { hash: label === "Windows" ? "#install-macos" : "" };
+    let onHashChange;
+    runInNewContext(script, {
+      navigator: { userAgent, maxTouchPoints, userAgentData },
+      location,
+      document: { getElementById: (id) => groups[id] ?? steps.find((step) => step.id === id), addEventListener() {} },
+      window: { addEventListener(event, listener) { assert.equal(event, "hashchange"); onHashChange = listener; } },
+    });
+    assert.deepEqual([...recommended], expected ? [`install-${expected}`] : [], label);
+    assert.equal(buttons[0].id, `install-${expected || "macos"}`, label);
+    assert.equal(steps[0].id, location.hash.slice(1) || `install-${expected || "macos"}`, label);
+    for (const id of ids.toReversed()) {
+      const moved = steps[0].id !== id;
+      scrolled.length = 0;
+      location.hash = `#${id}`;
+      onHashChange();
+      assert.equal(steps[0].id, id, label);
+      assert.deepEqual(scrolled, moved ? [id] : [], label);
+      assert.deepEqual(steps.map((step) => step.id).sort(), ids, label);
+    }
+    location.hash = "";
+    onHashChange();
+    assert.equal(steps[0].id, `install-${expected || "macos"}`, label);
+  }
 });
 
 test("ACC-release-05: 官网页头导航与首页链接指向下载页，插件页不链回下载页", () => {

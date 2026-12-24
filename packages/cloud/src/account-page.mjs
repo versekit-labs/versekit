@@ -103,12 +103,19 @@ function render(title, content, { session, owner, admin = false, copy = false } 
   return page(title, content, { header, extraStyle: style, mainClass: admin ? "wide admin" : "wide", script: copy ? copyScript : "" });
 }
 
-function downloadPanel(downloadUrl) {
-  const href = downloadUrl || "/download/";
-  const windowsHref = `${href.split("#")[0]}#install-windows`;
+function downloadPanel(downloadUrl, downloadPlatform) {
+  const options = [
+    { platform: "macos", href: downloadUrl || "/download/#install-macos", label: "下载 Mac 版" },
+    { platform: "windows", href: "/download/#install-windows", label: "下载 Windows 版" },
+  ];
+  if (downloadPlatform === "windows") options.reverse();
+  const links = options.map(({ platform, href, label }) => {
+    const style = platform === downloadPlatform ? "primary" : "link-secondary";
+    return `<a class="${style}" href="${escapeHtml(href)}">${label}</a>`;
+  }).join("");
   return `<section class="panel"><h2>下载发布机</h2>
     <p class="sub">装在和你手机同一个网络的那台电脑上。平台账号只在这台电脑上登录。</p>
-    <div class="actions"><a class="primary" href="${escapeHtml(href)}">下载 Mac 版</a><a class="link-secondary" href="${escapeHtml(windowsHref)}">Windows 安装说明</a></div>
+    <div class="actions">${links}</div>
     <p class="sub">打开下载页查看当前版本、校验值和安装步骤。</p></section>`;
 }
 
@@ -161,10 +168,11 @@ function relayPanel({ enabled, requestedAt, closedAt, capacityBytes, usedBytes }
   return `<section class="panel"><h2>两台电脑之间传片</h2>${content}</section>`;
 }
 
-export function accountPage({ session, owner, grant, machines, downloadUrl, now }) {
+export function accountPage({ session, owner, grant, machines, downloadUrl, downloadPlatform, now }) {
+  const download = downloadPanel(downloadUrl, downloadPlatform);
   return render("我的 Hifabu", `<h1>我的 Hifabu</h1>
-    ${session ? `<div class="two">${downloadPanel(downloadUrl)}${pluginPanel()}</div>
-      ${machinesPanel(machines, now)}${relayPanel(grant)}` : downloadPanel(downloadUrl)}`, { session, owner, copy: Boolean(session) });
+    ${session ? `<div class="two">${download}${pluginPanel()}</div>
+      ${machinesPanel(machines, now)}${relayPanel(grant)}` : download}`, { session, owner, copy: Boolean(session) });
 }
 
 function adminRow({ id, email, providers, machines, enabled, requestedAt, closedAt, capacityBytes, usedBytes, lastActivityAt }, now) {

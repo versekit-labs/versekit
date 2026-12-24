@@ -89,6 +89,8 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
     const page = await html("/account");
     assert.ok(page.includes('href="/download/">下载</a>'));
     assert.ok(page.includes(`href="${downloadUrl}"`));
+    assert.ok(page.includes('href="/download/#install-windows">下载 Windows 版</a>'));
+    assert.doesNotMatch(page, /\/hifabu\.dmg#install-windows/);
     assert.doesNotMatch(page, /第一次打开会被系统拦一下|仍要打开/);
     assert.doesNotMatch(page, /给 Claude 装插件|我的机器|申请开通/);
     assert.equal(await (await fetch(downloadUrl)).text(), "local Mac installer");
@@ -284,7 +286,7 @@ test("ACC-cloud-05/06: 公开下载、传片申请、按账号统计、所有者
   });
 });
 
-test("ACC-release-05: 未配置 HIFABU_MAC_DOWNLOAD_URL 时「我的 Hifabu」默认链到 /download/", async (t) => {
+test("ACC-release-05 / ACC-win-08: 账号页按系统推荐，并直达默认安装步骤", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "hifabu-account-dl-"));
   const google = await fakeGoogle(Date.now);
   const listener = createServer();
@@ -296,12 +298,34 @@ test("ACC-release-05: 未配置 HIFABU_MAC_DOWNLOAD_URL 时「我的 Hifabu」�
     await Promise.all([close(listener), close(google.server)]);
     rmSync(root, { recursive: true, force: true });
   });
-  const res = await fetch(new URL("/account", origin), { headers: { Accept: "text/html" } });
-  assert.equal(res.status, 200);
-  const page = await res.text();
-  assert.ok(page.includes('href="/download/">下载</a>'));
-  assert.ok(page.includes('href="/download/">下载 Mac 版</a>'));
-  assert.ok(page.includes('href="/download/#install-windows">Windows 安装说明</a>'));
-  assert.doesNotMatch(page, /Windows 版还没有|暂未提供|第一次打开会被系统拦一下|仍要打开/);
-  assert.doesNotMatch(page, /<code[\s>]|install\.ps1|install\.sh|\birm\s|\bcurl\s/);
+  const macSafari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15";
+  const cases = [
+    ["Windows", { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0" }, "windows"],
+    ["Mac", { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Firefox/133.0" }, "macos"],
+    ["iPhone", { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 Safari/604.1" }, null],
+    ["Android", { "User-Agent": "Mozilla/5.0 (Linux; Android 15) Chrome/131.0.0.0 Mobile Safari/537.36" }, null],
+    ["Mac 或桌面模式的 iPad", { "User-Agent": macSafari }, null],
+    ["Linux", { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0" }, null],
+    ["认不出", { "User-Agent": "" }, null],
+    ["系统提示", { "User-Agent": macSafari, "Sec-CH-UA-Platform": '"macOS"' }, "macos"],
+    ["手机提示", { "Sec-CH-UA-Platform": '"Windows"', "Sec-CH-UA-Mobile": "?1" }, null],
+  ];
+  for (const [name, headers, recommended] of cases) {
+    const res = await fetch(new URL("/account", origin), { headers: { Accept: "text/html", ...headers } });
+    assert.equal(res.status, 200, name);
+    assert.equal(res.headers.get("cache-control"), "no-store", name);
+    assert.deepEqual(res.headers.get("vary").toLowerCase().split(/,\s*/), [
+      "user-agent", "sec-ch-ua-platform", "sec-ch-ua-mobile",
+    ], name);
+    assert.match(res.headers.get("content-security-policy"), /default-src 'none'/, name);
+    const page = await res.text();
+    const links = [...page.matchAll(/<a class="([^"]+)" href="\/download\/#install-(macos|windows)">下载 (Mac|Windows) 版<\/a>/g)]
+      .map((match) => match.slice(1));
+    const mac = [recommended === "macos" ? "primary" : "link-secondary", "macos", "Mac"];
+    const windows = [recommended === "windows" ? "primary" : "link-secondary", "windows", "Windows"];
+    assert.deepEqual(links, recommended === "windows" ? [windows, mac] : [mac, windows], name);
+    assert.match(page, /href="\/download\/">下载<\/a>/, name);
+    assert.doesNotMatch(page, /Windows 安装说明|Windows 版还没有|暂未提供|第一次打开会被系统拦一下|仍要打开/, name);
+    assert.doesNotMatch(page, /<script|<code[\s>]|install\.ps1|install\.sh|\birm\s|\bcurl\s/, name);
+  }
 });

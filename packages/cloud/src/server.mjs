@@ -116,6 +116,19 @@ function macDownloadUrl(value) {
   return url.href;
 }
 
+function accountDownloadPlatform(headers) {
+  const agent = headers["user-agent"] ?? "";
+  if (headers["sec-ch-ua-mobile"] === "?1" || /Android|iPhone|iPad|iPod|Mobile/i.test(agent)) return null;
+  const platform = headers["sec-ch-ua-platform"];
+  if (platform === '"Windows"') return "windows";
+  if (platform === '"macOS"') return "macos";
+  if (platform) return null;
+  if (/\bWindows NT\b/.test(agent)) return "windows";
+  // Safari's desktop user agent alone cannot distinguish an iPad from a Mac.
+  if (/\(Macintosh;[^)]*Mac OS X\b/.test(agent) && /\b(?:Chrome|Chromium|Firefox)\//.test(agent)) return "macos";
+  return null;
+}
+
 export function createCloudServer({
   origin: configuredOrigin,
   dataDir,
@@ -478,7 +491,11 @@ export function createCloudServer({
         const session = sessionFor(req);
         const grant = session && await grantFor(session.id);
         const machines = session ? store.listMachines(session.id) : [];
-        return html(res, 200, accountPage({ session, owner: isOwner(session), grant, machines, downloadUrl, now: clock() }));
+        res.setHeader("Vary", "User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile");
+        return html(res, 200, accountPage({
+          session, owner: isOwner(session), grant, machines, downloadUrl,
+          downloadPlatform: accountDownloadPlatform(req.headers), now: clock(),
+        }));
       }
       if (req.method === "GET" && url.pathname === "/admin") {
         const session = sessionFor(req);
