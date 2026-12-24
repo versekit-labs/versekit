@@ -12,6 +12,7 @@ import { adminPage } from "../src/account-page.mjs";
 import { backupWarningMs, createBackup, lastBackupAt, restoreBackup } from "../src/backup.mjs";
 import { lockCloudData } from "../src/backup-lock.mjs";
 import { openControlStore } from "../src/control-store.mjs";
+import { openFeedbackStore } from "../src/feedback-store.mjs";
 import { openSamplesStore } from "../src/samples-store.mjs";
 import { openStatsStore } from "../src/stats-store.mjs";
 
@@ -88,6 +89,13 @@ test("ACC-cloud-12 在线备份读取提交到 WAL 的数据，隔离未提交�
   const options = setup(t);
   const { dataDir, backupDir } = options;
   writeFileSync(join(dataDir, "machine-signing-key.pem"), "private key marker");
+  const feedback = openFeedbackStore(dataDir, { clock: () => start });
+  try {
+    const { id } = feedback.submit(keep, { clientId: "demo-feedback", body: "演示原文", policyVersion: "demo-v1" });
+    feedback.saveImage(keep, id, { clientId: "demo-image", bytes: Buffer.from("demo screenshot"), mediaType: "image/png" });
+  } finally {
+    feedback.close();
+  }
   const samples = openSamplesStore(join(dataDir, "samples.db"), { clock: () => start, onCleanupError: assert.fail });
   try {
     samples.save(keep, { id: "separate-sample", platform: "test", capturedAt: start, responsesJson: JSON.stringify([{ sample }]) });
