@@ -9,6 +9,7 @@ import { lastBackupAt } from "./backup.mjs";
 import { lockCloudData } from "./backup-lock.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
+import { createFeedbackApi } from "./feedback-api.mjs";
 import { openFeedbackStore } from "./feedback-store.mjs";
 import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
 import { linkPage, loginPage, loginStyleHash } from "./login-page.mjs";
@@ -134,6 +135,7 @@ export function createCloudServer({
   clock = Date.now,
   sampleQuotas,
   feedbackQuotas,
+  feedbackPolicyVersion,
 }) {
   const origin = publicOrigin(configuredOrigin);
   if (typeof dataDir !== "string" || !dataDir.trim()) throw new Error("请配置 Hifabu 独立数据目录。");
@@ -192,7 +194,7 @@ export function createCloudServer({
     if (!feedback) {
       try {
         feedback = openFeedbackStore(dataDir, {
-          clock, quotas: feedbackQuotas, onError: (code) => log.record(code),
+          clock, quotas: feedbackQuotas,
           isDeleting: (id) => isDeleting(id) || deletions.has(id),
         });
       } catch {
@@ -224,6 +226,11 @@ export function createCloudServer({
 
   const isOwner = (session) => Boolean(session && session.email === ownerEmail);
   const sessionFor = (req) => store.session(readCookie(req, sessionCookieName));
+  const feedbackApi = createFeedbackApi({
+    store, withFeedback, sessionFor, isOwner, readSmallBody, json, log,
+    isDeleting: (id) => isDeleting(id) || deletions.has(id),
+    configuredVersion: feedbackPolicyVersion,
+  });
   const wantsHtml = (req) => req.headers.accept?.includes("text/html");
 
   function samplePublisher(req, command) {
@@ -545,6 +552,7 @@ export function createCloudServer({
         const { permission } = command;
         if (command.cli.loopbackOnly && !isLoopbackSampleRequest(req)) throw new SamplesError("samples_not_found");
         if (route.command === "samples.push") return await pushSample(req, res, command);
+        if (command.name.startsWith("feedback.")) return await feedbackApi(req, res, url, route, command);
         if (permission === "machine") return await statsApi(req, res, route.command);
         const sessionNeeded = permission === "session" || permission === "owner";
         let session = sessionNeeded ? sessionFor(req) : null;

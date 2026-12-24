@@ -2,6 +2,8 @@
 
 import { readFileSync } from "node:fs";
 import { CLOUD_COMMANDS, CLOUD_HOST_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
+import { activityMessage } from "./activity-log.mjs";
+import { callFeedback } from "./feedback-client.mjs";
 import { sessionCookieName } from "./server.mjs";
 import { callCloud, cloudTextArgs, publicOrigin } from "./transport.mjs";
 
@@ -78,18 +80,28 @@ try {
         console.log(JSON.stringify({ loginUrl: new URL(browserPath, origin).href }));
       } else {
         const token = process.env.HIFABU_SESSION_TOKEN;
-        if (token && !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error("Hifabu 会话凭据格式不正确。");
         const credential = process.env.HIFABU_DEVICE_CREDENTIAL;
-        const machineRequest = ["link", "device", "machine"].includes(command.permission);
-        if (machineRequest && !/^[A-Za-z0-9_-]{43}$/.test(credential ?? "")) throw new Error("请提供有效的 Hifabu 机器凭据。");
-        const headers = machineRequest ? { Authorization: `Bearer ${credential}` } : token ? { Cookie: `${sessionCookieName}=${token}` } : {};
-        const params = bodyFromStdin ? stdinArgs() :
-          cloudTextArgs(command, Object.fromEntries(values.map((value, index) => [keys[index], value])));
+        const feedback = command.name.startsWith("feedback.");
+        const useBearer = ["link", "device", "machine"].includes(command.permission) ||
+          (command.permission === "feedback" && Boolean(credential));
+        if (!feedback && token && !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error("Hifabu 会话凭据格式不正确。");
+        if (!feedback && useBearer && !/^[A-Za-z0-9_-]{43}$/.test(credential ?? "")) {
+          throw new Error("请提供有效的 Hifabu 机器凭据。");
+        }
+        const headers = useBearer ? { Authorization: `Bearer ${credential}` } : token ? { Cookie: `${sessionCookieName}=${token}` } : {};
         try {
-          console.log(JSON.stringify(await callCloud(origin, command.name, params, headers)));
+          const params = bodyFromStdin ? (feedback ? readFileSync(0) : stdinArgs()) :
+            cloudTextArgs(command, Object.fromEntries(values.map((value, index) => [keys[index], value])));
+          const call = feedback ? callFeedback : callCloud;
+          console.log(JSON.stringify(await call(origin, command.name, params, headers)));
         } catch (error) {
-          if (!error.status) throw error;
-          console.log(JSON.stringify({ error_code: error.code, message: error.message }));
+          if (!feedback && !error.status) throw error;
+          const code = error.code ?? "feedback_invalid";
+          const message = error.code ? error.message : activityMessage(code);
+          console.log(JSON.stringify({ error_code: code, message,
+            ...(feedback && error.field && { field: error.field }),
+            ...(feedback && Object.hasOwn(error, "retryAt") && { retryAt: error.retryAt }),
+          }));
           process.exitCode = 1;
         }
       }
