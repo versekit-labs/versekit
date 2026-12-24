@@ -1424,6 +1424,8 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 2. **桌面打开测试 Chrome 和保留登录通过。** 首次检查时，`Get-CimInstance Win32_Process` 未发现使用测试号浏览器目录的 Chrome。随后执行 `hifabu account login acc_qtkjdep6ya --open`，退出 0，返回 `"opened": true`。Chrome PID 22812 于 03:19:33.524 UTC 在 Session 1 启动，主窗口可见，标题为「抖音创作者中心 - Google Chrome」。没有重新扫码，`hifabu account check acc_qtkjdep6ya` 退出 0，返回 `state=ok`。
 3. **实际版本和网络。** `hifabu version --json` 显示 `0.4.21+1eda7ac`、`installedAt=2026-12-23T19:00:24Z`，更新记录为从 `0.4.20+1eeacd5` 升至 `0.4.21+1eda7ac`。同时只读查询 Clash 的 `/rules` 和 `/connections`，看到 `douyin.com` 的 `DomainSuffix` 规则指向 `DIRECT`，实际 `creator.douyin.com` 连接命中该规则并走 `DIRECT`。
 
+**ACC-win-06 补测通过。** 0.4.19 首测问题如上。0.4.20 补齐了扫码、发布、升级、同版重装、卸载及重装后的数据保留，0.4.21 用重启后登录核验任务计划的用户登录触发、可见 Chrome 和账号登录保留。
+
 ### 小红书发布：地理位置弹窗和扫码验证不再卡住（2026-12-23）
 
 所有者 12-23，Mac 发布机：小红书「一直发布不成功」。经过是：先卡在网页申请地理位置权限，手动点掉；再卡在扫码安全验证，扫完之后流程停住，最后手动点了「发布」。代码里小红书发布没有处理这两种情况：没有预先设定位置权限；`publish()` 不识别安全验证，点「发布」后 120 秒没结果就离开发表页去笔记管理核对。
