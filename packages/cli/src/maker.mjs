@@ -344,15 +344,31 @@ async function makerGroupList(connection, direct) {
 
 function fileUploadState(directory) {
   const filePath = (id) => join(directory, id + ".json");
-  function records() {
+  function records({ skip, onReadBusy } = {}) {
+    if (skip?.(null)) return [];
     let files;
     try {
-      files = readdirSync(directory);
+      files = retryFileSync(() => readdirSync(directory));
     } catch (error) {
       if (error.code === "ENOENT") return [];
-      throw error;
+      if (!onReadBusy || !isWindowsFileBusy(error)) throw error;
+      onReadBusy(null, error);
+      return [];
     }
-    return files.filter((name) => queueFilename.test(name)).map((name) => readJson(join(directory, name))).filter(Boolean);
+    const rows = [];
+    for (const name of files) {
+      if (!queueFilename.test(name)) continue;
+      const id = name.slice(0, -5);
+      if (skip?.(id)) continue;
+      try {
+        const row = readJson(join(directory, name));
+        if (row) rows.push(row);
+      } catch (error) {
+        if (!onReadBusy || !isWindowsFileBusy(error)) throw error;
+        onReadBusy(id, error);
+      }
+    }
+    return rows;
   }
 
   function save(id, record) {
@@ -363,7 +379,7 @@ function fileUploadState(directory) {
   }
 
   return {
-    jobs: () => records().flatMap(({ job }) => job ? [job] : []).sort((a, b) => a.createdAt - b.createdAt),
+    jobs: (scan) => records(scan).flatMap(({ job }) => job ? [job] : []).sort((a, b) => a.createdAt - b.createdAt),
     failures: () => records().flatMap(({ failure }) => failure ? [failure] : []),
     notices: () => records().flatMap(({ receipt }) => receipt && Date.now() - receipt.updatedAt < RETENTION_MS ? [receipt] : []),
     receipt: (id) => readJson(filePath(id))?.receipt,
@@ -378,13 +394,18 @@ function fileUploadState(directory) {
       else if (receipt) save(id, { receipt });
       else rmSync(join(directory, id + ".json"), { force: true });
     },
-    prune(since) {
-      const history = records().flatMap((row) => [row.failure ?? row.receipt].filter(Boolean)).sort((a, b) => b.updatedAt - a.updatedAt);
+    prune(since, scan) {
+      const history = records(scan).flatMap((row) => [row.failure ?? row.receipt].filter(Boolean)).sort((a, b) => b.updatedAt - a.updatedAt);
       let recent = 0;
       for (const row of history) {
         const name = row.id + ".json";
         if (queueFilename.test(name) && (row.updatedAt < since || (!row.publisherId && recent++ >= 20))) {
-          rmSync(join(directory, name), { force: true });
+          try {
+            rmSync(join(directory, name), { force: true });
+          } catch (error) {
+            if (!scan?.onCleanupBusy || !isWindowsFileBusy(error)) throw error;
+            scan.onCleanupBusy(row.id, error);
+          }
         }
       }
     },
@@ -482,7 +503,7 @@ function makerDirectDelivery({ inbox, state, offline }) {
 }
 
 function makerUploadQueue(state, lockPath) {
-  const matching = (cfg) => state.jobs().filter((row) => makerOwnsDelivery(row, cfg));
+  const matching = (cfg, scan) => state.jobs(scan).filter((row) => makerOwnsDelivery(row, cfg));
   return {
     background: true,
     matching,
@@ -694,7 +715,37 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
 
 async function runUploader({ state, queue, lockPath, connection, refresh, dataDir, inbox, offline, log }) {
   const cfg = connection();
-  if (!cfg || !queue.matching(cfg).some((row) => !row.hold)) return;
+  if (!cfg) return;
+  const pending = new Map();
+  const reported = new Set();
+  const reportLocalFailure = (type, message, id, err) => {
+    const key = `${type}:${id}`;
+    if (reported.has(key)) return;
+    reported.add(key);
+    const event = { type, id, at: Date.now(), error_code: err.code, message };
+    try {
+      appendFileSync(join(dataDir, "uploader-errors.jsonl"), JSON.stringify(event) + "\n", { mode: 0o600 });
+    } catch (logError) {
+      log(`[upload] ${logError.code} 无法记录本机队列故障。`);
+    }
+    log(`[upload] ${err.code} ${message}${id ? ` 投递 ${id}。` : ""}`);
+  };
+  const reportSaveFailure = (id, err) =>
+    reportLocalFailure("delivery.local_save_failed", "制作机暂时无法保存投递记录，将自动重试。", id, err);
+  const scan = {
+    // Exclude deferred jobs before opening files. Their disk state may still be
+    // locked, and a confirmed receipt must be retried from memory, not re-uploaded.
+    skip: (id) => pending.has(id),
+    onReadBusy(id, err) {
+      reportLocalFailure("delivery.local_read_failed", "制作机暂时无法读取投递队列，将自动重试。", id, err);
+      pending.set(id, { retryAt: Date.now() + 1000 });
+    },
+    onCleanupBusy(id, err) {
+      reportLocalFailure("delivery.local_cleanup_failed", "制作机暂时无法清理旧投递记录。", id, err);
+    },
+  };
+  const readJobs = () => queue.matching(cfg, scan);
+  if (!readJobs().some((row) => !row.hold) && !pending.size) return;
   const lock = await acquireLock(lockPath);
   if (!lock) return;
   const controller = new AbortController();
@@ -714,20 +765,6 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
     const updated = await refresh();
     checkOwnership();
     if (updated?.url === cfg.url && updated.accountId === cfg.accountId) return secured = secure(updated);
-  };
-  const pending = new Map();
-  const reported = new Set();
-  const reportSaveFailure = (id, err) => {
-    if (reported.has(id)) return;
-    reported.add(id);
-    const event = { type: "delivery.local_save_failed", id, at: Date.now(), error_code: err.code,
-      message: "制作机暂时无法保存投递记录，将自动重试。" };
-    try {
-      appendFileSync(join(dataDir, "uploader-errors.jsonl"), JSON.stringify(event) + "\n", { mode: 0o600 });
-    } catch (logError) {
-      log(`[upload] ${logError.code} 无法记录本机保存故障。`);
-    }
-    log(`[upload] ${err.code} ${event.message} 投递 ${id}。`);
   };
   const persist = (id, operation, retry = operation) => {
     try {
@@ -763,7 +800,7 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
     }
   }, heartbeatMs).unref();
   try {
-    for (const job of queue.matching(cfg)) {
+    for (const job of readJobs()) {
       if (job.directQueue && !job.hold && job.uploaderPid !== process.pid && job.retryAt > Date.now()) {
         checkOwnership();
         persist(job.id, () => state.putJob({ ...job, retryAt: 0 }));
@@ -776,7 +813,7 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
         const [id, { operation }] = nextSave;
         if (!operation || persist(id, operation)) pending.delete(id);
       }
-      const jobs = queue.matching(cfg).filter((row) => !row.hold && !pending.has(row.id));
+      const jobs = readJobs().filter((row) => !row.hold);
       if (!jobs.length && !pending.size) return true;
       const now = Date.now();
       const job = jobs.find((row) => row.retryAt <= now);
@@ -802,7 +839,7 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
           progress: initialProgress, refresh: renew, dataDir, inbox, offline });
         if (finish && persist(job.id, finish)) {
           try {
-            state.prune(Date.now() - RETENTION_MS);
+            state.prune(Date.now() - RETENTION_MS, scan);
           } catch (err) {
             if (!err.code) throw err;
             reportSaveFailure(job.id, err);

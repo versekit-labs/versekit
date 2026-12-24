@@ -508,15 +508,20 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
   await inbox.start();
 
   const faults = join(directory, "sharing-violation");
+  const resumeUpload = join(directory, "resume-upload");
+  const accepted = join(directory, "publisher-accepted");
+  const blockedJob = join(directory, "blocked-job");
   const submissions = join(directory, "submissions");
   const preload = join(directory, "save-failure.mjs");
   const failures = join(relay.dataDir, "uploader-errors.jsonl");
   writeFileSync(preload, `
     import fs from "node:fs";
+    import childProcess from "node:child_process";
     import { basename } from "node:path";
     import { syncBuiltinESMExports } from "node:module";
     if (process.argv[2] === "_uploader") {
       const originalRename = fs.renameSync;
+      const originalRead = fs.readFileSync;
       let firstJob;
       let started = false;
       fs.renameSync = (from, to) => {
@@ -525,30 +530,68 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
         }
         return originalRename(from, to);
       };
-      syncBuiltinESMExports();
+      fs.readFileSync = (file, ...args) => {
+        if (typeof file === "string" && /^dl_.*\\.json$/.test(basename(file)) &&
+            fs.existsSync(${JSON.stringify(accepted)}) && fs.existsSync(${JSON.stringify(faults)})) {
+          const unreadable = originalRead(${JSON.stringify(blockedJob)}, "utf8");
+          if ([firstJob, unreadable].some((id) => basename(file) === id + ".json")) {
+            throw Object.assign(new Error("exclusive queue file"), { code: "EPERM" });
+          }
+        }
+        return originalRead(file, ...args);
+      };
       const originalFetch = fetch;
       globalThis.fetch = async (input, options) => {
         const url = new URL(input);
         if (options?.method === "POST" && url.pathname === "/v1/deliveries") {
-          fs.appendFileSync(${JSON.stringify(submissions)}, JSON.parse(options.body).id + "\\n");
+          const { id } = JSON.parse(options.body);
+          fs.appendFileSync(${JSON.stringify(submissions)}, id + "\\n");
+          const response = await originalFetch(input, options);
+          if (id === firstJob && response.status === 201) {
+            Object.defineProperty(process, "platform", { value: "win32" });
+            fs.writeFileSync(${JSON.stringify(accepted)}, String(process.pid));
+          }
+          return response;
         }
         if (options?.method === "PUT" && !started) {
           started = true;
           firstJob = fs.readdirSync(${JSON.stringify(join(relay.dataDir, "queue"))})
             .find((name) => /^dl_.*\\.json$/.test(name)).slice(0, -5);
           fs.writeFileSync(${JSON.stringify(faults)}, "");
-          while (!fs.existsSync(${JSON.stringify(failures)})) {
+          while (!fs.existsSync(${JSON.stringify(resumeUpload)})) {
             await new Promise((resolve) => setTimeout(resolve, 30));
           }
         }
         return originalFetch(input, options);
       };
+    } else {
+      const spawn = childProcess.spawn;
+      childProcess.spawn = (command, args, ...options) => {
+        if (args?.[1] === "_uploader" && fs.existsSync(${JSON.stringify(accepted)})) {
+          throw new Error("regression test must not restart the uploader after publisher confirmation");
+        }
+        return spawn(command, args, ...options);
+      };
     }
+    syncBuiltinESMExports();
   `);
   const run = makerCommand(relay.dataDir, directory, { offline: true, preloads: [timing, preload] });
   const first = await run(bundle, "work", "push", makeManifest(directory, 1));
   const failure = await eventually(t, "progress write failure", () => existsSync(failures) && readFileSync(failures, "utf8").trim());
   assert.equal(JSON.parse(failure).error_code, "EPERM");
+  const pid = record(first.id).job.uploaderPid;
+  const second = await run(bundle, "work", "push", makeManifest(directory, 2));
+  const third = await run(bundle, "work", "push", makeManifest(directory, 3));
+  writeFileSync(blockedJob, second.id);
+  writeFileSync(resumeUpload, "");
+  await eventually(t, "publisher returned HTTP 201", () => existsSync(accepted));
+  assert.equal(readFileSync(accepted, "utf8"), String(pid));
+  await eventually(t, "unlocked delivery saved while other files are locked", () => record(third.id)?.receipt);
+  assert.ok(record(second.id).job);
+  const events = readFileSync(failures, "utf8").trim().split("\n").map(JSON.parse);
+  assert.ok(events.some(({ type, id, error_code }) =>
+    type === "delivery.local_read_failed" && id === second.id && error_code === "EPERM"));
+
   const view = await eventually(t, "confirmed without a local receipt", async () => {
     const result = await run(bundle, "delivery", "show", first.id);
     return /已交到发布机，但本机记录没保存上/.test(result.message) && result;
@@ -556,14 +599,11 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
   assert.ok(view.ok);
   assert.equal(record(first.id).failure, undefined);
   assert.equal(record(first.id).receipt, undefined);
-  const pid = record(first.id).job.uploaderPid;
-
-  const second = await run(bundle, "work", "push", makeManifest(directory, 2));
-  await eventually(t, "other delivery saved while first is locked", () => record(second.id)?.receipt);
   assert.equal(record(first.id).job.uploaderPid, pid);
   rmSync(faults);
   await eventually(t, "first receipt saved after unlock", () => record(first.id)?.receipt);
-  assert.deepEqual(readFileSync(submissions, "utf8").trim().split("\n"), [first.id, second.id]);
+  await eventually(t, "unreadable queued job delivered after unlock", () => record(second.id)?.receipt);
+  assert.deepEqual(readFileSync(submissions, "utf8").trim().split("\n"), [first.id, third.id, second.id]);
 });
 
 test("ACC-win-10 ⑤: Windows directory replacement errors mean an existing reaper owns the guard", async () => {
