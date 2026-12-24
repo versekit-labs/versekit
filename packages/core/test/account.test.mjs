@@ -16,13 +16,30 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+let stage = "module initialization";
+const onWindows = process.platform === "win32";
+const trace = (message) => writeSync(2, `account.test.mjs: ${new Date().toISOString()}, PID ${process.pid}, ${message}\n`);
+if (onWindows) {
+  // The start line survives an external kill. Node fatal errors emit their
+  // native and JavaScript stacks on stderr, even without the exit callback.
+  process.report.filename = "stderr";
+  process.report.excludeEnv = true;
+  process.report.compact = true;
+  process.report.reportOnFatalError = true;
+  trace(`started, parent PID ${process.ppid}`);
+}
+process.prependListener("exit", (code) => {
+  if (onWindows || code !== 0) trace(`exit code ${code}, stage ${stage}, resources ${process.getActiveResourcesInfo().join(", ")}`);
+});
+
 const HOME = mkdtempSync(join(tmpdir(), "vk-account-"));
 process.env.HIFABU_HOME = HOME;
+if (onWindows) trace(`fixture ${HOME}`);
 
-let stage = "module initialization";
-process.on("exit", (code) => {
-  if (code !== 0) writeSync(2, `account.test.mjs: PID ${process.pid}, exit code ${code}, stage ${stage}, resources ${process.getActiveResourcesInfo().join(", ")}\n`);
-});
+function mark(nextStage) {
+  stage = nextStage;
+  if (onWindows) trace(stage);
+}
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
@@ -35,14 +52,14 @@ const { approvalPath } = await import("../src/approval.mjs");
 const h = createCoreHandlers();
 
 before(() => {
-  stage = "fixture migration";
+  mark("fixture migration");
   core.migrate();
-  stage = "running account tests";
+  mark("running account tests");
 });
 after(() => {
-  stage = "closing fixture database";
+  mark("closing fixture database");
   core.close();
-  stage = "fixture database closed";
+  mark("fixture database closed");
 });
 
 function request(url, options = {}) {

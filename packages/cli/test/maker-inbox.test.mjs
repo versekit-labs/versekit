@@ -12,6 +12,7 @@ import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
 import { createMakerInbox, directRetryDelay } from "../src/maker-inbox.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
+import { stopFixtureUploader } from "../../../scripts/ci/test-cleanup.mjs";
 
 const exec = promisify(execFile);
 const source = fileURLToPath(new URL("../src/maker.mjs", import.meta.url));
@@ -163,9 +164,7 @@ function observeWorker(dataDir, t) {
       events.sort((a, b) => a.at - b.at);
       t.diagnostic(`uploader timings from ${Math.round(events[0].at)}: ${JSON.stringify(events.map(({ at, ...event }) => ({ msFromFirst: Math.round(at - events[0].at), ...event })))}`);
     }
-    if (!existsSync(lock)) return;
-    const pid = Number(readFileSync(lock, "utf8"));
-    try { if (pid > 0) process.kill(pid, "SIGTERM"); } catch (err) { if (err.code !== "ESRCH") throw err; }
+    stopFixtureUploader(lock);
   });
   const record = (id) => {
     const file = join(dataDir, "queue", `${id}.json`);
