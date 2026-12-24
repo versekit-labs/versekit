@@ -249,6 +249,13 @@ export function createBilibiliSample({ open = openAccount, ...options } = {}) {
     label: "B 站",
     loginDetail: "B 站登录过期，请重新扫码",
     loginHosts: ["passport.bilibili.com"],
+    inlineLoginNotice: "扫码登录|扫描二维码登录",
+    isLoginRequest: ({ hostname, pathname }) => hostname === "passport.bilibili.com" &&
+      /^\/x\/passport-login\/web\/qrcode\/(?:generate|poll)\/?$/.test(pathname),
+    isDataResponse: ({ pathname }, json) => (json?.code == null || Number(json.code) === 0) && (
+      /^\/x\/(?:web\/archives|web-interface\/view(?:\/detail)?|relation\/stat|(?:web\/)?data(?:-up)?)(?:\/|$)/.test(pathname) ||
+      Array.isArray(json?.data?.arc_audits)
+    ),
     findDetail: latestArchiveDataLink,
     checkJson(json) {
       const code = Number(json?.code);

@@ -49,6 +49,7 @@ export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClic
 
 /** 内容管理页拉作品列表的接口（2026-12 改版后列表行里没有作品链接，只能从接口认作品）。 */
 export const WORK_LIST_API = /\/janus\/douyin\/creator\/pc\/work_list/;
+const CREATOR_HOST = "creator.douyin.com";
 
 /**
  * 在 work_list 接口的返回里找刚发的那条：标题对得上（item_title 等于标题，或 desc 以标题开头），
@@ -770,6 +771,11 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       label: "抖音",
       loginDetail: LOGIN_DETAIL,
       loginNotice: "手机号登录|扫码登录|scan to log in",
+      inlineLoginNotice: "扫码登录|扫描二维码登录|使用抖音(?:APP|App)?扫码|scan (?:the QR code )?to log in",
+      isLoginRequest: ({ hostname, pathname }) => hostname === CREATOR_HOST &&
+        /^\/passport\/web\/(?:get_qrcode|check_qrconnect)\/?$/.test(pathname),
+      isDataResponse: ({ pathname }, json) => (json?.status_code == null || Number(json.status_code) === 0) &&
+        (WORK_LIST_API.test(pathname) || Array.isArray(json?.aweme_list)),
       riskError: () => riskError("需要验证", "作品管理页"),
     }, { open }),
   };

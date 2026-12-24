@@ -1,97 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
 import bilibili, { createBilibiliSample } from "../../adapter-bilibili/src/index.mjs";
 import douyin, { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
 import shipinhao from "../../adapter-shipinhao/src/index.mjs";
 import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../../core/src/samples.mjs";
 import { createBrowserSample } from "../src/web-sample.mjs";
 
-const accountId = "fixture-account";
+import { accountId, json, mockBrowser } from "./fixtures/sample-browser.mjs";
+
 const douyinPage = SAMPLE_REQUESTS.douyin.page;
 const biliPage = SAMPLE_REQUESTS.bilibili.page;
 const detailPage = `${biliPage}/fixture-detail?bvid=BV1aa411c7mA`;
-const json = (url, body = '{"count":1}', options = {}) => ({ url, body, ...options });
-
-function mockBrowser(pages) {
-  const actions = [];
-  const listeners = new Set();
-  const bodies = new Map();
-  let current;
-  let location;
-  let requestNumber = 0;
-
-  function emit(method, params) {
-    for (const listener of listeners) listener({ method, params });
-  }
-
-  function sendFixture({ url, body, method = "GET", mimeType = "application/json", status = 200, bytes, base64Encoded, from }) {
-    const requestId = String(++requestNumber);
-    if (from) emit("Network.requestWillBeSent", { requestId, request: { url: from, method: "POST" } });
-    emit("Network.requestWillBeSent", { requestId, request: { url, method, headers: { Cookie: "secret" }, postData: "private" } });
-    emit("Network.responseReceived", { requestId, type: "XHR", response: { url, status, mimeType } });
-    emit("Network.dataReceived", { requestId, dataLength: bytes ?? Buffer.byteLength(body) });
-    bodies.set(requestId, { url, body: base64Encoded ? Buffer.from(body).toString("base64") : body, base64Encoded });
-    emit("Network.loadingFinished", { requestId });
-  }
-
-  const root = {
-    clientHeight: 900,
-    scrollHeight: 1800,
-    scrollBy({ top }) {
-      actions.push(["scroll", top]);
-      current.onScroll?.forEach(sendFixture);
-    },
-  };
-  const tab = {
-    onEvent(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    async send(method, params) {
-      switch (method) {
-        case "Network.enable":
-          actions.push(["listen"]);
-          return {};
-        case "Page.navigate":
-          actions.push(["navigate", params.url]);
-          assert.ok(listeners.size, "listen before starting initial page requests");
-          current = pages[params.url];
-          assert.ok(current, "only offline fixture pages can be opened");
-          location = new URL(current.redirect ?? params.url);
-          current.responses?.forEach(sendFixture);
-          return {};
-        case "Network.getResponseBody": {
-          const { url, body, base64Encoded } = bodies.get(params.requestId);
-          actions.push(["read", url]);
-          return { body, base64Encoded };
-        }
-        default:
-          assert.fail(`Unexpected browser command ${method}`);
-      }
-    },
-    async eval(fn, ...args) {
-      const body = { innerText: current.text ?? "Works" };
-      const document = {
-        body, readyState: "complete", title: current.title ?? "Creator center", scrollingElement: root,
-        querySelector: (selector) => selector === "body" ? body : null,
-        querySelectorAll: (selector) => selector === "a[href]" ? (current.links ?? []).map((href) => ({ href })) : [],
-      };
-      return runInNewContext(`(${fn})(...args)`, { args, URL, URLSearchParams, location, document });
-    },
-    async close() { actions.push(["close", "sample-tab"]); },
-  };
-  return {
-    actions, listeners,
-    async open(opts) {
-      assert.equal(opts.accountId, accountId);
-      assert.equal(opts.background, true);
-      if (opts.platformLabel) assert.equal(opts.network, "direct");
-      actions.push(["open", "sample-tab"]);
-      return tab;
-    },
-  };
-}
 
 function fixtureSample(mock, platform = "douyin") {
   const driver = { open: mock.open, pollMs: 1, settleMs: 1 };
@@ -141,7 +60,7 @@ test("ACC-bi-12: only exact HTTPS hosts and JSON responses are read, including p
 });
 
 test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the page, then reads both configured hosts", async () => {
-  const listApi = "https://member.bilibili.com/x/video";
+  const listApi = "https://member.bilibili.com/x/web/archives";
   const detailApi = "https://api.bilibili.com/x/data";
   const initial = {
     responses: [json(listApi)],
@@ -165,7 +84,7 @@ test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the 
 });
 
 test("ACC-bi-12: Bilibili keeps the index sample if the DOM has no detail link", async () => {
-  const raw = "https://member.bilibili.com/x/video";
+  const raw = "https://member.bilibili.com/x/web/archives";
   const mock = mockBrowser({ [biliPage]: { responses: [json(raw)] } });
   const { done, responses } = capture(fixtureSample(mock, "bilibili"), "bilibili");
   await done;

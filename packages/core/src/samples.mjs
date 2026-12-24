@@ -69,9 +69,52 @@ class SampleError extends Error {
 }
 
 const error = (code, message) => new SampleError(code, message);
-const empty = () => error("samples_empty", "没取到，可能页面改版了。");
-const deadline = () => error("samples_timeout", "取样时间到了，请再试一次。");
-const needsLogin = () => error("samples_login_required", "先去登录，再取样本。");
+const noAction = "这次没取到，不用处理，我们会查。不影响发布。";
+const deadline = () => error("samples_timeout", noAction);
+const needsLogin = () => error("samples_login_required", "先去登录，再取样本。不影响发布。");
+
+const sampleStages = new Set(["open_browser", "open_page", "wait_for_api", "read_response"]);
+const sampleReasons = new Set([
+  "navigation_failed", "unexpected_site", "login_page", "login_request", "login_http",
+  "risk_control", "body_unavailable", "invalid_json", "response_too_large",
+]);
+const responseTypes = new Set([
+  "Document", "Stylesheet", "Image", "Media", "Font", "Script", "TextTrack", "XHR",
+  "Fetch", "Prefetch", "EventSource", "WebSocket", "Manifest", "SignedExchange", "Ping",
+  "CSPViolationReport", "Preflight", "FedCM", "Other",
+]);
+const diagnosticDomain = (value) => typeof value === "string" && value.length <= 253 &&
+  /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(value);
+
+function diagnosticPath(pathname) {
+  let afterIdentifier = false;
+  return pathname.split("/").slice(0, 20).map((part) => {
+    const hide = afterIdentifier || (part && (!/^[a-z][a-z\d_.-]{0,23}$/i.test(part) ||
+      /^(?:bv[a-z\d]{10}|av\d+|[a-f\d]{12,})$/i.test(part) || /\d{4}/.test(part) ||
+      /^(?=.*[a-z])(?=.*\d)[a-z\d]{8,}$/i.test(part)));
+    afterIdentifier = /^(?:id|uid|mid|bvid|openid|user|profile|token|session|auth)$/i.test(part);
+    return hide ? "<x>" : part;
+  }).join("/");
+}
+
+function withDiagnostic(err, raw, fallbackReason) {
+  const url = typeof raw?.url === "string" && raw.url.length <= 8192 && URL.parse(raw.url);
+  const location = url && ["https:", "http:"].includes(url.protocol) && diagnosticDomain(url.hostname)
+    ? { domain: url.hostname, path: diagnosticPath(url.pathname) } : null;
+  const responses = Array.isArray(raw?.responses) ? raw.responses.slice(0, 64).flatMap((row) => {
+    if (!diagnosticDomain(row?.domain) || !responseTypes.has(row.type) ||
+        !Number.isInteger(row.status) || row.status < 100 || row.status > 599 ||
+        !Number.isSafeInteger(row.count) || row.count < 1) return [];
+    return [{ domain: row.domain, type: row.type, status: row.status, count: row.count }];
+  }) : [];
+  err.diagnostic = {
+    stage: sampleStages.has(raw?.stage) ? raw.stage : "wait_for_api",
+    reason: sampleReasons.has(raw?.reason) ? raw.reason : fallbackReason,
+    ...(location && { location }),
+    responses,
+  };
+  return err;
+}
 
 function captureError(err, account, now) {
   // Adapter error descriptions may quote the platform page. Persist only a fixed explanation
@@ -88,11 +131,14 @@ function captureError(err, account, now) {
     recordAccountHealth(account.id, { state: "expired", last_checked_at: now() });
     return needsLogin();
   }
-  return error("samples_capture_failed", "没能取样本，请检查平台页面后再试。");
+  if (err?.code === "browser_window_open" || err?.code === "login_window_open") {
+    return error("samples_browser_busy", "先关掉那个窗口，再取样本。不影响发布。");
+  }
+  return error("samples_capture_failed", noAction);
 }
 
 /**
- * sample({ accountId, page, latestPost, hosts, limits, signal, onResponse })
+ * sample({ accountId, page, latestPost, hosts, limits, signal, onResponse, onDiagnostic })
  * streams only JSON responses to read-only navigation/scrolling via
  * onResponse({ method, url, body }) where body is the original JSON text.
  * Adapters must stop on false or abort, respect the same limits before reading bodies,
@@ -107,6 +153,7 @@ async function captureResponses(adapter, account, request, payload, now, timeout
   let rawBytes = 0;
   let uploadBytes = Buffer.byteLength(JSON.stringify(payload));
   let fieldCount = 0;
+  let diagnostic;
 
   function onResponse(entry) {
     if (signal.aborted) return false;
@@ -152,13 +199,24 @@ async function captureResponses(adapter, account, request, payload, now, timeout
   });
   try {
     await Promise.race([
-      Promise.resolve().then(() => adapter.sample({ accountId: account.id, page, latestPost, hosts, limits: SAMPLE_LIMITS, signal, onResponse })),
+      Promise.resolve().then(() => adapter.sample({
+        accountId: account.id, page, latestPost, hosts, limits: SAMPLE_LIMITS, signal, onResponse,
+        onDiagnostic: (state) => { diagnostic = state; },
+      })),
       deadlineReached,
     ]);
   } catch (err) {
     if (err !== limitReached) {
-      if (!(err instanceof SampleError && err.code === "samples_timeout")) throw captureError(err, account, now);
-      if (!payload.responses.length) throw err;
+      if (!(err instanceof SampleError && err.code === "samples_timeout")) {
+        const failure = captureError(err, account, now);
+        const reason = {
+          samples_browser_busy: "browser_in_use",
+          samples_login_required: "login_required",
+          samples_risk_control: "risk_control",
+        }[failure.code] ?? "adapter_failed";
+        throw withDiagnostic(failure, err?.sampleDiagnostic ?? diagnostic, reason);
+      }
+      if (!payload.responses.length) throw withDiagnostic(err, diagnostic, "timeout");
     }
   } finally {
     clearTimeout(timer);
@@ -166,9 +224,12 @@ async function captureResponses(adapter, account, request, payload, now, timeout
   }
 
   if (!payload.responses.length) {
-    if (signal.reason === limitReached) throw error("samples_too_large", "接口响应超过样本大小上限。");
-    if (signal.reason?.code === "samples_timeout") throw signal.reason;
-    throw empty();
+    if (signal.reason === limitReached || diagnostic?.reason === "response_too_large") {
+      throw withDiagnostic(error("samples_too_large", noAction), diagnostic, "response_too_large");
+    }
+    if (signal.reason?.code === "samples_timeout") throw withDiagnostic(signal.reason, diagnostic, "timeout");
+    const reason = diagnostic?.responses?.length ? "no_data_responses" : "no_responses";
+    throw withDiagnostic(error("samples_empty", noAction), diagnostic, reason);
   }
   return fieldCount;
 }
@@ -195,6 +256,7 @@ export function createSampleHandlers({ byPlatform, offline, access, now = Date.n
     try {
       emit({ type: "component.failed", severity: "warn", payload: {
         component: `samples.${operation}`, ...context, error_code: safe.code, message: safe.message,
+        ...(safe instanceof SampleError && safe.diagnostic && { diagnostic: safe.diagnostic }),
       } });
     } catch {
       log(`[samples.${operation}] ${safe.code} ${safe.message}（无法保存事件）`);

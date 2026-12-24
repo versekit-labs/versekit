@@ -179,7 +179,15 @@ export default {
   check,
   preflight,
   publish,
-  sample: createBrowserSample({ platform: "shipinhao", label: "视频号", loginDetail: EXPIRED_DETAIL }, { open: openCreatorTab }),
+  sample: createBrowserSample({
+    platform: "shipinhao",
+    label: "视频号",
+    loginDetail: EXPIRED_DETAIL,
+    inlineLoginNotice: "扫码登录|扫描二维码登录|使用微信扫码",
+    isDataResponse: ({ pathname }, json) =>
+      /\/(?:post|finder)\/(?:list|stat|stats|detail)(?:\/|$)/.test(pathname) ||
+      [json?.data?.postList, json?.data?.objectList].some(Array.isArray),
+  }, { open: openCreatorTab }),
   /** 网页扫码和可见登录窗口共用平台首页判定。 */
   loginQr: startQrLogin,
   cancelQrLogin,

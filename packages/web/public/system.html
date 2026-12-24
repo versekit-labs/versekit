@@ -10,6 +10,8 @@
 .sample-review summary{min-height:32px;align-content:center;cursor:pointer}
 .sample-review pre{margin:0;max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .sample-review .acts{justify-self:start}
+.sample-diagnostic{min-width:0;overflow-wrap:anywhere}
+.sample-diagnostic summary{min-height:32px;align-content:center;cursor:pointer}
 /* 系统页：账号 / 发布方案 / 这台发布机 / 通知。 */
 .app .tabs{margin:0 0 6px}
 .app .acc-hd{margin:18px 0 12px;align-items:center}
@@ -193,7 +195,7 @@
   const ui = {
     tab: TABS.some(([k]) => k === HASH.tab) ? HASH.tab : (LEGACY_TAB[location.hash.slice(1)] ?? "accounts"),
     accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
-    sampleRequests: [], samples: [], sampleError: "", sampleActions: new Map(), sampleDetails: new Set(),
+    sampleRequests: [], samples: [], sampleError: "", sampleActions: new Map(), sampleFailures: new Map(), sampleDetails: new Set(), sampleDiagnosticDetails: new Set(),
     // accountId → { step, qr, text, masked }
     login: {},
     menuAcc: null,        // 正在展开「⋯」菜单的账号 id
@@ -292,6 +294,7 @@
       group ? VK.today().catch(() => null) : null,
       readPlatforms(),
       loadSamples(group),
+      loadSampleFailures(group),
     ]);
     ui.accounts = accounts;
     ui.today = today;
@@ -309,6 +312,22 @@
       ui.sampleError = "";
     } catch (err) {
       ui.sampleError = err.message;
+    }
+  }
+
+  async function loadSampleFailures(group) {
+    if (!group) return;
+    try {
+      const { rows } = await VK.request("/api/events?limit=200");
+      const failures = new Map();
+      for (const { payload, created_at } of rows ?? []) {
+        if (payload?.component === "samples.capture" && payload.diagnostic && !failures.has(payload.accountId)) {
+          failures.set(payload.accountId, { ...payload, createdAt: created_at });
+        }
+      }
+      ui.sampleFailures = failures;
+    } catch {
+      // Optional diagnostics can be unavailable while the publisher reconnects.
     }
   }
 
@@ -613,27 +632,59 @@
     }
   }
 
+  const SAMPLE_STAGES = {
+    open_browser: "打开浏览器", open_page: "打开页面", wait_for_api: "等接口", read_response: "读响应",
+  };
+  const SAMPLE_REASONS = {
+    browser_in_use: "账号浏览器被另一个窗口占用", login_required: "平台要求登录", login_page: "页面显示登录提示",
+    login_request: "页面请求登录二维码或轮询扫码结果", login_http: "平台接口返回未登录",
+    navigation_failed: "浏览器未能打开页面", unexpected_site: "页面跳到了其他站点",
+    no_responses: "未收到响应", no_data_responses: "未收到作品或数据接口的响应",
+    response_too_large: "响应超出样本大小上限", body_unavailable: "浏览器未保留响应内容",
+    invalid_json: "响应无法解析为 JSON", timeout: "取样超时", risk_control: "平台限制访问",
+    adapter_failed: "取样步骤执行失败",
+  };
+
+  function sampleDiagnostic({ accountId, error_code, diagnostic }) {
+    const { stage, reason, location, responses } = diagnostic;
+    const counts = responses.length
+      ? `<ul>${responses.map(({ domain, type, status, count }) =>
+          `<li>${esc(domain)} · ${esc(type)} · ${esc(status)}（${esc(count)} 次）</li>`).join("")}</ul>`
+      : "<p>未收到响应</p>";
+    return `<details class="sample-diagnostic" data-sample-diagnostic="${esc(accountId)}"${ui.sampleDiagnosticDetails.has(accountId) ? " open" : ""}><summary>取样诊断</summary>
+      <p>${esc(error_code)} · ${esc(SAMPLE_STAGES[stage])} · ${esc(SAMPLE_REASONS[reason])}</p>
+      ${location ? `<p>最后页面 ${esc(location.domain)}${esc(location.path)}</p>` : ""}
+      ${counts}</details>`;
+  }
+
   function sampleRows(a) {
     const id = esc(a.id);
     const requests = ui.sampleRequests.find(({ platform }) => platform === a.platform);
     const samples = ui.samples.filter(({ accountId, sentAt }) => accountId === a.id && (!sentAt || sentAt + 86_400_000 > Date.now()));
     const pending = samples.filter(({ sentAt }) => !sentAt);
     const capture = ui.sampleActions.get(a.id);
+    const failure = ui.sampleFailures.get(a.id);
+    const visibleFailure = failure && !samples.some(({ capturedAt }) => capturedAt >= failure.createdAt) ? failure : null;
+    const failureMessage = visibleFailure?.error_code === "samples_login_required" && a.last_ok_at > visibleFailure.createdAt
+      ? "" : visibleFailure?.message;
     const changedPlace = ui.egress?.accounts?.some(({ accountId, paused }) => accountId === a.id && paused);
     const paused = a.paused_until > Date.now() || a.state === "banned";
     const needsLogin = a.state === "expired" || neverLoggedIn(a) || capture?.error?.code === "samples_login_required";
     const block = paused ? "这个账号已暂停，恢复后才能取样本。"
       : changedPlace ? "发布机出口位置变了，请先处理位置变化。"
       : a.identityConflict ? "登录到了别的号，请先换回这个账号。"
-      : needsLogin ? "先去登录，再取样本。"
+      : needsLogin ? "先去登录，再取样本。不影响发布。"
       : "";
-    const notice = requests && !samples.length
+    const sampleMessage = capture?.error?.message || block || failureMessage ||
+      (requests ? requests.purpose + " 大约 1 分钟，期间请让发布机自己操作。" : "");
+    const notice = (requests || visibleFailure || capture?.error) && !samples.length
       ? accSub(capture?.busy
         ? `<p role="status">正在取${esc(pfName(a.platform))}样本…</p>`
-        : `<p>${esc(block || capture?.error?.message || (requests.purpose + " 大约 1 分钟，期间请让发布机自己操作。"))}</p>` +
+        : (sampleMessage ? `<p>${esc(sampleMessage)}</p>` : "") +
           (needsLogin && !paused && !changedPlace && !a.identityConflict && !ui.login[a.id]
             ? B(`data-login="${id}"`, "去登录")
-            : block ? "" : B(`data-sample-capture="${id}"`, capture?.error ? "再试一次" : "取样本")))
+            : block || !requests ? "" : B(`data-sample-capture="${id}"`, (capture?.error?.code ?? visibleFailure?.error_code) === "samples_browser_busy" ? "再取样本" : "取样本")) +
+          (visibleFailure ? sampleDiagnostic(visibleFailure) : ""))
       : "";
     const reviews = pending.map((sample) => {
       const { id, platform, capturedAt, responses, fieldCount, responseCount } = sample;
@@ -1371,6 +1422,7 @@
   async function sampleAction(action, id) {
     if (ui.sampleActions.get(id)?.busy) return;
     ui.sampleActions.set(id, { busy: action });
+    if (action === "capture") ui.sampleDiagnosticDetails.delete(id);
     draw();
     const path = `/api/samples/${encodeURIComponent(id)}`;
     try {
@@ -1380,7 +1432,7 @@
       } else if (action === "send") {
         const { sentAt } = await post(`${path}/send`);
         ui.samples = ui.samples.map((sample) => sample.id === id
-          ? { id, accountId: sample.accountId, sentAt }
+          ? { id, accountId: sample.accountId, capturedAt: sample.capturedAt, sentAt }
           : sample);
         ui.sampleDetails.delete(id);
         setTimeout(draw, Math.max(0, sentAt + 86_400_000 - Date.now()));
@@ -1392,15 +1444,24 @@
       ui.sampleActions.delete(id);
     } catch (error) {
       ui.sampleActions.set(id, { error });
+      if (action === "capture") {
+        if (error.code === "samples_login_required") {
+          ui.accounts = ui.accounts.map((account) => account.id === id ? { ...account, state: "expired" } : account);
+        }
+        draw();
+        await loadSampleFailures(VK.current());
+      }
     }
     draw();
   }
 
   main.addEventListener("toggle", (event) => {
-    const id = event.target.dataset?.sampleFull;
+    const { sampleFull, sampleDiagnostic } = event.target.dataset ?? {};
+    const id = sampleFull || sampleDiagnostic;
     if (!id || !main.contains(event.target)) return;
-    if (event.target.open) ui.sampleDetails.add(id);
-    else ui.sampleDetails.delete(id);
+    const details = sampleFull ? ui.sampleDetails : ui.sampleDiagnosticDetails;
+    if (event.target.open) details.add(id);
+    else details.delete(id);
   }, true);
   const acc = (id) => ui.accounts.find((a) => a.id === id);
   const accPath = (id, what) => `/api/accounts/${encodeURIComponent(id)}/${what}`;

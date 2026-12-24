@@ -11,6 +11,8 @@ import { tokenHash } from "../../cloud/src/google.mjs";
 import { createCloudServer } from "../../cloud/src/server.mjs";
 import { callCloud } from "../../cloud/src/transport.mjs";
 import { close as closeServer, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
+import { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
+import { json, mockBrowser } from "../../driver-browser/test/fixtures/sample-browser.mjs";
 import { cardCallbackValue } from "../src/commands.mjs";
 import { DAILY_MS } from "../src/collect-plan.mjs";
 import { createDispatcher } from "../src/daemon.mjs";
@@ -50,13 +52,12 @@ afterEach(() => {
   else process.env.HIFABU_HOME = previousHome;
 });
 
-const handlersFor = (sample, { access, timeoutMs, offline } = {}) => createCoreHandlers({
+const handlersFor = (sample, { access, timeoutMs, offline, samplePlatform = platform } = {}) => createCoreHandlers({
   offline,
   collectClock: { now: () => time },
   samples: { access, timeoutMs },
   adapters: [
-    { platform, adapter: { sample } },
-    { platform: "douyin", adapter: {} },
+    { platform: samplePlatform, adapter: { sample } },
     { platform: "xiaohongshu", adapter: { sample } },
   ],
 });
@@ -202,6 +203,99 @@ test("ACC-bi-12: login expiry and empty responses leave no sample", async () => 
   await assert.rejects(capture(handlers), { code: "samples_login_required" });
   assert.equal(getAccount(account).state, "expired");
   assert.deepEqual(list(handlers).samples, []);
+});
+
+const dyHost = "creator.douyin.com";
+const dyUrl = `https://${dyHost}`;
+const loginCopy = "先去登录，再取样本。不影响发布。";
+const failureCopy = "这次没取到，不用处理，我们会查。不影响发布。";
+const responseCount = (domain, count) => [{ domain, type: "XHR", status: 200, count }];
+
+for (const fixture of [
+  {
+    name: "inline QR notice on a long creator page",
+    page: { text: "PRIVATE_PLATFORM_PAGE".repeat(40), inline: ["请使用抖音 APP 扫码登录"] },
+    state: "expired", code: "samples_login_required", message: loginCopy, stage: "wait_for_api",
+    reason: "login_page", path: "/creator-micro/content/manage",
+  },
+  {
+    name: "QR polling with a ready-looking page",
+    page: { responses: Array.from({ length: 30 }, () =>
+      json(`${dyUrl}/passport/web/check_qrconnect/?token=PRIVATE_QUERY`, '{"msg":"PRIVATE_BODY"}')) },
+    state: "expired", code: "samples_login_required", message: loginCopy, stage: "open_page",
+    reason: "login_request", path: "/creator-micro/content/manage", responses: responseCount(dyHost, 30),
+  },
+  {
+    name: "the account browser is already occupied",
+    openError: Object.assign(new Error("PRIVATE_PLATFORM_PAGE"), { code: "browser_window_open" }),
+    code: "samples_browser_busy", message: "先关掉那个窗口，再取样本。不影响发布。",
+    stage: "open_browser", reason: "browser_in_use",
+  },
+  {
+    name: "redirect off the platform",
+    page: { redirect: "https://example.invalid/video/123456789?auth=PRIVATE_QUERY#PRIVATE_HASH" },
+    code: "samples_capture_failed", message: failureCopy, stage: "wait_for_api",
+    reason: "unexpected_site", domain: "example.invalid", path: "/video/<x>",
+  },
+  {
+    name: "no network responses",
+    page: {}, code: "samples_empty", message: failureCopy, stage: "wait_for_api",
+    reason: "no_responses", path: "/creator-micro/content/manage",
+  },
+  {
+    name: "only non-work JSON",
+    page: { responses: [json(`${dyUrl}/api/config?key=PRIVATE_QUERY`, '{"notice":"PRIVATE_BODY"}')] },
+    code: "samples_empty", message: failureCopy, stage: "wait_for_api",
+    reason: "no_data_responses", path: "/creator-micro/content/manage", responses: responseCount(dyHost, 1),
+  },
+]) {
+  test(`ACC-bi-13: ${fixture.name}`, async () => {
+    open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run("douyin", account);
+    const mock = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: fixture.page }, { openError: fixture.openError });
+    const adapter = createDouyin({ driver: { openAccount: mock.open } });
+    const handlers = handlersFor(adapter.sample, { samplePlatform: "douyin" });
+    await assert.rejects(capture(handlers), { code: fixture.code, message: fixture.message });
+    assert.deepEqual(list(handlers).samples, []);
+    assert.equal(getAccount(account).state, fixture.state ?? "ok");
+    const { rows } = handlers["event.list"]({});
+    const event = rows.find(({ payload }) => payload?.component === "samples.capture");
+    assert.equal(event.payload.error_code, fixture.code);
+    assert.equal(event.payload.message, fixture.message);
+    assert.deepEqual(event.payload.diagnostic, {
+      stage: fixture.stage, reason: fixture.reason,
+      ...(fixture.path && { location: { domain: fixture.domain ?? dyHost, path: fixture.path } }),
+      responses: fixture.responses ?? [],
+    });
+    assert.doesNotMatch(event.payload_json, /PRIVATE_|Cookie|secret|postData/);
+    if (fixture.reason.startsWith("login")) {
+      assert.ok(!mock.actions.some(([action]) => action === "read" || action === "scroll"));
+    }
+  });
+}
+
+test("ACC-bi-13: core projects only allowlisted diagnostic fields", async () => {
+  const handlers = handlersFor(() => {
+    throw Object.assign(new Error("PRIVATE_PAGE_TEXT"), {
+      sampleDiagnostic: {
+        stage: "open_page", reason: "navigation_failed", cookie: "PRIVATE_COOKIE",
+        url: "https://user:PRIVATE_PASS@member.bilibili.com/platform/BV1aa411c7mA/%E5%AD%97?id=PRIVATE_QUERY",
+        responses: [
+          { domain: "member.bilibili.com", type: "XHR", status: 404, count: 2, body: "PRIVATE_BODY" },
+          { domain: "member.bilibili.com", type: "PRIVATE_TYPE", status: 404, count: 1 },
+          { domain: "PRIVATE_HEADER=value", type: "XHR", status: 200, count: 1 },
+        ],
+      },
+    });
+  });
+  await assert.rejects(capture(handlers), { code: "samples_capture_failed", message: failureCopy });
+  const { rows } = handlers["event.list"]({});
+  const { payload, payload_json } = rows.find(({ type }) => type === "component.failed");
+  assert.deepEqual(payload.diagnostic, {
+    stage: "open_page", reason: "navigation_failed",
+    location: { domain: "member.bilibili.com", path: "/platform/<x>/<x>" },
+    responses: [{ domain: "member.bilibili.com", type: "XHR", status: 404, count: 2 }],
+  });
+  assert.doesNotMatch(payload_json, /PRIVATE_|cookie|body/i);
 });
 
 test("ACC-bi-12: only an approved send uploads, receipt failure can be retried and a concurrent discard is refused", async () => {

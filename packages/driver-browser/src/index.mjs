@@ -16,7 +16,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
@@ -441,7 +441,20 @@ function portBelongsToProfile(port, profile) {
   return samePath(chromeUserDataDirOnPort(port), profile);
 }
 
-const browserWindowOpen = () => new Error("这个账号的浏览器窗口还开着，请关掉它再试");
+function browserWindowOpen() {
+  const error = new Error("这个账号的浏览器窗口还开着，请关掉它再试");
+  error.code = "browser_window_open";
+  return error;
+}
+
+function profileHasBrowser(profile) {
+  try {
+    const pid = readlinkSync(join(profile, "SingletonLock")).match(/-(\d+)$/)?.[1];
+    return pid && samePath(chromeUserDataDirForPid(pid), profile);
+  } catch {
+    return false;
+  }
+}
 
 function browserNetworkFromSwitches(switches) {
   if ([...switches.keys()].some((name) => name.startsWith("proxy-"))) return null;
@@ -648,6 +661,7 @@ async function startChrome({ accountId, port, profile, headless, network, deadli
       }
       if (child.exitCode !== null || child.signalCode !== null) {
         if (!(await canBindPort(port))) return null;
+        if (child.exitCode === 21) throw browserWindowOpen();
         throw new Error(`Chrome 启动即退出（${child.exitCode ?? child.signalCode}），profile: ${profile}`);
       }
       if (Date.now() >= deadline) break;
@@ -674,7 +688,7 @@ function requireHeadlessLogin(instance, qrLogin) {
   throw error;
 }
 
-async function startInstance(accountId, { headless = false, background = false, network, qrLogin } = {}) {
+async function startInstance(accountId, { headless = false, background = false, network, qrLogin, preserveWindow } = {}) {
   const profile = accountProfile(accountId);
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   try {
@@ -696,6 +710,7 @@ async function startInstance(accountId, { headless = false, background = false, 
       if (existing && !claimedPorts.has(existing.port)) {
         requireHeadlessLogin(existing, qrLogin);
         if (existing.network !== network || (!headless && existing.headless)) {
+          if (preserveWindow) throw browserWindowOpen();
           await closeVerifiedBrowser(existing, profile);
           clearStaleSingleton(profile, existing.pid);
         } else {
@@ -706,6 +721,7 @@ async function startInstance(accountId, { headless = false, background = false, 
         }
       }
       existing = null;
+      if (preserveWindow && !isWindows && profileHasBrowser(profile)) throw browserWindowOpen();
       const port = await pickPort(accountId, candidates, deadline);
       instance.port = port;
       const started = await startChrome({ accountId, port, profile, headless, network, deadline });
@@ -779,7 +795,14 @@ async function ensureInstance(accountId, opts = {}) {
       return ensureInstance(accountId, opts);
     }
     if ((wantsVisible && live.headless) || live.network !== opts.network) {
-      await closeAccount(accountId);
+      if (opts.preserveWindow) {
+        const ready = await up(live.port);
+        if (closing.has(accountId) || instances.get(accountId) !== live) return ensureInstance(accountId, opts);
+        if (ready || portBelongsToProfile(live.port, live.profile)) throw browserWindowOpen();
+        forget(accountId);
+      } else {
+        await closeAccount(accountId);
+      }
       return ensureInstance(accountId, opts);
     } else {
       const ready = await up(live.port);
@@ -1646,7 +1669,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
  */
 export async function openAccount(options = {}) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
-  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote, qrLogin = false } = options;
+  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote, qrLogin = false, preserveWindow = false } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
   const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: true, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
   const id = requireAccountId(accountId);
@@ -1661,7 +1684,7 @@ export async function openAccount(options = {}) {
     if (!["http:", "https:", "about:"].includes(parsed.protocol)) throw new TypeError(`url 只支持 http/https：${url}`);
   }
 
-  const instance = await ensureInstance(id, { headless: qrLogin || headless, background, network: browserNetwork(network), qrLogin });
+  const instance = await ensureInstance(id, { headless: qrLogin || headless, background, network: browserNetwork(network), qrLogin, preserveWindow });
   // reuse：复用已有标签页。传字符串时按 URL 匹配，避免拿到 about:blank
   // 这种空页（会把「已登录」误判成未登录）。
   let existing = null;

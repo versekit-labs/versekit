@@ -8,31 +8,42 @@ const HTTP_METHOD = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/;
 const LOGIN_PATH = /\/(?:login|signin)(?:[./?#]|$)/i;
 const RISK_PATH = /\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:[./?#]|$)/i;
 
-function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, loginHosts, loginNotice }, scroll) {
-  if (location.href === "about:blank") return null;
+function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, loginHosts, loginNotice, inlineLoginNotice }, scroll) {
+  const result = (state) => ({ state, url: location.href });
+  if (location.href === "about:blank") return result(null);
   const route = location.pathname + location.hash;
-  if (new RegExp(riskPath, "i").test(route)) return "risk";
-  if (loginHosts.includes(location.hostname) || new RegExp(loginPath, "i").test(route)) return "auth";
+  if (new RegExp(riskPath, "i").test(route)) return result("risk");
+  if (loginHosts.includes(location.hostname) || new RegExp(loginPath, "i").test(route)) return result("auth");
   const roots = [document, document.querySelector("wujie-app")?.shadowRoot].filter(Boolean);
   const notices = [document.title];
+  let inlineLogin = false;
   for (const root of roots) {
     const challenge = root.querySelector("#captcha-verify-container, #captcha_container, iframe[src*='captcha'], iframe[src*='verifycenter']");
-    if (challenge?.getClientRects().length) return "risk";
+    if (challenge?.getClientRects().length) return result("risk");
     const body = root.querySelector("body")?.innerText?.trim();
     if (body && body.length < 500) notices.push(body);
     for (const node of root.querySelectorAll("[role=alert], [role=dialog], h1")) {
       if (node.getClientRects().length) notices.push(node.innerText ?? "");
     }
+    if (inlineLoginNotice) {
+      const pattern = new RegExp(inlineLoginNotice, "i");
+      inlineLogin ||= [...root.querySelectorAll("p, span, label, h2, h3, div")].some((node) => {
+        if (node.childElementCount > 2) return false;
+        const text = node.textContent?.trim();
+        return text?.length <= 80 && pattern.test(text) && node.getClientRects().length &&
+          getComputedStyle(node).visibility === "visible";
+      });
+    }
   }
   const matches = (pattern) => notices.some((notice) => new RegExp(pattern, "i").test(notice.trim()));
-  if (matches(riskText)) return "risk";
-  if (loginNotice && matches(loginNotice)) return "auth";
-  if (matches(codePrompt)) return "risk";
-  if (location.protocol !== "https:" || location.port || !hosts.includes(location.hostname)) return "unexpected";
-  if (document.readyState === "loading" || !document.body) return null;
+  if (matches(riskText)) return result("risk");
+  if (inlineLogin || (loginNotice && matches(loginNotice))) return result("auth");
+  if (matches(codePrompt)) return result("risk");
+  if (location.protocol !== "https:" || location.port || !hosts.includes(location.hostname)) return result("unexpected");
+  if (document.readyState === "loading" || !document.body) return result(null);
   if (scroll) {
     let target = document.scrollingElement;
-    if (!target) return null;
+    if (!target) return result(null);
     // Some creator centers scroll a content panel while the document stays fixed.
     if (target.scrollHeight <= target.clientHeight) {
       const panels = roots.flatMap((doc) => [...doc.querySelectorAll("main, section, div, ul")]);
@@ -42,33 +53,58 @@ function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, log
     }
     target.scrollBy({ top: target.clientHeight, behavior: "instant" });
   }
-  return "ready";
+  return result("ready");
 }
 
 const allowed = (url, hosts) => url?.protocol === "https:" && !url.port && !url.username && !url.password && hosts.includes(url.hostname);
 
 /** Listen on the sample tab only. Keep request method and URL, never headers or request body. */
-function observeJson(tab, hosts, { onRisk, onAuth }) {
+function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic }) {
   const requests = new Map();
   const ready = [];
   let lastActivity = Date.now();
+  const tally = new Map();
+  const count = (response, type) => {
+    const url = URL.parse(response.url);
+    const { status } = response;
+    if (!url || !["http:", "https:"].includes(url.protocol)) return;
+    const domain = url.hostname;
+    const key = JSON.stringify([domain, type, status]);
+    const row = tally.get(key);
+    if (row) row.count++;
+    else if (tally.size < 64) {
+      const entry = { domain, type, status, count: 1 };
+      tally.set(key, entry);
+      diagnostic.responses.push(entry);
+    }
+  };
   const unlisten = tab.onEvent(({ method, params }) => {
     const { requestId } = params ?? {};
     switch (method) {
+      case "Page.frameNavigated":
+        if (!params.frame.parentId) diagnostic.url = params.frame.url;
+        break;
       case "Network.requestWillBeSent": {
         requests.delete(requestId); // redirects reuse requestId
         const { url, method: verb } = params.request;
-        if (allowed(URL.parse(url), hosts) && HTTP_METHOD.test(verb)) requests.set(requestId, { url, method: verb });
+        if (params.redirectResponse) count(params.redirectResponse, params.type);
+        const target = URL.parse(url);
+        if (target?.protocol === "https:" && !target.port && isLoginRequest?.(target)) {
+          onAuth("login_request");
+          break;
+        }
+        if (allowed(target, hosts) && HTTP_METHOD.test(verb)) requests.set(requestId, { url, method: verb });
         break;
       }
       case "Network.responseReceived": {
         const { response, type } = params;
+        count(response, type);
         const url = URL.parse(response.url);
         if (!allowed(url, hosts)) break;
         if ([412, 429].includes(response.status)) return onRisk(response.status);
-        if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) return onAuth();
+        if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) return onAuth("login_http");
         const entry = requests.get(requestId);
-        if (!entry || !JSON_MIME.test(response.mimeType)) {
+        if (!entry || response.status < 200 || response.status >= 300 || !JSON_MIME.test(response.mimeType)) {
           requests.delete(requestId);
           break;
         }
@@ -102,16 +138,22 @@ function observeJson(tab, hosts, { onRisk, onAuth }) {
 }
 
 /** Run the page's own requests in a disposable background tab. The core owns accounting and redaction. */
-export function createBrowserSample({ platform, label, loginDetail, loginHosts = [], loginNotice, checkJson, riskError, findDetail }, {
+export function createBrowserSample({
+  platform, label, loginDetail, loginHosts = [], loginNotice, inlineLoginNotice,
+  isLoginRequest, isDataResponse = () => true, checkJson, riskError, findDetail,
+}, {
   open = openAccount, pollMs = 200, settleMs = 2500,
 } = {}) {
-  return async function sample({ accountId, page, latestPost, hosts, limits, signal, onResponse } = {}) {
+  return async function sample({ accountId, page, latestPost, hosts, limits, signal, onResponse, onDiagnostic } = {}) {
     const startPage = URL.parse(page);
     if (!hosts || !allowed(startPage, hosts)) throw new AdapterError("flaky_ui", `${label}取样页面地址不在白名单中`);
     const timeout = AbortSignal.timeout(limits.timeoutMs);
     const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
     if (stop.aborted) return;
 
+    const diagnostic = { stage: "open_browser", responses: [] };
+    onDiagnostic?.(diagnostic);
+    let bodyFailure;
     let tab;
     let observer;
     let closing;
@@ -121,45 +163,59 @@ export function createBrowserSample({ platform, label, loginDetail, loginHosts =
     const close = () => {
       if (tab) closing ??= tab.close();
     };
-    const fail = (error) => {
-      pageError ??= error;
-      close();
-    };
     const onRisk = (httpStatus) => {
       const error = riskError?.() ?? new AdapterError("platform_reject", `${label}要求安全验证或限制了访问，已停止取样`);
       error.platformCode = `${platform}_risk_control`;
       error.httpStatus = httpStatus;
-      fail(error);
+      if (!pageError) diagnostic.reason = "risk_control";
+      pageError ??= error;
+      close();
     };
-    const onAuth = () => fail(new AdapterError("auth", loginDetail));
+    const onAuth = (reason) => {
+      if (!pageError) diagnostic.reason = reason;
+      pageError ??= new AdapterError("auth", loginDetail);
+      close();
+    };
     const pageStateOptions = {
       hosts, riskText: RISK_TEXT.source, codePrompt: CODE_PROMPT.source, riskPath: RISK_PATH.source,
-      loginHosts, loginPath: LOGIN_PATH.source, loginNotice,
+      loginHosts, loginPath: LOGIN_PATH.source, loginNotice, inlineLoginNotice,
     };
     const navigate = async (url) => {
+      diagnostic.stage = "open_page";
+      diagnostic.url = url;
       const result = await tab.send("Page.navigate", { url });
-      if (result?.errorText) throw new AdapterError("flaky_ui", `${label}取样页面无法打开`);
+      if (pageError) throw pageError;
+      if (result?.errorText) {
+        diagnostic.reason = "navigation_failed";
+        throw new AdapterError("flaky_ui", `${label}取样页面无法打开`);
+      }
+      diagnostic.stage = "wait_for_api";
     };
     const checkPage = async (scroll = false) => {
-      let state;
+      let result;
       try {
-        state = await tab.eval(samplePageState, pageStateOptions, scroll);
+        result = await tab.eval(samplePageState, pageStateOptions, scroll);
       } catch (error) {
         // A login or challenge redirect can replace the document during evaluation.
         if (/context was destroyed|Cannot find (?:default )?(?:execution )?context/i.test(error.message)) return null;
         throw error;
       }
+      const { state, url } = result;
+      if (url !== "about:blank") diagnostic.url = url;
       if (state === "risk") onRisk();
-      if (state === "auth") onAuth();
-      if (state === "unexpected") throw new AdapterError("flaky_ui", `${label}取样页面跳到了其他站点`);
+      if (state === "auth") onAuth("login_page");
+      if (state === "unexpected") {
+        diagnostic.reason = "unexpected_site";
+        throw new AdapterError("flaky_ui", `${label}取样页面跳到了其他站点`);
+      }
       return state;
     };
 
     try {
-      tab = await open({ accountId, background: true });
+      tab = await open({ accountId, background: true, preserveWindow: true });
       if (stop.aborted) return;
       stop.addEventListener("abort", close, { once: true });
-      observer = observeJson(tab, hosts, { onRisk, onAuth });
+      observer = observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic });
       await tab.send("Network.enable", { maxResourceBufferSize: limits.bytes, maxTotalBufferSize: limits.bytes * 2 });
       if (stop.aborted) return;
       await navigate(page);
@@ -170,36 +226,51 @@ export function createBrowserSample({ platform, label, loginDetail, loginHosts =
       while (!stop.aborted && !pageError) {
         const state = await checkPage();
 
-        while (observer.ready.length && !stop.aborted && !pageError) {
+        while (state === "ready" && observer.ready.length && !stop.aborted && !pageError) {
           const entry = observer.ready.shift();
-          if (entry.bytes > limits.bytes - bytes) return;
+          diagnostic.stage = "read_response";
+          if (entry.bytes > limits.bytes - bytes) {
+            diagnostic.reason = "response_too_large";
+            return;
+          }
           let response;
           try {
             response = await tab.send("Network.getResponseBody", { requestId: entry.requestId });
           } catch (error) {
             if (pageError || stop.aborted) break;
             // Chrome can evict a buffered body while other resources are still loading.
-            if (/No (?:resource|data) found|evicted/i.test(error.message)) continue;
+            if (/No (?:resource|data) found|evicted/i.test(error.message)) {
+              bodyFailure = "body_unavailable";
+              continue;
+            }
             throw error;
           }
           if (pageError || stop.aborted) break;
           const body = response.base64Encoded ? Buffer.from(response.body, "base64").toString("utf8") : response.body;
           const size = Buffer.byteLength(body);
-          if (size > limits.bytes - bytes) return;
+          if (size > limits.bytes - bytes) {
+            diagnostic.reason = "response_too_large";
+            return;
+          }
           let json;
-          try { json = JSON.parse(body); } catch { continue; }
+          try { json = JSON.parse(body); } catch {
+            bodyFailure = "invalid_json";
+            continue;
+          }
           const messages = [json?.message, json?.msg, json?.status_msg];
           if (messages.some((value) => typeof value === "string" && (RISK_TEXT.test(value.trim()) || CODE_PROMPT.test(value.trim())))) {
             onRisk();
             break;
           }
           checkJson?.(json);
+          if (!isDataResponse(URL.parse(entry.url), json)) continue;
           responses++;
           bytes += size;
           if (onResponse({ method: entry.method, url: entry.url, body }) === false ||
               responses >= limits.responses || bytes >= limits.bytes) return;
         }
         if (pageError || stop.aborted) break;
+        diagnostic.stage = "wait_for_api";
         const now = Date.now();
         if (findingDetail && state === "ready" && now >= nextScroll) {
           const detail = URL.parse(await tab.eval(findDetail));
@@ -216,13 +287,23 @@ export function createBrowserSample({ platform, label, loginDetail, loginHosts =
           scrolls++;
           nextScroll = now + settleMs;
         }
-        if (scrolls === 2 && !observer.pending && now >= Math.max(nextScroll, observer.lastActivity + settleMs)) return;
+        if (pageError) break;
+        if (state === "ready" && scrolls === 2 && !observer.pending && now >= Math.max(nextScroll, observer.lastActivity + settleMs)) {
+          if (!responses && bodyFailure) {
+            diagnostic.stage = "read_response";
+            diagnostic.reason = bodyFailure;
+          }
+          return;
+        }
         await delay(pollMs, undefined, { signal: stop });
       }
       if (pageError) throw pageError;
     } catch (error) {
-      if (pageError) throw pageError;
-      if (!stop.aborted) throw error;
+      if (pageError || !stop.aborted) {
+        const failure = pageError ?? error;
+        if (failure instanceof Error) failure.sampleDiagnostic = diagnostic;
+        throw failure;
+      }
     } finally {
       stop.removeEventListener("abort", close);
       observer?.unlisten();
