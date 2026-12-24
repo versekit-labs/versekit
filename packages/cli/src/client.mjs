@@ -31,7 +31,7 @@ function buildPath(command, args) {
   return { route, path, rest };
 }
 
-function rawCall({ path, method, body, socketPath, timeout = 30_000 }) {
+function rawCall({ path, method, body, socketPath, timeout = 30_000, timeoutMessage }) {
   return new Promise((resolve, reject) => {
     const payload = body && method !== "GET" ? JSON.stringify(body) : null;
     const req = request(
@@ -60,7 +60,7 @@ function rawCall({ path, method, body, socketPath, timeout = 30_000 }) {
         });
       },
     );
-    req.on("timeout", () => req.destroy(new Error(`守护进程 ${timeout}ms 没有响应`)));
+    req.on("timeout", () => req.destroy(new Error(timeoutMessage ?? `守护进程 ${timeout}ms 没有响应`)));
     req.on("error", reject);
     if (payload) req.write(payload);
     req.end();
@@ -86,7 +86,8 @@ export async function call(commandName, args = {}, { timeout } = {}) {
   } else {
     body = rest;
   }
-  return rawCall({ path: target, method: route.method, body, socketPath: daemonSocketAddress(), timeout });
+  const timeoutMessage = commandName === "account.login.status" ? "登录状态还没查完，稍后再查一次" : undefined;
+  return rawCall({ path: target, method: route.method, body, socketPath: daemonSocketAddress(), timeout, timeoutMessage });
 }
 
 /**
