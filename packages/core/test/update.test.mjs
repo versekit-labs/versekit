@@ -3,6 +3,7 @@
 // 真的下载 + 跑 install.sh + 自检 + 退回在 packages/cli/test/update.test.mjs。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -331,6 +332,79 @@ test("ACC-update-05 状态里有上次更新（最多 5 条标题）与上次失
   assert.match(v.lastFailure.message, /^自动更新失败，已回到/);
   // update.failed 是登记过的事件类型（ACC-update-04 留事件用）
   core.emit({ type: "update.failed", severity: "warn", payload: { message: "x" } });
+});
+
+test("ACC-update-11 写事务保留另一进程写入的状态字段和手动结果", (t) => {
+  const conn = core.open();
+  t.after(() => conn.prepare("DELETE FROM meta WHERE key = ?").run("update.state"));
+  const prepare = conn.prepare;
+  const childScript = `
+    import { open } from ${JSON.stringify(new URL("../src/index.mjs", import.meta.url).href)};
+    import { patchState, recordManualResult } from ${JSON.stringify(new URL("../src/update.mjs", import.meta.url).href)};
+    // Check who owns the write lock while the other process has read its snapshot.
+    if (process.argv[2] === "probe") {
+      const db = open();
+      try {
+        db.exec("BEGIN IMMEDIATE");
+      } catch (error) {
+        if (error.errcode !== 5) throw error;
+        process.exit(42);
+      }
+      db.exec("ROLLBACK");
+    }
+    if (process.argv[1] === "fields") patchState({ child: true });
+    else recordManualResult("child", { updated: true });
+  `;
+  for (const scenario of ["fields", "results"]) {
+    const runChild = (mode) => spawnSync(process.execPath, ["--input-type=module", "-e", childScript, scenario, mode], { encoding: "utf8", timeout: 10000 });
+    let blocked;
+    conn.prepare = function (sql) {
+      const stmt = prepare.call(this, sql);
+      if (sql !== "SELECT value FROM meta WHERE key = ?") return stmt;
+      return { get(key) {
+        const snapshot = stmt.get(key);
+        const child = runChild("probe");
+        assert.ok([0, 42].includes(child.status), child.error ?? child.stderr);
+        blocked = child.status === 42;
+        conn.prepare = prepare;
+        return snapshot;
+      } };
+    };
+    try {
+      if (scenario === "fields") updates.patchState({ parent: true });
+      else updates.recordManualResult("parent", { updated: false });
+    } finally {
+      conn.prepare = prepare;
+    }
+    if (blocked) {
+      const child = runChild("write");
+      assert.equal(child.status, 0, child.error ?? child.stderr);
+    }
+  }
+  assert.equal(updates.readState().parent, true);
+  assert.equal(updates.readState().child, true);
+  assert.deepEqual(updates.manualResult("parent")?.result, { updated: false });
+  assert.deepEqual(updates.manualResult("child")?.result, { updated: true });
+});
+
+test("ACC-update-11 子进程已提交结果，随后收到退出告警时沿用原结果和事件", (t) => {
+  const id = "test-manual-failure";
+  const conn = core.open();
+  const key = `update.failed:${id}`;
+  t.after(() => {
+    conn.prepare("DELETE FROM event WHERE dedupe_key = ?").run(key);
+    conn.prepare("DELETE FROM meta WHERE key = ?").run("update.state");
+  });
+  const child = { ok: false, updated: false, reason: "安装脚本校验不通过" };
+  updates.recordManualResult(id, child, {
+    failure: { error_code: "update_failed", reason: child.reason, message: child.reason },
+  });
+  updates.recordManualResult(id, { ok: false, error: { code: "update_start_failed" } }, {
+    failure: { error_code: "update_start_failed", message: "更新进程退出码 1" },
+  });
+  assert.deepEqual(updates.manualResult(id)?.result, child);
+  const events = conn.prepare("SELECT payload_json FROM event WHERE dedupe_key = ?").all(key);
+  assert.deepEqual(events.map((event) => JSON.parse(event.payload_json).error_code), ["update_failed"]);
 });
 
 test("ACC-update-08 手动更新忽略登录会话和 15 分钟内的排期，已安装才可更新", async () => {
