@@ -23,7 +23,10 @@ export function trackDir(dir) {
 }
 /** 登记一个要在退出时结束的子进程。 */
 export function trackChild(child) {
-  if (child && typeof child.pid === "number") children.add(child);
+  if (child && typeof child.pid === "number" && child.exitCode === null && child.signalCode === null && !children.has(child)) {
+    children.add(child);
+    child.once("exit", () => children.delete(child));
+  }
   return child;
 }
 
@@ -61,14 +64,111 @@ function ledger(p) {
 }
 
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const rawKill = process.kill.bind(process);
 const alive = (pid) => {
   try {
-    process.kill(pid, 0);
+    rawKill(pid, 0);
     return true;
   } catch (err) {
     return err.code === "EPERM";
   }
 };
+
+function noteTermination(action, pid, command, caller, result = "requested") {
+  fs.writeSync(2, `[test process] ${JSON.stringify({ at: new Date().toISOString(), callerPid: process.pid, caller, action, pid, command, result })}\n`);
+}
+
+export function processCommand(pid) {
+  if (process.platform === "win32") {
+    return windowsProcessCommands().find(({ ProcessId }) => ProcessId === pid)?.CommandLine ?? "";
+  }
+  const result = cp.spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status === 1 && !result.stderr) return "";
+  if (result.status !== 0) throw new Error(`ps exited ${result.status}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function callerLocation() {
+  return new Error().stack.split("\n")[3]?.trim();
+}
+
+function auditCommand(pid) {
+  try {
+    return processCommand(pid);
+  } catch (error) {
+    return `command line unavailable: ${error.message}`;
+  }
+}
+
+const escapePattern = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function stopWindowsProcesses(targets, caller) {
+  if (!targets.length) return [];
+  const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // Hold the kernel process handle before inspecting argv, then use that same
+  // handle to terminate. A second PID-based lookup could hit a replacement.
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    foreach ($target in (ConvertFrom-Json $env:VK_TEST_STOP_TARGETS)) {
+      $targetPid = [int]$target.pid
+      $command = (Get-CimInstance Win32_Process -Filter "ProcessId = $targetPid").CommandLine
+      $record = @{ at = [DateTime]::UtcNow.ToString('o'); callerPid = ${process.pid}; caller = $env:VK_TEST_STOP_CALLER;
+        action = 'TerminateProcess'; pid = $targetPid; command = $command; result = 'ownership mismatch' }
+      if ($command -cnotmatch $target.pattern) {
+        [Console]::Error.WriteLine('[test process] ' + (ConvertTo-Json -Compress $record))
+        continue
+      }
+      $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+      if (!$p) { continue }
+      try {
+        try { $null = $p.Handle } catch { if ($p.HasExited) { continue }; throw }
+        if ($p.HasExited) { continue }
+        $record.command = (Get-CimInstance Win32_Process -Filter "ProcessId = $targetPid").CommandLine
+        if ($record.command -cmatch $target.pattern) { $record.result = 'requested' }
+        [Console]::Error.WriteLine('[test process] ' + (ConvertTo-Json -Compress $record))
+        if ($record.result -ne 'requested') { continue }
+        try { $p.Kill() } catch { if (!$p.HasExited) { throw } }
+        if (!$p.WaitForExit(4000)) { throw "Process $targetPid did not exit after termination" }
+        [Console]::WriteLine($targetPid)
+      } finally { $p.Dispose() }
+    }
+  `;
+  const result = cp.spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8", windowsHide: true, timeout: 15_000,
+    env: { ...process.env, VK_TEST_STOP_TARGETS: JSON.stringify(targets), VK_TEST_STOP_CALLER: caller },
+  });
+  if (result.stderr) fs.writeSync(2, result.stderr);
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Process cleanup exited ${result.status}: ${result.stderr}`);
+  return result.stdout.trim().split(/\s+/).filter(Boolean).map(Number);
+}
+
+/** Stop only an uploader whose argv identifies this fixture's data directory. */
+export function stopFixtureUploader(lock, signal = "SIGTERM") {
+  let pid;
+  try {
+    pid = Number(fs.readFileSync(lock, "utf8").trim());
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || !alive(pid)) return false;
+  const dir = escapePattern(dirname(lock));
+  const pattern = ` _uploader --data (?:"${dir}"|${dir})(?: --offline)?$`;
+  const caller = callerLocation();
+  if (process.platform === "win32") return stopWindowsProcesses([{ pid, pattern }], caller).includes(pid);
+  const command = processCommand(pid);
+  if (!new RegExp(pattern).test(command)) return false;
+  try {
+    rawKill(pid, signal);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    throw error;
+  }
+}
 const real = (p) => {
   try {
     return fs.realpathSync(p);
@@ -131,39 +231,50 @@ export function chromeUnder(rootDirs) {
     .filter(Boolean);
 }
 
-function killAll(pids, graceMs = 4000) {
-  const list = [...new Set(pids)].filter((p) => p !== process.pid);
+function waitForProcesses(pids) {
+  const end = Date.now() + 4000;
+  while (Date.now() < end && pids.some(alive)) sleepSync(50);
+}
+
+function stopTrackedChildren() {
+  const list = [...children].filter((child) => child.exitCode === null && child.signalCode === null);
+  children.clear();
+  for (const child of list) {
+    if (process.platform === "win32") noteTermination("SIGTERM", child.pid, child.spawnargs, "stopTrackedChildren");
+    child.kill("SIGTERM");
+  }
+  if (process.platform === "win32") return;
+  waitForProcesses(list.map((child) => child.pid));
+  for (const child of list) child.kill("SIGKILL");
+}
+
+function stopChrome(dirs) {
+  const chrome = chromeUnder(dirs);
   if (process.platform === "win32") {
-    for (const pid of list.filter(alive)) {
-      cp.spawnSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    }
+    stopWindowsProcesses(chrome.map(({ pid, userDataDir }) => {
+      const dir = escapePattern(userDataDir);
+      const sepPattern = escapePattern(sep);
+      const quoted = `${dir}(?:${sepPattern}[^"]*)?`;
+      const bare = `${dir}(?:${sepPattern}[^\\s"]*)?`;
+      return { pid, pattern: `(?:^|\\s)(?:"--user-data-dir=${quoted}"|--user-data-dir="${quoted}"|--user-data-dir=${bare})(?=\\s|$)` };
+    }), "stopChrome");
     return;
   }
-  for (const p of list) {
-    try {
-      process.kill(p, "SIGTERM");
-    } catch {}
-  }
-  const end = Date.now() + graceMs;
-  while (Date.now() < end && list.some(alive)) sleepSync(50);
-  for (const p of list.filter(alive)) {
-    try {
-      process.kill(p, "SIGKILL");
-    } catch {}
-  }
+  const signal = (list, name) => {
+    for (const { pid } of list) {
+      try { rawKill(pid, name); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+  };
+  signal(chrome, "SIGTERM");
+  waitForProcesses(chrome.map(({ pid }) => pid));
+  signal(chromeUnder(dirs), "SIGKILL");
 }
 
 /** 收尾：结束子进程 → 关 Chrome → 删目录。可重复调用。 */
 export function cleanupNow() {
-  killAll([...children].map((c) => c.pid));
-  children.clear();
+  stopTrackedChildren();
   const list = [...dirs];
-  for (let i = 0; i < 2; i++) {
-    const chrome = chromeUnder(list);
-    if (!chrome.length) break;
-    killAll(chrome.map((c) => c.pid));
-    if (process.platform === "win32") break;
-  }
+  stopChrome(list);
   for (const d of list) {
     try {
       fs.rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -183,7 +294,9 @@ function finish() {
   done = true;
   try {
     cleanupNow();
-  } catch {}
+  } catch (error) {
+    fs.writeSync(2, `[test process] cleanup failed in PID ${process.pid}: ${error.stack}\n`);
+  }
 }
 
 // —— 接线：只在被 --import 预加载时打补丁（测试里 import 本模块拿 trackDir 也安全：补丁只打一次）。
@@ -238,6 +351,25 @@ if (!globalThis.__vkTestCleanupInstalled) {
     const orig = cp[name];
     cp[name] = function (...args) {
       return trackChild(orig.apply(this, args));
+    };
+  }
+  if (process.platform === "win32" && TEST_ROOT) {
+    process.kill = function (pid, signal) {
+      if (signal !== 0 && Number.isInteger(pid) && pid !== 0) {
+        noteTermination(signal ?? "SIGTERM", pid, auditCommand(Math.abs(pid)), callerLocation());
+      }
+      return rawKill(pid, signal);
+    };
+    const spawnSync = cp.spawnSync;
+    cp.spawnSync = function (file, args, ...options) {
+      if (/^taskkill(?:\.exe)?$/i.test(basename(file)) && Array.isArray(args)) {
+        const pidIndex = args.findIndex((arg) => arg.toUpperCase() === "/PID");
+        const pid = Number(args[pidIndex + 1]);
+        if (pidIndex >= 0 && Number.isInteger(pid) && pid > 0) {
+          noteTermination(`taskkill ${args.join(" ")}`, pid, auditCommand(pid), callerLocation());
+        }
+      }
+      return spawnSync.call(this, file, args, ...options);
     };
   }
   syncBuiltinESMExports();

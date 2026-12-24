@@ -12,6 +12,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
+import { stopFixtureUploader } from "../../../scripts/ci/test-cleanup.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
 import { createCloudServer, sessionCookieName } from "../../cloud/src/server.mjs";
 import { callCloud, cloudRoute } from "../../cloud/src/transport.mjs";
@@ -286,14 +287,12 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
     const directory = mkdtempSync(join(tmpdir(), "hf-maker-route-"));
     const fixture = await localFixture(directory, { maker: entry });
     t.after(async () => {
-      if (existsSync(fixture.lock)) {
-        const pid = Number(readFileSync(fixture.lock, "utf8"));
-        if (pid > 0) {
-          try { process.kill(pid, "SIGTERM"); } catch (err) { if (err.code !== "ESRCH") throw err; }
-        }
+      try {
+        stopFixtureUploader(fixture.lock);
+      } finally {
+        await fixture.close();
+        rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
       }
-      await fixture.close();
-      rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
     });
     const credential = JSON.parse(readFileSync(fixture.credentialPath, "utf8"));
     const group = "剪辑组";

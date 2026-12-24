@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { hashFile } from "../../relay/src/client.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
-import { windowsProcessCommands } from "../../../scripts/ci/test-service-processes.mjs";
+import { processCommand, stopFixtureUploader } from "../../../scripts/ci/test-cleanup.mjs";
 
 const maker = fileURLToPath(new URL("../../../plugins/hifabu/bin/hifabu", import.meta.url));
 const makerEntry = fileURLToPath(new URL("../../../plugins/hifabu/lib/hifabu.mjs", import.meta.url));
@@ -40,18 +40,6 @@ function pidOf(lock) {
   }
 }
 
-function processLine(pid) {
-  if (process.platform === "win32") {
-    return windowsProcessCommands().find(({ ProcessId }) => ProcessId === pid)?.CommandLine ?? "";
-  }
-  try {
-    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).trim();
-  } catch (err) {
-    if (err.status !== 1) throw err;
-    return "";
-  }
-}
-
 function caffeinateFor(pid) {
   return execFileSync("ps", ["ax", "-o", "command="], { encoding: "utf8" })
     .split("\n").some((line) => line.trim().endsWith(`/usr/bin/caffeinate -i -w ${pid}`));
@@ -73,10 +61,12 @@ async function setup(t) {
     process.platform === "win32" ? exec(process.execPath, [makerEntry, ...args], options) : exec(command, args, options),
   });
   t.after(async () => {
-    const pid = pidOf(fixture.lock);
-    if (pid && processLine(pid).includes(" _uploader ")) process.kill(pid, "SIGKILL");
-    await fixture.close();
-    rmSync(directory, { force: true, recursive: true });
+    try {
+      stopFixtureUploader(fixture.lock, "SIGKILL");
+    } finally {
+      await fixture.close();
+      rmSync(directory, { force: true, recursive: true });
+    }
   });
   return { directory, fixture };
 }
@@ -146,7 +136,7 @@ if (process.argv[2] === "--interactive-fixture") {
     const hashMs = Math.round(readFileSync(measurements, "utf8").trim().split("\n").reduce((sum, ms) => sum + Number(ms), 0));
     assert.ok(elapsed - hashMs < 1000, `96 MiB work push took ${elapsed} ms, including ${hashMs} ms for SHA-256`);
     const pid = await eventually(() => pidOf(fixture.lock) !== process.pid && pidOf(fixture.lock));
-    assert.match(processLine(pid), / _uploader /);
+    assert.match(processCommand(pid), / _uploader /);
     if (process.platform === "darwin") await eventually(() => caffeinateFor(pid));
     assert.equal(fixture.deliveries.size, 0);
     parent.kill("SIGKILL");
@@ -159,7 +149,7 @@ if (process.argv[2] === "--interactive-fixture") {
     assert.deepEqual(fixture.blobs.get(sha).offsets, [0, disconnectedAt]);
     assert.ok(disconnectedAt >= mib);
     assert.deepEqual(fixture.blobs.get(smallSha).offsets, [0], "completed blob must not be sent again");
-    await eventually(() => !processLine(pid));
+    await eventually(() => !processCommand(pid));
     if (process.platform === "darwin") await eventually(() => !caffeinateFor(pid));
     t.diagnostic(`work push pending in ${elapsed} ms including ${hashMs} ms for SHA-256; parent=${parent.pid} SIGKILL; worker=${pid} exited`);
     t.diagnostic(`PUT offsets [0,${disconnectedAt}]; completed blob offsets [0]; deliveries=1 id=${id} SHA-256=${sha}`);
@@ -186,8 +176,8 @@ if (process.argv[2] === "--interactive-fixture") {
     await eventually(() => fixture.blobs.get(sha)?.received >= mib);
     const before = pidOf(fixture.lock);
     resumedAt = fixture.blobs.get(sha).received;
-    process.kill(before, "SIGKILL");
-    await eventually(() => !processLine(before));
+    assert.equal(stopFixtureUploader(fixture.lock, "SIGKILL"), true, `expected fixture uploader PID ${before}`);
+    await eventually(() => !processCommand(before));
     first.resolve();
     assert.ok(existsSync(fixture.lock), "SIGKILL leaves a stale lock");
 
@@ -326,8 +316,7 @@ if (process.argv[2] === "--interactive-fixture") {
         }
         assert.equal(fixture.deliveries.size, 0);
         // Simulate the retry deadline passing while this computer was off.
-        const pid = pidOf(fixture.lock);
-        process.kill(pid, "SIGKILL");
+        assert.equal(stopFixtureUploader(fixture.lock, "SIGKILL"), true, "expected the fixture uploader to be running");
         const queueFile = join(fixture.dataDir, "queue", id + ".json");
         writeFileSync(queueFile, JSON.stringify({ job: { ...job, retryAt: Date.now() - 1 }, event }));
         fixture.response = null;

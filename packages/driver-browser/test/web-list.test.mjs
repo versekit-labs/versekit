@@ -56,6 +56,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     if (fixture.page) requests.push([url.pathname, fixture.page]);
     if (fixture.detail) requests.push([url.pathname, fixture.detail]);
     if (fixture.hold) {
+      trace.push([Date.now(), "server", "holding response", url.pathname, fixture.page]);
       heldRequest?.();
       return;
     }
@@ -112,7 +113,25 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
         },
         async click(point, options) {
           trace.push([Date.now(), network, "click", point]);
-          return tab.click(point, options);
+          if (mode === "hold") {
+            try {
+              const hit = await tab.eval(([x, y]) => {
+                const node = document.elementFromPoint(x, y);
+                return { target: node?.outerHTML.slice(0, 250), readyState: document.readyState, viewport: [innerWidth, innerHeight] };
+              }, point);
+              trace.push([Date.now(), network, "click target", hit]);
+            } catch (error) {
+              trace.push([Date.now(), network, "click target error", error.message]);
+            }
+          }
+          try {
+            const result = await tab.click(point, options);
+            trace.push([Date.now(), network, "click returned", result]);
+            return result;
+          } catch (error) {
+            trace.push([Date.now(), network, "click error", error.message]);
+            throw error;
+          }
         },
       };
     },
@@ -167,11 +186,19 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
 
   mode = "hold";
   const controller = new AbortController();
-  heldRequest = () => controller.abort();
+  heldRequest = () => {
+    trace.push([Date.now(), "server", "aborting collection"]);
+    controller.abort();
+  };
   try {
     const aborted = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), signal: controller.signal });
     assert.deepEqual([aborted.complete, aborted.stopReason, aborted.pages], [false, "deadline", 1]);
-    assert.deepEqual(requests.splice(0), [[XHS_LIST, 1], [XHS_LIST, 2]]);
+    assert.deepEqual(requests, [[XHS_LIST, 1], [XHS_LIST, 2]]);
+    assert.equal(controller.signal.aborted, true, "第 2 页请求必须触发主动取消");
+    requests.length = 0;
+  } catch (error) {
+    await diagnose();
+    throw error;
   } finally {
     heldRequest = undefined;
   }
