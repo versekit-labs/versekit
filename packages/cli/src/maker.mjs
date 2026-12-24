@@ -14,7 +14,7 @@ import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLi
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
-import { copyFieldLabel, copyLabel, copyPlatformOf } from "../../core/src/plan-rules.mjs";
+import { confirmBlockMessage, copyFieldLabel, copyLabel, copyPlatformOf } from "../../core/src/plan-rules.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createMakerInbox, directRetryDelay, publisherQueued, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
@@ -394,6 +394,7 @@ function makerOwnsDelivery(row, cfg) {
 
 function makerDirectDelivery({ inbox, state, offline }) {
   const relayAvailable = (cfg) => deliveryRouteAvailable(cfg, offline);
+  let usingRelay = false;
   const receipts = (cfg) => state.notices().filter((row) => row.publisherId && makerOwnsDelivery(row, cfg));
   const unreachable = ({ view }) => ({ ...view, offline: true, message: view.message + " " + publisherUnreachable + "。" });
   const updateReceipt = (receipt, row, activity) => {
@@ -418,11 +419,19 @@ function makerDirectDelivery({ inbox, state, offline }) {
     owns: makerOwnsDelivery,
     async choose(cfg, group) {
       const { route, name: publisherName, hasPublisherDirectory } = await inbox.select(cfg, { group });
+      usingRelay = !route && relayAvailable(cfg);
       return {
         direct: Boolean(route), publisherName, hasPublisherDirectory,
-        connection: route?.connection ?? (relayAvailable(cfg) ? cfg : null),
+        connection: route?.connection ?? (usingRelay ? cfg : null),
         pendingMessage: publisherQueued(publisherName),
       };
+    },
+    formatSubmission(data) {
+      if (!usingRelay || data.state !== "pending") return data;
+      const code = data.warning?.code;
+      if (relayInterrupted(code) || relayQueueBlockMessage(code) || code === "unauthorized" || code === "group_not_found") return data;
+      const fallback = `${data.publisherName || "发布机"}现在直接连不上，这一期改走 Hifabu 传片，正在后台上传。`;
+      return { ...data, message: confirmBlockMessage(data.confirmBlocked) + fallback + `投递 ${data.id}。` };
     },
     async show(cfg, id) {
       const receipt = receipts(cfg).find((row) => row.id === id);
@@ -958,6 +967,7 @@ try {
       }
       const logoutConnection = command.name === "cloud.logout" ? connection() : null;
       let data = await handlers[command.name](args);
+      if (command.name === "work.push") data = directDelivery.formatSubmission(data);
       if (logoutConnection && !data.loggedIn) inbox.clear(logoutConnection, (path) => rmSync(path, { force: true }));
       if (pushed) {
         try {

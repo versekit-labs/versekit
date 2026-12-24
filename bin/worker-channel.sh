@@ -7,6 +7,8 @@
 #        [--replacing-agent AGENT] [--avoid-agents a,b]
 # CODEX_BIN / AGY_BIN 覆盖探测命令，CODEX_MODEL / NEON_MODEL 覆盖模型。
 # STATE_DIR 指定冷却记录目录（默认 ~/.orca/versekit-state）。
+# STATE_DIR/codex-self-accept 限期允许 Codex 验收 Codex 的单（ACC-harness-route-10），
+# 格式同冷却文件：到期 epoch 秒<TAB>到期时间文本。只在独立通道都不可用时生效。
 # IMPL_CHANNEL=dsh 强制实现或返工用 DeepSeek。
 
 set -uo pipefail
@@ -106,6 +108,17 @@ probe_codex() {
     return 1
   fi
   return 0
+}
+
+# 限期例外：0 = 期限内；1 = 没开、已到期或内容无法识别。到期时间文本在 SELF_ACCEPT_UNTIL。
+SELF_ACCEPT_UNTIL=""
+self_accept_open() {
+  local file="$STATE_DIR/codex-self-accept" until_ts until_text
+  [ -s "$file" ] || return 1
+  IFS=$'\t' read -r until_ts until_text < "$file" || true
+  case "$until_ts" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$until_ts" -gt "$(date +%s)" ] || return 1
+  SELF_ACCEPT_UNTIL="${until_text:-$until_ts}"
 }
 
 # 用现有 DeepSeek 选路：volc 优先，qwen 兜底。结果写 DSH_CHANNEL / DSH_MODEL。
@@ -223,6 +236,7 @@ acceptance_deepseek() {
   esac
 }
 
+self_accept_candidate=0
 fallback=0
 [ -z "$REPLACING_AGENT" ] || fallback=1
 for candidate in "${PREFERRED[@]}"; do
@@ -236,6 +250,7 @@ for candidate in "${PREFERRED[@]}"; do
   elif [ "$ROLE" = "acceptance" ] && [ "$candidate" != "opencode" ] &&
        { [ "$candidate" = "$PREVIOUS_AGENT" ] || [ "${model##*/}" = "${PREVIOUS_MODEL##*/}" ]; }; then
     add_reason "实现方使用 ${name}"
+    [ "$candidate" != "codex" ] || self_accept_candidate=1
   else
     case "$candidate" in
       codex) probe_codex; available=$?; failure="$CODEX_REASON" ;;
@@ -261,6 +276,15 @@ for candidate in "${PREFERRED[@]}"; do
   fi
   fallback=1
 done
+
+# 走到这里说明独立通道都不可用。只有 Codex 因「实现方使用 Codex」被跳过时才看限期例外。
+if [ "$self_accept_candidate" -eq 1 ] && self_accept_open; then
+  if probe_codex; then
+    printf 'codex|%s|%s → 限期由另一个 Codex 会话验收，到 %s 为止\n' "$CODEX_MODEL" "$REASON" "$SELF_ACCEPT_UNTIL"
+    exit 0
+  fi
+  add_reason "Codex 不可用（${CODEX_REASON}）"
+fi
 
 printf 'worker-channel: 没有可用的非 Claude 通道（%s），本轮不派工\n' "$REASON" >&2
 exit 1
