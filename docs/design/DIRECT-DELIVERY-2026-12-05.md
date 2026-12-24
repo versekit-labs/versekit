@@ -180,7 +180,7 @@
 
 ### Windows 发布机 0.4.21（#1071，2026-12-24）
 
-在所有者的 Windows 测试机上验证。Windows 安装 Tailscale，Clash 开着 TUN，WSL Ubuntu 与发布机在同一台电脑。制作机使用独立数据目录。三期素材由 FFmpeg 生成，标题均含「测试」。Windows 收件命令从 WSL 的 `/mnt/c` 调用 Windows PowerShell，先设置 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。保留原网络和防火墙设置。
+在所有者的 Windows 测试机上验证。Windows 安装 Tailscale，Clash 开着 TUN，WSL Ubuntu 与发布机在同一台电脑。WSL 里的测试制作机使用独立数据目录。Mac 制作机用的是原有登录和默认数据目录，没有按 #1071 的要求隔离，期间临时移开过它的发布机列表缓存，程序随后自动重建。三期素材由 FFmpeg 生成，标题均含「测试」。Windows 收件命令从 WSL 的 `/mnt/c` 调用 Windows PowerShell，先设置 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。保留原网络和防火墙设置。
 
 1. **版本与收件监听通过。** 本轮开始时已升级。Windows `hifabu version --json` 返回 `version=0.4.21`、`display=0.4.21+1eda7ac`。`hifabu inbox status --human` 返回：
 
@@ -196,7 +196,7 @@
    {"error":"unauthorized","message":"发布机无法验证收件请求"}
    ```
 
-3. **同一测试账号登录通过。** 所有者已用同一个 Hifabu 测试账号授权 Windows 发布机和两端隔离的制作机。Windows `hifabu cloud status --json` 的脱敏字段为 `{"loggedIn":true,"role":"executor","reachable":true,"relayEnabled":true}`。
+3. **同一账号登录通过。** 三台登录的是同一个 Hifabu 账号，是所有者自己的账号，不是专用测试账号。Windows 发布机和 WSL 测试制作机由所有者当天授权，Mac 制作机用原有登录。作品只交到这台 Windows 独有的账号组 `win1041`，全部停在待确认，以免误发。Windows `hifabu cloud status --json` 的脱敏字段为 `{"loggedIn":true,"role":"executor","reachable":true,"relayEnabled":true}`。
 
 4. **另一台电脑 Mac，小视频直交不通过。** 制作机 `hifabu work push <清单.json>` 登记投递 `dl_6ecf75696c88ef34`（11,697,022 字节），回复「发布机现在连不上，这一期先在这台电脑上排着…」，`warning.code=unreachable`。`hifabu status --details` 的对应字段为 `{"selected":{"kind":"relay"},"attempts":[]}`。6 秒后 `hifabu delivery list` 已显示 `uploading`、52%。制作机的发布机列表在 Windows 登录前取过，当时只有一台 Mac 发布机，缓存有效期为一小时。`maker-inbox.mjs` 的 `select()` 在缓存里找不到合适的发布机时未重新获取列表。协调器在 Windows 执行 `hifabu relay pull` 后，用本机 `GET /api/works` 和 `GET /api/publishes` 确认 `work_3ce768r9as`、`pub_omv7tg69hl` 已到，稿件状态为 `pending_confirm`。
 
@@ -210,7 +210,7 @@
    HTTP 401
    ```
 
-6. **超过 100 MB 的视频直交通过。** 暂时移开该 Mac 隔离目录的发布机列表缓存后，`hifabu work push <清单.json>` 登记 `dl_a757c2e44ef437a3`（134,889,319 字节，约 128.6 MiB），回复「已登记，后台会交给Dorothy。投递 dl_a757c2e44ef437a3。」`route=direct`，唯一一次探测为 `kind=remote`、`result=connected`、`elapsedMs=42`。从 03:35:29.7 UTC 开始执行命令，到同一台 Mac 在 03:35:47.9 UTC 前由 `hifabu delivery show dl_a757c2e44ef437a3` 看到 `awaiting_confirmation`，端到端用时上限约 18 秒。按两端实测约 38 秒的时钟差推算，从选中直连到 Windows 建出作品约 8 秒，估计误差数秒。
+6. **超过 100 MB 的视频直交通过。** 暂时移开该 Mac 制作机默认数据目录里的发布机列表缓存后，`hifabu work push <清单.json>` 登记 `dl_a757c2e44ef437a3`（134,889,319 字节，约 128.6 MiB），回复「已登记，后台会交给Dorothy。投递 dl_a757c2e44ef437a3。」`route=direct`，唯一一次探测为 `kind=remote`、`result=connected`、`elapsedMs=42`。从 03:35:29.7 UTC 开始执行命令，到同一台 Mac 在 03:35:47.9 UTC 前由 `hifabu delivery show dl_a757c2e44ef437a3` 看到 `awaiting_confirmation`，端到端用时上限约 18 秒。按两端实测约 38 秒的时钟差推算，从选中直连到 Windows 建出作品约 8 秒，估计误差数秒。
 
    ```text
    已经直接交到Dorothy。到了。新增 1 条、更新 0 条，1 条等你确认。
