@@ -14,12 +14,25 @@ import { fakeRelease } from "./install-fixtures.mjs";
 const HOME = mkdtempSync(join(tmpdir(), "vk-update-"));
 process.env.HIFABU_HOME = HOME;
 
+const importsStarted = performance.now();
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const updates = await import("../src/update.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { createRunner, queuePublish } = await import("../src/runner.mjs");
+
+const importMs = performance.now() - importsStarted;
+
+function measure(t) {
+  let previous = performance.now();
+  t.diagnostic(`module imports outside timeout: ${importMs.toFixed(1)} ms`);
+  return (stage) => {
+    const current = performance.now();
+    t.diagnostic(`${stage}: ${(current - previous).toFixed(1)} ms`);
+    previous = current;
+  };
+}
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
@@ -425,6 +438,7 @@ test("ACC-update-08 手动更新忽略登录会话和 15 分钟内的排期，�
 });
 
 test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新", { timeout: 2000 }, async (t) => {
+  const mark = measure(t);
   clearPublishes();
   t.after(() => core.open().exec("DELETE FROM run; DELETE FROM publish"));
   const first = pub("auto_running", null, { platform: "douyin", displayName: "演示账号" });
@@ -432,6 +446,7 @@ test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新
   core.open().prepare("UPDATE publish SET updated_at=0 WHERE id=?").run(first);
   const queued = pub("queued");
   const job = queuePublish(store.getPublish(queued));
+  mark("database fixture and queue");
   const launched = Promise.withResolvers();
   const finished = Promise.withResolvers();
   const h = createCoreHandlers({ updater: {
@@ -440,6 +455,7 @@ test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新
   } });
   const runner = createRunner({ canClaimPublish: h.canClaimPublish });
   const waiting = await h.update({});
+  mark("handler, runner and initial update request");
   assert.equal(waiting.queued, true);
   assert.equal(waiting.message, "等抖音「演示账号」这条发完就更新");
   assert.deepEqual((await h.update({})), waiting, "重复请求沿用原来的等待截止时间");
@@ -449,31 +465,40 @@ test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新
   const collect = core.enqueue({ kind: "collect", targetType: "publish", targetId: first });
   assert.equal(runner.claim().id, collect, "排队更新只暂停新的发布");
   setState(first, "published");
+  mark("queue/status/claim checks and first state write");
   await wait(15);
+  mark("explicit wait and polling with one publish still active");
   assert.equal(h["update.status"]().waiting.queued, true);
   assert.equal(runner.claim(), undefined);
   setState(second, "failed");
+  mark("queue checks and final state write");
   assert.equal(await launched.promise, false);
+  mark("poll-to-launch after final state write");
   assert.equal(h["update.status"]().inProgress, true);
   assert.equal(runner.claim(), undefined);
   finished.resolve(); // 模拟安装器发现已经是最新版本，服务无需重启
   await wait(0);
   assert.equal(runner.claim().id, job);
+  mark("finish and reclaim");
 });
 
 test("ACC-update-09 领取中的发布也要等；30 分钟到期照常更新，--now 不等", { timeout: 2000 }, async (t) => {
+  const mark = measure(t);
   clearPublishes();
   t.after(() => core.open().exec("DELETE FROM run; DELETE FROM publish"));
   const publish = pub("queued");
   queuePublish(store.getPublish(publish));
   assert.equal(createRunner().claim().target_id, publish);
+  mark("database fixture, queue and claim");
   let clock = Date.now();
   const launched = Promise.withResolvers();
   const h = createCoreHandlers({ updater: { now: () => clock, pollMs: 5, apply: (args) => { launched.resolve(args); return { started: true }; } } });
   const queued = await h.update({});
+  mark("handler and initial update request");
   assert.equal(queued.waitUntil - clock, 30 * 60e3);
   clock = queued.waitUntil;
   assert.deepEqual(await launched.promise, { now: false });
+  mark("poll-to-launch after clock advance");
   assert.equal(store.getPublish(publish).state, "queued");
 
   const forced = [];
@@ -481,6 +506,7 @@ test("ACC-update-09 领取中的发布也要等；30 分钟到期照常更新，
   assert.equal((await forceHandlers.update({})).queued, true);
   assert.deepEqual(await forceHandlers.update({ now: true }), { started: true });
   assert.deepEqual(forced, [{ now: true }]);
+  mark("forced update and checks");
 });
 
 test("ACC-update-10 登录会话按最近打开或轮询计数，账号变正常马上移出", () => {
