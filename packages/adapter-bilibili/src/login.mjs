@@ -268,13 +268,13 @@ async function liveLoginTab(accountId, session) {
  * 打开登录窗口。返回后页面每 2 秒问一次 loginStatus；二维码由 B站自己的页面渲染，
  * 不依赖终端，也不依赖我们把二维码画出来。
  */
-export async function login({ accountId, headless = false, openTab = openAccount } = {}) {
+export async function login({ accountId, headless = false, openTab = openAccount, verificationUrl } = {}) {
   if (!accountId) throw new Error("login 需要 accountId");
   const previous = sessions.get(accountId);
   if (previous?.opening) return previous.opening;
   const session = {};
   sessions.set(accountId, session);
-  session.opening = openLoginTab({ accountId, headless, openTab, session, previous });
+  session.opening = openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl });
   try {
     return await session.opening;
   } catch (err) {
@@ -285,9 +285,13 @@ export async function login({ accountId, headless = false, openTab = openAccount
   }
 }
 
-async function openLoginTab({ accountId, headless, openTab, session, previous }) {
+async function openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl }) {
   await previous?.tab?.close().catch(() => {});
-  const tab = await openTab({ accountId, headless, url: LOGIN_URL, loginWindow: true, clearCookiesFor: "bilibili.com", network: "direct", platformLabel: "B 站" });
+  const tab = await openTab({
+    accountId, headless, url: verificationUrl ?? LOGIN_URL, loginWindow: true,
+    ...(!verificationUrl ? { clearCookiesFor: "bilibili.com" } : {}),
+    network: "direct", platformLabel: "B 站",
+  });
   session.tab = tab;
   // 页面加载失败也把窗口留着：人可以在窗口里刷新，登录结果仍然能读到。
   await tab.waitFor("document.readyState === 'complete'", [], { timeout: 20e3, every: 250, what: "B站登录页" }).catch(() => {});

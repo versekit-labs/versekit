@@ -50,7 +50,7 @@ async function save(tab, { savingAt }) {
   return { state: "failed", reason: "not_persisted", note: "抖音登录信息未能保存，请在发布机上打开登录窗口登录一次。" };
 }
 
-export const { loginQr, qrLoginStatus, cancelQrLogin } = createQrLogin({
+export const { loginQr, qrLoginStatus, cancelQrLogin, takeQrVerification } = createQrLogin({
   label: "抖音", ...QR_LOGIN, url: "https://creator.douyin.com/", site: "douyin.com",
   inspect, prepare: showQr, save,
 });

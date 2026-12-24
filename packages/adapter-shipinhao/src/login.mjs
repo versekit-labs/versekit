@@ -121,6 +121,7 @@ const qr = createQrLogin({
 });
 export const startQrLogin = qr.loginQr;
 export const cancelQrLogin = qr.cancelQrLogin;
+export const takeQrVerification = qr.takeQrVerification;
 
 /** 二维码和可见窗口共用首页探测。窗口只读用户正在操作的标签页。 */
 export async function qrLoginStatus({ accountId, windowTab, onFailure }) {

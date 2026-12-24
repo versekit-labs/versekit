@@ -210,7 +210,7 @@ async function save(tab, { bindIdentity, savingAt, active }) {
   };
 }
 
-export const { loginQr, qrLoginStatus, cancelQrLogin } = createQrLogin({
+export const { loginQr, qrLoginStatus, cancelQrLogin, takeQrVerification } = createQrLogin({
   label: "小红书", ...QR_LOGIN, url: LOGIN, site: "xiaohongshu.com", setup, inspect,
   refresh: replaceQr, staleMs: 150e3, save, hint: QR_ACCOUNT_HINT,
   fallback: (id) => [

@@ -588,7 +588,8 @@
         return qrCard("二维码<br>过期了", "二维码过期了", "请用新二维码扫码。",
           B(`data-loginmode="qr" data-id="${id}"`, "换一个"), "old");
       case "qrverify":
-        return qrCard("要再验证", `${pf}要再验证一次`, "在发布机的登录窗口里完成验证。");
+        return qrCard("要再验证", `${pf}要再验证一次`, "在发布机的登录窗口里继续这次验证。",
+          B(`data-loginmode="qr" data-id="${id}"`, "换一个", "link"));
       case "qrfail":
         return qrCard("扫码未完成", lg.text, "", B(`data-loginmode="qr" data-id="${id}"`, "重试"), "old");
       case "component":
@@ -1413,8 +1414,12 @@
 
   function failQr(id, result) {
     stopPoll(id);
-    ui.login[id] = { step: result.reason === "verification_required" ? "qrverify" : "qrfail",
-      text: result.note ?? "二维码没加载出来。请重试。" };
+    ui.login[id] = { step: "qrfail", text: result.note ?? "二维码没加载出来。请重试。" };
+    draw();
+  }
+
+  function showQrVerification(id) {
+    ui.login[id] = { step: "qrverify" };
     draw();
   }
 
@@ -1476,6 +1481,16 @@
         if (platform === "bilibili" || (TRACKED.has(platform) && r.mode !== "window")) await confirm(id); else await succeed(id);
         return;
       }
+      if (r.mode === "qr" && r.reason === "verification_required") {
+        if (cur.step !== "qrverify" || reconnecting) showQrVerification(id);
+        return;
+      }
+      if (cur.step === "qrverify" && r.state === "expired") {
+        stopPoll(id);
+        ui.login[id] = { step: "qrold" };
+        draw();
+        return;
+      }
       if (r.state === "idle" || r.state === "failed") {
         if (r.mode === "qr") return failQr(id, r);
         return fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
@@ -1510,8 +1525,8 @@
     poll.timer = setInterval(() => {
       if (++ticks > maxTicks) {
         const disconnected = poll.failures > 0 || (poll.pending && Date.now() - poll.lastConnected > 3 * POLL_MS);
-        return fail(id, disconnected ? "连不上发布机：连接恢复后，点「重新登录」再试。"
-          : "10 分钟内没有检测到登录完成：点「重新登录」再试。");
+        if (disconnected) return fail(id, "连不上发布机：连接恢复后，点「重新登录」再试。");
+        if (ui.login[id]?.step !== "qrverify") return fail(id, "10 分钟内没有检测到登录完成：点「重新登录」再试。");
       }
       void pollOnce(id);
     }, POLL_MS);
@@ -1572,6 +1587,11 @@
       return;
     }
     if (ui.login[id] !== pending) return;
+    if (r.reason === "verification_required") {
+      showQrVerification(id);
+      startPoll(id);
+      return;
+    }
     if (r.state !== "waiting" || !r.qr) return failQr(id, r);
     ui.login[id] = { step: "qr", qr: r.qr };
     draw();
@@ -1581,6 +1601,7 @@
   /** 在发布机上打开登录窗口，自动确认，也提供手动检查。 */
   async function startWindow(id) {
     const a = acc(id);
+    const verifying = ui.login[id]?.step === "qrverify";
     stopPoll(id);
     const pending = { step: "win", text: "正在打开登录窗口…", opening: true };
     ui.login[id] = pending;
@@ -1588,7 +1609,7 @@
     try {
       const r = await post(accPath(id, "login/open"), { accountId: id });
       if (ui.login[id] !== pending) return;
-      const hint = r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
+      const hint = verifying ? "请在窗口里继续这次验证。" : r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
       ui.login[id] = { step: "win", text: hint };
       draw();
       startPoll(id);
@@ -2116,7 +2137,7 @@
       const id = d.cancel;
       const step = ui.login[id]?.step;
       stopPoll(id); delete ui.login[id]; draw();
-      if (step !== "qrfail" && step !== "qrverify") post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
+      if (step !== "qrfail") post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
     else if (d.credopen) { ui.menuAcc = null; if (acc(d.credopen)?.platform === "youtube") ui.builtinAsk = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }

@@ -14,7 +14,7 @@ test("vk.mjs：小红书专用的 creatorLoggedIn 之前有平台闸，非小红
   const src = readFileSync(fileURLToPath(new URL("../src/vk.mjs", import.meta.url)), "utf8");
   const status = src.slice(src.indexOf('"account.login.status"'));
   const gate = status.indexOf('account.platform !== "xiaohongshu"');
-  assert.ok(gate > 0 && gate < status.indexOf("creatorLoggedIn(accountId)"));
+  assert.ok(gate > 0 && gate < status.indexOf("creatorLoggedIn(accountId,"));
 });
 
 test("ACC-net-01：CLI 网页登录、重登和小红书无头登录使用同一平台网络设置", () => {

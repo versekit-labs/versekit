@@ -23,7 +23,7 @@ import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserRea
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { planDraft } from "./copy.mjs";
 import { fillDraft, CREATE } from "./form.mjs";
-import { cancelQrLogin, probeLogin, startQrLogin, qrLoginStatus, QR_LOGIN, EXPIRED_DETAIL } from "./login.mjs";
+import { cancelQrLogin, probeLogin, startQrLogin, qrLoginStatus, takeQrVerification, QR_LOGIN, EXPIRED_DETAIL } from "./login.mjs";
 
 export { planDraft, checkShortTitle, checkDescription, shipinhaoParams } from "./copy.mjs";
 
@@ -183,6 +183,7 @@ export default {
   /** 网页扫码和可见登录窗口共用平台首页判定。 */
   loginQr: startQrLogin,
   cancelQrLogin,
+  takeQrVerification,
   qrLoginStatus,
   loginStatus: qrLoginStatus,
 };

@@ -202,8 +202,11 @@ list({ accountId, since, pageBudget, deadline, shouldYield, beforePage, onPage, 
 `driver-browser/src/qr-login.mjs` 统一清理当前账号的站点 cookie、管理无头会话、
 取码和轮询、换码和关闭浏览器。适配器提供二维码识别、页面状态和平台特有的凭据保存步骤。
 返回状态包括 `waiting`、`scanned`、`pending`（正在保存）、`expired`、`ok`
-及 `failed`。遇到平台要求人工验证时返回 `verification_required`，系统页给出打开
-登录窗口的入口。失败回调只接收 `error_code` 和人话，二维码与扫码会话保存在内存。
+及 `failed`。遇到平台要求人工验证时返回 `verification_required`，扫码会话留在后台
+直到打开窗口、取消、换码或超时。`takeQrVerification` 在发布机内部交接验证地址，
+核对域名后正常关闭后台浏览器，再用同一账号的 profile 打开窗口并保留 cookie。
+地址超出平台域名时打开该平台登录首页。二维码、验证地址与扫码会话在 Hifabu 进程内传递，
+失败事件只记录 `error_code` 和人话。
 
 ## 5. 反模式（明令禁止）
 

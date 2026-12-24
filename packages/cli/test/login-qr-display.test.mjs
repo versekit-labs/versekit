@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { close, migrate } from "../../core/src/index.mjs";
 import { daemonSocketAddress } from "../../core/src/daemon.mjs";
 
@@ -14,16 +15,21 @@ const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
 const png = ["offline-qr", "offline-qr-new"].map((name) =>
   readFileSync(new URL(`../../adapter-shipinhao/fixtures/${name}.png`, import.meta.url)).toString("base64"));
 
-test("ACC-login-uni-03 --qr 在内存展示和换码，完成后关闭地址", { timeout: 15e3 }, async (t) => {
+test("ACC-login-uni-02/03 --qr 在内存换码，追加验证后可以接着 --open", { timeout: 20e3 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-qr-cli-"));
   process.env.HIFABU_HOME = home;
   const { socket, state } = migrate();
   let stage = 0;
-  const response = () => ({ state: "waiting", mode: "qr", refreshed: stage === 1, qr: `data:image/png;base64,${png[stage]}` });
+  const requests = [];
+  const verify = { mode: "qr", state: "failed", reason: "verification_required", note: "抖音要再验证一次。" };
+  const response = () => ({ state: "waiting", mode: "qr", refreshed: stage === 1, qr: `data:image/png;base64,${png[stage === 1 ? 1 : 0]}` });
   const daemon = createServer((req, res) => {
+    requests.push(req.url);
     if (req.url === "/api/accounts/acc_fixture/login/qr") res.end(JSON.stringify(response()));
     else if (req.url === "/api/accounts/acc_fixture/login/status") {
-      res.end(JSON.stringify(stage < 2 ? response() : { state: "ok", mode: "qr", persisted: true }));
+      res.end(JSON.stringify(stage < 2 ? response() : stage === 3 ? verify : { state: "ok", mode: "qr", persisted: true }));
+    } else if (req.url === "/api/accounts/acc_fixture/login/open") {
+      res.end(JSON.stringify({ opened: true, next: "已在发布机打开登录窗口，请继续这次验证。" }));
     } else res.writeHead(404).end();
   });
   daemon.listen(daemonSocketAddress(socket));
@@ -68,4 +74,14 @@ test("ACC-login-uni-03 --qr 在内存展示和换码，完成后关闭地址", {
   assert.equal(JSON.parse(stdout).qrPath, null);
   for (const image of png) assert.equal((stdout + stderr).includes(image), false);
   await assert.rejects(fetch(url));
+
+  stage = 3;
+  requests.length = 0;
+  const login = (...args) => promisify(execFile)(process.execPath, [cli, "account", "login", "acc_fixture", ...args]);
+  await assert.rejects(login("--qr"), ({ stdout }) => {
+    assert.match(JSON.parse(stdout).error.message, /抖音要再验证一次.*\n继续验证：hifabu account login acc_fixture --open/);
+    return true;
+  });
+  assert.equal(JSON.parse((await login("--open")).stdout).opened, true);
+  assert.deepEqual(requests, ["qr", "status", "open"].map((action) => `/api/accounts/acc_fixture/login/${action}`));
 });

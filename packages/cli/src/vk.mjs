@@ -364,6 +364,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   // 登录也按适配器分派：有 login() 的平台自己决定怎么登录（B站=页面扫码），
   // 没有的继续走下面写死的网页登录地址。命令定义不新增，复用 account.login.* / account.reauth。
   const adapterOf = (platform) => adapters.find((a) => a.platform === platform)?.adapter ?? null;
+  const windowOpenings = new Map();
 
   async function pollQrLogin(account, session) {
     const accountId = account.id;
@@ -379,11 +380,13 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       bindIdentity: (tab) => bindXhsIdentity(accountId, tab, log),
     });
     if (loginSessions.get(accountId) !== session) return { mode: "qr", state: "idle" };
+    if (result.reason === "verification_required") session.verification = result;
+    if (result.state === "idle" && windowOpenings.has(accountId)) return session.verification ?? saving;
     if (result.state === "ok") {
       session.finishing = finishQrLogin(account, adapter, result).then((out) => { session.finishResult = out; });
       return saving;
     }
-    if (result.state === "failed" || result.state === "idle") loginSessions.delete(accountId);
+    if ((result.state === "failed" && result.reason !== "verification_required") || result.state === "idle") loginSessions.delete(accountId);
     return result;
   }
 
@@ -415,6 +418,39 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     await adapter?.cancelQrLogin?.({ accountId });
     await session.finishing;
     return true;
+  }
+
+  async function continueVerification(account, adapter, session) {
+    const accountId = account.id;
+    const next = "已在发布机打开登录窗口，请继续这次验证。";
+    try {
+      const verification = await adapter.takeQrVerification({ accountId });
+      if (loginSessions.get(accountId) !== session) throw new Error("验证已结束");
+      if (!verification) return null;
+      let windowTab;
+      let response;
+      if (typeof adapter.login === "function") {
+        const result = await adapter.login({
+          accountId, credentialRef: account.credential_ref ?? null, verificationUrl: verification.url,
+        });
+        response = { url: result?.url ?? null, mode: result?.mode ?? "browser" };
+      } else {
+        windowTab = await openLoginBrowser(account.platform, verification);
+        response = { url: LOGIN_URL[account.platform] };
+      }
+      if (loginSessions.get(accountId) !== session) {
+        await closeAccount(accountId);
+        throw new Error("验证已结束");
+      }
+      rememberLogin(account, { windowTab });
+      // 验证地址可能带一次性参数，公开结果仍只给平台登录首页。
+      return { opened: true, ...response, next };
+    } catch {
+      if (loginSessions.get(accountId) === session) loginSessions.delete(accountId);
+      const note = "打不开验证窗口，请重新扫码。";
+      reportLoginFailure(account)({ error_code: "verification_window_unavailable", note });
+      throw new Error(note);
+    }
   }
 
   /** 退出登录与换号共用：浏览器资料 + 平台凭据文件 + 官方接口令牌，一个都不留。 */
@@ -466,30 +502,41 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     "account.login.open": async ({ accountId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
-      // 从扫码切到登录窗口（备用入口）：无头的二维码页先收掉，再起可见窗口。
-      const adapter = adapterOf(account.platform);
-      await cancelQr(accountId, adapter);
-      if (typeof adapter?.login === "function") {
-        const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
-        rememberLogin(account);
+      const existing = windowOpenings.get(accountId);
+      if (existing) return existing;
+      const opening = (async () => {
+        // 从扫码切到登录窗口（备用入口）：无头的二维码页先收掉，再起可见窗口。
+        const adapter = adapterOf(account.platform);
+        const session = loginSessions.get(accountId);
+        if (session?.mode === "qr" && adapter?.takeQrVerification) {
+          const result = await continueVerification(account, adapter, session);
+          if (result) return result;
+        }
+        await cancelQr(accountId, adapter);
+        if (typeof adapter?.login === "function") {
+          const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
+          rememberLogin(account);
+          return {
+            opened: true,
+            url: result?.url ?? null,
+            mode: result?.mode ?? "browser",
+            next: windowLoginNext(account.platform, result?.mode),
+          };
+        }
+        const url = LOGIN_URL[account.platform];
+        if (!url) throw new Error(`${account.platform} 没有网页登录地址`);
+
+        // 有头浏览器：人能看见、能操作。登录成功后这个实例保持运行，发布直接复用。
+        const tab = await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+        rememberLogin(account, account.platform === "shipinhao" ? { windowTab: tab } : {});
         return {
           opened: true,
-          url: result?.url ?? null,
-          mode: result?.mode ?? "browser",
-          next: windowLoginNext(account.platform, result?.mode),
+          url,
+          next: windowLoginNext(account.platform),
         };
-      }
-      const url = LOGIN_URL[account.platform];
-      if (!url) throw new Error(`${account.platform} 没有网页登录地址`);
-
-      // 有头浏览器：人能看见、能操作。登录成功后这个实例保持运行，发布直接复用。
-      const tab = await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
-      rememberLogin(account, account.platform === "shipinhao" ? { windowTab: tab } : {});
-      return {
-        opened: true,
-        url,
-        next: windowLoginNext(account.platform),
-      };
+      })().finally(() => windowOpenings.delete(accountId));
+      windowOpenings.set(accountId, opening);
+      return opening;
     },
 
     /**
@@ -523,12 +570,13 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!qrLoginCapability(adapter)) {
         throw new Error(`${account.platform} 不走这条扫码登录：在账号卡上点「重新登录」`);
       }
+      await windowOpenings.get(accountId)?.catch(() => {});
       const previous = loginSessions.get(accountId);
       if (previous?.finishing) await previous.finishing;
       const session = { mode: "qr" };
       rememberLogin(account, session);
       const result = await adapter.loginQr({ accountId, onFailure: reportLoginFailure(account) });
-      if (result.state !== "waiting" && loginSessions.get(accountId) === session) {
+      if (result.state !== "waiting" && result.reason !== "verification_required" && loginSessions.get(accountId) === session) {
         if (result.reason === "login_window_open" && previous?.mode !== "qr" && previous) {
           loginSessions.set(accountId, previous);
         } else loginSessions.delete(accountId);
@@ -579,7 +627,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
             clearSession: (id) => loginSessions.delete(id),
             setAccountState,
             notifyLogin: recordConfirmedLogin,
-            closeWindow: (id) => closeLoginWindow(id, session?.windowTab ? { cookieUrl: SHIPINHAO_LOGIN } : {}),
+            closeWindow: (id) => closeLoginWindow(id, account.platform === "shipinhao" && session?.windowTab ? { cookieUrl: SHIPINHAO_LOGIN } : {}),
           },
         });
       }
@@ -589,9 +637,14 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (account.platform !== "xiaohongshu") return fallbackLoginStatus({ hasSession: loginSessions.has(accountId) });
 
       // 只认页面：人在窗口里登录成功后，这里自然变成 ok，不依赖任何内存会话。
-      if (await creatorLoggedIn(accountId)) {
+      if (session?.windowTab?.closed) {
         loginSessions.delete(accountId);
-        const identity = await bindXhsIdentity(accountId, await openLoginBrowser("xiaohongshu", { accountId, headless: true, reuse: "creator.xiaohongshu.com" }), log).catch(() => ({ ok: true }));
+        return { state: "idle", mode: "manual", note: "登录窗口已关闭，请重新打开。" };
+      }
+      if (await creatorLoggedIn(accountId, session?.windowTab)) {
+        loginSessions.delete(accountId);
+        const tab = session?.windowTab ?? await openLoginBrowser("xiaohongshu", { accountId, headless: true, reuse: "creator.xiaohongshu.com" });
+        const identity = await bindXhsIdentity(accountId, tab, log).catch(() => ({ ok: true }));
         if (!identity.ok) return { state: "failed", mode: "manual", reason: "identity_conflict", note: identity.message, conflict: true };
         await recordConfirmedLogin(accountId, account.state);
         closeLoginWindow(accountId, { cookieUrl: "https://creator.xiaohongshu.com" }).catch(() => {});
@@ -1140,6 +1193,9 @@ async function cmdLoginQr(accountId) {
   const terminal = (status) => ["failed", "expired", "idle"].includes(status.state);
   const fail = (status) => {
     const tips = (status.fallback ?? []).map((f) => `  备用：${f.label} → ${f.cli}`).join("\n");
+    if (status.reason === "verification_required") {
+      throw new Error(`${status.note}\n继续验证：hifabu account login ${accountId} --open`);
+    }
     throw new Error(`${status.note ?? "扫码登录没有完成"}${tips ? "\n" + tips : ""}`);
   };
   if (terminal(start)) fail(start);

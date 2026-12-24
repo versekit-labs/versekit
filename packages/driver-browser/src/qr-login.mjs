@@ -13,6 +13,7 @@ const saving = { mode: "qr", state: "pending", note: "正在保存登录信息�
  */
 export function createQrLogin({ label, scanWith, url, site, inspect, setup, prepare, refresh, staleMs, save, hint, fallback }) {
   const sessions = new Map();
+  const expiredVerifications = new Set();
   const defaultTabFor = async (accountId) => ({
     ownsBrowser: !hasLiveBrowser(accountId),
     tab: await openAccount({ accountId, headless: true, qrLogin: true, network: "direct", platformLabel: label }),
@@ -21,8 +22,7 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
   function close(session) {
     clearTimeout(session.timer);
     session.closing ??= session.opening.then(async ({ tab, ownsBrowser }) => {
-      if (ownsBrowser) await closeAccount(session.id);
-      else await tab.close();
+      if (!(ownsBrowser || session.verification) || !(await closeAccount(session.id))) await tab.close();
     }).finally(() => {
       if (sessions.get(session.id) === session) sessions.delete(session.id);
     });
@@ -32,8 +32,21 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
   const active = (session) => sessions.get(session.id) === session && !session.closing;
 
   async function cancelQrLogin({ accountId }) {
+    expiredVerifications.delete(accountId);
     const session = sessions.get(accountId);
     if (session) await close(session).catch(() => {});
+  }
+
+  async function expire(session) {
+    if (session.verification) expiredVerifications.add(session.id);
+    await close(session).catch(() => {});
+    return expired;
+  }
+
+  function startDeadline(session) {
+    session.startedAt = Date.now();
+    session.timer = setTimeout(() => expire(session), QR_SESSION_MS);
+    session.timer.unref?.();
   }
 
   function resultFailed(session, reason, note, details = {}) {
@@ -48,8 +61,29 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
     return result;
   }
 
-  const verifyAgain = (session) => fail(session, "verification_required",
-    `${label}要再验证一次。请在发布机上打开登录窗口继续。`);
+  function verifyAgain(session) {
+    session.verification = resultFailed(session, "verification_required",
+      `${label}要再验证一次。请在发布机上打开登录窗口继续。`);
+    session.qr = null;
+    if (!session.timer) startDeadline(session);
+    return session.verification;
+  }
+
+  /** 只把经过域名校验的地址交给发布机的窗口处理器。 */
+  async function takeQrVerification({ accountId }) {
+    const session = sessions.get(accountId);
+    if (!session?.verification || !active(session)) return null;
+    const current = URL.parse(await session.tab.url().catch(() => ""));
+    if (!active(session)) return null;
+    if (Date.now() - session.startedAt >= QR_SESSION_MS) {
+      await expire(session);
+      return null;
+    }
+    const onPlatform = current?.protocol === "https:" && !current.username && !current.password &&
+      (current.hostname === site || current.hostname.endsWith(`.${site}`));
+    await close(session);
+    return { accountId, url: onPlatform ? current.href : url, loginWindow: true };
+  }
 
   const read = (tab, deadline) => {
     let timer;
@@ -69,6 +103,7 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
 
   async function loginQr({ accountId, tabFor = defaultTabFor, qrTimeoutMs = setup ? 10e3 : 30e3, onFailure }) {
     if (typeof accountId !== "string" || !accountId.trim()) throw new Error("取二维码需要 accountId");
+    expiredVerifications.delete(accountId);
     const previous = sessions.get(accountId);
     const session = { id: accountId, onFailure };
     session.opening = (async () => {
@@ -102,9 +137,7 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
       if (probe?.state === "verification") return verifyAgain(session);
       if (probe?.state === "waiting" && png.test(probe.qr) && Date.now() < deadline) {
         rememberQr(session, probe.qr);
-        session.startedAt = Date.now();
-        session.timer = setTimeout(() => close(session).catch(() => {}), QR_SESSION_MS);
-        session.timer.unref?.();
+        startDeadline(session);
         return { mode: "qr", state: "waiting", qr: session.qr, startedAt: session.startedAt,
           next: `${scanWith}，并在手机上点确认`, ...(hint ? { hint } : {}) };
       }
@@ -117,10 +150,7 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
 
   async function poll(session, context) {
     if (!active(session)) return idle;
-    if (Date.now() - session.startedAt >= QR_SESSION_MS) {
-      await close(session).catch(() => {});
-      return expired;
-    }
+    if (Date.now() - session.startedAt >= QR_SESSION_MS) return expire(session);
     let probe;
     try {
       probe = await read(session.tab, Date.now() + 5e3);
@@ -182,11 +212,19 @@ export function createQrLogin({ label, scanWith, url, site, inspect, setup, prep
 
   async function qrLoginStatus(context) {
     const session = sessions.get(context.accountId);
+    if (expiredVerifications.has(context.accountId)) {
+      await session?.closing?.catch(() => {});
+      return expired;
+    }
     if (!session || !active(session)) return idle;
+    if (session.verification) {
+      if (Date.now() - session.startedAt >= QR_SESSION_MS) return expire(session);
+      return session.verification;
+    }
     if (!session.qr) return { mode: "qr", state: "pending", note: "正在取二维码…" };
     session.polling ??= poll(session, context).finally(() => delete session.polling);
     return session.polling;
   }
 
-  return { loginQr, qrLoginStatus, cancelQrLogin };
+  return { loginQr, qrLoginStatus, cancelQrLogin, takeQrVerification };
 }

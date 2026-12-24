@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as driver from "../../driver-browser/src/index.mjs";
+import { createQrLogin, QR_SESSION_MS } from "../../driver-browser/src/qr-login.mjs";
 import { createBilibiliQrLogin } from "../../adapter-bilibili/src/login.mjs";
 import bilibili from "../../adapter-bilibili/src/index.mjs";
 import douyin from "../../adapter-douyin/src/index.mjs";
@@ -26,6 +27,43 @@ test("ACC-login-uni-04 platform.list 按适配器声明返回扫码能力", () =
     ["xiaohongshu", "用小红书 App 扫"], ["douyin", "用抖音 App 扫"], ["bilibili", "用B 站 App 扫"],
     ["shipinhao", "用微信扫"], ["tiktok", null],
   ]);
+});
+
+test("ACC-login-uni-02 换码关闭旧验证会话，超时无需轮询也关闭浏览器", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "vk-verify-timer-"));
+  const previousHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HIFABU_HOME;
+    else process.env.HIFABU_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const accountId = "acc_verify_timer";
+  const tabs = [];
+  let probe = { state: "waiting", qr: data[0] };
+  const qr = createQrLogin({
+    label: "离线平台", scanWith: "用手机扫", url: "https://creator.example.test/login",
+    site: "example.test", inspect: async () => probe,
+  });
+  const tabFor = async () => {
+    const tab = { closed: false, goto: async () => {}, clearSiteCookies: async () => {},
+      close: async () => { tab.closed = true; } };
+    tabs.push(tab);
+    return { tab, ownsBrowser: false };
+  };
+  await qr.loginQr({ accountId, tabFor });
+  probe = { state: "verification" };
+  assert.equal((await qr.qrLoginStatus({ accountId })).reason, "verification_required");
+  probe = { state: "waiting", qr: data[1] };
+  assert.equal((await qr.loginQr({ accountId, tabFor })).qr, data[1]);
+  assert.equal(tabs[0].closed, true);
+  probe = { state: "verification" };
+  assert.equal((await qr.qrLoginStatus({ accountId })).reason, "verification_required");
+  t.mock.timers.tick(QR_SESSION_MS);
+  await new Promise(setImmediate);
+  assert.equal(tabs[1].closed, true);
+  assert.equal((await qr.qrLoginStatus({ accountId })).state, "expired");
 });
 
 function page(url) {
@@ -186,10 +224,60 @@ test("ACC-login-uni-01～04 四个平台的离线页取码、轮询、换码、�
       assert.equal((await start(6000)).state, "waiting");
       await setStatus("扫码成功");
       assert.equal((await poll()).state, "scanned");
+      // 只替换地址的主机名，验证页和登录 cookie 都在环回 Chrome 中。
+      const challengePath = "/verify?ticket=offline-challenge";
+      await tab.eval(`history.replaceState(null, "", ${JSON.stringify(challengePath)})`);
       await setStatus("请输入短信验证码，完成身份验证");
+      await tab.eval('document.cookie = "verification_session=fixture;max-age=3600;path=/"');
+      const qrTab = tab;
+      const localAddress = await qrTab.url();
+      const challenge = "https://passport.douyin.com" + challengePath;
+      qrTab.url = async () => localAddress.replace(origin, "https://passport.douyin.com");
       const result = await poll();
       assert.equal(result.reason, "verification_required");
       assert.match(result.note, /抖音要再验证一次/);
+      assert.deepEqual(await poll(), result);
+      assert.deepEqual(await poll(), result);
+      assert.equal(JSON.stringify([result, failure]).includes("offline-challenge"), false);
+      assert.equal(qrTab.closed, false);
+      assert.equal(driver.hasLiveBrowser(accountId), true);
+
+      const windowOptions = await qr.takeQrVerification(context);
+      assert.deepEqual(windowOptions, { accountId, url: challenge, loginWindow: true });
+      assert.equal(qrTab.closed, true, "可见窗口打开前无头浏览器已关闭");
+      assert.equal(driver.hasLiveBrowser(accountId), false);
+      // CI 没有桌面，通过相同的账号 ID 重开 profile，读取真实落盘的离线 cookie。
+      const windowTab = await driver.openAccount({ ...windowOptions, url: localAddress, headless: true, network: "direct" });
+      assert.equal(await windowTab.url(), localAddress);
+      assert.ok((await windowTab.cookies(origin)).some(({ name }) => name === "verification_session"));
+      await driver.closeAccount(accountId);
+
+      const enterVerification = async () => {
+        assert.equal((await start(6000)).state, "waiting");
+        await setStatus("请输入短信验证码，完成身份验证");
+        assert.equal((await poll()).reason, "verification_required");
+      };
+      await enterVerification();
+      tab.url = async () => "https://creator.douyin.com.example.test/verify?ticket=discard";
+      assert.deepEqual(await qr.takeQrVerification(context), { accountId, url: "https://creator.douyin.com/", loginWindow: true });
+      assert.equal(tab.closed, true);
+
+      await enterVerification();
+      await qr.cancelQrLogin(context);
+      assert.equal(tab.closed, true);
+      assert.equal((await poll()).state, "idle");
+
+      await enterVerification();
+      const now = Date.now;
+      t.mock.method(Date, "now", () => now() + QR_SESSION_MS);
+      try {
+        assert.equal((await poll()).state, "expired");
+        assert.equal(tab.closed, true);
+        assert.equal((await poll()).state, "expired");
+        assert.equal(await qr.takeQrVerification(context), null);
+      } finally {
+        t.mock.restoreAll();
+      }
     }
     if (platform === "bilibili") {
       exchangeFails = true;
