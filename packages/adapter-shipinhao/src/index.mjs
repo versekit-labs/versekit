@@ -155,6 +155,19 @@ async function check(ctx = {}) {
   }
 }
 
+const isWorkListEndpoint = ({ pathname }) => pathname.endsWith("/mmfinderassistant-bin/post/post_list");
+
+export function createShipinhaoSample({ open = openCreatorTab, ...options } = {}) {
+  return createBrowserSample({
+    platform: "shipinhao",
+    label: "视频号",
+    loginDetail: EXPIRED_DETAIL,
+    inlineLoginNotice: "扫码登录|扫描二维码登录|使用微信扫码",
+    isDataEndpoint: isWorkListEndpoint,
+    isDataResponse: (url, json) => isWorkListEndpoint(url) && json?.errCode === 0 && Array.isArray(json.data?.list),
+  }, { ...options, open });
+}
+
 export default {
   platform: "shipinhao",
   capabilities: {
@@ -179,15 +192,7 @@ export default {
   check,
   preflight,
   publish,
-  sample: createBrowserSample({
-    platform: "shipinhao",
-    label: "视频号",
-    loginDetail: EXPIRED_DETAIL,
-    inlineLoginNotice: "扫码登录|扫描二维码登录|使用微信扫码",
-    isDataResponse: ({ pathname }, json) =>
-      /\/(?:post|finder)\/(?:list|stat|stats|detail)(?:\/|$)/.test(pathname) ||
-      [json?.data?.postList, json?.data?.objectList].some(Array.isArray),
-  }, { open: openCreatorTab }),
+  sample: createShipinhaoSample(),
   /** 网页扫码和可见登录窗口共用平台首页判定。 */
   loginQr: startQrLogin,
   cancelQrLogin,

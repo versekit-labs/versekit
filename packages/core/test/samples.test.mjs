@@ -11,7 +11,9 @@ import { tokenHash } from "../../cloud/src/google.mjs";
 import { createCloudServer } from "../../cloud/src/server.mjs";
 import { callCloud } from "../../cloud/src/transport.mjs";
 import { close as closeServer, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
+import { createBilibiliSample } from "../../adapter-bilibili/src/index.mjs";
 import { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
+import { createShipinhaoSample } from "../../adapter-shipinhao/src/index.mjs";
 import { json, mockBrowser } from "../../driver-browser/test/fixtures/sample-browser.mjs";
 import { cardCallbackValue } from "../src/commands.mjs";
 import { DAILY_MS } from "../src/collect-plan.mjs";
@@ -272,6 +274,96 @@ for (const fixture of [
     }
   });
 }
+
+const wxHost = "channels.weixin.qq.com";
+const wxPosts = `https://${wxHost}/micro/content/cgi-bin/mmfinderassistant-bin/post/post_list`;
+const emptyShipinhaoList = (errCode) => ({ errCode, data: { list: [], totalCount: 0 } });
+
+const sampleResponseFixtures = [
+  {
+    platform: "bilibili",
+    makeSample: (browser) => createBilibiliSample({ open: browser.open, pollMs: 1, settleMs: 1 }),
+    configUrl: "https://api.bilibili.com/x/data/config",
+    configBody: { code: 0, data: { theme: "light" } },
+    workUrl: "https://member.bilibili.com/x/web/archives",
+    workList: (code) => ({ code, data: { arc_audits: [] } }),
+  },
+  {
+    platform: "douyin",
+    makeSample: (browser) => createDouyin({ driver: { openAccount: browser.open } }).sample,
+    configUrl: `${dyUrl}/janus/douyin/creator/pc/work_list/config`,
+    configBody: { status_code: 0, data: { theme: "light" } },
+    workUrl: `${dyUrl}/janus/douyin/creator/pc/work_list`,
+    workList: (status_code) => ({ status_code, aweme_list: [] }),
+  },
+  {
+    platform: "shipinhao",
+    makeSample: (browser) => createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 }),
+    configUrl: `https://${wxHost}/micro/content/cgi-bin/mmfinderassistant-bin/post/list/config`,
+    configBody: { errCode: 0, data: { theme: "light" } },
+    workUrl: wxPosts,
+    workList: emptyShipinhaoList,
+  },
+];
+
+for (const { platform, makeSample, configUrl, configBody, workUrl, workList } of sampleResponseFixtures) {
+  for (const { name, url, body, success } of [
+    { name: "configuration JSON only", url: configUrl, body: configBody },
+    { name: "work response with an error code", url: workUrl, body: workList(1) },
+    { name: "work response without a status code", url: workUrl, body: workList(undefined) },
+    { name: "known work endpoint without a work list", url: workUrl, body: configBody },
+    { name: "successful empty work list", url: workUrl, body: workList(0), success: true },
+  ]) {
+    test(`ACC-bi-13: ${platform} handles ${name}`, async () => {
+      open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      const browser = mockBrowser({
+        [SAMPLE_REQUESTS[platform].page]: { responses: [json(url, JSON.stringify(body))] },
+      });
+      const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
+      if (success) {
+        const { sample } = await capture(handlers);
+        assert.equal(sample.responseCount, 1);
+        assert.deepEqual(sample.responses[0].response, body);
+        assert.deepEqual(list(handlers).samples, [sample]);
+      } else {
+        await assert.rejects(capture(handlers), { code: "samples_empty", message: failureCopy });
+        assert.deepEqual(list(handlers).samples, []);
+        const { rows } = handlers["event.list"]({});
+        const { payload } = rows.find(({ type }) => type === "component.failed");
+        assert.equal(payload.diagnostic.reason, "no_data_responses");
+        assert.deepEqual(payload.diagnostic.responses, responseCount(new URL(url).hostname, 1));
+      }
+      assert.equal(getAccount(account).state, "ok");
+    });
+  }
+}
+
+test("ACC-bi-13: video channel can sample the work list after more than 30 irrelevant JSON responses", async () => {
+  open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
+  const config = `https://${wxHost}/api/config`;
+  const oversized = { bytes: SAMPLE_LIMITS.bytes + 1 };
+  const body = JSON.stringify(emptyShipinhaoList(0));
+  const browser = mockBrowser({
+    [SAMPLE_REQUESTS.shipinhao.page]: {
+      responses: [
+        json(config, '{"errCode":0,"data":{"theme":"light"}}', oversized),
+        ...Array.from({ length: 34 }, () => json(config, '{"errCode":0}')),
+        json(wxPosts, body, { method: "POST" }),
+      ],
+    },
+  });
+  const sampleFromBrowser = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
+  let diagnostic;
+  const handlers = handlersFor((options) => sampleFromBrowser({
+    ...options,
+    onDiagnostic: (state) => { diagnostic = state; options.onDiagnostic(state); },
+  }), { samplePlatform: "shipinhao" });
+  const { sample } = await capture(handlers);
+  assert.deepEqual(sample.responses.map(({ request }) => request.path), [new URL(wxPosts).pathname]);
+  assert.deepEqual(list(handlers).samples, [sample]);
+  assert.deepEqual(browser.actions.filter(([action]) => action === "read"), [["read", wxPosts]]);
+  assert.deepEqual(diagnostic.responses, responseCount(wxHost, 36));
+});
 
 test("ACC-bi-13: core projects only allowlisted diagnostic fields", async () => {
   const handlers = handlersFor(() => {

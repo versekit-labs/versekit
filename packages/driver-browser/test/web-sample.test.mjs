@@ -61,9 +61,9 @@ test("ACC-bi-12: only exact HTTPS hosts and JSON responses are read, including p
 
 test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the page, then reads both configured hosts", async () => {
   const listApi = "https://member.bilibili.com/x/web/archives";
-  const detailApi = "https://api.bilibili.com/x/data";
+  const detailApi = "https://api.bilibili.com/x/relation/stat";
   const initial = {
-    responses: [json(listApi)],
+    responses: [json(listApi, '{"code":0,"data":{"arc_audits":[]}}')],
     links: [
       "https://api.bilibili.com/platform/data-up/fixture-detail?bvid=BV1bb411c7mB",
       "https://member.bilibili.com/platform/upload/edit?bvid=BV1bb411c7mB",
@@ -71,7 +71,7 @@ test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the 
       `${biliPage}/BV1bb411c7mB`,
     ],
   };
-  const mock = mockBrowser({ [biliPage]: initial, [detailPage]: { responses: [json(detailApi)] } });
+  const mock = mockBrowser({ [biliPage]: initial, [detailPage]: { responses: [json(detailApi, '{"code":0,"data":{"follower":48}}')] } });
   const { done, responses } = capture(fixtureSample(mock, "bilibili"), "bilibili");
   await done;
   assert.deepEqual(responses.map(({ url }) => url), [listApi, detailApi]);
@@ -85,10 +85,11 @@ test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the 
 
 test("ACC-bi-12: Bilibili keeps the index sample if the DOM has no detail link", async () => {
   const raw = "https://member.bilibili.com/x/web/archives";
-  const mock = mockBrowser({ [biliPage]: { responses: [json(raw)] } });
+  const body = '{"code":0,"data":{"arc_audits":[]}}';
+  const mock = mockBrowser({ [biliPage]: { responses: [json(raw, body)] } });
   const { done, responses } = capture(fixtureSample(mock, "bilibili"), "bilibili");
   await done;
-  assert.deepEqual(responses, [{ url: raw, method: "GET", body: '{"count":1}' }]);
+  assert.deepEqual(responses, [{ url: raw, method: "GET", body }]);
   assert.deepEqual(mock.actions.filter(([action]) => action === "navigate"), [["navigate", biliPage]]);
 });
 
@@ -97,7 +98,7 @@ test("ACC-bi-12: stop at the count, byte and callback limits before reading more
   const second = "https://creator.douyin.com/api/second";
   for (const [name, limits, keepGoing] of [
     ["count", { responses: 1 }, true],
-    ["bytes", { bytes: 4 }, true],
+    ["bytes", { bytes: 2 }, true],
     ["callback", {}, false],
   ]) {
     await t.test(name, async () => {
@@ -130,7 +131,7 @@ test("ACC-bi-12: stop immediately on HTTP risk, a validation page, Bilibili risk
   for (const [name, platform, spec, code, platformCode] of [
     ["429", "shipinhao", { responses: [json("https://channels.weixin.qq.com/api", "", { status: 429, mimeType: "text/html" })] }, "platform_reject", "shipinhao_risk_control"],
     ["validation", "douyin", { title: "请完成安全验证", responses: [json("https://creator.douyin.com/api")] }, "platform_reject", "douyin_risk_control"],
-    ["-352", "bilibili", { responses: [json("https://member.bilibili.com/x/data", '{"code":-352}')] }, "platform_reject", "-352"],
+    ["-352", "bilibili", { responses: [json("https://member.bilibili.com/x/web/archives", '{"code":-352}')] }, "platform_reject", "-352"],
     ["login", "shipinhao", { redirect: "https://channels.weixin.qq.com/login.html", text: "输入验证码" }, "auth", undefined],
   ]) {
     await t.test(name, async () => {

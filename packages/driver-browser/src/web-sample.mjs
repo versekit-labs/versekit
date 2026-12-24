@@ -59,7 +59,7 @@ function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, log
 const allowed = (url, hosts) => url?.protocol === "https:" && !url.port && !url.username && !url.password && hosts.includes(url.hostname);
 
 /** Listen on the sample tab only. Keep request method and URL, never headers or request body. */
-function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic }) {
+function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoint, diagnostic }) {
   const requests = new Map();
   const ready = [];
   let lastActivity = Date.now();
@@ -93,7 +93,9 @@ function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic })
           onAuth("login_request");
           break;
         }
-        if (allowed(target, hosts) && HTTP_METHOD.test(verb)) requests.set(requestId, { url, method: verb });
+        if (allowed(target, hosts) && HTTP_METHOD.test(verb) && isDataEndpoint(target)) {
+          requests.set(requestId, { url, method: verb });
+        }
         break;
       }
       case "Network.responseReceived": {
@@ -103,14 +105,15 @@ function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic })
         if (!allowed(url, hosts)) break;
         if ([412, 429].includes(response.status)) return onRisk(response.status);
         if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) return onAuth("login_http");
+        const json = response.status >= 200 && response.status < 300 && JSON_MIME.test(response.mimeType);
+        if (json) lastActivity = Date.now();
         const entry = requests.get(requestId);
-        if (!entry || response.status < 200 || response.status >= 300 || !JSON_MIME.test(response.mimeType)) {
+        if (!json || !entry || !isDataEndpoint(url)) {
           requests.delete(requestId);
           break;
         }
         entry.url = response.url;
         entry.bytes = 0;
-        lastActivity = Date.now();
         break;
       }
       case "Network.dataReceived": {
@@ -133,14 +136,14 @@ function observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic })
     unlisten,
     ready,
     get lastActivity() { return lastActivity; },
-    get pending() { return [...requests.values()].some((entry) => entry.bytes !== undefined); },
+    get pending() { return requests.size > 0; },
   };
 }
 
 /** Run the page's own requests in a disposable background tab. The core owns accounting and redaction. */
 export function createBrowserSample({
   platform, label, loginDetail, loginHosts = [], loginNotice, inlineLoginNotice,
-  isLoginRequest, isDataResponse = () => true, checkJson, riskError, findDetail,
+  isLoginRequest, isDataEndpoint = () => true, isDataResponse = () => true, checkJson, riskError, findDetail,
 }, {
   open = openAccount, pollMs = 200, settleMs = 2500,
 } = {}) {
@@ -215,7 +218,7 @@ export function createBrowserSample({
       tab = await open({ accountId, background: true, preserveWindow: true });
       if (stop.aborted) return;
       stop.addEventListener("abort", close, { once: true });
-      observer = observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, diagnostic });
+      observer = observeJson(tab, hosts, { onRisk, onAuth, isLoginRequest, isDataEndpoint, diagnostic });
       await tab.send("Network.enable", { maxResourceBufferSize: limits.bytes, maxTotalBufferSize: limits.bytes * 2 });
       if (stop.aborted) return;
       await navigate(page);
@@ -230,8 +233,8 @@ export function createBrowserSample({
           const entry = observer.ready.shift();
           diagnostic.stage = "read_response";
           if (entry.bytes > limits.bytes - bytes) {
-            diagnostic.reason = "response_too_large";
-            return;
+            bodyFailure ??= "response_too_large";
+            continue;
           }
           let response;
           try {
@@ -240,7 +243,7 @@ export function createBrowserSample({
             if (pageError || stop.aborted) break;
             // Chrome can evict a buffered body while other resources are still loading.
             if (/No (?:resource|data) found|evicted/i.test(error.message)) {
-              bodyFailure = "body_unavailable";
+              bodyFailure ??= "body_unavailable";
               continue;
             }
             throw error;
@@ -249,12 +252,12 @@ export function createBrowserSample({
           const body = response.base64Encoded ? Buffer.from(response.body, "base64").toString("utf8") : response.body;
           const size = Buffer.byteLength(body);
           if (size > limits.bytes - bytes) {
-            diagnostic.reason = "response_too_large";
-            return;
+            bodyFailure ??= "response_too_large";
+            continue;
           }
           let json;
           try { json = JSON.parse(body); } catch {
-            bodyFailure = "invalid_json";
+            bodyFailure ??= "invalid_json";
             continue;
           }
           const messages = [json?.message, json?.msg, json?.status_msg];

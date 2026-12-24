@@ -48,8 +48,10 @@ export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3
 export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000, coverPollMs: 500 });
 
 /** 内容管理页拉作品列表的接口（2026-12 改版后列表行里没有作品链接，只能从接口认作品）。 */
-export const WORK_LIST_API = /\/janus\/douyin\/creator\/pc\/work_list/;
+const WORK_LIST_PATH = "/janus/douyin/creator/pc/work_list";
+export const WORK_LIST_API = new RegExp(WORK_LIST_PATH);
 const CREATOR_HOST = "creator.douyin.com";
+const isWorkListEndpoint = ({ pathname }) => pathname === WORK_LIST_PATH || pathname === WORK_LIST_PATH + "/";
 
 /**
  * 在 work_list 接口的返回里找刚发的那条：标题对得上（item_title 等于标题，或 desc 以标题开头），
@@ -774,8 +776,8 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       inlineLoginNotice: "扫码登录|扫描二维码登录|使用抖音(?:APP|App)?扫码|scan (?:the QR code )?to log in",
       isLoginRequest: ({ hostname, pathname }) => hostname === CREATOR_HOST &&
         /^\/passport\/web\/(?:get_qrcode|check_qrconnect)\/?$/.test(pathname),
-      isDataResponse: ({ pathname }, json) => (json?.status_code == null || Number(json.status_code) === 0) &&
-        (WORK_LIST_API.test(pathname) || Array.isArray(json?.aweme_list)),
+      isDataEndpoint: isWorkListEndpoint,
+      isDataResponse: (url, json) => isWorkListEndpoint(url) && json?.status_code === 0 && Array.isArray(json.aweme_list),
       riskError: () => riskError("需要验证", "作品管理页"),
     }, { open }),
   };

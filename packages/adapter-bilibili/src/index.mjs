@@ -252,10 +252,17 @@ export function createBilibiliSample({ open = openAccount, ...options } = {}) {
     inlineLoginNotice: "扫码登录|扫描二维码登录",
     isLoginRequest: ({ hostname, pathname }) => hostname === "passport.bilibili.com" &&
       /^\/x\/passport-login\/web\/qrcode\/(?:generate|poll)\/?$/.test(pathname),
-    isDataResponse: ({ pathname }, json) => (json?.code == null || Number(json.code) === 0) && (
-      /^\/x\/(?:web\/archives|web-interface\/view(?:\/detail)?|relation\/stat|(?:web\/)?data(?:-up)?)(?:\/|$)/.test(pathname) ||
-      Array.isArray(json?.data?.arc_audits)
-    ),
+    isDataEndpoint: ({ origin, pathname }) => [ARCHIVES, RELATION_STATS].includes(origin + pathname),
+    isDataResponse({ origin, pathname }, json) {
+      if (json?.code !== 0) return false;
+      const endpoint = origin + pathname;
+      if (endpoint === ARCHIVES) return Array.isArray(json.data?.arc_audits);
+      if (endpoint === RELATION_STATS) {
+        const followers = json.data?.follower;
+        return Number.isSafeInteger(followers) && followers >= 0;
+      }
+      return false;
+    },
     findDetail: latestArchiveDataLink,
     checkJson(json) {
       const code = Number(json?.code);
