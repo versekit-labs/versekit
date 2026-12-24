@@ -186,6 +186,8 @@ elif [ "$late_rework" -eq 1 ]; then
   if ! has_label model:deepseek && [ "$PREVIOUS_AGENT" != "opencode" ]; then
     PREFERRED+=(opencode)
   fi
+  # 换不了模型时仍由上一轮的通道返工，不让单子停到额度恢复（ACC-harness-route-11）。
+  case "${PREVIOUS_AGENT:-}" in codex|antigravity) PREFERRED+=("$PREVIOUS_AGENT") ;; esac
 fi
 
 unavailable_reason="额度不可用"

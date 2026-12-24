@@ -224,6 +224,25 @@ test('route-09(b)：返工第 2 轮起按上一轮实际通道双向切换，切
   assert.match(rework('3', 'antigravity'), /^volc\|deepseek-v4.1-flash\|.*Codex 额度用完.*改派 DeepSeek/);
 });
 
+test('route-11：换不了模型时由上一轮的通道返工，它也不可用才停派', { skip: posixOnly }, () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const rework = (previous, extra = [], env) => channel(dir, ['--role', 'rework', '--round', '2', '--previous-agent', previous, ...extra], env);
+  cooldown(dir, 'neon');
+  assert.match(rework('codex').stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*DeepSeek 不可用.*改派 Codex/);
+  assert.match(rework('codex', ['--labels', 'model:deepseek']).stdout, /^codex\|/);
+  assert.match(rework('codex', [], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|/);
+  const avoided = rework('codex', ['--avoid-agents', 'codex']);
+  assert.equal(avoided.status, 1);
+  assert.equal(avoided.stdout, '');
+  cooldown(dir, 'codex');
+  const none = rework('codex');
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /没有可用的非 Claude 通道.*Codex 额度用完/);
+  cooldown(dir, 'neon', -5);
+  assert.match(rework('antigravity').stdout, /^antigravity\|.*Codex 额度用完.*改派 Neon/);
+});
+
 test('route-09(d)：验收 DeepSeek → Neon → Codex，跳过实际交活模型', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
