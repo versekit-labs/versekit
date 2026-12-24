@@ -46,6 +46,21 @@ test("ACC-userfb-image-01 JPEG 和 WebP 检查实际类型、边界及容器结�
   }
 });
 
+test("ACC-userfb-image-01 拒收声明长度与实际字节不符的 PNG、JPEG 和 WebP", () => {
+  const png = demoPng();
+  // IEND 的数据长度应为零。保留文件尾，只改长度字段。
+  png.writeUInt32BE(1, png.length - 12);
+  const badJpeg = Buffer.from(jpeg);
+  // SOI 和 DQT 标记各占两字节，随后是 DQT 段的长度。
+  badJpeg.writeUInt16BE(badJpeg.length, 4);
+  const badWebp = Buffer.from(webp);
+  badWebp.writeUInt32LE(badWebp.readUInt32LE(4) + 1, 4);
+
+  assert.throws(() => sanitizeFeedbackImage("image/png", png), bad);
+  assert.throws(() => sanitizeFeedbackImage("image/jpeg", badJpeg), bad);
+  assert.throws(() => sanitizeFeedbackImage("image/webp", badWebp), bad);
+});
+
 test("ACC-userfb-image-01 按读到的字节给断线和失败限流，限额到期可重试", async () => {
   let now = 0;
   const receive = createImageReceiver({ clock: () => now, quotas: { accountUploadBytes: 5, totalUploadBytes: 9 } });
