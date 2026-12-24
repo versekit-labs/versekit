@@ -205,31 +205,35 @@ async function fillDraftSteps(tab, plan, options) {
   return { form, notes };
 }
 
-/** 发表回读只认视频页上同一行内有匹配文案及完整发表时间的唯一作品。 */
-function publicationState(shortTitle, description, clickedAt) {
+const POST_LIST_RESPONSE = /^https:\/\/channels\.weixin\.qq\.com\/micro\/content\/cgi-bin\/mmfinderassistant-bin\/post\/post_list(?:[?#]|$)/;
+
+function publicationPage() {
   if (location.pathname.includes("login")) return { login: true };
   const shadow = document.querySelector("wujie-app")?.shadowRoot;
   const dialogs = [document, shadow].flatMap((root) => [...(root?.querySelectorAll(
     'dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true], .weui-desktop-dialog__bd',
   ) ?? [])]).filter((node) => node.checkVisibility());
   if (dialogs.length) return { dialog: dialogs.map((node) => node.innerText.trim()).filter(Boolean).join("\n") };
-  if (location.pathname !== "/platform/post/list" || !shadow) return null;
+  return { list: location.pathname === "/platform/post/list" };
+}
 
-  const normalize = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
-  const expected = [normalize(shortTitle), normalize(description)].filter(Boolean);
-  const matches = [...shadow.querySelectorAll('tr, [role=row], article')].flatMap((row) => {
-    if (!row.checkVisibility()) return [];
-    const texts = [...row.innerText.split("\n"), ...[...row.children]
-      .filter((node) => !node.matches("time") && node.checkVisibility()).map((node) => node.innerText)].map(normalize);
-    if (!expected.some((text) => texts.includes(text))) return [];
-    const times = [...row.querySelectorAll('time[datetime]')];
-    if (times.length !== 1) return [];
-    const value = times[0].getAttribute("datetime");
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return [];
-    const publishedAt = Date.parse(value);
-    return publishedAt >= clickedAt ? [{ publishedAt, id: row.getAttribute("data-id") }] : [];
+function containsCopy(value, expected) {
+  if (typeof value === "string") return expected.has(squash(value));
+  return value != null && typeof value === "object" && Object.values(value).some((part) => containsCopy(part, expected));
+}
+
+function findPublishedVideo(response, plan, clickedAt) {
+  if (response?.errCode !== 0 || !Array.isArray(response.data?.list)) return null;
+  const expected = new Set([squash(plan.description), squash(plan.shortTitle)].filter(Boolean));
+  const matches = response.data.list.flatMap((item) => {
+    const id = typeof item?.objectId === "string" || Number.isSafeInteger(item?.objectId) ? String(item.objectId).trim() : "";
+    const time = String(item?.createTime ?? "");
+    const at = /^\d{10}$/.test(time) ? Number(time) * 1000 : /^\d{13}$/.test(time) ? Number(time) : NaN;
+    if (!id || !(at >= clickedAt) || !item.desc || typeof item.desc !== "object") return [];
+    // 真机只确认 desc 是对象。用完整文案匹配其中的字符串，不依赖尚未核实的字段名或状态值。
+    return containsCopy(item.desc, expected) ? [{ id }] : [];
   });
-  return matches.length === 1 ? { match: matches[0] } : null;
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export async function publishFilledForm(tab, plan, { step, signal, recordClick, listTimeoutMs = 60e3 }) {
@@ -241,26 +245,43 @@ export async function publishFilledForm(tab, plan, { step, signal, recordClick, 
   }`);
   if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED);
   if (!point) throw new AdapterError("flaky_ui", "视频号助手页面上找不到可用的「发表」按钮");
-  signal?.throwIfAborted();
-  step("点「发表」");
-  const clickedAt = recordClick();
+  // 在鼠标点击前开始监听。只看页面自己发出的列表响应，不另造平台请求。
+  const observer = await tab.observeJson(POST_LIST_RESPONSE);
   const nativeDialog = Promise.withResolvers();
   const aborted = Promise.withResolvers();
   const onAbort = () => aborted.reject(signal.reason);
+  let stopped = false;
   signal?.addEventListener("abort", onAbort, { once: true });
   const off = tab.onEvent?.(({ method, params }) => {
     if (method === "Page.javascriptDialogOpening") nativeDialog.resolve({ dialog: params.message });
   });
   try {
+    signal?.throwIfAborted();
+    step("点「发表」");
+    const clickedAt = recordClick();
     const read = async () => {
       await tab.click(point, { beforePress: () => signal?.throwIfAborted() });
       signal?.throwIfAborted();
       step("到「内容管理 → 视频」核对");
-      return tab.waitFor(publicationState, [plan.shortTitle, plan.description, clickedAt],
-        { timeout: listTimeoutMs, what: "视频列表里本次发表的作品" });
+      const deadline = Date.now() + listTimeoutMs;
+      while (!stopped) {
+        const page = await tab.eval(publicationPage).catch(() => null);
+        if (stopped) return null;
+        if (page?.login || (page && Object.hasOwn(page, "dialog"))) return page;
+        if (page?.list) {
+          const response = (await observer.read()).at(-1)?.body;
+          const match = findPublishedVideo(response, plan, clickedAt);
+          if (match) return { match };
+        }
+        if (Date.now() >= deadline) throw new Error("等不到视频列表里本次发表的作品");
+        await sleep(250);
+      }
+      return null;
     };
     return await Promise.race([read(), nativeDialog.promise, aborted.promise]);
   } finally {
+    stopped = true;
+    observer.close();
     signal?.removeEventListener("abort", onAbort);
     off?.();
   }

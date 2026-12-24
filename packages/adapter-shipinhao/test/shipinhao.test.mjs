@@ -233,12 +233,13 @@ const publishMock = (page, publishId, extra = {}) => adapter.publish({
 
 for (const [outcome, message] of [
   ["missing", /等不到视频列表/],
+  ["list-error", /等不到视频列表/],
   ["stay", /等不到视频列表/],
   ["dialog", /未知对话框：需要补充发表声明/],
   ["login", /视频号登录过期了，请重新扫码/],
 ]) {
   test(`ACC-shipinhao-pub-02 点完发表：${outcome} 落结果待确认，并留证据`, async () => {
-    const page = new ChannelsMock({ publishOutcome: outcome, videos: [
+    const page = new ChannelsMock({ publishOutcome: outcome, listError: outcome === "list-error" ? 4321 : 0, videos: [
       { shortTitle: plan().shortTitle, publishedAt: Date.now() - 60e3 },
     ] });
     await assert.rejects(publishMock(page, `pub_${outcome}`), (e) => {

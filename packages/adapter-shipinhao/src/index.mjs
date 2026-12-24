@@ -126,7 +126,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     const shot = await capture(tab, accountId, "published");
     signal?.throwIfAborted();
     return {
-      id: outcome.match.id || `video:${outcome.match.publishedAt}:${plan.shortTitle}`,
+      id: outcome.match.id,
       url: VIDEO_LIST,
       visibility: "public",
       state: "published",

@@ -91,6 +91,7 @@ export class ChannelsMock {
     this.path = this.o.loggedIn ? CREATE_PATH : LOGIN_PATH;
     this.log = [];            // 点过什么：["click:编辑", "upload:video", ...]
     this.videos = [...(this.o.videos ?? [])];
+    this.listResponses = [];
     this.uploaded = false;
     this.polls = 0;
     this.covers = [];         // 每张卡片传了什么
@@ -136,13 +137,6 @@ export class ChannelsMock {
     }
     if (this.path === LIST_PATH) {
       body.add(leaf("tabs", "内容管理 → 视频"));
-      for (const video of this.videos) {
-        body.add(el("article", { "data-id": video.id }, [
-          leaf("short-title", video.shortTitle ?? ""),
-          leaf("description", video.description ?? ""),
-          el("time", { datetime: new Date(video.publishedAt).toISOString() }, [], "发表时间"),
-        ]));
-      }
       return;
     }
     const file = el("input", { type: "file", accept: "video/mp4,video/*" });
@@ -266,6 +260,19 @@ export class ChannelsMock {
     this.coverBusy = 2;
     this.rebuild();
   }
+  listResponse() {
+    const list = this.videos.map(({ id, shortTitle, description, publishedAt }) => ({
+      objectId: id, createTime: publishedAt,
+      // 子字段仅用于模拟，真实 desc 内部字段尚未核实。
+      desc: { example: { first: shortTitle, second: description } },
+    }));
+    const errCode = this.o.listError ?? 0;
+    return {
+      url: "https://channels.weixin.qq.com/micro/content/cgi-bin/mmfinderassistant-bin/post/post_list",
+      body: { errCode, errMsg: errCode === 0 ? "" : "演示错误", data: { list, totalCount: list.length, lastBuff: "", continueFlag: 0 } },
+    };
+  }
+
   onPublish() {
     this.log.push("click:发表");
     switch (this.o.publishOutcome) {
@@ -278,6 +285,7 @@ export class ChannelsMock {
         this.path = LIST_PATH;
     }
     this.rebuild();
+    if (this.path === LIST_PATH) this.listResponses.push(this.listResponse());
   }
 
   /** 每读一次页面（求值）推进一步：上传处理、封面上传中的转圈都靠读的次数前进，不靠真实时间。 */
@@ -337,6 +345,16 @@ export function fakeTab(page, { hooks = {} } = {}) {
       return plain(run(withProgress(page, expr)));
     },
     async evalFrame(_selector, expr) { return plain(run(expr)); },
+    async observeJson(match) {
+      const after = page.listResponses.length;
+      let closed = false;
+      return {
+        async read() {
+          return closed ? [] : page.listResponses.slice(after).filter(({ url }) => match.test(url));
+        },
+        close() { closed = true; },
+      };
+    },
     async waitFor(fn, args = [], options = {}) {
       if (!Array.isArray(args)) { options = args ?? {}; args = []; }
       const { timeout = 30e3, what = "页面元素" } = options;
