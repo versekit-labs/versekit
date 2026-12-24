@@ -219,7 +219,30 @@
 
    Windows 的 `work_3kjqz9cfyk`、`pub_tdbycx8nis` 已到，稿件状态为 `pending_confirm`。两次 `hifabu relay status` 都只记录了另两期传片，未出现这一期。传片服务端列表未单独核对。`tailscale ping <Windows Tailscale IPv6>` 观测到 Mac 到 Windows 的 Tailscale 直连，约 4 ms，未经过 Tailscale 中继。
 
-三期稿件的 `external_id` 和 `external_url` 均为 `null`，没有发布到内容平台。协调器保留三期稿件和测试登录供修复后复测，清理由协调器负责。本轮验收记录已回填，小视频首交与同机 WSL 镜像模式的直交仍需修复后复测。
+以上是修复前的结果。第 4、5 项由 #1074（PR #1076，完整插件 0.3.27）修复，协调器在同一天用同样的机器和账号复测。
+
+#### 修复后复测（完整插件 0.3.27，发布机仍是 0.4.21）
+
+两次复测前都把制作机的发布机列表缓存改成「5 分钟前取过、里面没有这台 Windows」，重现第 4 项的起因。素材与修复前相同，只换了作品标识和标题。
+
+| 制作机 | 投递 | 结果 |
+|---|---|---|
+| 另一台电脑（Mac，合并后的 main `30f92c3`） | `dl_b677d39fa9b777df`，11,697,022 字节 | **直交通过。** `route=direct`，唯一一次探测 `kind=remote`、`result=connected`、`elapsedMs=43`。命令约 1.6 秒返回，回复「已登记，后台会交给Dorothy。…」。6 秒后查询已是 `awaiting_confirmation`，消息「到了。新增 1 条、更新 0 条，1 条等你确认。」 |
+| 同机 WSL Ubuntu（镜像网络，合并前的 `5f8168b`） | `dl_6e69e15802bc00f4`，13,721,089 字节 | **直交通过。** `route=direct`，25 ms 连上，命令约 3.5 秒返回，回复「已经直接交到Dorothy。…」 |
+
+Windows 上对应的 `work_446wfrsa7s` / `pub_ywqe01139p` 和 `work_anppbq9maz` / `pub_bzuvexph78` 均为 `pending_confirm`。Mac 那一期的成片路径在 `inbox-files` 下，WSL 那一期同样在 `inbox-files`，不在 `relay-inbox`。`hifabu relay status` 的记录里只有修复前走传片的两期，没有这两期。Mac 的列表缓存在交付时自动刷新，重新出现这台 Windows。
+
+#### 没测的
+
+- 另一台电脑里的 WSL 交到 Windows 发布机。只分别测了另一台电脑（Mac）和同机 WSL。
+- WSL 默认的 NAT 网络模式。没有改所有者机器的网络模式。
+- Windows 首次接收时有没有弹防火墙询问，以及选「取消」后还能不能收。远程操作看不到桌面，只确认了入站规则没有新增 Node 或 Hifabu 条目。
+- 修复后改走传片时的新提示文案，只有离线测试，没有真机记录。
+- 传片服务端的投递列表没有单独核对，「没走传片」依据的是选路记录、成片所在目录和发布机的传片记录。
+
+#### 清理
+
+五期测试稿件都没有发布到内容平台，已用 `hifabu work settle` 收起，平台稿状态为 `canceled`。WSL 测试制作机已退出登录，测试目录已删除。Windows 发布机保留登录。
 
 ## 7. 验收口径
 
