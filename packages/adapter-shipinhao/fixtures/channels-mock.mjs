@@ -83,14 +83,14 @@ export const LOGIN_PATH = "/login.html";
  *   ignoreEditClicks    前几次点「编辑」没反应（测最多点三次）
  *   expireAfterUpload   上传完成后登录掉了，页面变成二维码页
  *   eatDescription      描述编辑器吞掉后面的字（测回读）
- *   dropDraft           点了保存草稿，草稿列表里却没有这一条（测核对）
+ *   publishOutcome      match（默认）| missing | stay | dialog | login
  */
 export class ChannelsMock {
   constructor(options = {}) {
     this.o = { loggedIn: true, ratio: "9:16", processingPolls: 2, ignoreEditClicks: 0, ...options };
     this.path = this.o.loggedIn ? CREATE_PATH : LOGIN_PATH;
     this.log = [];            // 点过什么：["click:编辑", "upload:video", ...]
-    this.drafts = [];
+    this.videos = [...(this.o.videos ?? [])];
     this.uploaded = false;
     this.polls = 0;
     this.covers = [];         // 每张卡片传了什么
@@ -135,8 +135,14 @@ export class ChannelsMock {
       return;
     }
     if (this.path === LIST_PATH) {
-      body.add(leaf("tabs", "视频管理 草稿箱"));
-      for (const d of this.drafts) body.add(leaf("draft-row", `${d.shortTitle} 草稿`));
+      body.add(leaf("tabs", "内容管理 → 视频"));
+      for (const video of this.videos) {
+        body.add(el("article", { "data-id": video.id }, [
+          leaf("short-title", video.shortTitle ?? ""),
+          leaf("description", video.description ?? ""),
+          el("time", { datetime: new Date(video.publishedAt).toISOString() }, [], "发表时间"),
+        ]));
+      }
       return;
     }
     const file = el("input", { type: "file", accept: "video/mp4,video/*" });
@@ -171,10 +177,21 @@ export class ChannelsMock {
     }
     if (this.ai) body.add(leaf("mark-chosen", `已标注：${this.ai}`));
     const save = leaf("btn", "保存草稿", "button");
-    save.onclick = () => this.onSave();
+    save.onclick = () => { this.log.push("click:保存草稿"); };
     const publish = leaf("btn", "发表", "button");
-    publish.onclick = () => this.log.push("click:发表");
-    body.add(save); body.add(publish);
+    publish.disabled = this.o.disabledPublish;
+    publish.onclick = () => this.onPublish();
+    body.add(save);
+    body.add(leaf("btn", "手机预览", "button"));
+    body.add(publish);
+    body.add(leaf("schedule", "定时发表：不定时"));
+    body.add(el("input", { type: "checkbox", "aria-label": "声明原创" }));
+    if (this.publishDialog) {
+      const dialog = el("div", { role: "dialog" }, [leaf("heading", "需要补充发表声明")]);
+      const confirm = dialog.add(leaf("btn", "继续发表", "button"));
+      confirm.onclick = () => { this.log.push("click:继续发表"); };
+      body.add(dialog);
+    }
     this.buildDialog(body);
     this.editor = editor; this.short = short;
   }
@@ -249,10 +266,17 @@ export class ChannelsMock {
     this.coverBusy = 2;
     this.rebuild();
   }
-  onSave() {
-    this.log.push("click:保存草稿");
-    this.path = LIST_PATH;
-    if (!this.o.dropDraft) this.drafts.push({ shortTitle: this.short.value, description: this.editor.innerText });
+  onPublish() {
+    this.log.push("click:发表");
+    switch (this.o.publishOutcome) {
+      case "stay": return;
+      case "dialog": this.publishDialog = true; break;
+      case "login": this.path = LOGIN_PATH; break;
+      case "missing": this.path = LIST_PATH; break;
+      default:
+        this.videos.push({ id: "video-new", shortTitle: this.o.descriptionOnly ? "" : this.short.value, description: this.editor.innerText, publishedAt: Date.now() });
+        this.path = LIST_PATH;
+    }
     this.rebuild();
   }
 
@@ -330,7 +354,9 @@ export function fakeTab(page, { hooks = {} } = {}) {
         await new Promise((r) => setTimeout(r, 2));
       }
     },
-    async click(p) { page.clickAt(p); },
+    async click(p, { beforePress } = {}) {
+      if (await beforePress?.() !== false) page.clickAt(p);
+    },
     async type(text) { page.typeText(text); },
     async key() {},
     async upload(expr, files) {
