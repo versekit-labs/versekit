@@ -18,9 +18,23 @@ const studio = `<!doctype html><meta charset="utf-8"><title>TikTok Studio</title
   document.querySelector("main").addEventListener("scroll", () => request(2), { once: true });
 </script>`;
 
+const mouseDiagnostics = `
+  for (const type of ["mousedown", "click"]) {
+    document.addEventListener(type, (event) => {
+      console.debug("vk-list-mouse", JSON.stringify({
+        type, point: [event.clientX, event.clientY],
+        target: event.target.outerHTML?.slice(0, 250), trusted: event.isTrusted,
+        paints: performance.getEntriesByType("paint").map(({ name, startTime }) => [name, startTime]),
+        visibility: document.visibilityState,
+      }));
+    }, true);
+  }
+`;
+
 const dashboard = `<!doctype html><meta charset="utf-8"><title>数据看板</title>
 <button type="button" aria-label="下一页">›</button>
 <script>
+  ${mouseDiagnostics}
   const request = (page) => fetch("${XHS_LIST}?type=0&page_size=10&page_num=" + page);
   request(1);
   document.querySelector("button").addEventListener("click", () => request(2), { once: true });
@@ -56,6 +70,7 @@ function detailDashboard() {
   <section id="entries">${anchors}</section>
   <button id="next" type="button" aria-label="下一页">›</button>
   <script>
+    ${mouseDiagnostics}
     const request = (page) => fetch("${XHS_LIST}?type=0&page_size=10&page_num=" + page);
     request(1);
     document.querySelector("#next").addEventListener("click", () => {

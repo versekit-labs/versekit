@@ -40,8 +40,8 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   const trace = [];
   const accountId = "list-fixture";
   const networks = ["system", "direct"];
-  const diagnose = async () => {
-    t.diagnostic(JSON.stringify({ mode, requests, trace }));
+  const diagnose = async (scenario, traceStart = 0) => {
+    t.diagnostic(JSON.stringify({ scenario, requests, trace: trace.slice(traceStart) }));
     for (const network of networks) {
       const profile = accountProfile(`${accountId}-${network}`);
       for (const name of [".vk-driver.json", "chrome_debug.log"]) {
@@ -50,9 +50,19 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       }
     }
   };
+  const withDiagnostics = async (scenario, run) => {
+    const traceStart = trace.length;
+    try {
+      return await run();
+    } catch (error) {
+      await diagnose(scenario, traceStart);
+      throw error;
+    }
+  };
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://fixture.invalid");
     const fixture = fixtureResponse(url, mode);
+    trace.push([Date.now(), "server", req.method, req.url, fixture.hold ? "held" : fixture.status ?? (fixture.redirect ? 302 : 200)]);
     if (fixture.page) requests.push([url.pathname, fixture.page]);
     if (fixture.detail) requests.push([url.pathname, fixture.detail]);
     if (fixture.hold) {
@@ -74,7 +84,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       t.diagnostic(`closeAllAccounts: ${error.stack}`);
       throw error;
     } finally {
-      if (t.signal.aborted) await diagnose();
+      if (t.signal.aborted) await diagnose(mode);
       const closed = new Promise((resolve) => server.close(resolve));
       server.closeAllConnections();
       await closed;
@@ -99,6 +109,14 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
         ...options, accountId: `${accountId}-${network}`,
         onNote: (note) => trace.push([Date.now(), network, note]),
       });
+      if (network === "direct") {
+        tab.onEvent(({ method, params }) => {
+          if (method === "Runtime.consoleAPICalled" && params.args[0]?.value === "vk-list-mouse") {
+            trace.push([params.timestamp, network, "page input", JSON.parse(params.args[1].value)]);
+          }
+        });
+        await tab.send("Runtime.enable");
+      }
       return {
         ...tab,
         goto(url, options) {
@@ -113,19 +131,26 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
         },
         async click(point, options) {
           trace.push([Date.now(), network, "click", point]);
-          if (mode === "hold") {
-            try {
-              const hit = await tab.eval(([x, y]) => {
-                const node = document.elementFromPoint(x, y);
-                return { target: node?.outerHTML.slice(0, 250), readyState: document.readyState, viewport: [innerWidth, innerHeight] };
-              }, point);
-              trace.push([Date.now(), network, "click target", hit]);
-            } catch (error) {
-              trace.push([Date.now(), network, "click target error", error.message]);
-            }
+          try {
+            const hit = await tab.eval(([x, y]) => ({
+              target: document.elementFromPoint(x, y)?.outerHTML.slice(0, 250) ?? null,
+              readyState: document.readyState,
+              viewport: [innerWidth, innerHeight],
+              paints: performance.getEntriesByType("paint").map(({ name, startTime }) => [name, startTime]),
+              visibility: document.visibilityState,
+            }), point);
+            trace.push([Date.now(), network, "click target", hit]);
+          } catch (error) {
+            trace.push([Date.now(), network, "click target error", error.message]);
           }
           try {
-            const result = await tab.click(point, options);
+            const result = await tab.click(point, {
+              ...options,
+              beforePress() {
+                trace.push([Date.now(), network, "before press"]);
+                return options?.beforePress?.();
+              },
+            });
             trace.push([Date.now(), network, "click returned", result]);
             return result;
           } catch (error) {
@@ -139,49 +164,52 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   const studio = createTikTokList(offlineDriver("https://www.tiktok.com"));
   const dashboard = createXiaohongshuList(offlineDriver("https://creator.xiaohongshu.com"));
 
-  const timeline = [];
-  const studioResult = await studio({
-    accountId, since: SINCE, pageBudget: 3, deadline: deadline(),
-    beforePage: () => timeline.push(["charge", requests.length]),
-    onPage: (posts) => timeline.push(["save", requests.length, posts.length]),
+  await withDiagnostics("studio", async () => {
+    const timeline = [];
+    const result = await studio({
+      accountId, since: SINCE, pageBudget: 3, deadline: deadline(),
+      beforePage: () => timeline.push(["charge", requests.length]),
+      onPage: (posts) => timeline.push(["save", requests.length, posts.length]),
+    });
+    assert.deepEqual(requests.splice(0), [[TIKTOK_LIST, 1], [TIKTOK_LIST, 2]]);
+    assert.deepEqual(timeline, [["charge", 0], ["save", 1, 3], ["charge", 1], ["save", 2, 2]]);
+    assert.equal(result.posts[0].pinned, true);
+    assert.deepEqual(result.posts[1], {
+      externalId: "7000000000000000002", url: "https://www.tiktok.com/@fixture/video/7000000000000000002",
+      title: "Studio 视频", publishedAt: SINCE + 100e3, durationS: 30, coverUrl: "https://example.invalid/tiktok.jpg",
+      metrics: { play: 1200, like: 0 }, source: "intercept", pinned: false,
+    });
+    assert.equal(result.oldestSeenAt, SINCE - 20e3);
+    assert.equal(result.stopReason, "since");
+    assert.equal(result.complete, true);
   });
-  assert.deepEqual(requests.splice(0), [[TIKTOK_LIST, 1], [TIKTOK_LIST, 2]]);
-  assert.deepEqual(timeline, [["charge", 0], ["save", 1, 3], ["charge", 1], ["save", 2, 2]]);
-  assert.equal(studioResult.posts[0].pinned, true);
-  assert.deepEqual(studioResult.posts[1], {
-    externalId: "7000000000000000002", url: "https://www.tiktok.com/@fixture/video/7000000000000000002",
-    title: "Studio 视频", publishedAt: SINCE + 100e3, durationS: 30, coverUrl: "https://example.invalid/tiktok.jpg",
-    metrics: { play: 1200, like: 0 }, source: "intercept", pinned: false,
-  });
-  assert.equal(studioResult.oldestSeenAt, SINCE - 20e3);
-  assert.equal(studioResult.stopReason, "since");
-  assert.equal(studioResult.complete, true);
 
-  const dashboardResult = await dashboard({ accountId, pageBudget: 3, deadline: deadline() }).catch(async (error) => {
-    await diagnose();
-    throw error;
+  const dashboardResult = await withDiagnostics("dashboard", async () => {
+    const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline() });
+    assert.deepEqual(requests.splice(0), [[XHS_LIST, 1], [XHS_LIST, 2]], `小红书停在第 ${result.pages} 页（${result.stopReason}）`);
+    assert.equal(result.complete, true);
+    assert.equal(result.pages, 2);
+    assert.equal(result.posts.length, 11);
+    assert.equal(result.posts[0].title, result.posts[1].title);
+    assert.notEqual(result.posts[0].externalId, result.posts[1].externalId);
+    assert.deepEqual(result.posts[0].metrics, { play: 19, like: 0, ctr: 0.24 });
+    assert.deepEqual(result.posts[1].metrics, { play: 99 });
+    assert.equal(result.posts[0].pinned, true);
+    assert.equal(result.oldestSeenAt, SINCE - 100e3);
+    return result;
   });
-  if (!dashboardResult.complete || requests.length !== 2) await diagnose();
-  assert.deepEqual(requests.splice(0), [[XHS_LIST, 1], [XHS_LIST, 2]], `小红书停在第 ${dashboardResult.pages} 页（${dashboardResult.stopReason}）`);
-  assert.equal(dashboardResult.complete, true);
-  assert.equal(dashboardResult.pages, 2);
-  assert.equal(dashboardResult.posts.length, 11);
-  assert.equal(dashboardResult.posts[0].title, dashboardResult.posts[1].title);
-  assert.notEqual(dashboardResult.posts[0].externalId, dashboardResult.posts[1].externalId);
-  assert.deepEqual(dashboardResult.posts[0].metrics, { play: 19, like: 0, ctr: 0.24 });
-  assert.deepEqual(dashboardResult.posts[1].metrics, { play: 99 });
-  assert.equal(dashboardResult.posts[0].pinned, true);
-  assert.equal(dashboardResult.oldestSeenAt, SINCE - 100e3);
 
   let yielded = false;
-  for (const [expected, options] of [
-    ["budget", { pageBudget: 1 }],
-    ["yield", { onPage: () => { yielded = true; }, shouldYield: () => yielded }],
-    ["budget", { beforePage: () => requests.length === 0 }],
+  for (const [scenario, expected, options] of [
+    ["page budget", "budget", { pageBudget: 1 }],
+    ["yield", "yield", { onPage: () => { yielded = true; }, shouldYield: () => yielded }],
+    ["beforePage budget", "budget", { beforePage: () => requests.length === 0 }],
   ]) {
-    const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), ...options });
-    assert.deepEqual([result.complete, result.stopReason, result.pages], [false, expected, 1]);
-    assert.deepEqual(requests.splice(0), [[XHS_LIST, 1]]);
+    await withDiagnostics(scenario, async () => {
+      const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), ...options });
+      assert.deepEqual([result.complete, result.stopReason, result.pages], [false, expected, 1]);
+      assert.deepEqual(requests.splice(0), [[XHS_LIST, 1]]);
+    });
   }
 
   mode = "hold";
@@ -190,18 +218,13 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     trace.push([Date.now(), "server", "aborting collection"]);
     controller.abort();
   };
-  try {
+  await withDiagnostics("hold", async () => {
     const aborted = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), signal: controller.signal });
     assert.deepEqual([aborted.complete, aborted.stopReason, aborted.pages], [false, "deadline", 1]);
     assert.deepEqual(requests, [[XHS_LIST, 1], [XHS_LIST, 2]]);
     assert.equal(controller.signal.aborted, true, "第 2 页请求必须触发主动取消");
     requests.length = 0;
-  } catch (error) {
-    await diagnose();
-    throw error;
-  } finally {
-    heldRequest = undefined;
-  }
+  }).finally(() => { heldRequest = undefined; });
 
   for (const [fixture, list, riskCode, expectedRequests, pages = 0] of [
     ["login", dashboard, undefined, 0],
@@ -216,7 +239,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     ["http-risk", studio, "tiktok_risk_control", 1],
     ["later-risk", dashboard, "xiaohongshu_risk_control", 2, 1],
   ]) {
-    await t.test(fixture, async () => {
+    await t.test(fixture, () => withDiagnostics(fixture, async () => {
       mode = fixture;
       requests.length = 0;
       const saved = [];
@@ -227,11 +250,11 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       });
       assert.equal(saved.length, pages);
       assert.equal(requests.length, expectedRequests);
-    });
+    }));
   }
 
   const [first, second, missing, last] = [0, 1, 2, 10].map((index) => dashboardResult.posts[index].externalId);
-  await t.test("ACC-bi-11 列表原有标签拦截按钮和前页链接触发的详情", async () => {
+  await t.test("ACC-bi-11 列表原有标签拦截按钮和前页链接触发的详情", () => withDiagnostics("detail", async () => {
     mode = "detail";
     requests.length = 0;
     const saved = [];
@@ -254,7 +277,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       [first, { exit_2s_rate: 35.2 / 100, finish_5s_rate: 0.625, finish_rate: 0.008, fans_delta: 12 }],
       [second, { exit_3s_rate: 0.405 }],
     ]);
-  });
+  }));
 
   for (const fixture of ["detail-captcha", "detail-slider", "detail-risk-page", "detail-frequency", "detail-http-risk"]) {
     await t.test(`ACC-bi-11 ${fixture} 立即停止本轮详情`, async () => {
