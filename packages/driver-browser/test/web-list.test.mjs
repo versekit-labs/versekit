@@ -62,7 +62,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://fixture.invalid");
     const fixture = fixtureResponse(url, mode);
-    trace.push([Date.now(), "server", req.method, req.url, fixture.status ?? (fixture.redirect ? 302 : 200)]);
+    trace.push([Date.now(), "server", req.method, req.url, fixture.hold ? "held" : fixture.status ?? (fixture.redirect ? 302 : 200)]);
     if (fixture.page) requests.push([url.pathname, fixture.page]);
     if (fixture.detail) requests.push([url.pathname, fixture.detail]);
     if (fixture.hold) {
@@ -144,7 +144,13 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
             trace.push([Date.now(), network, "click target error", error.message]);
           }
           try {
-            const result = await tab.click(point, options);
+            const result = await tab.click(point, {
+              ...options,
+              beforePress() {
+                trace.push([Date.now(), network, "before press"]);
+                return options?.beforePress?.();
+              },
+            });
             trace.push([Date.now(), network, "click returned", result]);
             return result;
           } catch (error) {
@@ -192,14 +198,16 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   });
 
   let yielded = false;
-  for (const [expected, options] of [
-    ["budget", { pageBudget: 1 }],
-    ["yield", { onPage: () => { yielded = true; }, shouldYield: () => yielded }],
-    ["budget", { beforePage: () => requests.length === 0 }],
+  for (const [scenario, expected, options] of [
+    ["page budget", "budget", { pageBudget: 1 }],
+    ["yield", "yield", { onPage: () => { yielded = true; }, shouldYield: () => yielded }],
+    ["beforePage budget", "budget", { beforePage: () => requests.length === 0 }],
   ]) {
-    const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), ...options });
-    assert.deepEqual([result.complete, result.stopReason, result.pages], [false, expected, 1]);
-    assert.deepEqual(requests.splice(0), [[XHS_LIST, 1]]);
+    await withDiagnostics(scenario, async () => {
+      const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), ...options });
+      assert.deepEqual([result.complete, result.stopReason, result.pages], [false, expected, 1]);
+      assert.deepEqual(requests.splice(0), [[XHS_LIST, 1]]);
+    });
   }
 
   mode = "hold";
