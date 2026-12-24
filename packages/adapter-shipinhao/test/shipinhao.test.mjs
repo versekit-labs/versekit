@@ -300,21 +300,45 @@ test("ACC-shipinhao-06 二维码过期 → 换一个：新码和旧码不一样"
   page.expireQr();
   const st = await qrLoginStatus({ accountId: "acc_qr2" });
   assert.equal(st.state, "expired");
+  page.loginPhase = "waiting";
+  page.rebuild();
+  assert.equal((await qrLoginStatus({ accountId: "acc_qr2" })).state, "expired", "不会重新显示旧码");
   page.refreshQr();
-  const next = await startQrLogin({ accountId: "acc_qr2", tabFor });
+  const next = await qrLoginStatus({ accountId: "acc_qr2" });
   assert.equal(next.state, "waiting");
   assert.notEqual(next.qr, first.qr);
+  assert.equal(next.refreshed, true);
 });
 
-test("ACC-shipinhao-06 取不到 <img> 时退回整页截图当二维码，仍然能扫", async () => {
+test("ACC-shipinhao-07 取不到码时给超时提示和失败事件", async () => {
   const page = new ChannelsMock({ loggedIn: false });
   const tab = fakeTab(page);
-  const realEval = tab.eval;
-  tab.eval = async (fn, ...a) => (String(fn).includes("naturalWidth") ? null : realEval(fn, ...a));
-  const r = await startQrLogin({ accountId: "acc_qr3", tabFor: async () => ({ tab, ownsBrowser: false }) });
-  assert.equal(r.state, "waiting");
-  assert.equal(r.qr, `data:image/png;base64,${Buffer.from("png").toString("base64")}`);
-  await startQrLogin({ accountId: "acc_qr3", tabFor: async () => ({ tab: fakeTab(new ChannelsMock({ loggedIn: false })), ownsBrowser: false }) }); // 收掉旧会话
+  tab.evalFrame = async () => null;
+  tab.screenshot = async () => assert.fail("没有找到二维码图片时不能截图");
+  const failures = [];
+  const r = await startQrLogin({
+    accountId: "acc_qr3", tabFor: async () => ({ tab, ownsBrowser: false }),
+    qrTimeoutMs: 60, onFailure: (failure) => failures.push(failure),
+  });
+  assert.equal(r.state, "failed");
+  assert.equal(r.reason, "qr_timeout");
+  assert.equal(r.qr, undefined);
+  assert.match(r.note, /二维码没加载出来.*重试.*打开登录窗口/);
+  assert.deepEqual(failures, [{ error_code: "qr_timeout", note: r.note }]);
+  assert.equal(tab.closed, true);
+});
+
+test("ACC-shipinhao-03 主文档或 shadow root 有视频号 ID 就认出首页", async () => {
+  for (const homeId of ["document", "shadow"]) {
+    const tab = fakeTab(new ChannelsMock({ homeId }));
+    assert.deepEqual(await adapter.check({ accountId: "acc_check", tab }), { state: "ok" });
+    const window = await qrLoginStatus({ accountId: "acc_check", windowTab: tab });
+    assert.equal(window.state, "ok");
+    assert.equal(window.finish, "window");
+  }
+  const tab = fakeTab(new ChannelsMock({ homeId: "missing" }), { hooks: { maxWait: 12 } });
+  await assert.rejects(adapter.check({ accountId: "acc_check", tab }), { code: "flaky_ui" });
+  assert.equal((await qrLoginStatus({ accountId: "acc_check", windowTab: tab })).state, "pending");
 });
 
 test("ACC-shipinhao-06 10 分钟没人扫：会话作废，按过期处理", async () => {

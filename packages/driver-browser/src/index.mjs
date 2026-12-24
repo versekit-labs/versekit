@@ -1048,7 +1048,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     /* 具体错误由 onclose / 各次 send 的超时体现 */
   };
 
-  const send = (method, params = {}, timeout = 60e3) =>
+  const send = (method, params = {}, timeout = 60e3, sessionId) =>
     new Promise((resolveSend, rejectSend) => {
       if (closed) return rejectSend(new Error("tab 已关闭"));
       const id = ++n;
@@ -1068,7 +1068,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
         },
       });
       try {
-        ws.send(JSON.stringify({ id, method, params }));
+        ws.send(JSON.stringify({ id, method, params, sessionId }));
       } catch (err) {
         pending.delete(id);
         clearTimeout(timer);
@@ -1144,8 +1144,15 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     }
   }
 
+  async function evaluate(command, expression, contextId) {
+    const r = await command("Runtime.evaluate", { expression, contextId, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  }
+
   const tab = {
     accountId: instance.accountId,
+    get closed() { return closed; },
     port: instance.port,
     notes: [],
     onNote,
@@ -1162,9 +1169,36 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     async eval(fn, ...args) {
       const call = `(${fn})(...${JSON.stringify(args)})`;
       const expression = typeof fn === "string" && args.length === 0 ? fn : call;
-      const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-      return r.result.value;
+      return evaluate(send, expression);
+    },
+
+    /** 在指定的顶层 iframe 内求值，包括 Chrome 放进独立进程的跨站 iframe。 */
+    async evalFrame(selector, expression, { timeout = 5e3 } = {}) {
+      const until = Date.now() + timeout;
+      const command = (method, params, sessionId) => {
+        const remaining = until - Date.now();
+        if (remaining <= 0) throw new Error("读取 iframe 超时");
+        return send(method, params, remaining, sessionId);
+      };
+      const { root } = await command("DOM.getDocument", { depth: 0 });
+      const { nodeId } = await command("DOM.querySelector", { nodeId: root.nodeId, selector });
+      if (!nodeId) return null;
+      const { node } = await command("DOM.describeNode", { nodeId });
+      if (node.nodeName !== "IFRAME" || !node.frameId) return null;
+      if (node.contentDocument) {
+        const { executionContextId } = await command("Page.createIsolatedWorld", { frameId: node.frameId, worldName: "versekit-frame" });
+        return evaluate(command, expression, executionContextId);
+      }
+
+      const { targetInfos } = await command("Target.getTargets", { filter: [{ type: "iframe" }] });
+      if (!targetInfos.some(({ targetId }) => targetId === node.frameId)) return null;
+      const { sessionId } = await command("Target.attachToTarget", { targetId: node.frameId, flatten: true });
+      try {
+        return await evaluate((method, params) => command(method, params, sessionId), expression);
+      } finally {
+        // Frame 可能刚好导航或被替换，Chrome 会自动清理旧目标。
+        void send("Target.detachFromTarget", { sessionId }, 1e3).catch(() => {});
+      }
     },
 
     /**
@@ -1503,8 +1537,9 @@ async function newTab(instance, { background, platformLabel, onNote }) {
       }
     },
 
-    async screenshot() {
-      return Buffer.from((await send("Page.captureScreenshot")).data, "base64");
+    async screenshot({ clip, timeout } = {}) {
+      const params = clip ? { clip: { ...clip, scale: 1 } } : {};
+      return Buffer.from((await send("Page.captureScreenshot", params, timeout)).data, "base64");
     },
 
     /** 导航并等待 load 或 DOMContentLoaded。 */

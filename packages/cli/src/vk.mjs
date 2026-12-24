@@ -34,6 +34,7 @@ import { createRelayServer } from "../../relay/src/index.mjs";
 import { formatBytes } from "../../relay/src/status.mjs";
 import { parseArgv, loginCommandOf, VALUE_FLAGS } from "./argv.mjs";
 import { finishWindowLogin, fallbackLoginStatus } from "./login-web.mjs";
+import { LOGIN_PAGE as SHIPINHAO_LOGIN } from "../../adapter-shipinhao/src/login.mjs";
 import { createRelayUploadQueue } from "./relay-upload.mjs";
 import * as service from "./service.mjs";
 import * as updates from "../../core/src/update.mjs";
@@ -186,20 +187,23 @@ const LOGIN_URL = {
   xiaohongshu: "https://creator.xiaohongshu.com/login",
   douyin: "https://creator.douyin.com/",
   youtube: "https://studio.youtube.com/",
+  shipinhao: SHIPINHAO_LOGIN,
 };
 const windowLoginNext = (platform, mode) =>
-  `已在 ${platform} 的浏览器窗口打开登录页。${mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : ""}登好后这里会自己变；没变再点「我登录好了」。`;
+  `已在 ${platform === "shipinhao" ? "视频号" : platform} 的浏览器窗口打开登录页。${mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : platform === "shipinhao" ? "用微信扫码并确认。" : ""}登好后这里会自己变；没变再点「我登录好了」。`;
 const LOGIN_SITE = {
   tiktok: "tiktok.com",
   xiaohongshu: "xiaohongshu.com",
   douyin: "douyin.com",
   youtube: "youtube.com",
+  shipinhao: "weixin.qq.com",
 };
 const LOGIN_BROWSER = {
   douyin: { network: "direct", platformLabel: "抖音" },
   xiaohongshu: { network: "direct", platformLabel: "小红书" },
   tiktok: { network: "system", platformLabel: "TikTok" },
   youtube: { network: "system", platformLabel: "YouTube" },
+  shipinhao: { network: "direct", platformLabel: "视频号" },
 };
 const openLoginBrowser = (platform, options) => openAccount({ ...options, ...LOGIN_BROWSER[platform] });
 
@@ -272,6 +276,12 @@ function rememberLogin(account, session = {}) {
   Object.assign(session, { activityAt: Date.now(), wasOk: account.state === "ok", lastOkAt: account.last_ok_at });
   loginSessions.set(account.id, session);
 }
+
+const reportLoginFailure = (account) => ({ error_code, note }) => emit({
+  type: "account.login_failed",
+  severity: "warn",
+  payload: { account_id: account.id, platform: account.platform, error_code, message: note },
+});
 
 function recordConfirmedLogin(accountId, previousState = "ok") {
   const at = Date.now();
@@ -511,9 +521,10 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     const session = loginSessions.get(accountId);
     loginSessions.delete(accountId);
     if (session?.mode === "qr") await endQrSession(accountId, session).catch(() => {});
-    const r = await logoutAccount(accountId);
     // 平台凭据：适配器自己知道文件在哪；账号行的 credential_ref 清空，发布与检查就不会再用旧号。
     const adapter = adapterOf(account.platform);
+    await adapter?.cancelQrLogin?.({ accountId });
+    const r = await logoutAccount(accountId);
     let credentialsRemoved = false;
     if (typeof adapter?.logout === "function") {
       const out = await adapter.logout({ accountId, credentialRef: account.credential_ref ?? null });
@@ -558,6 +569,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       const qrSession = loginSessions.get(accountId);
       if (qrSession?.mode === "qr") await endQrSession(accountId, qrSession);
       const adapter = adapterOf(account.platform);
+      await adapter?.cancelQrLogin?.({ accountId });
       if (typeof adapter?.login === "function") {
         const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
         rememberLogin(account);
@@ -572,8 +584,8 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!url) throw new Error(`${account.platform} 没有网页登录地址`);
 
       // 有头浏览器：人能看见、能操作。登录成功后这个实例保持运行，发布直接复用。
-      await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
-      rememberLogin(account);
+      const tab = await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+      rememberLogin(account, account.platform === "shipinhao" ? { windowTab: tab } : {});
       return {
         opened: true,
         url,
@@ -616,7 +628,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       // 适配器自己会取二维码就交给它（视频号）：会话、轮询状态都在适配器里，这里只转发。
       const delegate = adapterOf(account.platform);
       if (typeof delegate?.loginQr === "function") {
-        const result = await delegate.loginQr({ accountId });
+        const result = await delegate.loginQr({ accountId, onFailure: reportLoginFailure(account) });
         if (result.state === "waiting") rememberLogin(account);
         return result;
       }
@@ -690,13 +702,11 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         const result = await adapter.loginStatus({
           accountId,
           credentialRef: account.credential_ref ?? null,
-          onFailure: ({ error_code, note }) => emit({
-            type: "account.login_failed",
-            severity: "warn",
-            payload: { account_id: accountId, platform: account.platform, error_code, message: note },
-          }),
+          windowTab: session?.windowTab,
+          onFailure: reportLoginFailure(account),
         });
-        if (result?.state === "idle" && loginSessions.get(accountId) === session) loginSessions.delete(accountId);
+        if ((result?.state === "idle" || (session?.windowTab && result?.state === "failed")) &&
+            loginSessions.get(accountId) === session) loginSessions.delete(accountId);
         if (result?.state === "ok" && result.credentialRef && result.credentialRef !== account.credential_ref) {
           open().prepare("UPDATE account SET credential_ref=? WHERE id=?").run(result.credentialRef, accountId);
         }
@@ -708,7 +718,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
             clearSession: (id) => loginSessions.delete(id),
             setAccountState,
             notifyLogin: recordConfirmedLogin,
-            closeWindow: (id) => closeLoginWindow(id),
+            closeWindow: (id) => closeLoginWindow(id, session?.windowTab ? { cookieUrl: SHIPINHAO_LOGIN } : {}),
           },
         });
       }
@@ -784,6 +794,9 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
 
     "account.login.cancel": async ({ accountId }) => {
       const session = loginSessions.get(accountId);
+      const account = getAccount(accountId);
+      const adapter = account && adapterOf(account.platform);
+      await adapter?.cancelQrLogin?.({ accountId });
       // 扫码会话只收自己开的东西，不碰用户可能正开着的登录窗口。
       if (session?.mode === "qr") {
         await endQrSession(accountId, session);
@@ -944,6 +957,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (qrSession?.mode === "qr") await endQrSession(accountId, qrSession);
       // 适配器自带登录流程时用它：B站会打开扫码窗口，不再回一句「去终端跑 biliup」。
       const adapter = adapterOf(account.platform);
+      await adapter?.cancelQrLogin?.({ accountId });
       if (typeof adapter?.login === "function") {
         const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
         rememberLogin(account);
@@ -957,8 +971,8 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       }
       const url = LOGIN_URL[account.platform];
       if (!url) return core["account.reauth"]({ accountId });
-      await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
-      rememberLogin(account);
+      const tab = await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+      rememberLogin(account, account.platform === "shipinhao" ? { windowTab: tab } : {});
       log(`[reauth] 打开 ${account.platform} 登录页（账号 ${accountId}）`);
       return {
         accountId,
@@ -1260,6 +1274,7 @@ function writeQrImage(accountId, dataUrl) {
 }
 
 const LOGIN_STATUS_TIMEOUT_MS = 90_000;
+const ACCOUNT_CHECK_TIMEOUT_MS = 90_000;
 
 /**
  * hifabu account login <id> --qr：取二维码 → 写成图片文件并打印路径 → 每 2 秒问一次状态，
@@ -1276,8 +1291,8 @@ async function cmdLoginQr(accountId) {
   if (start.qr) {
     qrPath = writeQrImage(accountId, start.qr);
     say(`二维码图片：${qrPath}`);
-    say("用手机小红书扫一扫这张图，并在手机上确认登录（二维码过期会自动换新，路径不变）");
-    say(QR_ACCOUNT_HINT);
+    say(start.next ?? "用手机扫一扫这张图，并在手机上确认登录");
+    if (start.hint) say(start.hint);
   } else if (start.note) say(start.note);
 
   const deadline = Date.now() + 10 * 60e3;
@@ -1287,7 +1302,7 @@ async function cmdLoginQr(accountId) {
     const status = await send("account.login.status", { accountId }, { timeout: LOGIN_STATUS_TIMEOUT_MS });
     if (status.qr && status.refreshed) {
       qrPath = writeQrImage(accountId, status.qr);
-      say(`二维码已过期，已换新：${qrPath}`);
+      say(`二维码已换新：${qrPath}`);
     }
     if (status.state === "ok") {
       const data = { accountId, state: "ok", mode: "qr", persisted: status.persisted === true, qrPath, next: status.next ?? "登录成功" };
@@ -1467,7 +1482,10 @@ async function cmdAccount() {
   if (sub === "check") {
     const accountId = pos[2];
     if (!accountId) throw new Error("用法：hifabu account check <accountId>");
-    const data = await send("account.check", { accountId }, { log });
+    const data = await send("account.check", { accountId }, { log, timeout: ACCOUNT_CHECK_TIMEOUT_MS }).catch((err) => {
+      if (err.message === `守护进程 ${ACCOUNT_CHECK_TIMEOUT_MS}ms 没有响应`) throw new Error("账号检查还没完成，稍后再查一次");
+      throw err;
+    });
     if (human) console.log(`${accountId} → ${data.state}${data.detail ? `（${data.detail}）` : ""}`);
     else out(data);
     return data;
