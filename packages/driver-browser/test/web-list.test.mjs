@@ -300,23 +300,4 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     const targets = await (await fetch(`http://127.0.0.1:${loginTab.port}/json/list`)).json();
     assert.deepEqual(targets.filter((target) => target.type === "page").map((target) => target.url), [`${origin}/login`]);
   }
-
-  // Temporary Windows CI investigation for #1095.
-  if (process.platform === "win32") {
-    for (let iteration = 1; iteration <= 16; iteration++) {
-      const scenario = `later-risk stress ${iteration}`;
-      await t.test(scenario, async (subtest) => {
-        mode = "later-risk";
-        requests.length = 0;
-        const traceStart = trace.length;
-        await withDiagnostics(scenario, async () => {
-          await assert.rejects(dashboard({ accountId, pageBudget: 3, deadline: deadline() }), {
-            code: "platform_reject", platformCode: "xiaohongshu_risk_control",
-          });
-          assert.deepEqual(requests, [[XHS_LIST, 1], [XHS_LIST, 2]]);
-        });
-        subtest.diagnostic(JSON.stringify({ scenario, trace: trace.slice(traceStart) }));
-      });
-    }
-  }
 });
