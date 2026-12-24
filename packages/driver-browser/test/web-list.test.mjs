@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -8,10 +8,11 @@ import { test } from "node:test";
 import tiktok, { createTikTokList } from "../../adapter-tiktok/src/index.mjs";
 import xiaohongshu, { createXiaohongshuList } from "../../adapter-xiaohongshu/src/index.mjs";
 import { normaliseCapabilities } from "../../core/src/contract.mjs";
-import { closeAllAccounts, findChrome, openAccount } from "../src/index.mjs";
+import { accountProfile, closeAllAccounts, findChrome, openAccount } from "../src/index.mjs";
 import { fixtureResponse, SINCE, TIKTOK_LIST, XHS_DETAIL, XHS_LIST } from "./fixtures/list-pages.mjs";
 
 const chrome = findChrome();
+const deadline = () => Date.now() + 45e3;
 
 test("ACC-data-04: 作品列表可测，平台能力按 §8 分批开启（小红书已开，TikTok 仍关）", () => {
   for (const adapter of [tiktok, xiaohongshu]) assert.equal(typeof adapter.list, "function");
@@ -28,18 +29,36 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   process.env.HIFABU_CHROME_BIN = process.env.HIFABU_TEST_CHROME_BIN ?? chrome;
   process.env.HIFABU_TEST_CHROME_ARGS = JSON.stringify([
     "--no-sandbox", "--no-proxy-server", "--disable-background-networking",
+    "--enable-logging", "--force-device-scale-factor=1",
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
   ]);
   process.env.HIFABU_BROWSER_IDLE_MS = "60000";
 
   let mode = null;
+  let heldRequest;
   const requests = [];
+  const trace = [];
+  const accountId = "list-fixture";
+  const networks = ["system", "direct"];
+  const diagnose = async () => {
+    t.diagnostic(JSON.stringify({ mode, requests, trace }));
+    for (const network of networks) {
+      const profile = accountProfile(`${accountId}-${network}`);
+      for (const name of [".vk-driver.json", "chrome_debug.log"]) {
+        const contents = await readFile(join(profile, name), "utf8").catch((error) => error.message);
+        t.diagnostic(`Chrome (${network}) ${name}: ${contents.slice(-8000)}`);
+      }
+    }
+  };
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://fixture.invalid");
     const fixture = fixtureResponse(url, mode);
     if (fixture.page) requests.push([url.pathname, fixture.page]);
     if (fixture.detail) requests.push([url.pathname, fixture.detail]);
-    if (fixture.hold) return;
+    if (fixture.hold) {
+      heldRequest?.();
+      return;
+    }
     if (fixture.redirect) {
       res.writeHead(302, { location: fixture.redirect }).end();
       return;
@@ -50,7 +69,11 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   t.after(async () => {
     try {
       await closeAllAccounts();
+    } catch (error) {
+      t.diagnostic(`closeAllAccounts: ${error.stack}`);
+      throw error;
     } finally {
+      if (t.signal.aborted) await diagnose();
       const closed = new Promise((resolve) => server.close(resolve));
       server.closeAllConnections();
       await closed;
@@ -60,9 +83,9 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const accountId = "list-fixture";
-  const loginTabs = await Promise.all(["system", "direct"].map((network) => openAccount({
+  const loginTabs = await Promise.all(networks.map((network) => openAccount({
     accountId: `${accountId}-${network}`, network, headless: true, url: `${origin}/login`,
+    onNote: (note) => trace.push([Date.now(), network, note]),
   })));
 
   const offlineDriver = (platformOrigin) => ({
@@ -71,7 +94,10 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       assert.equal(options.background, true);
       const network = platformOrigin.includes("xiaohongshu.com") ? "direct" : "system";
       assert.equal(options.network ?? "system", network);
-      const tab = await openAccount({ ...options, accountId: `${accountId}-${network}` });
+      const tab = await openAccount({
+        ...options, accountId: `${accountId}-${network}`,
+        onNote: (note) => trace.push([Date.now(), network, note]),
+      });
       return {
         ...tab,
         goto(url, options) {
@@ -80,7 +106,13 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
           return tab.goto(`${origin}${target.pathname}${target.search}${target.hash}`, options);
         },
         collectJson(match, run, options) {
-          return tab.collectJson({ test: (url) => url.startsWith(`${origin}/`) && match.test(platformOrigin + url.slice(origin.length)) }, run, options);
+          const started = Date.now();
+          return tab.collectJson({ test: (url) => url.startsWith(`${origin}/`) && match.test(platformOrigin + url.slice(origin.length)) }, run, options)
+            .finally(() => trace.push([started, network, "collectJson", Date.now() - started]));
+        },
+        async click(point, options) {
+          trace.push([Date.now(), network, "click", point]);
+          return tab.click(point, options);
         },
       };
     },
@@ -90,7 +122,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
 
   const timeline = [];
   const studioResult = await studio({
-    accountId, since: SINCE, pageBudget: 3, deadline: Date.now() + 15e3,
+    accountId, since: SINCE, pageBudget: 3, deadline: deadline(),
     beforePage: () => timeline.push(["charge", requests.length]),
     onPage: (posts) => timeline.push(["save", requests.length, posts.length]),
   });
@@ -106,8 +138,12 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
   assert.equal(studioResult.stopReason, "since");
   assert.equal(studioResult.complete, true);
 
-  const dashboardResult = await dashboard({ accountId, pageBudget: 3, deadline: Date.now() + 15e3 });
-  assert.deepEqual(requests.splice(0), [[XHS_LIST, 1], [XHS_LIST, 2]]);
+  const dashboardResult = await dashboard({ accountId, pageBudget: 3, deadline: deadline() }).catch(async (error) => {
+    await diagnose();
+    throw error;
+  });
+  if (!dashboardResult.complete || requests.length !== 2) await diagnose();
+  assert.deepEqual(requests.splice(0), [[XHS_LIST, 1], [XHS_LIST, 2]], `小红书停在第 ${dashboardResult.pages} 页（${dashboardResult.stopReason}）`);
   assert.equal(dashboardResult.complete, true);
   assert.equal(dashboardResult.pages, 2);
   assert.equal(dashboardResult.posts.length, 11);
@@ -124,22 +160,20 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     ["yield", { onPage: () => { yielded = true; }, shouldYield: () => yielded }],
     ["budget", { beforePage: () => requests.length === 0 }],
   ]) {
-    const result = await dashboard({ accountId, pageBudget: 3, deadline: Date.now() + 15e3, ...options });
+    const result = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), ...options });
     assert.deepEqual([result.complete, result.stopReason, result.pages], [false, expected, 1]);
     assert.deepEqual(requests.splice(0), [[XHS_LIST, 1]]);
   }
 
   mode = "hold";
   const controller = new AbortController();
-  const trigger = setInterval(() => {
-    if (requests.length === 2) controller.abort();
-  }, 30);
+  heldRequest = () => controller.abort();
   try {
-    const aborted = await dashboard({ accountId, pageBudget: 3, deadline: Date.now() + 15e3, signal: controller.signal });
+    const aborted = await dashboard({ accountId, pageBudget: 3, deadline: deadline(), signal: controller.signal });
     assert.deepEqual([aborted.complete, aborted.stopReason, aborted.pages], [false, "deadline", 1]);
     assert.deepEqual(requests.splice(0), [[XHS_LIST, 1], [XHS_LIST, 2]]);
   } finally {
-    clearInterval(trigger);
+    heldRequest = undefined;
   }
 
   for (const [fixture, list, riskCode, expectedRequests, pages = 0] of [
@@ -159,7 +193,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       mode = fixture;
       requests.length = 0;
       const saved = [];
-      await assert.rejects(list({ accountId, pageBudget: 3, deadline: Date.now() + 15e3, onPage: (posts) => saved.push(posts) }), (err) => {
+      await assert.rejects(list({ accountId, pageBudget: 3, deadline: deadline(), onPage: (posts) => saved.push(posts) }), (err) => {
         assert.equal(err.code, riskCode ? "platform_reject" : "auth");
         assert.equal(err.platformCode, riskCode);
         return true;
@@ -177,7 +211,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
     const skipped = [];
     const charges = [];
     await dashboard({
-      accountId, pageBudget: 3, deadline: Date.now() + 15e3,
+      accountId, pageBudget: 3, deadline: deadline(),
       detail: {
         candidates: () => [missing, last, first, second],
         beforeRequest: () => { charges.push(requests.length); return true; },
@@ -201,7 +235,7 @@ test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响
       requests.length = 0;
       let charges = 0;
       await assert.rejects(dashboard({
-        accountId, pageBudget: 1, deadline: Date.now() + 15e3,
+        accountId, pageBudget: 1, deadline: deadline(),
         detail: {
           candidates: () => [first, second],
           beforeRequest: () => { charges++; return true; },

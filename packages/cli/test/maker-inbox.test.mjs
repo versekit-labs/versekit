@@ -36,14 +36,26 @@ function temp() {
   return directory;
 }
 
-async function eventually(probe) {
-  const deadline = performance.now() + 8000;
-  while (performance.now() < deadline) {
-    const result = await probe();
-    if (result) return result;
-    await wait(30);
+async function eventually(t, state, probe) {
+  const started = performance.now();
+  const deadline = started + 8000;
+  let attempts = 0;
+  let lastProbe = started;
+  let maxProbeGap = 0;
+  try {
+    while (performance.now() < deadline) {
+      const now = performance.now();
+      maxProbeGap = Math.max(maxProbeGap, now - lastProbe);
+      lastProbe = now;
+      attempts++;
+      const result = await probe();
+      if (result) return result;
+      await wait(30);
+    }
+    assert.fail(`制作机交付状态未按时更新：${state}`);
+  } finally {
+    t.diagnostic(`poll ${state}: started at ${Math.round(performance.timeOrigin + started)}, ${Math.round(performance.now() - started)}ms, ${attempts} probes, longest gap ${Math.round(maxProbeGap)}ms`);
   }
-  assert.fail("制作机交付状态未按时更新");
 }
 
 function makeManifest(directory, number) {
@@ -62,31 +74,104 @@ const snapshot = (id = deviceId, machine = name, target = group) =>
   ({ device: { id, name: machine }, groups: [{ name: target, accounts: [] }], reportedAt: Date.now(), features: ["direct-inbox"] });
 const publisherCache = (dataDir) => join(dataDir, `inbox-${accountId}-publishers.json`);
 
-function makerCommand(dataDir, home, { offline = false, preload } = {}) {
+function makerCommand(dataDir, home, { offline = false, preloads = [] } = {}) {
   return async (entry, ...args) => {
     const env = { ...process.env, HIFABU_HOME: home,
-      ...(preload && { NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload)].filter(Boolean).join(" ") }) };
+      ...(preloads.length && { NODE_OPTIONS: [process.env.NODE_OPTIONS, ...preloads.map((file) => "--import=" + pathToFileURL(file))].filter(Boolean).join(" ") }) };
     delete env.HIFABU_DEVICE_TOKEN;
     const words = [entry, "--data", dataDir, ...(offline ? ["--offline"] : []), ...args];
     try {
       return JSON.parse((await exec(process.execPath, words, { env, timeout: 15_000 })).stdout);
     } catch (err) {
-      assert.fail(err.stdout || err.stderr || err.message);
+      throw new Error(`maker ${args.join(" ")} failed (code=${err.code}, signal=${err.signal})\nstdout: ${err.stdout ?? ""}\nstderr: ${err.stderr ?? ""}`, { cause: err });
     }
   };
 }
 
 function observeWorker(dataDir, t) {
   const lock = join(dataDir, "uploader.lock");
+  const trace = join(dataDir, "uploader-timing.jsonl");
+  const preload = join(dataDir, "uploader-timing.mjs");
+  writeFileSync(preload, `
+    import fs from "node:fs";
+    import childProcess from "node:child_process";
+    import { subscribe } from "node:diagnostics_channel";
+    import { syncBuiltinESMExports } from "node:module";
+    import { dirname } from "node:path";
+
+    const clock = () => performance.timeOrigin + performance.now();
+    const note = (phase, detail = {}) => {
+      try {
+        fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ at: clock(), pid: process.pid, phase, ...detail }) + "\\n");
+      } catch (error) {
+        process.stderr.write("uploader timing: " + error.message + "\\n");
+      }
+    };
+    const uploader = process.argv[2] === "_uploader";
+    const measure = (phase, run) => {
+      const start = clock();
+      try {
+        const result = run();
+        note(phase, { ms: Math.round(clock() - start) });
+        return result;
+      } catch (error) {
+        note(phase, { ms: Math.round(clock() - start), code: error.code });
+        throw error;
+      }
+    };
+    if (uploader) {
+      note("uploader preload", { sinceProcessStartMs: Math.round(performance.now()) });
+      process.on("exit", (code) => note("uploader exit", { code }));
+      const open = fs.openSync;
+      fs.openSync = (path, flags, ...args) => path === ${JSON.stringify(lock)} && flags === "wx"
+        ? measure("uploader lock", () => open(path, flags, ...args))
+        : open(path, flags, ...args);
+      const pendingRequests = new WeakMap();
+      subscribe("undici:request:create", ({ request }) => {
+        pendingRequests.set(request, clock());
+      });
+      subscribe("undici:request:headers", ({ request, response }) => {
+        note("uploader HTTP", { method: request.method, status: response.statusCode, ms: Math.round(clock() - pendingRequests.get(request)) });
+      });
+      subscribe("undici:request:error", ({ request, error }) => {
+        note("uploader HTTP error", { method: request.method, code: error.code, ms: Math.round(clock() - pendingRequests.get(request)) });
+      });
+    } else {
+      const spawn = childProcess.spawn;
+      childProcess.spawn = (file, args, options) => {
+        if (args?.[1] !== "_uploader") return spawn(file, args, options);
+        note("uploader spawn requested");
+        const child = spawn(file, args, options);
+        child.once("spawn", () => note("uploader spawned", { childPid: child.pid }));
+        return child;
+      };
+    }
+    const queue = ${JSON.stringify(join(dataDir, "queue"))};
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (file, ...args) => typeof file === "string" && dirname(file) === queue
+      ? measure("queue write", () => write(file, ...args))
+      : write(file, ...args);
+    const rename = fs.renameSync;
+    fs.renameSync = (source, target) => typeof target === "string" && dirname(target) === queue
+      ? measure("queue rename", () => rename(source, target))
+      : rename(source, target);
+    syncBuiltinESMExports();
+  `);
   t.after(() => {
+    if (existsSync(trace)) {
+      const events = readFileSync(trace, "utf8").trim().split("\n").map(JSON.parse);
+      events.sort((a, b) => a.at - b.at);
+      t.diagnostic(`uploader timings from ${Math.round(events[0].at)}: ${JSON.stringify(events.map(({ at, ...event }) => ({ msFromFirst: Math.round(at - events[0].at), ...event })))}`);
+    }
     if (!existsSync(lock)) return;
     const pid = Number(readFileSync(lock, "utf8"));
     try { if (pid > 0) process.kill(pid, "SIGTERM"); } catch (err) { if (err.code !== "ESRCH") throw err; }
   });
-  return (id) => {
+  const record = (id) => {
     const file = join(dataDir, "queue", `${id}.json`);
     return existsSync(file) ? read(file) : null;
   };
+  return { preload, record };
 }
 
 test("ACC-direct-04: same computer, disconnected account service, five minute clock skew and cached receipt", async (t) => {
@@ -95,7 +180,7 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
   const stateDir = join(directory, ".local", "state", "versekit");
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const record = observeWorker(dataDir, t);
+  const { preload, record } = observeWorker(dataDir, t);
   save(join(dataDir, "device.json"), { origin: "http://127.0.0.1:1", refreshToken: secret(), email: "maker@example.test",
     role: "maker", accountId, relayEnabled: false, relayUrl: null });
   const oldHome = process.env.HIFABU_HOME;
@@ -122,21 +207,21 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
   });
   await inbox.start();
 
-  const run = makerCommand(dataDir, directory, { offline: true });
+  const run = makerCommand(dataDir, directory, { offline: true, preloads: [preload] });
   for (const [index, entry] of [bundle, source].entries()) {
     const manifest = makeManifest(directory, index + 1);
     const preview = await run(entry, "work", "push", manifest, "--dry-run");
     assert.equal(preview.route, "direct");
     assert.equal(preview.publisherName, name);
     const submitted = await run(entry, "work", "push", manifest);
-    const receipt = await eventually(() => {
+    const receipt = await eventually(t, "local receipt", () => {
       const current = record(submitted.id);
       assert.equal(current?.failure, undefined, JSON.stringify(current?.failure));
       assert.ok(!current?.job?.errorCode, JSON.stringify({ code: current?.job?.errorCode, reason: current?.job?.reason }));
       return current?.receipt;
     });
     assert.equal(receipt.publisherId, deviceId);
-    const delivered = await eventually(async () => {
+    const delivered = await eventually(t, "local confirmation", async () => {
       const view = await run(entry, "delivery", "show", submitted.id);
       return view.state === "awaiting_confirmation" && view;
     });
@@ -308,7 +393,7 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   mkdirSync(stateDir);
   const relay = await localFixture(directory, { maker: bundle });
   t.after(() => relay.close());
-  const record = observeWorker(relay.dataDir, t);
+  const { preload: timingPreload, record } = observeWorker(relay.dataDir, t);
   const online = join(directory, "online");
   const failUpload = join(directory, "fail-upload");
   const clock = join(directory, "clock");
@@ -353,18 +438,18 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
     const now = Date.now;
     Date.now = () => now() + (existsSync(${JSON.stringify(clock)}) ? Number(readFileSync(${JSON.stringify(clock)}, "utf8")) : 0);
   `);
-  const run = makerCommand(relay.dataDir, directory, { preload });
+  const run = makerCommand(relay.dataDir, directory, { preloads: [preload, timingPreload] });
   const submitted = await run(bundle, "work", "push", makeManifest(directory, 1));
   assert.equal(submitted.route, "direct");
   assert.equal(rosterRequests, 1, "the first delivery refreshes a fresh roster that lacks its group");
-  const first = await eventually(() => record(submitted.id)?.job?.errorCode === "inbox_busy" && record(submitted.id).job);
+  const first = await eventually(t, "remote busy", () => record(submitted.id)?.job?.errorCode === "inbox_busy" && record(submitted.id).job);
   const pid = first.uploaderPid;
   assert.equal(first.publisherId, deviceId);
   assert.equal(first.deliveryRoute, "direct");
   assert.ok(first.retryAt - first.updatedAt >= 24_000 && first.retryAt - first.updatedAt <= 36_000);
   rmSync(online);
   writeFileSync(clock, "40000");
-  const disconnected = await eventually(() => record(submitted.id)?.job?.errorCode === "publisher_unavailable" && record(submitted.id).job);
+  const disconnected = await eventually(t, "remote disconnected", () => record(submitted.id)?.job?.errorCode === "publisher_unavailable" && record(submitted.id).job);
   assert.equal(disconnected.uploaderPid, pid);
   assert.match(disconnected.reason, new RegExp(name + "现在连不上"));
   assert.ok(disconnected.retryAt - disconnected.updatedAt >= 48_000 && disconnected.retryAt - disconnected.updatedAt <= 72_000);
@@ -373,23 +458,23 @@ test("ACC-direct-04: an interrupted remote path stays pinned, and the living wor
   rmSync(failUpload);
   writeFileSync(online, "true");
   writeFileSync(clock, "130000");
-  const receipt = await eventually(() => record(submitted.id)?.receipt);
+  const receipt = await eventually(t, "remote receipt", () => record(submitted.id)?.receipt);
   assert.match(receipt.view.message, new RegExp(`已经直接交到${name}`));
   assert.equal(rosterRequests, 1, "the cached publisher list survives retried delivery");
   assert.equal(relay.deliveries.size, 0);
 
-  await eventually(() => !existsSync(relay.lock));
+  await eventually(t, "remote lock released", () => !existsSync(relay.lock));
   rmSync(online);
   const accountResponse = relay.response;
   relay.response = (url, req) => url.pathname.startsWith("/v1/") ? "disconnect" : accountResponse(url, req);
   const queued = await run(bundle, "work", "push", makeManifest(directory, 2));
   assert.match(queued.message, new RegExp(name + "现在连不上，这一期先在这台电脑上排着"));
   assert.doesNotMatch(queued.message, humanDiagnostics);
-  const noRoute = await eventually(() => record(queued.id)?.job?.directQueue && record(queued.id).job);
+  const noRoute = await eventually(t, "remote queued", () => record(queued.id)?.job?.directQueue && record(queued.id).job);
   assert.ok(noRoute.retryAt - noRoute.updatedAt >= 24_000 && noRoute.retryAt - noRoute.updatedAt <= 36_000);
   writeFileSync(online, "true");
   writeFileSync(clock, "180000");
-  assert.equal((await eventually(() => record(queued.id)?.receipt)).publisherId, deviceId);
+  assert.equal((await eventually(t, "queued remote receipt", () => record(queued.id)?.receipt)).publisherId, deviceId);
   assert.equal(relay.deliveries.size, 0);
 
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => directRetryDelay(n, () => 0.5)),

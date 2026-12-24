@@ -1354,9 +1354,10 @@ function effectiveVerdictComments(comments) {
   return (comments ?? []).filter((c) => parseVerdict(c?.body) && !voided.has(String(c.id)));
 }
 
-/** 五道门禁。与 .github/workflows/ci.yml 的 job name 逐字一致。 */
+/** 与 .github/workflows/ci.yml 的必过 job name 逐字一致。 */
 const REQUIRED_GATES = [
   "test / npm test",
+  "test / npm test (Windows)",
   "parity / 命令表 = 路由 = 卡片 = CLI",
   "adapter-contract / 形状 + ready + dry-run 无副作用",
   "no-backdoor / web 与 channel 不得直连数据库",
