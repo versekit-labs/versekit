@@ -127,6 +127,21 @@ test("ACC-bi-12: the deadline interrupts an idle tab before the first scroll, an
   assert.equal(mock.actions.filter(([action]) => action === "open").length, 1);
 });
 
+test("ACC-bi-13: the browser deadline preserves login evidence before grace ends", async () => {
+  const mock = mockBrowser({ [douyinPage]: { title: "扫码登录" } });
+  const sample = createBrowserSample({
+    platform: "douyin", label: "抖音", loginNotice: "扫码登录",
+  }, { open: mock.open, settleMs: 1000 });
+  const { done, responses } = capture(sample, "douyin", { limits: { ...SAMPLE_LIMITS, timeoutMs: 40 } });
+  await assert.rejects(done, (error) => {
+    assert.equal(error.code, "auth");
+    assert.equal(error.sampleDiagnostic.reason, "login_page");
+    return true;
+  });
+  assert.deepEqual(responses, []);
+  assert.deepEqual(mock.actions.at(-1), ["close", "sample-tab"]);
+});
+
 test("ACC-bi-12: stop immediately on HTTP risk, a validation page, Bilibili risk codes, or login expiry", async (t) => {
   for (const [name, platform, spec, code, platformCode] of [
     ["429", "shipinhao", { responses: [json("https://channels.weixin.qq.com/api", "", { status: 429, mimeType: "text/html" })] }, "platform_reject", "shipinhao_risk_control"],

@@ -282,7 +282,7 @@ const emptyShipinhaoList = (errCode) => ({ errCode, data: { list: [], totalCount
 const sampleResponseFixtures = [
   {
     platform: "bilibili",
-    makeSample: (browser) => createBilibiliSample({ open: browser.open, pollMs: 1, settleMs: 1 }),
+    makeSample: (browser, settleMs = 1) => createBilibiliSample({ open: browser.open, pollMs: 1, settleMs }),
     configUrl: "https://api.bilibili.com/x/data/config",
     configBody: { code: 0, data: { theme: "light" } },
     workUrl: "https://member.bilibili.com/x/web/archives",
@@ -298,7 +298,7 @@ const sampleResponseFixtures = [
   },
   {
     platform: "shipinhao",
-    makeSample: (browser) => createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 }),
+    makeSample: (browser, settleMs = 1) => createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs }),
     configUrl: `https://${wxHost}/micro/content/cgi-bin/mmfinderassistant-bin/post/list/config`,
     configBody: { errCode: 0, data: { theme: "light" } },
     workUrl: wxPosts,
@@ -339,6 +339,120 @@ for (const { platform, makeSample, configUrl, configBody, workUrl, workList } of
 }
 
 const wechatFrame = "https://open.weixin.qq.com/connect/qrconnect";
+
+function afterQrPoll(browser, workUrl, result, body) {
+  const requestId = "work-list-request";
+  return {
+    ...browser,
+    async open(options) {
+      const tab = await browser.open(options);
+      let started = false;
+      let timer;
+      return {
+        ...tab,
+        onEvent(listener) {
+          const unlisten = tab.onEvent((event) => {
+            listener(event);
+            if (started || event.method !== "Network.loadingFinished") return;
+            started = true;
+            const emit = (method, params = {}) => listener({ method, params: { requestId, ...params } });
+            emit("Network.requestWillBeSent", { request: { url: workUrl, method: "POST" } });
+            if (result === "failed") emit("Network.loadingFailed");
+            if (result === "valid") {
+              timer = setTimeout(() => {
+                emit("Network.responseReceived", {
+                  type: "XHR", response: { url: workUrl, status: 200, mimeType: "application/json" },
+                });
+                emit("Network.loadingFinished");
+              }, 20);
+            }
+          });
+          return () => {
+            clearTimeout(timer);
+            unlisten();
+          };
+        },
+        async send(method, params) {
+          if (method === "Network.getResponseBody" && params.requestId === requestId && result === "valid") {
+            browser.actions.push(["read", workUrl]);
+            return { body: JSON.stringify(body) };
+          }
+          return tab.send(method, params);
+        },
+      };
+    },
+  };
+}
+
+async function assertQrSampleLoginFailure(handlers, platform) {
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message: loginCopy });
+  assert.deepEqual(list(handlers).samples, []);
+  assert.equal(getAccount(account).state, "expired");
+  const { payload } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
+  const { hostname, pathname } = new URL(SAMPLE_REQUESTS[platform].page);
+  assert.equal(payload.error_code, "samples_login_required");
+  assert.equal(payload.message, loginCopy);
+  assert.equal(payload.diagnostic.reason, "login_request");
+  assert.deepEqual(payload.diagnostic.location, { domain: hostname, path: pathname });
+}
+
+for (const pending of [true, false]) {
+  test(`ACC-bi-13: Douyin round 3 inline QR and completed poll ${pending ? "with a hung work request" : "without a work request"}`, async () => {
+    open().prepare("UPDATE account SET platform = 'douyin', state = 'ok' WHERE id = ?").run(account);
+    const browser = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: {
+      inline: ["请使用抖音 APP 扫码登录"],
+      responses: [json(`${dyUrl}/passport/web/check_qrconnect/`)],
+    } });
+    const workUrl = `${dyUrl}/janus/douyin/creator/pc/work_list`;
+    const driver = pending ? afterQrPoll(browser, workUrl, "pending") : browser;
+    const { sample } = createDouyin({ driver: { openAccount: driver.open } });
+    let endedBeforeDeadline;
+    const handlers = handlersFor(async (options) => {
+      try {
+        await sample(options);
+      } finally {
+        endedBeforeDeadline = !options.signal.aborted;
+      }
+    }, { samplePlatform: "douyin", timeoutMs: 3200 });
+    await assertQrSampleLoginFailure(handlers, "douyin");
+    assert.equal(endedBeforeDeadline, true);
+    assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
+  });
+}
+
+for (const [name, result] of [
+  ["valid data takes precedence over login evidence", "valid"],
+  ["login evidence takes precedence over timeout", "pending"],
+  ["no evidence is a timeout", "none"],
+]) {
+  test(`ACC-bi-13: at the total deadline ${name}`, async () => {
+    open().prepare("UPDATE account SET platform = 'douyin', state = 'ok' WHERE id = ?").run(account);
+    const url = result === "none" ? `${dyUrl}/api/config` : `${dyUrl}/passport/web/check_qrconnect/`;
+    const browser = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: { responses: [json(url)] } });
+    const body = { status_code: 0, aweme_list: [] };
+    const driver = afterQrPoll(browser, `${dyUrl}/janus/douyin/creator/pc/work_list`, result, body);
+    const { sample } = createDouyin({ driver: { openAccount: driver.open } });
+    const handlers = handlersFor(sample, { samplePlatform: "douyin", timeoutMs: 1000 });
+    if (result === "valid") {
+      const { sample: captured } = await capture(handlers);
+      assert.equal(captured.responseCount, 1);
+      assert.deepEqual(captured.responses[0].response, body);
+      assert.deepEqual(list(handlers).samples, [captured]);
+      assert.equal(getAccount(account).state, "ok");
+      assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
+    } else if (result === "pending") {
+      await assertQrSampleLoginFailure(handlers, "douyin");
+    } else {
+      await assert.rejects(capture(handlers), { code: "samples_timeout", message: failureCopy });
+      assert.deepEqual(list(handlers).samples, []);
+      assert.equal(getAccount(account).state, "ok");
+      const { payload } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
+      assert.equal(payload.diagnostic.reason, "timeout");
+    }
+    assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
+  });
+}
+
 for (const fixture of [
   {
     platform: "bilibili",
@@ -363,6 +477,42 @@ for (const fixture of [
   const { makeSample, workUrl, workList } = sampleResponseFixtures.find((entry) => entry.platform === platform);
   const loginPath = new URL(loginPage).pathname;
   const platformPage = new URL(SAMPLE_REQUESTS[platform].page);
+  for (const [result, name] of [
+    ["pending", "login evidence with a hung work request"],
+    ["failed", "login evidence with a failed work request"],
+    ["valid", "login evidence with valid work data during grace"],
+  ]) {
+    test(`ACC-bi-13: ${platform} handles ${name}`, async () => {
+      open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      const browser = mockBrowser({ [platformPage.href]: { responses: qrResponses } });
+      const body = workList(0);
+      const driver = afterQrPoll(browser, workUrl, result, body);
+      const sample = makeSample(driver, 100);
+      let endedBeforeDeadline;
+      const handlers = handlersFor(async (options) => {
+        try {
+          await sample(options);
+        } finally {
+          endedBeforeDeadline = !options.signal.aborted;
+        }
+      }, { samplePlatform: platform, timeoutMs: 3200 });
+      const reads = () => browser.actions.filter(([action]) => action === "read");
+      if (result === "valid") {
+        const { sample: captured } = await capture(handlers);
+        assert.equal(captured.responseCount, 1);
+        assert.deepEqual(captured.responses[0].response, body);
+        assert.deepEqual(list(handlers).samples, [captured]);
+        assert.equal(getAccount(account).state, "ok");
+        assert.deepEqual(reads(), [["read", workUrl]]);
+        assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
+      } else {
+        await assertQrSampleLoginFailure(handlers, platform);
+        assert.equal(endedBeforeDeadline, true);
+        assert.deepEqual(reads(), []);
+      }
+      assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
+    });
+  }
   for (const { name, page, code, reason, location, state } of [
     {
       name: "foreign login redirect",

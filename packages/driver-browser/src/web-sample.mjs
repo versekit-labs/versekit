@@ -137,7 +137,7 @@ function observeJson(tab, hosts, { onRisk, noteLogin, isLoginRequest, isDataEndp
       }
       case "Network.loadingFinished": {
         const entry = requests.get(requestId);
-        if (entry?.bytes !== undefined) ready.push({ requestId, ...entry });
+        if (entry?.bytes !== undefined) ready.push({ requestId, ...entry, finishedAt: Date.now() });
         requests.delete(requestId);
         break;
       }
@@ -194,8 +194,12 @@ export function createBrowserSample({
       pageError ??= new AdapterError("auth", loginDetail);
       close();
     };
-    // QR widgets can preload on a signed-in page. Let work-list responses settle first.
-    const noteLogin = (reason) => { loginHint ??= { reason, at: Date.now() }; };
+    // QR widgets can preload on a signed-in page. Give data responses one grace period.
+    const noteLogin = (reason) => {
+      if (loginHint || pageError) return;
+      diagnostic.reason = reason;
+      loginHint = { reason, until: Date.now() + settleMs };
+    };
     const knownHosts = [...hosts, ...loginHosts];
     const matchesLoginRequest = (url) => allowed(url, knownHosts) &&
       (isLoginRequest?.(url) || loginRoutes.some(({ host, path }) =>
@@ -227,7 +231,7 @@ export function createBrowserSample({
       const { state, url } = result;
       if (url !== "about:blank") diagnostic.url = url;
       if (state === "risk") onRisk();
-      if (state === "auth") onAuth("login_page");
+      if (state === "auth") noteLogin("login_page");
       if (state === "login_hint") {
         noteLogin("login_page");
         return "ready";
@@ -254,8 +258,9 @@ export function createBrowserSample({
       while (!stop.aborted && !pageError) {
         const state = await checkPage();
 
-        while (state === "ready" && observer.ready.length && !stop.aborted && !pageError) {
+        while ((state === "ready" || state === "auth") && observer.ready.length && !stop.aborted && !pageError) {
           const entry = observer.ready.shift();
+          if (!responses && loginHint && entry.finishedAt > loginHint.until) continue;
           diagnostic.stage = "read_response";
           if (entry.bytes > limits.bytes - bytes) {
             bodyFailure ??= "response_too_large";
@@ -300,14 +305,15 @@ export function createBrowserSample({
         if (pageError || stop.aborted) break;
         diagnostic.stage = "wait_for_api";
         const now = Date.now();
-        if (state === "ready" && loginHint && !responses) {
-          if (!observer.pending && now >= Math.max(nextScroll, loginHint.at + settleMs)) {
+        if (loginHint && !responses) {
+          if (now >= loginHint.until) {
             onAuth(loginHint.reason);
             break;
           }
-          await delay(pollMs, undefined, { signal: stop });
+          await delay(Math.min(pollMs, loginHint.until - now), undefined, { signal: stop });
           continue;
         }
+        if (state === "auth") return;
         if (findingDetail && state === "ready" && now >= nextScroll) {
           const detail = URL.parse(await tab.eval(findDetail));
           if (pageError || stop.aborted) break;
@@ -345,6 +351,11 @@ export function createBrowserSample({
       observer?.unlisten();
       close();
       await closing;
+    }
+    if (stop.aborted && loginHint && !responses) {
+      const failure = new AdapterError("auth", loginDetail);
+      failure.sampleDiagnostic = diagnostic;
+      throw failure;
     }
   };
 }

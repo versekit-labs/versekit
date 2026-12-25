@@ -74,8 +74,9 @@ const deadline = () => error("samples_timeout", noAction);
 const needsLogin = () => error("samples_login_required", "先去登录，再取样本。不影响发布。");
 
 const sampleStages = new Set(["open_browser", "open_page", "wait_for_api", "read_response"]);
+const sampleLoginReasons = new Set(["login_page", "login_request", "login_http"]);
 const sampleReasons = new Set([
-  "navigation_failed", "unexpected_site", "login_page", "login_request", "login_http",
+  "navigation_failed", "unexpected_site", ...sampleLoginReasons,
   "risk_control", "body_unavailable", "invalid_json", "response_too_large",
 ]);
 const responseTypes = new Set([
@@ -116,6 +117,11 @@ function withDiagnostic(err, raw, fallbackReason) {
   return err;
 }
 
+function expireSampleAccount(account, now) {
+  recordAccountHealth(account.id, { state: "expired", last_checked_at: now() });
+  return needsLogin();
+}
+
 function captureError(err, account, now) {
   // Adapter error descriptions may quote the platform page. Persist only a fixed explanation
   // and pass the existing risk policy its classification and timing fields.
@@ -127,10 +133,7 @@ function captureError(err, account, now) {
     pause: err?.pause && { code: platformCode, until: err.pause.until, banned: err.pause.banned },
   }, "samples.capture", now());
   if (paused) return error("samples_risk_control", message);
-  if (err?.code === "auth") {
-    recordAccountHealth(account.id, { state: "expired", last_checked_at: now() });
-    return needsLogin();
-  }
+  if (err?.code === "auth") return expireSampleAccount(account, now);
   if (err?.code === "browser_window_open" || err?.code === "login_window_open") {
     return error("samples_browser_busy", "先关掉那个窗口，再取样本。不影响发布。");
   }
@@ -206,17 +209,14 @@ async function captureResponses(adapter, account, request, payload, now, timeout
       deadlineReached,
     ]);
   } catch (err) {
-    if (err !== limitReached) {
-      if (!(err instanceof SampleError && err.code === "samples_timeout")) {
-        const failure = captureError(err, account, now);
-        const reason = {
-          samples_browser_busy: "browser_in_use",
-          samples_login_required: "login_required",
-          samples_risk_control: "risk_control",
-        }[failure.code] ?? "adapter_failed";
-        throw withDiagnostic(failure, err?.sampleDiagnostic ?? diagnostic, reason);
-      }
-      if (!payload.responses.length) throw withDiagnostic(err, diagnostic, "timeout");
+    if (err !== limitReached && !(err instanceof SampleError && err.code === "samples_timeout")) {
+      const failure = captureError(err, account, now);
+      const reason = {
+        samples_browser_busy: "browser_in_use",
+        samples_login_required: "login_required",
+        samples_risk_control: "risk_control",
+      }[failure.code] ?? "adapter_failed";
+      throw withDiagnostic(failure, err?.sampleDiagnostic ?? diagnostic, reason);
     }
   } finally {
     clearTimeout(timer);
@@ -224,10 +224,16 @@ async function captureResponses(adapter, account, request, payload, now, timeout
   }
 
   if (!payload.responses.length) {
+    if (signal.reason?.code === "samples_timeout") {
+      // The deadline can win the race before the adapter finishes closing its tab.
+      if (sampleLoginReasons.has(diagnostic?.reason)) {
+        throw withDiagnostic(expireSampleAccount(account, now), diagnostic, "login_required");
+      }
+      throw withDiagnostic(signal.reason, diagnostic, "timeout");
+    }
     if (signal.reason === limitReached || diagnostic?.reason === "response_too_large") {
       throw withDiagnostic(error("samples_too_large", noAction), diagnostic, "response_too_large");
     }
-    if (signal.reason?.code === "samples_timeout") throw withDiagnostic(signal.reason, diagnostic, "timeout");
     const reason = diagnostic?.responses?.length ? "no_data_responses" : "no_responses";
     throw withDiagnostic(error("samples_empty", noAction), diagnostic, reason);
   }
