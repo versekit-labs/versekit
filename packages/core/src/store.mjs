@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, PUBLISH_TRANSITIONS } from "./index.mjs";
+import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
@@ -2898,7 +2898,7 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.state AS account_state,
+      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.credential_ref, a.state AS account_state,
               CASE WHEN a.removed_at IS NOT NULL AND p.state = 'canceled' THEN (
                 SELECT CASE WHEN json_extract(e.payload_json, '$.reason') = '${ACCOUNT_REMOVED_REASON}'
                             THEN json_extract(e.payload_json, '$.from') END
@@ -3049,9 +3049,10 @@ function admit(row, { now, immediate, schedule }) {
   const overridesJson = overridesForState(row.overrides_json, row.state);
   if (overridesJson !== row.overrides_json) patch.overrides_json = overridesJson;
   if (row.skipped_individually) patch.skipped_individually = 0;
-  if ([MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM].includes(row.error_code)) {
+  if ([MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, TIKTOK_APP_RECONFIRM].includes(row.error_code)) {
     Object.assign(patch, { error_code: null, error_message: null });
   }
+  if (row.platform === TIKTOK_API) recordTikTokSubmission(row.id, false);
   if (row.platform === "shipinhao" && row.mode === "draft") patch.mode = "auto";
   transitionPublish(row.id, "queued", { reason, patch });
   const runAfter = at > now ? at : null;
@@ -3084,6 +3085,100 @@ function inTransaction(fn, { immediate = false } = {}) {
 
 function cancelQueuedPublishRuns(conn, publishId) {
   conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
+}
+
+const TIKTOK_APP_REVISION = "tiktok.app_credentials_revision";
+export const tiktokAppRevision = () => readMeta(TIKTOK_APP_REVISION);
+const tiktokSubmissionKey = (publishId) => `tiktok.submission.${publishId}`;
+export const hasTikTokSubmission = (publishId) => readMeta(tiktokSubmissionKey(publishId)) === true;
+
+export function recordTikTokSubmission(publishId, submitted) {
+  if (submitted) putMeta(tiktokSubmissionKey(publishId), true);
+  else open().prepare("DELETE FROM meta WHERE key = ?").run(tiktokSubmissionKey(publishId));
+}
+
+function tiktokRotationRows(conn) {
+  return conn.prepare(
+    `SELECT p.id, p.state, p.external_id, p.error_code, p.overrides_json, m.value = 'true' AS submitted,
+            EXISTS (SELECT 1 FROM run r WHERE r.target_type = 'publish' AND r.target_id = p.id
+                    AND r.kind = 'publish' AND (r.attempts > 0 OR r.last_error IS NOT NULL)) AS attempted,
+            EXISTS (SELECT 1 FROM event e WHERE e.publish_id = p.id AND e.type = 'publish.state_changed'
+                    AND json_extract(e.payload_json, '$.to') IN ('auto_running', 'draft_running')) AS started
+       FROM publish p JOIN account a ON a.id = p.account_id
+       LEFT JOIN meta m ON m.key = 'tiktok.submission.' || p.id
+      WHERE a.platform = 'tiktok-api' AND (p.state IN ('queued', 'auto_running', 'draft_running')
+        OR (p.state = 'failed' AND p.error_code IN ('timeout', 'unknown', 'network_unreachable')))`,
+  ).all().filter((row) => row.state !== "failed" || row.started);
+}
+
+function tiktokRotationImpact(conn, rows) {
+  return {
+    accounts: conn.prepare("SELECT count(*) AS n FROM account WHERE platform = 'tiktok-api' AND removed_at IS NULL AND credential_ref IS NOT NULL").get().n,
+    publishes: rows.length,
+    uncertain: rows.filter(tiktokUncertain).length,
+  };
+}
+
+function tiktokUncertain(row) {
+  return row.state !== "queued" || row.external_id != null || row.submitted ||
+    row.error_code === "result_unconfirmed" || (row.attempted && row.started);
+}
+
+export function tiktokCredentialImpact() {
+  const conn = open();
+  return tiktokRotationImpact(conn, tiktokRotationRows(conn));
+}
+
+/** The revision activates the staged file only when the queue and accounts have committed. */
+export function rotateTikTokCredentials({ stage, isBusy, expectedImpact }) {
+  const conn = open();
+  return inTransaction(() => {
+    const busy = conn.prepare(
+      `SELECT 1 FROM run r
+       LEFT JOIN publish p ON r.target_type = 'publish' AND p.id = r.target_id
+       JOIN account a ON a.id = COALESCE(p.account_id, CASE WHEN r.target_type = 'account' THEN r.target_id END, r.lane)
+       WHERE r.state = 'running' AND a.platform = 'tiktok-api' AND r.kind IN ('publish', 'check')
+       LIMIT 1`,
+    ).get();
+    const rows = tiktokRotationRows(conn);
+    if (busy || isBusy() || rows.some((row) => ["auto_running", "draft_running"].includes(row.state) && !row.attempted)) {
+      throw coded("tiktok_credentials_busy", "TikTok 有正在运行的发布、授权或续期。请等它完成后再更换应用凭证。");
+    }
+    const impact = tiktokRotationImpact(conn, rows);
+    if (expectedImpact != null && expectedImpact !== JSON.stringify(impact)) {
+      throw coded("tiktok_credentials_impact_changed", "受影响的账号或稿件数量变了。请核对新数量后再保存。");
+    }
+    const revision = newId("app");
+    stage(revision);
+    for (const row of rows) {
+      cancelQueuedPublishRuns(conn, row.id);
+      if (tiktokUncertain(row)) {
+        transitionPublish(row.id, "notify_pending", {
+          reason: "result_unconfirmed",
+          patch: { approved_now: 0, error_code: "result_unconfirmed", error_message: "TikTok 可能已收到这条稿。请先到 TikTok 核对作品和草稿箱；系统不会自动重发。" },
+        });
+        continue;
+      }
+      const overrides = asObj(overridesForState(row.overrides_json, "pending_confirm"));
+      if (overrides.tiktok) delete overrides.tiktok.privacy_level;
+      transitionPublish(row.id, "pending_confirm", {
+        reason: TIKTOK_APP_RECONFIRM,
+        patch: {
+          approved_now: 0,
+          error_code: TIKTOK_APP_RECONFIRM,
+          error_message: "TikTok 应用凭证已更换。请先重新授权，再检查发布设置并确认。",
+          overrides_json: JSON.stringify(overrides),
+        },
+      });
+    }
+    conn.prepare(
+      `UPDATE account SET credential_ref = NULL, expires_at = NULL,
+          state = CASE WHEN state = 'banned' OR removed_at IS NOT NULL THEN state ELSE 'expired' END
+        WHERE platform = 'tiktok-api' AND credential_ref IS NOT NULL`,
+    ).run();
+    putMeta(TIKTOK_APP_REVISION, revision);
+    return { revision, impact };
+  }, { immediate: true });
 }
 
 /** 旧视频号稿的授权只覆盖草稿，不能用作公开发布授权。 */
@@ -3367,6 +3462,13 @@ function admitOneIn(publishId, now, { immediate, nextAvailable, acceptQueued }, 
         scheduledAt: row.scheduled_at, runAfter: null, runId: null, already: true,
         ...(row.account_state === "expired" ? { waitingForLogin: true } : {}),
       };
+    }
+    if (row.error_code === TIKTOK_APP_RECONFIRM) {
+      if (!row.credential_ref || !["ok", "expiring"].includes(row.account_state)) {
+        throw coded("tiktok_reauthorization_required", "TikTok 应用凭证已更换，请先到系统页重新授权，再确认这条稿。");
+      }
+      const missing = missingPlatformSettings(row);
+      if (missing) throw coded("tiktok_settings_required", missing);
     }
     const blockers = confirmationBlockers(publishBlockers([row.id], preflightDraft)[row.id]);
     if (blockers.length) {

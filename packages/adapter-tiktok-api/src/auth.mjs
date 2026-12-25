@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, authBase, credentialRefFor, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
+import { SCOPES, authBase, credentialRefFor, readTokensAsync, requireClientCredentials, withClientCredentials, writeTokensAsync } from "./settings.mjs";
+import { tiktokAppRevision } from "../../core/src/store.mjs";
 
 export const CALLBACK_PATH = "/callback/tiktok/";
 const REFRESH_MARGIN_MS = 5 * 60e3;
@@ -80,6 +81,7 @@ export async function listenForCallback({ state, timeoutMs }) {
  * 不写数据库：返回值交给 core 的 store 落到账号行。
  */
 export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal } = {}) {
+  const revision = tiktokAppRevision();
   const { clientKey, clientSecret } = requireClientCredentials();
   const verifier = newCodeVerifier();
   const state = newState();
@@ -101,9 +103,10 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
       { signal },
     );
     const profile = await fetchProfile(token.access_token, { signal });
-    const ref = credentialRefFor(accountId);
+    if (revision !== tiktokAppRevision()) throw new AdapterError("auth", "TikTok 应用凭证已更换，请重新授权");
+    const ref = credentialRefFor(accountId, revision);
     const now = Date.now();
-    await writeTokensAsync(ref, tokenRecord(token, now, { profile, previous: null }));
+    await writeTokensAsync(ref, { ...tokenRecord(token, now, { profile, previous: null }), app_revision: revision });
     return {
       accountId,
       credentialRef: ref,
@@ -150,10 +153,15 @@ const refreshing = new Map();
  * 返回一个可用的 access_token：离过期不到 5 分钟就用 refresh_token 续期并写回（refresh_token 可能轮换）。
  * 没授权过、refresh_token 过期、续期被拒 → AdapterError("auth")，core 据此转「需要重新登录」。
  */
-export async function ensureAccessToken(credentialRef, { now = Date.now(), signal } = {}) {
+export const ensureAccessToken = (credentialRef, options) =>
+  withClientCredentials(() => accessToken(credentialRef, options));
+
+async function accessToken(credentialRef, { now = Date.now(), signal } = {}) {
   const relogin = (why) => new AdapterError("auth", `TikTok 需要重新登录（${why}）：到系统页重新连接`);
   const rec = credentialRef ? await readTokensAsync(credentialRef) : null;
   if (!rec?.access_token) throw relogin("这个账号还没有授权");
+  const revision = tiktokAppRevision();
+  if ((rec.app_revision ?? null) !== revision) throw relogin("应用凭证已更换");
   if (rec.expires_at - now > REFRESH_MARGIN_MS) return { token: rec.access_token, record: rec };
   if (!rec.refresh_token || (rec.refresh_expires_at && rec.refresh_expires_at <= now)) throw relogin("续期令牌已过期");
 
@@ -171,7 +179,8 @@ export async function ensureAccessToken(credentialRef, { now = Date.now(), signa
         if (err instanceof AdapterError && ["platform_reject", "auth"].includes(err.code)) throw relogin("续期失败：" + err.message);
         throw err;
       }
-      const next = tokenRecord(token, Date.now(), { profile: null, previous: rec });
+      if (revision !== tiktokAppRevision()) throw relogin("应用凭证已更换");
+      const next = { ...tokenRecord(token, Date.now(), { profile: null, previous: rec }), app_revision: revision };
       await writeTokensAsync(credentialRef, next);
       return next;
     })().finally(() => refreshing.delete(credentialRef));

@@ -388,6 +388,7 @@ export const MISSED_WHILE_LOGGED_OUT = "missed_while_logged_out";
 export const WAITING_FOR_QUOTA_RESET = "waiting_for_quota_reset";
 export const SHIPINHAO_PUBLIC_RECONFIRM = "shipinhao_public_reconfirm";
 export const RESTORED_BY_OPERATOR = "restored_by_operator";
+export const TIKTOK_APP_RECONFIRM = "tiktok_app_credentials_changed";
 
 export const PUBLISH_TRANSITIONS = {
   queued: ["auto_running", "draft_running", "notify_pending", "failed", "canceled", "blocked", "pending_confirm"],
@@ -417,7 +418,9 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   if (row.state === "queued") {
     const oldShipinhaoDraft = reason === SHIPINHAO_PUBLIC_RECONFIRM && row.mode === "draft" &&
       conn.prepare("SELECT platform FROM account WHERE id = ?").get(row.account_id)?.platform === "shipinhao";
-    if (reason !== MISSED_WHILE_LOGGED_OUT && !oldShipinhaoDraft) {
+    const rotatedTikTok = reason === TIKTOK_APP_RECONFIRM &&
+      conn.prepare("SELECT platform FROM account WHERE id = ?").get(row.account_id)?.platform === "tiktok-api";
+    if (reason !== MISSED_WHILE_LOGGED_OUT && !oldShipinhaoDraft && !rotatedTikTok) {
       allowed = transitions.filter((state) => state !== "pending_confirm");
     }
   }
@@ -452,7 +455,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
         message: fields.error_message,
         ...(screenshot ? { evidence: { screenshot } } : {}),
       } : {}),
-      ...(reason === SHIPINHAO_PUBLIC_RECONFIRM && to === "pending_confirm" ? { error_code: reason, message: fields.error_message } : {}),
+      ...([SHIPINHAO_PUBLIC_RECONFIRM, TIKTOK_APP_RECONFIRM].includes(reason) && to === "pending_confirm" ? { error_code: reason, message: fields.error_message } : {}),
       ...(row.state === "canceled" && row.error_code === "result_unconfirmed" ? { restoredAfterUnconfirmed: true } : {}),
     },
     dedupeKey: `${publishId}:${row.state}->${to}:${row.updated_at}`,

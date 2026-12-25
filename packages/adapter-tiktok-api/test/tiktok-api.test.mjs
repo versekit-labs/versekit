@@ -24,6 +24,7 @@ const { mp4DurationSeconds } = await import("../src/mp4.mjs");
 const { startMock } = await import("./mock-tiktok.mjs");
 const adapterModule = await import("../src/index.mjs");
 const { credentialPath } = await import("../src/settings.mjs");
+const { updateConfig } = await import("../../core/src/config.mjs");
 
 core.migrate();
 const db = () => core.open();
@@ -106,6 +107,20 @@ async function drain() {
 }
 const row = (id) => db().prepare("SELECT * FROM publish WHERE id = ?").get(id);
 const events = (publishId, type) => db().prepare("SELECT * FROM event WHERE publish_id = ? AND type = ?").all(publishId, type).map((e) => ({ ...e, payload: JSON.parse(e.payload_json) }));
+
+function holdResponse(path) {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  mock.state.beforeResponse = async (incoming) => {
+    if (!incoming.startsWith(path)) return;
+    entered.resolve();
+    await resume.promise;
+  };
+  return { entered: entered.promise, release() {
+    delete mock.state.beforeResponse;
+    resume.resolve();
+  } };
+}
 
 // ------------------------------------------------------------------ ACC-tiktok-api-01：PKCE / 回调 / state
 
@@ -697,4 +712,213 @@ test("ACC-acct-iso-05/06：官方接口换号清授权令牌：这个账号的�
   await assert.rejects(checkAccount(adapters, a.accountId), (err) => err.code === "auth", "清掉令牌后 check 判需要重新登录");
   assert.equal(db().prepare("SELECT state FROM account WHERE id=?").get(a.accountId).state, "expired", "状态变没连上");
   assert.equal((await checkAccount(adapters, b.accountId)).state, "ok", "别的账号照常");
+});
+
+test("ACC-tiktok-api-11：拒绝忙中更换，断开旧授权并撤销旧确认，重启后用新授权只发一次", { timeout: 20_000 }, async () => {
+  const oldHome = process.env.HIFABU_HOME;
+  const rotationHome = mkdtempSync(join(tmpdir(), "vk-tta-rotate-"));
+  const oldPair = { clientKey: mock.state.clientKey, clientSecret: mock.state.clientSecret };
+  const nextPair = { clientKey: "mock_replacement_key", clientSecret: "mock_replacement_secret" };
+  const save = (pair = nextPair, extra = {}) => coreHandlers["account.credentials"]({ platform: "tiktok-api", ...pair, ...extra });
+  const currentApp = () => coreHandlers["platform.list"]().platforms.find(({ platform }) => platform === "tiktok-api");
+  const runsFor = (id) => db().prepare("SELECT * FROM run WHERE target_id = ? ORDER BY created_at, rowid").all(id);
+  const configFile = () => readFileSync(core.paths().configFile, "utf8");
+  core.close();
+  process.env.HIFABU_HOME = rotationHome;
+  try {
+    core.migrate();
+    updateConfig({ tiktok: { client_key: oldPair.clientKey, client_secret: oldPair.clientSecret } });
+    delete process.env.TIKTOK_CLIENT_SECRET;
+    assert.equal(currentApp().credentials.source, "env", "只覆盖一个字段也算环境变量供给");
+    assert.throws(save, { code: "tiktok_credentials_from_env" });
+    delete process.env.TIKTOK_CLIENT_KEY;
+    reset();
+    const main = await connectedAccount();
+    const limited = await connectedAccount();
+    db().prepare("UPDATE account SET state = 'banned', is_manual = 1, paused_until = ?, pause_reason = 'mock ban' WHERE id = ?")
+      .run(Number.MAX_SAFE_INTEGER, limited.accountId);
+    const otherGroup = store.addGroup({ name: "其他平台" });
+    const browser = store.addAccount({ platform: "tiktok", handle: "@web_rotation", groupId: otherGroup.id, credentialRef: "old-web.json" });
+    const youtube = store.addAccount({ platform: "youtube", handle: "@youtube_rotation", groupId: main.groupId, credentialRef: "old-youtube.json" });
+    const isolated = [browser.id, youtube.id].map((id) => store.getAccount(id));
+    const oldRef = store.getAccount(main.accountId).credential_ref;
+
+    const assertBusy = (id) => {
+      const config = configFile();
+      const account = store.getAccount(main.accountId);
+      const publish = id ? row(id) : null;
+      const runs = id ? runsFor(id) : null;
+      const same = save(oldPair);
+      assert.equal(same.changed, false);
+      assert.throws(save, { code: "tiktok_credentials_busy" });
+      assert.equal(configFile(), config);
+      assert.deepEqual(store.getAccount(main.accountId), account);
+      if (id) {
+        assert.deepEqual(row(id), publish);
+        assert.deepEqual(runsFor(id), runs);
+      }
+    };
+
+    const queued = plan(main, { edit: { privacy: "SELF_ONLY" }, approve: false });
+    store.publishNow({ publishId: queued });
+    {
+      const claimed = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const publishHandlers = buildHandlers(adapters, { log: () => {} });
+      const runner = createRunner({ handlers: { ...publishHandlers, async publish(run) {
+        claimed.resolve();
+        await resume.promise;
+        return publishHandlers.publish(run);
+      } } });
+      const tick = runner.tick();
+      await claimed.promise;
+      try {
+        assert.equal(row(queued).state, "queued");
+        assert.equal(runsFor(queued)[0].state, "running");
+        assertBusy(queued);
+      } finally {
+        resume.resolve();
+        await tick;
+      }
+      assert.equal(row(queued).state, "published");
+    }
+
+    const draftSent = plan(main, { edit: { draft: true, at: Date.now() + 3600e3 }, approve: false });
+    reset({ statusSequence: ["SEND_TO_USER_INBOX"] });
+    await adapterModule.default.publish({ publishId: draftSent, asset: store.getPublish(draftSent).asset_path }).then((result) => {
+      // The normal runner assertions below exercise draft state transitions; keep this fixture terminal.
+      assert.equal(result.state, "draft_pending");
+      db().prepare("UPDATE publish SET state='draft_pending', external_id=? WHERE id=?").run(result.id, draftSent);
+    });
+
+    for (const path of ["/upload/", "/v2/post/publish/status/fetch/"]) {
+      reset();
+      const id = plan(main, { edit: { privacy: "SELF_ONLY" }, approve: false });
+      // Use the isolated mock clock slots so earlier sandbox posts do not hold these runs.
+      db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(Date.now() - 60_000, id);
+      core.transitionPublish(id, "queued", { reason: "approved_now_by_operator" });
+      core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: main.accountId });
+      const hold = holdResponse(path);
+      const tick = drain();
+      await hold.entered;
+      try {
+        assertBusy(id);
+      } finally {
+        hold.release();
+        await tick;
+      }
+      assert.equal(row(id).state, "published");
+    }
+
+    reset();
+    const file = credentialPath(oldRef);
+    const token = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...token, expires_at: Date.now() - 1 }));
+    // The mock exposes its most recently issued refresh token. Point it at the main account.
+    mock.state.refreshToken = token.refresh_token;
+    const hold = holdResponse("/v2/oauth/token/");
+    const check = checkAccount(adapters, main.accountId);
+    await hold.entered;
+    try {
+      assertBusy();
+    } finally {
+      hold.release();
+      await check;
+    }
+    const authGroup = store.addGroup({ name: "回调测试" });
+    const authAccount = store.addAccount({ platform: "tiktok-api", handle: "@late_callback", groupId: authGroup.id });
+    const oauth = await coreHandlers["account.connect"]({ accountId: authAccount.id });
+    assertBusy();
+    await mock.approve(oauth.url, { error: "access_denied" });
+    await assert.rejects(coreHandlers["account.connect"]({ accountId: authAccount.id, timeoutMs: 1000 }), /取消了授权/);
+
+    const future = Date.now() + 24 * 3600e3;
+    const draft = plan(main, { edit: { draft: true, at: future }, approve: true });
+    const direct = plan(main, { edit: { privacy: "SELF_ONLY", at: future + 3600e3 }, approve: true });
+    const unknown = plan(main, { edit: { privacy: "SELF_ONLY" }, approve: false });
+    core.transitionPublish(unknown, "queued", { reason: "approved_now_by_operator" });
+    store.recordTikTokSubmission(unknown, true);
+    core.enqueue({ kind: "publish", targetType: "publish", targetId: unknown, lane: main.accountId });
+    const impact = currentApp().credentialImpact;
+    assert.deepEqual(impact, { accounts: 2, publishes: 3, uncertain: 1 });
+    assert.throws(() => save(nextPair, { expectedImpact: "{}" }), { code: "tiktok_credentials_impact_changed" });
+
+    const { clientCredentials, planClientCredentials } = await import("../src/settings.mjs");
+    planClientCredentials(nextPair).stage("uncommitted");
+    core.close();
+    assert.deepEqual(clientCredentials(), oldPair, "写了待生效文件、事务没提交，重启还读旧应用");
+    assert.equal(store.getAccount(main.accountId).credential_ref, oldRef);
+
+    // Let the SQLite transaction commit, then reopen before config cleanup/handoff.
+    const adapter = adapters[0].adapter;
+    const stoppedBeforeCleanup = createCoreHandlers({ adapters: [{ ...adapters[0], adapter: {
+      ...adapter,
+      credentials: {
+        ...adapter.credentials,
+        plan: (pair) => ({ ...planClientCredentials(pair), finish() { throw new Error("mock interruption"); } }),
+      },
+    } }], log: () => {} });
+    const committed = stoppedBeforeCleanup["account.credentials"]({
+      platform: "tiktok-api", ...nextPair, expectedImpact: JSON.stringify(impact),
+    });
+    assert.deepEqual(committed.impact, impact);
+    core.close();
+    assert.deepEqual(clientCredentials(), nextPair, "事务已提交、配置还在过渡态，重启读取新应用");
+    assert.equal(store.getAccount(main.accountId).credential_ref, null);
+    assert.equal(store.getAccount(main.accountId).state, "expired");
+    assert.equal(store.getAccount(limited.accountId).state, "banned");
+    assert.equal(store.getAccount(limited.accountId).paused_until, Number.MAX_SAFE_INTEGER);
+    assert.deepEqual([browser.id, youtube.id].map((id) => store.getAccount(id)), isolated);
+    assert.equal(row(queued).state, "published");
+    assert.equal(row(draftSent).state, "draft_pending");
+    assert.equal(row(unknown).state, "notify_pending");
+    assert.equal(row(unknown).error_code, "result_unconfirmed");
+    assert.match(row(unknown).error_message, /核对/);
+    for (const [id, at] of [[draft, future], [direct, future + 3600e3]]) {
+      assert.equal(row(id).state, "pending_confirm");
+      assert.equal(row(id).scheduled_at, at);
+      assert.equal(row(id).approved_now, 0);
+      assert.equal(runsFor(id)[0].state, "canceled");
+      assert.throws(() => coreHandlers["publish.now"]({ publishId: id }), { code: "tiktok_reauthorization_required" });
+    }
+    const stale = await mock.approve(oauth.url, { code: "old-auth" }).catch((err) => err);
+    assert.ok(stale instanceof Error, "旧回调端口已关闭");
+    assert.equal(store.getAccount(authAccount.id).credential_ref, null);
+    assert.equal(JSON.parse(row(direct).overrides_json).tiktok.privacy_level, undefined);
+    reset();
+    const { ensureAccessToken } = await import("../src/auth.mjs");
+    await assert.rejects(ensureAccessToken(oldRef), { code: "auth" });
+    await drain();
+    assert.equal(mock.state.requests.length, 0, "旧令牌和旧待跑任务零调用");
+
+    Object.assign(mock.state, nextPair);
+    const login = await coreHandlers["account.connect"]({ accountId: main.accountId });
+    await mock.approve(login.url, { code: "rotated-auth" });
+    await coreHandlers["account.connect"]({ accountId: main.accountId, timeoutMs: 1000 });
+    reset();
+    await drain();
+    assert.equal(mock.state.requests.length, 0, "重连后还没有确认，不自动发");
+    assert.throws(() => coreHandlers["publish.now"]({ publishId: direct }), /先选隐私级别/);
+    store.editPublish({ publishId: direct, privacy: "SELF_ONLY" });
+    // Scheduled confirmation preserves the re-confirmed schedule. Advance only the runner clock.
+    await coreHandlers["publish.approve"]({ publishId: direct, when: "scheduled" });
+    const runner = createRunner({ handlers: buildHandlers(adapters, { log: () => {} }), now: () => future + 7200e3 });
+    await runner.tick();
+    await runner.tick();
+    assert.equal(row(direct).state, "published");
+    assert.equal(row(draft).state, "pending_confirm");
+    assert.equal(calls("/v2/post/publish/inbox/video/init/").length, 0);
+    assert.equal(calls("/v2/post/publish/video/init/").length, 1);
+    assert.equal(calls("/v2/post/publish/video/init/")[0].headers.authorization, `Bearer ${mock.state.accessToken}`);
+    assert.ok(calls("/v2/post/publish/creator_info/query/").length >= 2, "重新确认和发布均核对 creator_info");
+    const eventPayloads = db().prepare("SELECT payload_json FROM event WHERE type='account.credentials_saved'").all();
+    assert.ok(eventPayloads.some(({ payload_json }) => JSON.parse(payload_json).error_code === "tiktok_credentials_busy"));
+    assert.ok(!JSON.stringify(eventPayloads).includes(nextPair.clientSecret));
+  } finally {
+    Object.assign(mock.state, oldPair);
+    core.close();
+    process.env.HIFABU_HOME = oldHome;
+    process.env.TIKTOK_CLIENT_KEY = oldPair.clientKey;
+    process.env.TIKTOK_CLIENT_SECRET = oldPair.clientSecret;
+  }
 });

@@ -213,7 +213,7 @@
     addComponent: false, fsComponent: false,
     components: null, componentsError: "", componentActions: {},
     renamingAcc: null, renameAccName: "", renameAccBusy: false, renameAccNote: "",
-    cred: { key: "", secret: "", busy: false, note: "", bad: false },
+    cred: { key: "", secret: "", busy: false, note: "", bad: false, replacing: false, loading: false },
     checktime: null,      // { time, value, busy, note }：视频号每天检查登录的钟点
     cloud: null, cloudError: null, cloudAction: null, cloudNote: "", cloudRecent: null,
     egress: null, ipStep: null, ipBusy: false, // 出口位置：/api/egress；ipStep = null | stay（继续用新位置，行内再确认）
@@ -726,11 +726,13 @@
     const menuOpen = ui.menuAcc === a.id;
     const off = publisherOffline();
     const more = `<div class="more-wrap" data-accmenu-wrap="${esc(a.id)}">` +
-      `<button class="more" type="button" data-accmenu="${esc(a.id)}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" aria-label="${a.platform === "youtube" ? "更多 YouTube 账号操作" : "更多：改名、换号、移除"}">⋯</button>` +
+      `<button class="more" type="button" data-accmenu="${esc(a.id)}" aria-haspopup="menu" aria-expanded="${menuOpen ? "true" : "false"}" aria-label="${a.platform === "youtube" ? "更多 YouTube 账号操作" : a.platform === "tiktok-api" ? "更多 TikTok 官方接口账号操作" : "更多：改名、换号、移除"}">⋯</button>` +
       (menuOpen
         ? `<div class="more-menu" role="menu" aria-label="${esc(name)} 的操作">` +
           `<button type="button" role="menuitem" data-accrename="${esc(a.id)}">改名</button>` +
           `<button type="button" role="menuitem" data-switch="${esc(a.id)}"${off ? ` disabled title="${OFFLINE_SAY}"` : ""}>换号</button>` +
+          (a.platform === "tiktok-api" && platformInfo(a.platform)?.credentials?.configured
+            ? `<button type="button" role="menuitem" data-credreplace="${esc(a.id)}"${off ? ` disabled title="${OFFLINE_SAY}"` : ""}>更换应用凭证</button>` : "") +
           (a.platform === "youtube" && (builtinYouTube(a) || platformInfo(a.platform)?.builtinAvailable)
             ? `<button type="button" role="menuitem" data-credopen="${esc(a.id)}">用我自己的 Google 项目</button>` : "") +
           (a.platform === "youtube" && platformInfo(a.platform)?.canUseBuiltin
@@ -757,10 +759,22 @@
     } else if ((credsMissing(a) || ui.credOpen === a.id) && (ui.credOpen === a.id || lg?.step === "fail")) {
       const c = ui.cred;
       const of = OFFICIAL[a.platform];
-      sub = accSub(`<p>填${esc(of.where)}。它保存在发布机上，不会回显，也不进日志。</p>` +
+      const platform = platformInfo(a.platform);
+      const impact = c.replacing && !c.loading ? platform?.credentialImpact : null;
+      const fromEnv = c.replacing && platform?.credentials?.source === "env";
+      const close = B("data-credcancel", "返回", "link");
+      const intro = c.replacing
+        ? `<p><strong>更换应用凭证</strong>${fromEnv ? "。当前凭证由发布机的环境变量提供，请在发布机上更改。"
+          : c.loading ? "。正在核对受影响的账号和稿件…"
+          : impact ? `。${impact.accounts} 个账号要重新授权，${impact.publishes} 条稿件受影响。其中 ${impact.publishes - impact.uncertain} 条会退回待确认，重新授权后请检查发布设置再确认。${impact.uncertain ? `另外 ${impact.uncertain} 条结果不明，请先到 TikTok 核对作品和草稿箱。` : ""}`
+          : "。读不到受影响的账号和稿件，请返回后重试。"}</p>`
+        : "";
+      const formBlocked = c.replacing && (!impact || fromEnv);
+      sub = accSub(intro + (formBlocked ? `<span class="acts">${close}</span>` :
+        `<p>填${esc(of.where)}。凭证保存在发布机上。</p>` +
         `<input type="text" id="cred-key" placeholder="${of.idName}" aria-label="${of.idName}" autocomplete="off" value="${esc(c.key)}">` +
         `<input type="password" id="cred-secret" placeholder="client secret" aria-label="client secret" autocomplete="new-password" value="${esc(c.secret)}">` +
-        `<span class="acts">${B("data-credcancel", "取消", "link")}${B("data-credsave", "保存", "btn pri", c.busy ? " disabled" : "")}</span>` +
+        `<span class="acts">${B("data-credcancel", "取消", "link", c.busy ? " disabled" : "")}${B("data-credsave", c.replacing ? "确认更换" : "保存", "btn pri", c.busy ? " disabled" : "")}</span>`) +
         (c.note ? `<span class="${c.bad ? "say bad" : "sub"}" role="status" style="flex:1 1 100%">${esc(c.note)}</span>` : ""), "wait");
     } else if (lg && !credsUnknown(a)) sub = loginSub(a, lg);
     else if (a.identityConflict) {
@@ -1811,8 +1825,25 @@
     draw();
   }
 
+  async function openCredentialForm(id, replacing = false) {
+    if (ui.cred.busy) return;
+    ui.menuAcc = null;
+    ui.builtinAsk = null;
+    ui.removeAsk = null;
+    ui.switchAsk = null;
+    ui.credOpen = id;
+    const c = ui.cred = { key: "", secret: "", busy: false, bad: false, note: "", replacing, loading: replacing };
+    draw();
+    if (replacing) await readPlatforms();
+    if (ui.cred !== c || ui.credOpen !== id) return;
+    c.loading = false;
+    draw();
+    document.getElementById("cred-key")?.focus();
+  }
+
   async function saveCreds() {
     const c = ui.cred;
+    if (c.busy || c.loading) return;
     c.bad = false; c.note = "";
     if (!c.key.trim() || !c.secret.trim()) { c.bad = true; c.note = `${OFFICIAL[acc(ui.credOpen)?.platform]?.idName ?? "client key"} 和 client secret 都要填`; return draw(); }
     c.busy = true; draw();
@@ -1820,12 +1851,23 @@
       const savedId = ui.credOpen;
       const platform = acc(savedId)?.platform ?? "tiktok-api";
       const path = { "tiktok-api": "/api/platforms/tiktok-api/credentials", youtube: "/api/platforms/youtube/credentials" }[platform];
-      await post(path, { platform, clientKey: c.key.trim(), clientSecret: c.secret.trim() });
+      const expectedImpact = c.replacing ? platformInfo(platform)?.credentialImpact : null;
+      const result = await post(path, { platform, clientKey: c.key.trim(), clientSecret: c.secret.trim(),
+        ...(expectedImpact ? { expectedImpact: JSON.stringify(expectedImpact) } : {}) });
       ui.credsMissingIds.delete(savedId);
       c.key = ""; c.secret = ""; c.busy = false; c.note = ""; ui.credOpen = null;
-      toast(platform === "youtube" ? "应用凭证已保存，可以授权 YouTube 了" : "应用凭证已保存，可以 Connect 了");
+      if (c.replacing && result.changed) {
+        for (const account of ui.accounts.filter((a) => a.platform === platform)) {
+          stopPoll(account.id);
+          delete ui.login[account.id];
+        }
+      }
+      draw();
+      toast(c.replacing ? (result.changed ? "应用凭证已更换，请重新授权 TikTok 账号" : "应用凭证没有变化")
+        : platform === "youtube" ? "应用凭证已保存，可以授权 YouTube 了" : "应用凭证已保存，可以 Connect 了");
       await refresh();
     } catch (err) {
+      if (err.code === "tiktok_credentials_impact_changed") await readPlatforms();
       c.busy = false; c.bad = true; c.note = `没保存：${err.message}`; draw();
     }
   }
@@ -2046,7 +2088,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
     "[data-sample-capture],[data-sample-send],[data-sample-delete]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
@@ -2205,8 +2247,9 @@
       if (step !== "qrfail") post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
-    else if (d.credopen) { ui.menuAcc = null; if (acc(d.credopen)?.platform === "youtube") ui.builtinAsk = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }
-    else if ("credcancel" in d) { ui.credOpen = null; draw(); }
+    else if (d.credreplace) await openCredentialForm(d.credreplace, true);
+    else if (d.credopen) await openCredentialForm(d.credopen);
+    else if ("credcancel" in d) { ui.credOpen = null; ui.cred.key = ""; ui.cred.secret = ""; ui.cred.replacing = false; draw(); }
     else if ("credsave" in d) saveCreds();
     else if (d.plan != null) {
       const r = ui.plan.rows[Number(d.plan)];

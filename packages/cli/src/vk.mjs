@@ -1364,6 +1364,17 @@ async function cmdAccount() {
     const usage = "用法：hifabu account credentials tiktok|youtube --client-key <key 或 client id>（secret 从 stdin、TIKTOK_CLIENT_SECRET 或 YOUTUBE_CLIENT_SECRET 读，也可 --client-secret <secret>）";
     if (!platform) throw new Error(usage);
     const platformId = platform === "tiktok" ? "tiktok-api" : platform;
+    if (platformId === "tiktok-api" && has("--preview")) {
+      const data = await send("platform.list", {}, { log });
+      const tiktok = data.platforms.find((item) => item.platform === platformId);
+      if (!tiktok?.credentialImpact) throw new Error("发布机没有返回 TikTok 应用凭证更换信息");
+      const { accounts, publishes, uncertain } = tiktok.credentialImpact;
+      if (human) console.log(tiktok.credentials.source === "env"
+        ? "TikTok 应用凭证由环境变量提供。"
+        : `更换后 ${accounts} 个账号要重新授权，影响 ${publishes} 条稿件，其中 ${uncertain} 条请先到 TikTok 核对，其余要重新确认。`);
+      else out({ ...tiktok.credentialImpact, source: tiktok.credentials.source });
+      return tiktok.credentialImpact;
+    }
     const clientKey = val("--client-key") ?? (platformId === "youtube" ? process.env.YOUTUBE_CLIENT_ID : process.env.TIKTOK_CLIENT_KEY);
     let clientSecret = val("--client-secret") ?? (platformId === "youtube" ? process.env.YOUTUBE_CLIENT_SECRET : process.env.TIKTOK_CLIENT_SECRET);
     if (!clientSecret && !process.stdin.isTTY) {
@@ -1373,7 +1384,12 @@ async function cmdAccount() {
     }
     if (!clientKey || !clientSecret) throw new Error(usage);
     const data = await send("account.credentials", { platform: platformId, clientKey, clientSecret }, { log });
-    if (human) console.log(`已保存 ${platformLabelOf(platformId)} 应用凭证（client key ${data.clientKey}），secret 只在本机 config.json（权限 600）。下一步：hifabu account connect <accountId>`);
+    if (human && data.changed === false) console.log("TikTok 应用凭证没有变化。");
+    else if (human && data.impact) {
+      const { accounts, publishes, uncertain } = data.impact;
+      console.log(`已保存 TikTok 应用凭证。${accounts} 个账号要重新授权，${publishes - uncertain} 条稿件要重新确认，${uncertain} 条结果不明的稿件要先到 TikTok 核对。`);
+    }
+    else if (human) console.log(`已保存 ${platformLabelOf(platformId)} 应用凭证（client key ${data.clientKey}），secret 只在本机 config.json（权限 600）。下一步：hifabu account connect <accountId>`);
     else out(data);
     return data;
   }

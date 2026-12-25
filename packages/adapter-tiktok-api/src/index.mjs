@@ -10,7 +10,7 @@
 //   · Send to drafts：inbox/video/init（video.upload），视频进 TikTok 收件箱，由人在 App 里编辑发布。
 //     状态是 draft_pending（已送到草稿箱），**不算已发布**。
 //
-// 适配器不写库：只 open() 读行，返回结果或抛带码的 AdapterError；暂停账号、推事件、状态迁移归 core。
+// 适配器通过 core 记录发起边界，返回结果或抛带码的 AdapterError；状态迁移归 core。
 
 import { readEnv } from "../../core/src/env.mjs";
 import { existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
@@ -19,11 +19,11 @@ import { open } from "../../core/src/index.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
-import { tiktokDisclosureProblem } from "../../core/src/store.mjs";
+import { hasTikTokSubmission, recordTikTokSubmission, tiktokDisclosureProblem } from "../../core/src/store.mjs";
 import { callApi, fetchWithBackoff, classifyError, PauseError, PAUSE_CODES } from "./api.mjs";
 import { connect, ensureAccessToken, fetchProfile, REFRESH_EXPIRING_MS } from "./auth.mjs";
 import { mp4DurationSeconds } from "./mp4.mjs";
-import { clientCredentials, clearTokens, credentialStatus, saveClientCredentials, MISSING_CLIENT_HINT, PLATFORM } from "./settings.mjs";
+import { clientCredentials, clearTokens, credentialStatus, credentialsBusy, planClientCredentials, withClientCredentials, MISSING_CLIENT_HINT, PLATFORM } from "./settings.mjs";
 
 export { PAUSE_CODES, PauseError };
 
@@ -166,10 +166,11 @@ const credentialRefOf = (accountId) => {
 };
 
 /** creator_info/query：隐私级别、三个开关是否允许、最长时长。发布前、界面展示前都先调它。 */
-export async function creatorInfo({ accountId, signal } = {}) {
+async function queryCreator({ accountId, signal } = {}) {
   const { token } = await ensureAccessToken(credentialRefOf(accountId), { signal });
   return normaliseCreatorInfo(await callApi("/v2/post/publish/creator_info/query/", { token, signal }));
 }
+export const creatorInfo = (args) => withClientCredentials(() => queryCreator(args));
 
 // ------------------------------------------------------------------ 发布
 
@@ -228,7 +229,10 @@ async function pollStatus({ token, publishId, draft, signal, onStep }) {
     const data = await callApi("/v2/post/publish/status/fetch/", { token, json: { publish_id: publishId }, signal });
     const status = data.status;
     onStep?.(`TikTok 处理中（${status ?? "?"}）`);
-    if (status === "FAILED") throw classifyError(data.fail_reason ?? "unknown_failure", "TikTok 处理视频失败");
+    if (status === "FAILED") {
+      const error = classifyError(data.fail_reason ?? "unknown_failure", "TikTok 处理视频失败");
+      throw Object.assign(error, { tiktokProcessingFailed: true });
+    }
     if (draft && status === "SEND_TO_USER_INBOX") return data;
     if (!draft && status === "PUBLISH_COMPLETE") return data;
     await sleepMs(pollIntervalMs(), signal);
@@ -263,32 +267,51 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   const plan = planChunks(size);
   const sourceInfo = { source: "FILE_UPLOAD", video_size: size, chunk_size: plan.chunkSize, total_chunk_count: plan.total };
   onStep?.(settings.draft ? "送到 TikTok 草稿箱" : "向 TikTok 发起发布");
-  const init = settings.draft
-    ? await callApi("/v2/post/publish/inbox/video/init/", { token, json: { source_info: sourceInfo }, signal })
-    : await callApi("/v2/post/publish/video/init/", {
-        token,
-        json: {
-          post_info: {
-            title: settings.caption,
-            privacy_level: settings.privacyLevel,
-            disable_comment: !settings.allowComment,
-            disable_duet: !settings.allowDuet,
-            disable_stitch: !settings.allowStitch,
-            brand_organic_toggle: settings.brand_organic_toggle,
-            brand_content_toggle: settings.brand_content_toggle,
-            // 水印：不加。AI 生成的作品按平台要求打 is_aigc。
-            ...(settings.aigc ? { is_aigc: true } : {}),
+  recordTikTokSubmission(publishId, true);
+  let init;
+  try {
+    init = settings.draft
+      ? await callApi("/v2/post/publish/inbox/video/init/", { token, json: { source_info: sourceInfo }, signal })
+      : await callApi("/v2/post/publish/video/init/", {
+          token,
+          json: {
+            post_info: {
+              title: settings.caption,
+              privacy_level: settings.privacyLevel,
+              disable_comment: !settings.allowComment,
+              disable_duet: !settings.allowDuet,
+              disable_stitch: !settings.allowStitch,
+              brand_organic_toggle: settings.brand_organic_toggle,
+              brand_content_toggle: settings.brand_content_toggle,
+              // 水印：不加。AI 生成的作品按平台要求打 is_aigc。
+              ...(settings.aigc ? { is_aigc: true } : {}),
+            },
+            source_info: sourceInfo,
           },
-          source_info: sourceInfo,
-        },
-        signal,
-      });
-  if (!init.publish_id || !init.upload_url) {
-    throw new AdapterError("unknown", "TikTok 的 init 没有返回 publish_id / upload_url：稍后重试");
+          signal,
+        });
+    if (!init.publish_id || !init.upload_url) {
+      throw new AdapterError("unknown", "TikTok 的 init 没有返回 publish_id / upload_url");
+    }
+  } catch (err) {
+    if (["quota", "auth", "asset_invalid", "platform_reject"].includes(err.code)) {
+      recordTikTokSubmission(publishId, false);
+      throw err;
+    }
+    throw new AdapterError("result_unconfirmed", "TikTok 可能已收到发布请求，请先到 TikTok 核对作品和草稿箱。", { cause: err });
   }
 
-  await uploadChunks({ file: asset, uploadUrl: init.upload_url, size, plan, signal, onStep });
-  const done = await pollStatus({ token, publishId: init.publish_id, draft: settings.draft, signal, onStep });
+  let done;
+  try {
+    await uploadChunks({ file: asset, uploadUrl: init.upload_url, size, plan, signal, onStep });
+    done = await pollStatus({ token, publishId: init.publish_id, draft: settings.draft, signal, onStep });
+  } catch (err) {
+    if (err.tiktokProcessingFailed) {
+      recordTikTokSubmission(publishId, false);
+      throw err;
+    }
+    throw new AdapterError("result_unconfirmed", "TikTok 已接收发布请求，请先到 TikTok 核对作品和草稿箱。", { cause: err });
+  }
 
   if (settings.draft) {
     return {
@@ -319,12 +342,6 @@ async function check({ accountId } = {}) {
   return { state: "ok", ...(refreshExpiresAt ? { expiresAt: refreshExpiresAt } : {}) };
 }
 
-/** 授权：返回头像昵称与 credentialRef，由调用方（CLI handler）经 core 落到账号行。 */
-async function connectAccount(args) {
-  const result = await connect(args);
-  return result;
-}
-
 export default {
   platform: PLATFORM,
   capabilities: {
@@ -342,13 +359,16 @@ export default {
     const { clientKey, clientSecret } = clientCredentials();
     return clientKey && clientSecret ? null : `TikTok 官方接口未配置：${MISSING_CLIENT_HINT}`;
   },
-  check,
-  publish,
-  connect: connectAccount,
+  check: (args) => withClientCredentials(() => check(args)),
+  publish: (args) => withClientCredentials(() => publish(args)),
+  publishClickError: (publishId) => hasTikTokSubmission(publishId)
+    ? new AdapterError("result_unconfirmed", "TikTok 可能已收到这条稿，请先到 TikTok 核对作品和草稿箱。")
+    : null,
+  connect: (args) => withClientCredentials(() => connect(args)),
   /** 退出登录 / 换号：删掉这个账号的授权令牌文件。 */
   logout: ({ credentialRef = null }) => ({ removed: clearTokens(credentialRef) }),
   creatorInfo,
   fetchProfile,
   /** 应用凭证：状态（不含 secret）与保存；core 的 account.credentials 命令只通过它们读写。 */
-  credentials: { status: credentialStatus, save: saveClientCredentials },
+  credentials: { status: credentialStatus, plan: planClientCredentials, busy: credentialsBusy },
 };
