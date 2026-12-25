@@ -67,14 +67,14 @@ function registeredPublishers(rows) {
     .sort((a, b) => b.lastSeenAt - a.lastSeenAt || a.deviceId.localeCompare(b.deviceId));
 }
 
-function mergePublisherSnapshots(cache, publishers, { live = new Map(), selected, allowRegistered = new Set(), relaySnapshot } = {}) {
+function mergePublisherSnapshots(cache, publishers, { live = new Map(), selected, allowRegistered, freshRegistered, relaySnapshot } = {}) {
   const snapshots = new Map();
-  const keep = (deviceId, snapshot, source, viaRelay, replaceDirect = false) => {
+  const keep = (deviceId, snapshot, source, viaRelay, replaceDirect, force) => {
     if (!snapshot) return;
     const previous = snapshots.get(deviceId);
     const direct = source === "direct";
-    const registeredIsNewer = !Number.isSafeInteger(previous?.snapshot.reportedAt) || snapshot.reportedAt >= previous.snapshot.reportedAt;
-    if (direct || !previous || (previous.source === "direct" ? replaceDirect : registeredIsNewer)) {
+    if (direct || force || !previous || (previous.source === "direct" ? replaceDirect :
+      !Number.isSafeInteger(previous.snapshot.reportedAt) || snapshot.reportedAt >= previous.snapshot.reportedAt)) {
       snapshots.set(deviceId, { snapshot, source: direct ? "direct" : "registered", viaRelay });
     }
   };
@@ -84,7 +84,7 @@ function mergePublisherSnapshots(cache, publishers, { live = new Map(), selected
   }
   keep(previousId, cache.groupSnapshot, cache.groupSnapshotSource, cache.groupSnapshotViaRelay || cache.groupSnapshotSource === "relay");
   for (const row of publishers) {
-    keep(row.deviceId, row.groupSnapshot, row.groupSnapshotSource, row.groupSnapshotViaRelay, allowRegistered.has(row.deviceId));
+    keep(row.deviceId, row.groupSnapshot, row.groupSnapshotSource, row.groupSnapshotViaRelay, allowRegistered?.has(row.deviceId), freshRegistered);
   }
   keep(relaySnapshot?.device?.id, relaySnapshot, "registered", true);
   for (const [deviceId, snapshot] of live) keep(deviceId, snapshot, "direct");
@@ -99,10 +99,6 @@ function mergePublisherSnapshots(cache, publishers, { live = new Map(), selected
     groupSnapshotSource: chosen?.source,
     groupSnapshotViaRelay: chosen?.viaRelay || undefined,
   };
-}
-
-function connectedName(snapshot) {
-  return typeof snapshot?.device?.name === "string" ? snapshot.device.name : null;
 }
 
 export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidAlive, fetchImpl = fetch, interfaces = networkInterfaces, now = Date.now }) {
@@ -174,7 +170,8 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         return {};
       }
       result = "connected";
-      return { connection, snapshot: groups, deviceId, name: candidate.name || connectedName(groups), kind, address, kid: inbox.kid };
+      const name = candidate.name || (typeof groups?.device?.name === "string" ? groups.device.name : null);
+      return { connection, snapshot: groups, deviceId, name, kind, address, kid: inbox.kid };
     } catch (err) {
       verifyAgain = err.status === 401;
       result = signal?.aborted ? "cancelled" : err.name === "TimeoutError" ? "timeout" : verifyAgain ? "inbox_unauthorized" : "unreachable";
@@ -195,7 +192,6 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     const snapshotReads = new Map();
     const live = new Map();
     let registrations;
-    let directoryAt;
     const readSnapshot = (deviceId, connection, deadline) => {
       if (!snapshotReads.has(deviceId)) {
         snapshotReads.set(deviceId, (async () => {
@@ -267,15 +263,20 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         registrations = registeredPublishers(await cfg.listInboxes()).map((row) => ({
           ...row, groupSnapshotSource: "registered", groupSnapshotViaRelay: undefined,
         }));
+        if (freshGroups) registrations = registrations.flatMap((row) => {
+          try {
+            return [{ ...row, groupSnapshot: projectGroupSnapshot(row.groupSnapshot, row.deviceId) }];
+          } catch (err) {
+            if (err.code !== "invalid_group_snapshot") throw err;
+            return [];
+          }
+        });
         const current = publisherCache(cfg) ?? {};
         hasPublisherDirectory = true;
-        // Update connection details while keeping the selected snapshot for each device.
-        directoryAt = now();
         publishers = mergePublisherSnapshots(current, registrations).publishers;
       } catch (err) {
         if (err.status === 401 || err.status === 404) {
           registrations = publishers = [];
-          directoryAt = now();
           hasPublisherDirectory ||= err.status === 401;
         }
       }
@@ -283,35 +284,21 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
     const finish = (route) => {
       signal?.throwIfAborted();
       let current = publisherCache(cfg) ?? { at: 0, publishers: [] };
-      let registeredSnapshot;
+      const registered = freshGroups ? registrations?.[0] : undefined;
       if (live.size || registrations) {
-        const allowRegistered = new Set([...triedDevices].filter((id) => !live.has(id) && id !== route?.deviceId));
-        const chosenDirectory = registrations ?? current.publishers;
-        if (directoryAt !== undefined) current = { ...current, at: directoryAt, available: hasPublisherDirectory };
+        triedDevices.delete(route?.deviceId);
+        if (registrations) current = { ...current, at: now(), available: hasPublisherDirectory };
         const selected = (route && live.has(route.deviceId) ? route.deviceId : undefined)
-          ?? current.groupSnapshot?.device?.id ?? live.keys().next().value ?? registrations?.[0]?.deviceId;
-        const merged = mergePublisherSnapshots(current, chosenDirectory, { live, selected, allowRegistered: registrations ? allowRegistered : undefined });
-        if (freshGroups && !route && registrations) {
-          for (const row of merged.publishers) {
-            const raw = registrations.find((registration) => registration.deviceId === row.deviceId);
-            if (row.groupSnapshotSource !== "registered" || row.groupSnapshot !== raw?.groupSnapshot) continue;
-            try {
-              registeredSnapshot = projectGroupSnapshot(row.groupSnapshot, row.deviceId);
-              current = { ...merged, groupSnapshot: row.groupSnapshot, groupSnapshotSource: row.groupSnapshotSource,
-                groupSnapshotViaRelay: row.groupSnapshotViaRelay };
-              break;
-            } catch (err) {
-              if (err.code !== "invalid_group_snapshot") throw err;
-            }
-          }
-        }
-        if (!registeredSnapshot) current = merged;
-        saveJson(cachePath(cfg, "publishers"), current);
+          ?? registered?.deviceId ?? current.groupSnapshot?.device?.id
+          ?? live.keys().next().value ?? registrations?.[0]?.deviceId;
+        current = writePublisherCache(cfg, current, registrations ?? current.publishers, {
+          live, selected, allowRegistered: registrations && triedDevices, freshRegistered: freshGroups && registrations,
+        });
       }
       const cachedRelaySnapshot = current.groupSnapshotViaRelay ? current.groupSnapshot : undefined;
       const cachedSnapshot = (cachedRelaySnapshot ? undefined : current.groupSnapshot)
         ?? current.publishers.find((row) => !row.groupSnapshotViaRelay)?.groupSnapshot;
-      const snapshots = freshGroups ? { registeredSnapshot, cachedSnapshot, cachedRelaySnapshot } : {};
+      const snapshots = freshGroups ? { registeredSnapshot: registered?.groupSnapshot, cachedSnapshot, cachedRelaySnapshot } : {};
       if (route) {
         const { address, kid, kind, deviceId, name } = route;
         const remembered = { address, kid, kind, port: Number(new URL(route.connection.url).port) || 80, name, at: now() };
@@ -363,15 +350,11 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
 
   return {
     select,
-    rememberGroupSnapshot(cfg, groupSnapshot, source = "direct") {
+    rememberGroupSnapshot(cfg, snapshot, source = "direct") {
       const current = publisherCache(cfg) ?? { at: 0, publishers: [] };
-      const selected = groupSnapshot.device.id;
-      if (source === "direct") {
-        return writePublisherCache(cfg, current, current.publishers, { selected, live: new Map([[selected, groupSnapshot]]) }).groupSnapshot;
-      }
-      return writePublisherCache(cfg, current, current.publishers, {
-        selected, relaySnapshot: groupSnapshot,
-      }).groupSnapshot;
+      const selected = snapshot.device.id;
+      const options = source === "direct" ? { live: new Map([[selected, snapshot]]) } : { relaySnapshot: snapshot };
+      return writePublisherCache(cfg, current, current.publishers, { selected, ...options }).groupSnapshot;
     },
     details: (cfg) => privateJson(cachePath(cfg, "details")),
     recordRelay(cfg) {

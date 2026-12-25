@@ -525,6 +525,107 @@ test("ACC-direct-10: both makers read group edits live and merge snapshots when 
   }
 });
 
+test("ACC-direct-10 round 4: both makers replace direct cache with this request's registration", async (t) => {
+  const remoteHost = "100.64.7.22";
+  const cases = [
+    { label: "no address, older registration", delta: -300_000 },
+    { label: "no address, newer registration", delta: 300_000 },
+    { label: "unreachable address, older registration", address: true, delta: -300_000 },
+    { label: "unreachable address, newer registration", address: true, delta: 300_000 },
+    { label: "directory unavailable", directoryUnavailable: true, delta: 300_000 },
+  ];
+  for (const [label, entry] of [["CLI", source], ["packaged plugin", bundle]]) {
+    for (const { label: scenario, address, directoryUnavailable, delta } of cases) {
+      await t.test(`${label}: ${scenario}`, async (t) => {
+        const home = temp();
+        const stateDir = join(home, ".local", "state", "versekit");
+        mkdirSync(stateDir, { recursive: true });
+        const pointer = join(stateDir, "inbox.json");
+        const fixture = await localFixture(home, { maker: entry });
+        t.after(() => fixture.close());
+        const old = { ...snapshot(deviceId, name, "旧组"), features: [] };
+        const updated = { ...old, reportedAt: old.reportedAt + delta,
+          groups: [...old.groups, { name: "新增组", accounts: [] }] };
+        let current = old;
+        let registration;
+        const publisher = createPublisherInbox({
+          stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }),
+          interfaces: () => ({}),
+          snapshot: () => current,
+          refresh: async ({ inbox, groupSnapshot }) => {
+            // Simulate a directory with a remote address that this maker cannot reach.
+            registration = { deviceId, name, lastSeenAt: Date.now(), groupSnapshot,
+              inbox: address ? { ...inbox, addresses: [remoteHost] } : inbox };
+            return true;
+          },
+          pull: async () => {}, createRelay: createRelayServer, preventSleep: () => () => {},
+        });
+        t.after(() => publisher.close());
+        let directoryReads = 0;
+        fixture.response = (url) => {
+          if (url.pathname !== "/api/devices/inbox") return;
+          directoryReads++;
+          return directoryUnavailable ? { status: 503, body: { error: "unavailable" } }
+            : { status: 200, body: { publishers: [registration] } };
+        };
+        const preload = join(home, "network.mjs");
+        const probes = join(home, "probes");
+        writeFileSync(preload, `
+          import { appendFileSync } from "node:fs";
+          const realFetch = globalThis.fetch;
+          globalThis.fetch = (input, options) => {
+            const url = new URL(input);
+            if (url.hostname === "127.0.0.1") return realFetch(input, options);
+            appendFileSync(${JSON.stringify(probes)}, url.hostname + "\\n");
+            throw new Error("fixture publisher is unreachable");
+          };
+        `);
+        const run = makerCommand(fixture.dataDir, home, { preloads: [preload] });
+        const cachePath = publisherCache(fixture.dataDir);
+        await publisher.start();
+        assert.ok(existsSync(pointer));
+        // Seed connection details when testing a previously known but unreachable remote address.
+        if (address) save(cachePath, { at: Date.now(), available: true, publishers: [registration] });
+        const first = await run(entry, "group", "list", "--json");
+        assert.deepEqual(first.groups, old.groups);
+        assert.equal(directoryReads, 0);
+        const cachedDirect = read(cachePath);
+        assert.equal(cachedDirect.groupSnapshotSource, "direct");
+        assert.deepEqual(cachedDirect.groupSnapshot, old);
+
+        current = updated;
+        await publisher.identityChanged();
+        assert.deepEqual(registration.groupSnapshot, updated);
+        assert.deepEqual(registration.inbox.addresses, address ? [remoteHost] : []);
+        await publisher.close();
+        assert.equal(existsSync(pointer), false);
+
+        const result = await run(entry, "group", "list", "--json");
+        const expected = directoryUnavailable ? old : updated;
+        const saved = read(cachePath);
+        assert.equal(directoryReads, 1);
+        assert.equal(existsSync(probes), Boolean(address));
+        if (address) assert.equal(readFileSync(probes, "utf8"), remoteHost + "\n");
+        assert.deepEqual(result.groups, expected.groups);
+        assert.equal(result.reportedAt, expected.reportedAt);
+        assert.deepEqual(saved.groupSnapshot, expected);
+        if (directoryUnavailable) {
+          assert.match(result.nextStep, /可能不是最新/);
+          assert.ok(result.nextStep.includes(new Date(old.reportedAt).toISOString()));
+          assert.deepEqual(saved, cachedDirect);
+        } else {
+          assert.equal(result.nextStep, undefined);
+          assert.equal(saved.groupSnapshotSource, "registered");
+          assert.equal(saved.publishers[0].groupSnapshotSource, "registered");
+          assert.deepEqual(saved.publishers[0].groupSnapshot, expected);
+        }
+        t.diagnostic(JSON.stringify({ directoryReads, groups: result.groups.map(({ name }) => name),
+          cacheSource: saved.groupSnapshotSource, reportedAt: result.reportedAt, nextStep: result.nextStep }));
+      });
+    }
+  }
+});
+
 test("ACC-direct-10: forced refresh retains unprobed direct snapshots and a multi-address publisher is read once", async (t) => {
   const dataDir = temp();
   const cachePath = publisherCache(dataDir);

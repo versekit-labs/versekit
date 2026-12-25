@@ -387,7 +387,7 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
   }
 });
 
-test("ACC-direct-10(c–d): both makers read the registry once and preserve the local cache over an old relay snapshot", async (t) => {
+test("ACC-direct-10(c–d): both makers take the current registration and preserve cache when the directory is unavailable", async (t) => {
   const directory = temp(t);
   const fixture = await localFixture(directory, {});
   t.after(() => fixture.close());
@@ -458,14 +458,12 @@ test("ACC-direct-10(c–d): both makers read the registry once and preserve the 
     reachable = true;
     registeredSnapshot = old;
     reads = 0;
-    const cached = JSON.parse(await run("--json"));
+    assert.deepEqual(JSON.parse(await run("--json")), { ...old, ok: true });
     assert.equal(reads, 1);
-    assert.deepEqual(cached.groups, current.groups);
-    assert.equal(cached.reportedAt, current.reportedAt);
-    assert.ok(cached.nextStep.includes(time));
     const directoryCache = JSON.parse(readFileSync(cachePath, "utf8"));
-    assert.deepEqual(directoryCache.groupSnapshot, current);
-    assert.deepEqual(directoryCache.publishers[0].groupSnapshot, current);
+    assert.deepEqual(directoryCache.groupSnapshot, old);
+    assert.deepEqual(directoryCache.publishers[0].groupSnapshot, old);
+    assert.equal(directoryCache.groupSnapshotSource, "registered");
     assert.equal(relayReads, 0);
 
     reachable = false;
@@ -476,7 +474,10 @@ test("ACC-direct-10(c–d): both makers read the registry once and preserve the 
     fixture.groupSnapshot = current;
     assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
     fixture.groupSnapshot = old;
-    assert.deepEqual(JSON.parse(await run("--json")), cached);
+    const cached = JSON.parse(await run("--json"));
+    assert.deepEqual(cached.groups, current.groups);
+    assert.equal(cached.reportedAt, current.reportedAt);
+    assert.ok(cached.nextStep.includes(time));
     assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")).groupSnapshot, current);
   }
 });
