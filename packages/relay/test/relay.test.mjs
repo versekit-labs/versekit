@@ -2,10 +2,14 @@
 // 全部在本机临时目录、127.0.0.1 随机端口：不碰 volc1，不碰任何平台。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, writeFileSync, readdirSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { createRelayServer, hashFile, pushBlob, pushDelivery, downloadBlob, listDeliveries, listDeliveryStatus, getDeliveryStatus, reportState, pullOnce, ping, RETENTION_MS } from "../src/index.mjs";
 import { deliveryStatusView } from "../src/status.mjs";
 
@@ -43,6 +47,64 @@ const manifest = (f) => ({ title: "作品", cuts: [{ title: "长片", versions: 
 
 test("ACC-relay-01 只监听 127.0.0.1，由反代提供 HTTPS", () => {
   assert.equal(relay.server.address().address, "127.0.0.1");
+});
+
+test("#1166 拉取遇到刚关闭的空闲连接时使用新连接", { timeout: 20_000 }, async (t) => {
+  const reset = new Int32Array(new SharedArrayBuffer(4));
+  const worker = new Worker(`
+    const { createServer } = require("node:http");
+    const { parentPort, workerData: reset } = require("node:worker_threads");
+    let idleSocket;
+    const server = createServer((req, res) => {
+      if (!idleSocket) idleSocket = req.socket;
+      else parentPort.postMessage({ path: req.url, method: req.method, reused: req.socket === idleSocket });
+      req.resume();
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true, deliveries: [] }));
+    });
+    server.listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));
+    parentPort.once("message", () => {
+      if (!idleSocket.destroyed) idleSocket.resetAndDestroy();
+      Atomics.store(reset, 0, 1);
+      Atomics.notify(reset, 0);
+    });
+  `, { eval: true, workerData: reset });
+  t.after(() => worker.terminate());
+  const [port] = await once(worker, "message");
+  const cfg = { url: `http://127.0.0.1:${port}`, token: PULL };
+
+  assert.equal((await ping(cfg)).ok, true);
+  await setImmediate();
+  const pull = once(worker, "message");
+  // Close the socket on the server thread before the client can process the reset.
+  worker.postMessage("reset");
+  assert.notEqual(Atomics.wait(reset, 0, 0, 5_000), "timed-out", "环回服务未及时关闭空闲连接");
+  assert.deepEqual(await listDeliveries({ ...cfg, accepts: ["hifabu.delivery/1"] }), []);
+  assert.deepEqual(await pull, [{ path: "/v1/deliveries/pull", method: "POST", reused: false }]);
+});
+
+test("#1166 中转收到发布机能力回报后断开时，客户端留出错误且不重交", async (t) => {
+  const requests = [];
+  const server = createServer(async (req) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push([req.method, req.url, body]);
+    req.socket.resetAndDestroy();
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  await once(server, "listening");
+  const accepts = ["hifabu.delivery/1"];
+  const cfg = { url: `http://127.0.0.1:${server.address().port}`, token: PULL, accepts };
+
+  await assert.rejects(listDeliveries(cfg), {
+    code: "unreachable",
+    message: /^连不上 Hifabu（(?:ECONNRESET|UND_ERR_SOCKET)）$/,
+  });
+  assert.deepEqual(requests, [["POST", "/v1/deliveries/pull", JSON.stringify({ accepts })]]);
 });
 
 test("ACC-relay-01 没有 token 或 token 错一律 401，回答一模一样，不泄露有哪些投递；推送 token 拉不了，拉取 token 推不了", async () => {
