@@ -664,7 +664,8 @@
     const pending = samples.filter(({ sentAt }) => !sentAt);
     const capture = ui.sampleActions.get(a.id);
     const failure = ui.sampleFailures.get(a.id);
-    const visibleFailure = failure && !samples.some(({ capturedAt }) => capturedAt >= failure.createdAt) ? failure : null;
+    const comparisonSamples = pending.length ? pending : samples;
+    const visibleFailure = failure && !comparisonSamples.some(({ capturedAt }) => capturedAt >= failure.createdAt) ? failure : null;
     const failureMessage = visibleFailure?.error_code === "samples_login_required" && a.last_ok_at > visibleFailure.createdAt
       ? "" : visibleFailure?.message;
     const changedPlace = ui.egress?.accounts?.some(({ accountId, paused }) => accountId === a.id && paused);
@@ -677,7 +678,7 @@
       : "";
     const sampleMessage = capture?.error?.message || block || failureMessage ||
       (requests ? requests.purpose + " 大约 1 分钟，期间请让发布机自己操作。" : "");
-    const notice = (requests || visibleFailure || capture?.error) && !samples.length
+    const notice = visibleFailure || capture?.error || capture?.busy || (requests && !samples.length)
       ? accSub(capture?.busy
         ? `<p role="status">正在取${esc(pfName(a.platform))}样本…</p>`
         : (sampleMessage ? `<p>${esc(sampleMessage)}</p>` : "") +
@@ -693,6 +694,7 @@
       const safeId = esc(id);
       const raw = esc(JSON.stringify({ id, platform, capturedAt, responses }, null, 2));
       return accSub(`<div class="sample-review">
+        ${visibleFailure ? '<p class="sub">这份样本是在本次取样失败前取得的。</p>' : ""}
         <p role="status">取到 ${responseCount} 个接口响应、${fieldCount} 个字段。已去掉个人信息，保留字段名和指标数据。</p>
         <details data-sample-full="${safeId}"${ui.sampleDetails.has(id) ? " open" : ""}><summary>查看要发送的内容</summary><pre tabindex="0">${raw}</pre></details>
         <p class="sub">发送到 Hifabu 账号后台，保存 30 天。</p>

@@ -382,3 +382,37 @@ test("ACC-bi-13：取样失败后系统页保留技术诊断，并给需要登�
   assert.match(page.html, /creator\.douyin\.com · XHR · 200（13 次）/);
   assert.doesNotMatch(page.html, /data-sample-send/);
 });
+
+for (const { label, offsets, showFailure } of [
+  { label: "只有失败，没有待发送样本", offsets: [], showFailure: true },
+  { label: "待发送样本比失败早 5 秒", offsets: [-5_000], showFailure: true },
+  { label: "最新的待发送样本比失败晚 5 秒", offsets: [-5_000, 5_000], showFailure: false },
+]) {
+  test(`ACC-bi-13：重新打开系统页，${label}`, async () => {
+    const failedAt = Date.now() - 10_000;
+    const message = "先去登录，再取样本。不影响发布。";
+    const samples = offsets.map((offset, index) => ({
+      id: `sample-${index}`, accountId: "dy", platform: "douyin", capturedAt: failedAt + offset,
+      fieldCount: 1, responseCount: 1, responses: [],
+    }));
+    const page = await openSystem({
+      accounts: [{ id: "dy", platform: "douyin", state: "expired", last_ok_at: failedAt - 60_000 }],
+      samples: { platforms: [{ platform: "douyin", purpose: "需要抖音的数据样本。" }], samples },
+      eventRows: [{
+        created_at: failedAt,
+        payload: { component: "samples.capture", accountId: "dy", error_code: "samples_login_required", message, diagnostic: {
+          stage: "wait_for_api", reason: "login_request", responses: [],
+        } },
+      }],
+    });
+
+    assert.equal(page.html.includes(message), showFailure);
+    assert.equal(page.html.includes('<details class="sample-diagnostic" data-sample-diagnostic="dy"'), showFailure);
+    assert.equal(page.html.includes("samples_login_required · 等接口 · 页面请求登录二维码或轮询扫码结果"), showFailure);
+    assert.equal(page.html.includes("这份样本是在本次取样失败前取得的。"), showFailure && samples.length > 0);
+    assert.equal((page.html.match(/data-sample-send=/g) ?? []).length, samples.length);
+    for (const { id } of samples) {
+      assert.match(page.html, new RegExp(`<button[^>]*data-sample-send="${id}"[^>]*>发送</button>`));
+    }
+  });
+}
