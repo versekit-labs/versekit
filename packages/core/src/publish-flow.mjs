@@ -67,6 +67,18 @@ export function publishClickLedger(platform, label) {
   return { hasPublishClick, recordPublishClick, clearPublishClick };
 }
 
+/** Local submission reservations with an atomic claim across workers sharing this database. */
+export function publishSubmissionLedger(platform) {
+  const key = (id) => `publish.submission.${platform}.${id}`;
+  return {
+    hasPublishClick: (id) => Boolean(open().prepare("SELECT 1 FROM meta WHERE key=?").get(key(id))),
+    recordPublishClick: (id, at) => Boolean(open()
+      .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
+      .run(key(id), String(at)).changes),
+    clearPublishClick: (id) => { open().prepare("DELETE FROM meta WHERE key=?").run(key(id)); },
+  };
+}
+
 const SNAPSHOT_SOURCES = ["api", "intercept", "csv"];
 const SNAPSHOT_STATUSES = ["ok", "partial", "failed"];
 
@@ -263,6 +275,17 @@ export function applyPublishResult(publishId, result, input, { collect = true } 
   return { state: result.state, id: result.id, url: result.url, followups };
 }
 
+/** Only copy explicitly classified B 站 login evidence into event payloads. */
+export function bilibiliLoginEvidence(platform, source, error) {
+  if (platform !== "bilibili") return {};
+  return {
+    source,
+    ...([-101, -400].includes(error?.platformCode) && { platform_error: error.platformCode }),
+    ...(error?.httpStatus === 401 && { http_status: error.httpStatus }),
+    ...(["missing_file", "missing_fields"].includes(error?.credentialIssue) && { credential_issue: error.credentialIssue }),
+  };
+}
+
 const ACCOUNT_EVENT = { auth: "account.expired" };
 
 /**
@@ -288,7 +311,10 @@ export function applyPublishError(publishId, err) {
       type: ACCOUNT_EVENT.auth,
       severity: "critical",
       publishId,
-      payload: { accountId: row.account_id, platform: row.platform, handle: row.handle },
+      payload: {
+        accountId: row.account_id, platform: row.platform, handle: row.handle,
+        ...bilibiliLoginEvidence(row.platform, "publish", error),
+      },
       dedupeKey: `account:${row.account_id}:expired`,
     });
     if (error.code === "auth") return { terminal: true, retryable: false, code: "auth" };

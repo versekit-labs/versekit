@@ -33,8 +33,15 @@ function fakeBiliup({ style = "ok" } = {}) {
     `#!/usr/bin/env node
 const fs = require("node:fs");
 fs.appendFileSync(process.env.FAKE_BILIUP_LOG, process.argv.slice(2).join(" ") + "\\n");
-if (process.env.FAKE_BILIUP_STYLE === "auth") { console.error("请先登录：cookie 已失效"); process.exit(1); }
-console.log("投稿成功 BV1yy411c7mF");
+if (process.argv[4] === "renew" && process.env.FAKE_BILIUP_STYLE === "auth") {
+  console.log("更新cookie");
+  console.error('Error: {"code":-400,"message":"invalid token"}');
+  process.exit(1);
+}
+if (process.argv[4] === "upload") {
+  console.log('2026-12-25 12:34:56  INFO biliup::uploader::bilibili: ResponseData { code: 0, data: Some(Object {"bvid": String("BV1yy411c7mF")}), message: "0", ttl: Some(1) }');
+  console.log("APP接口投稿成功");
+}
 `,
   );
   chmodSync(bin, 0o755);
@@ -61,12 +68,20 @@ async function drain(runner, until, tries = 40) {
   return false;
 }
 
+function writeFakeBiliupCredential(file, cookies) {
+  writeFileSync(file, JSON.stringify({
+    cookie_info: { cookies },
+    sso: [],
+    token_info: { access_token: "fake-access", refresh_token: "fake-refresh", expires_in: 0, mid: 0 },
+  }));
+}
+
 test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + 采集任务", { skip: posixOnly }, async () => {
   core.migrate();
   const { log } = fakeBiliup();
 
   const cred = join(HOME, "cookies.json");
-  writeFileSync(cred, JSON.stringify({ cookie_info: { cookies: [{ name: "SESSDATA", value: "s" }, { name: "bili_jct", value: "j" }] } }));
+  writeFakeBiliupCredential(cred, [{ name: "SESSDATA", value: "s" }, { name: "bili_jct", value: "j" }]);
   const asset = join(HOME, "ep1.mp4");
   writeFileSync(asset, "fake video");
 
@@ -108,7 +123,7 @@ test("登录失效时：publish 进 blocked，账号置 expired，事件只发�
   fakeBiliup({ style: "auth" });
 
   const cred = join(HOME, "bad-cookies.json");
-  writeFileSync(cred, JSON.stringify({ cookie_info: { cookies: [{ name: "SESSDATA", value: "s" }] } }));
+  writeFakeBiliupCredential(cred, [{ name: "SESSDATA", value: "s" }]);
   const asset = join(HOME, "ep2.mp4");
   writeFileSync(asset, "fake video");
 

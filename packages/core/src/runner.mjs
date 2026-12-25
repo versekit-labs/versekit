@@ -14,6 +14,7 @@ import { pausedAccountIds } from "./egress.mjs";
 import { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, recordAccountHealth, recordCollectSession, reserveCollectDetail, reserveCollectPage } from "./store.mjs";
 import { collectWindow, dailyCollectDetails, dailyCollectPages, DAILY_COLLECT_SESSIONS, isListKind, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
+import { applyPublishError, bilibiliLoginEvidence, getPublishRow } from "./publish-flow.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
@@ -54,17 +55,23 @@ export function createRunner({
       const attempts = r.attempts + 1;
       const terminal = managedList(r) || attempts >= MAX_ATTEMPTS;
       // 中断不是失败：进程崩了不该让一条发布白等一分钟，所以立即重排（但计入 attempts）。
+      const publish = terminal && r.kind === "publish" ? getPublishRow(r.target_id) : null;
+      const recorded = publish?.platform === "bilibili" && ["queued", "auto_running", "draft_running"].includes(publish.state)
+        ? handlers.recordedPublishError?.(publish) : null;
+      const unconfirmed = recorded?.code === "result_unconfirmed";
+      const state = unconfirmed ? "done" : terminal ? "failed" : "queued";
       const recovered = db()
         .prepare("UPDATE run SET state=?, attempts=?, lease_until=NULL, last_error=?, run_after=NULL WHERE id=? AND state='running' AND lease_until < ?")
-        .run(terminal ? "failed" : "queued", attempts, "租约过期（进程中断）", r.id, at);
+        .run(state, attempts, unconfirmed ? null : "租约过期（进程中断）", r.id, at);
       if (!recovered.changes) continue;
+      if (unconfirmed) applyPublishError(r.target_id, recorded);
       emit({
         type: "run.interrupted",
         severity: "warn",
         payload: { runId: r.id, kind: r.kind, target: r.target_id, attempts, error_code: "interrupted", message: "租约过期（进程中断）" },
         dedupeKey: `run:${r.id}:interrupted:${attempts}`,
       });
-      log(`[runner] 租约过期 ${r.kind} ${r.target_id} → ${terminal ? "failed" : "queued"}`);
+      log(`[runner] 租约过期 ${r.kind} ${r.target_id} → ${state}`);
     }
   }
 
@@ -299,7 +306,10 @@ export function createRunner({
           recordAccountHealth(run.lane, { state: "expired", last_checked_at: now() });
           emit({
             type: "account.expired", severity: "critical",
-            payload: { accountId: run.lane, ...account, error_code: "auth", message: err.message },
+            payload: {
+              accountId: run.lane, ...account, error_code: "auth", message: err.message,
+              ...bilibiliLoginEvidence(account.platform, "collect", err),
+            },
             dedupeKey: `account:${run.lane}:expired`,
           });
         }

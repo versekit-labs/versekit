@@ -4,9 +4,12 @@
 // 快照、事件。落库是 core 的事（packages/core/src/publish-flow.mjs），所以断言的是「什么都没写」。
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import childProcess, { execFile } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
 import { mockChromeVersion } from "./fixtures/chrome-version.mjs";
 
 mockChromeVersion();
@@ -17,14 +20,24 @@ const posixOnly = process.platform === "win32" && "requires the POSIX shebang bi
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-"));
 
 const core = await import("../../core/src/index.mjs");
+const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
-const { buildHandlers } = await import("../../core/src/adapters.mjs");
+const { buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { collectBudgetDay, showWork } = await import("../../core/src/store.mjs");
-const { createRunner, queueCollect } = await import("../../core/src/runner.mjs");
+const { BACKOFF_MS, MAX_ATTEMPTS, createRunner, queueCollect, queueListNow, queuePublish } = await import("../../core/src/runner.mjs");
+const { CHECK_INTERVAL_MS, sweepAccountChecks } = await import("../../core/src/scheduler.mjs");
 const adapter = (await import("../src/index.mjs")).default;
 
 const db = () => core.open();
+const validated = validateAdapter(adapter);
+const accountState = (accountId) => db().prepare("SELECT state FROM account WHERE id=?").get(accountId).state;
+const expiredEvents = () => db().prepare("SELECT payload_json FROM event WHERE type='account.expired'").all()
+  .map(({ payload_json }) => JSON.parse(payload_json));
+const callLog = join(process.env.HIFABU_HOME, "biliup-calls.log");
+const acceptedLog = join(process.env.HIFABU_HOME, "biliup-accepted.log");
+const calls = () => readFileSync(callLog, "utf8").trim().split("\n").filter(Boolean);
+const refreshUrl = "https://passport.bilibili.com/x/passport-login/oauth2/refresh_token";
 // 声明了 list 的平台 core 不再调单条 collect；它仍是账号作品表没就绪时的退路，这些用例按那条路测。
 const singleCollect = { ...adapter, capabilities: { ...adapter.capabilities, list: "none" } };
 let seq = 0;
@@ -36,19 +49,57 @@ function fakeBiliup() {
   writeFileSync(
     bin,
     `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 const mode = process.env.STYLE || "ok";
-if (mode === "auth") { console.error("请先登录：cookie 已失效"); process.exit(1); }
-if (mode === "stalled" && args.includes("upload")) {
-  setInterval(() => {}, 1000);
-} else {
-  if (mode === "progress" && args.includes("upload")) console.error("上传中 12%\\r上传中 12%\\r上传中 40%\\nUpload completed: clip.mp4");
-  if (mode === "cover" && args.includes("--cover")) { console.error("Error: cover_up error"); process.exit(1); }
-  if (mode === "submit" && args.includes("upload")) { console.error("Error: 投稿结果未知"); process.exit(1); }
-  if (mode === "nobv" && args.includes("list")) { console.log("BV1xx411c7mD  固定标题"); process.exit(0); }
-  if (mode === "nobv") { console.log("上传完成"); process.exit(0); }
-  if (args.includes("list")) { console.log("BV1zz411c7mE  标题"); process.exit(0); }
-  console.log(JSON.stringify({ argv: args, id: "BV1yy411c7mF" }));
+const command = args[2];
+appendFileSync(${JSON.stringify(callLog)}, command + "\\n");
+const reject = (message) => { console.error("Error: " + message); process.exit(1); };
+if (command === "renew") {
+  if (mode === "auth") {
+    console.log("更新cookie");
+    reject(JSON.stringify({ code: -400, message: "PRIVATE_TOKEN /private/cookies.json" }));
+  }
+  if (mode === "offline" || mode === "eof") {
+    reject("error sending request for url (${refreshUrl})" +
+      (mode === "eof" ? "\\n\\nCaused by:\\n    unexpected eof while tunneling" : ""));
+  }
+  if (mode === "renew401") reject("HTTP status client error (401 Unauthorized): not JSON");
+  process.exit(0);
+}
+if (command === "list") {
+  if (mode === "list-failed") reject("PRIVATE_TOKEN /private/cookies.json");
+  console.log("BV1xx411c7mD  固定标题");
+  process.exit(0);
+}
+if (mode === "cover" && args.includes("--cover")) reject("cover_up error");
+if (mode === "stalled") { setInterval(() => {}, 1000); }
+else {
+  if (mode === "progress") console.error("上传中 12%\\r上传中 12%\\r上传中 40%\\nUpload completed: clip.mp4");
+  if (mode === "lease") console.error("Upload completed: clip.mp4");
+  if (mode === "submit" || mode === "disconnect") {
+    if (mode === "disconnect") appendFileSync(${JSON.stringify(acceptedLog)}, "accepted\\n");
+    reject("error sending request for url (https://member.bilibili.com/x/vu/app/add)\\n\\nCaused by:\\n    unexpected eof while tunneling");
+  }
+  if (mode === "upload400") reject(JSON.stringify({ code: -400, message: "PRIVATE_TOKEN" }));
+  if (mode === "upload101") reject('ResponseData { code: -101, message: "PRIVATE_TOKEN" }');
+  if (["nobv", "list-failed", "lease"].includes(mode)) {
+    console.log("上传完成");
+    process.exit(0);
+  }
+  const receipt = (bvid) => '2026-12-25 12:34:56  INFO biliup::uploader::bilibili: ResponseData { code: 0, data: Some(Object {"aid": Number(123), "bvid": String("' + bvid + '")}), message: "0", ttl: Some(1) }';
+  if (mode === "colored" || mode === "conflicting") {
+    const esc = String.fromCharCode(27);
+    console.log(esc + '[2m2026-12-25 12:34:55' + esc + '[0m ' + esc + '[33m WARN' + esc + '[0m ' + esc + '[2mbiliup::uploader::bilibili' + esc + '[0m' + esc + '[2m:' + esc + '[0m 客户端接口已失效, 将使用APP接口');
+    const colored = (line) => line.replace(" INFO ", " " + esc + "[32m INFO" + esc + "[0m ")
+      .replace("biliup::uploader::bilibili:", esc + "[2mbiliup::uploader::bilibili" + esc + "[0m" + esc + "[2m:" + esc + "[0m");
+    console.log(colored(receipt("BV1yy411c7mF")));
+    console.log(colored(receipt(mode === "conflicting" ? "BV1xx411c7mD" : "BV1yy411c7mF")));
+    console.log(colored('2026-12-25 12:34:56  INFO biliup::uploader::bilibili: APP接口投稿成功'));
+  } else {
+    console.log(receipt("BV1yy411c7mF"));
+    console.log("2026-12-25 12:34:56  INFO biliup::uploader::bilibili: APP接口投稿成功");
+  }
 }
 `,
   );
@@ -61,7 +112,11 @@ function seed({ state = "queued", credential = true, scheduledAt = null, title =
   const n = ++seq;
   const credPath = `${process.env.HIFABU_HOME}/cookies-${n}.json`;
   if (credential) {
-    writeFileSync(credPath, JSON.stringify({ cookie_info: { cookies: [{ name: "SESSDATA", value: "x" }, { name: "bili_jct", value: "y" }] } }));
+    writeFileSync(credPath, JSON.stringify({
+      cookie_info: { cookies: [{ name: "SESSDATA", value: "PRIVATE_COOKIE" }, { name: "bili_jct", value: "y" }] },
+      sso: [],
+      token_info: { access_token: "PRIVATE_TOKEN", refresh_token: "PRIVATE_REFRESH", expires_in: 0, mid: 0 },
+    }));
   }
   const asset = `${process.env.HIFABU_HOME}/cut-${n}.mp4`;
   writeFileSync(asset, "fake video");
@@ -82,12 +137,15 @@ function seed({ state = "queued", credential = true, scheduledAt = null, title =
 
 before(() => {
   core.migrate();
+  setLoginRecording(false);
   fakeBiliup();
 });
 
 beforeEach(() => {
   db().exec("DELETE FROM collect_budget; DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM snapshot; DELETE FROM followup; DELETE FROM publish; DELETE FROM work; DELETE FROM account; DELETE FROM run; DELETE FROM event;");
   process.env.STYLE = "ok";
+  writeFileSync(callLog, "");
+  writeFileSync(acceptedLog, "");
 });
 
 test("publish 返回 BV 号与 published，但自己不落库", { skip: posixOnly }, async () => {
@@ -195,8 +253,12 @@ test("ACC-cover-01 投稿组件只有确认卡在传封面时才改用平台默�
   assert.equal(result.state, "published");
   assert.match(result.notes[0], /封面没设上.*上传封面失败/);
 
+  assert.deepEqual(calls(), ["renew", "upload", "upload"]);
   process.env.STYLE = "submit";
-  await assert.rejects(adapter.publish({ publishId }), /投稿结果未知/);
+  const next = seed();
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ cover }), next.publishId);
+  await assert.rejects(adapter.publish(next), { code: "result_unconfirmed" });
+  assert.deepEqual(calls(), ["renew", "upload", "upload", "renew", "upload"]);
 });
 
 test("ACC-v2-confirm-07：上传的是平台稿自己那个语言版本的文件，不是作品表里的第一支成片", { skip: posixOnly }, async () => {
@@ -216,13 +278,6 @@ test("ACC-v2-confirm-07：上传的是平台稿自己那个语言版本的文件
   const viaCore = await adapter.publish({ publishId, asset: short, dryRun: true });
   assert.equal(viaCore.args[1], short);
   assert.notEqual(db().prepare("SELECT asset_path FROM work WHERE id=?").get(workId).asset_path, short);
-});
-
-test("输出里没有 BV 号时回退到 biliup list 找", { skip: posixOnly }, async () => {
-  process.env.STYLE = "nobv";
-  const { publishId } = seed({ title: "固定标题" });
-  const res = await adapter.publish({ publishId });
-  assert.equal(res.id, "BV1xx411c7mD");
 });
 
 test("ACC-pubtimeout-01 B 站只在上传子进程的百分比变化时上报", { skip: posixOnly }, async () => {
@@ -249,7 +304,7 @@ test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中
     onStep: (step) => { if (step === "等待视频上传完成") started.resolve(); },
     onUploadProgress: (value) => progress.push(value),
   });
-  const stopped = assert.rejects(result, /aborted/i);
+  const stopped = assert.rejects(result, { code: "result_unconfirmed" });
   await started.promise;
   t.mock.timers.tick(59e3);
   assert.deepEqual(progress, []);
@@ -279,6 +334,288 @@ test("没有凭证时立刻报人话，不去调 biliup", async () => {
     (err) => err instanceof AdapterError && err.code === "auth",
   );
 });
+
+test("ACC-bili-auth-02 60 秒期限传给每次续期子进程", { skip: posixOnly }, async () => {
+  // This observes execFile's actual options and simulates its timeout callback.
+  const { accountId } = seed();
+  const timeouts = [];
+  const real = childProcess.execFile;
+  try {
+    childProcess.execFile = (_bin, args, options, done) => {
+      assert.equal(args[2], "renew");
+      timeouts.push(options.timeout);
+      done(Object.assign(new Error("PRIVATE stderr"), { killed: true }), "", "");
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(adapter.check({ accountId }), { code: "network_unreachable" });
+    assert.deepEqual(timeouts, [60_000, 60_000]);
+  } finally {
+    childProcess.execFile = real;
+    syncBuiltinESMExports();
+  }
+});
+
+test("ACC-bili-auth-03 解析有颜色的 biliup 0.2.4 回执，同一个 BV 重复输出仍确认成功", { skip: posixOnly }, async () => {
+  process.env.STYLE = "colored";
+  const confirmed = await adapter.publish(seed());
+  assert.equal(confirmed.id, "BV1yy411c7mF");
+
+  process.env.STYLE = "conflicting";
+  await assert.rejects(adapter.publish(seed()), { code: "result_unconfirmed" });
+});
+
+for (const [mode, code, expectedCalls, evidence] of [
+  ["offline", "network_unreachable", 2, null],
+  ["eof", "network_unreachable", 2, null],
+  ["auth", "auth", 1, { platform_error: -400 }],
+  ["renew401", "auth", 1, { http_status: 401 }],
+]) {
+  test(`ACC-bili-auth-01/02/06 续期 ${mode} 保留明确证据，错误不含原始输出`, { skip: posixOnly }, async () => {
+    const { accountId } = seed();
+    process.env.STYLE = mode;
+    await assert.rejects(checkAccount([validated], accountId), (err) => {
+      assert.equal(err.code, code);
+      assert.doesNotMatch(err.message, /PRIVATE_|passport-login|cookies-\d|unexpected eof/);
+      return true;
+    });
+    assert.deepEqual(calls(), Array(expectedCalls).fill("renew"));
+    assert.equal(accountState(accountId), evidence ? "expired" : "ok");
+    const events = expiredEvents();
+    if (!evidence) assert.deepEqual(events, []);
+    else {
+      assert.equal(events.length, 1);
+      assert.equal(events[0].source, "check");
+      for (const [key, value] of Object.entries(evidence)) assert.equal(events[0][key], value);
+    }
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_|passport-login|cookies-\d|更新cookie/);
+  });
+}
+
+for (const mode of ["offline", "auth", "upload101"]) {
+  test(`ACC-bili-auth-01/02/06 发布队列 ${mode} 不放大续期重试或泄露凭证`, { skip: posixOnly }, async () => {
+    const { publishId, accountId } = seed();
+    process.env.STYLE = mode;
+    const id = queuePublish({ id: publishId, accountId });
+    let now = Date.now();
+    const runner = createRunner({ handlers: buildHandlers([validated]), now: () => now });
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      assert.equal(await runner.tick(), mode === "offline" || attempt === 0 ? 1 : 0);
+      now += BACKOFF_MS[attempt] + 1;
+    }
+    assert.equal(await runner.tick(), 0);
+    const row = db().prepare("SELECT state, error_code FROM publish WHERE id=?").get(publishId);
+    if (mode === "offline") {
+      assert.deepEqual(calls(), Array(MAX_ATTEMPTS).fill("renew"));
+      assert.equal(row.error_code, "network_unreachable");
+      assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(id).state, "failed");
+      assert.equal(accountState(accountId), "ok");
+      assert.deepEqual(expiredEvents(), []);
+      assert.equal(db().prepare("SELECT count(*) n FROM event WHERE type='publish.attempt_failed'").get().n, MAX_ATTEMPTS);
+    } else {
+      assert.deepEqual(calls(), mode === "auth" ? ["renew"] : ["renew", "upload"]);
+      assert.equal(row.state, "blocked");
+      assert.equal(row.error_code, "auth");
+      assert.equal(accountState(accountId), "expired");
+      const [event] = expiredEvents();
+      assert.equal(event.source, "publish");
+      assert.equal(event.platform_error, mode === "auth" ? -400 : -101);
+    }
+    const records = db().prepare("SELECT payload_json FROM event").all();
+    assert.doesNotMatch(JSON.stringify(records), /PRIVATE_|passport-login|cookies-\d|unexpected eof/);
+  });
+}
+
+function assertUnconfirmed(publishId, accountId, runId) {
+  const row = db().prepare("SELECT state, error_code, error_message, external_id FROM publish WHERE id=?").get(publishId);
+  assert.equal(row.state, "notify_pending");
+  assert.equal(row.error_code, "result_unconfirmed");
+  assert.match(row.error_message, /B 站创作中心/);
+  assert.equal(row.external_id, null);
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(runId).state, "done");
+  assert.equal(accountState(accountId), "ok");
+  assert.deepEqual(expiredEvents(), []);
+  assert.deepEqual(calls(), ["renew", "upload"]);
+}
+
+for (const [mode, name] of [
+  ["disconnect", "提交后断线"],
+  ["list-failed", "无 BV 且假列表接口失败"],
+  ["nobv", "无 BV 且假列表存在同名旧稿"],
+  ["upload400", "投稿返回 -400"],
+  ["stalled", "core 先超时"],
+]) {
+  test(`ACC-bili-auth-03 ${name}，推进退避后投稿仍只调用一次`, { skip: posixOnly, timeout: 15_000 }, async () => {
+    const { publishId, accountId } = seed({ title: "固定标题" });
+    const cover = join(process.env.HIFABU_HOME, "valid-cover.png");
+    writeFileSync(cover, "cover");
+    db().prepare("UPDATE publish SET overrides_json=? WHERE id=?").run(JSON.stringify({ cover }), publishId);
+    process.env.STYLE = mode;
+    const runId = queuePublish({ id: publishId, accountId });
+    let now = Date.now();
+    const runner = createRunner({ handlers: buildHandlers([validated], { publishMaxMs: 3000 }), now: () => now });
+    assert.equal(await runner.tick(), 1);
+    for (const delay of BACKOFF_MS) {
+      now += delay + 1;
+      assert.equal(await runner.tick(), 0);
+    }
+    assertUnconfirmed(publishId, accountId, runId);
+    if (mode === "disconnect") assert.equal(readFileSync(acceptedLog, "utf8"), "accepted\n");
+  });
+}
+
+test("ACC-bili-auth-03 人工核对确认未发后可明确重发", { skip: posixOnly }, async () => {
+  const { publishId, accountId } = seed();
+  process.env.STYLE = "disconnect";
+  const adapterHandlers = buildHandlers([validated]);
+  const handlers = { ...adapterHandlers, ...createCoreHandlers({ adapters: [validated] }) };
+  const runner = createRunner({ handlers });
+  const runId = queuePublish({ id: publishId, accountId });
+  await runner.tick();
+  assertUnconfirmed(publishId, accountId, runId);
+
+  const retry = handlers["publish.retry"];
+  assert.equal((await retry({ publishId })).requiresConfirmation, true);
+  assert.equal(await runner.tick(), 0);
+  process.env.STYLE = "ok";
+  await retry({ publishId, again: true });
+  assert.equal(await runner.tick(), 1);
+  assert.deepEqual(calls(), ["renew", "upload", "renew", "upload"]);
+  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "published");
+});
+
+for (const attempts of [0, MAX_ATTEMPTS - 1]) {
+  test(`ACC-bili-auth-03 进程退出后租约重领仍待确认（此前已尝试 ${attempts} 次）`, { skip: posixOnly }, async () => {
+    const { publishId, accountId } = seed({ state: "auto_running" });
+    const runId = queuePublish({ id: publishId, accountId });
+    let now = Date.now();
+    db().prepare("UPDATE run SET state='running', attempts=?, lease_until=? WHERE id=?").run(attempts, now + 100, runId);
+    const adapterUrl = new URL("../src/index.mjs", import.meta.url);
+    await assert.rejects(promisify(execFile)(process.execPath, ["--input-type=module", "--eval", `
+      import adapter from ${JSON.stringify(adapterUrl.href)};
+      await adapter.publish({
+        publishId: ${JSON.stringify(publishId)}, onUploadProgress() {},
+        onStep(step) { if (step === "向 B 站提交稿件") process.exit(72); },
+      });
+    `], { env: { ...process.env, STYLE: "lease" }, timeout: 10_000 }), { code: 72 });
+
+    now += 101;
+    const runner = createRunner({ handlers: buildHandlers([validated]), now: () => now });
+    assert.equal(await runner.tick(), attempts === 0 ? 1 : 0);
+    for (const delay of BACKOFF_MS) {
+      now += delay + 1;
+      assert.equal(await runner.tick(), 0);
+    }
+    assertUnconfirmed(publishId, accountId, runId);
+  });
+}
+
+test("ACC-bili-auth-05 周期检查使仍有凭证的过期账号恢复，随后可采集", { skip: posixOnly }, async (t) => {
+  const { accountId, publishId } = seed({ state: "published" });
+  db().prepare("UPDATE publish SET external_id='BV1yy411c7mF' WHERE id=?").run(publishId);
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  process.env.STYLE = "auth";
+  await assert.rejects(checkAccount([validated], accountId), { code: "auth" });
+  assert.equal(accountState(accountId), "expired");
+  const collectId = queueCollect(publishId, accountId);
+  const runner = createRunner({ now: () => Date.now(), handlers: buildHandlers([validateAdapter(singleCollect)]) });
+  assert.equal(await runner.tick(), 0);
+  t.mock.timers.tick(CHECK_INTERVAL_MS - 1);
+  assert.deepEqual(sweepAccountChecks(), []);
+  t.mock.timers.tick(1);
+  process.env.STYLE = "ok";
+  assert.deepEqual(sweepAccountChecks(), [accountId]);
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({
+    code: 0, data: { arc_audits: [{ Archive: { bvid: "BV1yy411c7mF" }, stat: { view: 42 } }] },
+  }));
+  await runner.tick();
+  await runner.tick();
+  assert.equal(accountState(accountId), "ok");
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(collectId).state, "done");
+});
+
+test("ACC-bili-auth-01/06 凭证文件或字段缺失才过期，凭证解析错误保留状态", async () => {
+  for (const [contents, code, issue] of [
+    [null, "auth", "missing_file"], ["{}", "auth", "missing_fields"], ["PRIVATE_TOKEN", "flaky_ui", undefined],
+  ]) {
+    const { accountId, credPath } = seed();
+    if (contents == null) unlinkSync(credPath);
+    else writeFileSync(credPath, contents);
+    await assert.rejects(checkAccount([validated], accountId), { code });
+    assert.equal(accountState(accountId), issue ? "expired" : "ok");
+    const event = expiredEvents().find((payload) => payload.accountId === accountId);
+    assert.equal(event?.credential_issue, issue);
+    assert.equal(event?.platform_error, undefined);
+    assert.equal(event?.http_status, undefined);
+  }
+  assert.deepEqual(calls(), []);
+});
+
+test("ACC-bili-auth-01/06 缺少 biliup 0.2.4 续期必填字段时在本机判定过期", async () => {
+  for (const field of ["expires_in", "mid", "access_token", "refresh_token", "token_info", "sso", "cookie_info"]) {
+    const { accountId, credPath } = seed();
+    const credential = JSON.parse(readFileSync(credPath, "utf8"));
+    const owner = Object.hasOwn(credential, field) ? credential : credential.token_info;
+    delete owner[field];
+    writeFileSync(credPath, JSON.stringify(credential));
+
+    await assert.rejects(checkAccount([validated], accountId), { code: "auth" }, field);
+    assert.equal(accountState(accountId), "expired", field);
+    const event = expiredEvents().find((payload) => payload.accountId === accountId);
+    assert.equal(event?.source, "check", field);
+    assert.equal(event?.credential_issue, "missing_fields", field);
+    assert.equal(event?.platform_error, undefined, field);
+    assert.equal(event?.http_status, undefined, field);
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_|cookies-\d/, field);
+  }
+  assert.deepEqual(calls(), []);
+});
+
+test("ACC-bili-auth-01 续期缺 expires_in 时投稿停止，单独采集仍可使用网页 Cookie", { skip: posixOnly }, async (t) => {
+  const { accountId, publishId, credPath } = seed();
+  const credential = JSON.parse(readFileSync(credPath, "utf8"));
+  delete credential.token_info.expires_in;
+  writeFileSync(credPath, JSON.stringify(credential));
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({ code: 0, data: { arc_audits: [] } }));
+  assert.equal((await adapter.list({ accountId })).complete, true);
+  assert.equal(fetchMock.mock.callCount(), 1);
+
+  queuePublish({ id: publishId, accountId });
+  const runner = createRunner({ handlers: buildHandlers([validated]) });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "blocked");
+  assert.equal(accountState(accountId), "expired");
+  assert.deepEqual(calls(), []);
+});
+
+for (const [label, makeResponse, auth] of [
+  ["401 空正文", () => new Response(null, { status: 401 }), { http_status: 401 }],
+  ["401 非 JSON", () => new Response("PRIVATE_TOKEN /private/cookies", { status: 401 }), { http_status: 401 }],
+  ["-101", () => Response.json({ code: -101, message: "PRIVATE_TOKEN" }), { platform_error: -101 }],
+  ["-400", () => Response.json({ code: -400, message: "PRIVATE_TOKEN login 401" }), null],
+  ["5xx", () => Response.json({ code: -101, message: "PRIVATE_TOKEN" }, { status: 503 }), null],
+  ["网络断开", () => { throw new TypeError("PRIVATE_TOKEN login 401"); }, null],
+  ["非 JSON", () => new Response("PRIVATE_TOKEN login 401"), null],
+]) {
+  test(`ACC-bili-auth-01/06 采集列表 ${label} 按明确证据判断登录`, async (t) => {
+    const { accountId } = seed();
+    t.mock.method(globalThis, "fetch", async () => makeResponse());
+    queueListNow({ id: accountId, platform: "bilibili" });
+    const runner = createRunner({ handlers: createCoreHandlers({ adapters: [validated] }) });
+    assert.equal(await runner.tick(), 1);
+    assert.equal(accountState(accountId), auth ? "expired" : "ok");
+    const [event] = expiredEvents();
+    if (auth) {
+      assert.equal(event.source, "collect");
+      for (const [key, value] of Object.entries(auth)) assert.equal(event[key], value);
+    } else {
+      assert.equal(event, undefined);
+    }
+    const records = db().prepare("SELECT payload_json FROM event").all();
+    assert.doesNotMatch(JSON.stringify(records), /PRIVATE_|\/private\//);
+  });
+}
 
 test("collect 返回指标与来源，不写快照", async () => {
   const { publishId } = seed();
