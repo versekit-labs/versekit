@@ -11,13 +11,12 @@ import { execFile } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { open } from "../../core/src/index.mjs";
 import { getAccount } from "../../core/src/store.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
-import { resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
+import { getPublishRow, publishSubmissionLedger, resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { chromeUserAgent, openAccount } from "../../driver-browser/src/index.mjs";
 import { createBilibiliQrLogin, login, loginStatus, clearCredentials, QR_LOGIN } from "./login.mjs";
@@ -28,20 +27,25 @@ const RELATION_STATS = "https://api.bilibili.com/x/relation/stat";
 /** 平台怪癖写在这里，不进业务逻辑：延时发布必须 ≥4 小时，否则立即发。 */
 const MIN_SCHEDULE_MS = 4.2 * 3600e3;
 
-function biliup(args, { signal, onUploadProgress, onUploaded } = {}) {
+const RENEW_TIMEOUT_MS = 60_000;
+const RENEW_ATTEMPTS = 2;
+const ledger = publishSubmissionLedger("bilibili");
+
+const unconfirmed = () => new AdapterError("result_unconfirmed", "B 站投稿结果待确认，请到 B 站创作中心核对稿件");
+const publishClickError = (publishId) => ledger.hasPublishClick(publishId) ? unconfirmed() : null;
+
+function biliup(args, { signal, onUploadProgress, onUploaded, timeout = signal && onUploadProgress ? 0 : 3600e3 } = {}) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const binary = componentBinary("biliup");
     if (!binary) return reject(new AdapterError("component_missing"));
-    const timeout = signal && onUploadProgress ? 0 : 3600e3;
     let heartbeat;
     const child = execFile(binary, args, { signal, timeout, maxBuffer: 64 << 20, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
       clearInterval(heartbeat);
-      if (err?.code === "ENOENT") return reject(new AdapterError("component_missing", null, { cause: err }));
+      if (err?.code === "ENOENT") return reject(new AdapterError("component_missing"));
       if (err) {
         err.stdout = stdout;
         err.stderr = stderr;
-        err.message = `${err.message}\n${String(stdout ?? "").slice(-800)}${String(stderr ?? "").slice(-800)}`;
         return reject(err);
       }
       resolve(stdout);
@@ -74,44 +78,115 @@ function biliup(args, { signal, onUploadProgress, onUploaded } = {}) {
   });
 }
 
-const isAuthError = (err) =>
-  /登录|login|cookie|未授权|-101|401|csrf/i.test(err?.message ?? "") || /-101/.test(String(err?.stdout ?? ""));
-
-// ------------------------------------------------------------------ 数据
-
-// 标题、正文、话题、元数据由 core 按平台稿解析后传入（ACC-v2-copy-03），这里不再 JOIN work 表。
-function load(publishId, copy = resolvePublishCopy(publishId)) {
-  const db = open();
-  const row = db
-    .prepare(
-      `SELECT p.*, a.platform, a.handle, a.credential_ref, a.id AS account_id
-         FROM publish p
-         JOIN account a ON a.id = p.account_id
-        WHERE p.id = ?`,
-    )
-    .get(publishId);
-  if (!row) throw new Error(`找不到发布：${publishId}`);
-  return { db, row, meta: JSON.parse(copy.metaJson), overrides: copy.overridesJson ? JSON.parse(copy.overridesJson) : {} };
+function loginError({ platformCode, httpStatus, credentialIssue } = {}, message = "B 站登录失效，请重新扫码") {
+  return Object.assign(new AdapterError("auth", message), { platformCode, httpStatus, credentialIssue });
 }
 
-function cookiesOf(credentialRef) {
-  if (!credentialRef) throw new Error("这个 B站账号还没有凭证：在账号页点「重新登录」，用页面扫码完成登录（会自动写入凭证路径）");
-  if (!existsSync(credentialRef)) throw new Error(`B站登录文件不存在：${credentialRef}（在账号页点「重新登录」重新扫码，登录完成后会写回这个路径）`);
-  const parsed = JSON.parse(readFileSync(credentialRef, "utf8"));
-  const list = parsed?.cookie_info?.cookies ?? parsed?.cookies ?? [];
-  const pair = (name) => list.find((c) => c.name === name)?.value;
-  if (!pair("SESSDATA")) throw new Error(`${credentialRef} 里没有 SESSDATA，登录态无效`);
-  return {
-    header: list.map((c) => `${c.name}=${c.value}`).join("; "),
-    sessdata: pair("SESSDATA"),
-    biliJct: pair("bili_jct"),
-    mid: pair("DedeUserID"),
-  };
+// Only inspect the component's terminal error record. A log line, command or URL is not a response.
+function cliFailure(err) {
+  const terminal = String(err.stderr ?? "").split(/\r?\n/).findLast((line) => line.startsWith("Error: ")) ?? "";
+  const detail = terminal.slice(7);
+  const httpStatus = Number(detail.match(/^HTTP(?: status(?: client error| server error)?)? [ (]*(\d{3})\b/)?.[1]);
+  const network = err.killed || err.code === "ABORT_ERR" || /^error sending request for url \(/.test(detail);
+  if (httpStatus) return { httpStatus, network: httpStatus >= 500 };
+  const debugCode = detail.match(/^ResponseData \{ code: (-?\d+),/);
+  if (debugCode) return { platformCode: Number(debugCode[1]) };
+  try {
+    const json = JSON.parse(detail);
+    if (Number.isInteger(json?.code)) return { platformCode: json.code };
+  } catch {}
+  return { network };
+}
+
+function isLoginFailure({ platformCode, httpStatus }, renew = false) {
+  return httpStatus === 401 || platformCode === -101 || (renew && platformCode === -400);
+}
+
+function riskFailure({ platformCode, httpStatus }) {
+  if ([412, 429].includes(httpStatus)) {
+    return Object.assign(archivesRiskError(httpStatus), { httpStatus });
+  }
+  if ([-412, -352].includes(platformCode)) return archivesRiskError(platformCode);
+  return null;
+}
+
+function load(publishId, copy = resolvePublishCopy(publishId)) {
+  const publish = getPublishRow(publishId);
+  if (!publish) throw new AdapterError("unknown", "找不到这条 B 站发布");
+  return { row: { ...publish, credential_ref: getAccount(publish.account_id)?.credential_ref },
+    meta: JSON.parse(copy.metaJson), overrides: copy.overridesJson ? JSON.parse(copy.overridesJson) : {} };
+}
+
+function cookiesOf(credentialRef, { renew = false } = {}) {
+  let contents;
+  try {
+    if (credentialRef) contents = readFileSync(credentialRef, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") throw new AdapterError("flaky_ui", "无法读取 B 站凭证文件，请检查发布机存储");
+  }
+  if (contents === undefined) {
+    const message = credentialRef ? "B 站凭证文件缺失，请重新扫码" : "B 站账号还没有凭证，请重新扫码";
+    throw loginError({ credentialIssue: "missing_file" }, message);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(contents);
+  } catch {
+    throw new AdapterError("flaky_ui", "无法解析 B 站凭证文件，请检查发布机存储");
+  }
+  const list = parsed?.cookie_info?.cookies ?? parsed?.cookies;
+  const cookies = Array.isArray(list) ? list.filter((c) => typeof c?.name === "string" && typeof c.value === "string") : [];
+  const pair = (name) => cookies.find((c) => c.name === name)?.value;
+  const present = (value) => typeof value === "string" && value.trim() !== "";
+  if (!present(pair("SESSDATA")) || (renew &&
+    ![parsed?.token_info?.access_token, parsed?.token_info?.refresh_token].every(present))) {
+    throw loginError({ credentialIssue: "missing_fields" }, "B 站凭证缺少必要字段，请重新扫码");
+  }
+  return { header: cookies.map((c) => `${c.name}=${c.value}`).join("; "), mid: pair("DedeUserID") };
+}
+
+async function renewLogin(credentialRef, { signal, queued = false } = {}) {
+  cookiesOf(credentialRef, { renew: true });
+  // A queued operation already has the runner's retry budget and backoff.
+  const attempts = queued ? 1 : RENEW_ATTEMPTS;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await biliup(["-u", credentialRef, "renew"], { signal, timeout: RENEW_TIMEOUT_MS });
+      return;
+    } catch (err) {
+      if (err instanceof AdapterError) throw err;
+      const failure = cliFailure(err);
+      if (isLoginFailure(failure, true)) throw loginError(failure);
+      const risk = riskFailure(failure);
+      if (risk) throw risk;
+      if (!failure.network) throw new AdapterError("flaky_ui", "B 站续期失败，无法确认登录状态");
+      if (signal?.aborted || attempt === attempts) {
+        throw new AdapterError("network_unreachable", "B 站续期遇到网络故障或超时，请检查网络");
+      }
+    }
+  }
+}
+
+function receiptBvid(output) {
+  // biliup 0.2.4 logs the submission response as a Rust ResponseData debug record.
+  const clean = output.replace(/\x1b\[[0-9;]*m/g, "");
+  const ids = new Set();
+  for (const line of clean.split(/\r?\n/)) {
+    const data = line.match(/^.* INFO +biliup::uploader::bilibili: ResponseData \{ code: 0, data: Some\(Object \{(.*)\}\)/)?.[1];
+    for (const match of data?.matchAll(/(?:^|, )"bvid": String\("(BV[0-9A-Za-z]{10})"\)/g) ?? []) ids.add(match[1]);
+  }
+  return ids.size === 1 ? ids.values().next().value : null;
+}
+
+function coverFailedBeforeSubmit(err) {
+  const detail = String(err.stderr ?? "").split(/\r?\n/).findLast((line) => line.startsWith("Error: "));
+  if (String(err.stdout ?? "").includes("Upload completed:") || String(err.stderr ?? "").includes("Upload completed:")) return false;
+  return /^Error: (?:cover_up error$|cover: |error sending request for url \(https:\/\/member\.bilibili\.com\/x\/vu\/web\/cover\/up\)$)/.test(detail ?? "");
 }
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, queued = false }) {
   const unavailable = !dryRun && componentUnavailable("biliup");
   if (unavailable) throw new AdapterError("component_missing", unavailable);
   const copy = givenCopy ?? resolvePublishCopy(publishId);
@@ -133,7 +208,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
   const asset = given ?? resolvePublishAsset(publishId).asset;
 
-  if (!asset || !existsSync(asset)) throw new AdapterError("asset_invalid", `找不到成片：${asset}`);
+  if (!asset || !existsSync(asset)) throw new AdapterError("asset_invalid", "找不到 B 站投稿成片");
 
   const at = row.scheduled_at ? Number(row.scheduled_at) : null;
   const dtime = at && at > Date.now() + MIN_SCHEDULE_MS ? ["--dtime", String(Math.floor(at / 1000))] : [];
@@ -142,54 +217,53 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   if (dryRun) return { dryRun: true, args: [...args, ...coverArgs], title, tags, tid, ...(notes.length ? { notes } : {}) };
 
+  const recorded = publishClickError(publishId);
+  if (recorded) throw recorded;
+  onStep?.("续期 B 站登录");
+  await renewLogin(row.credential_ref, { signal, queued });
+
+  const upload = (options) => {
+    onStep?.("等待视频上传完成");
+    return biliup(["-u", row.credential_ref, ...args, ...options], {
+      signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
+    });
+  };
+  if (signal?.aborted) throw new AdapterError("timeout", "B 站续期后已中止，尚未上传");
+  // Write before spawning: a killed worker can leave the CLI running or lose its receipt.
+  if (!ledger.recordPublishClick(publishId, Date.now())) throw unconfirmed();
+  let out;
   try {
-    cookiesOf(row.credential_ref); // 先判登录态，避免传给 biliup 一个坏文件
-    onStep?.("续期 B 站登录");
-    await biliup(["-u", row.credential_ref, "renew"], { signal }).catch(() => {});
-    const upload = (options) => {
-      signal?.throwIfAborted();
-      onStep?.("等待视频上传完成");
-      return biliup(["-u", row.credential_ref, ...args, ...options], {
-        signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
-      });
-    };
-    let out;
     try {
       out = await upload(coverArgs);
     } catch (err) {
-      // biliup 在上传视频前先上传封面。只在错误可确定出自该步骤时再用默认封面投稿。
-      if (!cover || !/\bcover_up error\b|\/x\/vu\/web\/cover\/up\b|^\s*(?:Error:\s*)?cover: |^Error:.*(?:封面上传失败|上传封面失败|failed to upload cover)/im.test(err.stderr ?? "")) throw err;
-      signal?.throwIfAborted();
+      if (!cover || signal?.aborted || !coverFailedBeforeSubmit(err)) throw err;
       notes.push("封面没设上：B 站投稿组件上传封面失败");
       out = await upload([]);
     }
-    let bvid = out.match(/BV[0-9A-Za-z]{10}/)?.[0];
-    if (!bvid) {
-      // 投稿成功但输出里没 BV 号：去稿件列表按标题找一次（工厂同款兜底）
-      signal?.throwIfAborted();
-      onStep?.("到 B 站稿件列表核对");
-      const list = await biliup(["-u", row.credential_ref, "list"], { signal }).catch(() => "");
-      bvid = list.split("\n").find((l) => l.includes(title))?.match(/BV[0-9A-Za-z]{10}/)?.[0];
-    }
-    if (!bvid) throw new AdapterError("unknown", `biliup 投稿完成但没有拿到 BV 号，请在创作中心核对：\n${out.slice(-800)}`);
-
-    const url = `https://www.bilibili.com/video/${bvid}/`;
-    const followups = [];
-    // biliup 没有可核实的 AI 声明参数。旧作品未提供字段时按 AI 生成处理。
-    if ((meta.ai_generated ?? true) === true) {
-      followups.push({ kind: "declare_ai_generated", hint: "创作中心：勾选「AI 生成内容」声明" });
-    }
-    if (overrides.collection) {
-      followups.push({ kind: "add_to_collection", hint: `创作中心：加入合集「${overrides.collection}」`, verify: "collection" });
-    }
-
-    return { id: bvid, url, visibility: "public", state: "published", followups, ...(notes.length ? { notes } : {}) };
   } catch (err) {
-    if (err instanceof AdapterError) throw err;
-    const message = String(err?.message ?? err);
-    const detail = err.stderr === undefined ? err : { message: `${err.stderr}\n${err.stdout}` };
-    throw new AdapterError(isAuthError(detail) ? "auth" : "unknown", message);
+    const failure = cliFailure(err);
+    if (!signal?.aborted && (err?.code === "component_missing" || isLoginFailure(failure))) {
+      ledger.clearPublishClick(publishId);
+      throw err?.code === "component_missing" ? err : loginError(failure);
+    }
+    const risk = riskFailure(failure);
+    throw Object.assign(unconfirmed(), risk && { platformCode: risk.platformCode, httpStatus: risk.httpStatus });
   }
+  const bvid = receiptBvid(out);
+  // A list lookup has no correlation ID when the receipt is lost. Even a unique title can belong to an older submission.
+  if (!bvid) throw unconfirmed();
+
+  const url = `https://www.bilibili.com/video/${bvid}/`;
+  const followups = [];
+  // biliup 没有可核实的 AI 声明参数。旧作品未提供字段时按 AI 生成处理。
+  if ((meta.ai_generated ?? true) === true) {
+    followups.push({ kind: "declare_ai_generated", hint: "创作中心：勾选「AI 生成内容」声明" });
+  }
+  if (overrides.collection) {
+    followups.push({ kind: "add_to_collection", hint: `创作中心：加入合集「${overrides.collection}」`, verify: "collection" });
+  }
+
+  return { id: bvid, url, visibility: "public", state: "published", followups, ...(notes.length ? { notes } : {}) };
 }
 
 // ------------------------------------------------------------------ 指标
@@ -218,14 +292,17 @@ async function fetchCollectJson(url, cookies, signal) {
     headers: { "User-Agent": userAgent, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  if ([412, 429].includes(res.status)) {
-    const error = archivesRiskError(res.status);
-    error.httpStatus = res.status;
-    throw error;
-  }
+  const status = { httpStatus: res.status };
+  if (isLoginFailure(status)) throw loginError(status);
+  const httpRisk = riskFailure(status);
+  if (httpRisk) throw httpRisk;
+  if (res.status >= 500) throw new AdapterError("network_unreachable", "B 站采集接口暂时不可用");
   const json = await res.json();
-  if ([-412, -352].includes(Number(json.code))) throw archivesRiskError(json.code);
-  if (json.code !== 0) throw new Error(`bilibili ${new URL(url).pathname}: ${json.code} ${json.message}`);
+  const business = { platformCode: Number(json?.code) };
+  if (isLoginFailure(business)) throw loginError(business);
+  const risk = riskFailure(business);
+  if (risk) throw risk;
+  if (res.ok === false || json?.code !== 0) throw new AdapterError("flaky_ui", "B 站采集接口返回异常");
   return json.data;
 }
 
@@ -269,7 +346,7 @@ export function createBilibiliSample({ open = openAccount, ...options } = {}) {
     checkJson(json) {
       const code = Number(json?.code);
       if ([-412, -352].includes(code)) throw archivesRiskError(code);
-      if (code === -101) throw new AdapterError("auth", "B 站登录过期，请重新扫码");
+      if (code === -101) throw loginError({ platformCode: code });
     },
   }, { ...options, open: (opts) => open({ ...opts, network: "direct", platformLabel: "B 站" }) });
 }
@@ -301,17 +378,10 @@ async function fetchArchives(cookies, { pages = 20, budget, externalId } = {}) {
 
 function archivesFailure(err) {
   if (err instanceof AdapterError) return err;
-  // 页面改版 / 风控 / 登录过期 三者要分开，否则排障只能靠猜
-  const auth = isAuthError(err);
-  return new AdapterError(auth ? "auth" : "flaky_ui", String(err.message).slice(0, 300), { cause: err });
-}
-
-function cookiesForCollect(credentialRef) {
-  try {
-    return cookiesOf(credentialRef);
-  } catch (err) {
-    throw new AdapterError("auth", String(err.message), { cause: err });
+  if (err instanceof TypeError || ["TimeoutError", "AbortError"].includes(err?.name)) {
+    return new AdapterError("network_unreachable", "B 站采集请求遇到网络故障或超时");
   }
+  return new AdapterError("flaky_ui", "无法读取 B 站采集结果");
 }
 
 // ------------------------------------------------------------------ 作品列表
@@ -338,7 +408,7 @@ function postFrom({ Archive: archive, stat }) {
 async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal } = {}) {
   const row = getAccount(accountId);
   if (!row) throw new AdapterError("unknown", `没有这个账号：${accountId}`);
-  const cookies = cookiesForCollect(row.credential_ref);
+  const cookies = cookiesOf(row.credential_ref);
   const posts = [];
   let pages = 0;
   let complete = false;
@@ -349,7 +419,7 @@ async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, 
     } catch (err) {
       if (signal?.aborted) throw new AdapterError("timeout", "B 站作品列表采集已到时限", { cause: err });
       const failure = archivesFailure(err);
-      if (failure.platformCode) failure.platformCode = "bilibili_risk_control";
+      if (failure.code === "platform_reject" && failure.platformCode) failure.platformCode = "bilibili_risk_control";
       throw failure;
     }
   };
@@ -393,7 +463,7 @@ async function collect({ publishId }, budget) {
   const { row } = load(publishId);
   if (!row.external_id) throw new AdapterError("unknown", "这条发布还没有 B站 BV 号，无法采集");
 
-  const cookies = cookiesForCollect(row.credential_ref);
+  const cookies = cookiesOf(row.credential_ref);
   let archives;
   try {
     archives = await fetchArchives(cookies, { budget, externalId: row.external_id });
@@ -419,23 +489,12 @@ async function collect({ publishId }, budget) {
  * 主动探测登录态：能读 cookie 文件，且 biliup 愿意用它 refresh。
  * `renew` 会顺带续期，这是我们想要的副作用——每 6 小时一次，登录态不容易放到过期。
  */
-async function check({ accountId }) {
+async function check({ accountId, queued = false }) {
   const unavailable = componentUnavailable("biliup");
   if (unavailable) throw new AdapterError("component_missing", unavailable);
-  if (!accountId) throw new AdapterError("unknown", "check 需要 accountId");
-  const row = open().prepare("SELECT credential_ref FROM account WHERE id = ?").get(accountId);
-  if (!row) throw new AdapterError("unknown", `没有这个账号：${accountId}`);
-  try {
-    cookiesOf(row.credential_ref);
-  } catch (err) {
-    throw new AdapterError("auth", String(err.message), { cause: err });
-  }
-  try {
-    await biliup(["-u", row.credential_ref, "renew"], { timeout: 60e3 });
-  } catch (err) {
-    if (isAuthError(err)) throw new AdapterError("auth", `biliup 续期失败：${err.message}`.slice(0, 300), { cause: err });
-    throw new AdapterError("flaky_ui", `biliup 调不动：${err.message}`.slice(0, 300), { cause: err });
-  }
+  const account = getAccount(accountId);
+  if (!account) throw new AdapterError("unknown", "找不到这个 B 站账号");
+  await renewLogin(account.credential_ref, { queued });
   return { state: "ok" };
 }
 
@@ -469,6 +528,8 @@ export default {
   logout: ({ accountId, credentialRef = null }) => ({ removed: clearCredentials(accountId, credentialRef) }),
   check,
   publish,
+  publishClickError,
+  clearPublishClick: ledger.clearPublishClick,
   metersCollectPages: true,
   collect,
   list,

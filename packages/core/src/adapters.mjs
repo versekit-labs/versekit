@@ -10,7 +10,7 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
@@ -100,7 +100,7 @@ export async function notifyLogin(accountId, at = Date.now()) {
   }
 }
 
-export async function checkAccount(adapters, accountId, { now = Date.now } = {}) {
+export async function checkAccount(adapters, accountId, { now = Date.now, queued = false } = {}) {
   {
     const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
     let account = open().prepare("SELECT * FROM account WHERE id=?").get(accountId);
@@ -120,7 +120,7 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
     }
 
     try {
-      const health = await adapter.adapter.check({ accountId });
+      const health = await adapter.adapter.check({ accountId, ...(account.platform === "bilibili" && { queued }) });
       const states = ["ok", "expiring", "expired", "banned", "manual"];
       if (!states.includes(health?.state)) {
         throw new Error(`${account.platform} 的 check() 返回了未知状态：${JSON.stringify(health?.state)}`);
@@ -155,11 +155,20 @@ export async function checkAccount(adapters, accountId, { now = Date.now } = {})
         emit({
           type: "account.expired",
           severity: "critical",
-          payload: { accountId, platform: account.platform, handle: account.handle, detail: String(error.message).slice(0, 300) },
+          payload: {
+            accountId, platform: account.platform, handle: account.handle, detail: String(error.message).slice(0, 300),
+            ...bilibiliLoginEvidence(account.platform, "check", error),
+          },
           dedupeKey: `account:${accountId}:expired:${new Date(at).toISOString().slice(0, 10)}`,
         });
       } else {
         mark({ last_checked_at: at });
+        if (!paused && account.platform === "bilibili") {
+          emit({
+            type: "account.check_result", severity: "warn",
+            payload: { accountId, platform: account.platform, source: "check", result: "failed", error_code: error.code, message: error.message },
+          });
+        }
       }
       throw error;
     }
@@ -445,6 +454,7 @@ export function buildHandlers(adapters, {
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
+          ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
             if (!label || finished) return;
             step = String(label).slice(0, 80);
@@ -514,7 +524,7 @@ export function buildHandlers(adapters, {
           : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
             ? { screenshot: err.evidence }
             : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
-        if (evidence || notes.size) {
+        if (evidence || notes.size || (row.platform === "bilibili" && disposition.retryable)) {
           emit({
             type: "publish.attempt_failed",
             severity: "warn",
@@ -592,7 +602,10 @@ export function buildHandlers(adapters, {
           recordAccountHealth(row.account_id, { state: "expired" });
           emit({
             type: "account.expired", severity: "critical", publishId,
-            payload: { accountId: row.account_id, platform: row.platform, handle: row.handle, error_code: "auth", message: error.message },
+            payload: {
+              accountId: row.account_id, platform: row.platform, handle: row.handle, error_code: "auth", message: error.message,
+              ...bilibiliLoginEvidence(row.platform, "collect", error),
+            },
             dedupeKey: `account:${row.account_id}:expired`,
           });
           throw error;
@@ -614,7 +627,7 @@ export function buildHandlers(adapters, {
   }
   // Health checks target an account, not a publish, so this handler exists even when no adapter
   // implements check(): the run then records "probed, but this platform cannot be probed".
-  handlers.check = (run) => checkAccount(adapters, run.target_id);
+  handlers.check = (run) => checkAccount(adapters, run.target_id, { queued: true });
 
   return handlers;
 }

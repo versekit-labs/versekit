@@ -199,17 +199,39 @@ test("ACC-bi-12: platform risk discards the partial capture, records the pause a
   assert.doesNotMatch(payload_json, /PRIVATE_PLATFORM_PAGE/);
 });
 
-test("ACC-bi-12: login expiry and empty responses leave no sample", async () => {
+test("ACC-bili-auth-04/06: direct browser auth only requires a fresh web login", async () => {
   await assert.rejects(capture(handlersFor(() => {})), { code: "samples_empty" });
-  const handlers = handlersFor(() => { throw new AdapterError("auth", "PRIVATE_PLATFORM_PAGE"); });
-  await assert.rejects(capture(handlers), { code: "samples_login_required" });
-  assert.equal(getAccount(account).state, "expired");
+  const handlers = handlersFor(() => {
+    throw Object.assign(new AdapterError("auth", "PRIVATE_PLATFORM_PAGE /private/cookies.json"), { platformCode: -101 });
+  });
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message: biliLoginCopy });
+  assert.equal(getAccount(account).state, "ok");
   assert.deepEqual(list(handlers).samples, []);
+  const { payload, payload_json } = handlers["event.list"]({}).rows.find(({ payload }) => payload.error_code === "samples_login_required");
+  assert.equal(payload.source, "sample");
+  assert.equal(payload.platform_error, -101);
+  assert.doesNotMatch(payload_json, /PRIVATE_PLATFORM_PAGE|\/private\//);
+});
+
+test("ACC-bili-auth-04/06: a deadline with a login page diagnostic leaves B 站 credentials usable", async () => {
+  const before = getAccount(account);
+  const handlers = handlersFor(({ onDiagnostic }) => {
+    onDiagnostic({ stage: "wait_for_api", reason: "login_page", url: "https://passport.bilibili.com/login?token=PRIVATE_TOKEN" });
+    return new Promise(() => {});
+  }, { timeoutMs: 10 });
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message: biliLoginCopy });
+  assert.deepEqual(getAccount(account), before);
+  const { payload, payload_json } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
+  assert.equal(payload.source, "sample");
+  assert.equal(payload.diagnostic.reason, "login_page");
+  assert.equal(payload.platform_error, undefined);
+  assert.doesNotMatch(payload_json, /PRIVATE_TOKEN/);
 });
 
 const dyHost = "creator.douyin.com";
 const dyUrl = `https://${dyHost}`;
 const loginCopy = "先去登录，再取样本。不影响发布。";
+const biliLoginCopy = "请重新登录 B 站网页后再取样本。不影响发布和采集。";
 const failureCopy = "这次没取到，不用处理，我们会查。不影响发布。";
 const responseCount = (domain, count) => [{ domain, type: "XHR", status: 200, count }];
 const douyinFixtureSample = (browser, settleMs = 1) => createDouyin({
@@ -388,13 +410,14 @@ function afterQrPoll(browser, workUrl, result, body) {
 }
 
 async function assertQrSampleLoginFailure(handlers, platform) {
-  await assert.rejects(capture(handlers), { code: "samples_login_required", message: loginCopy });
+  const message = platform === "bilibili" ? biliLoginCopy : loginCopy;
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message });
   assert.deepEqual(list(handlers).samples, []);
-  assert.equal(getAccount(account).state, "expired");
+  assert.equal(getAccount(account).state, platform === "bilibili" ? "ok" : "expired");
   const { payload } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
   const { hostname, pathname } = new URL(SAMPLE_REQUESTS[platform].page);
   assert.equal(payload.error_code, "samples_login_required");
-  assert.equal(payload.message, loginCopy);
+  assert.equal(payload.message, message);
   assert.equal(payload.diagnostic.reason, "login_request");
   assert.deepEqual(payload.diagnostic.location, { domain: hostname, path: pathname });
 }
@@ -551,7 +574,7 @@ for (const fixture of [
       const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
       const read = () => browser.actions.filter(([action]) => action === "read");
       if (code) {
-        const message = state === "expired" ? loginCopy : failureCopy;
+        const message = state === "expired" ? (platform === "bilibili" ? biliLoginCopy : loginCopy) : failureCopy;
         await assert.rejects(capture(handlers), { code, message });
         assert.deepEqual(list(handlers).samples, []);
         const { rows } = handlers["event.list"]({});
@@ -574,7 +597,7 @@ for (const fixture of [
         assert.deepEqual(read(), [["read", workUrl]]);
         assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
       }
-      assert.equal(getAccount(account).state, state);
+      assert.equal(getAccount(account).state, platform === "bilibili" && state === "expired" ? "ok" : state);
       assert.ok(!getAccount(account).paused_until);
     });
   }

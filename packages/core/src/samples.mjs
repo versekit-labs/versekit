@@ -3,6 +3,7 @@
 import { emit, newId, open } from "./index.mjs";
 import { getAccount, collectBudgetDay, reserveCollectPage, pauseForPlatformError, recordAccountHealth } from "./store.mjs";
 import { dailyCollectPages, DAILY_MS } from "./collect-plan.mjs";
+import { bilibiliLoginEvidence } from "./publish-flow.mjs";
 import { pausedAccountIds } from "./egress.mjs";
 import { SampleUploadError, uploadSample } from "./stats-push.mjs";
 
@@ -117,7 +118,12 @@ function withDiagnostic(err, raw, fallbackReason) {
   return err;
 }
 
-function expireSampleAccount(account, now) {
+function sampleLoginRequired(account, now, cause) {
+  if (account.platform === "bilibili") {
+    const failure = error("samples_login_required", "请重新登录 B 站网页后再取样本。不影响发布和采集。");
+    failure.loginEvidence = bilibiliLoginEvidence(account.platform, "sample", cause);
+    return failure;
+  }
   recordAccountHealth(account.id, { state: "expired", last_checked_at: now() });
   return needsLogin();
 }
@@ -133,7 +139,7 @@ function captureError(err, account, now) {
     pause: err?.pause && { code: platformCode, until: err.pause.until, banned: err.pause.banned },
   }, "samples.capture", now());
   if (paused) return error("samples_risk_control", message);
-  if (err?.code === "auth") return expireSampleAccount(account, now);
+  if (err?.code === "auth") return sampleLoginRequired(account, now, err);
   if (err?.code === "browser_window_open" || err?.code === "login_window_open") {
     return error("samples_browser_busy", "先关掉那个窗口，再取样本。不影响发布。");
   }
@@ -227,7 +233,7 @@ async function captureResponses(adapter, account, request, payload, now, timeout
     if (signal.reason?.code === "samples_timeout") {
       // The deadline can win the race before the adapter finishes closing its tab.
       if (sampleLoginReasons.has(diagnostic?.reason)) {
-        throw withDiagnostic(expireSampleAccount(account, now), diagnostic, "login_required");
+        throw withDiagnostic(sampleLoginRequired(account, now), diagnostic, "login_required");
       }
       throw withDiagnostic(signal.reason, diagnostic, "timeout");
     }
@@ -263,6 +269,7 @@ export function createSampleHandlers({ byPlatform, offline, access, now = Date.n
       emit({ type: "component.failed", severity: "warn", payload: {
         component: `samples.${operation}`, ...context, error_code: safe.code, message: safe.message,
         ...(safe instanceof SampleError && safe.diagnostic && { diagnostic: safe.diagnostic }),
+        ...safe.loginEvidence,
       } });
     } catch {
       log(`[samples.${operation}] ${safe.code} ${safe.message}（无法保存事件）`);
