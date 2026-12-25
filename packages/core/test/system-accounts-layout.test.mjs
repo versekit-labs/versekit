@@ -28,6 +28,7 @@ async function openSystem({
   onDelete = null,
   onPost = null,
   samples = null,
+  eventRows = [],
   hash = "",
 } = {}) {
   const requests = [];
@@ -72,9 +73,10 @@ async function openSystem({
       const args = body ? JSON.parse(body) : undefined;
       requests.push({ method, path, args });
       const ok = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
-      const fail = (message, status = 400) => ({ ok: false, status, json: async () => ({ ok: false, error: { message } }) });
+      const fail = (message, status = 400, code) => ({ ok: false, status, json: async () => ({ ok: false, error: { message, code } }) });
       if (path === "/api/bootstrap") return ok({ current, groups, accounts: accounts.map((a) => ({ ...a, groupId: a.groupId ?? current?.id })) });
       if (path === "/api/samples" && samples) return ok(samples);
+      if (path === "/api/events?limit=200") return ok({ rows: eventRows });
       if (method === "DELETE" && path.startsWith("/api/samples/")) return ok({ deleted: true });
       if (path.startsWith("/api/accounts?")) {
         const gid = new URLSearchParams(path.split("?")[1]).get("group");
@@ -93,7 +95,7 @@ async function openSystem({
       }
       if (method === "POST" && onPost) {
         const res = await onPost(path, args);
-        if (res) return res.error ? fail(res.error) : ok(res);
+        if (res) return res.error ? fail(res.error, 400, res.code) : ok(res);
       }
       if (path === "/api/platforms") return ok({ platforms });
       if (path.startsWith("/api/machine")) return ok(machine);
@@ -348,3 +350,69 @@ test("ACC-bi-12：系统页只给支持取样的账号显示入口，能审核�
   assert(!page.html.includes("查看要发送的内容"));
   assert.equal(page.requests.filter(({ path }) => path.endsWith("/send")).length, 1);
 });
+
+test("ACC-bi-13：取样失败后系统页保留技术诊断，并给需要登录的账号一个登录入口", async () => {
+  const now = Date.now();
+  const eventRows = [];
+  const page = await openSystem({
+    accounts: [{ id: "dy", platform: "douyin", state: "ok", last_ok_at: now }],
+    samples: { platforms: [{ platform: "douyin", purpose: "需要抖音的数据样本。" }], samples: [] },
+    eventRows,
+    onPost(path) {
+      if (path !== "/api/samples/capture") return;
+      const error = "先去登录，再取样本。不影响发布。";
+      const code = "samples_login_required";
+      eventRows.push({
+        created_at: now + 1,
+        payload: { component: "samples.capture", accountId: "dy", error_code: code, message: error, diagnostic: {
+          stage: "wait_for_api", reason: "login_request",
+          location: { domain: "creator.douyin.com", path: "/content/<x>" },
+          responses: [{ domain: "creator.douyin.com", type: "XHR", status: 200, count: 13 }],
+        } },
+      });
+      return { error, code };
+    },
+  });
+  await page.click({ sampleCapture: "dy" });
+  assert.match(page.html, /先去登录，再取样本。不影响发布。/);
+  assert.match(page.html, /data-login="dy"[^>]*>去登录/);
+  assert.match(page.html, /<summary>取样诊断<\/summary>/);
+  assert.match(page.html, /samples_login_required · 等接口 · 页面请求登录二维码或轮询扫码结果/);
+  assert.match(page.html, /creator\.douyin\.com\/content\/&lt;x&gt;/);
+  assert.match(page.html, /creator\.douyin\.com · XHR · 200（13 次）/);
+  assert.doesNotMatch(page.html, /data-sample-send/);
+});
+
+for (const { label, offsets, showFailure } of [
+  { label: "只有失败，没有待发送样本", offsets: [], showFailure: true },
+  { label: "待发送样本比失败早 5 秒", offsets: [-5_000], showFailure: true },
+  { label: "最新的待发送样本比失败晚 5 秒", offsets: [-5_000, 5_000], showFailure: false },
+]) {
+  test(`ACC-bi-13：重新打开系统页，${label}`, async () => {
+    const failedAt = Date.now() - 10_000;
+    const message = "先去登录，再取样本。不影响发布。";
+    const samples = offsets.map((offset, index) => ({
+      id: `sample-${index}`, accountId: "dy", platform: "douyin", capturedAt: failedAt + offset,
+      fieldCount: 1, responseCount: 1, responses: [],
+    }));
+    const page = await openSystem({
+      accounts: [{ id: "dy", platform: "douyin", state: "expired", last_ok_at: failedAt - 60_000 }],
+      samples: { platforms: [{ platform: "douyin", purpose: "需要抖音的数据样本。" }], samples },
+      eventRows: [{
+        created_at: failedAt,
+        payload: { component: "samples.capture", accountId: "dy", error_code: "samples_login_required", message, diagnostic: {
+          stage: "wait_for_api", reason: "login_request", responses: [],
+        } },
+      }],
+    });
+
+    assert.equal(page.html.includes(message), showFailure);
+    assert.equal(page.html.includes('<details class="sample-diagnostic" data-sample-diagnostic="dy"'), showFailure);
+    assert.equal(page.html.includes("samples_login_required · 等接口 · 页面请求登录二维码或轮询扫码结果"), showFailure);
+    assert.equal(page.html.includes("这份样本是在本次取样失败前取得的。"), showFailure && samples.length > 0);
+    assert.equal((page.html.match(/data-sample-send=/g) ?? []).length, samples.length);
+    for (const { id } of samples) {
+      assert.match(page.html, new RegExp(`<button[^>]*data-sample-send="${id}"[^>]*>发送</button>`));
+    }
+  });
+}

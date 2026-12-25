@@ -1,97 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
 import bilibili, { createBilibiliSample } from "../../adapter-bilibili/src/index.mjs";
 import douyin, { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
 import shipinhao from "../../adapter-shipinhao/src/index.mjs";
 import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../../core/src/samples.mjs";
 import { createBrowserSample } from "../src/web-sample.mjs";
 
-const accountId = "fixture-account";
+import { accountId, json, mockBrowser } from "./fixtures/sample-browser.mjs";
+
 const douyinPage = SAMPLE_REQUESTS.douyin.page;
 const biliPage = SAMPLE_REQUESTS.bilibili.page;
 const detailPage = `${biliPage}/fixture-detail?bvid=BV1aa411c7mA`;
-const json = (url, body = '{"count":1}', options = {}) => ({ url, body, ...options });
-
-function mockBrowser(pages) {
-  const actions = [];
-  const listeners = new Set();
-  const bodies = new Map();
-  let current;
-  let location;
-  let requestNumber = 0;
-
-  function emit(method, params) {
-    for (const listener of listeners) listener({ method, params });
-  }
-
-  function sendFixture({ url, body, method = "GET", mimeType = "application/json", status = 200, bytes, base64Encoded, from }) {
-    const requestId = String(++requestNumber);
-    if (from) emit("Network.requestWillBeSent", { requestId, request: { url: from, method: "POST" } });
-    emit("Network.requestWillBeSent", { requestId, request: { url, method, headers: { Cookie: "secret" }, postData: "private" } });
-    emit("Network.responseReceived", { requestId, type: "XHR", response: { url, status, mimeType } });
-    emit("Network.dataReceived", { requestId, dataLength: bytes ?? Buffer.byteLength(body) });
-    bodies.set(requestId, { url, body: base64Encoded ? Buffer.from(body).toString("base64") : body, base64Encoded });
-    emit("Network.loadingFinished", { requestId });
-  }
-
-  const root = {
-    clientHeight: 900,
-    scrollHeight: 1800,
-    scrollBy({ top }) {
-      actions.push(["scroll", top]);
-      current.onScroll?.forEach(sendFixture);
-    },
-  };
-  const tab = {
-    onEvent(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    async send(method, params) {
-      switch (method) {
-        case "Network.enable":
-          actions.push(["listen"]);
-          return {};
-        case "Page.navigate":
-          actions.push(["navigate", params.url]);
-          assert.ok(listeners.size, "listen before starting initial page requests");
-          current = pages[params.url];
-          assert.ok(current, "only offline fixture pages can be opened");
-          location = new URL(current.redirect ?? params.url);
-          current.responses?.forEach(sendFixture);
-          return {};
-        case "Network.getResponseBody": {
-          const { url, body, base64Encoded } = bodies.get(params.requestId);
-          actions.push(["read", url]);
-          return { body, base64Encoded };
-        }
-        default:
-          assert.fail(`Unexpected browser command ${method}`);
-      }
-    },
-    async eval(fn, ...args) {
-      const body = { innerText: current.text ?? "Works" };
-      const document = {
-        body, readyState: "complete", title: current.title ?? "Creator center", scrollingElement: root,
-        querySelector: (selector) => selector === "body" ? body : null,
-        querySelectorAll: (selector) => selector === "a[href]" ? (current.links ?? []).map((href) => ({ href })) : [],
-      };
-      return runInNewContext(`(${fn})(...args)`, { args, URL, URLSearchParams, location, document });
-    },
-    async close() { actions.push(["close", "sample-tab"]); },
-  };
-  return {
-    actions, listeners,
-    async open(opts) {
-      assert.equal(opts.accountId, accountId);
-      assert.equal(opts.background, true);
-      if (opts.platformLabel) assert.equal(opts.network, "direct");
-      actions.push(["open", "sample-tab"]);
-      return tab;
-    },
-  };
-}
 
 function fixtureSample(mock, platform = "douyin") {
   const driver = { open: mock.open, pollMs: 1, settleMs: 1 };
@@ -141,10 +60,10 @@ test("ACC-bi-12: only exact HTTPS hosts and JSON responses are read, including p
 });
 
 test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the page, then reads both configured hosts", async () => {
-  const listApi = "https://member.bilibili.com/x/video";
-  const detailApi = "https://api.bilibili.com/x/data";
+  const listApi = "https://member.bilibili.com/x/web/archives";
+  const detailApi = "https://api.bilibili.com/x/relation/stat";
   const initial = {
-    responses: [json(listApi)],
+    responses: [json(listApi, '{"code":0,"data":{"arc_audits":[]}}')],
     links: [
       "https://api.bilibili.com/platform/data-up/fixture-detail?bvid=BV1bb411c7mB",
       "https://member.bilibili.com/platform/upload/edit?bvid=BV1bb411c7mB",
@@ -152,7 +71,7 @@ test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the 
       `${biliPage}/BV1bb411c7mB`,
     ],
   };
-  const mock = mockBrowser({ [biliPage]: initial, [detailPage]: { responses: [json(detailApi)] } });
+  const mock = mockBrowser({ [biliPage]: initial, [detailPage]: { responses: [json(detailApi, '{"code":0,"data":{"follower":48}}')] } });
   const { done, responses } = capture(fixtureSample(mock, "bilibili"), "bilibili");
   await done;
   assert.deepEqual(responses.map(({ url }) => url), [listApi, detailApi]);
@@ -165,11 +84,12 @@ test("ACC-bi-12: Bilibili uses the first same-origin archive data link from the 
 });
 
 test("ACC-bi-12: Bilibili keeps the index sample if the DOM has no detail link", async () => {
-  const raw = "https://member.bilibili.com/x/video";
-  const mock = mockBrowser({ [biliPage]: { responses: [json(raw)] } });
+  const raw = "https://member.bilibili.com/x/web/archives";
+  const body = '{"code":0,"data":{"arc_audits":[]}}';
+  const mock = mockBrowser({ [biliPage]: { responses: [json(raw, body)] } });
   const { done, responses } = capture(fixtureSample(mock, "bilibili"), "bilibili");
   await done;
-  assert.deepEqual(responses, [{ url: raw, method: "GET", body: '{"count":1}' }]);
+  assert.deepEqual(responses, [{ url: raw, method: "GET", body }]);
   assert.deepEqual(mock.actions.filter(([action]) => action === "navigate"), [["navigate", biliPage]]);
 });
 
@@ -178,7 +98,7 @@ test("ACC-bi-12: stop at the count, byte and callback limits before reading more
   const second = "https://creator.douyin.com/api/second";
   for (const [name, limits, keepGoing] of [
     ["count", { responses: 1 }, true],
-    ["bytes", { bytes: 4 }, true],
+    ["bytes", { bytes: 2 }, true],
     ["callback", {}, false],
   ]) {
     await t.test(name, async () => {
@@ -207,11 +127,26 @@ test("ACC-bi-12: the deadline interrupts an idle tab before the first scroll, an
   assert.equal(mock.actions.filter(([action]) => action === "open").length, 1);
 });
 
+test("ACC-bi-13: the browser deadline preserves login evidence before grace ends", async () => {
+  const mock = mockBrowser({ [douyinPage]: { title: "扫码登录" } });
+  const sample = createBrowserSample({
+    platform: "douyin", label: "抖音", loginNotice: "扫码登录",
+  }, { open: mock.open, settleMs: 1000 });
+  const { done, responses } = capture(sample, "douyin", { limits: { ...SAMPLE_LIMITS, timeoutMs: 40 } });
+  await assert.rejects(done, (error) => {
+    assert.equal(error.code, "auth");
+    assert.equal(error.sampleDiagnostic.reason, "login_page");
+    return true;
+  });
+  assert.deepEqual(responses, []);
+  assert.deepEqual(mock.actions.at(-1), ["close", "sample-tab"]);
+});
+
 test("ACC-bi-12: stop immediately on HTTP risk, a validation page, Bilibili risk codes, or login expiry", async (t) => {
   for (const [name, platform, spec, code, platformCode] of [
     ["429", "shipinhao", { responses: [json("https://channels.weixin.qq.com/api", "", { status: 429, mimeType: "text/html" })] }, "platform_reject", "shipinhao_risk_control"],
     ["validation", "douyin", { title: "请完成安全验证", responses: [json("https://creator.douyin.com/api")] }, "platform_reject", "douyin_risk_control"],
-    ["-352", "bilibili", { responses: [json("https://member.bilibili.com/x/data", '{"code":-352}')] }, "platform_reject", "-352"],
+    ["-352", "bilibili", { responses: [json("https://member.bilibili.com/x/web/archives", '{"code":-352}')] }, "platform_reject", "-352"],
     ["login", "shipinhao", { redirect: "https://channels.weixin.qq.com/login.html", text: "输入验证码" }, "auth", undefined],
   ]) {
     await t.test(name, async () => {

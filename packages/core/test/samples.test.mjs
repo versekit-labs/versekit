@@ -11,6 +11,10 @@ import { tokenHash } from "../../cloud/src/google.mjs";
 import { createCloudServer } from "../../cloud/src/server.mjs";
 import { callCloud } from "../../cloud/src/transport.mjs";
 import { close as closeServer, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
+import { createBilibiliSample } from "../../adapter-bilibili/src/index.mjs";
+import { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
+import { createShipinhaoSample } from "../../adapter-shipinhao/src/index.mjs";
+import { json, mockBrowser } from "../../driver-browser/test/fixtures/sample-browser.mjs";
 import { cardCallbackValue } from "../src/commands.mjs";
 import { DAILY_MS } from "../src/collect-plan.mjs";
 import { createDispatcher } from "../src/daemon.mjs";
@@ -50,13 +54,12 @@ afterEach(() => {
   else process.env.HIFABU_HOME = previousHome;
 });
 
-const handlersFor = (sample, { access, timeoutMs, offline } = {}) => createCoreHandlers({
+const handlersFor = (sample, { access, timeoutMs, offline, samplePlatform = platform } = {}) => createCoreHandlers({
   offline,
   collectClock: { now: () => time },
   samples: { access, timeoutMs },
   adapters: [
-    { platform, adapter: { sample } },
-    { platform: "douyin", adapter: {} },
+    { platform: samplePlatform, adapter: { sample } },
     { platform: "xiaohongshu", adapter: { sample } },
   ],
 });
@@ -202,6 +205,465 @@ test("ACC-bi-12: login expiry and empty responses leave no sample", async () => 
   await assert.rejects(capture(handlers), { code: "samples_login_required" });
   assert.equal(getAccount(account).state, "expired");
   assert.deepEqual(list(handlers).samples, []);
+});
+
+const dyHost = "creator.douyin.com";
+const dyUrl = `https://${dyHost}`;
+const loginCopy = "先去登录，再取样本。不影响发布。";
+const failureCopy = "这次没取到，不用处理，我们会查。不影响发布。";
+const responseCount = (domain, count) => [{ domain, type: "XHR", status: 200, count }];
+const douyinFixtureSample = (browser, settleMs = 1) => createDouyin({
+  driver: { openAccount: browser.open },
+  sampleTiming: { pollMs: 1, settleMs },
+}).sample;
+
+for (const fixture of [
+  {
+    name: "inline QR notice on a long creator page",
+    page: { text: "PRIVATE_PLATFORM_PAGE".repeat(40), inline: ["请使用抖音 APP 扫码登录"] },
+    state: "expired", code: "samples_login_required", message: loginCopy, stage: "wait_for_api",
+    reason: "login_page", path: "/creator-micro/content/manage",
+  },
+  {
+    name: "QR polling with a ready-looking page",
+    page: { responses: Array.from({ length: 30 }, () =>
+      json(`${dyUrl}/passport/web/check_qrconnect/?token=PRIVATE_QUERY`, '{"msg":"PRIVATE_BODY"}')) },
+    state: "expired", code: "samples_login_required", message: loginCopy, stage: "wait_for_api",
+    reason: "login_request", path: "/creator-micro/content/manage", responses: responseCount(dyHost, 30),
+  },
+  {
+    name: "the account browser is already occupied",
+    openError: Object.assign(new Error("PRIVATE_PLATFORM_PAGE"), { code: "browser_window_open" }),
+    code: "samples_browser_busy", message: "先关掉那个窗口，再取样本。不影响发布。",
+    stage: "open_browser", reason: "browser_in_use",
+  },
+  {
+    name: "redirect off the platform",
+    page: { redirect: "https://example.invalid/video/123456789?auth=PRIVATE_QUERY#PRIVATE_HASH" },
+    code: "samples_capture_failed", message: failureCopy, stage: "wait_for_api",
+    reason: "unexpected_site", domain: "example.invalid", path: "/video/<x>",
+  },
+  {
+    name: "no network responses",
+    page: {}, code: "samples_empty", message: failureCopy, stage: "wait_for_api",
+    reason: "no_responses", path: "/creator-micro/content/manage",
+  },
+  {
+    name: "only non-work JSON",
+    page: { responses: [json(`${dyUrl}/api/config?key=PRIVATE_QUERY`, '{"notice":"PRIVATE_BODY"}')] },
+    code: "samples_empty", message: failureCopy, stage: "wait_for_api",
+    reason: "no_data_responses", path: "/creator-micro/content/manage", responses: responseCount(dyHost, 1),
+  },
+]) {
+  test(`ACC-bi-13: ${fixture.name}`, async () => {
+    open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run("douyin", account);
+    const mock = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: fixture.page }, { openError: fixture.openError });
+    const handlers = handlersFor(douyinFixtureSample(mock), { samplePlatform: "douyin" });
+    await assert.rejects(capture(handlers), { code: fixture.code, message: fixture.message });
+    assert.deepEqual(list(handlers).samples, []);
+    assert.equal(getAccount(account).state, fixture.state ?? "ok");
+    const { rows } = handlers["event.list"]({});
+    const event = rows.find(({ payload }) => payload?.component === "samples.capture");
+    assert.equal(event.payload.error_code, fixture.code);
+    assert.equal(event.payload.message, fixture.message);
+    assert.deepEqual(event.payload.diagnostic, {
+      stage: fixture.stage, reason: fixture.reason,
+      ...(fixture.path && { location: { domain: fixture.domain ?? dyHost, path: fixture.path } }),
+      responses: fixture.responses ?? [],
+    });
+    assert.doesNotMatch(event.payload_json, /PRIVATE_|Cookie|secret|postData/);
+    if (fixture.reason.startsWith("login")) {
+      assert.ok(!mock.actions.some(([action]) => action === "read" || action === "scroll"));
+    }
+  });
+}
+
+const wxHost = "channels.weixin.qq.com";
+const wxPosts = `https://${wxHost}/micro/content/cgi-bin/mmfinderassistant-bin/post/post_list`;
+const emptyShipinhaoList = (errCode) => ({ errCode, data: { list: [], totalCount: 0 } });
+
+const sampleResponseFixtures = [
+  {
+    platform: "bilibili",
+    makeSample: (browser, settleMs = 1) => createBilibiliSample({ open: browser.open, pollMs: 1, settleMs }),
+    configUrl: "https://api.bilibili.com/x/data/config",
+    configBody: { code: 0, data: { theme: "light" } },
+    workUrl: "https://member.bilibili.com/x/web/archives",
+    workList: (code) => ({ code, data: { arc_audits: [] } }),
+  },
+  {
+    platform: "douyin",
+    makeSample: douyinFixtureSample,
+    configUrl: `${dyUrl}/janus/douyin/creator/pc/work_list/config`,
+    configBody: { status_code: 0, data: { theme: "light" } },
+    workUrl: `${dyUrl}/janus/douyin/creator/pc/work_list`,
+    workList: (status_code) => ({ status_code, aweme_list: [] }),
+  },
+  {
+    platform: "shipinhao",
+    makeSample: (browser, settleMs = 1) => createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs }),
+    configUrl: `https://${wxHost}/micro/content/cgi-bin/mmfinderassistant-bin/post/list/config`,
+    configBody: { errCode: 0, data: { theme: "light" } },
+    workUrl: wxPosts,
+    workList: emptyShipinhaoList,
+  },
+];
+
+for (const { platform, makeSample, configUrl, configBody, workUrl, workList } of sampleResponseFixtures) {
+  for (const { name, url, body, success } of [
+    { name: "configuration JSON only", url: configUrl, body: configBody },
+    { name: "work response with an error code", url: workUrl, body: workList(1) },
+    { name: "work response without a status code", url: workUrl, body: workList(undefined) },
+    { name: "known work endpoint without a work list", url: workUrl, body: configBody },
+    { name: "successful empty work list", url: workUrl, body: workList(0), success: true },
+  ]) {
+    test(`ACC-bi-13: ${platform} handles ${name}`, async () => {
+      open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      const browser = mockBrowser({
+        [SAMPLE_REQUESTS[platform].page]: { responses: [json(url, JSON.stringify(body))] },
+      });
+      const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
+      if (success) {
+        const { sample } = await capture(handlers);
+        assert.equal(sample.responseCount, 1);
+        assert.deepEqual(sample.responses[0].response, body);
+        assert.deepEqual(list(handlers).samples, [sample]);
+      } else {
+        await assert.rejects(capture(handlers), { code: "samples_empty", message: failureCopy });
+        assert.deepEqual(list(handlers).samples, []);
+        const { rows } = handlers["event.list"]({});
+        const { payload } = rows.find(({ type }) => type === "component.failed");
+        assert.equal(payload.diagnostic.reason, "no_data_responses");
+        assert.deepEqual(payload.diagnostic.responses, responseCount(new URL(url).hostname, 1));
+      }
+      assert.equal(getAccount(account).state, "ok");
+    });
+  }
+}
+
+const wechatFrame = "https://open.weixin.qq.com/connect/qrconnect";
+
+function afterQrPoll(browser, workUrl, result, body) {
+  const requestId = "work-list-request";
+  return {
+    ...browser,
+    async open(options) {
+      const tab = await browser.open(options);
+      let started = false;
+      let timer;
+      return {
+        ...tab,
+        onEvent(listener) {
+          const unlisten = tab.onEvent((event) => {
+            listener(event);
+            if (started || event.method !== "Network.loadingFinished") return;
+            started = true;
+            const emit = (method, params = {}) => listener({ method, params: { requestId, ...params } });
+            emit("Network.requestWillBeSent", { request: { url: workUrl, method: "POST" } });
+            if (result === "failed") emit("Network.loadingFailed");
+            if (result === "valid") {
+              timer = setTimeout(() => {
+                emit("Network.responseReceived", {
+                  type: "XHR", response: { url: workUrl, status: 200, mimeType: "application/json" },
+                });
+                emit("Network.loadingFinished");
+              }, 20);
+            }
+          });
+          return () => {
+            clearTimeout(timer);
+            unlisten();
+          };
+        },
+        async send(method, params) {
+          if (method === "Network.getResponseBody" && params.requestId === requestId && result === "valid") {
+            browser.actions.push(["read", workUrl]);
+            return { body: JSON.stringify(body) };
+          }
+          return tab.send(method, params);
+        },
+      };
+    },
+  };
+}
+
+async function assertQrSampleLoginFailure(handlers, platform) {
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message: loginCopy });
+  assert.deepEqual(list(handlers).samples, []);
+  assert.equal(getAccount(account).state, "expired");
+  const { payload } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
+  const { hostname, pathname } = new URL(SAMPLE_REQUESTS[platform].page);
+  assert.equal(payload.error_code, "samples_login_required");
+  assert.equal(payload.message, loginCopy);
+  assert.equal(payload.diagnostic.reason, "login_request");
+  assert.deepEqual(payload.diagnostic.location, { domain: hostname, path: pathname });
+}
+
+for (const pending of [true, false]) {
+  test(`ACC-bi-13: Douyin round 3 inline QR and completed poll ${pending ? "with a hung work request" : "without a work request"}`, async () => {
+    open().prepare("UPDATE account SET platform = 'douyin', state = 'ok' WHERE id = ?").run(account);
+    const browser = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: {
+      inline: ["请使用抖音 APP 扫码登录"],
+      responses: [json(`${dyUrl}/passport/web/check_qrconnect/`)],
+    } });
+    const workUrl = `${dyUrl}/janus/douyin/creator/pc/work_list`;
+    const driver = pending ? afterQrPoll(browser, workUrl, "pending") : browser;
+    const { sample } = createDouyin({ driver: { openAccount: driver.open } });
+    let endedBeforeDeadline;
+    const handlers = handlersFor(async (options) => {
+      try {
+        await sample(options);
+      } finally {
+        endedBeforeDeadline = !options.signal.aborted;
+      }
+    }, { samplePlatform: "douyin", timeoutMs: 3200 });
+    await assertQrSampleLoginFailure(handlers, "douyin");
+    assert.equal(endedBeforeDeadline, true);
+    assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
+  });
+}
+
+for (const [name, result] of [
+  ["valid data takes precedence over login evidence", "valid"],
+  ["login evidence takes precedence over timeout", "pending"],
+  ["no evidence is a timeout", "none"],
+]) {
+  test(`ACC-bi-13: at the total deadline ${name}`, async () => {
+    open().prepare("UPDATE account SET platform = 'douyin', state = 'ok' WHERE id = ?").run(account);
+    const url = result === "none" ? `${dyUrl}/api/config` : `${dyUrl}/passport/web/check_qrconnect/`;
+    const browser = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: { responses: [json(url)] } });
+    const body = { status_code: 0, aweme_list: [] };
+    const driver = afterQrPoll(browser, `${dyUrl}/janus/douyin/creator/pc/work_list`, result, body);
+    const { sample } = createDouyin({ driver: { openAccount: driver.open } });
+    const handlers = handlersFor(sample, { samplePlatform: "douyin", timeoutMs: 1000 });
+    if (result === "valid") {
+      const { sample: captured } = await capture(handlers);
+      assert.equal(captured.responseCount, 1);
+      assert.deepEqual(captured.responses[0].response, body);
+      assert.deepEqual(list(handlers).samples, [captured]);
+      assert.equal(getAccount(account).state, "ok");
+      assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
+    } else if (result === "pending") {
+      await assertQrSampleLoginFailure(handlers, "douyin");
+    } else {
+      await assert.rejects(capture(handlers), { code: "samples_timeout", message: failureCopy });
+      assert.deepEqual(list(handlers).samples, []);
+      assert.equal(getAccount(account).state, "ok");
+      const { payload } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
+      assert.equal(payload.diagnostic.reason, "timeout");
+    }
+    assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
+  });
+}
+
+for (const fixture of [
+  {
+    platform: "bilibili",
+    loginPage: "https://passport.bilibili.com/login",
+    qrResponses: [json("https://passport.bilibili.com/x/passport-login/web/qrcode/generate")],
+  },
+  {
+    platform: "douyin",
+    loginPage: `${dyUrl}/creator-micro/login`,
+    qrResponses: [json(`${dyUrl}/passport/web/get_qrcode/`)],
+  },
+  {
+    platform: "shipinhao",
+    loginPage: `https://${wxHost}/login.html`,
+    qrResponses: [
+      json(wechatFrame, "", { mimeType: "text/html", type: "Document" }),
+      json("https://open.weixin.qq.com/connect/qrcode/fixture", "", { mimeType: "image/png", type: "Image" }),
+    ],
+  },
+]) {
+  const { platform, loginPage, qrResponses } = fixture;
+  const { makeSample, workUrl, workList } = sampleResponseFixtures.find((entry) => entry.platform === platform);
+  const loginPath = new URL(loginPage).pathname;
+  const platformPage = new URL(SAMPLE_REQUESTS[platform].page);
+  for (const [result, name] of [
+    ["pending", "login evidence with a hung work request"],
+    ["failed", "login evidence with a failed work request"],
+    ["valid", "login evidence with valid work data during grace"],
+  ]) {
+    test(`ACC-bi-13: ${platform} handles ${name}`, async () => {
+      open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      const browser = mockBrowser({ [platformPage.href]: { responses: qrResponses } });
+      const body = workList(0);
+      const driver = afterQrPoll(browser, workUrl, result, body);
+      const sample = makeSample(driver, 100);
+      let endedBeforeDeadline;
+      const handlers = handlersFor(async (options) => {
+        try {
+          await sample(options);
+        } finally {
+          endedBeforeDeadline = !options.signal.aborted;
+        }
+      }, { samplePlatform: platform, timeoutMs: 3200 });
+      const reads = () => browser.actions.filter(([action]) => action === "read");
+      if (result === "valid") {
+        const { sample: captured } = await capture(handlers);
+        assert.equal(captured.responseCount, 1);
+        assert.deepEqual(captured.responses[0].response, body);
+        assert.deepEqual(list(handlers).samples, [captured]);
+        assert.equal(getAccount(account).state, "ok");
+        assert.deepEqual(reads(), [["read", workUrl]]);
+        assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
+      } else {
+        await assertQrSampleLoginFailure(handlers, platform);
+        assert.equal(endedBeforeDeadline, true);
+        assert.deepEqual(reads(), []);
+      }
+      assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
+    });
+  }
+  for (const { name, page, code, reason, location, state } of [
+    {
+      name: "foreign login redirect",
+      page: { redirect: "https://example.invalid/login?token=fixture" },
+      code: "samples_capture_failed", reason: "unexpected_site",
+      location: { domain: "example.invalid", path: "/login" }, state: "ok",
+    },
+    {
+      name: "foreign challenge redirect",
+      page: { redirect: "https://example.invalid/captcha", title: "请完成安全验证" },
+      code: "samples_capture_failed", reason: "unexpected_site",
+      location: { domain: "example.invalid", path: "/captcha" }, state: "ok",
+    },
+    {
+      name: "platform login page", page: { redirect: loginPage },
+      code: "samples_login_required", reason: "login_page",
+      location: { domain: new URL(loginPage).hostname, path: loginPath }, state: "expired",
+    },
+    {
+      name: "embedded QR requests only", page: { responses: qrResponses },
+      code: "samples_login_required", reason: "login_request",
+      location: { domain: platformPage.hostname, path: platformPage.pathname }, state: "expired",
+    },
+    {
+      name: "valid list alongside QR requests",
+      page: { responses: [...qrResponses, json(workUrl, JSON.stringify(workList(0)), { method: "POST" })] },
+      state: "ok",
+    },
+  ]) {
+    test(`ACC-bi-13: ${platform} classifies ${name}`, async () => {
+      open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      const browser = mockBrowser({ [platformPage.href]: page });
+      const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
+      const read = () => browser.actions.filter(([action]) => action === "read");
+      if (code) {
+        const message = state === "expired" ? loginCopy : failureCopy;
+        await assert.rejects(capture(handlers), { code, message });
+        assert.deepEqual(list(handlers).samples, []);
+        const { rows } = handlers["event.list"]({});
+        const { payload, payload_json } = rows.find(({ type }) => type === "component.failed");
+        assert.equal(payload.error_code, code);
+        assert.equal(payload.message, message);
+        assert.equal(payload.diagnostic.stage, "wait_for_api");
+        assert.equal(payload.diagnostic.reason, reason);
+        assert.deepEqual(payload.diagnostic.location, location);
+        assert.deepEqual(payload.diagnostic.responses, (page.responses ?? []).map(({ url, type = "XHR" }) => ({
+          domain: new URL(url).hostname, type, status: 200, count: 1,
+        })));
+        assert.doesNotMatch(payload_json, /token=|\?token|SECRET_BODY/);
+        assert.deepEqual(read(), []);
+      } else {
+        const { sample } = await capture(handlers);
+        assert.equal(sample.responseCount, 1);
+        assert.deepEqual(sample.responses[0].response, workList(0));
+        assert.deepEqual(list(handlers).samples, [sample]);
+        assert.deepEqual(read(), [["read", workUrl]]);
+        assert.ok(!handlers["event.list"]({}).rows.some(({ type }) => type === "component.failed"));
+      }
+      assert.equal(getAccount(account).state, state);
+      assert.ok(!getAccount(account).paused_until);
+    });
+  }
+}
+
+test("ACC-bi-13: shipinhao detects a visible QR frame without its network event", async () => {
+  open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
+  const browser = mockBrowser({ [SAMPLE_REQUESTS.shipinhao.page]: { frames: [{ src: wechatFrame }] } });
+  const sample = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
+  const handlers = handlersFor(sample, { samplePlatform: "shipinhao" });
+  await assert.rejects(capture(handlers), { code: "samples_login_required", message: loginCopy });
+  assert.deepEqual(list(handlers).samples, []);
+  const { rows } = handlers["event.list"]({});
+  const { payload } = rows.find(({ type }) => type === "component.failed");
+  assert.equal(payload.diagnostic.reason, "login_page");
+  assert.deepEqual(payload.diagnostic.responses, []);
+  assert.equal(getAccount(account).state, "expired");
+});
+
+test("ACC-bi-13: shipinhao ignores hidden and foreign QR frames", async () => {
+  open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
+  const foreign = "https://example.invalid/connect/qrconnect";
+  const browser = mockBrowser({
+    [SAMPLE_REQUESTS.shipinhao.page]: {
+      frames: [{ src: wechatFrame, visible: false }, { src: foreign }],
+      responses: [json(foreign, "", { mimeType: "text/html", type: "Document" })],
+    },
+  });
+  const sample = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
+  const handlers = handlersFor(sample, { samplePlatform: "shipinhao" });
+  await assert.rejects(capture(handlers), { code: "samples_empty", message: failureCopy });
+  assert.deepEqual(list(handlers).samples, []);
+  assert.equal(getAccount(account).state, "ok");
+  const { rows } = handlers["event.list"]({});
+  const { payload } = rows.find(({ type }) => type === "component.failed");
+  assert.equal(payload.diagnostic.reason, "no_data_responses");
+  assert.deepEqual(payload.diagnostic.responses, [{ domain: "example.invalid", type: "Document", status: 200, count: 1 }]);
+});
+
+test("ACC-bi-13: video channel can sample the work list after more than 30 irrelevant JSON responses", async () => {
+  open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
+  const config = `https://${wxHost}/api/config`;
+  const oversized = { bytes: SAMPLE_LIMITS.bytes + 1 };
+  const body = JSON.stringify(emptyShipinhaoList(0));
+  const browser = mockBrowser({
+    [SAMPLE_REQUESTS.shipinhao.page]: {
+      responses: [
+        json(config, '{"errCode":0,"data":{"theme":"light"}}', oversized),
+        ...Array.from({ length: 34 }, () => json(config, '{"errCode":0}')),
+        json(wxPosts, body, { method: "POST" }),
+      ],
+    },
+  });
+  const sampleFromBrowser = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
+  let diagnostic;
+  const handlers = handlersFor((options) => sampleFromBrowser({
+    ...options,
+    onDiagnostic: (state) => { diagnostic = state; options.onDiagnostic(state); },
+  }), { samplePlatform: "shipinhao" });
+  const { sample } = await capture(handlers);
+  assert.deepEqual(sample.responses.map(({ request }) => request.path), [new URL(wxPosts).pathname]);
+  assert.deepEqual(list(handlers).samples, [sample]);
+  assert.deepEqual(browser.actions.filter(([action]) => action === "read"), [["read", wxPosts]]);
+  assert.deepEqual(diagnostic.responses, responseCount(wxHost, 36));
+});
+
+test("ACC-bi-13: core projects only allowlisted diagnostic fields", async () => {
+  const handlers = handlersFor(() => {
+    throw Object.assign(new Error("PRIVATE_PAGE_TEXT"), {
+      sampleDiagnostic: {
+        stage: "open_page", reason: "navigation_failed", cookie: "PRIVATE_COOKIE",
+        url: "https://user:PRIVATE_PASS@member.bilibili.com/platform/BV1aa411c7mA/%E5%AD%97?id=PRIVATE_QUERY",
+        responses: [
+          { domain: "member.bilibili.com", type: "XHR", status: 404, count: 2, body: "PRIVATE_BODY" },
+          { domain: "member.bilibili.com", type: "PRIVATE_TYPE", status: 404, count: 1 },
+          { domain: "PRIVATE_HEADER=value", type: "XHR", status: 200, count: 1 },
+        ],
+      },
+    });
+  });
+  await assert.rejects(capture(handlers), { code: "samples_capture_failed", message: failureCopy });
+  const { rows } = handlers["event.list"]({});
+  const { payload, payload_json } = rows.find(({ type }) => type === "component.failed");
+  assert.deepEqual(payload.diagnostic, {
+    stage: "open_page", reason: "navigation_failed",
+    location: { domain: "member.bilibili.com", path: "/platform/<x>/<x>" },
+    responses: [{ domain: "member.bilibili.com", type: "XHR", status: 404, count: 2 }],
+  });
+  assert.doesNotMatch(payload_json, /PRIVATE_|cookie|body/i);
 });
 
 test("ACC-bi-12: only an approved send uploads, receipt failure can be retried and a concurrent discard is refused", async () => {

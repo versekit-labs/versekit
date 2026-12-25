@@ -68,3 +68,14 @@ test("ACC-login-uni-03：账号已有可见窗口时，扫码原样保留窗口�
   assert.deepEqual(after, result);
   assert.equal(visible.closed, false);
 });
+
+test("ACC-bi-13: sampling reports an incompatible account window without replacing it", async (t) => {
+  const accountId = "acc_sample_visible";
+  t.after(() => d.closeAccount(accountId));
+  const visible = await d.openAccount({ accountId, loginWindow: true, network: "system" });
+  await assert.rejects(d.openAccount({ accountId, background: true, network: "direct", preserveWindow: true }), {
+    code: "browser_window_open",
+  });
+  assert.ok(d.hasLiveBrowser(accountId));
+  assert.equal(visible.closed, false);
+});

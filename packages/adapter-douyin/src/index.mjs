@@ -48,7 +48,10 @@ export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3
 export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000, coverPollMs: 500 });
 
 /** 内容管理页拉作品列表的接口（2026-12 改版后列表行里没有作品链接，只能从接口认作品）。 */
-export const WORK_LIST_API = /\/janus\/douyin\/creator\/pc\/work_list/;
+const WORK_LIST_PATH = "/janus/douyin/creator/pc/work_list";
+export const WORK_LIST_API = new RegExp(WORK_LIST_PATH);
+const CREATOR_HOST = "creator.douyin.com";
+const isWorkListEndpoint = ({ pathname }) => pathname === WORK_LIST_PATH || pathname === WORK_LIST_PATH + "/";
 
 /**
  * 在 work_list 接口的返回里找刚发的那条：标题对得上（item_title 等于标题，或 desc 以标题开头），
@@ -100,10 +103,13 @@ function recordCoverOutcome(publishId, outcome, payload) {
 }
 
 /**
- * 工厂函数：driver 与 sleep / now 可注入，离线测试用 stub driver 替换真实 Chrome，
+ * 工厂函数：driver、sleep / now 和取样等待时间可注入，离线测试用 stub driver 替换真实 Chrome，
  * 默认导出的适配器用真实 driver-browser。流程只有这一份，测试跑的就是生产代码。
  */
-export function createAdapter({ driver = realDriver, sleep = driver.sleep, now = Date.now, env = process.env } = {}) {
+export function createAdapter({
+  driver = realDriver, sleep = driver.sleep, now = Date.now, env = process.env,
+  sampleTiming: { pollMs, settleMs } = {},
+} = {}) {
   const open = (options) => driver.openAccount({ ...options, network: "direct", platformLabel: "抖音" });
   // ---------------------------------------------------------------- 取证与错误
 
@@ -770,8 +776,15 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       label: "抖音",
       loginDetail: LOGIN_DETAIL,
       loginNotice: "手机号登录|扫码登录|scan to log in",
+      inlineLoginNotice: "扫码登录|扫描二维码登录|使用抖音(?:APP|App)?扫码|scan (?:the QR code )?to log in",
+      loginRoutes: [{
+        host: CREATOR_HOST,
+        path: /^\/passport\/web\/(?:get_qrcode|check_qrconnect)\/?$/.source,
+      }],
+      isDataEndpoint: isWorkListEndpoint,
+      isDataResponse: (url, json) => isWorkListEndpoint(url) && json?.status_code === 0 && Array.isArray(json.aweme_list),
       riskError: () => riskError("需要验证", "作品管理页"),
-    }, { open }),
+    }, { open, pollMs, settleMs }),
   };
 }
 
