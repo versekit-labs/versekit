@@ -963,13 +963,17 @@ export const COMMANDS = [
       caption: "string?",
       draft: "boolean?",
       visibility: "string?",
+      commercial: "boolean?",
+      brandOrganic: "boolean?",
+      brandContent: "boolean?",
     },
     // 同一次改动点两下只执行一次；改成别的值是另一次改动。
     idempotent: (a) =>
-      `edit:${a.publishId}:${a.title ?? ""}:${a.at ?? ""}:${a.body ?? ""}:${(a.tags ?? []).join(",")}:${a.privacy ?? ""}:${a.comment ?? ""}:${a.duet ?? ""}:${a.stitch ?? ""}:${a.caption ?? ""}:${a.draft ?? ""}${a.visibility == null ? "" : `:visibility=${a.visibility}`}`,
+      `edit:${a.publishId}:${a.title ?? ""}:${a.at ?? ""}:${a.body ?? ""}:${(a.tags ?? []).join(",")}:${a.privacy ?? ""}:${a.comment ?? ""}:${a.duet ?? ""}:${a.stitch ?? ""}:${a.caption ?? ""}:${a.draft ?? ""}${a.visibility == null ? "" : `:visibility=${a.visibility}`}` +
+      ["commercial", "brandOrganic", "brandContent"].filter((key) => a[key] != null).map((key) => `:${key}=${a[key]}`).join(""),
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/:publishId/edit" },
-    cli: { usage: "hifabu publish edit <publishId> [--title <标题>] [--body <正文>] [--tags <话题,逗号分隔>] [--at <2026-11-10T20:00|2h>] [--privacy <级别>] [--comment|--no-comment] [--duet|--no-duet] [--stitch|--no-stitch] [--caption <文案>] [--draft|--no-draft]" },
+    cli: { usage: "hifabu publish edit <publishId> [--title <标题>] [--body <正文>] [--tags <话题,逗号分隔>] [--at <2026-11-10T20:00|2h>] [--privacy <级别>] [--comment|--no-comment] [--duet|--no-duet] [--stitch|--no-stitch] [--caption <文案>] [--draft|--no-draft] [--commercial|--no-commercial] [--brand-organic|--no-brand-organic] [--brand-content|--no-brand-content]" },
     card: { label: "改标题、正文或时间", style: "default", confirm: false },
     audit: "always",
   },

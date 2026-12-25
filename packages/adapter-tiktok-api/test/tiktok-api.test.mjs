@@ -299,6 +299,8 @@ test("Direct Post：creator_info → init(FILE_UPLOAD 分片) → 上传 → 轮
     assert.equal(init.post_info.disable_comment, true);
     assert.equal(init.post_info.disable_duet, true);
     assert.equal(init.post_info.disable_stitch, true);
+    assert.equal(init.post_info.brand_organic_toggle, false);
+    assert.equal(init.post_info.brand_content_toggle, false);
     assert.equal(init.post_info.is_aigc, true);
     assert.ok(!JSON.stringify(init).toLowerCase().includes("watermark"));
 
@@ -339,10 +341,40 @@ test("Direct Post：人打开的开关、AI 生成标记都进请求", async () 
   assert.equal(post.is_aigc, true);
 });
 
+test("Direct Post：商业披露按选项映射到两项 API 开关", async () => {
+  const privacy = "PUBLIC_TO_EVERYONE";
+  reset({ privacyOptions: [privacy] });
+  const acct = await connectedAccount();
+  for (const [brandOrganic, brandContent] of [[true, false], [false, true], [true, true]]) {
+    const video = fakeMp4(5);
+    const id = plan(acct, { video, edit: { privacy, commercial: true, brandOrganic, brandContent }, approve: false });
+    mock.state.pollCount = 0;
+    await adapterModule.default.publish({ publishId: id, asset: video });
+    const { post_info } = mock.state.lastInit.body;
+    assert.equal(post_info.brand_organic_toggle, brandOrganic);
+    assert.equal(post_info.brand_content_toggle, brandContent);
+    assert.equal(Object.hasOwn(post_info, "commercial_content"), false);
+  }
+});
+
+test("Direct Post：即使读到绕过编辑入口的非法设置，适配器也会拒绝且不上载", async () => {
+  reset();
+  const acct = await connectedAccount();
+  const video = fakeMp4(5);
+  const id = plan(acct, { video, approve: false });
+  for (const [paid, message] of [[false, "开启商业内容后，请至少选择自有品牌或付费合作。"], [true, "付费合作不能设为仅自己可见。"]]) {
+    const tiktok = { privacy_level: "SELF_ONLY", commercial_content: true, brand_content_toggle: paid };
+    db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ tiktok }), id);
+    await assert.rejects(adapterModule.default.publish({ publishId: id, asset: video }), { code: "platform_reject", message });
+  }
+  assert.equal(calls("/v2/post/publish/video/init/").length, 0);
+  assert.equal(mock.state.uploads.length, 0);
+});
+
 test("草稿箱：inbox/video/init，状态是「已送到草稿箱」(draft_pending)，不算已发布，且说清是你的选择", async () => {
   reset({ statusSequence: ["PROCESSING_UPLOAD", "SEND_TO_USER_INBOX"] });
   const acct = await connectedAccount();
-  const id = plan(acct, { edit: { draft: true } });
+  const id = plan(acct, { edit: { draft: true, commercial: true, brandOrganic: true, brandContent: true } });
   await drain();
   const p = row(id);
   assert.equal(p.state, "draft_pending");

@@ -2018,11 +2018,14 @@ async function cmdPublish() {
       ...(val("--privacy") != null ? { privacy: val("--privacy") } : {}),
       ...(val("--caption") != null ? { caption: val("--caption") } : {}),
       ...Object.fromEntries(["comment", "duet", "stitch", "draft"].map((n) => [n, toggle(n)]).filter(([, v]) => v !== undefined)),
+      commercial: toggle("commercial"),
+      brandOrganic: toggle("brand-organic"),
+      brandContent: toggle("brand-content"),
     };
     // 话题用逗号分隔（半角或全角）；--tags "" 表示清空话题。
     const tags = val("--tags") != null ? val("--tags").split(/[,，]/).map((t) => t.trim().replace(/^#/, "")).filter(Boolean) : undefined;
     const body = val("--body");
-    if (!publishId || (val("--title") == null && body == null && tags === undefined && at == null && visibility == null && !Object.keys(tiktok).length)) {
+    if (!publishId || (val("--title") == null && body == null && tags === undefined && at == null && visibility == null && !Object.values(tiktok).some((v) => v !== undefined))) {
       throw new Error(`用法：${findCommand("publish.edit").cli.usage} [--visibility public|friends|private]`);
     }
     const data = await send("publish.edit", { publishId, title: val("--title"), body, tags, at: at ?? undefined, visibility, ...tiktok }, { log });
@@ -2033,6 +2036,9 @@ async function cmdPublish() {
         const on = (v) => (v ? "开" : "关");
         console.log(`  隐私级别：${data.tiktok.privacy_level ?? "（还没选，没选不能发）"}  评论 ${on(data.tiktok.allow_comment)} / 合拍 ${on(data.tiktok.allow_duet)} / 拼接 ${on(data.tiktok.allow_stitch)}`);
         console.log(`  文案：${data.tiktok.caption ?? "（沿用标题）"}  去向：${data.tiktok.draft ? "送到 TikTok 草稿箱" : "直接发布（Post）"}`);
+        if (data.tiktok.commercial_content != null) {
+          console.log(`  商业内容：${on(data.tiktok.commercial_content)}  自有品牌 ${on(data.tiktok.brand_organic_toggle)} / 付费合作 ${on(data.tiktok.brand_content_toggle)}`);
+        }
       }
     }
     else out(data);

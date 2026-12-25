@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-tta-core-"));
 
@@ -153,11 +156,89 @@ test("命令表：新增的命令与参数是纯增量，原有 publish.edit 参
     publishId: "p", privacy: "SELF_ONLY", comment: false, duet: true, stitch: false, caption: "c", draft: false,
   });
   assert.throws(() => parseArgs(edit, { publishId: "p", comment: "yes" }), /布尔/);
+  assert.equal(edit.idempotent({ publishId: "p", privacy: "SELF_ONLY" }), "edit:p:::::SELF_ONLY:::::");
+  for (const field of ["commercial", "brandOrganic", "brandContent"]) {
+    const args = { publishId: "p", [field]: false };
+    assert.deepEqual(parseArgs(edit, args), args);
+    assert.notEqual(edit.idempotent(args), edit.idempotent({ ...args, [field]: true }));
+    assert.notEqual(edit.idempotent(args), edit.idempotent({ publishId: "p" }));
+  }
   const connect = findCommand("account.connect");
   assert.equal(connect.localOnly, true, "授权要在本机完成，卡片按钮不能触发");
   assert.equal(connect.remote, false);
   assert.equal(findCommand("account.creator").http.method, "GET");
   assert.ok(COMMANDS.filter((c) => c.name === "account.connect").length === 1);
+});
+
+test("商业披露按合并后的设置验证：总开关、两项选择和隐私的全部组合", () => {
+  const acc = account("tiktok-api", "@commercial");
+  for (const privacy of ["SELF_ONLY", "PUBLIC_TO_EVERYONE"]) {
+    for (const commercial of [false, true]) {
+      for (const [brandOrganic, brandContent] of [[false, false], [true, false], [false, true], [true, true]]) {
+        const publishId = pub(acc.id);
+        const args = { publishId, privacy, commercial, brandOrganic, brandContent };
+        const message = commercial && !brandOrganic && !brandContent ? "开启商业内容后，请至少选择自有品牌或付费合作。"
+          : commercial && brandContent && privacy === "SELF_ONLY" ? "付费合作不能设为仅自己可见。" : null;
+        if (message) {
+          assert.throws(() => store.editPublish(args), { code: "platform_reject", message });
+          assert.equal(store.getPublish(publishId).overrides_json, null);
+          continue;
+        }
+        assert.deepEqual(store.editPublish(args).tiktok, {
+          privacy_level: privacy, commercial_content: commercial, brand_organic_toggle: commercial && brandOrganic,
+          brand_content_toggle: commercial && brandContent, caption: null, draft: false,
+        });
+      }
+    }
+  }
+});
+
+test("CLI 与 HTTP 对部分编辑使用同一份保存值，拒绝同一组合并记录事件", async (t) => {
+  const { startDaemon } = await import("../src/daemon.mjs");
+  const daemon = await startDaemon({ port: 0, offline: true, handlers: h });
+  t.after(() => daemon.close());
+  const publishId = pub(account("tiktok-api", "@commercial-http").id);
+  const post = async (body) => {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/api/publishes/${publishId}/edit`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vk-origin": "web" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+  const cli = (...flags) => promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url)), "publish", "edit", publishId, ...flags,
+  ]);
+  const empty = await post({ commercial: true });
+  assert.equal(empty.status, 400);
+  await assert.rejects(cli("--commercial"), (err) => {
+    assert.deepEqual(JSON.parse(err.stdout).error, { code: empty.data.error.code, message: empty.data.error.message });
+    return true;
+  });
+  const { stdout } = await cli("--commercial", "--brand-content", "--privacy", "MUTUAL_FOLLOW_FRIENDS");
+  assert.equal(JSON.parse(stdout).tiktok.brand_content_toggle, true);
+  const bad = await post({ privacy: "SELF_ONLY" });
+  assert.equal(bad.status, 400);
+  assert.deepEqual(bad.data.error, { code: "platform_reject", message: "付费合作不能设为仅自己可见。", publishId });
+  await assert.rejects(cli("--privacy", "SELF_ONLY"), (err) => {
+    assert.deepEqual(JSON.parse(err.stdout).error, { code: bad.data.error.code, message: bad.data.error.message });
+    return true;
+  });
+  const both = await post({ brandOrganic: true });
+  assert.equal(both.status, 200);
+  assert.equal(both.data.tiktok.brand_organic_toggle, true);
+  assert.equal(both.data.tiktok.brand_content_toggle, true);
+  assert.equal(store.showWork(store.getPublish(publishId).work_id).cuts[0].publishes[0].tiktok.brand_content_toggle, true);
+  const off = await post({ commercial: false, privacy: "SELF_ONLY" });
+  assert.equal(off.status, 200);
+  assert.equal(off.data.tiktok.brand_organic_toggle, false);
+  assert.equal(off.data.tiktok.brand_content_toggle, false);
+  assert.equal((await post({ commercial: true })).status, 400, "重新开启时不会恢复已清空的选项");
+  const events = core.open().prepare("SELECT payload_json FROM event WHERE type='publish.not_runnable' AND publish_id=?").all(publishId);
+  assert.ok(events.some((event) => {
+    const payload = JSON.parse(event.payload_json);
+    return payload.via === "publish.edit" && payload.error_code === bad.data.error.code && payload.message === bad.data.error.message;
+  }));
 });
 
 test("排期规则对官方接口后端生效，并沿用 tiktok 的平台覆盖（按账号算）", () => {

@@ -19,6 +19,7 @@ import { open } from "../../core/src/index.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
+import { tiktokDisclosureProblem } from "../../core/src/store.mjs";
 import { callApi, fetchWithBackoff, classifyError, PauseError, PAUSE_CODES } from "./api.mjs";
 import { connect, ensureAccessToken, fetchProfile, REFRESH_EXPIRING_MS } from "./auth.mjs";
 import { mp4DurationSeconds } from "./mp4.mjs";
@@ -64,11 +65,15 @@ export function postSettings(row) {
     .filter(Boolean)
     .join("\n\n");
   const caption = [overrides.caption, overrides.title, written].find((x) => typeof x === "string" && x.trim());
+  const commercial = t.commercial_content === true;
   return {
     privacyLevel: typeof t.privacy_level === "string" && t.privacy_level ? t.privacy_level : null,
     allowComment: t.allow_comment === true,
     allowDuet: t.allow_duet === true,
     allowStitch: t.allow_stitch === true,
+    commercial_content: commercial,
+    brand_organic_toggle: commercial && t.brand_organic_toggle === true,
+    brand_content_toggle: commercial && t.brand_content_toggle === true,
     caption: String(caption ?? "").trim().slice(0, MAX_CAPTION_CHARS),
     draft: overrides.draft === true || row.mode === "draft",
     aigc: aiGeneratedOfWork(row.work_meta),
@@ -237,6 +242,10 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
 
   const row = loadRow(publishId, givenCopy ?? undefined);
   const settings = postSettings(row);
+  if (!settings.draft) {
+    const problem = tiktokDisclosureProblem(settings, settings.privacyLevel);
+    if (problem) throw new AdapterError("platform_reject", problem);
+  }
   if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到视频文件：${asset}`);
   const size = statSync(asset).size;
   if (!size) throw new AdapterError("asset_invalid", `视频文件是空的：${asset}`);
@@ -265,6 +274,8 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
             disable_comment: !settings.allowComment,
             disable_duet: !settings.allowDuet,
             disable_stitch: !settings.allowStitch,
+            brand_organic_toggle: settings.brand_organic_toggle,
+            brand_content_toggle: settings.brand_content_toggle,
             // 水印：不加。AI 生成的作品按平台要求打 is_aigc。
             ...(settings.aigc ? { is_aigc: true } : {}),
           },

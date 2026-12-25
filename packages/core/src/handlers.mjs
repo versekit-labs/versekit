@@ -1991,13 +1991,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "publish.unskip": store.unskipPublish,
 
-    "publish.edit": ({ publishId, title = null, at = null, privacy = null, comment = null, duet = null, stitch = null, caption = null, draft = null, body = null, tags = null, visibility = null }) => {
+    "publish.edit": (args) => {
+      const { publishId, at, visibility } = args;
       // 时间要先过平台规则（每日上限、最小间隔）。状态不对、过去的时间等错误仍由 store 报，保持原来的措辞。
       if (at != null && Number.isInteger(at) && at > Date.now()) {
         const row = store.getPublish(publishId);
         if (row && (store.CONFIRMABLE_STATES.includes(row.state) || (visibility != null && row.platform === "youtube" && row.state === "queued"))) assertPlanSlot(row, at);
       }
-      return store.editPublish({ publishId, title, at, privacy, comment, duet, stitch, caption, draft, body, tags, visibility });
+      return store.editPublish(args);
     },
 
     "collect.now": ({ publishId = null, platform = null }) => {
