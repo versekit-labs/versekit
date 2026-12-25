@@ -103,10 +103,13 @@ function recordCoverOutcome(publishId, outcome, payload) {
 }
 
 /**
- * 工厂函数：driver 与 sleep / now 可注入，离线测试用 stub driver 替换真实 Chrome，
+ * 工厂函数：driver、sleep / now 和取样等待时间可注入，离线测试用 stub driver 替换真实 Chrome，
  * 默认导出的适配器用真实 driver-browser。流程只有这一份，测试跑的就是生产代码。
  */
-export function createAdapter({ driver = realDriver, sleep = driver.sleep, now = Date.now, env = process.env } = {}) {
+export function createAdapter({
+  driver = realDriver, sleep = driver.sleep, now = Date.now, env = process.env,
+  sampleTiming: { pollMs, settleMs } = {},
+} = {}) {
   const open = (options) => driver.openAccount({ ...options, network: "direct", platformLabel: "抖音" });
   // ---------------------------------------------------------------- 取证与错误
 
@@ -781,7 +784,7 @@ export function createAdapter({ driver = realDriver, sleep = driver.sleep, now =
       isDataEndpoint: isWorkListEndpoint,
       isDataResponse: (url, json) => isWorkListEndpoint(url) && json?.status_code === 0 && Array.isArray(json.aweme_list),
       riskError: () => riskError("需要验证", "作品管理页"),
-    }, { open }),
+    }, { open, pollMs, settleMs }),
   };
 }
 

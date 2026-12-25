@@ -212,6 +212,10 @@ const dyUrl = `https://${dyHost}`;
 const loginCopy = "先去登录，再取样本。不影响发布。";
 const failureCopy = "这次没取到，不用处理，我们会查。不影响发布。";
 const responseCount = (domain, count) => [{ domain, type: "XHR", status: 200, count }];
+const douyinFixtureSample = (browser, settleMs = 1) => createDouyin({
+  driver: { openAccount: browser.open },
+  sampleTiming: { pollMs: 1, settleMs },
+}).sample;
 
 for (const fixture of [
   {
@@ -254,8 +258,7 @@ for (const fixture of [
   test(`ACC-bi-13: ${fixture.name}`, async () => {
     open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run("douyin", account);
     const mock = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: fixture.page }, { openError: fixture.openError });
-    const adapter = createDouyin({ driver: { openAccount: mock.open } });
-    const handlers = handlersFor(adapter.sample, { samplePlatform: "douyin" });
+    const handlers = handlersFor(douyinFixtureSample(mock), { samplePlatform: "douyin" });
     await assert.rejects(capture(handlers), { code: fixture.code, message: fixture.message });
     assert.deepEqual(list(handlers).samples, []);
     assert.equal(getAccount(account).state, fixture.state ?? "ok");
@@ -290,7 +293,7 @@ const sampleResponseFixtures = [
   },
   {
     platform: "douyin",
-    makeSample: (browser) => createDouyin({ driver: { openAccount: browser.open } }).sample,
+    makeSample: douyinFixtureSample,
     configUrl: `${dyUrl}/janus/douyin/creator/pc/work_list/config`,
     configBody: { status_code: 0, data: { theme: "light" } },
     workUrl: `${dyUrl}/janus/douyin/creator/pc/work_list`,
