@@ -789,6 +789,14 @@ function requireHeadlessLogin(instance, qrLogin) {
   throw error;
 }
 
+const blankPageUrl = /^(about:blank|chrome:\/\/newtab\/?)?$/;
+
+async function closeStartupTabs(port, targets) {
+  for (const { id } of targets) {
+    await fetch(`${base(port)}/json/close/${id}`, { signal: AbortSignal.timeout(3000) }).catch(() => {});
+  }
+}
+
 async function startInstance(accountId, { headless = false, background = false, network, qrLogin, preserveWindow } = {}) {
   const profile = accountProfile(accountId);
   mkdirSync(profile, { recursive: true, mode: 0o700 });
@@ -861,10 +869,14 @@ async function startInstance(accountId, { headless = false, background = false, 
       // 在用户屏幕上留一个空白窗口。
       try {
         const targets = await (await fetch(`${base(port)}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
-        for (const t of targets) {
-          if (t.type === "page" && /about:blank|^$|chrome:\/\/newtab/.test(t.url)) {
-            await fetch(`${base(port)}/json/close/${t.id}`, { signal: AbortSignal.timeout(3000) }).catch(() => {});
-          }
+        if (isWindows && !headless) {
+          // Windows 关掉最后一个可见标签会退出。只记录启动时的空白页；同账号并发开页共用一次清理。
+          const blanks = targets.filter((t) => t.type === "page" && blankPageUrl.test(t.url ?? ""));
+          let cleanup;
+          if (blanks.length) instance.closeStartupTabs = () => cleanup ??= closeStartupTabs(port, blanks);
+        } else {
+          const blanks = targets.filter((t) => t.type === "page" && /about:blank|^$|chrome:\/\/newtab/.test(t.url));
+          await closeStartupTabs(port, blanks);
         }
       } catch {
         /* 清不掉也不影响后续开 tab */
@@ -1065,7 +1077,7 @@ async function hasUserPages(port) {
   try {
     const res = await fetch(`${base(port)}/json/list`, { signal: AbortSignal.timeout(3000) });
     const targets = await res.json();
-    return targets.some((t) => t.type === "page" && !/^(about:blank|chrome:\/\/newtab\/?)?$/.test(t.url ?? ""));
+    return targets.some((t) => t.type === "page" && !blankPageUrl.test(t.url ?? ""));
   } catch {
     return true;
   }
@@ -1825,6 +1837,7 @@ export async function openAccount(options = {}) {
   let tab;
   try {
     tab = await newTab(instance, { background, platformLabel, onNote });
+    if (instance.closeStartupTabs) await instance.closeStartupTabs();
     if (clearCookiesFor) await tab.clearSiteCookies(clearCookiesFor);
     if (url) await tab.goto(url, gotoOpts);
   } catch (err) {

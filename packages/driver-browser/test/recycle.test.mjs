@@ -149,6 +149,51 @@ test("closeLoginWindow：无头/未知账号不动，有头账号延时后关闭
   }
 });
 
+test("#1203：Windows 可见 Chrome 先开新页，再关启动空白页", {
+  skip: process.platform !== "win32" ? "只修复 Windows 可见窗口" : false,
+}, async (t) => {
+  const previousIdle = process.env.HIFABU_BROWSER_IDLE_MS;
+  process.env.HIFABU_BROWSER_IDLE_MS = "60000";
+  process.env.FAKE_CHROME_EXIT_ON_LAST_TAB = "1";
+  t.after(async () => {
+    process.env.HIFABU_BROWSER_IDLE_MS = previousIdle;
+    delete process.env.FAKE_CHROME_EXIT_ON_LAST_TAB;
+    delete process.env.FAKE_CHROME_FAIL_FIRST_NEW_TAB;
+    await d.closeAllAccounts();
+  });
+  const pageIds = async (port) => {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+    assert.equal(response.status, 200);
+    const targets = await response.json();
+    return targets.filter(({ type }) => type === "page").map(({ id }) => id).sort();
+  };
+
+  const single = await d.openAccount({ accountId: "acc_win_single" });
+  assert.deepEqual(await pageIds(single.port), ["t1"]);
+  await single.close();
+
+  const accountId = "acc_win_concurrent";
+  const [first, second] = await Promise.all([
+    d.openAccount({ accountId }),
+    d.openAccount({ accountId }),
+  ]);
+  assert.equal(first.port, second.port);
+  assert.deepEqual(await pageIds(first.port), ["t1", "t2"]);
+  await first.close();
+  assert.equal((await pageIds(second.port)).length, 1);
+  assert.equal(await second.url(), "loading");
+  await second.close();
+
+  const failingId = "acc_win_new_tab_failure";
+  process.env.FAKE_CHROME_FAIL_FIRST_NEW_TAB = "1";
+  await assert.rejects(d.openAccount({ accountId: failingId }), /开新 tab 失败：HTTP 500/);
+  const { port } = JSON.parse(readFileSync(join(d.accountProfile(failingId), ".vk-driver.json"), "utf8"));
+  assert.deepEqual(await pageIds(port), ["0"]);
+  const later = await d.openAccount({ accountId: failingId });
+  assert.equal(later.port, port);
+  assert.deepEqual(await pageIds(port), ["t1"]);
+});
+
 test("ACC-data-04：采集复用有头实例，后台建标签，且只关自己的标签", async (t) => {
   const log = join(HOME, "background-cdp.jsonl");
   process.env.FAKE_CHROME_CDP_LOG = log;
