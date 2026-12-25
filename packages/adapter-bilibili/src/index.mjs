@@ -19,10 +19,9 @@ import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
 import { resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
-import { openAccount } from "../../driver-browser/src/index.mjs";
+import { chromeUserAgent, openAccount } from "../../driver-browser/src/index.mjs";
 import { createBilibiliQrLogin, login, loginStatus, clearCredentials, QR_LOGIN } from "./login.mjs";
 
-const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
 const ARCHIVES = "https://member.bilibili.com/x/web/archives";
 const RELATION_STATS = "https://api.bilibili.com/x/relation/stat";
 
@@ -213,9 +212,10 @@ function archivesRiskError(code) {
 }
 
 async function fetchCollectJson(url, cookies, signal) {
+  const userAgent = cookies.userAgent ??= chromeUserAgent();
   const timeout = AbortSignal.timeout(30_000);
   const res = await fetch(url, {
-    headers: { "User-Agent": UA, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
+    headers: { "User-Agent": userAgent, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if ([412, 429].includes(res.status)) {

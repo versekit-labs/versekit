@@ -7,6 +7,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mockChromeVersion } from "./fixtures/chrome-version.mjs";
+
+mockChromeVersion();
 import { attachVersion } from "../../core/test/fixtures/attach-version.mjs";
 
 const posixOnly = process.platform === "win32" && "requires the POSIX shebang biliup fixture";

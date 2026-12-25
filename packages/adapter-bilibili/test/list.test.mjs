@@ -4,6 +4,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chromeUserAgent } from "../../driver-browser/src/index.mjs";
+import { mockChromeVersion } from "./fixtures/chrome-version.mjs";
+
+mockChromeVersion();
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-list-"));
 
@@ -36,7 +40,10 @@ const fullPage = (pn, newest) => ({
 
 test("ACC-data-03 B 站 list：只取已发布稿件，保留标题、时间、时长、封面和指标，结果能直接入库", async (t) => {
   const urls = [];
-  t.mock.method(globalThis, "fetch", async (url) => {
+  const userAgent = chromeUserAgent();
+  assert.match(userAgent, /Chrome\/149\.0\.0\.0/);
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    assert.equal(headers["User-Agent"], userAgent);
     urls.push(new URL(url));
     return Response.json(fixture);
   });

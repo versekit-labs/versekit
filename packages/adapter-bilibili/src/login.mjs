@@ -12,7 +12,7 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs
 import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
-import { closeLoginWindow, hasLiveBrowser, openAccount } from "../../driver-browser/src/index.mjs";
+import { chromeUserAgent, closeLoginWindow, hasLiveBrowser, openAccount } from "../../driver-browser/src/index.mjs";
 import { createQrLogin } from "../../driver-browser/src/qr-login.mjs";
 
 export const LOGIN_URL = "https://passport.bilibili.com/login";
@@ -25,7 +25,6 @@ const APP_SEC = "59b43e04ad6965f34319062b478f83dd";
 const AUTH_CODE_URL = "https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code";
 const CONFIRM_URL = "https://passport.bilibili.com/x/passport-tv-login/h5/qrcode/confirm";
 const POLL_URL = "https://passport.bilibili.com/x/passport-tv-login/qrcode/poll";
-const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
 
 /**
  * biliup 登录文件里真正会被用到的 cookie。SESSDATA 是身份、bili_jct 是 CSRF，
@@ -128,12 +127,12 @@ function signed(params) {
   return { query, sign };
 }
 
-async function postForm(url, fields, { cookie = null } = {}) {
+async function postForm(url, fields, { userAgent, cookie = null }) {
   const res = await fetch(url, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
-      "User-Agent": UA,
+      "User-Agent": userAgent,
       Referer: "https://www.bilibili.com/",
       ...(cookie ? { Cookie: cookie } : {}),
     },
@@ -150,20 +149,21 @@ async function postForm(url, fields, { cookie = null } = {}) {
  * access_token / refresh_token。biliup-rs 的 login_by_web_cookies 也是这两步。
  */
 async function exchangeForBiliup(cookies) {
+  const userAgent = chromeUserAgent();
   const byName = new Map(cookies.map((c) => [c.name, c.value]));
   const sessdata = byName.get("SESSDATA");
   const csrf = byName.get("bili_jct");
 
   const ts = String(Math.floor(Date.now() / 1000));
   const authForm = signed({ appkey: APP_KEY, local_id: "0", ts });
-  const auth = await postForm(AUTH_CODE_URL, `${authForm.query}&sign=${authForm.sign}`);
+  const auth = await postForm(AUTH_CODE_URL, `${authForm.query}&sign=${authForm.sign}`, { userAgent });
   const authCode = auth?.auth_code;
   if (!authCode) throw new Error("B站没有返回 TV 登录 auth_code");
 
   await postForm(
     CONFIRM_URL,
     new URLSearchParams({ auth_code: authCode, csrf, scanning_type: "3" }).toString(),
-    { cookie: `SESSDATA=${sessdata}; bili_jct=${csrf}` },
+    { userAgent, cookie: `SESSDATA=${sessdata}; bili_jct=${csrf}` },
   );
 
   // confirm 之后通常 1–2 秒就能拿到 token；最多等 10 秒，超时给出可读原因。
@@ -173,7 +173,7 @@ async function exchangeForBiliup(cookies) {
     const pollForm = signed({ appkey: APP_KEY, local_id: "0", auth_code: authCode, ts: pollTs });
     const res = await fetch(POLL_URL, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", "User-Agent": UA, Referer: "https://www.bilibili.com/" },
+      headers: { "content-type": "application/x-www-form-urlencoded", "User-Agent": userAgent, Referer: "https://www.bilibili.com/" },
       body: `${pollForm.query}&sign=${pollForm.sign}`,
       signal: AbortSignal.timeout(15e3),
     });
@@ -229,10 +229,11 @@ export function createBilibiliQrLogin({ exchange = exchangeForBiliup, write = wr
       try {
         if (!cookies) throw new Error("B 站的登录状态已丢失");
         payload = await exchange(cookies);
-      } catch {
+      } catch (err) {
         return {
           state: "failed", reason: "bilibili_token_exchange_failed",
-          note: "B 站没给续期凭据，请重新扫码", details: { error_code: "bilibili_token_exchange_failed" },
+          note: err?.code === "chrome_version_unavailable" ? err.message : "B 站没给续期凭据，请重新扫码",
+          details: { error_code: "bilibili_token_exchange_failed" },
         };
       }
       if (!active()) return;
@@ -344,13 +345,13 @@ async function readAndExchange({ accountId, credentialRef, session, onFailure })
   let payload;
   try {
     payload = await exchangeForBiliup(cookies);
-  } catch {
+  } catch (err) {
     if (sessions.get(accountId) !== session) return pendingScan();
     const failure = {
       state: "failed",
       mode: "browser-qrcode",
       error_code: "bilibili_token_exchange_failed",
-      note: "B 站没给续期凭据，请在登录窗口里重新扫码",
+      note: err?.code === "chrome_version_unavailable" ? err.message : "B 站没给续期凭据，请在登录窗口里重新扫码",
     };
     onFailure?.(failure);
     session.completed = failure;
