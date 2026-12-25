@@ -1345,6 +1345,8 @@ function workView(work, coverAdapters, preflightDraft) {
         state: p.state,
         mode: p.mode,
         ...(p.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...p, work_meta_json: work.meta_json }) } : {}),
+        ...(p.platform === TIKTOK_API && overrides.tiktok?.commercial_content != null
+          ? { tiktok: { ...overrides.tiktok, caption: overrides.caption ?? null } } : {}),
         title: copy.title,
         body: copy.body,
         tags: copy.tags,
@@ -2942,14 +2944,24 @@ const asObj = (json) => {
   }
 };
 
-/**
- * TikTok 官方接口的 Post 必须由人选了隐私级别（审核要求：不预选，没选不能发）。送草稿箱不需要隐私级别。
- * 返回人话原因；没问题返回 null。选项是否合法由适配器对照 creator_info 判，core 不硬编码任何级别。
- */
+export function tiktokDisclosureProblem(settings, privacyLevel = settings.privacy_level) {
+  if (settings.commercial_content !== true) return null;
+  if (settings.brand_organic_toggle !== true && settings.brand_content_toggle !== true) {
+    return "开启商业内容后，请至少选择自有品牌或付费合作。";
+  }
+  if (settings.brand_content_toggle === true && privacyLevel === "SELF_ONLY") {
+    return "付费合作不能设为仅自己可见。";
+  }
+  return null;
+}
+
+/** 直发前必须选隐私级别并完成商业内容披露，选项是否可用由适配器对照 creator_info。 */
 export function missingPlatformSettings(row) {
   if (row.platform !== TIKTOK_API) return null;
   const o = asObj(row.overrides_json);
   if (o.draft === true || row.mode === "draft") return null;
+  const problem = tiktokDisclosureProblem(o.tiktok ?? {});
+  if (problem) return problem;
   if (typeof o.tiktok?.privacy_level === "string" && o.tiktok.privacy_level) return null;
   return `TikTok 发布前要先选隐私级别，没选不会发：在这条的详情里选一个隐私级别（可选项以 TikTok 返回为准），想送草稿箱就选草稿箱`;
 }
@@ -3548,19 +3560,22 @@ export function editPublish({
   stitch = null,
   caption = null,
   draft = null,
+  commercial = null,
+  brandOrganic = null,
+  brandContent = null,
   body = null,
   tags = null,
   visibility = null,
   now = Date.now(),
 }) {
   const row = requireConfirmable(publishId, { acceptQueued: visibility != null });
-  const tiktokFields = { privacy, comment, duet, stitch, caption, draft };
+  const tiktokFields = { privacy, comment, duet, stitch, caption, draft, commercial, brandOrganic, brandContent };
   const touchesTiktok = Object.values(tiktokFields).some((v) => v != null);
   if (title == null && at == null && body == null && tags == null && visibility == null && !touchesTiktok) {
-    fail("要改什么？给 title、body、tags 或 at（至少一个）；TikTok 平台稿还可以改隐私级别、评论、合拍、拼接、说明或草稿");
+    fail("要改什么？给 title、body、tags 或 at（至少一个）；TikTok 平台稿还可以改隐私级别、评论、合拍、拼接、说明、草稿或商业内容");
   }
   if (touchesTiktok && row.platform !== TIKTOK_API) {
-    fail(`隐私级别、评论/合拍/拼接开关、文案和送草稿箱只适用于 TikTok 官方接口的平台稿；这条是 ${row.platform}，只能改标题和时间`);
+    fail(`隐私级别、评论/合拍/拼接开关、文案、草稿箱和商业内容只适用于 TikTok 官方接口的平台稿；这条是 ${row.platform}，只能改标题和时间`);
   }
   const changes = {};
   const overrides = effectiveOverrides(row.overrides_json ? JSON.parse(row.overrides_json) : {}, row.state);
@@ -3612,6 +3627,28 @@ export function editPublish({
       changes[name] = { from: t[key] === true, to: value };
       t[key] = value;
     }
+    const disclosure = [
+      ["commercial_content", "commercial", commercial],
+      ["brand_organic_toggle", "brandOrganic", brandOrganic],
+      ["brand_content_toggle", "brandContent", brandContent],
+    ];
+    for (const [key, name, value] of disclosure) {
+      if (value == null) continue;
+      if (typeof value !== "boolean") fail(`${name} 只能是 true 或 false`);
+      t[key] = value;
+    }
+    if (disclosure.some(([, , value]) => value != null)) {
+      if (t.commercial_content !== true) {
+        t.commercial_content = false;
+        t.brand_organic_toggle = false;
+        t.brand_content_toggle = false;
+      }
+      for (const [key, name] of disclosure) {
+        const from = overrides.tiktok?.[key] === true;
+        const to = t[key] === true;
+        if (from !== to) changes[name] = { from, to };
+      }
+    }
     overrides.tiktok = t;
     if (caption != null) {
       changes.caption = { from: overrides.caption ?? null, to: requireString(caption, "文案", { max: 2200 }) };
@@ -3622,6 +3659,13 @@ export function editPublish({
       changes.draft = { from: overrides.draft === true, to: draft };
       overrides.draft = draft;
     }
+  }
+  const disclosureProblem = row.platform === TIKTOK_API && tiktokDisclosureProblem(overrides.tiktok ?? {});
+  if (disclosureProblem) {
+    const code = "platform_reject";
+    emit({ type: "publish.not_runnable", severity: "warn", publishId: row.id,
+      payload: { via: "publish.edit", error_code: code, message: disclosureProblem } });
+    throw coded(code, disclosureProblem, { publishId: row.id });
   }
   if (at != null) {
     if (!Number.isInteger(at) || at < 0) fail("时间必须是毫秒时间戳");

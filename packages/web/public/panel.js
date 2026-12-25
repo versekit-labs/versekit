@@ -1278,10 +1278,33 @@ window.VKPanel = function createPanel(state) {
   };
   const TK_RUNNING = new Set(["queued", "auto_running", "draft_running"]);
   const TK_DONE = new Set(["published", "published_limited", "draft_pending", "failed", "blocked", "expired", "notify_pending", "skipped", "canceled"]);
-  const tkOf = (id) => {
-    if (!TK.pubs.has(id)) TK.pubs.set(id, { privacy: "", comment: false, duet: false, stitch: false, caption: null, busy: false, live: null, error: null, msg: "", workId: null, polling: false });
+  const TK_DISCLOSURE_REQUIRED = "开启商业内容后，请至少选择自有品牌或付费合作。";
+  const TK_BRANDED_PRIVATE = "付费合作不能设为仅自己可见。";
+  const TK_PROCESSING = "TikTok 处理视频需要几分钟，处理完成后才会显示在你的主页上。";
+  const tkOf = (id, saved = {}) => {
+    if (!TK.pubs.has(id)) TK.pubs.set(id, {
+      privacy: saved.privacy_level ?? "",
+      comment: saved.allow_comment === true, duet: saved.allow_duet === true, stitch: saved.allow_stitch === true,
+      commercial: saved.commercial_content === true,
+      brandOrganic: saved.commercial_content === true && saved.brand_organic_toggle === true,
+      brandContent: saved.commercial_content === true && saved.brand_content_toggle === true,
+      caption: saved.caption ?? null, busy: false, live: null, msg: "", workId: null, polling: false,
+    });
     return TK.pubs.get(id);
   };
+
+  function tkAgreement(paid) {
+    const music = '<a class="link" href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noopener">Music Usage Confirmation</a>';
+    const policy = '<a class="link" href="https://www.tiktok.com/legal/page/global/bc-policy/en" target="_blank" rel="noopener">Branded Content Policy</a>';
+    return `<div lang="en">By posting, you agree to TikTok's ${paid ? `${policy} and ` : ""}${music}${paid ? "." : ""}</div>` +
+      `<div>发布即表示你同意 TikTok 的${paid ? "《品牌内容政策》和" : ""}《音乐使用确认》。</div>`;
+  }
+
+  function tkDisclosureProblem(t) {
+    if (!t.commercial) return "";
+    if (!t.brandOrganic && !t.brandContent) return TK_DISCLOSURE_REQUIRED;
+    return t.brandContent && t.privacy === "SELF_ONLY" ? TK_BRANDED_PRIVATE : "";
+  }
 
   const findTkAccount = (accounts, handle) => accounts.find((a) => a.platform === "tiktok-api" && a.handle === handle);
 
@@ -1302,8 +1325,9 @@ window.VKPanel = function createPanel(state) {
     }
     if (state === "draft_pending") return ["done", "已送到 TikTok 草稿箱。", "打开 TikTok App → 收件箱，在 App 里编辑并发布；这还不算已发布。"];
     if (TK_RUNNING.has(state) && t.waitingLong) return ["run", "还在处理，TikTok 有时要十几分钟，好了会在这里更新", state === "queued" ? withdraw(p.id) : ""];
-    if (state === "queued") return ["run", "已确认，排队中，马上开始上传…", withdraw(p.id)];
-    if (state === "auto_running" || state === "draft_running") return ["run", "正在发，停不下来了", ""];
+    const processing = (t.live?.mode ?? p.mode) === "draft" ? "" : TK_PROCESSING;
+    if (state === "queued") return ["run", "已确认，排队中，马上开始上传…", [processing, withdraw(p.id)].filter(Boolean).join(" ")];
+    if (state === "auto_running" || state === "draft_running") return ["run", "正在发，停不下来了", processing];
     if (p.coveredBy && canDrop({ state })) return ["", "已用另一支发", ""];
     if (["failed", "blocked", "expired"].includes(state)) return ["bad", "没发出去。", esc(err?.message ?? "原因还没记下来；在作品页能看到经过")];
     if (resultUnconfirmed({ state, error: err })) return ["bad", reviewMessage, reviewActions(p)];
@@ -1314,11 +1338,11 @@ window.VKPanel = function createPanel(state) {
   }
 
   function tkHtml(p, work) {
-    const t = tkOf(p.id);
+    const t = tkOf(p.id, p.tiktok);
     t.workId = work.id;
     if (t.caption == null) t.caption = p.title ?? "";
     if (p.state === "canceled" || (p.state === "pending_confirm" && (t.live?.state === "canceled" || reconfirmReason(p)))) t.live = null;
-    if (!t.polling && TK_RUNNING.has(p.state)) t.live = { state: p.state, error: p.error, url: p.url, waitingForLogin: Boolean(p.waitingForLogin), accountId: loginAccountId(p) };
+    if (!t.polling && TK_RUNNING.has(p.state)) t.live = { state: p.state, mode: p.mode, error: p.error, url: p.url, waitingForLogin: Boolean(p.waitingForLogin), accountId: loginAccountId(p) };
     const status = tkStatus(p, t);
     const account = findTkAccount(VK.snapshot?.()?.accounts ?? [], p.handle);
     const name = account ? account.platform_name || account.display_name : p.accountName;
@@ -1333,14 +1357,15 @@ window.VKPanel = function createPanel(state) {
     const tkProb = blocked(p) ? `<div class="pbk" role="alert">${blockerHtml(p)}</div>` : "";
     const login = loginAdvisory(p) ? `<div class="tk-note">${pendingLoginHtml(p)}</div>` : "";
     const missed = reconfirmReason(p);
-    return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}" data-account-id="${esc(loginAccountId(p))}">${head}${tkProb}${duplicateHint(p)}${login}${missed ? `<div class="tk-note">${esc(missed)}</div>` : ""}` +
+    return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}" data-account-id="${esc(loginAccountId(p))}"${blocked(p) ? " data-tk-blocked" : ""}>${head}${tkProb}${duplicateHint(p)}${login}${missed ? `<div class="tk-note">${esc(missed)}</div>` : ""}` +
       `<div class="tk-note">发之前由你来选：隐私级别、谁能互动、文案。没选隐私级别不能 Post。</div>` +
       `<div class="tk-grid" data-tk-form>${tkForm(p, t, c)}</div>` +
       (work.ai_generated === false ? "" : `<div class="tk-ai"><b>AI 生成</b><span>这支视频是 AI 生成的，发布时会带 TikTok 的 AI 生成标记（is_aigc）。</span></div>`) +
       `<div class="tk-wm">不加水印。</div>` +
-      `<div class="acts"><button class="btn" type="button" data-tk-post="${esc(p.id)}"${blocked(p) ? " disabled" : ""}>Post</button>` +
-      `<button class="btn" type="button" data-tk-draft="${esc(p.id)}"${blocked(p) ? " disabled" : ""}>Send to TikTok drafts</button>` +
-      `${skipButton(p)}<span class="tk-why" data-tk-why></span></div>` +
+      `<div class="tk-note" data-tk-agreement="${t.commercial && t.brandContent}">${tkAgreement(t.commercial && t.brandContent)}</div>` +
+      `<div class="acts"><button class="btn" type="button" data-tk-post="${esc(p.id)}" aria-describedby="tk-why-${esc(p.id)}" disabled>Post</button>` +
+      `<button class="btn" type="button" data-tk-draft="${esc(p.id)}" disabled>Send to TikTok drafts</button>` +
+      `${skipButton(p)}<span class="tk-why" id="tk-why-${esc(p.id)}" data-tk-why role="status"></span></div>` +
       `<div class="tk-res" data-tk-msg role="status" aria-live="polite">${esc(t.msg)}</div></div>`;
   }
 
@@ -1359,6 +1384,12 @@ window.VKPanel = function createPanel(state) {
       tog("comment", "评论", c.commentDisabled) + tog("duet", "合拍（Duet）", c.duetDisabled) + tog("stitch", "拼接（Stitch）", c.stitchDisabled) +
       `</div></fieldset>` +
       `<label class="tk-f wide"><span class="tk-l">文案</span><textarea class="tk-ta" data-tk-caption rows="2" maxlength="2200" aria-label="文案">${esc(t.caption)}</textarea></label>` +
+      `<fieldset class="tk-f wide"><legend class="tk-l">商业内容披露</legend>` +
+      `<label class="tk-tg"><input type="checkbox" role="switch" data-tk-tg="commercial"${t.commercial ? " checked" : ""}><span>商业内容</span></label>` +
+      `<div data-tk-disclosure${t.commercial ? "" : " hidden"}><div class="tk-tgs">` +
+      tog("brandOrganic", "自有品牌（Your brand）", false) + tog("brandContent", "付费合作（Branded content）", false) +
+      `</div><div class="tk-meta" data-tk-private-note role="status" hidden>${TK_BRANDED_PRIVATE}</div>` +
+      `<div class="tk-meta" data-tk-label role="status"></div></div></fieldset>` +
       (c.maxVideoPostDurationSec ? `<div class="tk-meta wide">这个账号一条最长 ${esc(c.maxVideoPostDurationSec)} 秒。</div>` : "");
   }
 
@@ -1371,9 +1402,33 @@ window.VKPanel = function createPanel(state) {
     if (!post) return;
     const c = TK.creators.get(id);
     const ready = Boolean(c && !c.error);
-    post.disabled = t.busy || !ready || !t.privacy;
-    draft.disabled = t.busy || !ready;
-    if (why) why.textContent = t.busy ? "" : !ready ? "" : !t.privacy ? "先选隐私级别，没选不能 Post" : "";
+    const options = c?.privacyLevelOptions ?? [];
+    const disclosureProblem = tkDisclosureProblem(t);
+    const reason = disclosureProblem || (!options.includes(t.privacy) ? "先选隐私级别，没选不能 Post" : "");
+    const blocked = box.hasAttribute("data-tk-blocked");
+    post.disabled = t.busy || !ready || blocked || Boolean(reason);
+    draft.disabled = t.busy || !ready || blocked;
+    why.textContent = ready && !t.busy ? reason : "";
+    why.dataset.errorCode = ready && !t.busy && disclosureProblem ? "platform_reject" : "";
+    if (!ready) return;
+
+    const paid = t.commercial && t.brandContent;
+    box.querySelector("[data-tk-disclosure]").hidden = !t.commercial;
+    const privateOption = box.querySelector('[data-tk-privacy] option[value="SELF_ONLY"]');
+    if (privateOption) privateOption.disabled = paid;
+    const branded = box.querySelector('[data-tk-tg="brandContent"]');
+    const privateOnly = options.length > 0 && options.every((value) => value === "SELF_ONLY");
+    const privateBlocked = t.privacy === "SELF_ONLY" || privateOnly;
+    branded.disabled = privateBlocked;
+    branded.closest("label").classList.toggle("off", branded.disabled);
+    box.querySelector("[data-tk-private-note]").hidden = !(privateBlocked || (paid && privateOption));
+    box.querySelector("[data-tk-label]").textContent = paid ? "TikTok 会标为 Paid partnership（付费合作）。"
+      : t.commercial && t.brandOrganic ? "TikTok 会标为 Promotional content（推广内容）。" : "";
+    const agreement = box.querySelector("[data-tk-agreement]");
+    if (agreement.dataset.tkAgreement !== String(paid)) {
+      agreement.innerHTML = tkAgreement(paid);
+      agreement.dataset.tkAgreement = String(paid);
+    }
   }
 
   async function tkLoadCreator(box) {
@@ -1406,7 +1461,7 @@ window.VKPanel = function createPanel(state) {
         const row = work?.work?.cuts?.flatMap((cut) => cut.publishes).find((p) => p.id === id);
         if (row && reconfirmReason(row)) return;
         const live = row && (TK_RUNNING.has(row.state) || TK_DONE.has(row.state))
-          ? { state: row.state, error: row.error, url: row.url, waitingForLogin: Boolean(row.waitingForLogin), accountId: loginAccountId(row) } : t.live;
+          ? { state: row.state, mode: row.mode, error: row.error, url: row.url, waitingForLogin: Boolean(row.waitingForLogin), accountId: loginAccountId(row) } : t.live;
         const finished = TK_DONE.has(live?.state);
         const elapsed = Date.now() - started;
         const waitingLong = !finished && elapsed >= 600_000;
@@ -1442,20 +1497,26 @@ window.VKPanel = function createPanel(state) {
     const t = tkOf(id);
     if (!box || t.busy || actionBlocked()) return;
     const msg = box.querySelector("[data-tk-msg]");
-    const say = (text) => { t.msg = text; if (msg) msg.textContent = text; };
-    if (!draft && !t.privacy) { say("先选隐私级别，没选不能 Post。"); return; }
+    const say = (text, code = "") => {
+      t.msg = text;
+      if (msg) {
+        msg.textContent = text;
+        msg.dataset.errorCode = code;
+      }
+    };
+    if (box.querySelector(draft ? "[data-tk-draft]" : "[data-tk-post]")?.disabled) return;
     setActionBusy(true);
-    t.busy = true; tkSync(box); say(draft ? "正在送到 TikTok 草稿箱…" : "正在提交…");
+    t.busy = true; tkSync(box); say(draft ? "正在送到 TikTok 草稿箱…" : `正在提交。 ${TK_PROCESSING}`);
     try {
       const body = { publishId: id, comment: t.comment, duet: t.duet, stitch: t.stitch, caption: t.caption, draft };
-      if (!draft) body.privacy = t.privacy;
+      if (!draft) Object.assign(body, { privacy: t.privacy, commercial: t.commercial, brandOrganic: t.brandOrganic, brandContent: t.brandContent });
       await VK.request(`/api/publishes/${encodeURIComponent(id)}/edit`, { method: "POST", body });
       const result = await VK.request(`/api/publishes/${encodeURIComponent(id)}/now`, { method: "POST", body: { publishId: id } });
-      t.live = { state: "queued", error: null, url: null, waitingForLogin: Boolean(result.waitingForLogin), accountId: box.dataset.accountId };
+      t.live = { state: "queued", mode: draft ? "draft" : "auto", error: null, url: null, waitingForLogin: Boolean(result.waitingForLogin), accountId: box.dataset.accountId };
       tkRedraw(id);
       tkPoll(id);
     } catch (err) {
-      say(`没成功：${err.message}`);
+      say(err.code === "platform_reject" ? err.message : `没成功：${err.message}`, err.code);
     } finally {
       t.busy = false;
       setActionBusy(false);
@@ -1487,6 +1548,11 @@ window.VKPanel = function createPanel(state) {
       const t = tkOf(box.dataset.tk);
       if (e.target.matches("[data-tk-privacy]")) t.privacy = e.target.value;
       else if (e.target.matches("[data-tk-tg]")) t[e.target.dataset.tkTg] = e.target.checked;
+      if (e.target.matches('[data-tk-tg="commercial"]') && !t.commercial) {
+        t.brandOrganic = false;
+        t.brandContent = false;
+        for (const key of ["brandOrganic", "brandContent"]) box.querySelector(`[data-tk-tg="${key}"]`).checked = false;
+      }
       tkSync(box);
     });
     document.addEventListener("input", (e) => {
