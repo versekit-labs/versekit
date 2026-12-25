@@ -271,6 +271,16 @@ export function removeAccount(accountId) {
 
     const group = account.group_id ? conn.prepare("SELECT name FROM account_group WHERE id = ?").get(account.group_id) : null;
     conn.prepare("UPDATE account SET removed_at = ? WHERE id = ?").run(Date.now(), accountId);
+    const holds = getEgressHolds();
+    if (holds?.[accountId]) {
+      delete holds[accountId];
+      setEgressHolds(holds);
+    }
+    const waits = getEgressWaits();
+    if (waits[accountId] != null) {
+      delete waits[accountId];
+      setEgressWaits(waits);
+    }
     const canceledCount = cancelRemovedAccountDrafts(conn, accountId);
     const historyKept = conn.prepare("SELECT COUNT(*) n FROM publish WHERE account_id = ?").get(accountId).n;
     return {
@@ -4149,7 +4159,7 @@ export const uploadState = {
 
 // ------------------------------------------------------------------ 发布机出口位置（#310）
 //
-// 全放 meta 表（不改 schema）：最近一次探测、每个账号「平时的国家」、「等发布机复查」的账号、IP 库的下载记录。
+// 全放 meta 表：最近一次探测、每个账号「平时的国家」、暂停、等复查和 IP 库下载记录。
 // 判断逻辑在 egress.mjs；这里只管读写。
 
 export const getEgress = () => readMeta("egress.state");
@@ -4158,5 +4168,48 @@ export const getEgressBaselines = () => readMeta("egress.baselines") ?? {};
 export const setEgressBaselines = (map) => putMeta("egress.baselines", map);
 export const getEgressWaits = () => readMeta("egress.waits") ?? {};
 export const setEgressWaits = (map) => putMeta("egress.waits", map);
+const EGRESS_HOLDS = "egress.holds";
+export const getEgressHolds = () => readMeta(EGRESS_HOLDS);
+export const setEgressHolds = (map) => putMeta(EGRESS_HOLDS, map);
+export const withEgressWrite = (fn) => inTransaction(fn, { immediate: true });
+
+export function getEgressSnapshot() {
+  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS);
+  const values = Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
+  return {
+    state: values["egress.state"],
+    baselines: values["egress.baselines"] ?? {},
+    waits: values["egress.waits"] ?? {},
+    holds: values[EGRESS_HOLDS],
+  };
+}
+
+/** 暂停记录本身也是接续完成标记。队列可能已在领取事务内，用 savepoint 兼容两种入口。 */
+export function initializeEgressHolds(seed) {
+  const existing = getEgressHolds();
+  if (existing !== null) return existing;
+  const conn = open();
+  conn.exec("SAVEPOINT egress_holds");
+  try {
+    // 先取得写锁，再读旧数据，避免与另一个进程的探测或账号移除交错。
+    const inserted = conn.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES (?, '{}')").run(EGRESS_HOLDS);
+    const holds = inserted.changes ? seed() : getEgressHolds();
+    if (inserted.changes) setEgressHolds(holds);
+    conn.exec("RELEASE egress_holds");
+    return holds;
+  } catch (err) {
+    conn.exec("ROLLBACK TO egress_holds; RELEASE egress_holds");
+    throw err;
+  }
+}
+
+/** 登录和后台探测可能跨进程并发，以开始探测时的顺序为准。 */
+export function nextEgressProbeSequence() {
+  return open().prepare(`
+    INSERT INTO meta (key, value) VALUES ('egress.probe_sequence', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+    RETURNING CAST(value AS INTEGER) AS sequence
+  `).get().sequence;
+}
 export const getEgressGeoDb = () => readMeta("egress.geodb");
 export const setEgressGeoDb = (record) => putMeta("egress.geodb", record);

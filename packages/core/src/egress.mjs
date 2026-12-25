@@ -9,9 +9,9 @@ import { readStateFile, retryFile } from "./atomic-file.mjs";
 //     Chrome 走它、Node 不走；用 Node 探测会报「没有代理」，闸门形同虚设。
 //   · 查位置：离线库，只在本机读（DB-IP City Lite → 国家城市；IPinfo Lite → 线路是不是机房）。
 //     IP 不发给任何第三方；库文件不进仓库，放在状态目录，每月下载一次新的。
-//   · 判断：账号基线（平时的国家）和当前出口比，不同国家 → 暂停；查不到（没库、探测失败）→ 不暂停并说明原因。
+//   · 判断：账号基线（平时的国家）和当前出口比，不同国家 → 暂停；查不到 → 保留原有暂停并说明原因。
 //
-// 状态放 meta 表（不改表结构）：egress.state / egress.baselines / egress.waits / egress.geodb。
+// 最近一次探测和未解除的暂停分别记在 meta 表。
 
 import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -334,29 +334,32 @@ export const fmtAt = (t) => new Date(t).toLocaleString("zh-CN", { month: "numeri
 export const fmtMB = (n) => (n / 1048576).toFixed(1);
 
 /** 系统页「出口位置」一格里写的 IP 库说法。两种不能混：从来没成功过 / 有旧库。 */
-export function geoDbNote(geo) {
+export function geoDbNote(geo, { paused = false } = {}) {
   if (geo.downloading) {
     const d = geo.downloading;
     return `正在下载位置库（${d.name}）：${fmtMB(d.received)}${d.total ? ` / ${fmtMB(d.total)}` : ""} MB${d.total ? `（${Math.floor((d.received / d.total) * 100)}%）` : ""}`;
   }
   const next = geo.nextAt ? `，下次 ${fmtAt(geo.nextAt)}` : "";
   if (!geo.hasCity) {
-    if (!geo.error) return "位置库还没下载下来，发布机联网后会自动下载。出口位置先写「查不到」，不会因为位置暂停发布。";
-    return `位置库还没下载下来：${geo.reason ?? geo.error}，已试 ${geo.attempts} 次${next}。出口位置先写「查不到」，不会因为位置暂停发布。`;
+    const effect = paused ? "" : "出口位置先写「查不到」，不会因为位置暂停发布。";
+    if (!geo.error) return `位置库还没下载下来，发布机联网后会自动下载。${effect}`;
+    return `位置库还没下载下来：${geo.reason ?? geo.error}，已试 ${geo.attempts} 次${next}。${effect}`;
   }
   if (geo.error) return `这次更新位置库没成功：${geo.reason ?? geo.error}，已试 ${geo.attempts} 次${next}；继续用 ${fmtAt(geo.cityDate).split(" ")[0]} 的库。`;
   return null;
 }
 
 const activeAccounts = (groupId = null) => store.listAccounts({ groupId }).filter((a) => !a.removed_at);
+const HOLD_UNKNOWN_NOTE = "这次没查到位置，先继续暂停。查到当前位置后才能确认用新位置。";
+const knownCountry = (line) => Boolean(line?.countryCode && !line.error);
 
 /**
  * 纯判断：每个账号现在的状态。
  *   · 没有基线 → adopt（第一次见到就把当时的国家当平时的位置）
- *   · 线路国家查不到（没库 / 探测失败）→ 不暂停，写原因
+ *   · 线路国家查不到（没库 / 探测失败）→ 沿用暂停记录，写原因
  *   · 国家不同 → 暂停
  */
-export function judge({ accounts, state, baselines, waits = {} }) {
+export function judge({ accounts, state, baselines, waits = {}, holds = {} }) {
   const byKey = new Map((state?.lines ?? []).map((l) => [l.key, l]));
   return accounts.map((a) => {
     const key = lineOf(a.platform);
@@ -373,12 +376,20 @@ export function judge({ accounts, state, baselines, waits = {} }) {
       note = line?.error ?? "这条线路还没探测过";
     } else if (!now) {
       status = "unknown";
-      note = "没有 IP 库，查不到国家，所以不会因为位置暂停发布";
+      note = "查不到出口国家";
     } else if (!base) {
       status = "adopt";
     } else if (base.country !== now) {
       status = "paused";
     }
+    const locationUnknown = status === "unknown";
+    const hold = holds[a.id];
+    if (locationUnknown && hold) {
+      status = "paused";
+      note = HOLD_UNKNOWN_NOTE;
+    }
+    const current = line && !line.error ? { country: now, countryName: line.country, city: line.city, ip: line.ip } : null;
+    const lastKnown = knownCountry(line) ? { country: now, countryName: line.country, city: line.city } : hold?.lastKnown ?? null;
     return {
       accountId: a.id,
       platform: a.platform,
@@ -386,67 +397,73 @@ export function judge({ accounts, state, baselines, waits = {} }) {
       line: key,
       status,
       paused: status === "paused",
-      waiting: status === "paused" && Boolean(waits[a.id]),
+      waiting: status === "paused" && waits[a.id] != null,
       baseline: base ? { country: base.country, countryName: base.countryName ?? base.country, city: base.city ?? null, at: base.at } : null,
       baselineSource: base?.source ?? null,
-      now: line && !line.error ? { country: line.countryCode, countryName: line.country, city: line.city, ip: line.ip } : null,
+      now: current,
+      locationUnknown,
+      lastKnown,
       note,
     };
   });
 }
 
-/** 现在被暂停的账号 id（队列据此不领取它们的发布）。 */
-export function pausedAccountIds() {
-  const state = store.getEgress();
-  if (!state) return [];
-  const rows = judge({ accounts: activeAccounts(), state, baselines: store.getEgressBaselines(), waits: store.getEgressWaits() });
-  return rows.filter((r) => r.paused).map((r) => r.accountId);
+function egressHolds() {
+  return store.initializeEgressHolds(() => {
+    const rows = judge({ accounts: activeAccounts(), state: store.getEgress(), baselines: store.getEgressBaselines() });
+    return Object.fromEntries(rows.filter((r) => r.paused).map((r) => [r.accountId, { lastKnown: r.lastKnown }]));
+  });
 }
 
-/**
- * 记下一次探测的结果：先把没有基线的账号定下基线，再对比出「刚暂停」「刚恢复」留事件。
- * 返回 { paused, resumed, adopted }。
- */
-export function recordProbe(result) {
-  const accounts = activeAccounts();
-  const before = new Set(pausedAccountIds());
-  store.setEgress(result);
+/** 队列和取样只看尚未解除的暂停。 */
+export const pausedAccountIds = () => Object.keys(egressHolds());
 
+/** 在同一个写事务中记探测、基线、暂停和事件。 */
+function applyProbe(result, { holds, sequence, loginId, loginAt }) {
+  const previous = store.getEgress();
+  const stale = sequence != null && previous?.sequence != null
+    ? sequence <= previous.sequence
+    : result.at < previous?.at;
+  const before = new Set(Object.keys(holds));
+  if (stale) {
+    return { paused: [...before], resumed: [], adopted: [], baseline: null };
+  }
+  const accounts = activeAccounts();
   const baselines = store.getEgressBaselines();
+  const waits = store.getEgressWaits();
+  const login = accounts.find((a) => a.id === loginId);
+  const baseline = login ? recordLoginBaseline(login, result, loginAt, holds, baselines, waits) : null;
   const adopted = [];
-  for (const row of judge({ accounts, state: result, baselines, waits: {} })) {
+  for (const row of judge({ accounts, state: result, baselines, holds })) {
     if (row.status !== "adopt") continue;
     // 兜底：这个账号没有登录时记下的位置（功能上线前登录的、或登录那一刻探测失败），先用这次探测的国家，标明来源。
     baselines[row.accountId] = { country: row.now.country, countryName: row.now.countryName, city: row.now.city, at: result.at, source: "first_probe" };
     adopted.push(row.accountId);
   }
-  if (adopted.length) store.setEgressBaselines(baselines);
-
-  const rows = judge({ accounts, state: result, baselines, waits: store.getEgressWaits() });
+  if (baseline || adopted.length) store.setEgressBaselines(baselines);
+  store.setEgress(sequence == null ? result : { ...result, sequence });
+  const rows = judge({ accounts, state: result, baselines, waits, holds });
   const paused = rows.filter((r) => r.paused);
-  const resumed = [...before].filter((id) => !paused.some((r) => r.accountId === id));
+  const restored = rows.filter((r) => before.has(r.accountId) && !r.locationUnknown && r.now.country === r.baseline?.country);
+  for (const r of restored) delete waits[r.accountId];
+  if (baseline || restored.length) store.setEgressWaits(waits);
+  store.setEgressHolds(Object.fromEntries(paused.map((r) => [r.accountId, { lastKnown: r.lastKnown }])));
 
-  // 回到基线的账号：不再「等发布机复查」。
-  const waits = store.getEgressWaits();
-  let waitsChanged = false;
-  for (const id of resumed) if (waits[id]) { delete waits[id]; waitsChanged = true; }
-  if (waitsChanged) store.setEgressWaits(waits);
-
+  const probeKey = sequence ?? result.at;
   for (const r of paused.filter((p) => !before.has(p.accountId))) {
     emit({
       type: "egress.moved",
       severity: "warn",
       payload: { accountId: r.accountId, platform: r.platform, from: r.baseline, to: r.now, message: `出口位置变了：${r.baseline.countryName} → ${r.now.countryName}，这个账号先暂停自动发布` },
-      dedupeKey: `egress.moved:${r.accountId}:${r.baseline.country}->${r.now.country}:${result.at}`,
+      dedupeKey: `egress.moved:${r.accountId}:${r.baseline.country}->${r.now.country}:${result.at}:${probeKey}`,
     });
   }
-  for (const id of resumed) {
-    const a = accounts.find((x) => x.id === id);
+  for (const r of restored) {
     emit({
       type: "egress.restored",
       severity: "info",
-      payload: { accountId: id, platform: a?.platform, message: "出口位置回到平时的国家，已恢复自动发布" },
-      dedupeKey: `egress.restored:${id}:${result.at}`,
+      payload: { accountId: r.accountId, platform: r.platform, message: "出口位置回到平时的国家，已恢复自动发布" },
+      dedupeKey: `egress.restored:${r.accountId}:${result.at}:${probeKey}`,
     });
   }
   for (const line of result.lines.filter((l) => l.error)) {
@@ -457,69 +474,73 @@ export function recordProbe(result) {
       dedupeKey: `egress.probe_failed:${line.key}:${line.code}:${Math.floor(result.at / 36e5)}`,
     });
   }
-  return { paused: paused.map((r) => r.accountId), resumed, adopted };
+  return { paused: paused.map((r) => r.accountId), resumed: restored.map((r) => r.accountId), adopted, baseline };
 }
 
-/**
- * 账号登录成功的那一刻：把「这一刻的出口国家」记成这个账号平时的位置（ADR-0005 §8）。
- * 基线必须来自登录，不是第一次探测——否则账号在中国登录、第一次探测时发布机恰好开着代理（日本），
- * 基线就成了日本，闸门正好漏过去。重新登录（掉线后再登）会换成新的基线，等于所有者确认过新位置。
- * 这一刻查不到国家（没库、探测失败）时，原有基线原样保留，没有基线的等下一次探测补上，并在 view 里标明来源。
- */
-export async function recordLogin(accountId, { at = Date.now(), ...options } = {}) {
-  const account = store.getAccount(accountId);
-  if (!account || account.removed_at) return { baseline: null };
-  const result = await probeEgress({ geo: loadGeoDb(), ...options });
+export function recordProbe(result, { sequence } = {}) {
+  const { paused, resumed, adopted } = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence }));
+  return { paused, resumed, adopted };
+}
+
+function recordLoginBaseline(account, result, at, holds, baselines, waits) {
+  const accountId = account.id;
   const line = result.lines.find((l) => l.key === lineOf(account.platform));
-  let baseline = null;
-  if (line && !line.error && line.countryCode) {
-    baseline = { country: line.countryCode, countryName: line.country, city: line.city, at, source: "login" };
-    const baselines = store.getEgressBaselines();
+  if (knownCountry(line)) {
+    if (holds[accountId]) return null;
+    const baseline = { country: line.countryCode, countryName: line.country, city: line.city, at, source: "login" };
     baselines[accountId] = baseline;
-    store.setEgressBaselines(baselines);
-    const waits = store.getEgressWaits();
-    if (waits[accountId]) {
-      delete waits[accountId];
-      store.setEgressWaits(waits);
-    }
+    delete waits[accountId];
     emit({
       type: "egress.login_baseline",
       severity: "info",
       payload: { accountId, platform: account.platform, country: baseline.country, message: `登录成功：以 ${baseline.countryName} 作为这个账号平时的位置` },
       dedupeKey: `egress.login_baseline:${accountId}:${at}`,
     });
-  } else {
-    // 查不到国家（没有 IP 库 / 探测失败）：原基线保留，但要留现场，不静默（#325）。
-    emit({
-      type: "egress.probe_failed",
-      severity: "warn",
-      payload: { line: "login", accountId, platform: account.platform, code: line?.code ?? "egress_no_geo", message: line?.error ?? "登录成功但查不到出口国家（没有 IP 库），没有记录这个账号平时的位置，等下一次探测补上" },
-      dedupeKey: `egress.login_baseline_skipped:${accountId}:${at}`,
-    });
+    return baseline;
   }
-  recordProbe(result);
+  emit({
+    type: "egress.probe_failed",
+    severity: "warn",
+    payload: { line: "login", accountId, platform: account.platform, code: line?.code ?? "egress_no_geo", message: line?.error ?? "登录成功但查不到出口国家，没有更新这个账号平时的位置" },
+    dedupeKey: `egress.login_baseline_skipped:${accountId}:${at}`,
+  });
+  return null;
+}
+
+/** 暂停状态以探测写库时为准。已暂停账号的登录探测按普通探测判断。 */
+export async function recordLogin(accountId, { at = Date.now(), ...options } = {}) {
+  const account = store.getAccount(accountId);
+  if (!account || account.removed_at) return { baseline: null };
+  egressHolds();
+  const sequence = store.nextEgressProbeSequence();
+  const result = await probeEgress({ ...options });
+  const { baseline } = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, loginId: accountId, loginAt: at }));
   return { baseline };
 }
 
 /** 探测一次并记下来。 */
 export async function probeNow(options = {}) {
-  const result = await probeEgress({ geo: loadGeoDb(), ...options });
-  return { result, ...recordProbe(result) };
+  egressHolds();
+  const sequence = store.nextEgressProbeSequence();
+  const result = await probeEgress(options);
+  return { result, ...recordProbe(result, { sequence }) };
 }
 
 /** 页面和 CLI 读的一份：线路、IP 库状态、每个账号的判断、暂停数。 */
 export function view({ groupId = null } = {}) {
-  const state = store.getEgress();
+  egressHolds();
+  const snapshot = store.getEgressSnapshot();
+  const { state } = snapshot;
   const geo = geoDbStatus();
-  const accounts = judge({ accounts: activeAccounts(groupId), state, baselines: store.getEgressBaselines(), waits: store.getEgressWaits() });
+  const accounts = judge({ accounts: activeAccounts(groupId), ...snapshot });
   const paused = accounts.filter((a) => a.paused);
   const lines = (state?.lines ?? []).map((l) => ({ ...l, place: placeText(l) }));
-  const notes = [];
-  const geoNote = geoDbNote(geo);
+  const notes = paused.some((a) => a.locationUnknown) ? [HOLD_UNKNOWN_NOTE] : [];
+  const geoNote = geoDbNote(geo, { paused: paused.length > 0 });
   if (geoNote) notes.push(geoNote);
   for (const l of lines) if (l.error) notes.push(`${l.label}：${l.error}`);
   const approx = accounts.filter((a) => a.baselineSource === "first_probe").length;
-  if (approx) notes.push(`${approx} 个账号平时的位置是按第一次探测定的（没有登录时的记录）；重新登录一次会改成登录时的位置。`);
+  if (approx) notes.push(`${approx} 个账号平时的位置是按第一次探测定的（没有登录时的记录）。未暂停的账号重新登录时，可以记录登录时的位置。`);
   return {
     probedAt: state?.at ?? null,
     lines,
@@ -544,31 +565,51 @@ const targets = ({ groupId = null, accountId = null }) => {
 
 /** 「继续用新位置」：把现在的国家定为这些账号平时的位置，并恢复发布。 */
 export function acceptNewPlace({ groupId = null, accountId = null, now = Date.now() } = {}) {
-  const rows = targets({ groupId, accountId });
-  const baselines = store.getEgressBaselines();
-  const waits = store.getEgressWaits();
-  for (const r of rows) {
-    baselines[r.accountId] = { country: r.now.country, countryName: r.now.countryName, city: r.now.city, at: now };
-    delete waits[r.accountId];
-    emit({
-      type: "egress.accepted",
-      severity: "info",
-      payload: { accountId: r.accountId, platform: r.platform, from: r.baseline, to: r.now, message: `接受新位置：${r.baseline?.countryName} → ${r.now.countryName}，已恢复发布` },
-      dedupeKey: `egress.accepted:${r.accountId}:${now}`,
-    });
-  }
-  store.setEgressBaselines(baselines);
-  store.setEgressWaits(waits);
-  return { accepted: rows.map((r) => r.accountId) };
+  const result = store.withEgressWrite(() => {
+    const rows = targets({ groupId, accountId });
+    const unknown = rows.filter((r) => r.locationUnknown);
+    if (unknown.length) {
+      const code = "egress_accept_location_unknown";
+      const message = `${HOLD_UNKNOWN_NOTE} 涉及账号：${unknown.map((r) => `${r.platform} ${r.handle}`).join("、")}`;
+      emit({
+        type: "egress.probe_failed",
+        severity: "warn",
+        payload: { code, message, accountIds: unknown.map((r) => r.accountId) },
+      });
+      return { code, message };
+    }
+    const baselines = store.getEgressBaselines();
+    const waits = store.getEgressWaits();
+    const holds = egressHolds();
+    for (const r of rows) {
+      baselines[r.accountId] = { country: r.now.country, countryName: r.now.countryName, city: r.now.city, at: now };
+      delete waits[r.accountId];
+      delete holds[r.accountId];
+      emit({
+        type: "egress.accepted",
+        severity: "info",
+        payload: { accountId: r.accountId, platform: r.platform, from: r.baseline, to: r.now, message: `接受新位置：${r.baseline?.countryName} → ${r.now.countryName}，已恢复发布` },
+        dedupeKey: `egress.accepted:${r.accountId}:${now}`,
+      });
+    }
+    store.setEgressBaselines(baselines);
+    store.setEgressWaits(waits);
+    store.setEgressHolds(holds);
+    return { accepted: rows.map((r) => r.accountId) };
+  });
+  if (result.code) throw Object.assign(new Error(result.message), { code: result.code });
+  return result;
 }
 
 /** 「我去关掉代理」：不改基线，只记「等发布机复查」；探测到位置回到基线才自动恢复。 */
 export function waitForRecheck({ groupId = null, accountId = null, now = Date.now() } = {}) {
-  const rows = targets({ groupId, accountId });
-  const waits = store.getEgressWaits();
-  for (const r of rows) waits[r.accountId] = now;
-  store.setEgressWaits(waits);
-  return { waiting: rows.map((r) => r.accountId) };
+  return store.withEgressWrite(() => {
+    const rows = targets({ groupId, accountId });
+    const waits = store.getEgressWaits();
+    for (const r of rows) waits[r.accountId] = now;
+    store.setEgressWaits(waits);
+    return { waiting: rows.map((r) => r.accountId) };
+  });
 }
 
 // ---------------------------------------------------------------- IP 库下载（每月一次）
@@ -749,18 +790,23 @@ export function startEgressWatcher({ log = () => {}, offline = false, probe = pr
   if (offline) return () => {};
   let timer = null;
   let stopped = false;
-  const tick = async () => {
-    try {
-      if (geoDbDue()) await refresh({ log });
-    } catch (err) {
-      log(`[egress] IP 库更新出错：${err.message}`);
-    }
+  const check = async () => {
     try {
       const r = await probe();
-      if (r.paused?.length) log(`[egress] 出口位置变了，${r.paused.length} 个账号暂停发布`);
+      if (r.paused?.length) log(`[egress] ${r.paused.length} 个账号暂停发布`);
       if (r.resumed?.length) log(`[egress] ${r.resumed.length} 个账号恢复发布`);
     } catch (err) {
       log(`[egress] 探测出错：${err.message}`);
+    }
+  };
+  const tick = async () => {
+    await check();
+    if (stopped) return;
+    try {
+      const updated = geoDbDue() ? await refresh({ log }) : null;
+      if (!stopped && updated?.updated?.length) await check();
+    } catch (err) {
+      log(`[egress] IP 库更新出错：${err.message}`);
     }
     if (stopped) return;
     const waiting = store.getEgressWaits() && Object.keys(store.getEgressWaits()).length > 0;

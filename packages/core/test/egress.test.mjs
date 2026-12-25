@@ -2,7 +2,7 @@
 // 全部用自造的小 mmdb 和假回显：不下载真实 IP 库，不访问真实回显地址，不碰真实账号。
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -76,7 +76,7 @@ after(() => core.close());
 
 beforeEach(() => {
   // 每条用例从「没探测过」开始，但库、账号保留。
-  for (const k of ["egress.state", "egress.baselines", "egress.waits"]) core.open().prepare("DELETE FROM meta WHERE key=?").run(k);
+  for (const k of ["egress.state", "egress.baselines", "egress.waits", "egress.holds", "egress.probe_sequence"]) core.open().prepare("DELETE FROM meta WHERE key=?").run(k);
   core.open().prepare("DELETE FROM run").run();
   core.open().prepare("DELETE FROM publish").run();
   core.open().prepare("DELETE FROM event WHERE type LIKE 'egress.%'").run();
@@ -286,7 +286,6 @@ test("ACC-v3-egress-03 登录时探测失败：不记基线、留 egress.probe_f
 
 test("ACC-v3-egress-03 登录时没有 IP 库：不记基线、留事件", async () => {
   adaptersMod.setLoginHook(null);
-  const { rmSync } = await import("node:fs");
   rmSync(GEO, { recursive: true, force: true });
   try {
     await withFakePage({ cn: BJ, intl: LA }, () => adaptersMod.notifyLogin("xhs"));
@@ -378,7 +377,6 @@ test("ACC-v3-egress-02 侧栏：machine.status 带国家城市 + IP；位置变�
 test("ACC-v3-egress-01 没有 IP 库：不暂停，位置写查不到，并说明原因", async () => {
   core.open().prepare("DELETE FROM meta WHERE key LIKE 'egress.%'").run();
   const saved = { c: readFileSync(join(GEO, egress.GEO_FILES.city)), a: readFileSync(join(GEO, egress.GEO_FILES.asn)) };
-  const { rmSync } = await import("node:fs");
   rmSync(join(GEO, egress.GEO_FILES.city));
   rmSync(join(GEO, egress.GEO_FILES.asn));
   try {
@@ -469,6 +467,196 @@ test("ACC-v3-egress-06 手动复查命令：浏览器探测失败时报错留事
   } finally {
     egress.setPageText(null);
   }
+});
+
+const fakeProbe = (now, cn, intl = LA, geo = egress.loadGeoDb()) =>
+  ({ now, geo, getText: fakeBrowser({ cn, intl }).getText });
+const eventCount = (type) => core.open().prepare("SELECT count(*) AS n FROM event WHERE type = ?").get(type).n;
+const timeout = () => Object.assign(new Error("回显超时"), { code: "probe_timeout" });
+
+test("ACC-egress-hold-01 登录、体检和迟到探测不能绕过暂停；登录测到同国时只恢复一次", async () => {
+  const now = 1780000000000;
+  await egress.recordLogin("xhs", fakeProbe(now, LA));
+  const baseline = store.getEgressBaselines().xhs;
+  const old = fakeProbe(now, SJ);
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const late = egress.probeNow({ ...old, getText: async (...args) => { await gate; return old.getText(...args); } });
+  // 两次探测同一毫秒开始，后发先写。
+  await egress.probeNow(fakeProbe(now, TYO));
+  egress.waitForRecheck({ now });
+  finish();
+  assert.deepEqual((await late).resumed, []);
+  assert.equal(egress.view().paused[0].now.country, "JP");
+
+  await egress.recordLogin("xhs", fakeProbe(now + 1, TYO));
+  core.open().prepare("UPDATE account SET state='expired', last_ok_at=NULL WHERE id='xhs'").run();
+  const adapters = [{ platform: "xiaohongshu", adapter: { check: async () => ({ state: "ok" }) } }];
+  await withFakePage({ cn: TYO, intl: LA }, () => adaptersMod.checkAccount(adapters, "xhs"));
+  assert.equal(store.getAccount("xhs").state, "ok");
+  await egress.recordLogin("xhs", fakeProbe(now + 2, timeout()));
+  assert.deepEqual(store.getEgressBaselines().xhs, baseline);
+  assert.equal(store.getEgressWaits().xhs, now);
+  assert.equal(eventCount("egress.restored"), 0);
+
+  await egress.recordLogin("xhs", fakeProbe(now + 3, SJ));
+  await egress.probeNow(fakeProbe(now + 4, LA));
+  assert.deepEqual(egress.pausedAccountIds(), []);
+  assert.deepEqual(store.getEgressBaselines().xhs, baseline);
+  assert.equal(store.getEgressWaits().xhs, undefined);
+  assert.equal(eventCount("egress.restored"), 1);
+});
+
+test("ACC-egress-hold-01 登录开始时未暂停，写入时已暂停仍保留基线", async () => {
+  const now = 1780000000000;
+  await egress.probeNow(fakeProbe(now, BJ));
+  let finishProbe, finishLogin;
+  const probeGate = new Promise((resolve) => { finishProbe = resolve; });
+  const loginGate = new Promise((resolve) => { finishLogin = resolve; });
+  const moved = fakeProbe(now + 1, TYO);
+  const login = fakeProbe(now + 2, TYO);
+  const detecting = egress.probeNow({ ...moved, getText: async (...args) => { await probeGate; return moved.getText(...args); } });
+  const pending = egress.recordLogin("xhs", { ...login, getText: async (...args) => { await loginGate; return login.getText(...args); } });
+  assert.deepEqual(egress.pausedAccountIds(), []);
+  finishProbe();
+  await detecting;
+  egress.waitForRecheck({ now });
+  finishLogin();
+  assert.deepEqual(await pending, { baseline: null });
+  assert.equal(egress.view().probedAt, now + 2, "登录探测确实写入了最新结果");
+  assert.equal(store.getEgressBaselines().xhs.country, "CN");
+  assert.equal(store.getEgressWaits().xhs, now);
+});
+
+test("ACC-egress-hold-02 升级时队列先读旧暂停，首次超时和再重启都保持暂停", async () => {
+  const now = 1780000000000;
+  store.setEgressBaselines({ xhs: { country: "CN", at: now } });
+  store.setEgress(await egress.probeEgress(fakeProbe(now, TYO)));
+  queuePublishRun("legacy", "xhs");
+  const runner = createRunner({ now: () => now, handlers: { publish: () => assert.fail("旧暂停不能领取") } });
+  assert.equal(store.getEgressHolds(), null);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(store.getEgressWaits().xhs, undefined);
+  assert.equal(store.getEgressHolds().xhs.lastKnown.country, "JP");
+  await egress.probeNow(fakeProbe(now + 1, timeout()));
+  core.close();
+  assert.equal(await runner.tick(), 0);
+  assert.equal(egress.view().paused[0].lastKnown.country, "JP");
+  assert.equal(eventCount("egress.moved"), 0);
+  assert.equal(eventCount("egress.restored"), 0);
+});
+
+test("ACC-egress-hold-02 升级后的首次登录不能覆盖旧暂停的国家和等待标记", async () => {
+  const now = 1780000000000;
+  store.setEgressBaselines({ xhs: { country: "CN", at: now } });
+  store.setEgressWaits({ xhs: now });
+  store.setEgress(await egress.probeEgress(fakeProbe(now, TYO)));
+  await egress.recordLogin("xhs", fakeProbe(now + 1, TYO));
+  assert.equal(store.getEgressBaselines().xhs.country, "CN");
+  assert.equal(store.getEgressWaits().xhs, now);
+  assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
+  assert.equal(eventCount("egress.moved"), 0);
+  assert.equal(eventCount("egress.restored"), 0);
+});
+
+for (const history of ["egress.moved", "egress.restored"]) {
+  test(`ACC-egress-hold-02 旧探测查不到时不靠 ${history} 推断暂停`, async () => {
+    const now = 1780000000000;
+    store.setEgressBaselines({ xhs: { country: "CN", at: now } });
+    store.setEgress(await egress.probeEgress(fakeProbe(now, timeout())));
+    core.emit({ type: history, payload: { accountId: "xhs" } });
+    assert.deepEqual(egress.pausedAccountIds(), []);
+    assert.equal(eventCount("egress.restored"), Number(history === "egress.restored"));
+    await egress.probeNow(fakeProbe(now + 1, TYO));
+    assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
+  });
+}
+
+test("ACC-egress-hold-02 新位置须整组查到才接受，移除账号会清掉其暂停", async () => {
+  const now = 1780000000000;
+  await egress.probeNow(fakeProbe(now, BJ));
+  await egress.probeNow(fakeProbe(now + 1, TYO, TYO));
+  egress.waitForRecheck({ now });
+  await egress.probeNow(fakeProbe(now + 2, timeout(), TYO));
+  const baselines = store.getEgressBaselines();
+  const h = createCoreHandlers({ adapters: [] });
+  assert.throws(() => h["egress.accept"]({ group: "g1", confirm: true }), { code: "egress_accept_location_unknown" });
+  assert.deepEqual(store.getEgressBaselines(), baselines);
+  assert.deepEqual(store.getEgressWaits(), { tt: now, xhs: now });
+  assert.equal(eventCount("egress.accepted"), 0);
+  assert.equal(egress.view().pausedCount, 2);
+  const done = h["egress.accept"]({ group: "g1", accountId: "tt", confirm: true });
+  assert.deepEqual(done.accepted, ["tt"]);
+  assert.equal(store.getEgressBaselines().tt.country, "JP");
+  try {
+    store.removeAccount("xhs");
+    assert.deepEqual(store.getEgressHolds(), {});
+    assert.deepEqual(store.getEgressWaits(), {});
+  } finally {
+    core.open().prepare("UPDATE account SET removed_at=NULL WHERE id='xhs'").run();
+  }
+});
+
+test("ACC-egress-hold-03 超时、丢库、重启和回到境外期间，所有队列任务及取样仍被暂停", async (t) => {
+  let now = 1780000000000;
+  addAccount("bili-hold", "bilibili");
+  t.after(() => {
+    installDbs();
+    core.open().prepare("DELETE FROM run").run();
+    core.open().prepare("DELETE FROM publish WHERE account_id='bili-hold'").run();
+    core.open().prepare("DELETE FROM account WHERE id='bili-hold'").run();
+  });
+  await egress.probeNow(fakeProbe(now++, BJ));
+  queuePublishRun("p-bili", "bili-hold");
+  queuePublishRun("p-other", "tt");
+  for (const kind of ["collect", "list", "check"]) core.enqueue({ kind, targetType: "account", targetId: "bili-hold" });
+  const ran = [];
+  const handlers = Object.fromEntries(["publish", "collect", "list", "check"].map((kind) => [kind, (run) => ran.push([run.lane, kind])]));
+  const runner = createRunner({ now: () => now, handlers });
+  const h = createCoreHandlers({
+    adapters: [{ platform: "bilibili", adapter: { sample: () => assert.fail("暂停时不能取样") } }],
+    collectClock: { now: () => now },
+  });
+  const stillPaused = async () => {
+    await runner.tick();
+    await assert.rejects(h["samples.capture"]({ account: "bili-hold" }), { code: "samples_egress_changed" });
+    assert.deepEqual(ran, [["tt", "publish"]]);
+    const held = core.open().prepare("SELECT kind, state, attempts FROM run WHERE lane='bili-hold' OR target_id='bili-hold' ORDER BY kind").all();
+    assert.deepEqual(held.map((r) => [r.kind, r.state, r.attempts]), ["check", "collect", "list", "publish"].map((kind) => [kind, "queued", 0]));
+  };
+  await egress.probeNow(fakeProbe(now++, TYO));
+  egress.waitForRecheck({ now });
+  await stillPaused();
+  await egress.probeNow(fakeProbe(now++, timeout()));
+  await stillPaused();
+  rmSync(GEO, { recursive: true, force: true });
+  await egress.probeNow(fakeProbe(now++, TYO));
+  await stillPaused();
+  const status = h["egress.status"]({ group: "g1" });
+  const row = status.paused.find((a) => a.accountId === "bili-hold");
+  assert.equal(status.geoDb.hasCity, false);
+  assert.doesNotMatch(status.notes.join(" "), /不会因为位置暂停发布/);
+  assert.equal(row.status, "paused");
+  assert.equal(row.waiting, true);
+  assert.equal(row.locationUnknown, true);
+  assert.equal(row.now.country, null);
+  assert.equal(row.lastKnown.country, "JP");
+  assert.equal(row.baseline.country, "CN");
+  assert.match(row.note, /这次没查到位置，先继续暂停/);
+  assert.match(buildToday({ groupId: "g1" }).egress.note, /先继续暂停/);
+  core.close();
+  await stillPaused();
+  installDbs();
+  await stillPaused();
+  await egress.probeNow(fakeProbe(now++, TYO));
+  await stillPaused();
+  assert.equal(eventCount("egress.restored"), 0);
+
+  await egress.probeNow(fakeProbe(now++, BJ));
+  while (await runner.tick()) { /* 把恢复的任务都跑完 */ }
+  assert.deepEqual(ran.filter(([lane]) => lane === "bili-hold").map(([, kind]) => kind).sort(), ["check", "collect", "list", "publish"]);
+  const restored = core.open().prepare("SELECT count(*) AS n FROM event WHERE type='egress.restored' AND json_extract(payload_json, '$.accountId')='bili-hold'").get();
+  assert.equal(restored.n, 1);
 });
 
 test("ACC-v3-egress-01 守护进程的时钟：离线模式不探测；启动后探测一次并下载到期的库", async () => {

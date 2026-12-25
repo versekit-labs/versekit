@@ -26,6 +26,8 @@ const OK_FS = () => ({
 async function openNotify({
   fs = OK_FS(),
   onPost = null,
+  tab = "notify",
+  egress = { paused: [], lines: [], notes: [] },
 } = {}) {
   const requests = [];
   const mainEvents = {};
@@ -57,7 +59,7 @@ async function openNotify({
     document,
     history: { state: null, replaceState(s) { this.state = s; } },
     URLSearchParams,
-    location: { search: "", hash: "#tab=notify", reload() {}, replace() {} },
+    location: { search: "", hash: `#tab=${tab}`, reload() {}, replace() {} },
     CSS: { escape: (s) => s },
     MutationObserver: class { observe() {} },
     Date,
@@ -79,7 +81,7 @@ async function openNotify({
       if (path === "/api/cloud/status") return ok({ loggedIn: true, email: "demo@example.com", role: "executor", relayEnabled: true, reachable: true });
       if (path === "/api/relay") return ok({ configured: false, failures: [], downloading: [], recent: [] });
       if (path === "/api/update") return ok({ version: "0.3.9" });
-      if (path.startsWith("/api/egress")) return ok({ paused: [], lines: [], notes: [] });
+      if (method === "GET" && path.startsWith("/api/egress")) return ok(egress);
       if (path.startsWith("/api/plan")) return ok({ group: { id: "g1", name: "AssureLane" }, isDefault: true, rows: [], groupPlatforms: [], installedPlatforms: [], rules: [] });
       if (path === "/api/login-check/time") return ok({ time: "09:00" });
       if (method === "GET" && path === "/api/channels/feishu/status") return ok(typeof fs === "function" ? fs() : fs);
@@ -127,6 +129,30 @@ async function openNotify({
     docKeydown,
   };
 }
+
+test("ACC-egress-hold-03 系统页区分查不到、上次位置和平时位置，继续暂停并保留复查按钮", async () => {
+  const held = {
+    accountId: "acc1", platform: "douyin", paused: true, waiting: true,
+    baseline: { country: "CN", countryName: "中国" }, now: null,
+    lastKnown: { country: "JP", countryName: "日本" },
+    locationUnknown: true, note: "这次没查到位置，先继续暂停。查到当前位置后才能确认用新位置。",
+  };
+  const egress = {
+    paused: [held], pausedCount: 1, accounts: [held], lines: [],
+    geoDb: { hasCity: false, error: "下载超时" },
+  };
+  const ui = await openNotify({
+    tab: "devices", egress,
+    onPost: (path) => path === "/api/egress/recheck" ? egress : null,
+  });
+  assert.match(ui.html, /现在查不到，上次测到 日本，平时在 中国/);
+  assert.match(ui.html, /这次没查到位置，先继续暂停。查到当前位置后才能确认用新位置/);
+  assert.match(ui.html, /data-ipx="stay" disabled/);
+  assert.match(ui.html, /data-ipx="recheck">再查一次/);
+  assert.doesNotMatch(ui.html, /不会因为位置变了暂停发布|现在在 日本/);
+  await ui.click({ ipx: "recheck" });
+  assert.ok(ui.toasts.some((message) => message.includes("这次没查到位置，先继续暂停")));
+});
 
 test("ACC-layout-15：接好了不标状态标签，无表格；三类通知开关调 channel.settings；上一张卡片收进详情", async () => {
   let state = OK_FS();
