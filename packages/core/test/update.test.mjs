@@ -424,7 +424,10 @@ test("ACC-update-08 手动更新忽略登录会话和 15 分钟内的排期，�
   clearPublishes();
 });
 
-test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新", { timeout: 2000 }, async (t) => {
+// 给 Windows CI 上的同步 SQLite 操作留出余量（#1153）。
+const QUEUED_UPDATE_TEST_TIMEOUT_MS = 15_000;
+
+test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新", { timeout: QUEUED_UPDATE_TEST_TIMEOUT_MS }, async (t) => {
   clearPublishes();
   t.after(() => core.open().exec("DELETE FROM run; DELETE FROM publish"));
   const first = pub("auto_running", null, { platform: "douyin", displayName: "演示账号" });
@@ -461,7 +464,7 @@ test("ACC-update-09 排上后保留队列，等所有在发的稿结束再更新
   assert.equal(runner.claim().id, job);
 });
 
-test("ACC-update-09 领取中的发布也要等；30 分钟到期照常更新，--now 不等", { timeout: 2000 }, async (t) => {
+test("ACC-update-09 领取中的发布也要等；30 分钟到期照常更新，--now 不等", { timeout: QUEUED_UPDATE_TEST_TIMEOUT_MS }, async (t) => {
   clearPublishes();
   t.after(() => core.open().exec("DELETE FROM run; DELETE FROM publish"));
   const publish = pub("queued");

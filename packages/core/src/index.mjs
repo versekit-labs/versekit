@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
-import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migrateRemovedAccountDrafts, recordPublishedPost } from "./store.mjs";
+import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCHEMA = join(HERE, "schema.sql");
@@ -112,6 +112,7 @@ export function migrate() {
   cancelQueuedXiaohongshuCollections();
   migrateDouyinPauses();
   migrateRemovedAccountDrafts();
+  migrateShipinhaoDrafts();
   migrateAccountPosts(conn, accountPostsSchema);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(SCHEMA_VERSION);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('installed_at', ?) ON CONFLICT(key) DO NOTHING").run(String(Date.now()));
@@ -385,6 +386,7 @@ export function emit({ type, severity = "info", publishId = null, payload = null
  */
 export const MISSED_WHILE_LOGGED_OUT = "missed_while_logged_out";
 export const WAITING_FOR_QUOTA_RESET = "waiting_for_quota_reset";
+export const SHIPINHAO_PUBLIC_RECONFIRM = "shipinhao_public_reconfirm";
 export const RESTORED_BY_OPERATOR = "restored_by_operator";
 
 export const PUBLISH_TRANSITIONS = {
@@ -412,8 +414,12 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   if (!row) throw new Error(`没有这条发布：${publishId}`);
   const transitions = PUBLISH_TRANSITIONS[row.state] ?? [];
   let allowed = transitions;
-  if (row.state === "queued" && reason !== MISSED_WHILE_LOGGED_OUT) {
-    allowed = transitions.filter((state) => state !== "pending_confirm");
+  if (row.state === "queued") {
+    const oldShipinhaoDraft = reason === SHIPINHAO_PUBLIC_RECONFIRM && row.mode === "draft" &&
+      conn.prepare("SELECT platform FROM account WHERE id = ?").get(row.account_id)?.platform === "shipinhao";
+    if (reason !== MISSED_WHILE_LOGGED_OUT && !oldShipinhaoDraft) {
+      allowed = transitions.filter((state) => state !== "pending_confirm");
+    }
   }
   if (row.state === "auto_running" && (reason !== WAITING_FOR_QUOTA_RESET || row.error_code !== "quota" || row.external_id != null || row.published_at != null)) {
     allowed = transitions.filter((state) => state !== "queued");
@@ -446,6 +452,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
         message: fields.error_message,
         ...(screenshot ? { evidence: { screenshot } } : {}),
       } : {}),
+      ...(reason === SHIPINHAO_PUBLIC_RECONFIRM && to === "pending_confirm" ? { error_code: reason, message: fields.error_message } : {}),
       ...(row.state === "canceled" && row.error_code === "result_unconfirmed" ? { restoredAfterUnconfirmed: true } : {}),
     },
     dedupeKey: `${publishId}:${row.state}->${to}:${row.updated_at}`,

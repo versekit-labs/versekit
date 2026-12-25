@@ -3,9 +3,15 @@ import { join } from "node:path";
 import { parseArgs } from "../../core/src/commands.mjs";
 import { matchRoute } from "../../core/src/routes.mjs";
 import { accountErrorPage, accountPage, accountScriptHash, accountStyleHash, adminPage, deleteAccountPage, downloadPlatformFor } from "./account-page.mjs";
+import { openAccountDeletions } from "./account-deletions.mjs";
 import { activityMessage, createActivityLog } from "./activity-log.mjs";
+import { lastBackupAt } from "./backup.mjs";
+import { lockCloudData } from "./backup-lock.mjs";
 import { openControlStore, sessionTtlMs } from "./control-store.mjs";
 import { createDeviceFlow, DeviceFlowError, linkPath } from "./device-flow.mjs";
+import { createFeedbackApi, feedbackPolicyVersion as currentFeedbackPolicyVersion } from "./feedback-api.mjs";
+import { accountFeedbackPath, adminFeedbackPath, feedbackPage, feedbackPageCsp } from "./feedback-page.mjs";
+import { openFeedbackStore } from "./feedback-store.mjs";
 import { createGoogleOAuth, GoogleLoginError } from "./google.mjs";
 import { linkPage, loginPage, loginStyleHash } from "./login-page.mjs";
 import { loadMachineSigner } from "./machine-token.mjs";
@@ -119,6 +125,7 @@ function macDownloadUrl(value) {
 export function createCloudServer({
   origin: configuredOrigin,
   dataDir,
+  backupDir,
   logRetentionDays,
   google: googleConfig,
   resolveLink = () => null,
@@ -127,6 +134,9 @@ export function createCloudServer({
   ownerEmail: configuredOwnerEmail,
   downloadUrl: configuredDownloadUrl,
   clock = Date.now,
+  sampleQuotas,
+  feedbackQuotas,
+  feedbackPolicyVersion,
 }) {
   const origin = publicOrigin(configuredOrigin);
   if (typeof dataDir !== "string" || !dataDir.trim()) throw new Error("请配置 Hifabu 独立数据目录。");
@@ -140,23 +150,61 @@ export function createCloudServer({
   let store;
   let stats;
   let samples;
+  let feedback;
+  let lastSampleQuotaRejection = null;
+  let unlock;
+  const controlPath = join(dataDir, "control.db");
+  const samplesPath = join(dataDir, "samples.db");
+
+  function withSamples(run) {
+    try {
+      samples ??= openSamplesStore(samplesPath, {
+        legacyPath: controlPath, clock, quotas: sampleQuotas,
+        onCleanupError: () => recordSampleFailure(new SamplesError("samples_cleanup_failed")),
+      });
+      return run(samples);
+    } catch (error) {
+      if (error instanceof SamplesError) throw error;
+      throw new SamplesError("samples_unavailable");
+    }
+  }
+
   try {
-    const controlPath = join(dataDir, "control.db");
+    unlock = lockCloudData(dataDir);
     store = openControlStore(controlPath, { clock });
     stats = openStatsStore(join(dataDir, "stats.db"), { clock, onCleanupError: () => log.record("stats_cleanup_failed") });
-    samples = openSamplesStore(controlPath, {
-      clock, onCleanupError: () => recordSampleFailure(new SamplesError("samples_cleanup_failed")),
-    });
   } catch (error) {
     stats?.close();
     store?.close();
+    unlock?.();
     log.close();
     throw error;
   }
+  try {
+    withSamples(() => {});
+  } catch (error) {
+    recordSampleFailure(error);
+  }
+  const deletions = openAccountDeletions(dataDir);
   const deleting = new Set();
   const isDeleting = (id) => deleting.has(id);
   const pairing = signer && createDeviceFlow({ store, signer, relayUrl, origin, clock, isDeleting });
   const statsApi = createStatsApi({ store, stats, isDeleting });
+
+  function withFeedback(run) {
+    if (!feedback) {
+      try {
+        feedback = openFeedbackStore(dataDir, {
+          clock, quotas: feedbackQuotas,
+          isDeleting: (id) => isDeleting(id) || deletions.has(id),
+        });
+      } catch {
+        log.record("feedback_unavailable");
+        throw new DeviceFlowError("feedback_unavailable", 503);
+      }
+    }
+    return run(feedback);
+  }
 
   const headers = {
     "Cache-Control": "no-store",
@@ -179,6 +227,11 @@ export function createCloudServer({
 
   const isOwner = (session) => Boolean(session && session.email === ownerEmail);
   const sessionFor = (req) => store.session(readCookie(req, sessionCookieName));
+  const feedbackApi = createFeedbackApi({
+    store, withFeedback, sessionFor, isOwner, readSmallBody, json, log,
+    isDeleting: (id) => isDeleting(id) || deletions.has(id),
+    configuredVersion: feedbackPolicyVersion, clock, quotas: feedbackQuotas,
+  });
   const wantsHtml = (req) => req.headers.accept?.includes("text/html");
 
   function samplePublisher(req, command) {
@@ -198,7 +251,7 @@ export function createCloudServer({
     const sample = parseSample(command, raw);
     // The machine can be revoked or its account deleted while the upload is in flight.
     const { userId } = samplePublisher(req, command);
-    const receipt = samples.save(userId, sample);
+    const receipt = withSamples((samples) => samples.save(userId, sample));
     if (!receipt) throw new SamplesError("samples_id_conflict");
     json(res, 200, receipt);
   }
@@ -222,13 +275,16 @@ export function createCloudServer({
 
   async function grantFor(accountId) {
     const grant = store.relayGrant(accountId);
+    if (!relayUrl) return { ...grant, enabled: false, usedBytes: null };
     const usedBytes = grant.enabled ? (await usage(accountId)).usedBytes : null;
     if (grant.enabled && usedBytes == null) log.record("relay_usage_unavailable");
     return { ...grant, usedBytes };
   }
 
   async function userOverview() {
-    const rows = await Promise.all(store.listUsers().map(async (user) => ({ user, ...(await usage(user.id)) })));
+    const users = store.listUsers();
+    if (!relayUrl) return { users: users.map((user) => ({ ...user, usedBytes: null })), freeBytes: null };
+    const rows = await Promise.all(users.map(async (user) => ({ user, ...(await usage(user.id)) })));
     if (rows.some(({ usedBytes }) => usedBytes == null)) log.record("relay_usage_unavailable");
     return {
       users: rows.map(({ user, usedBytes }) => ({ ...user, usedBytes })),
@@ -354,15 +410,65 @@ export function createCloudServer({
     },
   };
 
+  function withDeletionRecords(operation) {
+    try {
+      return operation();
+    } catch {
+      throw new DeviceFlowError("account_deletions_unavailable", 503);
+    }
+  }
+
+  function finishAccountDeletion(accountId) {
+    try {
+      withFeedback((feedback) => feedback.deleteUser(accountId));
+    } catch {
+      throw new DeviceFlowError("account_feedback_cleanup_failed", 503);
+    }
+    try {
+      withSamples((samples) => samples.deleteUser(accountId));
+    } catch (error) {
+      recordSampleFailure(error);
+      throw new DeviceFlowError("account_sample_cleanup_failed", 503);
+    }
+    const links = pairing?.linksFor(accountId) ?? [];
+    stats.deleteUser(accountId);
+    store.deleteUser(accountId, links);
+    pairing?.forget(links);
+    withDeletionRecords(() => deletions.markLocalCleaned(accountId));
+    log.record("account_deleted");
+  }
+
+  function maintainFeedback() {
+    try {
+      for (const { accountId } of withDeletionRecords(() => deletions.pendingLocal())) {
+        if (isDeleting(accountId)) continue;
+        try {
+          finishAccountDeletion(accountId);
+        } catch (error) {
+          log.record(error.code ?? "internal_error");
+        }
+      }
+    } catch (error) {
+      log.record(error.code ?? "internal_error");
+    }
+    try {
+      withFeedback((feedback) => feedback.cleanup());
+    } catch (error) {
+      if (error.code !== "feedback_unavailable") log.record("feedback_cleanup_failed");
+    }
+  }
+  maintainFeedback();
+  const feedbackTimer = setInterval(maintainFeedback, 60_000).unref();
+
   const accountActions = {
     "admin.samples.list"(req, res, { accountId }) {
       if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
       if (!store.findUser(accountId)) return fail(res, 404, "account_not_found");
-      json(res, 200, { samples: samples.list(accountId) });
+      json(res, 200, { samples: withSamples((samples) => samples.list(accountId)) });
     },
     "admin.samples.get"(req, res, { accountId, id }) {
       if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
-      const sample = samples.get(accountId, id);
+      const sample = withSamples((samples) => samples.get(accountId, id));
       if (!sample) throw new SamplesError("samples_not_found");
       json(res, 200, sample);
     },
@@ -385,27 +491,47 @@ export function createCloudServer({
     async "user.list"(req, res) {
       json(res, 200, await userOverview());
     },
+    "relay.cleanup.list"(req, res) {
+      json(res, 200, { pending: withDeletionRecords(() => deletions.pending()) });
+    },
+    "relay.cleanup.mark"(req, res, { accountId }) {
+      if (isDeleting(accountId)) return fail(res, 409, "account_delete_in_progress");
+      if (store.findUser(accountId) || !withDeletionRecords(() => deletions.markCleaned(accountId))) {
+        return fail(res, 404, "relay_cleanup_not_found");
+      }
+      log.record("relay_cleanup_marked");
+      json(res, 200, { cleaned: true });
+    },
     async "user.delete"(req, res, { accountId, confirmEmail }, session) {
       const user = store.findUser(accountId);
-      if (!user) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
-      if (confirmEmail.trim().toLowerCase() !== user.email) {
+      if (isDeleting(accountId)) return accountFailure(req, res, 409, "account_delete_in_progress", session, "/admin", user);
+      const pending = withDeletionRecords(() => deletions.localPending(accountId));
+      if (!user && !pending) {
+        if (!withDeletionRecords(() => deletions.has(accountId))) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
+        return wantsHtml(req) ? redirect(res, "/admin") : json(res, 200, { deleted: true });
+      }
+      if (user && confirmEmail.trim().toLowerCase() !== user.email) {
         return accountFailure(req, res, 400, "delete_confirmation_invalid", session, "/admin", user);
       }
-      if (isDeleting(accountId)) return accountFailure(req, res, 409, "account_delete_in_progress", session, "/admin", user);
       deleting.add(accountId);
       try {
-        try {
-          await relayControl.deleteAccount(accountId);
-        } catch (error) {
-          const busy = error.status === 409;
-          return accountFailure(req, res, busy ? 409 : 502, busy ? "account_relay_busy" : "account_relay_unavailable", session, "/admin", user);
+        if (!pending) {
+          let relayCleaned = false;
+          if (relayUrl) {
+            try {
+              await relayControl.deleteAccount(accountId);
+              relayCleaned = true;
+            } catch (error) {
+              if (error.status === 409) return accountFailure(req, res, 409, "account_relay_busy", session, "/admin", user);
+            }
+          }
+          withDeletionRecords(() => deletions.record(accountId, clock(), relayCleaned, { localCleanupPending: true }));
+          if (!relayCleaned && relayUrl) log.record("account_relay_unavailable");
         }
-        const links = pairing?.linksFor(accountId) ?? [];
-        // Stats go first: if either step fails the account remains and deletion can be run again.
-        stats.deleteUser(accountId);
-        store.deleteUser(accountId, links);
-        pairing?.forget(links);
-        log.record("account_deleted");
+        finishAccountDeletion(accountId);
+      } catch (error) {
+        if (!(error instanceof DeviceFlowError)) throw error;
+        return accountFailure(req, res, error.status, error.code, session, "/admin", user);
       } finally {
         deleting.delete(accountId);
       }
@@ -427,6 +553,7 @@ export function createCloudServer({
         const { permission } = command;
         if (command.cli.loopbackOnly && !isLoopbackSampleRequest(req)) throw new SamplesError("samples_not_found");
         if (route.command === "samples.push") return await pushSample(req, res, command);
+        if (command.name.startsWith("feedback.")) return await feedbackApi(req, res, url, route, command);
         if (permission === "machine") return await statsApi(req, res, route.command);
         const sessionNeeded = permission === "session" || permission === "owner";
         let session = sessionNeeded ? sessionFor(req) : null;
@@ -468,6 +595,18 @@ export function createCloudServer({
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
         return res.end(signer.publicPem);
       }
+      if (req.method === "GET" && [adminFeedbackPath, accountFeedbackPath].includes(url.pathname)) {
+        const session = sessionFor(req);
+        const admin = url.pathname === adminFeedbackPath;
+        if (admin && !isOwner(session)) return accountFailure(req, res, 403, "owner_required", session, "/account");
+        if (!session) return redirect(res, "/login");
+        if (isDeleting(session.id) || deletions.has(session.id)) {
+          return accountFailure(req, res, 409, "account_delete_in_progress", session, "/account");
+        }
+        res.setHeader("Content-Security-Policy", feedbackPageCsp);
+        const policyVersion = feedbackPolicyVersion === currentFeedbackPolicyVersion ? feedbackPolicyVersion : null;
+        return html(res, 200, feedbackPage({ admin, session, policyVersion }));
+      }
       if (req.method === "GET" && url.pathname === "/account") {
         const session = sessionFor(req);
         const grant = session && await grantFor(session.id);
@@ -490,12 +629,28 @@ export function createCloudServer({
           if (!user) return accountFailure(req, res, 404, "account_not_found", session, "/admin");
           return html(res, 200, deleteAccountPage(session, user));
         }
-        return html(res, 200, adminPage({ session, ...(await userOverview()), now: clock() }));
+        let pending;
+        try {
+          pending = deletions.pending();
+        } catch {
+          return accountFailure(req, res, 503, "account_deletions_unavailable", session, "/account");
+        }
+        let backupAt = null;
+        try {
+          if (backupDir) backupAt = lastBackupAt(backupDir);
+        } catch {
+          log.record("backup_status_unavailable");
+        }
+        return html(res, 200, adminPage({
+          session, ...(await userOverview()), relayConfigured: Boolean(relayUrl), pending, backupAt,
+          lastSampleQuotaRejection, now: clock(),
+        }));
       }
       json(res, 404, { error_code: "not_found", message: "找不到这一页。" });
     } catch (error) {
       if (error instanceof GoogleLoginError) return fail(res, 400, error.code);
       if (error instanceof SamplesError) {
+        if (error.code === "samples_total_quota") lastSampleQuotaRejection = clock();
         recordSampleFailure(error);
         return json(res, error.status, { error_code: error.code, message: error.message });
       }
@@ -516,9 +671,12 @@ export function createCloudServer({
     }
   });
   server.once("close", () => {
-    samples.close();
+    clearInterval(feedbackTimer);
+    feedback?.close();
+    samples?.close();
     stats.close();
     store.close();
+    unlock();
     log.close();
   });
   return server;

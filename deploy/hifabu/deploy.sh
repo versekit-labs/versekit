@@ -11,14 +11,17 @@ ENV_FILE=$CONFIG/cloud.env
 KEY=$CONFIG/machine-signing-key.pem
 NGINX=/etc/nginx/conf.d/hifabu.conf
 UNIT=hifabu-cloud.service
-UNIT_FILE=/etc/systemd/system/$UNIT
+SYSTEMD=/etc/systemd/system
+UNIT_FILE=$SYSTEMD/$UNIT
+BACKUP_UNIT=hifabu-cloud-backup.service
+BACKUP_TIMER=hifabu-cloud-backup.timer
 NODE=/usr/local/bin/node
 KEY_URL=/.well-known/hifabu-machine-key.pem
 
 if [[ ${1:-} == --dry-run && $# == 1 ]]; then
   cat <<PLAN
 Hifabu 部署预览
-  读取：${SOURCE}/cloud.env.example、${SOURCE}/nginx-account.conf.snippet、${SOURCE}/${UNIT}、${NGINX}
+  读取：${SOURCE}/cloud.env.example、${SOURCE}/nginx-account.conf.snippet、${SOURCE}/${UNIT}、${SOURCE}/${BACKUP_UNIT}、${SOURCE}/${BACKUP_TIMER}、${NGINX}
   预检：${NODE} -e 检查版本（至少 22.13）；nginx -t
   目录与互斥锁：install -d ${CONFIG} ${APP} ${APP}/releases；flock -n ${CONFIG}/deploy.lock；mktemp -d 建立暂存目录
   服务用户：id hifabu-cloud；缺失时 useradd --system --user-group --home-dir /var/lib/hifabu-cloud --shell /usr/sbin/nologin hifabu-cloud
@@ -37,7 +40,9 @@ Hifabu 部署预览
     GET https://hifabu.com/login → 200；POST https://hifabu.com/login/google → 303
     Location 指向 https://accounts.google.com，redirect_uri=https://hifabu.com/login/google/callback
   systemctl enable ${UNIT}；systemd 在 /var/lib/hifabu-cloud 保存账号库与日志
-  若失败：用备份还原 ${NGINX} 和 ${UNIT_FILE}，恢复 ${APP}/current，重载 nginx / systemd 并重启旧版本；首次部署则停止服务
+  备份：install -m 644 ${SOURCE}/${BACKUP_UNIT} ${SOURCE}/${BACKUP_TIMER} ${SYSTEMD}/
+  systemctl daemon-reload；systemctl enable --now ${BACKUP_TIMER}；每天 03:15 UTC，备份目录 /var/lib/hifabu-cloud-backups（700）
+  若失败：用备份还原 ${NGINX}、${UNIT_FILE} 和 Hifabu 备份单元，恢复 ${APP}/current，重载 nginx / systemd 并重启旧版本；首次部署则停止服务
   临时文件：${CONFIG} 下的 deploy.*，${NGINX} 旁的 next.*，${APP} 下的 current.next 和 releases/staging.*，由 trap 调用 rm 清理
 PLAN
   exit 0
@@ -61,6 +66,9 @@ nginx_backup=
 nginx_changed=false
 app_changed=false
 unit_changed=false
+backup_units_changed=false
+backup_timer_enabled=false
+backup_timer_active=false
 old_release=
 release=
 staged_release=
@@ -83,6 +91,18 @@ cleanup() {
         systemctl stop "$UNIT"
         rm -f "$APP/current"
       fi
+    fi
+    if $backup_units_changed; then
+      $backup_timer_active || systemctl stop "$BACKUP_TIMER"
+      $backup_timer_enabled || systemctl disable "$BACKUP_TIMER"
+      for item in "$BACKUP_UNIT" "$BACKUP_TIMER"; do
+        if [[ -f "$scratch/$item" ]]; then
+          cp -p "$scratch/$item" "$SYSTEMD/$item"
+        else
+          rm -f "$SYSTEMD/$item"
+        fi
+      done
+      systemctl daemon-reload
     fi
     if $unit_changed; then
       if [[ -f "$scratch/previous.service" ]]; then
@@ -196,4 +216,13 @@ else
 fi
 "$NODE" "$SOURCE/verify.mjs" "$KEY"
 systemctl enable "$UNIT"
+systemctl is-enabled --quiet "$BACKUP_TIMER" && backup_timer_enabled=true
+systemctl is-active --quiet "$BACKUP_TIMER" && backup_timer_active=true
+for item in "$BACKUP_UNIT" "$BACKUP_TIMER"; do
+  if [[ -f "$SYSTEMD/$item" ]]; then cp -p "$SYSTEMD/$item" "$scratch/$item"; fi
+done
+backup_units_changed=true
+install -m 0644 "$SOURCE/$BACKUP_UNIT" "$SOURCE/$BACKUP_TIMER" "$SYSTEMD/"
+systemctl daemon-reload
+systemctl enable --now "$BACKUP_TIMER"
 printf 'Hifabu 版本目录：%s\n' "$release"

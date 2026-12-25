@@ -1,3 +1,4 @@
+import { isWindowsFileBusy, retryFileSync } from "../../core/src/atomic-file.mjs";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
@@ -29,6 +30,10 @@ function validInbox(inbox) {
 }
 
 function privateJson(path) {
+  return retryFileSync(() => readPrivateJson(path));
+}
+
+function readPrivateJson(path) {
   let fd;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -36,6 +41,7 @@ function privateJson(path) {
     if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) || stat.size > 4 * 1024 ** 2) return null;
     return JSON.parse(readFileSync(fd, "utf8"));
   } catch (error) {
+    if (isWindowsFileBusy(error)) throw error;
     if (["ENOENT", "ELOOP", "EACCES", "EPERM"].includes(error.code) || error instanceof SyntaxError) return null;
     throw error;
   } finally {

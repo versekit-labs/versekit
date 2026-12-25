@@ -235,7 +235,9 @@ window.VKPanel = function createPanel(state) {
   const forcedPrivate = (p) => p.state === "published_limited" && p.error?.code === "visibility_forced_private";
   const resultUnconfirmed = (p) => p.state === "notify_pending" && p.error?.code === "result_unconfirmed";
   const reviewMessage = "可能已经发出去了，结果没确认到";
+  const reviewTitle = (p) => p.platform === "shipinhao" ? "结果待确认" : reviewMessage;
   function reviewReason(p) {
+    if (p.platform === "shipinhao") return "请到视频号助手「内容管理 → 视频」核对。";
     const first = String(p.error?.message ?? "").split(/\r?\n/, 1)[0].trim();
     const reason = first.replace(/^已点击发布、未确认结果，请到笔记管理核对(?:（[^）]*）)?：\s*/, "");
     return [...reason].slice(0, 60).join("");
@@ -246,6 +248,7 @@ window.VKPanel = function createPanel(state) {
   const dropMessage = (p, cutTitle) => `已不发：${pfName(p.platform)} · ${cutTitle}。记录留在作品页`;
   const openPublished = (url, label = "打开这条") => /^https?:\/\//i.test(url ?? "")
     ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : "";
+  const publishedLinkLabel = (p, fallback) => p.platform === "shipinhao" ? "到视频号助手查看" : fallback;
   const studioLabel = "去 YouTube Studio 改成公开";
   const studioHome = "https://studio.youtube.com";
   function studioVideo(url) {
@@ -265,14 +268,18 @@ window.VKPanel = function createPanel(state) {
     }
   }
   const markPublic = (id, visibility) => `<button class="link" type="button" data-ack="${esc(id)}">我已改成${visibility === "friends" ? "不公开" : "公开"}</button>`;
-  const legacyDouyinDraft = (p) => p.platform === "douyin" && p.state === "draft_pending";
-  const legacyDraftNote = "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。";
+  const directPublicPlatform = (p) => ["douyin", "shipinhao"].includes(p.platform);
+  const legacyDirectDraft = (p) => directPublicPlatform(p) && p.state === "draft_pending";
+  const legacyDraftNote = (p) => `这条是之前送进${pfName(p.platform)}草稿箱的，在手机上发，或者在这里取消。`;
   const draftsOf = (work) => (work?.cuts ?? []).flatMap((c) => c.publishes ?? []).filter((p) => p.state === "draft_pending");
   function draftText(drafts, short = false) {
-    const legacy = drafts.filter(legacyDouyinDraft).length;
-    const others = drafts.length - legacy;
+    const legacy = drafts.filter(legacyDirectDraft);
+    const others = drafts.length - legacy.length;
     return [
-      legacy && `${legacy} 条抖音旧草稿`,
+      ...["douyin", "shipinhao"].map((platform) => {
+        const count = legacy.filter((p) => p.platform === platform).length;
+        return count && `${count} 条${pfName(platform)}旧草稿`;
+      }),
       others && (short ? `${others} 条去手机上发` : `${others} 条已送到草稿箱，去手机上发`),
     ].filter(Boolean).join(" · ");
   }
@@ -418,7 +425,7 @@ window.VKPanel = function createPanel(state) {
 
   function rowState(p, hasCopyFix) {
     if (isEditable(p)) {
-      const visibility = p.platform === "douyin" && p.state === "pending_confirm" ? '<span class="sub">公开发布</span> ' : "";
+      const visibility = directPublicPlatform(p) && p.state === "pending_confirm" ? '<span class="sub">公开发布</span> ' : "";
       if (hasCopyFix) return `<span>${visibility}${skipButton(p)}</span>`;
       const edit = `<button class="link" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(pfName(p.platform))}的内容或时间">改</button>`;
       return p.state === "pending_confirm" ? `<span>${visibility}${edit} ${skipButton(p)}</span>` : `<span>${edit} ${withdraw(p.id)}</span>`;
@@ -426,7 +433,7 @@ window.VKPanel = function createPanel(state) {
     if (p.state === "queued") return `<span>${p.waitingForLogin ? "" : `<span class="st sched">${sendingNow(p) ? "正在发" : "已确认"}</span> `}${withdraw(p.id)}</span>`;
     if (["auto_running", "draft_running"].includes(p.state)) return '<span class="st sched">正在发，停不下来了</span>';
     if (p.state === "notify_pending") return `<span class="st wait">${resultUnconfirmed(p) ? "结果待确认" : "待人工确认"}</span>`;
-    if (legacyDouyinDraft(p)) return '<span class="st wait">抖音旧草稿</span>';
+    if (legacyDirectDraft(p)) return `<span class="st wait">${esc(pfName(p.platform))}旧草稿</span>`;
     if (p.state === "draft_pending") return '<span class="st wait">已送到草稿箱，去手机上发</span>';
     if (p.state === "skipped") return skippedRow(p);
     if (p.state === "canceled") return canceledRow(p);
@@ -463,7 +470,8 @@ window.VKPanel = function createPanel(state) {
     const cls = compact ? "btn sm" : "btn";
     let content;
     if (review?.stage === "confirm") {
-      content = `<form data-review-form style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label>作品链接（选填） <input type="text" inputmode="url" name="url" value="${esc(review.url ?? "")}"></label>` +
+      content = `<form data-review-form style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">` +
+        (p.platform === "shipinhao" ? "" : `<label>作品链接（选填） <input type="text" inputmode="url" name="url" value="${esc(review.url ?? "")}"></label>`) +
         `<button class="${cls}" type="submit">记为已发出</button>${cancel}</form>`;
     } else if (review?.stage === "checking") {
       content = '<div role="status">正在核对发布结果…</div>';
@@ -481,7 +489,9 @@ window.VKPanel = function createPanel(state) {
 
   function bindReview() {
     const focusReview = (id, selector) => {
-      const target = document.querySelector(`[data-review-id="${CSS.escape(id)}"] ${selector}`);
+      const root = `[data-review-id="${CSS.escape(id)}"]`;
+      const target = document.querySelector(`${root} ${selector}`) ??
+        (selector === "input" ? document.querySelector(`${root} [type=submit]`) : null);
       target?.scrollIntoView({ block: "center" });
       target?.focus({ preventScroll: true });
     };
@@ -522,7 +532,7 @@ window.VKPanel = function createPanel(state) {
       if (!form || !ctx) return;
       event.preventDefault();
       const id = form.closest("[data-review-id]").dataset.reviewId;
-      const url = form.elements.url.value.trim();
+      const url = form.elements.url?.value.trim();
       await ctx.act(async () => {
         await VK.request(`/api/publishes/${encodeURIComponent(id)}/confirm`, { method: "POST", body: url ? { url } : {} });
         reviews.delete(id);
@@ -1213,8 +1223,8 @@ window.VKPanel = function createPanel(state) {
         `${timeCell}${rowState(p, hasCopyFix)}${duplicateHint(p, hasCopyFix)}` +
         (loginAdvisory(p) ? `<div class="sub" style="grid-column:1/-1">${pendingLoginHtml(p)}</div>` : "") +
         (missed ? `<div class="sub" style="grid-column:1/-1">${esc(missed)}</div>` : "") +
-        (resultUnconfirmed(p) ? `<div class="sub" style="grid-column:1/-1"><p>${reviewMessage}</p>${reviewActions(p)}</div>` : "") +
-        (legacyDouyinDraft(p) ? `<div class="sub" style="grid-column:1/-1">${legacyDraftNote} <button class="btn" type="button" data-drop="${esc(p.id)}">取消</button></div>` : "") +
+        (resultUnconfirmed(p) ? `<div class="sub" style="grid-column:1/-1"><p>${reviewTitle(p)}</p>${reviewActions(p)}</div>` : "") +
+        (legacyDirectDraft(p) ? `<div class="sub" style="grid-column:1/-1">${esc(legacyDraftNote(p))} <button class="btn" type="button" data-drop="${esc(p.id)}">取消</button></div>` : "") +
         `${isOpen(p.id) ? detHtml(p) : ""}</div>`;
     }).join("");
     // 没生成平台稿的账号各占一行，灰一档；入库时没生成的带「补上」（ACC-confirm-fb-04）。
@@ -1511,11 +1521,11 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), pausedOf, guard, startEdit,
     actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, ORDER, orderOf, PER_ITEM, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, blockedBatchOf, soloOf, cutHasPending, draftsOf, draftText, legacyDouyinDraft, legacyDraftNote,
-    resultUnconfirmed, reviewMessage, reviewReason, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
+    pending, batchOf, blockedBatchOf, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
+    resultUnconfirmed, reviewTitle, reviewMessage, reviewReason, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,
-    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
+    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
     reloginText, reloginLink, settleWorkButton, settleWork,
   };
 };

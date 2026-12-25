@@ -89,9 +89,13 @@ test("每个登录分派目标都在命令表里，CLI 用法与参数一致（�
   assert.equal(qr.remote, false, "扫码要人在场，不能从卡片远程触发");
 });
 
-test("loginHint：小红书默认指向扫码，其他平台照旧", () => {
-  assert.match(loginHint("xiaohongshu", "acc_1"), /vk account login acc_1 --qr/);
-  assert.match(loginHint("xiaohongshu", "acc_1"), /--phone/);
+test("loginHint：适配器声明扫码后 CLI 才提示 --qr", () => {
+  const qr = { scanWith: "用平台 App 扫" };
+  for (const platform of ["xiaohongshu", "douyin", "bilibili", "shipinhao", "future-platform"]) {
+    assert.match(loginHint(platform, "acc_1", qr), /vk account login acc_1 --qr/);
+    assert.doesNotMatch(loginHint(platform, "acc_1"), /--qr/);
+  }
+  assert.match(loginHint("xiaohongshu", "acc_1", { ...qr, sms: true }), /--phone/);
   assert.match(loginHint("tiktok", "acc_2"), /vk account reauth acc_2/);
 });
 
@@ -210,12 +214,13 @@ test("页面改版（没有切换图标）：switchToQr 抛出人话，不静默
   }
 });
 
-// 回归：qrStatus 是模块级函数，`log` 不在作用域里时成功/风控分支会抛 ReferenceError（验收第 1 轮 ACC-account-06/07/08）。
-test("qrStatus 显式接收 log，且调用处把 daemon 的 log 传进去", async () => {
+// 回归：扫码成功、风控和异常都能交给守护进程记现场。
+test("扫码会话用 daemon 的日志核对身份，用统一的失败事件记录错误", async () => {
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../src/vk.mjs", import.meta.url), "utf8");
-  assert.match(src, /async function qrStatus\(accountId, account, session, log\b/);
-  assert.match(src, /qrStatus\(accountId, account, qrSession, log\)/);
+  assert.match(src, /bindIdentity: \(tab\) => bindXhsIdentity\(accountId, tab, log\)/);
+  assert.match(src, /adapter.loginQr\(\{ accountId, onFailure: reportLoginFailure\(account\) \}\)/);
+  assert.match(src, /type: "account.login_failed"/);
 });
 
 test("ACC-v3-egress-03 / ACC-sysfix-06 小红书扫码、窗口、短信登录都记录成功时间和出口基线", async () => {

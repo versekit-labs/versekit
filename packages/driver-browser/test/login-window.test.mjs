@@ -54,3 +54,17 @@ test("登录窗口：导航本身失败 → 报打不开并写出 errorText", as
     /打不开 https:\/\/nope\.invalid\/：net::ERR_NAME_NOT_RESOLVED/,
   );
 });
+
+test("ACC-login-uni-03：账号已有可见窗口时，扫码原样保留窗口和标签页", async (t) => {
+  const accountId = "acc_visible_qr";
+  t.after(() => d.closeAccount(accountId));
+  const visible = await d.openAccount({ accountId, loginWindow: true, headless: false });
+  const result = await fetch(`http://127.0.0.1:${visible.port}/json/list`).then((r) => r.json());
+  await assert.rejects(d.openAccount({ accountId, qrLogin: true }), {
+    code: "login_window_open",
+    message: "登录窗口还开着，在窗口里扫，或关掉它再试",
+  });
+  const after = await fetch(`http://127.0.0.1:${visible.port}/json/list`).then((r) => r.json());
+  assert.deepEqual(after, result);
+  assert.equal(visible.closed, false);
+});

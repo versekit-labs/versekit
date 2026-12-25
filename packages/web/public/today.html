@@ -93,8 +93,8 @@
   const panel = window.VKPanel(state);
   const { esc, cover, pfBadge, pfName, when, ratioText, ratioCls, WD, orderOf, PER_ITEM } = panel;
   const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
-  const { legacyDouyinDraft, legacyDraftNote, resultUnconfirmed, reviewMessage, reviewReason, reviewActions, reviewText, draftText } = panel;
-  const { canDrop, forcedPrivate, dropMessage, openPublished, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
+  const { legacyDirectDraft, legacyDraftNote, resultUnconfirmed, reviewTitle, reviewReason, reviewActions, reviewText, draftText, directPublicPlatform } = panel;
+  const { canDrop, forcedPrivate, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
   const { canceledRow } = panel;
 
   const editCommands = {
@@ -225,8 +225,8 @@
         }
         return rows.join("");
       }
-      if (legacyDouyinDraft(p)) {
-        return row(task, p, { words: say("wait", legacyDraftNote), actions: `<button class="btn" type="button" data-drop="${esc(p.id)}">取消</button>` });
+      if (legacyDirectDraft(p)) {
+        return row(task, p, { words: say("wait", legacyDraftNote(p)), actions: `<button class="btn" type="button" data-drop="${esc(p.id)}">取消</button>` });
       }
       if (p.state === "draft_pending") return row(task, p, { words: say("wait", draftText([p])), actions: btnLink(url, "看这一条") });
       if (p.state === "notify_pending") return row(task, p, { words: say("wait", "需要你手动处理"), actions: btnLink(url, "去处理") });
@@ -277,7 +277,7 @@
     if (resultUnconfirmed(p)) {
       const reason = reviewReason(p);
       return row(task, p, {
-        words: say("wait", reviewMessage) + (reason ? say("", esc(reason)) : ""),
+        words: say("wait", reviewTitle(p)) + (reason ? say("", esc(reason)) : ""),
         actions: reviewActions(p, { compact: true, historyItem }),
       });
     }
@@ -285,7 +285,7 @@
       const account = [p.cutTitle, p.accountName].filter(Boolean).map(esc).join(" · ");
       const edit = p.error?.code === "published_copy_changed" ? p.error.message : `已发出的和最新文案不一样，请在${name}里编辑。`;
       const actions = (p.actions ?? []).map(({ label, url: href, command, args }) => {
-        if (href) return openPublished(href, label);
+        if (href) return openPublished(href, publishedLinkLabel(p, label));
         if (!Object.hasOwn(editCommands, command) || args?.publishId !== p.publishId) return "";
         return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
       }).join("");
@@ -314,7 +314,7 @@
   const chipTime = (p) => {
     const w = p.scheduledAt == null ? null : when(p.scheduledAt);
     const time = p.paused ? "暂停中" : !w ? "还没定时间" : w.day === "今天" ? w.t : w.text;
-    return p.platform === "douyin" ? `${time} · 公开发布` : time;
+    return directPublicPlatform(p) ? `${time} · 公开发布` : time;
   };
 
   function taskBlock(task, primary) {
@@ -606,7 +606,7 @@
     }
     if (d.drop) {
       const old = (state.data.awaiting ?? []).flatMap((w) => w.cuts.flatMap((c) => c.publishes))
-        .find((p) => (p.publishId ?? p.id) === d.drop && legacyDouyinDraft(p));
+        .find((p) => (p.publishId ?? p.id) === d.drop && legacyDirectDraft(p));
       if (old) { act(() => VK.dropPublish(d.drop), "已取消这条旧草稿"); return; }
       const p = problem(d.drop);
       if (p) act(async () => {

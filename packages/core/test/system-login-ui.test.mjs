@@ -151,7 +151,13 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
   const logs = [];
   const releaseNotes = "## 更新内容\n- 通用文案按字段覆盖\n- 现在发和预约发\n<em>保留原文</em>";
   const markOk = (id) => db.prepare("UPDATE account SET state='ok', last_checked_at=? WHERE id=?").run(Date.now(), id);
+  const qrAdapter = (scanWith, sms) => ({
+    capabilities: { qrLogin: { scanWith, sms } },
+    loginQr() {},
+    qrLoginStatus() {},
+  });
   const adapters = ["xiaohongshu", "douyin", "bilibili"].map((platform) => ({ platform, adapter: { ready: () => null } }));
+  Object.assign(adapters[0].adapter, qrAdapter("用小红书 App 扫", true));
   adapters.push(ytAdapter);
   const core_ = createCoreHandlers({ adapters, log: (l) => logs.push(String(l)) });
   const handlers = {
@@ -163,9 +169,20 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     },
     "component.list": () => ({ components: [{ name: "biliup", installed: true }] }),
     "machine.status": (args) => ({ echo: "203.0.113.42", ...core_["machine.status"](args), name: "书房的 Mac" }), // 本地 IP 回显，截图里不放真实主机名
-    "account.login.qr": async ({ accountId }) => { script.qrCalls++; script.qr = "waiting"; script.polls = 0; script.seen.push({ cmd: "qr", accountId }); return { mode: "qr", state: "waiting", qr: QR }; },
+    "account.login.qr": async ({ accountId }) => {
+      script.qrCalls++;
+      script.qr = "waiting";
+      script.polls = 0;
+      script.seen.push({ cmd: "qr", accountId });
+      if (script.noCode === accountId) return { mode: "qr", state: "failed", reason: "qr_timeout", note: "二维码没加载出来。请重试。" };
+      return { mode: "qr", state: "waiting", qr: QR };
+    },
     "account.login.status": async ({ accountId }) => {
       script.polls++;
+      if (script.unified) {
+        if (script.verify === accountId) return { mode: "qr", state: "failed", reason: "verification_required" };
+        return { mode: "qr", state: "waiting", qr: QR };
+      }
       if (accountId === "a_dy") return script.manualOk ? (markOk(accountId), { state: "ok", mode: "manual" }) : { state: "pending", mode: "manual" };
       if (accountId === "a_bili") return { state: "failed", mode: "browser-qrcode", error_code: "bilibili_token_exchange_failed", note: BILI_RETRY };
       if (script.qr === "ok") { markOk(accountId); return { mode: "qr", state: "ok", persisted: true }; }
@@ -273,7 +290,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await waitQr("a_xhs", "等你扫码并显示二维码");
     assert.equal(await tab.eval(`!!document.querySelector(${JSON.stringify(`${row("a_xhs")} .qr img`)})`), true, "二维码显示在这一行下面");
     assert.match(await rowText("a_xhs"), /用小红书 App 扫这个码/);
-    assert.match(await rowText("a_xhs"), /改用短信验证码/);
+    assert.doesNotMatch(await rowText("a_xhs"), /改用短信验证码/, "四个平台的扫码卡用同一组按钮");
     assert.match(await rowText("a_xhs"), /在发布机上打开登录窗口/);
     assert.doesNotMatch(await rowText("a_xhs"), /我登录好了|我扫好了/, "扫码没有「我登录好了」");
     await shot("system-qr-waiting.png");
@@ -317,7 +334,9 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
         };
       })()`);
       await click(`${row("a_xhs")} [data-login]`);
-      await waitText(/等你扫码/, "又是扫码");
+      await waitText(/正在取二维码/, "正在取码");
+      await click(`${row("a_xhs")} [data-loginmode="win"]`);
+      await waitText(/在打开的窗口里登录小红书/, "扫码备用窗口");
       await click(`${row("a_xhs")} [data-loginmode="sms"]`);
       await tab.eval("window.__deliverQr()");
       await waitText(/用短信验证码登录小红书/, "短信第一步");
@@ -354,7 +373,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     const dyRow = await rowText("a_dy");
     assert.match(dyRow, /登好后这里会自己变；没变再点「我登录好了」/);
     assert.doesNotMatch(dyRow, /改用短信验证码|改用扫码/, "抖音发布机取不了二维码，只给窗口");
-    assert.equal(script.opened, 1);
+    assert.equal(script.opened, 2);
     await shot("system-window.png");
     script.manualOk = true;
     await waitNormal("a_dy", "窗口里登录好了自己认出来");
@@ -582,6 +601,44 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     assert.equal(await tab.eval(`document.querySelector(".release-notes em")`), null);
     await shot("system-devices-notes.png");
 
+    await t.test("ACC-login-uni-01/02/04 四个平台共用扫码卡、备用窗口和失败按钮", async () => {
+      script.unified = true;
+      const previousOpens = script.opened;
+      Object.assign(adapters[1].adapter, qrAdapter("用抖音 App 扫"));
+      Object.assign(adapters[2].adapter, qrAdapter("用B 站 App 扫"));
+      adapters.push({ platform: "shipinhao", adapter: { ready: () => null, ...qrAdapter("用微信扫") } });
+      add("a_sph", "shipinhao", "@出海合规", "expired");
+      db.prepare("UPDATE account SET state='expired' WHERE id IN ('a_xhs', 'a_dy', 'a_bili')").run();
+      await tab.goto(`${base}/system?r=unified#pollms=200`);
+      await watch();
+      const ids = ["a_xhs", "a_dy", "a_bili", "a_sph"];
+      const shapes = [];
+      for (const id of ids) {
+        await tab.waitFor(`document.querySelector(${JSON.stringify(`${row(id)} [data-login]`)})`);
+        await click(`${row(id)} [data-login]`);
+        await waitQr(id, "显示这行的二维码");
+        shapes.push(await tab.eval(`(() => {
+          const card = document.querySelector(${JSON.stringify(row(id))}).querySelector(".subin");
+          const size = card.querySelector(".qr").getBoundingClientRect();
+          return { tags: [...card.querySelectorAll("*")].map((element) => element.tagName),
+            buttons: [...card.querySelectorAll("button")].map((element) => element.textContent.trim()),
+            size: [size.width, size.height] };
+        })()`));
+      }
+      assert.equal(script.opened, previousOpens);
+      assert.ok(shapes.every((shape) => JSON.stringify(shape) === JSON.stringify(shapes[0])));
+      assert.deepEqual(shapes[0].buttons, ["在发布机上打开登录窗口", "取消"]);
+      script.verify = "a_dy";
+      await waitText(/抖音要再验证一次/, "显示额外验证");
+      assert.match(await rowText("a_dy"), /在发布机上打开登录窗口/);
+      await click(`${row("a_xhs")} [data-cancel]`);
+      script.noCode = "a_xhs";
+      await click(`${row("a_xhs")} [data-login]`);
+      await waitText(/二维码没加载出来/, "取码失败");
+      assert.match(await rowText("a_xhs"), /重试/);
+      assert.doesNotMatch(await rowText("a_xhs"), /我登录好了/);
+    });
+
     await watch();
     assert.deepEqual(errors, [], "不应有未捕获的 JS 错误");
   } finally {
@@ -614,8 +671,8 @@ test("ACC-sysfix-02/04/05 字面检查：等待和重读留在页面，窗口登
 });
 
 test("ACC-v3-login-06：写「这台电脑」的地方换成发布机的名字，扫码或短信的提示保留", () => {
-  assert.match(page, /发布机「\$\{m\}」/);
-  assert.match(page, /要接另一个号，先在 App 里切换账号，或者改用短信验证码/);
+  assert.match(page, /发布机「\$\{machineName\(\)\}」/);
+  assert.match(page, /换号前，先在 App 里切到要接的号再扫/);
   assert.doesNotMatch(page, /保存在这台电脑|登录在这台电脑/);
 });
 

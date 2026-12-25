@@ -20,6 +20,7 @@ export const VALUE_FLAGS = new Set([
   "--token", "--data", "--role",
   // 作品数据短表（ACC-data-06b）。
   "--by", "--sort", "--top", "--bottom", "--days",
+  "--limit", "--offset",
 ]);
 
 /** argv（不含 node 与脚本路径）→ { flags, pos }。带值参数缺值时记为 undefined，不吞掉下一个 --flag。 */

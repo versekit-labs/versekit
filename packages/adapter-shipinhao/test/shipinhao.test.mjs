@@ -43,13 +43,13 @@ test("ACC-nav-dialog-02 视频号把 onNote 原样传给 openAccount", async () 
 
 // ---------------------------------------------------------------- ACC-shipinhao-01 契约与移植
 
-test("ACC-shipinhao-01 契约：按 adapter-contract 导出，draft 为 true，只存草稿", () => {
+test("ACC-shipinhao-01 契约：按 adapter-contract 导出，draft 为 false，直接发表", () => {
   const info = validateAdapter(adapter, "adapter-shipinhao");
   assert.equal(info.platform, "shipinhao");
-  assert.equal(adapter.capabilities.draft, true);
+  assert.equal(adapter.capabilities.draft, false);
   assert.equal(adapter.capabilities.publish, "web");
   assert.equal(adapter.capabilities.collect, "none", "采集不在本单：工厂就是 stats: null");
-  assert.equal(adapter.draftOnly, true);
+  assert.equal(adapter.draftOnly, undefined);
   assert.equal(adapter.loginTracked, true);
 });
 
@@ -70,7 +70,7 @@ test("ACC-shipinhao-01 移植：文件头写来源；工厂里的硬编码一个
   assert.ok(!/lark|feishu/i.test(all.replace(/飞书/g, "")), "只发事件，不直推飞书");
 });
 
-test("ACC-shipinhao-01 dry-run：true 只做本地校验（不开浏览器）；\"form\" 停在「保存草稿」前一步并截图", async () => {
+test("ACC-shipinhao-01 dry-run：true 只做本地校验（不开浏览器）；\"form\" 停在「发表」前一步并截图", async () => {
   // 本地校验口径：标题合规、素材存在。
   const copy = { title: "三分钟看懂汇率", body: "正文", tags: ["汇率"], metaJson: null, overridesJson: null };
   const local = await adapter.publish({ publishId: "p_x", asset: VIDEO, copy, dryRun: true });
@@ -88,24 +88,33 @@ test("ACC-shipinhao-01 dry-run：true 只做本地校验（不开浏览器）；
   assert.ok(r.screenshot, "留了一张截图");
   assert.ok(!page.log.includes("click:保存草稿"), "没点保存草稿");
   assert.ok(!page.log.includes("click:发表"), "没点发表");
-  assert.equal(page.drafts.length, 0, "平台上什么都没有留下");
+  assert.equal(page.videos.length, 0, "平台上什么都没有留下");
 });
 
-// ---------------------------------------------------------------- ACC-shipinhao-02 存草稿
-
-test("ACC-shipinhao-02 存草稿：9:16 一张封面卡片 —— 上传 → 等处理 → 封面 → 描述 → 短标题 → 位置 → 标注 → 回读 → 保存 → 草稿列表读回", async () => {
-  const page = new ChannelsMock({ ratio: "9:16", processingPolls: 3 });
+test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分同名旧作品", async () => {
+  const page = new ChannelsMock({ ratio: "9:16", processingPolls: 3, videos: [
+    { id: "old", shortTitle: plan().shortTitle, publishedAt: Date.now() - 60e3 },
+  ] });
   const steps = [];
-  const out = await run(page, plan({ covers: { profile: COVER34, share: COVER43 } }), { onStepSpy: 1, step: (s) => steps.push(s) });
-  assert.equal(out.saved, true);
-  assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png"], "9:16 只有一张卡片，只传 3:4 一张");
-  assert.equal(page.drafts.length, 1);
-  assert.equal(page.drafts[0].shortTitle, "三分钟看懂汇率");
-  assert.equal(page.path, LIST_PATH, "跳到草稿列表后读回");
-  assert.ok(!page.log.includes("click:发表"), "第一版只存草稿，从不点发表");
+  const result = await adapter.publish({
+    publishId: "pub_916", asset: VIDEO, copy: { title: plan().shortTitle, body: "正文" },
+    covers: { "3:4": COVER34, "4:3": COVER43 }, tab: fakeTab(page), onStep: (s) => steps.push(s),
+    fillOptions: { accountId: "sph_916", listTimeoutMs: 100 },
+  });
+  assert.equal(result.state, "published");
+  assert.equal(result.visibility, "public");
+  assert.equal(result.id, "video-new");
+  assert.equal(result.url, `https://channels.weixin.qq.com${LIST_PATH}`);
+  assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png"]);
+  assert.equal(page.videos.length, 2);
+  assert.equal(page.videos[1].shortTitle, plan().shortTitle);
+  assert.equal(page.path, LIST_PATH);
+  assert.equal(page.log.filter((l) => l === "click:发表").length, 1);
+  assert.ok(!page.log.includes("click:保存草稿"));
+  assert.ok(!page.log.includes("click:手机预览"));
   assert.ok(page.log.includes("place:不显示位置") && page.log.includes("mark:含AI生成内容"));
-  assert.deepEqual(steps.slice(0, 3), ["打开视频号助手发表页", "上传成片", "等视频上传和处理完成"]);
-  assert.equal(steps.at(-1), "到草稿列表核对");
+  assert.ok(steps.indexOf("回读表单") < steps.indexOf("点「发表」"));
+  assert.equal(steps.at(-1), "到「内容管理 → 视频」核对");
 });
 
 test("ACC-shipinhao-02 封面：16:9 两张卡片，各传一张；第二张先弹「直接编辑」也走通", async () => {
@@ -119,35 +128,36 @@ test("ACC-shipinhao-02 封面：入库清单没给就用平台默认，一张都
   const page = new ChannelsMock({ ratio: "16:9" });
   await run(page, plan({ covers: null }));
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), []);
-  assert.equal(page.drafts.length, 1);
+  assert.equal(page.videos.length, 0);
 });
 
-test("ACC-cover-01 视频号封面编辑框打不开时仍存草稿，最多尝试三次并留原因", async () => {
+test("ACC-cover-01 视频号封面编辑框打不开时仍可发表，最多尝试三次并留原因", async () => {
   const slow = new ChannelsMock({ ratio: "9:16", ignoreEditClicks: 2 });
   await run(slow, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.equal(slow.log.filter((l) => l.startsWith("click:编辑")).length, 3, "点了三次才开");
   const dead = new ChannelsMock({ ratio: "9:16", ignoreEditClicks: 9 });
   const result = await run(dead, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.equal(dead.log.filter((l) => l.startsWith("click:编辑")).length, 3, "只点三次，不无限重试");
-  assert.equal(dead.drafts.length, 1);
+  assert.equal(dead.videos.length, 0);
   assert.match(result.notes[0], /封面没设上.*点了三次/);
 });
 
-test("ACC-cover-01 视频号使用版本封面，分比例指定时优先，文件缺失仍存草稿", async () => {
+test("ACC-cover-01 视频号使用版本封面，分比例指定时优先，文件缺失仍可发表", async () => {
   const copy = { title: "视频号封面", body: "正文", metaJson: { cover: COVER34 } };
   const preview = await adapter.publish({ publishId: "p_cover", asset: VIDEO, copy, dryRun: true });
   assert.deepEqual(preview.target.covers, { profile: COVER34, share: COVER34 });
   const custom = { ...copy, overridesJson: { shipinhao: { cover43: COVER43 } } };
-  const page = new ChannelsMock({ ratio: "16:9" });
+  const page = new ChannelsMock({ ratio: "16:9", descriptionOnly: true });
   const input = { publishId: "p_cover", asset: VIDEO, fillOptions: { accountId: "a_cover", listTimeoutMs: 100 } };
-  await adapter.publish({ ...input, copy: custom, tab: fakeTab(page) });
+  const published = await adapter.publish({ ...input, copy: { ...custom, body: "正文第一行\n正文第二行" }, tab: fakeTab(page) });
+  assert.equal(published.state, "published", "列表只显示完整描述时也能核对");
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png", "cover:1:cover43.png"]);
 
   const missing = new ChannelsMock();
-  const result = await adapter.publish({ ...input, copy: { ...copy, metaJson: { cover: join(tmp, "missing.png") } }, tab: fakeTab(missing) });
-  assert.equal(result.state, "draft_pending");
+  const result = await adapter.publish({ ...input, publishId: "p_missing_cover", copy: { ...copy, metaJson: { cover: join(tmp, "missing.png") } }, tab: fakeTab(missing) });
+  assert.equal(result.state, "published");
   assert.match(result.notes[0], /封面没设上.*文件不存在/);
-  assert.equal(missing.drafts.length, 1);
+  assert.equal(missing.videos.length, 1);
 });
 
 test("ACC-shipinhao-02 上传完成按工厂的判定等：处理中（上传中/生成中/百分比）不算完；独立调用上限 20 分钟", async () => {
@@ -159,7 +169,7 @@ test("ACC-shipinhao-02 上传完成按工厂的判定等：处理中（上传中
   const progress = [];
   await run(slow, plan(), { onUploadProgress: (value) => progress.push(value) });
   assert.deepEqual(progress, [45], "从 shadow DOM 读取上传百分比并去重");
-  assert.equal(slow.drafts.length, 1, "处理完才填表、保存");
+  assert.equal(slow.videos.length, 0, "填表由发表步骤另行提交");
 });
 
 test("ACC-shipinhao-02 位置、标注是平台稿参数：改位置、关掉标注都生效", async () => {
@@ -199,7 +209,7 @@ test("ACC-shipinhao-02 描述：正文加话题最多 950 字，超了在确认�
   assert.equal(planDraft({ title: "很长很长很长很长很长很长很长很长很长很长很长很长标题", body: "b", overridesJson: JSON.stringify({ shipinhao: { shortTitle: "短一点" } }) }).shortTitle, "短一点");
 });
 
-test("ACC-shipinhao-02 填完逐项回读：描述被编辑器吞字、位置没选对，抛 flaky_ui 并留截图，不点保存", async () => {
+test("ACC-shipinhao-02 填完逐项回读：描述被编辑器吞字、位置没选对，抛 flaky_ui 并留截图，不点发表", async () => {
   const page = new ChannelsMock({ eatDescription: true });
   await assert.rejects(run(page), (e) => e.code === "flaky_ui" && /回读对不上.*描述/.test(e.message));
   assert.ok(!page.log.includes("click:保存草稿"));
@@ -216,25 +226,60 @@ test("ACC-shipinhao-02 填完逐项回读：描述被编辑器吞字、位置没
   );
 });
 
-test("ACC-shipinhao-02 点了保存草稿但草稿列表里读不回这一条：不记 draft_pending", async () => {
-  const page = new ChannelsMock({ dropDraft: true });
-  await assert.rejects(run(page), (e) => e.code === "flaky_ui" && /草稿列表里没有读回/.test(e.message));
+const publishMock = (page, publishId, extra = {}) => adapter.publish({
+  publishId, asset: VIDEO, copy: { title: plan().shortTitle, body: "正文" }, tab: fakeTab(page),
+  fillOptions: { accountId: "sph_publish", listTimeoutMs: 35 }, ...extra,
 });
 
-test("ACC-shipinhao-02 经适配器：读回成功才返回 draft_pending，说明在手机上点发表；失败即抛，不是结果", async () => {
-  const k = Date.now() + 1;
-  db().prepare("INSERT INTO account (id,platform,handle,state,created_at) VALUES (?,?,?,'ok',?)").run(`a${k}`, "shipinhao", `@s${k}`, k);
-  db().prepare("INSERT INTO work (id,title,asset_path,created_at) VALUES (?,?,?,?)").run(`w${k}`, "存草稿", VIDEO, k);
-  db().prepare("INSERT INTO publish (id,work_id,account_id,mode,visibility,state,created_at,updated_at) VALUES (?,?,?,'draft','public','draft_running',?,?)").run(`p${k}`, `w${k}`, `a${k}`, k, k);
-  const page = new ChannelsMock();
-  const r = await adapter.publish({ publishId: `p${k}`, asset: VIDEO, copy: { title: "存草稿", body: "正文", tags: ["话题"] }, tab: fakeTab(page), fillOptions: { listTimeoutMs: 100 } });
-  assert.equal(r.state, "draft_pending");
-  assert.equal(r.visibility, "private");
-  assert.equal(r.id, "存草稿");
-  assert.match(r.note, /已送到视频号草稿箱，在手机上点发表/);
-  assert.equal(page.drafts.length, 1);
-  // 状态由 core 迁移：适配器没有碰 publish 行。
-  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(`p${k}`).state, "draft_running");
+for (const [outcome, message] of [
+  ["missing", /等不到视频列表/],
+  ["list-error", /等不到视频列表/],
+  ["stay", /等不到视频列表/],
+  ["dialog", /未知对话框：需要补充发表声明/],
+  ["login", /视频号登录过期了，请重新扫码/],
+]) {
+  test(`ACC-shipinhao-pub-02 点完发表：${outcome} 落结果待确认，并留证据`, async () => {
+    const page = new ChannelsMock({ publishOutcome: outcome, listError: outcome === "list-error" ? 4321 : 0, videos: [
+      { shortTitle: plan().shortTitle, publishedAt: Date.now() - 60e3 },
+    ] });
+    await assert.rejects(publishMock(page, `pub_${outcome}`), (e) => {
+      assert.equal(e.code, "result_unconfirmed");
+      assert.match(e.message, /视频号助手「内容管理 → 视频」/);
+      assert.match(e.message, message);
+      assert.equal(e.loginExpired === true, outcome === "login");
+      assert.equal(readFileSync(e.evidence, "utf8"), "png");
+      return true;
+    });
+    assert.equal(page.log.filter((l) => l === "click:发表").length, 1);
+    assert.ok(!page.log.includes("click:继续发表"));
+    assert.ok(!page.log.includes("click:保存草稿"));
+  });
+}
+
+test("ACC-shipinhao-pub-03 点击后连接断开，下一次运行在上传前被账本拦下", async () => {
+  const page = new ChannelsMock({ publishOutcome: "stay" });
+  const tab = fakeTab(page);
+  const click = tab.click;
+  tab.click = async (...args) => {
+    await click(...args);
+    if (page.log.includes("click:发表")) throw new Error("浏览器连接已断开");
+  };
+  await assert.rejects(publishMock(page, "pub_interrupted", { tab }), { code: "result_unconfirmed" });
+  assert.equal(page.log.filter((l) => l === "click:发表").length, 1);
+
+  const reopened = new ChannelsMock();
+  await assert.rejects(publishMock(reopened, "pub_interrupted"), { code: "result_unconfirmed" });
+  assert.deepEqual(reopened.log, []);
+  adapter.clearPublishClick("pub_interrupted");
+  assert.equal((await publishMock(reopened, "pub_interrupted")).state, "published");
+});
+
+test("ACC-shipinhao-pub-03 找不到可用发表按钮时不记账，可以重试", async () => {
+  const page = new ChannelsMock({ disabledPublish: true });
+  await assert.rejects(publishMock(page, "pub_disabled"), { code: "flaky_ui" });
+  assert.ok(!page.log.includes("click:发表"));
+  assert.equal(adapter.publishClickError("pub_disabled"), null);
+  assert.equal((await publishMock(new ChannelsMock(), "pub_disabled")).state, "published");
 });
 
 test("ACC-shipinhao-02 preflight：短标题不合规在确认之前就抛 asset_invalid，不开浏览器", () => {
@@ -300,21 +345,45 @@ test("ACC-shipinhao-06 二维码过期 → 换一个：新码和旧码不一样"
   page.expireQr();
   const st = await qrLoginStatus({ accountId: "acc_qr2" });
   assert.equal(st.state, "expired");
+  page.loginPhase = "waiting";
+  page.rebuild();
+  assert.equal((await qrLoginStatus({ accountId: "acc_qr2" })).state, "expired", "不会重新显示旧码");
   page.refreshQr();
-  const next = await startQrLogin({ accountId: "acc_qr2", tabFor });
+  const next = await qrLoginStatus({ accountId: "acc_qr2" });
   assert.equal(next.state, "waiting");
   assert.notEqual(next.qr, first.qr);
+  assert.equal(next.refreshed, true);
 });
 
-test("ACC-shipinhao-06 取不到 <img> 时退回整页截图当二维码，仍然能扫", async () => {
+test("ACC-shipinhao-07 取不到码时给超时提示和失败事件", async () => {
   const page = new ChannelsMock({ loggedIn: false });
   const tab = fakeTab(page);
-  const realEval = tab.eval;
-  tab.eval = async (fn, ...a) => (String(fn).includes("naturalWidth") ? null : realEval(fn, ...a));
-  const r = await startQrLogin({ accountId: "acc_qr3", tabFor: async () => ({ tab, ownsBrowser: false }) });
-  assert.equal(r.state, "waiting");
-  assert.equal(r.qr, `data:image/png;base64,${Buffer.from("png").toString("base64")}`);
-  await startQrLogin({ accountId: "acc_qr3", tabFor: async () => ({ tab: fakeTab(new ChannelsMock({ loggedIn: false })), ownsBrowser: false }) }); // 收掉旧会话
+  tab.evalFrame = async () => null;
+  tab.screenshot = async () => assert.fail("没有找到二维码图片时不能截图");
+  const failures = [];
+  const r = await startQrLogin({
+    accountId: "acc_qr3", tabFor: async () => ({ tab, ownsBrowser: false }),
+    qrTimeoutMs: 60, onFailure: (failure) => failures.push(failure),
+  });
+  assert.equal(r.state, "failed");
+  assert.equal(r.reason, "qr_timeout");
+  assert.equal(r.qr, undefined);
+  assert.match(r.note, /二维码没加载出来.*重试.*打开登录窗口/);
+  assert.deepEqual(failures, [{ error_code: "qr_timeout", note: r.note }]);
+  assert.equal(tab.closed, true);
+});
+
+test("ACC-shipinhao-03 主文档或 shadow root 有视频号 ID 就认出首页", async () => {
+  for (const homeId of ["document", "shadow"]) {
+    const tab = fakeTab(new ChannelsMock({ homeId }));
+    assert.deepEqual(await adapter.check({ accountId: "acc_check", tab }), { state: "ok" });
+    const window = await qrLoginStatus({ accountId: "acc_check", windowTab: tab });
+    assert.equal(window.state, "ok");
+    assert.equal(window.finish, "window");
+  }
+  const tab = fakeTab(new ChannelsMock({ homeId: "missing" }), { hooks: { maxWait: 12 } });
+  await assert.rejects(adapter.check({ accountId: "acc_check", tab }), { code: "flaky_ui" });
+  assert.equal((await qrLoginStatus({ accountId: "acc_check", windowTab: tab })).state, "pending");
 });
 
 test("ACC-shipinhao-06 10 分钟没人扫：会话作废，按过期处理", async () => {

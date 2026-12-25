@@ -17,7 +17,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { getAccount, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
+import { getAccount, migrateShipinhaoDrafts, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
 import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
 
@@ -320,6 +320,13 @@ export function buildHandlers(adapters, {
         return { skipped: true, state: row.state, error_code: "not_runnable" };
       }
 
+      // 升级时清理既有旧稿，执行边界也挡住后来由旧版本写入的草稿任务。
+      if (row.platform === "shipinhao" && row.mode === "draft" && ["queued", "draft_running"].includes(row.state)) {
+        migrateShipinhaoDrafts(publishId);
+        const current = getPublishRow(publishId);
+        return { state: current.state, error: current.error_code };
+      }
+
       const adapter = adapterFor(publishId);
       // 租约重领时，先保留上次点击的未确认结果，无论账号或文案后来发生了什么变化。
       const recorded = recordedPublishError(adapter, publishId);
@@ -399,6 +406,7 @@ export function buildHandlers(adapters, {
       let finished = false;
       const notes = new Set();
       const deadline = Promise.withResolvers();
+      let evidenceTimer;
       const expire = (absolute) => {
         if (finished) return;
         finished = true;
@@ -410,8 +418,15 @@ export function buildHandlers(adapters, {
         const error = publishSubmitted
           ? new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对：${reason}（${where}）`)
           : new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`);
-        deadline.reject(recorded ?? error);
-        controller.abort();
+        const timeout = recorded ?? error;
+        // 点击后的超时先让视频号保留截图，再用持久账本兜住浏览器无响应的情况。
+        if (row.platform === "shipinhao" && recorded?.code === "result_unconfirmed") {
+          evidenceTimer = setTimeout(() => deadline.reject(timeout), 4000);
+          controller.abort(new Error(`${reason}（${where}）`));
+        } else {
+          deadline.reject(timeout);
+          controller.abort();
+        }
       };
       const reportProgress = () => {
         if (finished || verificationEvent) return;
@@ -488,7 +503,8 @@ export function buildHandlers(adapters, {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
         }
         // 视频号发布途中落到二维码页（auth）：同样记一次「过期」，登录时长才算得准。
-        if (LOGIN_TRACKED.has(row.platform) && toAdapterError(err).code === "auth") {
+        if (LOGIN_TRACKED.has(row.platform) && (toAdapterError(err).code === "auth" ||
+          (row.platform === "shipinhao" && err?.loginExpired === true))) {
           const acct = open().prepare("SELECT * FROM account WHERE id = ?").get(row.account_id);
           recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
         }
@@ -497,7 +513,7 @@ export function buildHandlers(adapters, {
           ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
           : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
             ? { screenshot: err.evidence }
-            : null;
+            : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
         if (evidence || notes.size) {
           emit({
             type: "publish.attempt_failed",
@@ -534,6 +550,7 @@ export function buildHandlers(adapters, {
         finished = true;
         clearTimeout(idleTimer);
         clearTimeout(maxTimer);
+        clearTimeout(evidenceTimer);
         endVerification();
         // 超时后适配器可能还在收尾；它的 rejection 不能在别处冒成 unhandled。
         runAdapter.catch(() => {});

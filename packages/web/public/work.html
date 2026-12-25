@@ -186,12 +186,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const {
     esc, BLANK, pfBadge, pfName, when, fmt, ratioText, ratioCls,
     ORDER, orderOf, PER_ITEM, pending, batchOf, blockedBatchOf, soloOf, cutHasPending,
-    draftsOf, draftText, legacyDouyinDraft, legacyDraftNote,
-    resultUnconfirmed, reviewMessage, reviewReason, reviewActions, reviewText,
+    draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
+    resultUnconfirmed, reviewTitle, reviewReason, reviewActions, reviewText,
     fallback, confirmButtons, editHtml, tkHtml, mediaBox, chosenVersion,
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
-    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, studioLabel, studioHome, studioVideo, markPublic,
+    canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic,
     detHtml, reloginText, reloginLink,
   } = panel;
 
@@ -218,7 +218,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     if (prefer && work.cuts.some((c) => c.id === prefer)) return prefer;
     return (work.cuts.find((c) => editableOf(c).length) ?? work.cuts.find(cutHasPending) ??
       work.cuts.find((cut) => cut.publishes.some(needsAttention)) ??
-      work.cuts.find((cut) => cut.publishes.some((p) => hasEdit(p) || legacyDouyinDraft(p))) ?? work.cuts[0])?.id ?? null;
+      work.cuts.find((cut) => cut.publishes.some((p) => hasEdit(p) || legacyDirectDraft(p))) ?? work.cuts[0])?.id ?? null;
   }
 
   async function load({ advance = false, canDraw } = {}) {
@@ -575,7 +575,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
 
       if (resultUnconfirmed(p)) {
-        statusHtml = `<span class="say wait"><i class="dot wait"></i>${reviewMessage}</span>`;
+        statusHtml = `<span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>`;
         const reason = reviewReason(p);
         if (reason) statusHtml = `<div>${statusHtml}<div class="review-reason">${esc(reason)}</div></div>`;
         actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") });
@@ -594,7 +594,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       } else if (p.state === "pending_confirm") {
         const w = when(p.scheduledAt);
         const late = p.shifted && !missed ? `（原定${esc(when(p.originalAt).text)}，已顺延）` : "";
-        const vis = p.platform === "douyin" ? " · 公开发布" : "";
+        const vis = directPublicPlatform(p) ? " · 公开发布" : "";
         const tm = stopped ? "暂停中" : p.scheduledAt != null ? `${esc(w.text)} 发` : "还没定时间";
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${tm}${late}${vis}</span>`;
         actsHtml = editBtn +
@@ -616,14 +616,14 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           statusHtml = `<span class="say">已发布${at}${mul}</span>`;
         }
         const openBtn = /^https?:\/\//i.test(p.url ?? "")
-          ? `<a class="btn sm" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">打开</a>` : "";
+          ? `<a class="btn sm" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${publishedLinkLabel(p, "打开")}</a>` : "";
         actsHtml = openBtn + moreMenu([openDetItem], `更多：${name}`);
       } else if (p.state === "skipped") {
         statusHtml = skippedRow(p);
       } else if (p.state === "canceled") {
         statusHtml = canceledRow(p);
-      } else if (legacyDouyinDraft(p)) {
-        statusHtml = `<span class="say wait"><i class="dot wait"></i>抖音旧草稿</span>`;
+      } else if (legacyDirectDraft(p)) {
+        statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(name)}旧草稿</span>`;
         actsHtml = `<button class="btn sm" type="button" data-drop="${esc(p.id)}">取消</button>`;
       } else if (p.state === "draft_pending") {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>已送到草稿箱，去手机上发</span>`;
@@ -646,7 +646,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         duplicateHint(p, hasCopyFix),
         loginAdvisory(p) ? `<div class="sub">${pendingLoginHtml(p)}</div>` : "",
         missed ? `<div class="sub">${esc(missed)}</div>` : "",
-        legacyDouyinDraft(p) ? `<div class="sub">${legacyDraftNote}</div>` : "",
+        legacyDirectDraft(p) ? `<div class="sub">${esc(legacyDraftNote(p))}</div>` : "",
         ...(p.followups ?? []).map(({ kind, hint }) => {
           const ai = kind === "declare_ai_generated";
           const label = ai ? "已经勾好了" : "已经加好了";
@@ -696,7 +696,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         const history = p.unconfirmedHistory;
         const reason = String(history?.message ?? p.error?.message ?? "").split(/\r?\n/)
           .filter((line) => !/^\s*页面截图：/.test(line)).join("\n").trim();
-        ev.push([history?.at ?? p.scheduledAt ?? work.createdAt, `${name} ${reviewMessage}`, false, history, reason]);
+        ev.push([history?.at ?? p.scheduledAt ?? work.createdAt, `${name} ${reviewTitle(p)}`, false, history, reason]);
       }
       else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
@@ -819,7 +819,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       `<div class="sub"><span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>${account}</div>` +
       `<dl class="edit-diff">${Object.entries(copyFields).map(([field, label]) => diff(field, label)).join("")}${coverDiff}</dl>` +
       `<div class="acts"><button class="btn" type="button" data-copy-published-edit="${esc(p.id)}">复制新文案</button>` +
-      openPublished(p.url) +
+      openPublished(p.url, publishedLinkLabel(p)) +
       `<button class="btn" type="button" data-mark-published-edit="${esc(p.id)}">我已在平台上改好</button></div></section>`;
   }
 

@@ -1,3 +1,4 @@
+import { readStateFile, retryFile } from "./atomic-file.mjs";
 // 发布机的出口位置（#310，ACC-v3-egress-01…06）。
 //
 // 为什么要有它：2026-11-16 小红书封号的根因是账号平时在一个国家、发布时 IP 在另一个国家。
@@ -700,15 +701,15 @@ async function doRefreshGeoDb({ now = Date.now(), dir = geoDir(), fetchImpl = (.
       if (src.gz) {
         await pipeline(createReadStream(part), createGunzip(), createWriteStream(tmp));
       } else {
-        renameSync(part, tmp);
+        await retryFile(() => renameSync(part, tmp));
       }
       try {
-        openMmdb(readFileSync(tmp)); // 打不开的库不替换旧库
+        openMmdb(await readStateFile(tmp, null)); // 打不开的库不替换旧库
       } catch (err) {
         rmSync(tmp, { force: true });
         throw err;
       }
-      renameSync(tmp, target);
+      await retryFile(() => renameSync(tmp, target));
       rmSync(part, { force: true });
       got.push(src.name);
     } catch (err) {

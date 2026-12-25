@@ -667,7 +667,14 @@ async function startChrome({ accountId, port, profile, headless, network, deadli
   }
 }
 
-async function startInstance(accountId, { headless = false, background = false, network } = {}) {
+function requireHeadlessLogin(instance, qrLogin) {
+  if (!qrLogin || instance.headless) return;
+  const error = new Error("登录窗口还开着，在窗口里扫，或关掉它再试");
+  error.code = "login_window_open";
+  throw error;
+}
+
+async function startInstance(accountId, { headless = false, background = false, network, qrLogin } = {}) {
   const profile = accountProfile(accountId);
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   try {
@@ -687,6 +694,7 @@ async function startInstance(accountId, { headless = false, background = false, 
     let adopted;
     for (;;) {
       if (existing && !claimedPorts.has(existing.port)) {
+        requireHeadlessLogin(existing, qrLogin);
         if (existing.network !== network || (!headless && existing.headless)) {
           await closeVerifiedBrowser(existing, profile);
           clearStaleSingleton(profile, existing.pid);
@@ -754,6 +762,7 @@ async function ensureInstance(accountId, opts = {}) {
   const pending = starting.get(accountId);
   if (pending) {
     const instance = await pending;
+    requireHeadlessLogin(instance, opts.qrLogin);
     if (instance.network !== opts.network || (opts.headless === false && instance.headless)) return ensureInstance(accountId, opts);
     return instance;
   }
@@ -762,6 +771,13 @@ async function ensureInstance(accountId, opts = {}) {
     // 想看得见（headless:false）却只有一个无头实例时，必须换：否则用户点了
     // 「打开登录窗口」，屏幕上什么都不会出现。
     const wantsVisible = opts.headless === false;
+    if (opts.qrLogin && !live.headless) {
+      const ready = await up(live.port);
+      if (closing.has(accountId) || instances.get(accountId) !== live) return ensureInstance(accountId, opts);
+      if (ready || portBelongsToProfile(live.port, live.profile)) requireHeadlessLogin(live, opts.qrLogin);
+      forget(accountId);
+      return ensureInstance(accountId, opts);
+    }
     if ((wantsVisible && live.headless) || live.network !== opts.network) {
       await closeAccount(accountId);
       return ensureInstance(accountId, opts);
@@ -1048,7 +1064,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     /* 具体错误由 onclose / 各次 send 的超时体现 */
   };
 
-  const send = (method, params = {}, timeout = 60e3) =>
+  const send = (method, params = {}, timeout = 60e3, sessionId) =>
     new Promise((resolveSend, rejectSend) => {
       if (closed) return rejectSend(new Error("tab 已关闭"));
       const id = ++n;
@@ -1068,7 +1084,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
         },
       });
       try {
-        ws.send(JSON.stringify({ id, method, params }));
+        ws.send(JSON.stringify({ id, method, params, sessionId }));
       } catch (err) {
         pending.delete(id);
         clearTimeout(timer);
@@ -1144,8 +1160,15 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     }
   }
 
+  async function evaluate(command, expression, contextId) {
+    const r = await command("Runtime.evaluate", { expression, contextId, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  }
+
   const tab = {
     accountId: instance.accountId,
+    get closed() { return closed; },
     port: instance.port,
     notes: [],
     onNote,
@@ -1162,9 +1185,36 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     async eval(fn, ...args) {
       const call = `(${fn})(...${JSON.stringify(args)})`;
       const expression = typeof fn === "string" && args.length === 0 ? fn : call;
-      const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-      return r.result.value;
+      return evaluate(send, expression);
+    },
+
+    /** 在指定的顶层 iframe 内求值，包括 Chrome 放进独立进程的跨站 iframe。 */
+    async evalFrame(selector, expression, { timeout = 5e3 } = {}) {
+      const until = Date.now() + timeout;
+      const command = (method, params, sessionId) => {
+        const remaining = until - Date.now();
+        if (remaining <= 0) throw new Error("读取 iframe 超时");
+        return send(method, params, remaining, sessionId);
+      };
+      const { root } = await command("DOM.getDocument", { depth: 0 });
+      const { nodeId } = await command("DOM.querySelector", { nodeId: root.nodeId, selector });
+      if (!nodeId) return null;
+      const { node } = await command("DOM.describeNode", { nodeId });
+      if (node.nodeName !== "IFRAME" || !node.frameId) return null;
+      if (node.contentDocument) {
+        const { executionContextId } = await command("Page.createIsolatedWorld", { frameId: node.frameId, worldName: "versekit-frame" });
+        return evaluate(command, expression, executionContextId);
+      }
+
+      const { targetInfos } = await command("Target.getTargets", { filter: [{ type: "iframe" }] });
+      if (!targetInfos.some(({ targetId }) => targetId === node.frameId)) return null;
+      const { sessionId } = await command("Target.attachToTarget", { targetId: node.frameId, flatten: true });
+      try {
+        return await evaluate((method, params) => command(method, params, sessionId), expression);
+      } finally {
+        // Frame 可能刚好导航或被替换，Chrome 会自动清理旧目标。
+        void send("Target.detachFromTarget", { sessionId }, 1e3).catch(() => {});
+      }
     },
 
     /**
@@ -1503,8 +1553,9 @@ async function newTab(instance, { background, platformLabel, onNote }) {
       }
     },
 
-    async screenshot() {
-      return Buffer.from((await send("Page.captureScreenshot")).data, "base64");
+    async screenshot({ clip, timeout } = {}) {
+      const params = clip ? { clip: { ...clip, scale: 1 } } : {};
+      return Buffer.from((await send("Page.captureScreenshot", params, timeout)).data, "base64");
     },
 
     /** 导航并等待 load 或 DOMContentLoaded。 */
@@ -1595,7 +1646,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
  */
 export async function openAccount(options = {}) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
-  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote } = options;
+  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote, qrLogin = false } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
   const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: true, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
   const id = requireAccountId(accountId);
@@ -1610,7 +1661,7 @@ export async function openAccount(options = {}) {
     if (!["http:", "https:", "about:"].includes(parsed.protocol)) throw new TypeError(`url 只支持 http/https：${url}`);
   }
 
-  const instance = await ensureInstance(id, { headless, background, network: browserNetwork(network) });
+  const instance = await ensureInstance(id, { headless: qrLogin || headless, background, network: browserNetwork(network), qrLogin });
   // reuse：复用已有标签页。传字符串时按 URL 匹配，避免拿到 about:blank
   // 这种空页（会把「已登录」误判成未登录）。
   let existing = null;

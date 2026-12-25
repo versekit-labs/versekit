@@ -1,8 +1,7 @@
-// 视频号助手发表页的填表流程：上传成片 → 等处理完 → 封面 → 描述 → 短标题 → 位置 → 标注 → 回读 → 保存草稿。
+// 视频号助手发表页的填表流程：上传成片 → 等处理完 → 封面 → 描述 → 短标题 → 位置 → 标注 → 回读 。
 //
 // ported from trustbridge@1f9c92f videos/factory/publishers/channels.mjs
-// 表单在 wujie 微前端里，所以所有查找都在它的 shadow root 内做。第一版只存草稿：人在手机上点发表，
-// 这里没有「发表」按钮的点击。
+// 表单在 wujie 微前端里，所以表单控件从它的 shadow root 内查找。
 //
 // 搬过来的踩坑知识（别当成多余的）：
 //   · 点之前 scrollIntoView({behavior:'instant'})：页面平滑滚动，量到的坐标会指向别的元素；
@@ -14,9 +13,10 @@
 import { statSync } from "node:fs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { waitForVideoUpload } from "../../core/src/publish-flow.mjs";
+import { EXPIRED_DETAIL as EXPIRED } from "./login.mjs";
 
 export const CREATE = "https://channels.weixin.qq.com/platform/post/create";
-export const DRAFT_LIST = "https://channels.weixin.qq.com/platform/post/list";
+export const VIDEO_LIST = "https://channels.weixin.qq.com/platform/post/list";
 export const UPLOAD_TIMEOUT_MS = 20 * 60e3;
 
 const R = `document.querySelector('wujie-app')?.shadowRoot`;
@@ -24,7 +24,6 @@ const R = `document.querySelector('wujie-app')?.shadowRoot`;
 let pace = 1;
 export const setPace = (n) => { pace = n; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * pace));
-export const EXPIRED = "视频号登录过期了，请重新扫码";
 const ON_LOGIN = `location.pathname.includes('login')`;
 const q = (s) => JSON.stringify(s);
 
@@ -97,10 +96,9 @@ async function uploadCover(tab, nth, img) {
 }
 
 /**
- * 填表并（非 dry-run 时）点「保存草稿」。
+ * 填表并逐项回读。
  * plan: { file, shortTitle, description, location, aiMark, covers: { profile?, share? } | null }
- * hooks: { step, dryRun, signal, onUploadProgress, uploadTimeoutMs, listTimeoutMs }
- * 返回 { dryRun: true, form } 或 { saved: true, form }。
+ * hooks: { step, signal, onUploadProgress, uploadTimeoutMs }
  */
 export async function fillDraft(tab, plan, options = {}) {
   try {
@@ -113,7 +111,7 @@ export async function fillDraft(tab, plan, options = {}) {
 }
 
 async function fillDraftSteps(tab, plan, options) {
-  const { step = () => {}, dryRun = false, signal, onUploadProgress, uploadTimeoutMs = UPLOAD_TIMEOUT_MS, listTimeoutMs = 60e3 } = options;
+  const { step = () => {}, signal, onUploadProgress, uploadTimeoutMs = UPLOAD_TIMEOUT_MS } = options;
   step("打开视频号助手发表页");
   const where = await tab.waitFor(WHERE, [], { timeout: 90e3, every: 1000, what: "视频号助手发表页" });
   if (where === "login") throw new AdapterError("auth", EXPIRED);
@@ -166,7 +164,7 @@ async function fillDraftSteps(tab, plan, options) {
           if (!dismissed) {
             signal?.throwIfAborted();
             if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
-            // 编辑框挡住表单时重开发表页。此时还没有点过「保存草稿」。
+            // 编辑框挡住表单时重开发表页。此时还没有点过「发表」。
             await tab.goto(CREATE);
             const fallback = await fillDraftSteps(tab, { ...plan, covers: null }, options);
             return { ...fallback, notes: [...notes, "封面没设上：无法关闭编辑框，已用平台默认封面"] };
@@ -204,18 +202,87 @@ async function fillDraftSteps(tab, plan, options) {
   if (over) wrong.push(`表单有超长提示：${over[0]}`);
   if (wrong.length) throw new AdapterError("flaky_ui", `视频号表单回读对不上：${wrong.join("；")}`);
 
-  // 测试表单：填完、读回、截图，停在「保存草稿」前一步，不动平台上的任何东西。
-  if (dryRun) return { dryRun: true, form, notes };
+  return { form, notes };
+}
 
-  step("保存草稿");
-  await clickOn(tab, visibleBtn("保存草稿", true), "保存草稿");
-  await tab.waitFor(`/post\\/(list|draft)/.test(location.pathname)`, [], { timeout: 120e3, what: "保存草稿后跳转到草稿列表" });
-  // 到草稿列表把这一条读回来才算数，不信「点了按钮」。
-  step("到草稿列表核对");
-  const key = [...plan.shortTitle].slice(0, 12).join("");
-  const found = await tab
-    .waitFor(`(() => { const R = ${R}; return !!R && R.querySelector('body').innerText.includes(${q(key)}); })()`, [], { timeout: listTimeoutMs, what: "草稿列表里的这一条" })
-    .catch(() => null);
-  if (!found) throw new AdapterError("flaky_ui", `点了「保存草稿」，但草稿列表里没有读回「${plan.shortTitle}」：没有记成已送草稿箱`);
-  return { saved: true, form, notes };
+const POST_LIST_RESPONSE = /^https:\/\/channels\.weixin\.qq\.com\/micro\/content\/cgi-bin\/mmfinderassistant-bin\/post\/post_list(?:[?#]|$)/;
+
+function publicationPage() {
+  if (location.pathname.includes("login")) return { login: true };
+  const shadow = document.querySelector("wujie-app")?.shadowRoot;
+  const dialogs = [document, shadow].flatMap((root) => [...(root?.querySelectorAll(
+    'dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true], .weui-desktop-dialog__bd',
+  ) ?? [])]).filter((node) => node.checkVisibility());
+  if (dialogs.length) return { dialog: dialogs.map((node) => node.innerText.trim()).filter(Boolean).join("\n") };
+  return { list: location.pathname === "/platform/post/list" };
+}
+
+function containsCopy(value, expected) {
+  if (typeof value === "string") return expected.has(squash(value));
+  return value != null && typeof value === "object" && Object.values(value).some((part) => containsCopy(part, expected));
+}
+
+function findPublishedVideo(response, plan, clickedAt) {
+  if (response?.errCode !== 0 || !Array.isArray(response.data?.list)) return null;
+  const expected = new Set([squash(plan.description), squash(plan.shortTitle)].filter(Boolean));
+  const matches = response.data.list.flatMap((item) => {
+    const id = typeof item?.objectId === "string" || Number.isSafeInteger(item?.objectId) ? String(item.objectId).trim() : "";
+    const time = String(item?.createTime ?? "");
+    const at = /^\d{10}$/.test(time) ? Number(time) * 1000 : /^\d{13}$/.test(time) ? Number(time) : NaN;
+    if (!id || !(at >= clickedAt) || !item.desc || typeof item.desc !== "object") return [];
+    // 真机只确认 desc 是对象。用完整文案匹配其中的字符串，不依赖尚未核实的字段名或状态值。
+    return containsCopy(item.desc, expected) ? [{ id }] : [];
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export async function publishFilledForm(tab, plan, { step, signal, recordClick, listTimeoutMs = 60e3 }) {
+  const point = await at(tab, `(R) => {
+    const buttons = [...(R?.querySelectorAll('button') ?? [])].filter((e) => e.offsetParent && e.innerText.trim() === '发表');
+    if (buttons.length !== 1) return null;
+    const [button] = buttons;
+    return button.disabled || button.getAttribute('aria-disabled') === 'true' ? null : button;
+  }`);
+  if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED);
+  if (!point) throw new AdapterError("flaky_ui", "视频号助手页面上找不到可用的「发表」按钮");
+  // 在鼠标点击前开始监听。只看页面自己发出的列表响应，不另造平台请求。
+  const observer = await tab.observeJson(POST_LIST_RESPONSE);
+  const nativeDialog = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const onAbort = () => aborted.reject(signal.reason);
+  let stopped = false;
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const off = tab.onEvent?.(({ method, params }) => {
+    if (method === "Page.javascriptDialogOpening") nativeDialog.resolve({ dialog: params.message });
+  });
+  try {
+    signal?.throwIfAborted();
+    step("点「发表」");
+    const clickedAt = recordClick();
+    const read = async () => {
+      await tab.click(point, { beforePress: () => signal?.throwIfAborted() });
+      signal?.throwIfAborted();
+      step("到「内容管理 → 视频」核对");
+      const deadline = Date.now() + listTimeoutMs;
+      while (!stopped) {
+        const page = await tab.eval(publicationPage).catch(() => null);
+        if (stopped) return null;
+        if (page?.login || (page && Object.hasOwn(page, "dialog"))) return page;
+        if (page?.list) {
+          const response = (await observer.read()).at(-1)?.body;
+          const match = findPublishedVideo(response, plan, clickedAt);
+          if (match) return { match };
+        }
+        if (Date.now() >= deadline) throw new Error("等不到视频列表里本次发表的作品");
+        await sleep(250);
+      }
+      return null;
+    };
+    return await Promise.race([read(), nativeDialog.promise, aborted.promise]);
+  } finally {
+    stopped = true;
+    observer.close();
+    signal?.removeEventListener("abort", onAbort);
+    off?.();
+  }
 }

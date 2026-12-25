@@ -70,8 +70,10 @@
 .app .subin .release-notes{white-space:pre-wrap;overflow-wrap:anywhere}
 .app .subin .how .alt{display:flex;gap:4px 16px;flex-wrap:wrap}
 .app .subin ul{margin:0;padding-left:18px}
-.app .qr{width:132px;height:132px;flex:none;border:1px dashed var(--ctl);border-radius:var(--r);background:var(--paper);display:flex;align-items:center;justify-content:center;text-align:center;font-size:12px;color:var(--ink2);padding:0;overflow:hidden}
+.app .qr{width:208px;height:208px;flex:none;border:1px dashed var(--ctl);border-radius:var(--r);background:var(--paper);display:flex;align-items:center;justify-content:center;text-align:center;font-size:12px;color:var(--ink2);padding:12px;overflow:hidden}
 .app .qr img{width:100%;height:100%;object-fit:contain;display:block}
+.app .qr.ready{background:#fff}
+#ct-time{min-height:32px}
 .app .qr.old{border-color:var(--bad-line);color:var(--bad)}
 .app .addrow input[type=text]{width:100%;max-width:220px}
 .app .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
@@ -172,14 +174,9 @@
   const labelOf = (p) => LABEL[p] ?? p;
   // 走官方接口的账号在新标签页授权，缺应用凭证时先填写。
   const OFFICIAL = { "tiktok-api": { name: "TikTok", idName: "client key", where: "TikTok 开发者后台里这个应用的凭证" }, youtube: { name: "YouTube", idName: "client id", where: "你自己在 Google Cloud 控制台里建的 OAuth 客户端的凭证" } };
-  // 发布机能在后台替你取二维码、发短信验证码的平台；其余平台只有「在发布机上打开登录窗口」。
-  const HEADLESS = new Set(["xiaohongshu"]);   // 能取二维码也能发短信
-  const QR_ONLY = new Set(["shipinhao"]);      // 只能取二维码（视频号：用开通视频号的微信扫）
-  const QR_OK = (p) => HEADLESS.has(p) || QR_ONLY.has(p);
-  // 登录要撑多久要记下来、不挂保活的平台：状态行说「要重新扫码」，登录时长接在「检查过」后面。
+  // 登录要撑多久要记下来、不挂保活的平台。
   const TRACKED = new Set(["shipinhao"]);
-  const QR_HINT = "扫码登录的是手机 App 当前的号；要接另一个号，先在 App 里切换账号，或者改用短信验证码。";
-  const qrHint = (p) => (QR_ONLY.has(p) ? "用开通视频号的微信扫，并在手机上点确认；扫码登录的是微信当前的号。" : QR_HINT);
+  const QR_HINT = "扫码登录的是手机 App 当前的号。换号前，先在 App 里切到要接的号再扫。";
   const NOTE = { "tiktok-api": "官方接口" };
   const TIKTOK_FAMILY = ["tiktok", "tiktok-api"];
   const TABS = [["accounts", "账号"], ["plan", "发布方案"], ["devices", "这台发布机"], ["notify", "通知"]];
@@ -228,6 +225,7 @@
   const accountCheckAttempts = new Map();
 
   const platformInfo = (p) => ui.platforms.find((x) => x.platform === p) ?? null;
+  const qrCapability = (p) => platformInfo(p)?.qrLogin;
   const builtinYouTube = (a) => a.platform === "youtube" && platformInfo(a.platform)?.credentials?.source === "builtin";
   const credsMissing = (a) => Boolean(OFFICIAL[a.platform]) && (ui.credsMissingIds.has(a.id) || platformInfo(a.platform)?.credentials?.configured === false);
   // 官方接口账号的应用凭证状态没读到（平台清单整份读失败、清单里没有这个平台、或没带凭证状态）：
@@ -474,7 +472,7 @@
         VK.request("/api/cloud/status"),
         VK.request("/api/machine").catch(() => null),
       ]);
-      const relay = ui.relay?.configured || (status.relayEnabled && status.reachable && status.role === "executor")
+      const relay = !directTransferOnly(status) && (ui.relay?.configured || (status.relayEnabled && status.reachable && status.role === "executor"))
         ? await VK.request("/api/relay").catch(() => null) : null;
       if (relay && revision === cloudRevision) ui.relay = relay;
       if (revision !== cloudRevision) return;
@@ -530,7 +528,8 @@
     if (credsUnknown(a)) return '<span class="st wait">读不到平台信息</span>';
     if (lg) {
       const w = {
-        qr: ["wait", "等你扫码"], scanned: ["wait", "已扫码，在手机上点确认"], saving: ["wait", "正在保存登录"], qrold: ["bad", "二维码过期了"],
+        getting: ["wait", "正在取二维码"], qr: ["wait", "等你扫码"], scanned: ["wait", "已扫码，在手机上点确认"],
+        saving: ["wait", "正在保存"], qrold: ["bad", "二维码过期了"], qrverify: ["wait", "要再验证"], qrfail: ["bad", "没登上"],
         component: ["wait", "缺登录组件"],
         sms1: ["wait", "等你登录"], sms2: ["wait", "等你填验证码"], win: ["wait", "等你登录"], auth: ["wait", "等你登录"], fail: ["bad", "没登上"],
       }[lg.step] ?? ["wait", "等你登录"];
@@ -565,30 +564,42 @@
 
   function loginSub(a, lg) {
     const id = esc(a.id), pf = labelOf(a.platform), m = esc(machineName());
+    const publisher = ui.machine?.name ? `发布机「${machineName()}」` : "发布机";
     const cancel = B(`data-cancel="${id}"`, "取消", "link");
-    const sms = HEADLESS.has(a.platform) ? B(`data-loginmode="sms" data-id="${id}"`, "改用短信验证码", "link") : "";
-    const qr = QR_OK(a.platform) ? B(`data-loginmode="qr" data-id="${id}"`, "改用扫码", "link") : "";
+    const sms = qrCapability(a.platform)?.sms ? B(`data-loginmode="sms" data-id="${id}"`, "改用短信验证码", "link") : "";
+    const qr = qrCapability(a.platform) ? B(`data-loginmode="qr" data-id="${id}"`, "改用扫码", "link") : "";
     const win = B(`data-loginmode="win" data-id="${id}"`, "在发布机上打开登录窗口", "link");
     const reconnecting = polls.get(a.id)?.failures >= 3 ? '<span class="say bad" role="status">连不上发布机，正在重试</span>' : "";
     const alt = (...xs) => `<span class="alt">${xs.filter(Boolean).join("")}${cancel}</span>`;
-    const box = (inner, cls = "") => `<div class="qr${cls ? ` ${cls}` : ""}">${inner}</div>`;
+    const qrCard = (box, title, hint = "", action = "", cls = "") => accSub(
+      `<div class="qr${cls ? ` ${cls}` : ""}">${box}</div><div class="how"><b role="status">${esc(title)}</b>${hint ? `<span class="sub">${esc(hint)}</span>` : ""}${reconnecting}${alt(action, win)}</div>`);
     switch (lg.step) {
+      case "getting":
+        return qrCard("正在取二维码…", "正在取二维码");
       case "qr":
-        return accSub(`${box(lg.qr ? `<img src="${esc(lg.qr)}" alt="登录二维码">` : esc(lg.text || "正在取二维码…"))}<div class="how"><b>用${esc(pf)} App 扫这个码</b><span class="sub">二维码是发布机「${m}」取回来的，几分钟内有效。登录数据只存在那台电脑上，这个服务拿不到。${esc(qrHint(a.platform))}${ui.switched[a.id] ? " 换号：先在 App 里切到要接的号再扫。" : ""}${lg.note ? ` ${esc(lg.note)}` : ""}</span>${reconnecting}${alt(sms, win)}</div>`);
+        return qrCard(`<img src="${esc(lg.qr)}" alt="登录二维码">`,
+          `${qrCapability(a.platform)?.scanWith ?? "用手机扫"}这个码`,
+          [`二维码由${publisher}取回，几分钟内有效。`, QR_HINT, lg.note].filter(Boolean).join(" "), "", "ready");
       case "scanned":
-        return accSub(`${box("已扫码")}<div class="how"><b>在手机上点「确认登录」</b><span class="sub">点完这里会自己变成正常，不用回来按什么。</span>${reconnecting}${alt()}</div>`);
+        return qrCard("已扫码", "在手机上点「确认登录」", "点完这里会自己变成正常。");
       case "saving":
-        return accSub(`<div class="how"><b role="status">已确认，正在保存登录…</b>${reconnecting}</div><span class="acts">${cancel}</span>`);
+        return qrCard("正在保存…", "已确认，正在保存登录…");
+      case "qrold":
+        return qrCard("二维码<br>过期了", "二维码过期了", "请用新二维码扫码。",
+          B(`data-loginmode="qr" data-id="${id}"`, "换一个"), "old");
+      case "qrverify":
+        return qrCard("要再验证", `${pf}要再验证一次`, "在发布机的登录窗口里继续这次验证。",
+          B(`data-loginmode="qr" data-id="${id}"`, "换一个", "link"));
+      case "qrfail":
+        return qrCard("扫码未完成", lg.text, "", B(`data-loginmode="qr" data-id="${id}"`, "重试"), "old");
       case "component":
         return accSub(installStep("biliup", "login", { id, title: `这台发布机还没装${pf}的登录组件`, label: "现在装上" }), "wait");
-      case "qrold":
-        return accSub(`${box("二维码<br>过期了", "old")}<div class="how"><b>二维码过期了</b><span class="sub">超过几分钟没有扫。</span><span class="alt">${B(`data-loginmode="qr" data-id="${id}"`, "换一个")}${sms}${cancel}</span></div>`);
       case "sms1":
         return accSub(`<div class="how"><b>用短信验证码登录${esc(pf)}</b><span class="sub">手机号只用来登录这一次，不会存下来。</span>${lg.text ? `<span class="say bad" role="status">${esc(lg.text)}</span>` : ""}${alt(qr, win)}</div><input type="tel" id="sms-phone" inputmode="numeric" placeholder="手机号" aria-label="手机号" autocomplete="off" maxlength="11">${B(`data-smssend="${id}"`, "发验证码", "btn pri", lg.busy ? " disabled" : "")}`);
       case "sms2":
         return accSub(`<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
       case "win":
-        return accSub(`<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+        return accSub(`<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr, sms)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
       case "auth": {
         const platform = OFFICIAL[a.platform].name;
         const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
@@ -850,7 +861,6 @@
     return u?.notes ? { version: versionOf(u), text: u.notes } : null;
   };
   const updateBusy = () => Boolean(ui.upd || ui.update?.waiting || ui.update?.inProgress);
-  const waitingForPublisherUpdate = () => ui.relay?.waitingForPublisherUpdateCount ?? 0;
 
   const notice = (tone, html, acts = "", extra = "") =>
     `<div class="note pub-note${tone ? ` ${tone}` : ""}"><div class="grow">${html}</div>${acts ? `<span class="acts">${acts}</span>` : ""}${extra}</div>`;
@@ -993,9 +1003,10 @@
   }
 
   // ── 接收成片 ───────────────────────────────────────────────────────────────
-  const relayFailures = () => ui.relay?.failures ?? [];
-  const relayWaiting = () => ui.relay?.waiting ?? [];
-  const directTransferOnly = () => Boolean(ui.cloud?.loggedIn && ui.cloud.relayEnabled === false);
+  const directTransferOnly = (cloud = ui.cloud) => Boolean(cloud?.loggedIn && cloud.relayEnabled === false);
+  const relayFailures = () => directTransferOnly() ? [] : ui.relay?.failures ?? [];
+  const relayWaiting = () => directTransferOnly() ? [] : ui.relay?.waiting ?? [];
+  const waitingForPublisherUpdate = () => directTransferOnly() ? 0 : ui.relay?.waitingForPublisherUpdateCount ?? 0;
   const receiveBroken = () => Boolean(!directTransferOnly() && ((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error")));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
 
@@ -1401,6 +1412,17 @@
   }
   const fail = (id, text) => { stopPoll(id); ui.login[id] = { step: "fail", text }; draw(); };
 
+  function failQr(id, result) {
+    stopPoll(id);
+    ui.login[id] = { step: "qrfail", text: result.note ?? "二维码没加载出来。请重试。" };
+    draw();
+  }
+
+  function showQrVerification(id) {
+    ui.login[id] = { step: "qrverify" };
+    draw();
+  }
+
   async function succeed(id) {
     stopPoll(id);
     delete ui.login[id];
@@ -1455,17 +1477,35 @@
       if (r.state === "ok") {
         // 拿到 cookie 不等于能用：B站再过一遍检查，通过才显示正常。
         if (reconnecting) draw();
-        if (acc(id)?.platform === "bilibili" || TRACKED.has(acc(id)?.platform)) await confirm(id); else await succeed(id);
+        const platform = acc(id)?.platform;
+        if (platform === "bilibili" || (TRACKED.has(platform) && r.mode !== "window")) await confirm(id); else await succeed(id);
         return;
       }
-      if (r.state === "idle" || r.state === "failed") return fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
+      if (r.mode === "qr" && r.reason === "verification_required") {
+        if (cur.step !== "qrverify" || reconnecting) showQrVerification(id);
+        return;
+      }
+      if (cur.step === "qrverify" && r.state === "expired") {
+        stopPoll(id);
+        ui.login[id] = { step: "qrold" };
+        draw();
+        return;
+      }
+      if (r.state === "idle" || r.state === "failed") {
+        if (r.mode === "qr") return failQr(id, r);
+        return fail(id, r.note ?? "没有检测到登录完成：点「重新登录」再试。");
+      }
       if (cur.step === "qr" || cur.step === "scanned" || cur.step === "saving" || cur.step === "qrold") {
         if (r.mode === "qr" && r.state === "pending") {
           if (cur.step !== "saving" || reconnecting) { ui.login[id] = { step: "saving" }; draw(); }
           return;
         }
         if (r.state === "scanned" && cur.step !== "scanned") { ui.login[id] = { step: "scanned" }; draw(); return; }
-        if (r.state === "expired") { stopPoll(id); ui.login[id] = { step: "qrold" }; draw(); return; }
+        if (r.state === "expired") {
+          if (acc(id)?.platform !== "shipinhao") stopPoll(id);
+          if (cur.step !== "qrold" || reconnecting) { ui.login[id] = { step: "qrold" }; draw(); }
+          return;
+        }
         if (r.state === "waiting") {
           const qr = r.qr ?? cur.qr;
           if (qr !== cur.qr || cur.step !== "qr" || r.refreshed) { ui.login[id] = { step: "qr", qr, note: r.refreshed ? "二维码过期了，已自动换成新的，请重新扫码。" : "" }; draw(); return; }
@@ -1485,8 +1525,8 @@
     poll.timer = setInterval(() => {
       if (++ticks > maxTicks) {
         const disconnected = poll.failures > 0 || (poll.pending && Date.now() - poll.lastConnected > 3 * POLL_MS);
-        return fail(id, disconnected ? "连不上发布机：连接恢复后，点「重新登录」再试。"
-          : "10 分钟内没有检测到登录完成：点「重新登录」再试。");
+        if (disconnected) return fail(id, "连不上发布机：连接恢复后，点「重新登录」再试。");
+        if (ui.login[id]?.step !== "qrverify") return fail(id, "10 分钟内没有检测到登录完成：点「重新登录」再试。");
       }
       void pollOnce(id);
     }, POLL_MS);
@@ -1536,20 +1576,24 @@
   /** 扫码：二维码由发布机取回，显示在账号那一行下面。 */
   async function startQr(id) {
     stopPoll(id);
-    const pending = { step: "qr", qr: null, text: "正在取二维码…" };
+    const pending = { step: "getting" };
     ui.login[id] = pending;
     draw();
     let r;
     try {
       r = await post(accPath(id, "login/qr"), { accountId: id });
-    } catch (err) {
-      if (ui.login[id] === pending) fail(id, `取不到二维码：${err.message}`);
+    } catch {
+      if (ui.login[id] === pending) failQr(id, {});
       return;
     }
-    // 用户可能已经切换登录方式、取消或再次请求二维码。
     if (ui.login[id] !== pending) return;
-    if (r.state === "failed") return fail(id, r.note ?? "取不到二维码：可以改用短信验证码，或在发布机上打开登录窗口。");
-    ui.login[id] = { step: "qr", qr: r.qr ?? null, text: r.qr ? "" : (r.note ?? "正在确认登录…") };
+    if (r.reason === "verification_required") {
+      showQrVerification(id);
+      startPoll(id);
+      return;
+    }
+    if (r.state !== "waiting" || !r.qr) return failQr(id, r);
+    ui.login[id] = { step: "qr", qr: r.qr };
     draw();
     startPoll(id);
   }
@@ -1557,6 +1601,7 @@
   /** 在发布机上打开登录窗口，自动确认，也提供手动检查。 */
   async function startWindow(id) {
     const a = acc(id);
+    const verifying = ui.login[id]?.step === "qrverify";
     stopPoll(id);
     const pending = { step: "win", text: "正在打开登录窗口…", opening: true };
     ui.login[id] = pending;
@@ -1564,7 +1609,7 @@
     try {
       const r = await post(accPath(id, "login/open"), { accountId: id });
       if (ui.login[id] !== pending) return;
-      const hint = r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
+      const hint = verifying ? "请在窗口里继续这次验证。" : r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
       ui.login[id] = { step: "win", text: hint };
       draw();
       startPoll(id);
@@ -1600,9 +1645,9 @@
       return draw();
     }
     if (!info && !componentReady) return fail(id, `这台发布机还没装${labelOf(a.platform)}的登录组件`);
-    const how = method ?? (QR_OK(a.platform) ? "qr" : "win");
-    if (how === "qr") return startQr(id);
-    if (how === "sms") { stopPoll(id); ui.login[id] = { step: "sms1" }; draw(); document.getElementById("sms-phone")?.focus(); return; }
+    const how = method ?? (qrCapability(a.platform) ? "qr" : "win");
+    if (how === "qr" && qrCapability(a.platform)) return startQr(id);
+    if (how === "sms" && qrCapability(a.platform)?.sms) { stopPoll(id); ui.login[id] = { step: "sms1" }; draw(); document.getElementById("sms-phone")?.focus(); return; }
     return startWindow(id);
   }
 
@@ -2090,8 +2135,9 @@
     }
     else if (d.cancel) {
       const id = d.cancel;
+      const step = ui.login[id]?.step;
       stopPoll(id); delete ui.login[id]; draw();
-      post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
+      if (step !== "qrfail") post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
     else if (d.credopen) { ui.menuAcc = null; if (acc(d.credopen)?.platform === "youtube") ui.builtinAsk = null; ui.credOpen = d.credopen; ui.cred.note = ""; draw(); document.getElementById("cred-key")?.focus(); }

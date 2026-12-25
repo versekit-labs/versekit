@@ -22,6 +22,7 @@ const packageFiles = [
   "bin/hifabu",
   "bin/hifabu-runtime",
   "lib/hifabu.mjs",
+  "lib/user-feedback.mjs",
   "skills/feedback/SKILL.md",
   "skills/handoff/SKILL.md",
   "skills/handoff/references/copy.md",
@@ -29,6 +30,7 @@ const packageFiles = [
   "skills/handoff/references/project-setup.md",
   "skills/handoff/references/setup.md",
   "skills/handoff/references/status.md",
+  "skills/user-feedback/SKILL.md",
 ];
 const publicUrl = "https://hifabu.com/plugin/";
 const destination = "/var/www/hifabu/plugin";

@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
 import { closeLoginWindow, hasLiveBrowser, openAccount } from "../../driver-browser/src/index.mjs";
+import { createQrLogin } from "../../driver-browser/src/qr-login.mjs";
 
 export const LOGIN_URL = "https://passport.bilibili.com/login";
 
@@ -201,6 +202,47 @@ async function exchangeForBiliup(cookies) {
   throw new Error("B站还没确认这次登录（TV 二维码等待超时）");
 }
 
+export const QR_LOGIN = { scanWith: "用B 站 App 扫" };
+
+async function inspectQr(tab) {
+  const cookies = cookiesFrom(await tab.cookies("https://www.bilibili.com").catch(() => []));
+  if (cookies) return { state: "ok" };
+  return tab.eval(() => {
+    const text = document.body?.innerText ?? "";
+    if (/安全验证|身份验证|短信验证|拖动.{0,8}(滑块|验证)/.test(text)) return { state: "verification" };
+    if (/二维码.{0,8}(过期|失效)|点击刷新二维码/.test(text)) return { state: "expired" };
+    if (/已扫码|扫码成功|扫描成功|在手机上.{0,5}确认/.test(text)) return { state: "scanned" };
+    const image = [...document.querySelectorAll('img[alt="Scan me!"]')].find((el) =>
+      el.complete && el.naturalWidth >= 100 && el.naturalWidth === el.naturalHeight &&
+      el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      !el.closest('[aria-busy="true"]') && el.currentSrc.startsWith("data:image/png;base64,"));
+    return image ? { state: "waiting", qr: image.currentSrc } : { state: "unknown" };
+  });
+}
+
+export function createBilibiliQrLogin({ exchange = exchangeForBiliup, write = writeCookieFile } = {}) {
+  return createQrLogin({
+    label: "B 站", ...QR_LOGIN, url: LOGIN_URL, site: "bilibili.com", inspect: inspectQr,
+    async save(tab, { accountId, credentialRef, active }) {
+      const cookies = cookiesFrom(await tab.cookies("https://www.bilibili.com"));
+      let payload;
+      try {
+        if (!cookies) throw new Error("B 站的登录状态已丢失");
+        payload = await exchange(cookies);
+      } catch {
+        return {
+          state: "failed", reason: "bilibili_token_exchange_failed",
+          note: "B 站没给续期凭据，请重新扫码", details: { error_code: "bilibili_token_exchange_failed" },
+        };
+      }
+      if (!active()) return;
+      const file = credentialPathFor(accountId, credentialRef);
+      write(file, payload);
+      return { credentialRef: file };
+    },
+  });
+}
+
 /** 登录窗口留在内存里；daemon 重启后靠账号 profile 的 marker 重新认领。 */
 const sessions = new Map();
 
@@ -226,13 +268,13 @@ async function liveLoginTab(accountId, session) {
  * 打开登录窗口。返回后页面每 2 秒问一次 loginStatus；二维码由 B站自己的页面渲染，
  * 不依赖终端，也不依赖我们把二维码画出来。
  */
-export async function login({ accountId, headless = false, openTab = openAccount } = {}) {
+export async function login({ accountId, headless = false, openTab = openAccount, verificationUrl } = {}) {
   if (!accountId) throw new Error("login 需要 accountId");
   const previous = sessions.get(accountId);
   if (previous?.opening) return previous.opening;
   const session = {};
   sessions.set(accountId, session);
-  session.opening = openLoginTab({ accountId, headless, openTab, session, previous });
+  session.opening = openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl });
   try {
     return await session.opening;
   } catch (err) {
@@ -243,9 +285,13 @@ export async function login({ accountId, headless = false, openTab = openAccount
   }
 }
 
-async function openLoginTab({ accountId, headless, openTab, session, previous }) {
+async function openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl }) {
   await previous?.tab?.close().catch(() => {});
-  const tab = await openTab({ accountId, headless, url: LOGIN_URL, loginWindow: true, clearCookiesFor: "bilibili.com", network: "direct", platformLabel: "B 站" });
+  const tab = await openTab({
+    accountId, headless, url: verificationUrl ?? LOGIN_URL, loginWindow: true,
+    ...(!verificationUrl ? { clearCookiesFor: "bilibili.com" } : {}),
+    network: "direct", platformLabel: "B 站",
+  });
   session.tab = tab;
   // 页面加载失败也把窗口留着：人可以在窗口里刷新，登录结果仍然能读到。
   await tab.waitFor("document.readyState === 'complete'", [], { timeout: 20e3, every: 250, what: "B站登录页" }).catch(() => {});

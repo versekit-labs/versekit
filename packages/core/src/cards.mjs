@@ -6,7 +6,7 @@
 import { ERROR_CODES } from "./errors.mjs";
 import { CARD_VIEWS, cardCallbackValue, findCommand } from "./commands.mjs";
 import { relayArrivalMessage } from "./events.mjs";
-import { BILIBILI_MANUAL_FOLLOWUP_KINDS, confirmationBlockers } from "./store.mjs";
+import { BILIBILI_MANUAL_FOLLOWUP_KINDS, confirmationBlockers, isDirectPublishPlatform, legacyDirectPublishDraft, publishReviewDestination } from "./store.mjs";
 
 export const CARD_TTL_MS = 24 * 3600e3;
 
@@ -98,7 +98,7 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
         if (publish.state !== "notify_pending" || publish.error_code !== "result_unconfirmed") return null;
         title = "结果待确认";
         template = "orange";
-        const where = publish.platform === "douyin" ? "抖音「内容管理 → 作品」" : `${platformLabel(publish.platform)} 的作品管理`;
+        const where = publishReviewDestination(publish.platform, `${platformLabel(publish.platform)} 的作品管理`);
         const caution = `先到${where}核对，确认没发出去再重试，否则可能发两次。`;
         body = line(`${who} ${what}的发布结果待确认。`, guidance(payload.message ?? publish.error_message, caution));
         buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
@@ -108,10 +108,11 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
         });
         break;
       }
-      if (publish?.platform === "douyin" && payload.kind === "draft_sent") {
-        if (publish.state !== "draft_pending") return null;
-        title = "抖音旧草稿";
-        body = line(`${who} ${what}`, "这条是之前送进抖音草稿箱的，在手机上发，或者在这里取消。");
+      if (publish && isDirectPublishPlatform(publish.platform) && payload.kind === "draft_sent") {
+        if (!legacyDirectPublishDraft(publish)) return null;
+        const name = platformLabel(publish.platform);
+        title = `${name}旧草稿`;
+        body = line(`${who} ${what}`, `这条是之前送进${name}草稿箱的，在手机上发，或者在这里取消。`);
         buttons.push(button("我已发布", "publish.confirm", { publishId: publish.id }, actionKey, now, "primary"));
         buttons.push(button("取消", "publish.drop", { publishId: publish.id }, actionKey, now));
         break;
@@ -412,7 +413,7 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
       : grey(formatWhen(r.at, now));
     const login = r.blockers?.some((b) => b.blocksConfirm === false) ? `\n${grey(reloginCardLine(r.platform))}` : "";
     const reconfirm = r.reconfirmReason ? `\n${grey(r.reconfirmReason)}` : "";
-    const visibilityLabel = r.platform === "douyin" ? "公开发布" : r.platform === "youtube" && r.visibility !== "public" ? YOUTUBE_VISIBILITY[r.visibility] : null;
+    const visibilityLabel = isDirectPublishPlatform(r.platform) ? "公开发布" : r.platform === "youtube" && r.visibility !== "public" ? YOUTUBE_VISIBILITY[r.visibility] : null;
     const visibility = visibilityLabel ? `\n${grey(visibilityLabel)}` : "";
     lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${login}${reconfirm}${visibility}\n${copyLines(r)}`));
   });

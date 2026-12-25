@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, RESTORED_BY_OPERATOR, PUBLISH_TRANSITIONS } from "./index.mjs";
+import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
@@ -595,6 +595,10 @@ export function setAccountState(accountId, state) {
   return { id: accountId, state };
 }
 
+export function recordAccountCredentialRef(accountId, credentialRef) {
+  open().prepare("UPDATE account SET credential_ref = ? WHERE id = ?").run(credentialRef, accountId);
+}
+
 export function recordAccountHealth(accountId, patch, now = Date.now()) {
   const sets = Object.keys(patch).map((key) => `${key} = ?`).join(", ");
   return withReloginScheduling(accountId, patch.state, now, () =>
@@ -884,6 +888,12 @@ export const PUBLISH_STATE_GROUP = {
   covered: "covered",
 };
 export const DROPPABLE_PUBLISH_STATES = new Set(["failed", "blocked", "expired"]);
+export const isDirectPublishPlatform = (platform) => ["douyin", "shipinhao"].includes(platform);
+export const legacyDirectPublishDraft = (row) => isDirectPublishPlatform(row.platform) && row.state === "draft_pending";
+export const publishReviewDestination = (platform, fallback) => ({
+  douyin: "抖音「内容管理 → 作品」",
+  shipinhao: "视频号助手「内容管理 → 视频」",
+})[platform] ?? fallback;
 export const resultUnconfirmed = (row) => row.state === "notify_pending" && row.error_code === "result_unconfirmed";
 
 function hasPublishedRecord(conn, row) {
@@ -906,12 +916,14 @@ const droppedAtSql = `SELECT CASE WHEN json_extract(e.payload_json, '$.reason') 
 // 跳过后再恢复时也保留核对提示，直到有一笔新的待确认原因。
 export function restoredReviewReason(conn, publishId, platform) {
   const transition = conn.prepare(
-    `SELECT json_extract(payload_json, '$.restoredAfterUnconfirmed') AS uncertain
+    `SELECT json_extract(payload_json, '$.restoredAfterUnconfirmed') AS uncertain,
+            json_extract(payload_json, '$.reason') AS reason, json_extract(payload_json, '$.message') AS message
        FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
         AND json_extract(payload_json, '$.to') = 'pending_confirm'
         AND json_extract(payload_json, '$.from') != 'skipped'
        ORDER BY rowid DESC LIMIT 1`,
   ).get(publishId);
+  if (transition?.reason === SHIPINHAO_PUBLIC_RECONFIRM) return transition.message;
   return transition?.uncertain ? restoredReviewMessage(platform) : null;
 }
 
@@ -1474,8 +1486,8 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
       }
       if (row.type === "publish.attempt_failed" && (evidence || kind !== "notes")) {
         // 扫码超时的两条事件共用一张截图，当前待核对的经过已展示这张图。
-        if (publish.platform === "xiaohongshu" && errorCode === "result_unconfirmed" &&
-            typeof message === "string" && message.startsWith(XHS_VERIFICATION_TIMEOUT) && publish.unconfirmedHistory?.screenshot &&
+        if ((publish.platform === "shipinhao" || (publish.platform === "xiaohongshu" &&
+            typeof message === "string" && message.startsWith(XHS_VERIFICATION_TIMEOUT))) && errorCode === "result_unconfirmed" && publish.unconfirmedHistory?.screenshot &&
             evidence?.screenshot === reviewScreenshot && !evidence.description) continue;
         const url = `/media/publish-attempt/${encodeURIComponent(row.id)}`;
         failures.push({
@@ -1520,8 +1532,9 @@ export function publishAttemptEvidenceFile(eventId, kind) {
   if (!row) return null;
   const payload = asObject(row.payload_json);
   if (row.type === "publish.attempt_failed") {
-    if (row.platform === "xiaohongshu" && kind === "screenshot") {
-      return localEvidenceFile(row.account_id, payload.evidence?.screenshot, /^xiaohongshu-publish-\d+\.png$/);
+    if (["xiaohongshu", "shipinhao"].includes(row.platform)) {
+      return kind === "screenshot" ? localEvidenceFile(row.account_id, payload.evidence?.screenshot,
+        row.platform === "shipinhao" ? /^shipinhao-publish-\d+\.png$/ : /^xiaohongshu-publish-\d+\.png$/) : null;
     }
     const filename = kind === "screenshot" ? /^douyin-publish-\d+\.png$/ : /^douyin-description-\d+\.json$/;
     return localEvidenceFile(row.account_id, payload.evidence?.[kind], filename);
@@ -3024,7 +3037,10 @@ function admit(row, { now, immediate, schedule }) {
   const overridesJson = overridesForState(row.overrides_json, row.state);
   if (overridesJson !== row.overrides_json) patch.overrides_json = overridesJson;
   if (row.skipped_individually) patch.skipped_individually = 0;
-  if (row.error_code === MISSED_WHILE_LOGGED_OUT) Object.assign(patch, { error_code: null, error_message: null });
+  if ([MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM].includes(row.error_code)) {
+    Object.assign(patch, { error_code: null, error_message: null });
+  }
+  if (row.platform === "shipinhao" && row.mode === "draft") patch.mode = "auto";
   transitionPublish(row.id, "queued", { reason, patch });
   const runAfter = at > now ? at : null;
   const runId = row.mode === "manual" ? null : queuePublish({ id: row.id, account_id: row.account_id }, { runAfter });
@@ -3056,6 +3072,40 @@ function inTransaction(fn, { immediate = false } = {}) {
 
 function cancelQueuedPublishRuns(conn, publishId) {
   conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'").run(publishId);
+}
+
+/** 旧视频号稿的授权只覆盖草稿，不能用作公开发布授权。 */
+export function migrateShipinhaoDrafts(publishId = null) {
+  const conn = open();
+  return inTransaction(() => {
+    const rows = conn.prepare(
+      `SELECT p.id, p.state, p.overrides_json FROM publish p JOIN account a ON a.id = p.account_id
+        WHERE a.platform = 'shipinhao' AND p.mode = 'draft' AND p.state IN ('queued', 'draft_running')
+          AND (? IS NULL OR p.id = ?)`,
+    ).all(publishId, publishId);
+    for (const row of rows) {
+      if (row.state === "queued") {
+        transitionPublish(row.id, "pending_confirm", {
+          reason: SHIPINHAO_PUBLIC_RECONFIRM,
+          patch: {
+            approved_now: 0,
+            error_code: SHIPINHAO_PUBLIC_RECONFIRM,
+            error_message: "以前只存草稿，现在会公开发布，请重新确认",
+            overrides_json: overridesForState(row.overrides_json, "pending_confirm"),
+          },
+        });
+      } else {
+        transitionPublish(row.id, "notify_pending", {
+          reason: "result_unconfirmed",
+          patch: {
+            error_code: "result_unconfirmed",
+            error_message: "旧版可能已把这条送到视频号草稿箱。请到视频号助手核对视频和草稿箱，再决定怎么处理。",
+          },
+        });
+      }
+      cancelQueuedPublishRuns(conn, row.id);
+    }
+  }, { immediate: true });
 }
 
 /** The account and its overdue jobs become runnable in the same transaction. */
@@ -3122,9 +3172,8 @@ export function dropPublish({ publishId }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
-    const oldDouyinDraft = row.platform === "douyin" && row.state === "draft_pending";
     if (["auto_running", "draft_running"].includes(row.state)) throw coded("not_droppable", "正在发，停不下来了");
-    if (!oldDouyinDraft && row.state !== "queued" && !resultUnconfirmed(row) && !DROPPABLE_PUBLISH_STATES.has(row.state)) {
+    if (!legacyDirectPublishDraft(row) && row.state !== "queued" && !resultUnconfirmed(row) && !DROPPABLE_PUBLISH_STATES.has(row.state)) {
       throw coded("not_droppable", `${publishStateMessage(row)}，不能选「不发了」`);
     }
     transitionPublish(publishId, "canceled", { reason: "你选了不发了" });
