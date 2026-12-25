@@ -399,7 +399,7 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
   fixture.groupSnapshot = { ...old, groups: [{ name: "中转旧组", accounts: [] }] };
   const row = { deviceId: device.id, name: device.name, lastSeenAt: current.reportedAt,
     inbox: { v: 1, port: 9982, kid: "fixture", inboxKey: Buffer.alloc(32).toString("base64url"), addresses: ["100.64.0.2"] } };
-  let reachable;
+  let directoryStatus;
   let reads;
   let relayReads;
   let registeredSnapshot;
@@ -407,7 +407,9 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
     if (url.pathname.startsWith("/v1/")) relayReads++;
     if (url.pathname !== "/api/devices/inbox") return;
     reads++;
-    return reachable ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: registeredSnapshot }] } } : "disconnect";
+    if (directoryStatus === 404) return { status: 404, body: { error: "not_found" } };
+    return directoryStatus === 200
+      ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: registeredSnapshot }] } } : "disconnect";
   };
   const preload = join(directory, "loopback-only.mjs");
   writeFileSync(preload, `
@@ -424,7 +426,7 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
     const run = async (...args) => (await exec(process.execPath, [entry, "--data", fixture.dataDir, "group", "list", ...args],
       { env, timeout: 15_000 })).stdout;
     writeFileSync(cachePath, JSON.stringify({ at: Date.now(), available: true, publishers: [{ ...row, groupSnapshot: old }] }), { mode: 0o600 });
-    reachable = true;
+    directoryStatus = 200;
     registeredSnapshot = current;
     reads = 0;
     relayReads = 0;
@@ -436,7 +438,7 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
     const time = new Date(current.reportedAt).toISOString();
     for (const ahead of [false, true]) {
       for (const relaySupported of [false, true]) {
-        reachable = false;
+        directoryStatus = undefined;
         fixture.groupSnapshotsSupported = relaySupported;
         fixture.groupSnapshot = { ...old, reportedAt: current.reportedAt + (ahead ? 300_000 : -300_000) };
         reads = 0;
@@ -455,7 +457,7 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
       }
     }
 
-    reachable = true;
+    directoryStatus = 200;
     registeredSnapshot = old;
     reads = 0;
     assert.deepEqual(JSON.parse(await run("--json")), { ...old, ok: true });
@@ -466,7 +468,7 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
     assert.equal(directoryCache.groupSnapshotSource, "registered");
     assert.equal(relayReads, 0);
 
-    reachable = false;
+    directoryStatus = undefined;
     rmSync(cachePath);
     fixture.groupSnapshotsSupported = true;
     fixture.groupSnapshot = old;
@@ -479,6 +481,23 @@ test("ACC-direct-10(c–d): both makers take the current registration and preser
     assert.equal(cached.reportedAt, current.reportedAt);
     assert.ok(cached.nextStep.includes(time));
     assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")).groupSnapshot, current);
+
+    await t.test(`${entry === join(artifact, "lib/hifabu.mjs") ? "packaged plugin" : "CLI"}: 404 with no cached groups`, async () => {
+      rmSync(cachePath);
+      directoryStatus = 404;
+      fixture.groupSnapshotStatus = 404;
+      reads = 0;
+      try {
+        const empty = JSON.parse(await run("--json"));
+        assert.equal(reads, 1);
+        assert.deepEqual(empty, { ok: true, groups: [], reportedAt: null, reason: "service_outdated",
+          nextStep: "Hifabu 服务端还没更新完，这不是你这边的问题，过一会儿再试。" });
+        assert.ok((await run()).includes(empty.nextStep));
+        assert.equal(existsSync(cachePath), false);
+      } finally {
+        fixture.groupSnapshotStatus = 200;
+      }
+    });
   }
 });
 

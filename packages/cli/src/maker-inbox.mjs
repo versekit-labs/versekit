@@ -275,9 +275,9 @@ export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, pidA
         hasPublisherDirectory = true;
         publishers = mergePublisherSnapshots(current, registrations).publishers;
       } catch (err) {
-        if (err.status === 401 || err.status === 404) {
+        if (err.status === 401) {
           registrations = publishers = [];
-          hasPublisherDirectory ||= err.status === 401;
+          hasPublisherDirectory = true;
         }
       }
     };
