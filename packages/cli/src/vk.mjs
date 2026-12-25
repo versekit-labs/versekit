@@ -929,13 +929,14 @@ async function cmdServe() {
   const { adapters, errors } = offline ? { adapters: [], errors: [] } : await loadAdapters();
   const log = (m) => (human ? console.log(m) : console.error(m));
   let inbox;
-  const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, publisherStatsAccess, ...cloud } = createCloudHandlers({
+  const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, publisherStatsAccess, preparePublisherCredential, ...cloud } = createCloudHandlers({
     offline, openBrowser, log, credentialsDir: paths().credentials,
     onPublisherLinked: () => handlers.reportPublisherGroups(),
     publisherInbox: !offline,
     onPublisherIdentityChange: () => { void inbox?.identityChanged(); },
     onSignOut: () => resetStatsPush(null),
   });
+  await preparePublisherCredential?.().catch((err) => log(`[cloud] ${err.code} ${err.message}`));
   const uploadQueue = createRelayUploadQueue({
     log,
     state: uploadState,

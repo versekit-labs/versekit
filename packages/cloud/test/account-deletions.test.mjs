@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { openControlStore } from "../src/control-store.mjs";
+import { openFeedbackStore } from "../src/feedback-store.mjs";
 import { tokenHash } from "../src/google.mjs";
 import { createMachineTokenVerifier, loadMachineSigner } from "../src/machine-token.mjs";
 import { createCloudServer, sessionCookieName } from "../src/server.mjs";
@@ -27,7 +28,9 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
   test(`ACC-cloud-11 账号删除与旧中转清理：${mode}`, { skip }, async (t) => {
     const dataDir = mkdtempSync(join(tmpdir(), "hifabu-delete-"));
     const controlPath = join(dataDir, "control.db");
+    const feedbackPath = join(dataDir, "feedback.db");
     const ledger = join(dataDir, "account-deletions.json");
+    if (mode === "absent") mkdirSync(feedbackPath);
     const signingKeyFile = join(dataDir, "signing.pem");
     const { privateKey } = generateKeyPairSync("ed25519");
     writeFileSync(signingKeyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
@@ -82,6 +85,16 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
     store.registerInbox(deviceId, "test-hash", { test: true });
     store.close();
 
+    const feedbackFolder = join(dataDir, "feedback-files", accountId);
+    if (mode !== "absent") {
+      const feedback = openFeedbackStore(dataDir, { clock });
+      try {
+        const { id } = feedback.submit(accountId, { clientId: "demo-feedback", body: "演示反馈", policyVersion: "demo-v1" });
+        feedback.saveImage(accountId, id, { clientId: "demo-image", bytes: Buffer.from("demo image"), mediaType: "image/png" });
+      } finally {
+        feedback.close();
+      }
+    }
     const cmd = (name, args, headers = cookie(owner.token)) => callCloud(origin, name, args, headers);
     const req = (path, options) => fetch(origin + path, { redirect: "manual", ...options });
     const cli = async (...args) => {
@@ -110,13 +123,15 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
     function counts() {
       const control = new DatabaseSync(controlPath, { readOnly: true });
       const stats = new DatabaseSync(join(dataDir, "stats.db"), { readOnly: true });
+      const samples = new DatabaseSync(join(dataDir, "samples.db"), { readOnly: true });
       try {
         const count = (db, table, column, id) => db.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${column} = ?`).get(id).n;
         const info = {
           user: count(control, "user", "id", accountId),
           device_inbox: count(control, "device_inbox", "device_id", deviceId),
+          sample: count(samples, "sample", "user_id", accountId),
         };
-        for (const table of ["identity", "session", "device", "relay_grant", "sample"]) {
+        for (const table of ["identity", "session", "device", "relay_grant"]) {
           info[table] = count(control, table, "user_id", accountId);
         }
         for (const { name } of stats.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'stat_%'").all()) {
@@ -126,6 +141,7 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
       } finally {
         control.close();
         stats.close();
+        samples.close();
       }
     }
     if (mode === "absent") {
@@ -159,10 +175,18 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
       await assert.rejects(cmd("user.delete", args), { status: 409, code: "account_relay_busy" });
       assert.deepEqual(counts(), before);
       assert.deepEqual(await cmd("relay.cleanup.list", {}), { pending: [] });
+      assert.equal(existsSync(feedbackFolder), true);
       assert.equal(existsSync(ledger), false);
       return;
     }
     if (mode === "absent") {
+      await assert.rejects(cmd("user.delete", args), { status: 503, code: "account_feedback_cleanup_failed" });
+      assert.deepEqual(counts(), before);
+      const log = readFileSync(join(dataDir, "logs", "activity-2026-12-01.ndjson"), "utf8");
+      assert.match(log, /"error_code":"feedback_unavailable"/);
+      assert.match(log, /"error_code":"account_feedback_cleanup_failed"/);
+      assert.equal(JSON.parse(readFileSync(ledger, "utf8")).deletions[0].localCleanupPending, true);
+      rmdirSync(feedbackPath);
       const response = await req(cloudRoute("user.delete", args).path, {
         method: "POST", headers: { ...cookie(owner.token), Origin: origin, Accept: "text/html" },
         body: new URLSearchParams({ confirmEmail: args.confirmEmail }),
@@ -173,6 +197,7 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
       assert.deepEqual(await cmd("user.delete", args), { deleted: true });
     }
     for (const [table, n] of Object.entries(counts())) assert.equal(n, 0, table);
+    assert.equal(existsSync(feedbackFolder), false);
     assert.deepEqual(await cmd("session.get", {}, cookie(creator.token)), { user: null });
     await assert.rejects(cmd("device.refresh", {}, publisher), { status: 401 });
     const entry = { accountId, deletedAt: now, relayCleaned: mode === "confirmed" };

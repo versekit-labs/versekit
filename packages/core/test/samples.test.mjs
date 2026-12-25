@@ -546,6 +546,31 @@ test("ACC-bi-12: only an approved send uploads, receipt failure can be retried a
   assert.deepEqual(list(handlers).samples, [], "the acknowledgement is visible for one day");
 });
 
+test("ACC-cloud-13: the publisher reports quota messages verbatim and retains the sample for retry", async () => {
+  const rejections = [
+    ["samples_daily_quota", "今天的样本已经够了，明天再发"],
+    ["samples_account_quota", "样本存满了，旧的满 30 天会自动清掉，到时再发"],
+    ["samples_total_quota", "服务器暂时收不了样本，过几天再试"],
+  ];
+  const handlers = handlersFor(({ onResponse }) => onResponse(request()), {
+    access: () => ({ pushSample(payload) {
+      const rejection = rejections.shift();
+      if (rejection) {
+        const [code, message] = rejection;
+        throw Object.assign(new Error(message), { code });
+      }
+      return { id: payload.id, expiresAt: time + 30 * DAILY_MS };
+    } }),
+  });
+  const { sample } = await capture(handlers);
+  const send = () => handlers["samples.send"]({ id: sample.id });
+  for (const [code, message] of [...rejections]) {
+    await assert.rejects(send(), { code, message });
+    assert.deepEqual(list(handlers).samples, [sample]);
+  }
+  assert.equal((await send()).sentAt, time);
+});
+
 test("ACC-bi-12: HTTP and the paired owner's card callback use the same publisher handlers", async (t) => {
   const upload = [];
   const handlers = handlersFor(({ onResponse }) => onResponse(request()), {

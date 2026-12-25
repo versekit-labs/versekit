@@ -626,7 +626,7 @@ test("ACC-douyin-pub-02 无活 run 的总时限扫描使用已有的点击记录
   assert.equal(rowOf(pub).error_code, "result_unconfirmed");
 });
 
-test("ACC-douyin-pub-04 失败旧抖音稿人工重试恢复自动发布，视频号仍保留草稿模式", async () => {
+test("ACC-douyin-pub-04 失败的抖音和视频号旧稿人工重试时转为直接发布", async () => {
   const douyin = setup({ mode: "draft" });
   const shipinhao = setup({ mode: "draft" });
   db.prepare("UPDATE account SET platform = 'shipinhao' WHERE id = ?").run(shipinhao.acc);
@@ -635,7 +635,7 @@ test("ACC-douyin-pub-04 失败旧抖音稿人工重试恢复自动发布，视�
   const commands = createCoreHandlers({ adapters: [info] });
   for (const { pub } of [douyin, shipinhao]) commands["publish.retry"]({ publishId: pub });
   assert.equal(rowOf(douyin.pub).mode, "auto");
-  assert.equal(rowOf(shipinhao.pub).mode, "draft");
+  assert.equal(rowOf(shipinhao.pub).mode, "auto");
   const result = await buildHandlers([info]).publish({ id: `run_${douyin.pub}`, target_id: douyin.pub });
   assert.equal(result.state, "published");
   db.prepare("UPDATE run SET state = 'done' WHERE target_id IN (?, ?)").run(douyin.pub, shipinhao.pub);

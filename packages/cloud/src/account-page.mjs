@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { backupWarningMs } from "./backup.mjs";
+import { accountFeedbackPath, adminFeedbackPath } from "./feedback-page.mjs";
 import { escapeHtml, page, roleLabel } from "./login-page.mjs";
 import { cloudRoute } from "./transport.mjs";
 
@@ -196,7 +198,8 @@ function relayPanel({ enabled, capacityBytes, usedBytes }) {
 export function accountPage({ session, owner, grant, machines, downloadPlatform, downloadUrl, now }) {
   const download = downloadPanel(downloadPlatform, downloadUrl);
   return render("我的 Hifabu", `<h1>我的 Hifabu</h1>
-    ${session ? `<div class="two">${download}${pluginPanel()}</div>
+    ${session ? `<div><a class="link-secondary" href="${accountFeedbackPath}">我的反馈</a></div>
+      <div class="two">${download}${pluginPanel()}</div>
       ${machinesPanel(machines, now)}${relayPanel(grant)}` : download}`, { session, owner, script: accountScript });
 }
 
@@ -216,13 +219,22 @@ function adminRow({ id, email, providers, machines, enabled, closedAt, capacityB
     <td>${timeLabel(lastActivityAt, now)}</td><td><a class="link-text danger" href="/admin?delete=${encodeURIComponent(id)}">删除账号</a></td></tr>`;
 }
 
-export function adminPage({ session, users, freeBytes, relayConfigured, pending, now }) {
+export function adminPage({ session, users, freeBytes, relayConfigured, pending, backupAt, lastSampleQuotaRejection, now }) {
   const enabled = users.filter((user) => user.enabled).length;
   const available = freeBytes == null ? "" : ` · 服务器还剩 ${number.format(freeBytes / gb)} GB`;
   const oldest = pending[0]?.deletedAt;
   const oldestDate = oldest == null ? null : new Date(oldest).toISOString().slice(0, 10);
   const overdue = oldest != null && now - oldest > 20 * 86_400_000;
+  const backupTime = backupAt == null ? null : new Date(backupAt).toISOString();
+  const backupOverdue = backupAt == null || now - backupAt > backupWarningMs;
+  const sampleQuotaTime = lastSampleQuotaRejection == null ? null : new Date(lastSampleQuotaRejection).toISOString();
   return render("管理", `<h1>管理</h1><p class="sub">这里是所有用户的 Hifabu 账号，只有你能看到。</p>
+    <div><a class="link-secondary" href="${adminFeedbackPath}">反馈</a></div>
+    <p class="actions"><span class="pill${backupOverdue ? " warn" : ""}">上次备份
+      ${backupTime ? `<time datetime="${backupTime}">${backupTime.slice(0, 16).replace("T", " ")} UTC</time>` : "暂无成功备份"}
+      ${backupTime && backupOverdue ? " · 已超过 36 小时" : ""}</span></p>
+    ${sampleQuotaTime ? `<p class="actions"><span class="pill warn">样本服务最近一次因总量达到上限拒收
+      <time datetime="${sampleQuotaTime}">${sampleQuotaTime.slice(0, 16).replace("T", " ")} UTC</time></span></p>` : ""}
     <section class="panel" aria-labelledby="relay-cleanup-heading">
       <h2 id="relay-cleanup-heading">旧传片服务器待清理</h2>
       <div class="actions"><span class="pill${overdue ? " warn" : ""}">${pending.length} 条待清理</span>

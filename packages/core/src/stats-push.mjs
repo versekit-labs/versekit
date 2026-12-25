@@ -32,6 +32,10 @@ export async function uploadSample(access, sample) {
     receipt = await publisher.pushSample(sample);
   } catch (err) {
     if (err instanceof SampleUploadError) throw err;
+    if (["samples_daily_quota", "samples_account_quota", "samples_total_quota"].includes(err?.code) &&
+        typeof err.message === "string" && err.message) {
+      throw new SampleUploadError(err.code, err.message);
+    }
     if (err?.code === "samples_destination_invalid") {
       throw new SampleUploadError("samples_destination_invalid", "数据样本只能发送到 Hifabu 账号后台。");
     }

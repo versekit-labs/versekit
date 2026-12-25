@@ -14,11 +14,14 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 发出去之后，直接问「那期发了 3 天，比平时高还是低」「评论区都在问什么」就行，插件用 `feedback` 技能去取数据。
 
+要向 Hifabu 提产品问题或需求，可以说「提个问题」或运行 `/hifabu:user-feedback`。核对完整预览后再发送，凭反馈号查进度、回复补充或到「我的反馈」补传截图。
+
 ## 会运行和发送什么
 
 - `handoff` 运行随包附带的 `hifabu` 小程序。第一次交付时一起确认怎么找素材和交到哪个账号组。小程序保存约定、暂存素材并在本机预览。打开自动更新后，Claude Code 会自动更新插件。未开启时，Claude 会在交付完成后询问并在你同意后执行更新。
 - 用 hifabu.com 登录。插件只发送你选中的成片、封面和发布文案，优先直接交给发布机。关掉 Claude Code 后交付也会继续。电脑重启后，下次使用 Hifabu 会接着交。项目约定、账号组偏好和本机素材路径留在本地。
 - 你问到数据时，`feedback` 才从 hifabu.com 取这个账号的作品数据（指标、标题、评论文字），在插件数据目录缓存，1 小时内不重复取。退出 Hifabu 时删掉缓存。
+- `user-feedback` 把反馈文字、所选截图以及提交时的插件版本和系统发给 hifabu.com，归到登录的 Hifabu 账号。发送由你确认，反馈由 Hifabu 的人查看。粘贴图片没有本地文件路径时，可以先发文字，再到「我的反馈」补图。
 - 电脑上如果没有可用的 Node.js，Claude 会先问你，再从 nodejs.org 下载一次。
 
 ## 本机数据与卸载
@@ -37,17 +40,19 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 - 项目只保存一份 `.hifabu/project.json`，可以提交并随工作树移动。约定可记录素材定位规则、稳定标识，以及各版成片的语言和平台。
 - 插件数据默认在 `~/.claude/plugins/data/` 下本插件的目录，由 Claude Code 提供路径，跨升级保留。目录含设备记录、项目账号组选择、上传队列、暂存素材和可能安装的 Node 运行时。
+- 待发送的反馈草稿留在插件数据目录的 `user-feedback/`。取消会删除草稿，发送完成后本机只留回执。
 - 刷新凭据优先存在 macOS 钥匙串（服务名 `hifabu`）或 Linux Secret Service。系统存储锁着或写入失败时，登录自动改存插件数据目录内权限为 600 的 `device.json`。`cloud status` 显示凭据位置。机器令牌只在小程序内存中。
 - 脚本可用环境变量 `HIFABU_DEVICE_TOKEN` 提供设备刷新凭据，跳过本地凭据读写。此时 `cloud logout` 返回错误并提示从环境移除变量，设备须在「我的 Hifabu」移除才能彻底作废。
 - 卸载前也可以运行 `hifabu --data <插件数据目录> cloud logout`。若已经卸载但未登出，可在钥匙串或 Secret Service 中删除 Hifabu 的此设备条目，并在「我的 Hifabu」移除设备。
 
 ### 源码与校验
 
-此版本对应源码标签 [hifabu--v0.3.28](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.28)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.31](https://github.com/versekit-labs/versekit/tree/hifabu--v0.3.31)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild
 shasum -a 256 ./rebuild/lib/hifabu.mjs ./plugins/hifabu/lib/hifabu.mjs
+shasum -a 256 ./rebuild/lib/user-feedback.mjs ./plugins/hifabu/lib/user-feedback.mjs
 ```
 
-两行 SHA-256 应一致。ESM 文件头还记录了构建所用源码提交和正文 SHA-256。发布包的 SHA-256 随 Hifabu 市场清单提供。版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+每条校验命令打印的两个 SHA-256 应一致。ESM 文件头还记录了构建所用源码提交和正文 SHA-256。发布包的 SHA-256 随 Hifabu 市场清单提供。版本记录见 [CHANGELOG.md](CHANGELOG.md)。

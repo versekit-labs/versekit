@@ -3,7 +3,7 @@
 // 假时钟 + stub 适配器，不起浏览器、不碰平台。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -294,43 +294,123 @@ test("ACC-shipinhao-06 过期：今天页「要处理」出现「视频号要重
   assert.equal(ev.type, "account.expired");
 });
 
-test("ACC-shipinhao-06 发布：auto 模式的视频号平台稿按草稿跑，到草稿箱为止；途中 auth 记过期并留事件", async () => {
-  const k = ++seq;
-  const group = store.addGroup({ name: `发布视频号 ${k}` });
-  const acc = store.addAccount({ platform: "shipinhao", handle: `@r${k}`, groupId: group.id }).id;
-  let mode = "draft";
-  const adapter = validateAdapter(
-    {
-      platform: "shipinhao",
-      capabilities: { publish: "web", collect: "none", draft: true },
-      draftOnly: true,
-      ready: () => null,
-      async publish() {
-        if (mode === "auth") throw new AdapterError("auth", "视频号登录过期了，请重新扫码");
-        return { id: "短标题", url: "https://channels.weixin.qq.com/platform/post/list", visibility: "private", state: "draft_pending", note: "已送到视频号草稿箱，在手机上点发表" };
-      },
+test("ACC-shipinhao-pub-02/04 只有确认后发，掉登录分别记过期和结果待确认", async () => {
+  const { id: acc } = account();
+  let outcome = "published";
+  let calls = 0;
+  const dir = join(core.paths().state, "evidence", acc);
+  mkdirSync(dir, { recursive: true });
+  const screenshot = join(dir, "shipinhao-publish-1.png");
+  writeFileSync(screenshot, "png");
+  const adapter = validateAdapter({
+    platform: "shipinhao",
+    capabilities: { publish: "web", collect: "none", draft: false },
+    ready: () => null,
+    async publish() {
+      calls++;
+      if (outcome === "auth") throw new AdapterError("auth", "视频号登录过期了，请重新扫码");
+      if (outcome === "result_unconfirmed") {
+        const error = new AdapterError(outcome, "请到视频号助手「内容管理 → 视频」核对。\n未知弹框：需要补充发表声明", { evidence: screenshot });
+        error.loginExpired = true;
+        throw error;
+      }
+      return { id: "video-id", url: "https://channels.weixin.qq.com/platform/post/list", visibility: "public", state: "published" };
     },
-    "adapter-shipinhao",
-  );
+  }, "adapter-shipinhao");
   const handlers = buildHandlers([adapter], { log: () => {} });
   const mk = () => {
-    const w = store.createWork({ title: `作品 ${k}-${Math.random()}`, assetPath: "/tmp/a.mp4" });
-    const p = store.createPublish({ workId: w.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
-    store.approvePublishes({ publishId: p.id });
-    return p.id;
+    const work = store.createWork({ title: `视频号作品 ${++seq}`, assetPath: "/tmp/a.mp4" });
+    return store.createPublish({ workId: work.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
   };
-  const p1 = mk();
-  assert.equal(store.getPublish(p1).mode, "auto");
-  await handlers.publish({ id: "run_1", target_id: p1 });
-  assert.equal(store.getPublish(p1).state, "draft_pending", "auto 也走草稿：状态是 draft_pending，不是 published");
-  assert.equal(store.getPublish(p1).mode, "draft");
-  const notice = db().prepare("SELECT payload_json FROM event WHERE type='publish.needs_human' AND publish_id=?").get(p1);
-  assert.match(JSON.parse(notice.payload_json).message, /在手机上点发表/);
+  const run = (p) => handlers.publish({ id: `run_${p.id}`, target_id: p.id });
 
-  mode = "auth";
+  const p1 = mk();
+  await run(p1);
+  assert.equal(calls, 0);
+  assert.equal(store.getPublish(p1.id).state, "pending_confirm");
+  const scheduled = store.approvePublishes({ publishId: p1.id });
+  assert.equal(scheduled.approved[0].runAfter, store.getPublish(p1.id).scheduled_at);
+  await run(p1);
+  assert.equal(calls, 1);
+  assert.equal(store.getPublish(p1.id).state, "published");
+  assert.equal(store.getPublish(p1.id).mode, "auto");
+
   const p2 = mk();
-  await handlers.publish({ id: "run_2", target_id: p2 });
+  const later = Date.now() + H;
+  const now = store.approvePublishes({ publishId: p2.id, when: "now", now: later });
+  assert.equal(now.approved[0].runAfter, null);
+  outcome = "auth";
+  await run(p2);
+  assert.equal(store.getPublish(p2.id).state, "blocked");
   assert.equal(store.getAccount(acc).state, "expired");
-  assert.ok(results(acc).some((r) => r.kind === "expired"), "发布途中的过期也记进登录记录");
-  assert.equal(db().prepare("SELECT COUNT(*) n FROM event WHERE type='account.expired' AND payload_json LIKE ?").get(`%"accountId":"${acc}"%`).n >= 1, true);
+  assert.ok(results(acc).some((r) => r.kind === "expired"));
+
+  store.recordAccountHealth(acc, { state: "ok" });
+  const p3 = mk();
+  store.approvePublishes({ publishId: p3.id, when: "now", now: later });
+  outcome = "result_unconfirmed";
+  await run(p3);
+  assert.equal(store.getAccount(acc).state, "expired");
+  assert.equal(store.getPublish(p3.id).state, "notify_pending");
+  assert.equal(store.getPublish(p3.id).error_code, "result_unconfirmed");
+  const view = store.showWork(p3.workId).cuts[0].publishes[0];
+  assert.match(view.unconfirmedHistory.message, /未知弹框：需要补充发表声明/);
+  const eventId = view.unconfirmedHistory.screenshot.split("/").at(-2);
+  assert.equal(store.publishAttemptEvidenceFile(eventId, "screenshot"), realpathSync(screenshot));
+  await run(p3);
+  assert.equal(calls, 3);
+});
+
+test("ACC-shipinhao-pub-05 升级还原旧稿的公开确认，迁移可重跑且只放行视频号旧稿", async () => {
+  const { id: sph } = account();
+  const { id: dy } = account("douyin");
+  const mk = (accountId, mode, state) => {
+    const work = store.createWork({ title: `迁移演示 ${++seq}`, assetPath: "/tmp/a.mp4" });
+    const publish = store.createPublish({ workId: work.id, accountId, mode, scheduledAt: Date.now() + 3 * H });
+    core.transitionPublish(publish.id, "queued", { reason: "approved_by_operator" });
+    if (state === "draft_running") core.transitionPublish(publish.id, state);
+    const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: publish.id, lane: accountId });
+    return { ...publish, runId };
+  };
+  const old = mk(sph, "draft", "queued");
+  const running = mk(sph, "draft", "draft_running");
+  const other = mk(dy, "draft", "queued");
+  const auto = mk(sph, "auto", "queued");
+  const reason = core.SHIPINHAO_PUBLIC_RECONFIRM;
+  assert.throws(() => core.transitionPublish(other.id, "pending_confirm", { reason }), /非法状态迁移/);
+  assert.throws(() => core.transitionPublish(auto.id, "pending_confirm", { reason }), /非法状态迁移/);
+  assert.throws(() => core.transitionPublish(old.id, "pending_confirm", { reason: "other" }), /非法状态迁移/);
+  core.migrate();
+
+  const plan = store.getPublish(old.id);
+  assert.equal(plan.state, "pending_confirm");
+  assert.equal(plan.mode, "draft");
+  const event = db().prepare("SELECT payload_json FROM event WHERE publish_id=? AND json_extract(payload_json, '$.reason')=?").get(old.id, reason);
+  const message = "以前只存草稿，现在会公开发布，请重新确认";
+  assert.equal(JSON.parse(event.payload_json).message, message);
+  assert.equal(store.restoredReviewReason(db(), old.id, "shipinhao"), message);
+  for (const publish of [old, running]) {
+    assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(publish.runId).state, "canceled");
+  }
+  assert.equal(store.getPublish(running.id).state, "notify_pending");
+  assert.equal(store.getPublish(running.id).error_code, "result_unconfirmed");
+  assert.equal(store.getPublish(other.id).state, "queued");
+  assert.equal(store.getPublish(other.id).mode, "draft");
+
+  store.approvePublishes({ publishId: old.id, when: "now" });
+  core.migrate();
+  assert.equal(store.getPublish(old.id).state, "queued");
+  assert.equal(store.getPublish(old.id).mode, "auto");
+  assert.equal(store.getPublish(old.id).error_code, null);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM event WHERE publish_id=? AND json_extract(payload_json, '$.reason')=?").get(old.id, reason).n, 1);
+
+  const cleared = [];
+  const commands = createCoreHandlers({ adapters: [{ platform: "shipinhao", adapter: { clearPublishClick: (id) => cleared.push(id) } }] });
+  const retry = await commands["publish.retry"]({ publishId: running.id });
+  assert.equal(retry.requiresConfirmation, true);
+  assert.match(retry.message, /先到视频号助手「内容管理 → 视频」核对/);
+  assert.deepEqual(cleared, []);
+  assert.equal(commands["publish.retry"]({ publishId: running.id, again: true }).state, "queued");
+  assert.deepEqual(cleared, [running.id]);
+  assert.equal(store.getPublish(running.id).mode, "auto");
 });

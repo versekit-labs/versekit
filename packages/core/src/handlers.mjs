@@ -402,7 +402,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }
     retryReady.set(publishId, row.updated_at);
     const platform = platformLabel(row.platform);
-    const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${platform}核对`;
+    const destination = row.platform === "shipinhao" ? store.publishReviewDestination(row.platform, platform) : platform;
+    const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${destination}核对`;
     const message = `${check === "failed" ? "没能自动核对。" : ""}${prompt}。确定没发出去的话，点重发`;
     return { publishId, state: row.state, requiresConfirmation: true, check, message,
       next: `确认没发出去后：vk publish retry ${publishId} --again` };
@@ -433,9 +434,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       return loadAdapters({ only: [row.platform] }).then(({ adapters: installed }) =>
         retryPublish({ publishId, again }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
     }
-    // 旧稿曾把 auto 写成 draft。只有人工重试还可发布的抖音稿才恢复 auto。
+    // 旧稿曾把 auto 写成 draft。只有人工重试仍可发布的直发平台旧稿才恢复 auto。
     const patch = {
-      ...(row.platform === "douyin" && row.mode === "draft" && row.state !== "draft_pending" ? { mode: "auto" } : {}),
+      ...(store.isDirectPublishPlatform(row.platform) && row.mode === "draft" && row.state !== "draft_pending" ? { mode: "auto" } : {}),
       ...(unconfirmed ? { error_code: null, error_message: null } : {}),
     };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。

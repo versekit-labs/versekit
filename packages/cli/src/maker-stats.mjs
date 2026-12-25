@@ -1,6 +1,7 @@
+import { atomicWrite, isWindowsFileBusy, readStateFile } from "../../core/src/atomic-file.mjs";
 // 制作机按需取作品数据（docs/design/ACCOUNT-DATA-2026-12-05.md §5.5）：只在被问到时取，不在后台轮询。
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { buildFeedback, feedbackOptions, feedbackTime } from "../../core/src/stats-feedback.mjs";
 
@@ -16,22 +17,13 @@ const messages = {
 
 export const statsCacheDir = (dataDir) => join(dataDir, "stats");
 
-function readCache(filename) {
+async function readCache(filename) {
   try {
-    const data = JSON.parse(readFileSync(filename, "utf8"));
+    const data = JSON.parse(await readStateFile(filename));
     return Array.isArray(data?.posts) && Array.isArray(data.accounts) && Number.isFinite(data.fetchedAt) ? data : null;
-  } catch {
+  } catch (err) {
+    if (isWindowsFileBusy(err)) throw err;
     return null; // 缺了或坏了的缓存重新取就好。
-  }
-}
-
-function writeCache(filename, data) {
-  const temporary = `${filename}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, JSON.stringify(data), { mode: 0o600, flag: "wx" });
-    renameSync(temporary, filename);
-  } finally {
-    rmSync(temporary, { force: true });
   }
 }
 
@@ -58,7 +50,7 @@ async function fetchStats({ dataDir, access, params, now }) {
   // 每组查询参数各记各的缓存和版本号；登录凭据进键里，换账号不会读到别人的缓存。
   const key = createHash("sha256").update(JSON.stringify([access.identity, params])).digest("hex");
   const filename = join(directory, `${key}.json`);
-  const cached = readCache(filename);
+  const cached = await readCache(filename);
   const age = cached ? now - cached.fetchedAt : Infinity;
   if (age >= 0 && age < freshMs) return { ...cached, source: "cache" };
   try {
@@ -66,7 +58,7 @@ async function fetchStats({ dataDir, access, params, now }) {
     // 取数期间退出了登录，就不能把缓存再写回来。
     if (access.current()) {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
-      writeCache(filename, data);
+      await atomicWrite(filename, JSON.stringify(data));
     }
     return { ...data, source: "service" };
   } catch (err) {
