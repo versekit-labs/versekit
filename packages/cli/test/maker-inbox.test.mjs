@@ -330,6 +330,22 @@ test("ACC-direct-08: a fresh roster miss refreshes once, even for a pinned publi
   assert.deepEqual(offline.details(cfg).attempts, []);
 });
 
+test("a directory 401 still clears cached publisher registrations", async () => {
+  const dataDir = temp();
+  const cachePath = publisherCache(dataDir);
+  const at = Date.now();
+  const publisher = { deviceId, name, lastSeenAt: at - 1000, groupSnapshot: snapshot(),
+    inbox: { v: 1, port: 9982, kid: "initial", inboxKey: secret(), addresses: [] } };
+  save(cachePath, { at: at - 1000, available: false, publishers: [publisher] });
+  const inbox = createMakerInbox({ dataDir, pointerPath: join(dataDir, "missing"), saveJson: save, now: () => at });
+  const cfg = { accountId, async listInboxes() { throw Object.assign(new Error("unauthorized"), { status: 401 }); } };
+
+  const result = await inbox.select(cfg, { freshGroups: true });
+  assert.equal(result.hasPublisherDirectory, true);
+  assert.equal(result.cachedSnapshot, undefined);
+  assert.deepEqual(read(cachePath), { at, available: true, publishers: [] });
+});
+
 test("ACC-direct-08: only a registered local interface enables loopback, and loopback must prove its identity", async () => {
   const dataDir = temp();
   const address = "fd7a:115c:a1e0::2";
@@ -532,10 +548,11 @@ test("ACC-direct-10 round 4: both makers replace direct cache with this request'
     { label: "no address, newer registration", delta: 300_000 },
     { label: "unreachable address, older registration", address: true, delta: -300_000 },
     { label: "unreachable address, newer registration", address: true, delta: 300_000 },
-    { label: "directory unavailable", directoryUnavailable: true, delta: 300_000 },
+    { label: "no address, directory 404", directoryStatus: 404, delta: 300_000 },
+    { label: "no address, directory 503", directoryStatus: 503, delta: 300_000 },
   ];
   for (const [label, entry] of [["CLI", source], ["packaged plugin", bundle]]) {
-    for (const { label: scenario, address, directoryUnavailable, delta } of cases) {
+    for (const { label: scenario, address, directoryStatus, delta } of cases) {
       await t.test(`${label}: ${scenario}`, async (t) => {
         const home = temp();
         const stateDir = join(home, ".local", "state", "versekit");
@@ -565,7 +582,7 @@ test("ACC-direct-10 round 4: both makers replace direct cache with this request'
         fixture.response = (url) => {
           if (url.pathname !== "/api/devices/inbox") return;
           directoryReads++;
-          return directoryUnavailable ? { status: 503, body: { error: "unavailable" } }
+          return directoryStatus ? { status: directoryStatus, body: { error: directoryStatus === 404 ? "not_found" : "unavailable" } }
             : { status: 200, body: { publishers: [registration] } };
         };
         const preload = join(home, "network.mjs");
@@ -584,8 +601,7 @@ test("ACC-direct-10 round 4: both makers replace direct cache with this request'
         const cachePath = publisherCache(fixture.dataDir);
         await publisher.start();
         assert.ok(existsSync(pointer));
-        // Seed connection details when testing a previously known but unreachable remote address.
-        if (address) save(cachePath, { at: Date.now(), available: true, publishers: [registration] });
+        if (address || directoryStatus) save(cachePath, { at: Date.now(), available: true, publishers: [registration] });
         const first = await run(entry, "group", "list", "--json");
         assert.deepEqual(first.groups, old.groups);
         assert.equal(directoryReads, 0);
@@ -601,7 +617,7 @@ test("ACC-direct-10 round 4: both makers replace direct cache with this request'
         assert.equal(existsSync(pointer), false);
 
         const result = await run(entry, "group", "list", "--json");
-        const expected = directoryUnavailable ? old : updated;
+        const expected = directoryStatus ? old : updated;
         const saved = read(cachePath);
         assert.equal(directoryReads, 1);
         assert.equal(existsSync(probes), Boolean(address));
@@ -609,7 +625,8 @@ test("ACC-direct-10 round 4: both makers replace direct cache with this request'
         assert.deepEqual(result.groups, expected.groups);
         assert.equal(result.reportedAt, expected.reportedAt);
         assert.deepEqual(saved.groupSnapshot, expected);
-        if (directoryUnavailable) {
+        if (directoryStatus) {
+          assert.equal(cachedDirect.publishers[0].deviceId, deviceId);
           assert.match(result.nextStep, /可能不是最新/);
           assert.ok(result.nextStep.includes(new Date(old.reportedAt).toISOString()));
           assert.deepEqual(saved, cachedDirect);
