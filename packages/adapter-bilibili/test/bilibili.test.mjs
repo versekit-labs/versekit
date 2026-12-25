@@ -114,7 +114,8 @@ function seed({ state = "queued", credential = true, scheduledAt = null, title =
   if (credential) {
     writeFileSync(credPath, JSON.stringify({
       cookie_info: { cookies: [{ name: "SESSDATA", value: "PRIVATE_COOKIE" }, { name: "bili_jct", value: "y" }] },
-      token_info: { access_token: "PRIVATE_TOKEN", refresh_token: "PRIVATE_REFRESH" },
+      sso: [],
+      token_info: { access_token: "PRIVATE_TOKEN", refresh_token: "PRIVATE_REFRESH", expires_in: 0, mid: 0 },
     }));
   }
   const asset = `${process.env.HIFABU_HOME}/cut-${n}.mp4`;
@@ -534,7 +535,7 @@ test("ACC-bili-auth-05 周期检查使仍有凭证的过期账号恢复，随后
   assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(collectId).state, "done");
 });
 
-test("ACC-bili-auth-01/06 凭证文件或字段缺失才过期，凭证解析错误保留状态", { skip: posixOnly }, async () => {
+test("ACC-bili-auth-01/06 凭证文件或字段缺失才过期，凭证解析错误保留状态", async () => {
   for (const [contents, code, issue] of [
     [null, "auth", "missing_file"], ["{}", "auth", "missing_fields"], ["PRIVATE_TOKEN", "flaky_ui", undefined],
   ]) {
@@ -548,6 +549,43 @@ test("ACC-bili-auth-01/06 凭证文件或字段缺失才过期，凭证解析错
     assert.equal(event?.platform_error, undefined);
     assert.equal(event?.http_status, undefined);
   }
+  assert.deepEqual(calls(), []);
+});
+
+test("ACC-bili-auth-01/06 缺少 biliup 0.2.4 续期必填字段时在本机判定过期", async () => {
+  for (const field of ["expires_in", "mid", "access_token", "refresh_token", "token_info", "sso", "cookie_info"]) {
+    const { accountId, credPath } = seed();
+    const credential = JSON.parse(readFileSync(credPath, "utf8"));
+    const owner = Object.hasOwn(credential, field) ? credential : credential.token_info;
+    delete owner[field];
+    writeFileSync(credPath, JSON.stringify(credential));
+
+    await assert.rejects(checkAccount([validated], accountId), { code: "auth" }, field);
+    assert.equal(accountState(accountId), "expired", field);
+    const event = expiredEvents().find((payload) => payload.accountId === accountId);
+    assert.equal(event?.source, "check", field);
+    assert.equal(event?.credential_issue, "missing_fields", field);
+    assert.equal(event?.platform_error, undefined, field);
+    assert.equal(event?.http_status, undefined, field);
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_|cookies-\d/, field);
+  }
+  assert.deepEqual(calls(), []);
+});
+
+test("ACC-bili-auth-01 续期缺 expires_in 时投稿停止，单独采集仍可使用网页 Cookie", { skip: posixOnly }, async (t) => {
+  const { accountId, publishId, credPath } = seed();
+  const credential = JSON.parse(readFileSync(credPath, "utf8"));
+  delete credential.token_info.expires_in;
+  writeFileSync(credPath, JSON.stringify(credential));
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({ code: 0, data: { arc_audits: [] } }));
+  assert.equal((await adapter.list({ accountId })).complete, true);
+  assert.equal(fetchMock.mock.callCount(), 1);
+
+  queuePublish({ id: publishId, accountId });
+  const runner = createRunner({ handlers: buildHandlers([validated]) });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "blocked");
+  assert.equal(accountState(accountId), "expired");
   assert.deepEqual(calls(), []);
 });
 

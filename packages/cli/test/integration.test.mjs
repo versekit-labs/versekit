@@ -68,12 +68,20 @@ async function drain(runner, until, tries = 40) {
   return false;
 }
 
+function writeFakeBiliupCredential(file, cookies) {
+  writeFileSync(file, JSON.stringify({
+    cookie_info: { cookies },
+    sso: [],
+    token_info: { access_token: "fake-access", refresh_token: "fake-refresh", expires_in: 0, mid: 0 },
+  }));
+}
+
 test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + 采集任务", { skip: posixOnly }, async () => {
   core.migrate();
   const { log } = fakeBiliup();
 
   const cred = join(HOME, "cookies.json");
-  writeFileSync(cred, JSON.stringify({ token_info: { access_token: "fake-access", refresh_token: "fake-refresh" }, cookie_info: { cookies: [{ name: "SESSDATA", value: "s" }, { name: "bili_jct", value: "j" }] } }));
+  writeFakeBiliupCredential(cred, [{ name: "SESSDATA", value: "s" }, { name: "bili_jct", value: "j" }]);
   const asset = join(HOME, "ep1.mp4");
   writeFileSync(asset, "fake video");
 
@@ -115,7 +123,7 @@ test("登录失效时：publish 进 blocked，账号置 expired，事件只发�
   fakeBiliup({ style: "auth" });
 
   const cred = join(HOME, "bad-cookies.json");
-  writeFileSync(cred, JSON.stringify({ token_info: { access_token: "fake-access", refresh_token: "fake-refresh" }, cookie_info: { cookies: [{ name: "SESSDATA", value: "s" }] } }));
+  writeFakeBiliupCredential(cred, [{ name: "SESSDATA", value: "s" }]);
   const asset = join(HOME, "ep2.mp4");
   writeFileSync(asset, "fake video");
 

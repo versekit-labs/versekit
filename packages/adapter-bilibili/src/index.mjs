@@ -117,6 +117,16 @@ function load(publishId, copy = resolvePublishCopy(publishId)) {
     meta: JSON.parse(copy.metaJson), overrides: copy.overridesJson ? JSON.parse(copy.overridesJson) : {} };
 }
 
+const hasCredentialValue = (value) => typeof value === "string" && value.trim() !== "";
+
+function hasRenewFields({ sso, token_info: token }) {
+  // biliup 0.2.4 deserializes LoginInfo and TokenInfo before making a renewal request.
+  return Array.isArray(sso) && sso.every((entry) => typeof entry === "string") &&
+    hasCredentialValue(token?.access_token) && hasCredentialValue(token?.refresh_token) &&
+    Number.isInteger(token.expires_in) && token.expires_in >= 0 && token.expires_in <= 0xffff_ffff &&
+    Number.isInteger(token.mid) && token.mid >= 0;
+}
+
 function cookiesOf(credentialRef, { renew = false } = {}) {
   let contents;
   try {
@@ -134,12 +144,10 @@ function cookiesOf(credentialRef, { renew = false } = {}) {
   } catch {
     throw new AdapterError("flaky_ui", "无法解析 B 站凭证文件，请检查发布机存储");
   }
-  const list = parsed?.cookie_info?.cookies ?? parsed?.cookies;
+  const list = parsed?.cookie_info?.cookies ?? (renew ? undefined : parsed?.cookies);
   const cookies = Array.isArray(list) ? list.filter((c) => typeof c?.name === "string" && typeof c.value === "string") : [];
   const pair = (name) => cookies.find((c) => c.name === name)?.value;
-  const present = (value) => typeof value === "string" && value.trim() !== "";
-  if (!present(pair("SESSDATA")) || (renew &&
-    ![parsed?.token_info?.access_token, parsed?.token_info?.refresh_token].every(present))) {
+  if (!hasCredentialValue(pair("SESSDATA")) || (renew && !hasRenewFields(parsed))) {
     throw loginError({ credentialIssue: "missing_fields" }, "B 站凭证缺少必要字段，请重新扫码");
   }
   return { header: cookies.map((c) => `${c.name}=${c.value}`).join("; "), mid: pair("DedeUserID") };
