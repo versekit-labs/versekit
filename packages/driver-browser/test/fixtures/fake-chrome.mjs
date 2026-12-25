@@ -17,6 +17,12 @@ if (existingPid) {
   if (active) process.exit(0);
 }
 const pages = JSON.parse(process.env.FAKE_CHROME_PAGES ?? '["about:blank"]');
+const tabs = new Map(pages.map((url, i) => [String(i), url]));
+const exitOnLastTab = process.env.FAKE_CHROME_EXIT_ON_LAST_TAB === "1";
+let failNewTab = process.env.FAKE_CHROME_FAIL_FIRST_NEW_TAB === "1";
+let nextTab = 1;
+let exiting = false;
+const target = (id, url) => ({ id, type: "page", url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${id}` });
 const pageError = process.env.FAKE_CHROME_PAGE_ERROR;
 const cdpLog = process.env.FAKE_CHROME_CDP_LOG;
 const argsLog = process.env.FAKE_CHROME_ARGS_LOG;
@@ -24,9 +30,25 @@ if (argsLog) appendFileSync(argsLog, `${JSON.stringify(process.argv.slice(2))}\n
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url.startsWith("/json/version")) return res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/x` }));
-  if (req.url.startsWith("/json/new")) return res.end(JSON.stringify({ id: "t1", type: "page", url: "about:blank", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/t1` }));
-  if (req.url.startsWith("/json/list")) return res.end(JSON.stringify(pages.map((url, i) => ({ id: String(i), type: "page", url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${i}` }))));
-  if (cdpLog && req.url.startsWith("/json/close/")) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url })}\n`);
+  if (req.url.startsWith("/json/new")) {
+    if (exiting || failNewTab) {
+      failNewTab = false;
+      res.statusCode = 500;
+      return res.end("{}");
+    }
+    const id = `t${nextTab++}`;
+    tabs.set(id, "about:blank");
+    return res.end(JSON.stringify(target(id, tabs.get(id))));
+  }
+  if (req.url.startsWith("/json/list")) return res.end(JSON.stringify([...tabs].map(([id, url]) => target(id, url))));
+  if (req.url.startsWith("/json/close/")) {
+    if (cdpLog) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url })}\n`);
+    const removed = tabs.delete(decodeURIComponent(req.url.slice("/json/close/".length)));
+    if (removed && exitOnLastTab && !tabs.size) {
+      exiting = true;
+      return res.end("{}", () => process.exit(0));
+    }
+  }
   res.end("{}");
 });
 server.on("upgrade", (req, socket) => {
@@ -52,7 +74,10 @@ server.on("upgrade", (req, socket) => {
     // .invalid 像断网/DNS 失败；domReady 模拟 DOM 就绪、资源还在加载。
     const failNav = msg.method === "Page.navigate" && String(msg.params?.url).includes(".invalid");
     let result = {};
-    if (browser && msg.method === "Target.createTarget") result = { targetId: "background-tab" };
+    if (browser && msg.method === "Target.createTarget") {
+      tabs.set("background-tab", msg.params.url);
+      result = { targetId: "background-tab" };
+    }
     if (msg.method === "Page.navigate") {
       const query = new URL(msg.params.url).searchParams;
       const errorText = process.env.FAKE_CHROME_NAV_ERROR

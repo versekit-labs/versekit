@@ -168,6 +168,13 @@ test("ACC-win-11：真 Chrome 的后台和可见窗口向本地页面报告相�
     const origin = `http://127.0.0.1:${server.address().port}`;
     const readIdentity = async (headless, path) => {
       const tab = await openAccount({ accountId, headless, network: "direct", url: origin + path });
+      if (process.platform === "win32" && !headless) {
+        const res = await fetch(`http://127.0.0.1:${tab.port}/json/list`);
+        assert.equal(res.status, 200);
+        const targets = await res.json();
+        assert.ok(targets.every(({ type, url }) => type !== "page" || !/^(about:blank|chrome:\/\/newtab\/?)?$/.test(url)),
+          "可见窗口打开后不应留有启动空白页");
+      }
       const identity = await tab.eval("({ ua: navigator.userAgent, hints: navigator.userAgentData.toJSON() })");
       const headers = requests.get(path);
       assert.equal(headers["user-agent"], identity.ua);
