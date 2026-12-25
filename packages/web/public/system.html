@@ -969,26 +969,33 @@
   // ── 网络位置：平台看到的你在哪（ACC-v3-egress-01/06）────────────────────────
   const egressPaused = () => ui.egress?.paused ?? [];
   const pfLabel = (a) => labelOf(a.platform);
-  const placeOf = (side) => side ? `${side.countryName ?? side.country}${side.city ? " " + side.city : ""}` : "";
+  const placeOf = (side) => side?.country ? `${side.countryName ?? side.country}${side.city ? " " + side.city : ""}` : "";
 
   /** 位置变了：「是我换了网络，继续发」要再确认一次；「再查一次」同时记下等复查，回到原地自动恢复。 */
   function egressNotice() {
     const paused = egressPaused();
     if (!paused.length) return "";
-    const pairs = [...new Set(paused.map((a) => `现在在 ${placeOf(a.now)}，平时在 ${placeOf(a.baseline)}`))];
+    const missing = paused.find((a) => a.locationUnknown);
+    const pairs = [...new Set(paused.map((a) => {
+      const last = placeOf(a.lastKnown);
+      const current = a.locationUnknown
+        ? `现在查不到${last ? `，上次测到 ${last}` : ""}`
+        : `现在在 ${placeOf(a.now)}`;
+      return `${current}，平时在 ${placeOf(a.baseline)}`;
+    }))];
     const names = [...new Set(paused.map(pfLabel))].join("、");
     const from = placeOf(paused[0].baseline), to = placeOf(paused[0].now);
     const busy = ui.ipBusy ? " disabled" : "";
-    if (ui.ipStep === "stay") {
+    if (ui.ipStep === "stay" && !missing) {
       return notice("wait", `<b>以后把${esc(to)}当作这 ${paused.length} 个账号平时的位置，并恢复发布。</b><p class="sub">如果${esc(machineName())}其实开着代理，平台会看到这些账号突然换了国家，有被处罚的风险。确定是你自己换了地方再点。</p>`,
         B('data-ipx="back"', "取消", "link") + B('data-ipx="stay-ok"', "就用新位置，恢复发布", "btn", busy));
     }
     const waiting = paused.every((a) => a.waiting) ? `发布机 1 分钟内会自己再查一次，位置回到${esc(from)}就自动恢复。` : "多半是开了代理，关掉后点「再查一次」。";
-    return notice("wait", `<b>这台电脑的网络位置变了：${esc(pairs.join("；"))}</b><p class="sub">为了账号安全，${paused.length} 个账号（${esc(names)}）先暂停发布，已确认的不会丢。${waiting}</p>`,
-      B('data-ipx="stay"', "是我换了网络，继续发") + B('data-ipx="recheck"', "再查一次", "btn pri", busy));
+    return notice("wait", `<b>这台电脑的网络位置变了：${esc(pairs.join("；"))}</b><p class="sub">为了账号安全，${paused.length} 个账号（${esc(names)}）先暂停发布，已确认的不会丢。${missing ? esc(missing.note) : ""}${waiting}</p>`,
+      B('data-ipx="stay"', "是我换了网络，继续发", "btn", missing ? " disabled" : "") + B('data-ipx="recheck"', "再查一次", "btn pri", busy));
   }
 
-  /** 查城市用的数据从来没下载成功：位置查不到，也不会因为位置暂停。 */
+  /** 查城市用的数据从来没下载成功。 */
   const cityDataMissing = () => Boolean(ui.egress?.geoDb && !ui.egress.geoDb.hasCity && (ui.egress.geoDb.error || ui.egress.geoDb.downloading));
 
   function cityDataNotice() {
@@ -998,7 +1005,8 @@
       const d = g.downloading;
       return notice("", `<b role="status">正在下载查城市用的数据…${d.total ? ` ${Math.floor((d.received / d.total) * 100)}%` : ""}</b>`);
     }
-    return notice("wait", `<b>还查不到发布机在哪个城市</b><p class="sub">需要的数据没下载下来：${esc(g.reason ?? "下载失败")}。这期间不会因为位置变了暂停发布。</p>`,
+    const effect = egressPaused().length ? "" : "这期间不会因为位置变了暂停发布。";
+    return notice("wait", `<b>还查不到发布机在哪个城市</b><p class="sub">需要的数据没下载下来：${esc(g.reason ?? "下载失败")}。${effect}</p>`,
       B('data-ipx="geodb"', "重新下载", "btn pri", ui.ipBusy ? " disabled" : ""));
   }
 
@@ -1033,8 +1041,9 @@
         ui.ipStep = null;
         draw();
         window.VKShell?.refreshHealth();
-        if (result.pausedCount) toast("还没回到平时的位置，继续暂停");
-        else if (!places.length || affected.some((a) => a.status === "unknown")) toast("没查到出口位置，发布不再因位置暂停");
+        const missing = result.paused.find((a) => a.locationUnknown);
+        if (result.pausedCount) toast(missing?.note || "还没回到平时的位置，继续暂停");
+        else if (!places.length || affected.some((a) => a.status === "unknown")) toast("这次没查到出口位置");
         else toast(`位置回到${places.join("、")}了，已恢复发布`);
         return;
       }

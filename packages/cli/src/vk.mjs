@@ -2249,7 +2249,12 @@ async function cmdEgress() {
   if (human) {
     for (const l of data.lines) console.log(`${l.label}：${l.error ? l.error : `${l.place}  ${l.ip}${l.datacenter ? "  机房线路，可能是代理" : ""}`}`);
     if (!data.lines.length) console.log("还没有探测过出口位置");
-    for (const a of data.paused) console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，现在 ${a.now?.countryName}）${a.waiting ? "，等发布机复查" : ""}`);
+    for (const a of data.paused) {
+      const place = a.locationUnknown
+        ? `现在查不到${a.lastKnown?.countryName ? `，上次测到 ${a.lastKnown.countryName}` : ""}`
+        : `现在 ${a.now?.countryName}`;
+      console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）${a.waiting ? "，等发布机复查" : ""}`);
+    }
     for (const n of data.notes) console.log(n);
     console.log(data.source);
   } else out(data);

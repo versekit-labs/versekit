@@ -18,13 +18,13 @@ import { json, mockBrowser } from "../../driver-browser/test/fixtures/sample-bro
 import { cardCallbackValue } from "../src/commands.mjs";
 import { DAILY_MS } from "../src/collect-plan.mjs";
 import { createDispatcher } from "../src/daemon.mjs";
-import { lineOf } from "../src/egress.mjs";
+import { lineOf, recordProbe } from "../src/egress.mjs";
 import { AdapterError } from "../src/errors.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
 import { close, migrate, open, paths } from "../src/index.mjs";
 import { executeAction } from "../src/notify.mjs";
 import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../src/samples.mjs";
-import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgress, setEgressBaselines } from "../src/store.mjs";
+import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgressBaselines } from "../src/store.mjs";
 
 const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
 
@@ -168,9 +168,9 @@ test("ACC-bi-12: preflight rejects pauses, egress changes, depleted budgets and 
   time += 1_001;
 
   setEgressBaselines({ [account]: { country: "GB" } });
-  setEgress({ lines: [{ key: lineOf(platform), countryCode: "US" }] });
+  recordProbe({ at: time, lines: [{ key: lineOf(platform), countryCode: "US" }] });
   await assert.rejects(capture(handlers), { code: "samples_egress_changed" });
-  setEgress(null);
+  recordProbe({ at: ++time, lines: [{ key: lineOf(platform), countryCode: "GB" }] });
   await assert.rejects(capture(handlersFor()), { code: "samples_unsupported" });
   await assert.rejects(capture(handlersFor(sample, { offline: true })), { code: "offline_mode" });
   assert.deepEqual(list(handlersFor(sample, { offline: true })).platforms, []);
