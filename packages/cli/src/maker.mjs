@@ -320,24 +320,35 @@ const groupNextSteps = {
   service_outdated: "Hifabu 服务端还没更新完，这不是你这边的问题，过一会儿再试。",
 };
 
-async function makerGroupList(connection, direct) {
+async function makerGroupList(inbox, cfg, connection) {
+  const { route, registeredSnapshot, cachedSnapshot, cachedRelaySnapshot } = await inbox.select(cfg, { freshGroups: true });
   const empty = (reason) => ({ groups: [], reportedAt: null, reason, nextStep: groupNextSteps[reason] });
+  const groupListView = (view) => view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
+  const snapshot = route?.snapshot ?? registeredSnapshot;
+  if (snapshot) return groupListView(snapshot);
+  const cachedView = (saved) => {
+    const view = projectGroupSnapshot(saved);
+    const time = new Date(view.reportedAt).toISOString();
+    return { ...view, nextStep: `暂时读不到发布机的当前账号组。以下是 ${time} 保存的列表，可能不是最新。` };
+  };
+  if (cachedSnapshot) return cachedView(cachedSnapshot);
+  const unavailable = (view) => cachedRelaySnapshot ? cachedView(cachedRelaySnapshot) : view;
+  if (!connection) return unavailable({ ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" });
   try {
-    if (!connection && !direct?.snapshot) return { ...empty("publisher_unavailable"), nextStep: publisherUnreachable + "。" };
-    if (direct?.snapshot) {
-      const view = projectGroupSnapshot(direct.snapshot);
-      return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
-    }
+    // Older publishers that have no inbox snapshot may still report through the relay.
     const info = await ping({ ...connection, details: true });
-    if (!info.relay?.features?.includes("group-snapshot")) return empty("service_outdated");
-    const snapshot = await getGroupSnapshot(connection, { requireRoute: true });
-    if (!snapshot) return empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher");
-    const view = projectGroupSnapshot(snapshot);
-    return view.groups.length ? view : { ...view, reason: "no_groups", nextStep: groupNextSteps.no_groups };
+    if (!info.relay?.features?.includes("group-snapshot")) return unavailable(empty("service_outdated"));
+    const relaySnapshot = await getGroupSnapshot(connection, { requireRoute: true });
+    if (relaySnapshot) {
+      const view = projectGroupSnapshot(relaySnapshot);
+      const saved = inbox.rememberGroupSnapshot(cfg, view, "relay");
+      return saved.reportedAt > view.reportedAt ? cachedView(saved) : groupListView(saved);
+    }
+    return unavailable(empty(info.lastPullAt != null || Array.isArray(info.accepts) ? "publisher_outdated" : "no_publisher"));
   } catch (err) {
-    if (err.status === 404) return empty("service_outdated");
+    if (err.status === 404) return unavailable(empty("service_outdated"));
     if (err.retryable || relayQueueBlockMessage(err.code) || err.code === "unauthorized") {
-      return { ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" };
+      return unavailable({ ...empty(err.code), nextStep: "暂时读不到发布机的账号组。" });
     }
     throw err;
   }
@@ -456,11 +467,11 @@ function makerDirectDelivery({ inbox, state, offline }) {
     relayAvailable,
     owns: makerOwnsDelivery,
     async choose(cfg, group) {
-      const { route, name: publisherName, hasPublisherDirectory } = await inbox.select(cfg, { group });
+      const { route, name: publisherName, hasPublisherDirectory, directSnapshot } = await inbox.select(cfg, { group });
       submissionConnection = route?.connection;
       usingRelay = !route && relayAvailable(cfg);
       return {
-        direct: Boolean(route), publisherName, hasPublisherDirectory,
+        direct: Boolean(route), publisherName, hasPublisherDirectory, directSnapshot,
         connection: route?.connection ?? (usingRelay ? cfg : null),
         pendingMessage: DIRECT_QUEUE_MESSAGE,
       };
@@ -1131,8 +1142,7 @@ try {
         scan: scanProject,
         async "group.list"() {
           const cfg = makerConnection();
-          const { route } = await inbox.select(cfg);
-          return makerGroupList(directDelivery.relayAvailable(cfg) ? cfg : null, route);
+          return makerGroupList(inbox, cfg, directDelivery.relayAvailable(cfg) ? cfg : null);
         },
         status({ details }) {
           const cfg = connection();
