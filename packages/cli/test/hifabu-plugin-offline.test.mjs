@@ -798,10 +798,15 @@ esac
   assert.deepEqual(bareStatus.tools, []);
 
   const snapshot = transport.groupSnapshot;
+  const recentReportedAt = snapshot.reportedAt;
   snapshot.reportedAt = Date.now() - 25 * 60 * 60 * 1000;
   const fromPlugin = async (...args) => JSON.parse((await exec(join(installedRoot, "bin/hifabu"), [...transport.args, ...args],
     { env: main.env })).stdout);
-  assert.equal((await fromPlugin("group", "list")).reportedAt, snapshot.reportedAt);
+  const cachedGroups = await fromPlugin("group", "list");
+  assert.deepEqual(cachedGroups.groups, snapshot.groups);
+  assert.equal(cachedGroups.reportedAt, recentReportedAt);
+  assert.ok(cachedGroups.nextStep.includes(new Date(recentReportedAt).toISOString()));
+  assert.match(cachedGroups.nextStep, /暂时读不到发布机的当前账号组.*可能不是最新/);
   const source17 = "17_离线演示.mp4";
   writeFileSync(join(project, source17), "offline episode 17");
   const offline = { work: { episode: "17", title: "离线演示" }, cuts: [{ video: source17 }] };

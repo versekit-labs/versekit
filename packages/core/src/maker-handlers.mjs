@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { selectCovers } from "./cover-selection.mjs";
@@ -62,6 +62,15 @@ export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") 
 export async function getDeliveryTargetGroup(cfg, group) {
   const snapshot = await getGroupSnapshot(cfg).catch((err) => { if (!err.retryable) throw err; return null; });
   return deliveryTargetGroup(snapshot, group);
+}
+
+async function previewDeliveryTarget(snapshot, groupName, manifest, explicit) {
+  const group = deliveryTargetGroup(snapshot, groupName);
+  if (explicit && group) {
+    const available = [...new Set(group.accounts.map(({ platform }) => platform))];
+    for (const cut of manifest.cuts) assertCutPlatforms(cut.title?.trim() ?? manifest.work.title, cut.platforms, group.name, available);
+  }
+  return group;
 }
 
 const noPublishedPreview = {
@@ -437,7 +446,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         (uploadQueue.background && (err.retryable || relayQueueBlockMessage(err.code) ||
           err.code === "group_not_found" || err.code === "unauthorized")));
       const routing = directDelivery ? await directDelivery.choose(cfg, groupName) : { connection: cfg };
-      const { direct, connection, publisherName, pendingMessage } = routing;
+      const { direct, connection, publisherName, pendingMessage, directSnapshot } = routing;
       const probe = { ...connection, direct, signal: !direct && !dryRun && uploadQueue?.background ? AbortSignal.timeout(700) : undefined };
       const defer = (err) => {
         if (!canDefer(err)) throw err;
@@ -462,7 +471,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       let publisherOutdated = false;
       if (deliveryV1 && details && !waitingForPublisher) {
         publisherOutdated = checkDeliveryFeatures(raw, details);
-        target = await (explicit ? checkCutTargets(probe, raw)
+        target = await (directSnapshot ? previewDeliveryTarget(directSnapshot, groupName, raw, explicit)
+          : explicit ? checkCutTargets(probe, raw)
           : uploadQueue?.background ? getGroupSnapshot(probe).then((snapshot) => deliveryTargetGroup(snapshot, groupName))
           : getDeliveryTargetGroup(probe, groupName)).catch((err) => {
             if (err.code === "group_not_found" && !uploadQueue?.background) fail(err.message);
@@ -486,7 +496,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       }
       // 旧清单和后台交付也尽量用快照判去向，预检本身不阻断已有的交付路径。
       const copyTarget = target ?? (details && !deliveryV1
-        ? await getDeliveryTargetGroup(probe, groupName).catch(() => null)
+        ? await (directSnapshot ? previewDeliveryTarget(directSnapshot, groupName, raw, false)
+          : getDeliveryTargetGroup(probe, groupName)).catch(() => null)
         : null);
       const targetPlatforms = target ? [...new Set(target.accounts.map(({ platform }) => platform))] : undefined;
       const copyPlatforms = copyTarget ? [...new Set(copyTarget.accounts.map(({ platform }) => platform))] : undefined;

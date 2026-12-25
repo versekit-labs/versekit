@@ -317,7 +317,9 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
     let relayEnabled = true;
     let hasPublisher = true;
     let rosterReads = 0;
+    let groupReads = 0;
     fixture.response = (url) => {
+      if (url.pathname === "/v1/group-snapshot") groupReads++;
       if (url.pathname === "/api/devices/inbox") {
         rosterReads++;
         return { status: 200, body: { publishers: hasPublisher ? [{ deviceId: "publisher", name, lastSeenAt: Date.now(),
@@ -343,14 +345,14 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
     const env = { ...process.env, HIFABU_HOME: directory, CLAUDE_CONFIG_DIR: directory,
       HIFABU_PLUGIN_MARKETPLACE_URL: fixture.origin, NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload)].filter(Boolean).join(" ") };
     delete env.HIFABU_DEVICE_TOKEN;
-    const push = async (number) => {
+    const push = async (number, ...args) => {
       const bytes = `video-${number}`;
       const videoName = `${number}.mp4`;
       const path = join(directory, `${number}.json`);
       writeFileSync(join(directory, videoName), bytes);
       writeFileSync(path, JSON.stringify({ schema: "hifabu.delivery/1", work: { key: `fallback/${number}`, title: `第 ${number} 期` },
         target: { group }, cuts: [{ title: "成片", video: { name: videoName, size: Buffer.byteLength(bytes), sha256: hash(bytes) } }] }));
-      const { stdout } = await exec(process.execPath, [entry, "--data", fixture.dataDir, "work", "push", path], { env, timeout: 15_000 });
+      const { stdout } = await exec(process.execPath, [entry, "--data", fixture.dataDir, "work", "push", path, ...args], { env, timeout: 15_000 });
       return JSON.parse(stdout);
     };
 
@@ -365,6 +367,14 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
     assert.equal(unnamed.message, `发布机现在直接连不上，这一期改走 Hifabu 传片，正在后台上传。投递 ${unnamed.id}。`);
     await eventually(() => fixture.deliveries.has(unnamed.id) && !existsSync(fixture.lock));
 
+    const beforePreview = groupReads;
+    await push(4, "--dry-run");
+    assert.equal(groupReads, beforePreview + 1, "relay preview still reads its group snapshot");
+    fixture.groupSnapshot = null;
+    const withoutSnapshot = await push(5, "--dry-run");
+    assert.equal(groupReads, beforePreview + 2);
+    assert.ok(withoutSnapshot.warnings.some(({ code }) => code === "group_snapshot_unavailable"));
+
     relayEnabled = false;
     writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled, relayUrl: null }), { mode: 0o600 });
     const queued = await push(3);
@@ -374,6 +384,101 @@ test("ACC-direct-08: maker source and plugin distinguish relay fallback from loc
       return existsSync(path) && JSON.parse(readFileSync(path, "utf8")).job?.directQueue;
     });
     assert.equal(fixture.deliveries.size, 2);
+  }
+});
+
+test("ACC-direct-10(c–d): both makers take the current registration and preserve cache when the directory is unavailable", async (t) => {
+  const directory = temp(t);
+  const fixture = await localFixture(directory, {});
+  t.after(() => fixture.close());
+  const credential = JSON.parse(readFileSync(fixture.credentialPath, "utf8"));
+  const cachePath = join(fixture.dataDir, `inbox-${credential.accountId}-publishers.json`);
+  const device = { id: "publisher", name: "剪辑室发布机" };
+  const old = { device, reportedAt: Date.now() - 25 * 60 * 60_000, groups: [{ name: "旧组", accounts: [] }] };
+  const current = { device, reportedAt: Date.now(), groups: [{ name: "改名组", accounts: [] }] };
+  fixture.groupSnapshot = { ...old, groups: [{ name: "中转旧组", accounts: [] }] };
+  const row = { deviceId: device.id, name: device.name, lastSeenAt: current.reportedAt,
+    inbox: { v: 1, port: 9982, kid: "fixture", inboxKey: Buffer.alloc(32).toString("base64url"), addresses: ["100.64.0.2"] } };
+  let reachable;
+  let reads;
+  let relayReads;
+  let registeredSnapshot;
+  fixture.response = (url) => {
+    if (url.pathname.startsWith("/v1/")) relayReads++;
+    if (url.pathname !== "/api/devices/inbox") return;
+    reads++;
+    return reachable ? { status: 200, body: { publishers: [{ ...row, groupSnapshot: registeredSnapshot }] } } : "disconnect";
+  };
+  const preload = join(directory, "loopback-only.mjs");
+  writeFileSync(preload, `
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+      if (new URL(input).origin !== ${JSON.stringify(fixture.origin)}) throw new Error("fixture publisher is unreachable");
+      return realFetch(input, options);
+    };
+  `);
+  const env = { ...process.env, HIFABU_HOME: directory,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + pathToFileURL(preload)].filter(Boolean).join(" ") };
+  delete env.HIFABU_DEVICE_TOKEN;
+  for (const entry of [join(root, "packages/cli/src/maker.mjs"), join(artifact, "lib/hifabu.mjs")]) {
+    const run = async (...args) => (await exec(process.execPath, [entry, "--data", fixture.dataDir, "group", "list", ...args],
+      { env, timeout: 15_000 })).stdout;
+    writeFileSync(cachePath, JSON.stringify({ at: Date.now(), available: true, publishers: [{ ...row, groupSnapshot: old }] }), { mode: 0o600 });
+    reachable = true;
+    registeredSnapshot = current;
+    reads = 0;
+    relayReads = 0;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
+    assert.equal(reads, 1);
+    const saved = readFileSync(cachePath, "utf8");
+    assert.deepEqual(JSON.parse(saved).publishers[0].groupSnapshot, current);
+
+    const time = new Date(current.reportedAt).toISOString();
+    for (const ahead of [false, true]) {
+      for (const relaySupported of [false, true]) {
+        reachable = false;
+        fixture.groupSnapshotsSupported = relaySupported;
+        fixture.groupSnapshot = { ...old, reportedAt: current.reportedAt + (ahead ? 300_000 : -300_000) };
+        reads = 0;
+        const cached = JSON.parse(await run("--json"));
+        assert.equal(reads, 1);
+        assert.deepEqual(cached.groups, current.groups);
+        assert.equal(cached.reportedAt, current.reportedAt);
+        assert.ok(cached.nextStep.includes(time));
+        assert.match(cached.nextStep, /可能不是最新/);
+        assert.ok((await run()).includes(cached.nextStep));
+        assert.equal(reads, 2);
+        assert.deepEqual(JSON.parse(await run("--offline", "--json")), cached);
+        assert.equal(reads, 2);
+        assert.equal(relayReads, 0);
+        assert.equal(readFileSync(cachePath, "utf8"), saved);
+      }
+    }
+
+    reachable = true;
+    registeredSnapshot = old;
+    reads = 0;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...old, ok: true });
+    assert.equal(reads, 1);
+    const directoryCache = JSON.parse(readFileSync(cachePath, "utf8"));
+    assert.deepEqual(directoryCache.groupSnapshot, old);
+    assert.deepEqual(directoryCache.publishers[0].groupSnapshot, old);
+    assert.equal(directoryCache.groupSnapshotSource, "registered");
+    assert.equal(relayReads, 0);
+
+    reachable = false;
+    rmSync(cachePath);
+    fixture.groupSnapshotsSupported = true;
+    fixture.groupSnapshot = old;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...old, ok: true });
+    fixture.groupSnapshot = current;
+    assert.deepEqual(JSON.parse(await run("--json")), { ...current, ok: true });
+    fixture.groupSnapshot = old;
+    const cached = JSON.parse(await run("--json"));
+    assert.deepEqual(cached.groups, current.groups);
+    assert.equal(cached.reportedAt, current.reportedAt);
+    assert.ok(cached.nextStep.includes(time));
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")).groupSnapshot, current);
   }
 });
 
