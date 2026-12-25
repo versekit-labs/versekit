@@ -510,14 +510,20 @@ test("ACC-egress-hold-01 登录、体检和迟到探测不能绕过暂停；登�
 test("ACC-egress-hold-01 登录开始时未暂停，写入时已暂停仍保留基线", async () => {
   const now = 1780000000000;
   await egress.probeNow(fakeProbe(now, BJ));
-  let finish;
-  const gate = new Promise((resolve) => { finish = resolve; });
-  const login = fakeProbe(now + 1, TYO);
-  const pending = egress.recordLogin("xhs", { ...login, getText: async (...args) => { await gate; return login.getText(...args); } });
-  await egress.probeNow(fakeProbe(now + 2, TYO));
+  let finishProbe, finishLogin;
+  const probeGate = new Promise((resolve) => { finishProbe = resolve; });
+  const loginGate = new Promise((resolve) => { finishLogin = resolve; });
+  const moved = fakeProbe(now + 1, TYO);
+  const login = fakeProbe(now + 2, TYO);
+  const detecting = egress.probeNow({ ...moved, getText: async (...args) => { await probeGate; return moved.getText(...args); } });
+  const pending = egress.recordLogin("xhs", { ...login, getText: async (...args) => { await loginGate; return login.getText(...args); } });
+  assert.deepEqual(egress.pausedAccountIds(), []);
+  finishProbe();
+  await detecting;
   egress.waitForRecheck({ now });
-  finish();
+  finishLogin();
   assert.deepEqual(await pending, { baseline: null });
+  assert.equal(egress.view().probedAt, now + 2, "登录探测确实写入了最新结果");
   assert.equal(store.getEgressBaselines().xhs.country, "CN");
   assert.equal(store.getEgressWaits().xhs, now);
 });
