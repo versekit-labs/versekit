@@ -11,7 +11,7 @@ import { chmodSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE } from "./index.mjs";
+import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE, TIKTOK_APP_RECONFIRM } from "./index.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
@@ -632,6 +632,30 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   /** 进行中的授权会话（TikTok 官方接口、YouTube），按账号。 */
   const connectSessions = new Map();
+
+  function withTikTokReconfirmation(publishId, confirm) {
+    const row = publishId && store.getPublish(publishId);
+    if (row?.error_code !== TIKTOK_APP_RECONFIRM || !["pending_confirm", "skipped"].includes(row.state)) return confirm();
+    const account = store.getAccount(row.account_id);
+    const missing = store.missingPlatformSettings(row);
+    // The store reports the missing authorization/settings and guards direct callers too.
+    if (!account?.credential_ref || !["ok", "expiring"].includes(account.state) || missing) return confirm();
+    const adapter = byPlatform.get(store.TIKTOK_API)?.adapter;
+    if (!adapter?.creatorInfo) fail("发布机没有加载 TikTok 官方接口，无法核对授权账号");
+    return adapter.creatorInfo({ accountId: row.account_id }).then((creator) => {
+      const current = store.getPublish(publishId);
+      if (current?.updated_at !== row.updated_at || current?.overrides_json !== row.overrides_json ||
+          store.getAccount(row.account_id)?.credential_ref !== account.credential_ref) {
+        fail("账号或稿件设置已改变，请重新打开稿件核对后确认");
+      }
+      const overrides = asObject(row.overrides_json);
+      if (row.mode !== "draft" && overrides.draft !== true &&
+          !creator.privacyLevelOptions.includes(overrides.tiktok?.privacy_level)) {
+        fail("此 TikTok 账号现在无法使用已选的隐私级别，请重新选择");
+      }
+      return confirm();
+    });
+  }
 
   /** 创建发布的本地校验：不写任何行、不碰网络。 */
   function planPublish({ asset, to, schedule, visibility = "public", dryRun = false, title, body, tags, group }) {
@@ -1544,12 +1568,53 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         ready: a.adapter.ready(),
         // 需要应用凭证的平台（TikTok 官方接口、YouTube）：页面据此决定先填凭证还是直接授权。不含 secret。
         credentials: a.adapter.credentials?.status?.() ?? null,
+        ...(a.platform === store.TIKTOK_API && a.adapter.credentials?.plan
+          ? { credentialImpact: store.tiktokCredentialImpact() } : {}),
         ...a.adapter.credentials?.builtinOptions?.(),
       })),
     }),
 
-    "account.credentials": ({ platform, clientKey, clientSecret }) => {
+    "account.credentials": ({ platform, clientKey, clientSecret, expectedImpact }) => {
       const adapter = byPlatform.get(platform)?.adapter;
+      const credentials = adapter?.credentials;
+      if (platform === store.TIKTOK_API && credentials?.plan) {
+        const report = (error_code, message) => emit({
+          type: "account.credentials_saved", severity: "warn",
+          payload: { platform, error_code, message },
+        });
+        let rotation;
+        let plan;
+        try {
+          plan = credentials.plan({ clientKey, clientSecret });
+          if (!plan.changed) return { platform, ...credentials.status(), changed: false };
+          const sessions = [...connectSessions].filter(([, session]) => session.platform === platform);
+          rotation = store.rotateTikTokCredentials({
+            stage: plan.stage,
+            isBusy: () => credentials.busy() || sessions.some(([, session]) => !session.error && !session.result),
+            expectedImpact,
+          });
+          for (const [id, session] of sessions) {
+            session.superseded = true;
+            connectSessions.delete(id);
+          }
+        } catch (err) {
+          const known = typeof err.code === "string" && err.code.startsWith("tiktok_");
+          const code = known ? err.code : plan ? "tiktok_credentials_write_failed" : "tiktok_credentials_invalid";
+          const message = known || !plan ? err.message : "没能保存 TikTok 应用凭证。请检查发布机的存储后重试。";
+          report(code, message);
+          throw Object.assign(new Error(message), { code });
+        }
+        try {
+          plan.finish();
+        } catch {
+          // The staged pair is already active. A later save can carry it forward.
+          report("tiktok_credentials_cleanup_failed", "新凭证已启用。发布机暂时无法清理过渡配置。");
+        }
+        const status = credentials.status();
+        emit({ type: "account.credentials_saved", payload: { platform, source: status.source, ...rotation.impact } });
+        void reportPublisherGroups();
+        return { platform, ...status, changed: true, impact: rotation.impact };
+      }
       if (typeof adapter?.credentials?.save !== "function") fail(`${store.platformLabelOf(platform)} 不需要应用凭证：账号直接登录即可`);
       let status;
       try {
@@ -1618,7 +1683,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       let session = connectSessions.get(accountId);
       const fresh = !session;
       if (fresh) {
-        session = { startedAt: Date.now(), url: null, result: null, error: null };
+        session = { platform: account.platform, startedAt: Date.now(), url: null, result: null, error: null };
         const urlReady = new Promise((resolve) => (session.resolveUrl = resolve));
         session.done = Promise.resolve()
           .then(() => adapter.connect({ accountId, onUrl: (url, details) => {
@@ -1638,7 +1703,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       } else if (timeoutMs !== 0) {
         await Promise.race([session.done, new Promise((r) => setTimeout(r, Math.min(Math.max(timeoutMs ?? 20000, 0), 60000)))]);
       }
-      if (session.superseded) fail("这次 YouTube 授权已被 Hifabu 的授权替换。请重新授权。");
+      if (session.superseded) fail(account.platform === store.TIKTOK_API
+        ? "TikTok 应用凭证已更换，请重新授权。"
+        : "这次 YouTube 授权已被 Hifabu 的授权替换。请重新授权。");
       if (session.error) {
         connectSessions.delete(accountId);
         throw session.error;
@@ -1970,20 +2037,20 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。
-    "publish.approve": ({ cutId = null, publishId = null, when = "scheduled" }) => {
+    "publish.approve": ({ cutId = null, publishId = null, when = "scheduled" }) => withTikTokReconfirmation(publishId, () => {
       const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when }, preflightDraft));
       if (!result.already) checkLoginOnConfirm(result);
       return result;
-    },
+    }),
 
     // 改内容（ACC-v3-edit-*）：通用文案、各平台单独写的字段、按时间发的时间，一次提交、带 rev。
     "cut.edit": ({ cutId, rev, language = null, generic = null, platforms = null }) => store.editCut({ cutId, rev, language, generic, platforms }),
 
-    "publish.now": ({ publishId }) => {
+    "publish.now": ({ publishId }) => withTikTokReconfirmation(publishId, () => {
       const result = store.publishNow({ publishId }, preflightDraft);
       checkLoginOnConfirm({ approved: [result] });
       return result;
-    },
+    }),
 
     "publish.manual": ({ publishId }) => store.publishManual({ publishId }),
 

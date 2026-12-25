@@ -491,7 +491,7 @@ export const COMMANDS = [
     summary: "保存某个平台的应用凭证（TikTok 官方接口：client key / client secret；YouTube：Google OAuth 客户端的 client id / client secret；写进本机 config.json，权限 600；环境变量仍优先）",
     remote: false,
     localOnly: true,
-    args: { platform: "string", clientKey: "string", clientSecret: "string" },
+    args: { platform: "string", clientKey: "string", clientSecret: "string", expectedImpact: "string?" },
     http: { method: "POST", path: "/api/platforms/:platform/credentials" },
     cli: { usage: "hifabu account credentials tiktok|youtube --client-key <key 或 client id> [--client-secret <secret>]（secret 也可从 stdin 或 TIKTOK_CLIENT_SECRET 读）" },
     card: null,

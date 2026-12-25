@@ -132,6 +132,23 @@ test("保存之后任何 API 响应、日志、事件、审计、数据库里都
     const ok = await call("POST", "/api/platforms/tiktok-api/credentials", { platform: "tiktok-api", clientKey: KEY, clientSecret: SECRET });
     assert.equal(ok.status, 200);
     assert.equal(ok.body.configured, true);
+    assert.equal(ok.body.changed, false);
+
+    const changedImpact = await call("POST", "/api/platforms/tiktok-api/credentials", {
+      clientKey: "new-key", clientSecret: SECRET, expectedImpact: "{}",
+    });
+    assert.equal(changedImpact.status, 400);
+    assert.equal(changedImpact.body.error.code, "tiktok_credentials_impact_changed");
+    process.env.TIKTOK_CLIENT_KEY = "env-key";
+    try {
+      const fromEnv = await call("POST", "/api/platforms/tiktok-api/credentials", {
+        clientKey: "new-key", clientSecret: SECRET,
+      });
+      assert.equal(fromEnv.status, 400);
+      assert.equal(fromEnv.body.error.code, "tiktok_credentials_from_env");
+    } finally {
+      delete process.env.TIKTOK_CLIENT_KEY;
+    }
 
     // 写错的请求：错误信息里也不带 secret。
     const bad = await call("POST", "/api/platforms/xiaohongshu/credentials", { platform: "xiaohongshu", clientKey: KEY, clientSecret: SECRET });

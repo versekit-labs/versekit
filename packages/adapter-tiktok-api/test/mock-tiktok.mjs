@@ -39,6 +39,7 @@ export async function startMock(opts = {}) {
     const raw = Buffer.concat(chunks);
     const url = new URL(req.url, "http://x");
     state.requests.push({ method: req.method, path: url.pathname, headers: req.headers, body: raw.toString("utf8").slice(0, 2000) });
+    await state.beforeResponse?.(url.pathname);
     const auth = req.headers.authorization?.replace("Bearer ", "");
 
     if (url.pathname === "/v2/oauth/token/") {

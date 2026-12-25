@@ -10,6 +10,7 @@ import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readSta
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
+import { tiktokAppRevision } from "../../core/src/store.mjs";
 import { readConfig, updateConfig } from "../../core/src/config.mjs";
 
 export const SCOPES = ["user.info.basic", "video.publish", "video.upload"];
@@ -20,8 +21,13 @@ const trimSlash = (s) => String(s).replace(/\/+$/, "");
 export const apiBase = () => trimSlash(process.env.TIKTOK_API_BASE || readConfig().tiktok?.api_base || "https://open.tiktokapis.com");
 export const authBase = () => trimSlash(process.env.TIKTOK_AUTH_BASE || readConfig().tiktok?.auth_base || "https://www.tiktok.com");
 
+function activeConfig(cfg = readConfig().tiktok ?? {}) {
+  return cfg.pending_credentials && cfg.pending_credentials.revision === tiktokAppRevision()
+    ? cfg.pending_credentials : cfg;
+}
+
 export function clientCredentials() {
-  const cfg = readConfig().tiktok ?? {};
+  const cfg = activeConfig();
   return {
     clientKey: process.env.TIKTOK_CLIENT_KEY || cfg.client_key || null,
     clientSecret: process.env.TIKTOK_CLIENT_SECRET || cfg.client_secret || null,
@@ -33,26 +39,51 @@ export function clientCredentials() {
  * 这个结果会原样进 HTTP 响应，页面据此决定显示「填凭证」还是「Connect」。
  */
 export function credentialStatus() {
-  const cfg = readConfig().tiktok ?? {};
+  const cfg = activeConfig();
   const pick = (envName, field) => (process.env[envName] ? "env" : cfg[field] ? "config" : null);
   const keySource = pick("TIKTOK_CLIENT_KEY", "client_key");
   const secretSource = pick("TIKTOK_CLIENT_SECRET", "client_secret");
   const { clientKey } = clientCredentials();
-  return { configured: Boolean(keySource && secretSource), clientKey: clientKey ?? null, hasSecret: Boolean(secretSource), source: secretSource ?? keySource };
+  return { configured: Boolean(keySource && secretSource), clientKey: clientKey ?? null, hasSecret: Boolean(secretSource),
+    source: keySource === "env" || secretSource === "env" ? "env" : secretSource ?? keySource };
 }
 
-/**
- * 把应用凭证写进本机 config.json 的 tiktok.client_key / tiktok.client_secret（文件 0600，
- * writeConfig 保证）。环境变量仍然优先，所以这里写了也可能被环境变量盖住——状态里的 source 会说清楚。
- * 返回值是 credentialStatus()，不含 secret。
- */
-export function saveClientCredentials({ clientKey, clientSecret } = {}) {
+/** Prepare the config write. Only the core may commit an application change. */
+export function planClientCredentials({ clientKey, clientSecret }) {
+  if (credentialStatus().source === "env") {
+    throw Object.assign(new Error("TikTok 应用凭证由环境变量提供，请在发布机上更改环境变量。"), { code: "tiktok_credentials_from_env" });
+  }
   const key = String(clientKey ?? "").trim();
   const secret = String(clientSecret ?? "").trim();
   if (!key || !secret) throw new Error("client key 和 client secret 都要填");
   if (/\s/.test(key) || /\s/.test(secret)) throw new Error("client key / client secret 里不能有空格或换行：检查是不是复制多了");
-  updateConfig({ tiktok: { client_key: key, client_secret: secret } });
-  return credentialStatus();
+  const current = clientCredentials();
+  const fields = { client_key: key, client_secret: secret };
+  return {
+    changed: key !== current.clientKey || secret !== current.clientSecret,
+    stage(revision) {
+      // Carry forward the current pair, including after a committed rotation interrupted before cleanup.
+      updateConfig({ tiktok: {
+        client_key: current.clientKey,
+        client_secret: current.clientSecret,
+        pending_credentials: { revision, ...fields },
+      } });
+    },
+    finish() {
+      updateConfig({ tiktok: { ...fields, pending_credentials: null } });
+    },
+  };
+}
+
+let activeOperations = 0;
+export const credentialsBusy = () => activeOperations > 0;
+export async function withClientCredentials(operation) {
+  activeOperations++;
+  try {
+    return await operation();
+  } finally {
+    activeOperations--;
+  }
 }
 
 export const MISSING_CLIENT_HINT =
@@ -74,7 +105,8 @@ export function credentialPath(ref) {
   return join(paths().credentials, clean);
 }
 
-export const credentialRefFor = (accountId) => `tiktok-api/${String(accountId).replace(/[^A-Za-z0-9_-]/g, "_")}.json`;
+export const credentialRefFor = (accountId, revision = null) =>
+  `tiktok-api/${String(accountId).replace(/[^A-Za-z0-9_-]/g, "_")}${revision ? `-${revision}` : ""}.json`;
 
 function tokenReadError(err) {
   if (isWindowsFileBusy(err)) throw err;
