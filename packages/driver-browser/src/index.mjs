@@ -14,12 +14,13 @@
 
 import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 
 export const DEFAULT_ACCOUNT = "default";
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -165,12 +166,49 @@ const reducedPlatform = new Map([
   ["linux", "X11; Linux x86_64"],
 ]);
 
-/** Read the selected installation on each use so an upgrade is picked up at the next launch. */
+const chromeVersions = new Map();
+const execFileAsync = promisify(execFile);
+const linuxVersionOptions = { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" };
+
+function installationVersion(chrome, platform) {
+  if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
+  const os = reducedPlatform.get(platform);
+  if (!os) throw new Error(`不支持的系统 ${platform}`);
+  const path = resolve(chrome);
+  const target = realpathSync(path);
+  const info = platform === "darwin" ? join(dirname(target), "..", "Info.plist") : null;
+  const key = JSON.stringify([platform, path]);
+  const files = info ? [target, info] : [target];
+  const signature = JSON.stringify(files.map((file) => {
+    const { size, mtimeMs } = statSync(file);
+    return [file, size, mtimeMs];
+  }));
+  const cached = chromeVersions.get(key);
+  if (cached?.signature === signature) return cached;
+  const entry = { signature, os, info };
+  chromeVersions.set(key, entry);
+  return entry;
+}
+
+function cacheUserAgent(entry, version) {
+  const major = /^(?:(?:Google Chrome(?: for Testing)?|Chromium) )?([1-9]\d*)\.\d+\.\d+\.\d+(?=\s|$)/.exec(version.trim())?.[1];
+  if (!major) throw new Error("安装文件没有返回有效的 Chrome 版本号");
+  entry.userAgent = `Mozilla/5.0 (${entry.os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  return entry.userAgent;
+}
+
+function versionUnavailable(cause) {
+  const error = new Error(`无法读取 Chrome 版本：${cause.message}`, { cause });
+  error.code = "chrome_version_unavailable";
+  console.error(`[${error.code}] ${error.message}`);
+  return error;
+}
+
+/** Check installation metadata on each use so cached versions expire after an upgrade. */
 export function chromeUserAgent({ chrome = configuredChrome(), platform = process.platform } = {}) {
   try {
-    if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
-    const os = reducedPlatform.get(platform);
-    if (!os) throw new Error(`不支持的系统 ${platform}`);
+    const entry = installationVersion(chrome, platform);
+    if (entry.userAgent) return entry.userAgent;
     let version;
     if (platform === "win32") {
       // chrome.exe --version can open a window. Read the PE version resource instead.
@@ -178,19 +216,48 @@ export function chromeUserAgent({ chrome = configuredChrome(), platform = proces
         ...process.env, VK_CHROME_VERSION_PATH: resolve(chrome),
       });
     } else if (platform === "darwin") {
-      const info = join(dirname(realpathSync(chrome)), "..", "Info.plist");
-      version = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", info], processQueryOptions);
+      version = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", entry.info], processQueryOptions);
     } else {
-      version = execFileSync(chrome, ["--version"], processQueryOptions);
+      const read = () => execFileSync(chrome, ["--version"], { ...processQueryOptions, ...linuxVersionOptions });
+      try {
+        version = read();
+      } catch (cause) {
+        if (cause.code !== "ETIMEDOUT") throw cause;
+        version = read();
+      }
     }
-    const major = /^(?:(?:Google Chrome(?: for Testing)?|Chromium) )?([1-9]\d*)\.\d+\.\d+\.\d+(?=\s|$)/.exec(version.trim())?.[1];
-    if (!major) throw new Error("安装文件没有返回有效的 Chrome 版本号");
-    return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+    return cacheUserAgent(entry, version);
   } catch (cause) {
-    const error = new Error(`无法读取 Chrome 版本：${cause.message}`, { cause });
-    error.code = "chrome_version_unavailable";
-    console.error(`[${error.code}] ${error.message}`);
-    throw error;
+    throw versionUnavailable(cause);
+  }
+}
+
+async function readLinuxLaunchVersion(chrome, entry) {
+  const read = () => execFileAsync(chrome, ["--version"], linuxVersionOptions);
+  let result;
+  try {
+    result = await read();
+  } catch (cause) {
+    if (!cause.killed || cause.signal !== linuxVersionOptions.killSignal) throw cause;
+    try {
+      result = await read();
+    } catch (retryCause) {
+      if (!retryCause.killed || retryCause.signal !== linuxVersionOptions.killSignal) throw retryCause;
+      throw new Error(`执行 ${chrome} --version 超时（${linuxVersionOptions.timeout / 1000} 秒，已重试一次）`, { cause: retryCause });
+    }
+  }
+  return cacheUserAgent(entry, result.stdout);
+}
+
+async function linuxLaunchUserAgent(chrome) {
+  try {
+    const entry = installationVersion(chrome, "linux");
+    if (entry.userAgent) return entry.userAgent;
+    // Concurrent account launches share one probe for the same installation.
+    entry.pending ??= readLinuxLaunchVersion(chrome, entry).finally(() => { delete entry.pending; });
+    return await entry.pending;
+  } catch (cause) {
+    throw versionUnavailable(cause);
   }
 }
 
@@ -640,13 +707,9 @@ async function markedChrome(accountId, profile) {
   return { port, pid: listener.pid, headless: marker.headless === true, network: marker.network ?? "system" };
 }
 
-async function startChrome({ accountId, port, profile, headless, network, deadline }) {
+async function startChrome({ accountId, chrome, port, profile, headless, network, deadline, userAgent }) {
   checkNotShuttingDown();
-  const chrome = configuredChrome();
   const fixture = process.env.NODE_TEST_CONTEXT && chrome?.endsWith(".mjs");
-  const userAgent = headless && !fixture ? chromeUserAgent({ chrome }) : undefined;
-  if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
-
   const args = chromeArgs({ port, profile, headless, network, userAgent });
   // Windows cannot execute the test fixture's Node shebang directly.
   const nodeFixture = isWindows && fixture;
@@ -740,9 +803,11 @@ async function startInstance(accountId, { headless = false, background = false, 
 
   try {
     checkNotShuttingDown();
-    const deadline = Date.now() + 30e3;
+    let deadline = Date.now() + 30e3;
     const candidates = candidatePorts(accountId);
     let existing = await markedChrome(accountId, profile);
+    let chrome;
+    let userAgent;
     let adopted;
     for (;;) {
       if (existing && !claimedPorts.has(existing.port)) {
@@ -760,9 +825,19 @@ async function startInstance(accountId, { headless = false, background = false, 
       }
       existing = null;
       if (preserveWindow && !isWindows && profileHasBrowser(profile)) throw browserWindowOpen();
+      if (!chrome) {
+        chrome = configuredChrome();
+        const fixture = process.env.NODE_TEST_CONTEXT && chrome?.endsWith(".mjs");
+        if (headless && !fixture) {
+          const startedAt = Date.now();
+          userAgent = process.platform === "linux" ? await linuxLaunchUserAgent(chrome) : chromeUserAgent({ chrome });
+          deadline += Date.now() - startedAt;
+        }
+        if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
+      }
       const port = await pickPort(accountId, candidates, deadline);
       instance.port = port;
-      const started = await startChrome({ accountId, port, profile, headless, network, deadline });
+      const started = await startChrome({ accountId, chrome, port, profile, headless, network, deadline, userAgent });
       if (!started || started.recovered) {
         claimedPorts.delete(port);
         instance.port = null;
