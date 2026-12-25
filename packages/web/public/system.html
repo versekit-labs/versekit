@@ -969,7 +969,7 @@
   // ── 网络位置：平台看到的你在哪（ACC-v3-egress-01/06）────────────────────────
   const egressPaused = () => ui.egress?.paused ?? [];
   const pfLabel = (a) => labelOf(a.platform);
-  const placeOf = (side) => side?.country ? `${side.countryName ?? side.country}${side.city ? " " + side.city : ""}` : "";
+  const placeOf = (side) => (side?.countryName || side?.country) ? `${side.countryName || side.country}${side.city ? " " + side.city : ""}` : "";
 
   /** 位置变了：「是我换了网络，继续发」要再确认一次；「再查一次」同时记下等复查，回到原地自动恢复。 */
   function egressNotice() {
@@ -1043,6 +1043,7 @@
         window.VKShell?.refreshHealth();
         const missing = result.paused.find((a) => a.locationUnknown);
         if (result.pausedCount) toast(missing?.note || "还没回到平时的位置，继续暂停");
+        else if (affected.some((a) => a.status === "unknown" && a.locationUnknown == null)) toast("没查到出口位置，发布不再因位置暂停");
         else if (!places.length || affected.some((a) => a.status === "unknown")) toast("这次没查到出口位置");
         else toast(`位置回到${places.join("、")}了，已恢复发布`);
         return;
