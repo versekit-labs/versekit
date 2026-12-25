@@ -1131,6 +1131,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-flowops-04] 火山换了账号要能马上用上（所有者 11-27 把火山换成企业账号，只改了 `~/.zshrc`；长期运行的流程进程环境里还是旧 key，`bin/dsh-model.sh` 优先用环境变量，于是一直拿旧 key 去探测）。(a) 环境变量和 `~/.zshrc` 里都有非空值、但两者不一样时，以 `~/.zshrc` 为准，并在 stderr 写「环境里的 key 和 ~/.zshrc 不一样，用 ~/.zshrc 的」；显式设成空仍然表示不可用；(b) 探测返回 429、错误码是 `AccountQuotaExceeded` 并带「It will reset at <时间>」时，自动把这个时间写进 `$STATE_DIR/volc-exhausted`（格式照旧），不用协调器手写；(c) 密钥只在内存里用，不打印、不写文件。测试用假 key 和本地假服务覆盖 (a)(b)，原有测试不回退。
 - [ACC-flowops-05] 实现和返工不为本机全量测试来回提问（2026-12-03 一天里 #782、#787、#789 等 4 次提问同一件事：本机同时跑着多份全量套件，飞书、制作机、Chrome 启动等无关用例超时）。`.orca-kit/flow-rules.md` 的「## 实现」节写明：任务书里「完成后必须能通过 npm run ci」以 GitHub 上本 PR 的 push 和 pull_request 检查全绿为准；本地只要求跑本单改到的文件对应的测试（改界面再跑 `npm run design:check`）；本机全量里与本单无关的超时或失败不阻塞交付，也不用为此提问，在 PR 里列出文件名即可。
 - [ACC-flowops-06] 新会话自动加载的上下文要精简（所有者 2026-12-05）：(a) `AGENTS.md` 只留硬规则——GitHub 身份与禁令、三条架构约束、代码约定、提交规范，设计协议全文放在 `docs/design/DESIGN-PROTOCOL.md`，AGENTS.md 只留一句指向它；(b) 原 AGENTS.md 的每条硬规则（禁止 `gh auth switch`、token 不落盘、不用 `creator-omnikit`、三条架构约束、`transitionPublish()`、静默失败是 P0、移植要写来源）在新版里都还在；(c) 项目级 `.claude/settings.json` 只用 `enabledPlugins` 关掉与本项目无关的插件，不改权限、hooks、环境变量；(d) `npm run design:check` 通过。
+- [ACC-flowops-07] 有风险的单排队前先给架构师看（所有者 2026-12-25 同意，人工试一周）。`docs/COORDINATOR.md` §5 写明：(a) 按行为分流的对照表，数据、命令与权限、发布与状态、信任边界、部署与派工权限五类必须先评，普通小修直接走；(b) 评审放在 `s:triage`，通过才排队，没有回复不算通过，已排队或在做的单不追溯；(c) 中途越过「不可动」时先停再评，只评新增部分；(d) 架构师不改状态、不派工、不做验收判定；(e) 等待时间、小修误拦、验收才发现的越界三项怎么记、什么时候汇总。试行期间不改脚本。
 
 ### 插件：实测反馈修订（2026-11-29）
 
