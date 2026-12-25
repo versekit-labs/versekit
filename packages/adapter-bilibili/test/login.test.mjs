@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chromeUserAgent } from "../../driver-browser/src/index.mjs";
+import { mockChromeVersion } from "./fixtures/chrome-version.mjs";
+
+mockChromeVersion();
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-login-"));
 
@@ -144,7 +148,9 @@ test("ACC-account-12：旧 cookie 即使齐全，换令牌失败也报失败并�
 
 test("ACC-account-12：换回的响应没有续期令牌时不生成新的凭证文件", async (t) => {
   const accountId = "acc_bili_missing_refresh";
-  t.mock.method(globalThis, "fetch", async (url) => {
+  const userAgent = chromeUserAgent();
+  assert.match(userAgent, /Chrome\/149\.0\.0\.0/);
+  const fetchTv = t.mock.method(globalThis, "fetch", async (url) => {
     if (url.endsWith("/auth_code")) return Response.json({ code: 0, data: { auth_code: "tv-auth" } });
     if (url.endsWith("/confirm")) return Response.json({ code: 0 });
     assert.ok(url.endsWith("/poll"));
@@ -152,7 +158,28 @@ test("ACC-account-12：换回的响应没有续期令牌时不生成新的凭证
   });
   await login({ accountId, openTab: async () => ({ url: async () => LOGIN_URL, waitFor: async () => {}, cookies: async () => cdpCookies }) });
   assert.equal((await loginStatus({ accountId })).state, "failed");
+  assert.deepEqual(fetchTv.mock.calls.map(({ arguments: [, options] }) => options.headers["User-Agent"]),
+    [userAgent, userAgent, userAgent]);
   assert.equal(existsSync(credentialPathFor(accountId)), false);
+});
+
+test("ACC-win-11：Chrome 版本读取失败时不请求 B 站，保留已有凭证并报告原因", async (t) => {
+  const accountId = "acc_bili_chrome_version_missing";
+  const file = credentialPathFor(accountId);
+  writeCookieFile(file, { token_info: { access_token: "keep", refresh_token: "keep" } });
+  const original = readFileSync(file, "utf8");
+  const chrome = process.env.HIFABU_CHROME_BIN;
+  process.env.HIFABU_CHROME_BIN = join(process.env.HIFABU_HOME, "missing-chrome");
+  t.after(() => { process.env.HIFABU_CHROME_BIN = chrome; });
+  const log = t.mock.method(console, "error", () => {});
+  const fetchTv = t.mock.method(globalThis, "fetch", async () => assert.fail("不应发送 TV 登录请求"));
+  await login({ accountId, openTab: async () => ({ url: async () => LOGIN_URL, waitFor: async () => {}, cookies: async () => cdpCookies }) });
+  const result = await loginStatus({ accountId, credentialRef: file });
+  assert.equal(result.state, "failed");
+  assert.match(result.note, /无法读取 Chrome 版本.*missing-chrome/);
+  assert.match(log.mock.calls[0].arguments[0], /chrome_version_unavailable/);
+  assert.equal(fetchTv.mock.callCount(), 0);
+  assert.equal(readFileSync(file, "utf8"), original);
 });
 
 test("ACC-acct-iso-06：B站退出登录删掉这个账号自己的凭据文件，别的账号的还在；重复退出不报错", async () => {

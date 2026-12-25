@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export const DEFAULT_ACCOUNT = "default";
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -158,6 +158,42 @@ export function browserReady() {
   return "没有找到 Chrome/Chromium：装一个，或设置 HIFABU_CHROME_BIN 指向它";
 }
 
+// Chrome's reduced desktop UA uses a fixed token for each OS, even on ARM.
+const reducedPlatform = new Map([
+  ["win32", "Windows NT 10.0; Win64; x64"],
+  ["darwin", "Macintosh; Intel Mac OS X 10_15_7"],
+  ["linux", "X11; Linux x86_64"],
+]);
+
+/** Read the selected installation on each use so an upgrade is picked up at the next launch. */
+export function chromeUserAgent({ chrome = configuredChrome(), platform = process.platform } = {}) {
+  try {
+    if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
+    const os = reducedPlatform.get(platform);
+    if (!os) throw new Error(`不支持的系统 ${platform}`);
+    let version;
+    if (platform === "win32") {
+      // chrome.exe --version can open a window. Read the PE version resource instead.
+      version = runPowerShell("[Diagnostics.FileVersionInfo]::GetVersionInfo($env:VK_CHROME_VERSION_PATH).ProductVersion", {
+        ...process.env, VK_CHROME_VERSION_PATH: resolve(chrome),
+      });
+    } else if (platform === "darwin") {
+      const info = join(dirname(realpathSync(chrome)), "..", "Info.plist");
+      version = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", info], processQueryOptions);
+    } else {
+      version = execFileSync(chrome, ["--version"], processQueryOptions);
+    }
+    const major = /^(?:(?:Google Chrome(?: for Testing)?|Chromium) )?([1-9]\d*)\.\d+\.\d+\.\d+(?=\s|$)/.exec(version.trim())?.[1];
+    if (!major) throw new Error("安装文件没有返回有效的 Chrome 版本号");
+    return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  } catch (cause) {
+    const error = new Error(`无法读取 Chrome 版本：${cause.message}`, { cause });
+    error.code = "chrome_version_unavailable";
+    console.error(`[${error.code}] ${error.message}`);
+    throw error;
+  }
+}
+
 /**
  * 账号 Chrome 的启动参数。
  *
@@ -173,7 +209,7 @@ function browserNetwork(requested) {
   return requested === "direct" && process.env.HIFABU_DOMESTIC_PROXY !== "system" ? "direct" : "system";
 }
 
-export function chromeArgs({ port, profile, headless = false, network }, env = process.env) {
+export function chromeArgs({ port, profile, headless = false, network, userAgent }, env = process.env) {
   // 只给 node --test 的测试入口注入坏代理等启动参数。
   const testRunner = process.env.NODE_TEST_CONTEXT === "child-v8" && process.argv[1]?.endsWith(".test.mjs");
   const testArgs = testRunner && env.HIFABU_TEST_CHROME_ARGS
@@ -191,8 +227,8 @@ export function chromeArgs({ port, profile, headless = false, network }, env = p
           "--headless=new",
           "--disable-gpu",
           "--window-size=1600,1000",
-          // 小红书会拦 HeadlessChrome UA；伪装成同版本普通 Chrome。
-          "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          // 小红书会拦 HeadlessChrome。保留 Chrome 自己的低熵 Client Hints。
+          ...(userAgent ? [`--user-agent=${userAgent}`, "--disable-features=UACHOverrideBlank"] : []),
           "--disable-blink-features=AutomationControlled",
         ]
       : []),
@@ -296,11 +332,11 @@ function removeMarker(profile) {
 const processQueryOptions = { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true };
 const windowsTool = (...parts) => join(process.env.SystemRoot || "C:\\Windows", "System32", ...parts);
 
-function runPowerShell(command) {
+function runPowerShell(command, env = process.env) {
   return execFileSync(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), [
     "-NoProfile", "-NonInteractive", "-Command",
     `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; ${command}`,
-  ], processQueryOptions).trim();
+  ], { ...processQueryOptions, env }).trim();
 }
 
 function windowsProcesses() {
@@ -607,11 +643,13 @@ async function markedChrome(accountId, profile) {
 async function startChrome({ accountId, port, profile, headless, network, deadline }) {
   checkNotShuttingDown();
   const chrome = configuredChrome();
+  const fixture = process.env.NODE_TEST_CONTEXT && chrome?.endsWith(".mjs");
+  const userAgent = headless && !fixture ? chromeUserAgent({ chrome }) : undefined;
   if (!chrome) throw new Error(browserReady() ?? "没有可用的 Chrome");
 
-  const args = chromeArgs({ port, profile, headless, network });
+  const args = chromeArgs({ port, profile, headless, network, userAgent });
   // Windows cannot execute the test fixture's Node shebang directly.
-  const nodeFixture = isWindows && process.env.NODE_TEST_CONTEXT && chrome.endsWith(".mjs");
+  const nodeFixture = isWindows && fixture;
   const child = spawn(nodeFixture ? process.execPath : chrome, nodeFixture ? [chrome, ...args] : args, {
     // Chrome's GUI executable already has no console. Keep sign-in windows visible.
     detached: true, windowsHide: headless || Boolean(nodeFixture), stdio: ["ignore", "ignore", "pipe"],
