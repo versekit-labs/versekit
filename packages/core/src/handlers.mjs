@@ -32,6 +32,7 @@ import { AdapterError } from "./errors.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
+import { describeReschedule, reschedulePublishes } from "./reschedule.mjs";
 import * as overview from "./overview.mjs";
 import { RANK_WINDOW_DAYS, postRatios, postValues, rankPosts } from "./baseline.mjs";
 import { checkAccount, loadAdapters, notifyLogin } from "./adapters.mjs";
@@ -2278,7 +2279,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const g = group ? requireGroup(group) : store.currentGroup();
       const groupId = g?.id ?? null;
       const rows = store.listCalendarPublishes({ from, to, groupId }).filter((r) => (!state || r.state === state) && (!platform || r.platform === platform));
-      return { group: g ? { id: g.id, name: g.name } : null, from, to, rows, quota: dayUsage({ from, to, groupId }) };
+      return { group: g ? { id: g.id, name: g.name } : null, from, to, rows: describeReschedule(rows), quota: dayUsage({ from, to, groupId }) };
     },
 
     // 排期投影与撞车都在 core 里算（schedule.mjs），Web 与 CLI 只读结果。
@@ -2287,6 +2288,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "schedule.move": ({ workId, at, force = false }) => moveSchedule({ workId, at, force }),
 
     "schedule.cancel": ({ workId }) => cancelSchedule({ workId }),
+
+    "publish.reschedule": (args, { origin } = {}) => {
+      const result = reschedulePublishes(args, { origin });
+      if (result.saved) rearmLoginChecker();
+      return result;
+    },
 
     "run.list": ({ state = null, limit = 100, group = null }) => {
       const g = group ? requireGroup(group) : null;

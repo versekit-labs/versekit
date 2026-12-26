@@ -658,7 +658,8 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     }
 
     try {
-      const result = (await handler(args)) ?? {};
+      // 改发布时间按来源区分要求（网页必须带时区），只有它需要知道是谁调的。
+      const result = (await (command.name === "publish.reschedule" ? handler(args, { origin }) : handler(args))) ?? {};
       audit({ command, args, origin, actor, result: "ok" });
       log(`[daemon] ${command.name} ok ${Date.now() - started}ms`);
       return send(res, 200, { ...(origin === "web" ? withoutCommandHints(result) : result), ok: result.ok ?? true });
@@ -671,6 +672,9 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       if (Number.isFinite(err.suggestedAt)) detail.suggestedAt = err.suggestedAt;
       if (typeof err.publishId === "string") detail.publishId = err.publishId;
       if (Array.isArray(err.problems)) detail.problems = err.problems;
+      // 一起改时间被拒绝：每条为什么不行、整组建议改到什么时候（ACC-reschedule-05）。
+      if (Array.isArray(err.conflicts)) detail.conflicts = err.conflicts;
+      if (Array.isArray(err.suggestion)) detail.suggestion = err.suggestion;
       // 被最小间隔或每日上限挡住：挡住它的那条（id、作品名、成片名、状态、时间），接口和命令行都能拿到（ACC-confirm-fb-12）。
       if (err.by && typeof err.by === "object") detail.by = err.by;
       // 带问题的平台稿不能确认：哪个平台、什么原因、下一步（ACC-confirm-fb-03）。

@@ -44,7 +44,7 @@
       const message = data.error?.message;
       const technical = /\bHTTP\s+\d+\b|\bfailed\s+to\s+fetch\b/i.test(message);
       const err = new Error(!message || technical ? "请求没成功，请再试一次" : message);
-      for (const k of ["code", "suggestedAt", "publishId", "problems"]) if (data.error?.[k] != null) err[k] = data.error[k];
+      for (const k of ["code", "suggestedAt", "publishId", "problems", "conflicts", "suggestion"]) if (data.error?.[k] != null) err[k] = data.error[k];
       throw err;
     }
     return data;
@@ -490,6 +490,15 @@
     return request(`/api/publishes/${encodeURIComponent(publishId)}/edit`, { method: "POST", body });
   }
 
+  /**
+   * 一起改发布时间 = 命令 publish.reschedule，总是带浏览器时区。
+   * 回执丢失时用同一个 requestId 和同样内容重试，不会平移两次。
+   */
+  async function reschedulePublishes({ requestId, items, days, hours }) {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return request("/api/publishes/reschedule", { method: "POST", body: { requestId, timeZone, days, hours, items } });
+  }
+
   async function publishAction(publishId, action, extra = {}) {
     if (!publishId) throw new Error("先指定一条平台稿");
     return request(`/api/publishes/${encodeURIComponent(publishId)}/${action}`, { method: "POST", body: { publishId, ...extra } });
@@ -583,6 +592,7 @@
   /** 话题输入：逗号、顿号、空格、# 都能分；去掉 # 和重复。 */
   VK.parseTags = (text) => [...new Set(String(text ?? "").split(/[,，、\s]+/).map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))];
   VK.editPublish = editPublish;
+  VK.reschedulePublishes = reschedulePublishes;
   VK.retryPublish = (id, { again = false } = {}) => publishAction(id, "retry", again ? { again } : {});
   VK.dropPublish = (id) => publishAction(id, "drop");
   VK.restorePublish = (id) => publishAction(id, "restore");

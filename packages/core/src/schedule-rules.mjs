@@ -243,3 +243,133 @@ export function dayUsage({ from, to, groupId = null, config } = {}) {
     })
     .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.platform < b.platform ? -1 : 1));
 }
+
+// ------------------------------------------------------------------ 整组改发布时间（publish.reschedule，ACC-reschedule-01、04）
+// 「钟面」一律指发布机本机时区的年月日时分。
+
+/** 时刻 → 本机钟面各项 [年, 月(0 起), 日, 时, 分, 秒, 毫秒]。 */
+export function wallOf(t) {
+  const d = new Date(t);
+  return [d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()];
+}
+
+/**
+ * 本机钟面 → 时刻。各项可以越界（32 号、25 点），先按日历进位。
+ * 同一钟点出现两次取第一次；夏令时跳过、不存在的钟点返回 exists: false，at 是往后挪过缺口的时刻。
+ */
+export function atWall([y, mo, d, h = 0, mi = 0, s = 0, ms = 0]) {
+  const utc = Date.UTC(y, mo, d, h, mi, s, ms);
+  const want = new Date(utc);
+  const candidates = [-1, 1].map((side) => utc + new Date(utc + side * 86400e3).getTimezoneOffset() * 60e3);
+  const hits = candidates.filter((t) => {
+    const got = new Date(t);
+    return got.getDate() === want.getUTCDate() && got.getHours() === want.getUTCHours() && got.getMinutes() === want.getUTCMinutes();
+  });
+  return hits.length ? { at: Math.min(...hits), exists: true } : { at: candidates[0], exists: false };
+}
+
+/** 按钟面平移天数和小时，分钟不变。 */
+export function shiftWall(t, days, hours = 0) {
+  const [y, mo, d, h, mi, s, ms] = wallOf(t);
+  return atWall([y, mo, d + days, h + hours, mi, s, ms]);
+}
+
+export const SUGGEST_RANGE_DAYS = 14;
+
+const calendarDay = (t) => {
+  const [y, mo, d] = wallOf(t);
+  return Date.UTC(y, mo, d) / 86400e3;
+};
+
+/** 第 index 条放在 ats[index] 时：除它以外占着同一账号时段的时间。 */
+function takenBeside(entries, ats, index) {
+  const { accountId, taken } = entries[index];
+  return [...taken, ...ats.filter((_, i) => i !== index && entries[i].accountId === accountId)];
+}
+
+const fullDay = (at, taken, { dailyCap }) => {
+  const from = dayStart(at);
+  const to = nextDayStart(at);
+  return taken.filter((t) => t >= from && t < to).length >= dailyCap;
+};
+
+/**
+ * 一组目标时间里不合规的条目。entries: [{ accountId, rules, at, moved, taken, wall? }]，
+ * taken 是这次移动的稿以外的已占时间，wall 是调用方要的钟面（目标钟点不存在时和 at 不同）；只检查 moved 的条目，没动的条目只占时段。
+ * 每日上限优先于最小间隔。返回 [{ index, code, count?, conflictAt? }]。
+ */
+export function groupViolations(entries, now) {
+  const ats = entries.map((e) => e.at);
+  const out = [];
+  entries.forEach((e, index) => {
+    if (!e.moved) return;
+    const taken = takenBeside(entries, ats, index);
+    if (e.at <= now) return out.push({ index, code: "E_TIME_PAST" });
+    if (fullDay(e.at, taken, e.rules)) {
+      const from = dayStart(e.at);
+      const to = nextDayStart(e.at);
+      return out.push({ index, code: "plan_daily_cap", count: taken.filter((t) => t >= from && t < to).length });
+    }
+    const v = violationAt(e.at, taken, e.rules);
+    if (v) out.push({ index, code: "plan_min_gap", conflictAt: v.conflictAt });
+  });
+  return out;
+}
+
+/**
+ * 整组一起可用的建议时间（与 entries 一一对应），没有解返回 null。
+ * 有条目撞每日上限：整组按日历向后平移整数天（次日起），钟点不变；在整组满足每日上限的日期组合上
+ * 按最小间隔往后找，不换日期。这个组合没有共同可用时间就看下一个组合。
+ * 否则整组平移同一段时长，取离目标最近的；一样近取晚的。前后最多各 14 个自然日。
+ */
+export function suggestGroup(entries, now) {
+  const targets = entries.map((e) => e.at);
+  const nextMinute = Math.ceil((now + 1) / 60e3) * 60e3;
+  const inRange = (at, i) => Math.abs(calendarDay(at) - calendarDay(targets[i])) <= SUGGEST_RANGE_DAYS;
+  const fits = (ats) =>
+    ats.every((at, i) => at > now && inRange(at, i) && !violationAt(at, takenBeside(entries, ats, i), entries[i].rules));
+  const edges = (base, sides) => {
+    const out = new Set([0]);
+    entries.forEach((e, i) => {
+      out.add(nextMinute - base[i]);
+      const others = [...e.taken, ...base.filter((_, j) => j !== i && entries[j].accountId === e.accountId)];
+      // 批内两条一起平移，间距不变，只有和批外稿的边界能解开冲突。
+      for (const t of others) for (const side of sides) out.add(t + side * e.rules.minGapMs - base[i]);
+    });
+    return out;
+  };
+
+  if (entries.some((e, i) => e.moved && fullDay(e.at, takenBeside(entries, targets, i), e.rules))) {
+    for (let k = 1; k <= SUGGEST_RANGE_DAYS; k++) {
+      const shifted = entries.map((e) => {
+        const [y, mo, d, h, mi, s, ms] = e.wall ?? wallOf(e.at);
+        return atWall([y, mo, d + k, h, mi, s, ms]);
+      });
+      if (shifted.some((x) => !x.exists)) continue;
+      const base = shifted.map((x) => x.at);
+      if (base.some((at, i) => fullDay(at, takenBeside(entries, base, i), entries[i].rules))) continue;
+      const deltas = [...edges(base, [1])].filter((d) => d >= 0).sort((a, b) => a - b);
+      for (const delta of deltas) {
+        const ats = base.map((at) => at + delta);
+        if (ats.every((at, i) => calendarDay(at) === calendarDay(base[i])) && fits(ats)) return ats;
+      }
+    }
+    return null;
+  }
+
+  const deltas = edges(targets, [1, -1]);
+  // 相邻日期排满时，最近的可用点在自然日边界上。
+  targets.forEach((at) => {
+    for (let k = -SUGGEST_RANGE_DAYS; k <= SUGGEST_RANGE_DAYS; k++) {
+      const [y, mo, d] = wallOf(at);
+      const start = atWall([y, mo, d + k]).at;
+      deltas.add(start - at);
+      deltas.add(start - 60e3 - at);
+    }
+  });
+  for (const delta of [...deltas].sort((a, b) => Math.abs(a) - Math.abs(b) || b - a)) {
+    const ats = targets.map((at) => at + delta);
+    if (fits(ats)) return ats;
+  }
+  return null;
+}
