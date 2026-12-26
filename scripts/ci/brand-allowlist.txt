@@ -62,7 +62,7 @@ packages/core/test/hifabu-plugin-publish.test.mjs	不含 VerseKit（除仓库地
 packages/cli/test/login-qr-display.test.mjs	"versekit-login"	迁移代码	回归测试确认不再写入旧的二维码目录。
 AGENTS.md	git 身份 `versekit-labs`	仓库地址	仓库转移后，本仓库的提交身份仍用原名。
 docs/AGENT-WORKFLOW.md	迁移到 `versekit-labs` 之后	历史文档	记录 2026-11 迁到旧组织后 CI 恢复的经过。
-docs/AGENT-COLLAB.md	改名为 `versekit-app`|新建组织 `versekit-labs`|git 身份改为 `versekit-labs`|升为 `versekit-app` 的 owner	历史文档	保留 GitHub 组织迁移和账号标记的排查记录。
+docs/AGENT-COLLAB.md	改名为 `versekit-app`|新建组织 `versekit-labs`|git 身份改为 `versekit-labs`|升为 `versekit-app` 的 owner|新建仓库 `versekit-labs/versekit`	历史文档	保留 GitHub 组织迁移和账号标记的排查记录。
 docs/PRODUCT-DISCUSSION-2026-11-21.md	Skill `versekit-ingest`	历史文档	保留 2026-11-21 讨论时的技能名。
 docs/design/ACCOUNT-DATA-2026-12-05.md	`aud` 是 `versekit-relay`	协议常量	说明已部署的机器令牌 audience。
 scripts/seed-plan.mjs	收敛 versekit / versekit-app 的组织与品牌（R8）	历史文档	脚本按标题匹配已建的历史 issue。
