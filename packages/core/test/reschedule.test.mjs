@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 
 process.env.TZ = "Asia/Shanghai";
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-reschedule-"));
@@ -16,6 +17,7 @@ const store = await import("../src/store.mjs");
 const { reschedulePublishes, describeReschedule } = await import("../src/reschedule.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
+const { createDispatcher } = await import("../src/daemon.mjs");
 
 const PLATFORMS = ["bilibili", "douyin", "xiaohongshu", "youtube"];
 let onNativeSchedule = null;
@@ -128,9 +130,21 @@ const PEER = `
   const core = await import(input.src.index);
   const { reschedulePublishes } = await import(input.src.reschedule);
   const { createRunner } = await import(input.src.runner);
-  process.stdout.write("ready\\n");
   let out;
   try {
+    if (input.deadline) {
+      const { existsSync } = await import("node:fs");
+      const { at, passed } = input.deadline;
+      const conn = core.open();
+      const exec = conn.exec.bind(conn);
+      Date.now = () => existsSync(passed) ? at + 1 : at - 1;
+      conn.exec = (sql) => {
+        if (sql === "BEGIN IMMEDIATE") process.stdout.write("ready\\n");
+        return exec(sql);
+      };
+    } else {
+      process.stdout.write("ready\\n");
+    }
     if (input.claim) {
       const { publishId, at } = input.claim;
       const mine = core.open().prepare("SELECT account_id AS id FROM publish WHERE id = ?").get(publishId).id;
@@ -180,6 +194,27 @@ async function together(a, b) {
   await new Promise((resolve) => setTimeout(resolve, 300));
   db().exec("COMMIT");
   return Promise.all(peers.map((p) => p.done));
+}
+
+/** 子进程走到 BEGIN IMMEDIATE 后，让截止时刻过去，再释放本进程的写锁。 */
+async function rejectAfterLock(args, at, code) {
+  const was = snapshot();
+  const passed = join(process.env.HIFABU_HOME, args.requestId + ".deadline");
+  db().exec("BEGIN IMMEDIATE");
+  const peer = startPeer({ args, deadline: { at, passed } });
+  try {
+    await Promise.race([
+      peer.ready,
+      peer.done.then((out) => assert.fail(`改期进程还没等锁就结束了：${JSON.stringify(out)}`)),
+    ]);
+    writeFileSync(passed, "");
+  } finally {
+    db().exec("ROLLBACK");
+  }
+  const out = await peer.done;
+  assert.equal(out.code, code, JSON.stringify(out));
+  assert.deepEqual(snapshot(), was);
+  return out.error;
 }
 
 /** 在本进程下一个写事务开始前 / 拿到写锁后插一段操作。 */
@@ -275,6 +310,31 @@ test("ACC-reschedule-01：网页必须带时区；时区钟点和发布机不一
   assert.equal(run(shift(ids, { days: 1, timeZone: "Asia/Hong_Kong" }), { origin: "web" }).saved, true);
   // 命令行不给时区，按发布机本机时区算。
   assert.equal(run(shift(ids), { origin: "cli" }).saved, true);
+});
+
+test("ACC-reschedule-01：HTTP 网页重放 CLI 的无时区请求仍返回 400", async () => {
+  const f = card({ approve: false });
+  const args = shift([f.pub.bilibili]);
+  const dispatch = createDispatcher({ handlers: h, offline: true });
+  const call = async (origin) => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(args))]), {
+      url: "/api/publishes/reschedule",
+      method: "POST",
+      headers: { "x-vk-origin": origin, "content-type": "application/json" },
+      socket: { remoteAddress: "127.0.0.1" },
+    });
+    let status, body;
+    await dispatch(req, { writeHead(n) { status = n; }, end(data) { body = JSON.parse(data); } });
+    return { status, body };
+  };
+  const first = await call("cli");
+  assert.equal(first.status, 200);
+  assert.equal(first.body.saved, true);
+  const replay = await call("web");
+  assert.equal(replay.status, 400);
+  assert.equal(replay.body.error.code, "E_BAD_REQUEST");
+  assert.match(replay.body.error.message, /缺少时区/);
+  assert.deepEqual(await call("cli"), first);
 });
 
 const DST = [
@@ -419,6 +479,13 @@ test("ACC-reschedule-02：时间、状态、版本任何一条和看到的不一
     const err = rejected(() => run(request), "E_STALE");
     assert.deepEqual(err.conflicts.map((c) => c.publishId), [f.ids[1]]);
   }
+});
+
+test("ACC-reschedule-02：等写锁期间原定时间已到，整次拒绝", async () => {
+  const f = card();
+  const args = shift([f.pub.bilibili, f.pub.xiaohongshu], { hours: 1 });
+  const message = await rejectAfterLock(args, f.base, "E_NOT_RESCHEDULABLE");
+  assert.match(message, /已经到发布时间/);
 });
 
 // ------------------------------------------------------------------ ACC-reschedule-03
@@ -680,7 +747,25 @@ test("ACC-reschedule-04：目标时间已过 → 拒绝，建议刚过现在的�
   const out = suggestion(f.ids, [MON(20)], MON(20, 30));
   assert.equal(out.err.code, "E_TIME_PAST");
   assert.match(out.err.message, /已经过去了/);
-  assert.deepEqual(out.at, ["2027-01-04 20:31"]);
+  assert.equal(out.err.suggestedAt, MON(20, 30) + 1);
+});
+
+test("ACC-reschedule-04：当天只剩不到一秒、之后 14 天已满，仍建议最早可用的毫秒", () => {
+  const config = core.paths().configFile;
+  const was = existsSync(config) ? readFileSync(config, "utf8") : "{}";
+  writeFileSync(config, JSON.stringify({ plan: { rules: { default: { daily_cap: 1 } } } }));
+  try {
+    const f = lone();
+    for (let day = 5; day <= 18; day++) fill(f.g, "bilibili", day, 1);
+    const now = TUE(0) - 500;
+    const { err } = suggestion(f.ids, [TUE(0) - 1000], now);
+    assert.equal(err.code, "E_TIME_PAST");
+    assert.equal(err.suggestedAt, now + 1);
+    assert.deepEqual(err.suggestion, [{ publishId: f.ids[0], to: now + 1 }]);
+    assert.equal(run(moveTo(err.suggestion.map(({ publishId, to }) => [publishId, to])), { now }).saved, true);
+  } finally {
+    writeFileSync(config, was);
+  }
 });
 
 test("ACC-reschedule-04：建议不自动保存；接受时用新编号重新校验", () => {
@@ -744,6 +829,14 @@ test("ACC-reschedule-05：原时间已过、被占，或后来又改过 → 整�
   const third = run(shift(again.ids));
   run(shift([again.pub.bilibili], { hours: 1 }));
   rejected(() => run({ requestId: nextId(), items: third.undo }), "E_STALE");
+});
+
+test("ACC-reschedule-05：撤销等写锁期间原定时间已过，保留改期结果", async () => {
+  const f = card();
+  const moved = run(shift(f.ids, { hours: 3 }));
+  const args = { requestId: nextId(), items: moved.undo };
+  const message = await rejectAfterLock(args, f.base, "E_TIME_PAST");
+  assert.match(message, /已经过去了/);
 });
 
 // ------------------------------------------------------------------ ACC-publish-at-06

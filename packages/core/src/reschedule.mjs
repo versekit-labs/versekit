@@ -161,15 +161,16 @@ function apply({ requestId, content }, { origin, now }) {
   const dedupeKey = `publish.reschedule:${requestId}`;
   const requestHash = sha256(JSON.stringify(content));
   const recorded = conn.prepare("SELECT payload_json FROM event WHERE dedupe_key = ?").get(dedupeKey);
+  const { items, timeZone } = content;
+  // 网页即使重放命令行已保存的请求，也必须带时区。
+  if (origin === "web" && !timeZone) throw invalid("缺少时区，请刷新页面再试");
   if (recorded) {
     const payload = JSON.parse(recorded.payload_json);
     if (payload.requestHash !== requestHash) throw coded("E_REQUEST_REUSED", "这个请求编号已经用于另一份内容，换一个新编号");
     return payload.result;
   }
 
-  const { items, timeZone } = content;
   const shifting = checkShape(content);
-  if (origin === "web" && !timeZone) throw invalid("缺少时区，请刷新页面再试");
   const seenClock = timeZone == null ? null : zoneClock(timeZone);
 
   const facts = loadFacts(items.map((i) => i.publishId));
@@ -282,13 +283,14 @@ function apply({ requestId, content }, { origin, now }) {
  * publish.reschedule。校验、写入、请求记录和事件在同一个 BEGIN IMMEDIATE 事务里。
  * origin 为 "web" 时必须带时区。
  */
-export function reschedulePublishes(args, { origin = "cli", now = Date.now() } = {}) {
+export function reschedulePublishes(args, { origin = "cli", now } = {}) {
   const request = normalise(args);
   const conn = open();
   const { timeout } = conn.prepare("PRAGMA busy_timeout").get();
   conn.exec(`PRAGMA busy_timeout = ${BUSY_WAIT_MS}`);
   try {
-    return inTransaction(() => apply(request, { origin, now }), { immediate: true });
+    // 等到写锁后再取时间，排期和撤销的截止时刻可能在等锁时经过。
+    return inTransaction(() => apply(request, { origin, now: now ?? Date.now() }), { immediate: true });
   } finally {
     conn.exec(`PRAGMA busy_timeout = ${Number(timeout)}`);
   }

@@ -324,14 +324,14 @@ export function groupViolations(entries, now) {
  */
 export function suggestGroup(entries, now) {
   const targets = entries.map((e) => e.at);
-  const nextMinute = Math.ceil((now + 1) / 60e3) * 60e3;
+  const firstFuture = Math.floor(now) + 1;
   const inRange = (at, i) => Math.abs(calendarDay(at) - calendarDay(targets[i])) <= SUGGEST_RANGE_DAYS;
   const fits = (ats) =>
     ats.every((at, i) => at > now && inRange(at, i) && !violationAt(at, takenBeside(entries, ats, i), entries[i].rules));
   const edges = (base, sides) => {
     const out = new Set([0]);
     entries.forEach((e, i) => {
-      out.add(nextMinute - base[i]);
+      out.add(firstFuture - base[i]);
       const others = [...e.taken, ...base.filter((_, j) => j !== i && entries[j].accountId === e.accountId)];
       // 批内两条一起平移，间距不变，只有和批外稿的边界能解开冲突。
       for (const t of others) for (const side of sides) out.add(t + side * e.rules.minGapMs - base[i]);
@@ -364,7 +364,7 @@ export function suggestGroup(entries, now) {
       const [y, mo, d] = wallOf(at);
       const start = atWall([y, mo, d + k]).at;
       deltas.add(start - at);
-      deltas.add(start - 60e3 - at);
+      deltas.add(start - 1 - at);
     }
   });
   for (const delta of [...deltas].sort((a, b) => Math.abs(a) - Math.abs(b) || b - a)) {
