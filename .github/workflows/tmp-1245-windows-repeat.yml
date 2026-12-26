@@ -1,0 +1,37 @@
+name: Issue 1245 Windows repeats
+
+on:
+  push:
+    branches: [issue-1245]
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: Issue 1245 targeted Windows tests x10
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run both regressions in sequence ten times
+        shell: pwsh
+        run: |
+          $pattern = 'a failed progress and receipt save leaves the direct upload running$|work push survives an unreadable queue record with publisher reachable$'
+          for ($i = 1; $i -le 10; $i++) {
+            Write-Host "Windows repeat $i/10"
+            $output = node --test --test-reporter=tap --test-name-pattern=$pattern packages/cli/test/maker-inbox.test.mjs
+            $code = $LASTEXITCODE
+            $output | Write-Output
+            if ($code -ne 0) { exit $code }
+            if (($output -notcontains '# pass 2') -or ($output -notcontains '# skipped 0')) {
+              throw "Expected both regression tests to pass without skips"
+            }
+          }
