@@ -45,6 +45,12 @@ export class FeedbackError extends Error {
   }
 }
 
+export function feedbackDisplayId(id, email) {
+  const at = email?.indexOf("@") ?? -1;
+  const prefix = at > 0 ? email.slice(0, at).replace(/[\p{Cc}\p{Cf}]/gu, "").trim() : "";
+  return prefix ? `${prefix}-${id}` : id;
+}
+
 function privateDirectory(path, create) {
   if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
   const info = lstatSync(path, { throwIfNoEntry: false });
@@ -508,11 +514,12 @@ export function openFeedbackStore(dataDir, {
         };
       },
 
-      list(userId, { limit, offset }) {
+      list(userId, { limit, offset }, emailFor) {
         if (userId !== null && isDeleting(userId)) return { feedback: [], nextOffset: null };
         const candidates = userId === null ? listAll.all(limit + 1, offset) : listOwn.all(userId, limit + 1, offset);
         const feedback = candidates.slice(0, limit).filter((row) => !isDeleting(row.user_id)).map((row) => ({
           ...summary(row),
+          ...(emailFor && { displayId: feedbackDisplayId(row.id, emailFor(row.user_id)) }),
           ...(userId === null && {
             supplemented: row.status === "received" && visible(row, clock()) &&
               Boolean(hasReply.get(row.id)),
@@ -521,9 +528,13 @@ export function openFeedbackStore(dataDir, {
         return { feedback, nextOffset: candidates.length > limit ? offset + limit : null };
       },
 
-      show(userId, id) {
+      show(userId, id, emailFor) {
         const row = liveRow(userId, id);
-        return row ? details(row, userId === null) : null;
+        if (!row) return null;
+        return {
+          ...details(row, userId === null),
+          ...(emailFor && { displayId: feedbackDisplayId(row.id, emailFor(row.user_id)) }),
+        };
       },
 
       ask(id, { revision, body }, actor) {

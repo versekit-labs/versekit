@@ -1,6 +1,11 @@
 import { imageMaxBytes, imageTimeoutMs } from "./feedback-image.mjs";
 import { cloudCommands, cloudRoute } from "./transport.mjs";
 
+export function canonicalFeedbackId(value) {
+  if (typeof value !== "string" || value.length > 512) return null;
+  return /(?:^|[\s\S]-)(F-[1-9][0-9]{0,18})(?![\s\S])/.exec(value)?.[1] ?? null;
+}
+
 function feedbackRoute(name, input) {
   const hasId = cloudCommands.get(name).http.path.includes("/:id");
   const fromStdin = Buffer.isBuffer(input);
@@ -19,10 +24,8 @@ function feedbackRoute(name, input) {
     }
   }
   if (hasId) {
-    const { id } = fields;
-    // An invalid ID must never select a different resource through coercion or URL normalization.
-    if (typeof id !== "string" || !id) return { ...cloudRoute(name, { id: "!" }), fields };
-    if (id === "." || id === "..") return cloudRoute(name, { ...fields, id: "!" });
+    if (typeof fields.id !== "string" || !fields.id) return { ...cloudRoute(name, { id: "!" }), fields };
+    fields = { ...fields, id: canonicalFeedbackId(fields.id) ?? "!" };
   }
   if (cloudCommands.get(name).http.binaryOutput && !/^[A-Za-z0-9_-]{1,128}$/.test(fields.clientId ?? "")) {
     return cloudRoute(name, { ...fields, clientId: "!" });
@@ -42,7 +45,7 @@ export async function callFeedback(origin, name, input = {}, headers = {}, binar
     delete fields.mediaType;
     if (!Buffer.isBuffer(body) || body.length > imageMaxBytes) {
       throw Object.assign(new Error("截图格式或大小超出限制。请修正后补传这一张。"), {
-        code: "feedback_image_rejected", id: input.id, position: input.position, imageStatus: "missing",
+        code: "feedback_image_rejected", id: canonicalFeedbackId(input.id), position: input.position, imageStatus: "missing",
         ...(input.round !== undefined && { round: input.round }),
       });
     }
@@ -64,7 +67,7 @@ export async function callFeedback(origin, name, input = {}, headers = {}, binar
   } catch {
     if (binaryInput) {
       throw Object.assign(new Error("暂未确认 Hifabu 收到这张截图，请检查网络后按原位置补传。"), {
-        code: "feedback_image_failed", status: response?.status, id: input.id, position: input.position, imageStatus: "missing",
+        code: "feedback_image_failed", status: response?.status, id: canonicalFeedbackId(input.id), position: input.position, imageStatus: "missing",
         ...(input.round !== undefined && { round: input.round }),
       });
     }
