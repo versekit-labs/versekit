@@ -1,4 +1,4 @@
-import { atomicWriteSync, isWindowsFileBusy, readStateFileSync, retryFileSync } from "../../core/src/atomic-file.mjs";
+import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readStateFileSync, retryFileSync } from "../../core/src/atomic-file.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, copyFileSync, fstatSync, futimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -20,8 +20,6 @@ import { createCloudHandlers } from "./cloud.mjs";
 import { createMakerInbox, directRetryDelay, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
 import { checkPluginUpdate } from "./maker-update.mjs";
-import { makerFeedback, statsCacheDir } from "./maker-stats.mjs";
-import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 
 const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
   ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments", "limit", "offset"].map((name) => [`--${name}`, name])]);
@@ -975,8 +973,6 @@ function printHuman(name, data) {
     }
   } else if (name === "work.push") {
     console.log(formatWorkPush(data).join("\n"));
-  } else if (name === "stats.feedback") {
-    console.log(formatFeedback(data).join("\n"));
   } else if (name === "project.prepare") {
     console.log(data.manifest);
   } else if (name === "delivery.retarget") {
@@ -1004,6 +1000,19 @@ function printHuman(name, data) {
   }
 }
 
+async function loadMakerStats(options) {
+  const file = new URL("./maker-stats.mjs", import.meta.url);
+  try {
+    const { createMakerStats } = await import(file.href);
+    return createMakerStats(options, { atomicWrite, isWindowsFileBusy, readStateFile });
+  } catch (error) {
+    if (error.code !== "ERR_MODULE_NOT_FOUND" || error.url !== file.href) throw error;
+    const code = "stats_module_missing";
+    console.error(`[stats] ${code}`);
+    throw Object.assign(new Error("缺少作品数据文件 maker-stats.mjs，请重新安装 Hifabu 插件。"), { code });
+  }
+}
+
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const human = !flags["--json"] && (flags["--human"] || pos[0] === "group" || pos[0] === "stats");
 const out = (data) => console.log(JSON.stringify(data, null, 2));
@@ -1011,13 +1020,14 @@ const out = (data) => console.log(JSON.stringify(data, null, 2));
 try {
   if (Object.hasOwn(flags, "--data") && !flags["--data"]) throw new Error("--data 需要目录路径。");
   const dataDir = resolve(flags["--data"] ?? join(homedir(), ".local", "state", "hifabu", "maker"));
+  const statsCacheDir = join(dataDir, "stats");
   const offline = Boolean(flags["--offline"]);
   const lockPath = join(dataDir, "uploader.lock");
   const log = (message) => console.error(message);
   const makeCloud = () => createCloudHandlers({
     offline, openBrowser, log, credentialsDir: dataDir,
     credentialName: "device.json", persistMachineToken: false, defaultRole: "maker",
-    onSignOut: () => rmSync(statsCacheDir(dataDir), { recursive: true, force: true }),
+    onSignOut: () => rmSync(statsCacheDir, { recursive: true, force: true }),
   });
   const cloud = makeCloud();
   const connection = (api = cloud) => {
@@ -1131,6 +1141,10 @@ try {
       if (["work.push", "delivery.list", "delivery.show", "delivery.retarget", "group.list", "status"].includes(command.name)) {
         await cloud.prepareEnvironmentCredential();
       }
+      const stats = command.name === "stats.feedback" ? await loadMakerStats({
+        directory: statsCacheDir, access: () => cloud.statsAccess(),
+        projectId: () => findProjectId(process.cwd()), deliveries: () => readJson(deliveryLog(dataDir)) ?? {},
+      }) : null;
       const handlers = {
         ...cloud,
         ...(userFeedback && (await import("./maker-feedback.mjs")).createUserFeedback(
@@ -1154,10 +1168,7 @@ try {
         },
         "project.prepare": (args) => prepareProject(dataDir, args),
         "delivery.retarget": (args) => retargetDelivery(dataDir, state, uploadQueue, makerConnection(), args),
-        "stats.feedback": (args) => makerFeedback({
-          dataDir, access: cloud.statsAccess(), args, projectId: findProjectId(process.cwd()),
-          deliveries: readJson(deliveryLog(dataDir)) ?? {},
-        }),
+        "stats.feedback": stats?.run,
       };
       // 先读清单：交付成功后记下这一期。
       let pushed;
@@ -1203,7 +1214,8 @@ try {
         ? await checkPluginUpdate({ dataDir, offline })
         : undefined;
       if (human) {
-        printHuman(command.name, data);
+        if (stats) console.log(stats.format(data).join("\n"));
+        else printHuman(command.name, data);
         if (update) console.log(update.message);
       } else out({ ...data, ok: true, ...(update && { update }) });
     }

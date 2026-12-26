@@ -22,6 +22,7 @@ const packageFiles = [
   "bin/hifabu",
   "bin/hifabu-runtime",
   "lib/hifabu.mjs",
+  "lib/maker-stats.mjs",
   "lib/user-feedback.mjs",
   "skills/feedback/SKILL.md",
   "skills/handoff/SKILL.md",

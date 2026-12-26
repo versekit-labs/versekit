@@ -6,8 +6,23 @@ import { MAKER_COMMANDS, CLOUD_COMMANDS } from "../packages/core/src/commands.mj
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = "packages/cli/src/maker.mjs";
-const feedbackEntry = "packages/cli/src/maker-feedback.mjs";
-const sharedTransport = "packages/cloud/src/transport.mjs";
+const lazyModules = [
+  {
+    entry: "packages/cli/src/maker-feedback.mjs",
+    file: "lib/user-feedback.mjs",
+    factory: "createUserFeedback",
+    shared: "packages/cloud/src/transport.mjs",
+  },
+  {
+    entry: "packages/cli/src/maker-stats.mjs",
+    file: "lib/maker-stats.mjs",
+    factory: "createMakerStats",
+    shared: "packages/core/src/atomic-file.mjs",
+  },
+];
+const lazySpecifiers = new Map(lazyModules.map(({ entry: source, file }) => [
+  "./" + posix.relative(posix.dirname(entry), source), "./" + posix.basename(file),
+]));
 const registry = "packages/core/src/commands.mjs";
 const buildScript = "scripts/build-maker-client.mjs";
 const pluginPath = "plugins/hifabu";
@@ -49,7 +64,7 @@ function projectFeedbackImage(source) {
 
 // The maker sources use static named imports and named declarations. Preserve one
 // lexical scope per module and fail the build if a source uses a different form.
-function link(entryFile, { feedback = false } = {}) {
+function link(entryFile, lazy) {
   const builtins = new Map();
   const modules = new Map();
   const visiting = new Set();
@@ -75,7 +90,7 @@ function link(entryFile, { feedback = false } = {}) {
         }
         if (!specifier.startsWith(".")) throw new Error(`制作机模块 ${file} 引用了 ${specifier}`);
         const dependency = posix.normalize(posix.join(posix.dirname(file), specifier));
-        if (feedback && dependency === sharedTransport) return `const { ${names} } = transport;`;
+        if (dependency === lazy?.shared) return `const { ${names} } = shared;`;
         visit(dependency);
         return `const { ${names} } = modules[${JSON.stringify(dependency)}];`;
       }
@@ -85,11 +100,14 @@ function link(entryFile, { feedback = false } = {}) {
         return line.slice("export ".length);
       }
       if (/^(?:import|export)\b/.test(line)) throw new Error(`制作机模块 ${file} 有无法构建的声明：${line}`);
-      if (file === entry) return line.replace('import("./maker-feedback.mjs")', 'import("./user-feedback.mjs")');
+      if (file === entry) {
+        return line.replace(/(import\(|new URL\()"([^"]+)"/g, (original, prefix, specifier) =>
+          lazySpecifiers.has(specifier) ? `${prefix}"${lazySpecifiers.get(specifier)}"` : original);
+      }
       return line;
     });
     visiting.delete(file);
-    const isEntry = !feedback && file === entryFile;
+    const isEntry = !lazy && file === entryFile;
     if (isEntry && exports.length) throw new Error("制作机入口不能有导出");
     const declaration = isEntry ? "await (async () => {" : `modules[${JSON.stringify(file)}] = (() => {`;
     const content = body.join("\n");
@@ -100,10 +118,10 @@ function link(entryFile, { feedback = false } = {}) {
   const imports = [...builtins].map(([name, binding]) => `import * as ${binding} from ${JSON.stringify(name)};`);
   const outputs = [...modules.values()].map(({ output }) => output);
   const moduleBody = ["const modules = Object.create(null);", ...outputs];
-  const sections = feedback
-    ? ["export function createUserFeedback(options, transport) {",
+  const sections = lazy
+    ? [`export function ${lazy.factory}(options, shared) {`,
       ...moduleBody.map((section) => section.split("\n").map((line) => line ? "  " + line : line).join("\n")),
-      `  return modules[${JSON.stringify(entryFile)}].createUserFeedback(options);\n}`]
+      `  return modules[${JSON.stringify(entryFile)}].${lazy.factory}(options);\n}`]
     : moduleBody;
   const body = [...imports, ...sections].join("\n\n") + "\n";
   return { body, inputHashes: new Map([...modules].map(([file, { digest }]) => [file, digest])) };
@@ -132,7 +150,7 @@ function bundle(file, { body, inputHashes }) {
 const main = link(entry);
 for (const [file, bytes] of artifacts) main.inputHashes.set(posix.join(pluginPath, file), sha256(bytes));
 bundle("lib/hifabu.mjs", main);
-bundle("lib/user-feedback.mjs", link(feedbackEntry, { feedback: true }));
+for (const lazy of lazyModules) bundle(lazy.file, link(lazy.entry, lazy));
 for (const [file, bytes] of artifacts) {
   const path = join(out, file);
   mkdirSync(dirname(path), { recursive: true });
