@@ -527,14 +527,17 @@ async function recoverSubmission({ publishId, accountId, signal }) {
 
 async function readBack({ token, id, signal, clientId, guard }) {
   // 刚上传完偶尔读不到：退避读几次。仍读不到不是「没发」（视频多半在），是「结果待确认」，绝不重传。
+  let lastError;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const data = await callApi("/videos", { token, query: { part: "snippet,status", id }, signal });
+      lastError = null;
       quota.spend(clientId, "list");
       const item = data.items?.find((v) => v.id === id);
       if (item) return item;
     } catch (err) {
       const e = guard(err);
+      lastError = e;
       if (["auth", "platform_reject"].includes(e.code) || e.pause) {
         const out = new AdapterError("result_unconfirmed", `视频 ${id} 已上传，但回读核实失败（${String(e.message).slice(0, 160)}）：到 YouTube Studio 核对状态与可见性；没有重传`);
         out.pause = e.pause;
@@ -544,7 +547,7 @@ async function readBack({ token, id, signal, clientId, guard }) {
     }
     await sleepMs(backoffBaseMs() * 2 ** attempt, signal);
   }
-  throw new AdapterError("result_unconfirmed", `视频 ${id} 已上传，但回读读不到它：到 YouTube Studio 核对有没有这条视频；没有重传`);
+  throw new AdapterError("result_unconfirmed", `视频 ${id} 已上传，但回读读不到它：到 YouTube Studio 核对有没有这条视频；没有重传`, { cause: lastError });
 }
 
 async function setThumbnail({ token, id, file, signal, clientId }) {

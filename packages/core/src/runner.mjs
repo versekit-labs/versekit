@@ -59,23 +59,23 @@ export function createRunner({
       const stillCurrent = () => Boolean(db().prepare(
         "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until=?",
       ).get(r.id, r.attempts, r.heartbeat_at, r.lease_until));
-      const recoverRun = (state, errorMessage = null) => {
+      const recoverRun = (state, attemptCount, errorMessage = null) => {
         const next = db().prepare(
           `UPDATE run SET state=?, attempts=?, lease_until=NULL, last_error=?, run_after=NULL
             WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until=? RETURNING *`,
-        ).get(state, attempts, errorMessage, r.id, r.attempts, r.heartbeat_at, r.lease_until);
+        ).get(state, attemptCount, errorMessage, r.id, r.attempts, r.heartbeat_at, r.lease_until);
         if (!next) return false;
         if (runnable && matchesInternationalExecution(r)) recordInternationalExecution(next);
         emit({
           type: "run.interrupted", severity: "warn",
-          payload: { runId: r.id, kind: r.kind, target: r.target_id, attempts, error_code: "interrupted", message: "租约过期（进程中断）" },
-          dedupeKey: `run:${r.id}:interrupted:${attempts}`,
+          payload: { runId: r.id, kind: r.kind, target: r.target_id, attempts: attemptCount, error_code: "interrupted", message: "租约过期（进程中断）" },
+          dedupeKey: `run:${r.id}:interrupted:${attemptCount}`,
         });
         log(`[runner] 租约过期 ${r.kind} ${r.target_id} → ${state}`);
         return true;
       };
       if (runnable) {
-        const recovered = await handlers.recoverRecordedPublish?.(publish, stillCurrent, () => recoverRun("done"));
+        const recovered = await handlers.recoverRecordedPublish?.(publish, stillCurrent, () => recoverRun("done", r.attempts));
         if (recovered) continue;
       }
       submissionTransaction(() => {
@@ -85,7 +85,7 @@ export function createRunner({
           ? handlers.recordedPublishError?.(current) : null;
         const unconfirmed = recorded?.code === "result_unconfirmed";
         const state = unconfirmed ? "done" : terminal ? "failed" : "queued";
-        if (recoverRun(state, unconfirmed ? null : "租约过期（进程中断）") && unconfirmed) applyPublishError(r.target_id, recorded);
+        if (recoverRun(state, attempts, unconfirmed ? null : "租约过期（进程中断）") && unconfirmed) applyPublishError(r.target_id, recorded);
       });
     }
   }
@@ -330,7 +330,7 @@ export function createRunner({
             publishSubmissionLedger(publish.platform).hasPublishClick(publish.id)) {
           // The submit may already have succeeded. Give the sweeper the run
           // even when there are no publish attempts left.
-          const message = "发布结果未写入，等待核对平台记录";
+          const message = "发布结果尚未确认，等待核对平台记录";
           db().prepare("UPDATE run SET lease_until=0, last_error=? WHERE id=?").run(message, run.id);
           emit({
             type: "publish.attempt_failed", severity: "warn", publishId: publish.id,

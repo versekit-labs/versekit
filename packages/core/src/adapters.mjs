@@ -626,7 +626,15 @@ export function buildHandlers(adapters, {
         return applied;
       } catch (err) {
         if (!stillCurrent()) return { skipped: true };
-        if (savingResult && tracked && publishSubmissionLedger(row.platform).hasPublishClick(publishId)) throw err;
+        if (tracked) {
+          const submission = publishSubmissionLedger(row.platform).read(publishId);
+          const interrupted = controller.signal.aborted ||
+            ["timeout", "network_unreachable"].includes(err?.cause?.code ?? err?.code);
+          // Leave an interrupted publish with a known ID for the same read-only
+          // sweep used after a crash or an interrupted result write.
+          if (submission && (savingResult ||
+              (interrupted && submission.platformId && adapter.adapter.recoverSubmission))) throw err;
+        }
         const paused = recordPublishPause(publishId, row, err);
         if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });

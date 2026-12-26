@@ -459,6 +459,32 @@ for (const platform of INTERNATIONAL_SUBMISSION_PLATFORMS) {
   });
 }
 
+test("ACC-intl-submit-02 只读核对用自己的超时，超时后不再查询", async () => {
+  const { id, runId } = queuedPublish();
+  core.transitionPublish(id, "auto_running");
+  const ledger = publishSubmissionLedger("tiktok");
+  const reservation = ledger.reserve(id);
+  ledger.setPlatformId(id, reservation, "remote-id");
+  db().prepare("UPDATE run SET state='running', lease_until=0, attempts=? WHERE id=?").run(MAX_ATTEMPTS - 1, runId);
+  let reads = 0;
+  let signal;
+  const handlers = buildHandlers([{ platform: "tiktok", publish: "web", collect: "none", adapter: {
+    publish() { assert.fail("恢复不能重新提交"); },
+    recoverSubmission({ signal: recoverySignal }) {
+      reads++;
+      signal = recoverySignal;
+      return new Promise(() => {});
+    },
+  } }], { publishTimeoutMs: 25 });
+  await createRunner({ handlers }).sweep();
+  await createRunner({ handlers }).sweep();
+  assert.equal(reads, 1);
+  assert.equal(signal.aborted, true);
+  assert.equal(publishRow(id).error_code, "result_unconfirmed");
+  assert.equal(runRow(runId).state, "done");
+  assert.equal(runRow(runId).attempts, MAX_ATTEMPTS - 1);
+});
+
 test("ACC-intl-submit-07 迟到的只读查询不能覆盖经确认的人工重发", async () => {
   const { id, runId } = queuedPublish();
   core.transitionPublish(id, "auto_running");

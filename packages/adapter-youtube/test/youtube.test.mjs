@@ -21,7 +21,7 @@ const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { loadAdapters, buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
-const { createRunner } = await import("../../core/src/runner.mjs");
+const { createRunner, MAX_ATTEMPTS } = await import("../../core/src/runner.mjs");
 const { buildEventCard } = await import("../../core/src/cards.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { publishInputFor, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
@@ -531,6 +531,49 @@ test("ACC-intl-submit-02/04 末片回执丢失后会话 404，重领不再上传
   assert.equal(row(id).state, "published");
   assert.equal(inserts(), 1);
 });
+
+for (const [label, mockState, expected, error] of [
+  ["已发布", {}, "published", null],
+  ["处理失败", { uploadStatus: "failed" }, "failed", "platform_reject"],
+  ["查不到", { missingAfterUpload: 99 }, "notify_pending", "result_unconfirmed"],
+]) {
+  test(`ACC-intl-submit-02 YouTube 最后一次发布的状态请求超时，重启后只读核对：${label}`, async () => {
+    reset(mockState);
+    const id = plan(await connectedAccount(), { video: fakeMp4(5, { size: CHUNK / 2 }) });
+    const ledger = publishSubmissionLedger("youtube");
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    mock.state.beforeVideoResponse = () => {
+      entered.resolve();
+      return resume.promise;
+    };
+    const runRow = () => db().prepare("SELECT state, attempts FROM run WHERE kind='publish' AND target_id=?").get(id);
+    db().prepare("UPDATE run SET attempts=? WHERE kind='publish' AND target_id=?").run(MAX_ATTEMPTS - 1, id);
+    const run = createRunner({ handlers: buildHandlers(adapters, { publishTimeoutMs: 2000 }) }).tick();
+    let videoId;
+    try {
+      await entered.promise;
+      videoId = ledger.read(id)?.platformId;
+      assert.ok(videoId);
+      await run;
+      assert.deepEqual({ ...runRow() }, { state: "running", attempts: MAX_ATTEMPTS - 1 });
+      assert.equal(calls("/youtube/v3/videos", "GET").length, 1);
+    } finally {
+      delete mock.state.beforeVideoResponse;
+      resume.resolve();
+    }
+
+    store.migrateInternationalSubmissions();
+    await drain();
+    assert.equal(row(id).state, expected);
+    assert.equal(row(id).error_code, error);
+    assert.deepEqual({ ...runRow() }, { state: "done", attempts: MAX_ATTEMPTS - 1 });
+    assert.equal(inserts(), 1);
+    assert.equal(mock.state.puts.filter(({ kind }) => kind === "chunk").length, 1);
+    assert.deepEqual(calls("/youtube/v3/videos", "GET").map(({ query }) => query.id), [videoId, videoId]);
+    assert.equal(ledger.hasPublishClick(id), expected !== "failed");
+  });
+}
 
 test("ACC-intl-submit-01/03 账本写入失败不传末片，非末片失败仍能重试", async () => {
   reset({ sessionExpired: true });

@@ -17,7 +17,7 @@ const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { loadAdapters, buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
-const { createRunner } = await import("../../core/src/runner.mjs");
+const { createRunner, MAX_ATTEMPTS } = await import("../../core/src/runner.mjs");
 const { publishInputFor, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.mjs");
@@ -401,6 +401,43 @@ test("ACC-intl-submit-02/06 租约用完后按 publish_id 只读恢复四种结�
     assert.equal(store.hasTikTokSubmission(id), platformState !== "FAILED");
   }
 });
+
+for (const [status, expected, error] of [
+  ["PUBLISH_COMPLETE", "published", null],
+  ["SEND_TO_USER_INBOX", "draft_pending", null],
+  ["FAILED", "failed", "asset_invalid"],
+  ["PROCESSING_UPLOAD", "notify_pending", "result_unconfirmed"],
+]) {
+  test(`ACC-intl-submit-02 最后一次发布的状态请求超时，重启后只读核对 ${status}`, async () => {
+    const draft = status === "SEND_TO_USER_INBOX";
+    reset({ statusSequence: [status], failReason: "file_format_check_failed" });
+    const id = plan(await connectedAccount(), { edit: draft ? { draft: true } : { privacy: "SELF_ONLY" } });
+    const statusPath = "/v2/post/publish/status/fetch/";
+    const hold = holdResponse(statusPath);
+    const runRow = () => db().prepare("SELECT state, attempts FROM run WHERE kind='publish' AND target_id=?").get(id);
+    db().prepare("UPDATE run SET attempts=? WHERE kind='publish' AND target_id=?").run(MAX_ATTEMPTS - 1, id);
+    const run = createRunner({ handlers: buildHandlers(adapters, { publishTimeoutMs: 2000 }) }).tick();
+    try {
+      await hold.entered;
+      assert.equal(publishSubmissionLedger("tiktok-api").read(id)?.platformId, "v_pub_1");
+      await run;
+      assert.deepEqual({ ...runRow() }, { state: "running", attempts: MAX_ATTEMPTS - 1 });
+      assert.equal(calls(statusPath).length, 1);
+    } finally {
+      hold.release();
+    }
+
+    store.migrateInternationalSubmissions();
+    await drain();
+    assert.equal(row(id).state, expected);
+    assert.equal(row(id).error_code, error);
+    assert.deepEqual({ ...runRow() }, { state: "done", attempts: MAX_ATTEMPTS - 1 });
+    assert.equal(mock.state.requests.filter(({ path }) => path.endsWith("/init/")).length, 1);
+    assert.deepEqual(calls(statusPath).map(({ body }) => JSON.parse(body).publish_id), ["v_pub_1", "v_pub_1"]);
+    assert.equal(publishSubmissionLedger("tiktok-api").hasPublishClick(id), status !== "FAILED");
+    assert.equal(store.hasTikTokSubmission(id), status !== "FAILED");
+  });
+}
 
 test("Direct Post：人打开的开关、AI 生成标记都进请求", async () => {
   reset({ duetDisabled: false });

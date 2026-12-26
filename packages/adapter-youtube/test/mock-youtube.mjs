@@ -154,6 +154,7 @@ export async function startMock(opts = {}) {
       return json(res, 200, { items: state.channel ? [{ id: state.channel.id, snippet: { title: state.channel.title, thumbnails: { default: { url: state.channel.avatar } } } }] : [] });
     }
     if (url.pathname === "/youtube/v3/videos" && req.method === "GET") {
+      await state.beforeVideoResponse?.();
       if (state.listStatuses.length) {
         const status = state.listStatuses.shift();
         if (status === 403) return gerr(res, status, "quotaExceeded", "The daily quota was exceeded.");
