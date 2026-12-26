@@ -154,6 +154,7 @@ const COLUMNS = {
     approved_now: "INTEGER NOT NULL DEFAULT 0 CHECK (approved_now IN (0, 1))",
     acked_at: "INTEGER",
     skipped_individually: "INTEGER NOT NULL DEFAULT 0 CHECK (skipped_individually IN (0, 1))",
+    requested_at: "INTEGER",
   },
   work: { source: "TEXT" },
   cut: { rev: "INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0)" },

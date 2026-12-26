@@ -1357,7 +1357,9 @@ window.VKPanel = function createPanel(state) {
     const tkProb = blocked(p) ? `<div class="pbk" role="alert">${blockerHtml(p)}</div>` : "";
     const login = loginAdvisory(p) ? `<div class="tk-note">${pendingLoginHtml(p)}</div>` : "";
     const missed = reconfirmReason(p);
-    return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}" data-account-id="${esc(loginAccountId(p))}"${blocked(p) ? " data-tk-blocked" : ""}>${head}${tkProb}${duplicateHint(p)}${login}${missed ? `<div class="tk-note">${esc(missed)}</div>` : ""}` +
+    const schedule = p.state === "pending_confirm" && p.shifted
+      ? `<div class="tk-note">建议发布时间 ${esc(when(p.scheduledAt).text)}（原定${esc(when(p.originalAt).text)}，已顺延）</div>` : "";
+    return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}" data-account-id="${esc(loginAccountId(p))}"${blocked(p) ? " data-tk-blocked" : ""}>${head}${tkProb}${duplicateHint(p)}${login}${missed ? `<div class="tk-note">${esc(missed)}</div>` : ""}${schedule}` +
       `<div class="tk-note">发之前由你来选：隐私级别、谁能互动、文案。没选隐私级别不能 Post。</div>` +
       `<div class="tk-grid" data-tk-form>${tkForm(p, t, c)}</div>` +
       (work.ai_generated === false ? "" : `<div class="tk-ai"><b>AI 生成</b><span>这支视频是 AI 生成的，发布时会带 TikTok 的 AI 生成标记（is_aigc）。</span></div>`) +

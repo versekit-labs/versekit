@@ -121,23 +121,28 @@ test("间隔超过 30 分钟不算撞车；窗口边缘外的排期也参与检�
   assert.ok(!res.cards.some((x) => x.title === "次日零点后"), "窗口外的作品本身不出卡");
 });
 
-test("ACC-calendar-03：改期移动整个作品的所有 publish，同时挪队列，状态不变", () => {
+test("ACC-calendar-03 / ACC-publish-at-06：改期移动整个作品的所有 publish，同时挪队列，状态不变", () => {
   const day = nextDay();
   const { workId, pubs } = schedule("要改期", day + 8 * H, [bili, tiktok]);
   const to = day + 15 * H;
+  for (const id of pubs) db().prepare("UPDATE publish SET requested_at = ? WHERE id = ?").run(day + 7 * H, id);
   const res = sched.moveSchedule({ workId, at: to });
   assert.equal(res.saved, true);
   assert.equal(res.from, day + 8 * H);
   assert.equal(res.moved.length, 2);
   for (const id of pubs) {
-    const row = db().prepare("SELECT scheduled_at, state FROM publish WHERE id=?").get(id);
+    const row = db().prepare("SELECT scheduled_at, requested_at, state FROM publish WHERE id=?").get(id);
     assert.equal(row.scheduled_at, to);
+    assert.equal(row.requested_at, null);
     assert.equal(row.state, "queued");
     const run = db().prepare("SELECT run_after FROM run WHERE kind='publish' AND target_id=? AND state='queued'").get(id);
     assert.equal(run.run_after, to, "队列不跟着挪，就会按旧时间发出去");
   }
   const ev = db().prepare("SELECT payload_json FROM event WHERE type='schedule.moved' ORDER BY created_at DESC LIMIT 1").get();
   assert.equal(JSON.parse(ev.payload_json).workId, workId);
+  const undo = sched.moveSchedule({ workId, at: res.from });
+  assert.equal(undo.saved, true);
+  for (const id of pubs) assert.equal(db().prepare("SELECT requested_at FROM publish WHERE id = ?").get(id).requested_at, null);
 });
 
 test("ACC-flowfix-03：改期拦截过去时间，用本地时分报错", () => {
@@ -264,4 +269,30 @@ test("--group：按组过滤；不同组的同平台账号不算撞车", () => {
   assert.equal(byName.conflicts.length, 0, "不同组的同平台账号不是同一个号，不算撞车");
   assert.deepEqual(sched.listSchedule({ ...window(day), group: "grp_a" }).cards.map((c) => c.workId), [wa.workId]);
   assert.throws(() => sched.listSchedule({ ...window(day), group: "没有的组" }), (e) => e.code === "E_GROUP_NOT_FOUND");
+});
+
+test("ACC-publish-at-04/10 指定时间只往后排，满额顺延按发布机夏令时的同一钟点", async () => {
+  const { placeRequestedTime } = await import("../src/schedule-rules.mjs");
+  const previousTz = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const instant = Date.parse("2027-03-14T09:00:00+08:00");
+    const now = instant - 3600e3;
+    const rules = { dailyCap: 10, minGapMs: 10 * 60e3 };
+    assert.equal(new Date(instant).getHours(), 20);
+    assert.equal(placeRequestedTime(instant, [], rules, now).suggestedAt, instant);
+    assert.deepEqual(placeRequestedTime(instant, [instant + 5 * 60e3], rules, now), {
+      suggestedAt: instant + 15 * 60e3, scheduleReason: "min_gap",
+    });
+    const fullDay = Array.from({ length: 10 }, (_, i) => instant - (i + 1) * 3600e3);
+    const next = Date.parse("2027-03-14T20:00:00-04:00");
+    assert.equal(next - instant, 23 * 3600e3);
+    assert.deepEqual(placeRequestedTime(instant, fullDay, rules, now), {
+      suggestedAt: next, scheduleReason: "daily_cap",
+    });
+    assert.equal(placeRequestedTime(instant, [...fullDay, next + 5 * 60e3], rules, now).suggestedAt, next + 15 * 60e3);
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  }
 });

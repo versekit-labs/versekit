@@ -27,7 +27,7 @@ const count = (sql, ...params) => core.open().prepare(sql).get(...params).n;
 
 // ---------------------------------------------------------------- 旧库升级
 
-test("ACC-v2-cut-02 旧库升级：publish 的 UNIQUE 去掉，成片补齐，快照/任务/发布 id 不变；跑两次不重复建成片", () => {
+test("ACC-v2-cut-02 / ACC-arch-09 旧库升级：publish 的 UNIQUE 去掉，成片补齐，快照/任务/发布 id 不变；跑两次不重复建成片", () => {
   const { db } = core.ensureDirs();
   const old = new DatabaseSync(db);
   // 升级前的真实表结构：publish 带 UNIQUE(work_id, account_id)，snapshot/followup 引用 publish(id)。
@@ -64,7 +64,15 @@ test("ACC-v2-cut-02 旧库升级：publish 的 UNIQUE 去掉，成片补齐，�
   old.close();
 
   core.migrate();
+  const rows = () => core.open().prepare("SELECT * FROM publish ORDER BY id").all();
+  const first = rows();
+  assert.equal(first.length, 3);
+  assert.ok(first.every(({ requested_at }) => requested_at === null));
+  const column = core.open().prepare("SELECT type, [notnull] FROM pragma_table_info('publish') WHERE name = 'requested_at'").get();
+  assert.deepEqual({ ...column }, { type: "INTEGER", notnull: 0 });
+  core.close();
   core.migrate(); // 幂等：第二遍不报错、不重复建成片
+  assert.deepEqual(rows(), first);
 
   const conn = core.open();
   // 约束：旧的 UNIQUE(work_id, account_id) 没了，新的每成片每账号一条在。

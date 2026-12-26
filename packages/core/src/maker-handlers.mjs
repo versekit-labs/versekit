@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, PUBLISH_TIMES, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, usesPublishTimes, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { selectCovers } from "./cover-selection.mjs";
@@ -211,6 +211,9 @@ export function formatWorkPush(data) {
   if (data.dryRun) {
     for (const cut of data.cuts ?? []) {
       if (cut.platforms) lines.push(`  ${cut.title}（${cut.language}） → ${cut.platforms.join("、") || "无平台"}`);
+      for (const [platform, at] of Object.entries(cut.publish_at ?? {})) {
+        lines.push(`  ${cut.title} · ${copyLabel(platform)} · 指定 ${at}`);
+      }
     }
     for (const file of data.files) {
       const present = data.route === "direct" ? "已在发布机" : "已在 Hifabu";
@@ -233,7 +236,9 @@ export function formatWorkPush(data) {
   return lines;
 }
 
-export function formatDelivery({ id, title, label, message, summary }, { showCuts = false } = {}) {
+const zonedTime = (at) => new Date(at).toLocaleString(undefined, { timeZoneName: "shortOffset" });
+
+export function formatDelivery({ id, title, label, message, summary, publishTimesUnapplied }, { showCuts = false } = {}) {
   // Older publishers used platforms for pending drafts and did not send pending.
   const cuts = showCuts ? (summary?.cuts ?? []).filter(({ pending }) => Array.isArray(pending)) : [];
   const advisory = confirmBlockMessage(summary?.confirmBlocked);
@@ -268,8 +273,24 @@ export function formatDelivery({ id, title, label, message, summary }, { showCut
     }
   }
   const destination = ({ platform, account }) => [copyLabel(platform), account].filter(Boolean).join(" ");
+  const scheduled = showCuts ? summary?.schedule ?? [] : [];
+  if (showCuts && publishTimesUnapplied) lines.push("发布机已收到，但没有采用这次指定的时间。");
+  if (scheduled.length) {
+    lines.push("以下为发布机收到投递时的安排，之后在发布机上改过的时间这里不会更新。");
+    for (const item of scheduled) {
+      const time = item.suggestedAt == null ? "没定时间" : zonedTime(item.suggestedAt);
+      const result = {
+        on_time: `收到时按指定时间排在 ${time}`,
+        shifted: `收到时排在 ${time}，原定 ${item.requestedAt}，已顺延`,
+        kept: `收到时保留原时间（${time}），本次指定 ${item.requestedAt}`,
+        not_created: `没生成平台稿，指定 ${item.requestedAt}`,
+      };
+      lines.push(`  ${item.cut} · ${destination(item)} · ${result[item.result]}（${item.reason}）`);
+    }
+  }
   for (const draft of summary?.drafts ?? []) {
-    const time = draft.suggestedAt == null ? "没定时间" : new Date(draft.suggestedAt).toLocaleString();
+    if (scheduled.some((item) => item.cutId === draft.cutId && item.accountId === draft.accountId)) continue;
+    const time = draft.suggestedAt == null ? "没定时间" : zonedTime(draft.suggestedAt);
     lines.push(`  ${destination(draft)} · ${time}`);
   }
   for (const rejection of summary?.rejected ?? []) lines.push(`  ${destination(rejection)}：${rejection.reason}`);
@@ -280,6 +301,8 @@ function remoteDeliveryStatus(row, activity) {
   const view = deliveryStatusView(row, activity);
   return {
     ...view,
+    ...(row.state === "ingested" && usesPublishTimes(row.manifest) && !Array.isArray(row.summary?.schedule)
+      && { publishTimesUnapplied: true }),
     ...(row.waitingForPublisherUpdate && view.state === "waiting" ? {
       state: "waiting_for_publisher_update", label: "等发布机更新", message: "还在 Hifabu 上，等发布机更新后收下。",
     } : {}),
@@ -488,6 +511,25 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
           warnings.push({ code: "group_snapshot_unavailable", message: "发布机连上后会自动收下。" });
         }
       }
+      if (dryRun && usesPublishTimes(raw)) {
+        const supported = details?.features?.includes(PUBLISH_TIMES);
+        const known = direct && details || Array.isArray(details?.accepts) || details?.lastPullAt != null;
+        if (!supported) {
+          warnings.push(known
+            ? { code: "publish_times_unsupported", message: "发布机版本旧，不会按你定的时间排" }
+            : { code: "publish_times_unknown", message: "暂时无法确认发布机是否支持指定时间" });
+        }
+        if (target) {
+          const available = new Set(target.accounts.map(({ platform }) => platform));
+          for (const cut of raw.cuts) {
+            if (cut.platforms) continue;
+            for (const platform of Object.keys(cut.publish_at ?? {})) {
+              if (!available.has(platform)) warnings.push({ code: "publish_times_no_account",
+                cut: cut.title ?? raw.work.title, message: `${copyLabel(platform)}没有账号，指定时间用不上` });
+            }
+          }
+        }
+      }
       const acceptsOverlimit = Array.isArray(details?.features) && details.features.includes(COPY_OVERLIMIT);
       const deferredCopyCheck = (!details && (uploadQueue?.background || warnings.some(({ code }) => code === "relay_disabled"))) || waitingForPublisher;
       let copyRefusal;
@@ -509,7 +551,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       const copyPlatforms = copyTarget ? [...new Set(copyTarget.accounts.map(({ platform }) => platform))] : undefined;
       const problems = [];
       const copyWarnings = [];
-      const previewCuts = checked.plan.map((cut) => {
+      const previewCuts = checked.plan.map((cut, i) => {
         const version = cut.versions.find((v) => v.language === "zh") ?? cut.versions[0];
         const { copy: entries, deliveryPlatforms } = version.meta ?? {};
         const context = { cut: cut.title, language: version.language };
@@ -537,7 +579,9 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
             if (bad.length) addRejection({ ...context, platform, reason: bad.join("；") });
           }
         }
-        return { title: cut.title, language: version.language, platforms: platforms ?? null };
+        const publishAt = deliveryV1 ? raw.cuts[i].publish_at : undefined;
+        return { title: cut.title, language: version.language, platforms: platforms ?? null,
+          ...(publishAt && { publish_at: publishAt }) };
       });
       for (const { platform, name, state } of copyTarget?.accounts ?? []) {
         const targets = previewCuts.some((cut) => (cut.platforms ?? copyPlatforms)?.includes(platform));

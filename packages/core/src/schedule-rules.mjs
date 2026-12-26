@@ -92,6 +92,32 @@ export function nearestAvailable(at, taken, rules, now = Date.now()) {
   return best;
 }
 
+/**
+ * 制作机指定时间只往后排。遇到满额日，按发布机本地钟点跳到次日。
+ * 从起始时间取钟点，避免连续满额或夏令时缺失钟点时逐日漂移。
+ */
+export function placeRequestedTime(requestedAt, taken, rules, now) {
+  const start = Math.max(requestedAt, now + 60e3);
+  const clock = new Date(start);
+  let at = start;
+  let reason = start === requestedAt ? null : "too_soon";
+  while (Number.isFinite(at)) {
+    const day = dayStart(at);
+    const nextDay = nextDayStart(at);
+    if (taken.filter((t) => t >= day && t < nextDay).length >= rules.dailyCap) {
+      const next = new Date(nextDay);
+      at = next.setHours(clock.getHours(), clock.getMinutes(), clock.getSeconds(), clock.getMilliseconds());
+      reason ??= "daily_cap";
+      continue;
+    }
+    const near = violationAt(at, taken, rules);
+    if (!near) return { suggestedAt: at, scheduleReason: reason };
+    at = near.conflictAt + rules.minGapMs;
+    reason ??= "min_gap";
+  }
+  return { suggestedAt: null, scheduleReason: "full" };
+}
+
 /** 这个账号上除 `excludePublishId` 外已占名额的时间点。确认时传 `confirmedOnly`。 */
 export function takenTimes(accountId, excludePublishId, { confirmedOnly = false } = {}) {
   const states = confirmedOnly ? CONFIRMED_SLOT_STATES : SLOT_FREE_STATES;

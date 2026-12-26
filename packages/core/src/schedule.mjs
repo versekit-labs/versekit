@@ -5,7 +5,7 @@
 // Web 和 CLI 都只读这里的结果——同一个数字只算一遍，才不会「页面 ≠ CLI --json ≠ /api」。
 
 import { open, transitionPublish, emit } from "./index.mjs";
-import { assertNotClaimed, inTransaction, whenLabel } from "./store.mjs";
+import { assertNotClaimed, clearRequestedPublishTime, inTransaction, whenLabel } from "./store.mjs";
 
 /** 同一账号前后两条排期相隔不超过这个分钟数就算撞车：一个号不可能同时发两条。 */
 export const CONFLICT_WINDOW_MIN = 30;
@@ -275,6 +275,7 @@ function moveScheduleIn({ workId, at, force }) {
   const run = conn.prepare("UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'");
   for (const r of movable) {
     upd.run(at, ts, r.publish_id);
+    if (r.at !== at) clearRequestedPublishTime(conn, r.publish_id);
     run.run(at, r.publish_id);
   }
   emit({

@@ -267,11 +267,16 @@ async function stageProject(dataDir, input, root, projectFile, invalid) {
   };
   try {
     const cuts = [];
-    for (const { video, cover, covers, title, language, platforms, copy } of input.cuts) {
+    for (const [i, entry] of input.cuts.entries()) {
+      if (!isRecord(entry)) throw invalid(`cuts[${i}] 必须是对象。`);
+      const { video, cover, covers, title, language, platforms, copy, publish_at, ...unknown } = entry;
+      const fields = Object.keys(unknown).map((key) => `cuts[${i}].${key}`);
+      if (fields.length) throw Object.assign(new Error(`不认识这些成片字段：${fields.join("、")}。`), { code: "unknown_field" });
       const cut = { video: await stage(video) };
       for (const [key, value] of Object.entries({ title, language, platforms, copy })) {
         if (value != null) cut[key] = value;
       }
+      if (Object.hasOwn(entry, "publish_at")) cut.publish_at = publish_at;
       if (cover != null) cut.cover = await stage(cover);
       if (covers != null) {
         if (!isRecord(covers)) throw invalid("多张封面需按比例列出。");

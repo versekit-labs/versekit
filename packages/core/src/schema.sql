@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS publish (
   visibility      TEXT NOT NULL DEFAULT 'public',
   state           TEXT NOT NULL DEFAULT 'queued',
   scheduled_at    INTEGER,
+  requested_at    INTEGER,
   overrides_json  TEXT,
   external_id     TEXT,
   external_url    TEXT,

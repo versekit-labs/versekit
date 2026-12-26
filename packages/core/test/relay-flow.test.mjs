@@ -27,12 +27,12 @@ function as(home) {
 }
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
-const { formatDelivery } = await import("../src/maker-handlers.mjs");
+const { createDeliveryHandlers, formatDelivery, formatWorkPush } = await import("../src/maker-handlers.mjs");
 const { setLoginRecording } = await import("../src/adapters.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { updateConfig, readConfig } = await import("../src/config.mjs");
-const { createRelayServer, getDeliveryStatus, getGroupSnapshot, listDeliveries, ping, pushBlob, pushDelivery } = await import("../../relay/src/index.mjs");
+const { createRelayServer, getDeliveryStatus, getGroupSnapshot, listDeliveries, ping, pushBlob, pushDelivery, reportState } = await import("../../relay/src/index.mjs");
 const { deliveryFiles } = await import("../../relay/src/delivery-v1.mjs");
 const { applyPublishResult, publishInputFor, resolvePublishAsset, resolvePublishCopy } = await import("../src/publish-flow.mjs");
 const { deliverPending, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
@@ -1110,7 +1110,7 @@ test("ACC-iface-06 发布机账号组快照字段白名单，账号 ID、Cookie 
   assert.deepEqual(first, {
     device: { id: first.device.id, name: "测试发布机" },
     reportedAt: first.reportedAt,
-    features: ["cut-targets", "cut-covers", "copy-overlimit"],
+    features: ["cut-targets", "cut-covers", "copy-overlimit", "publish-times"],
     groups: [
       { name: "主号组", default: true, accounts: [{ platform: "bilibili", name: "测试显示名", state: "ok" }, { platform: "xiaohongshu", name: "小红书", state: "ok" }] },
       { name: "空组", accounts: [] },
@@ -2001,4 +2001,318 @@ test("ACC-acctrm-01：制作机复交已有作品，只为在用账号处理平�
   assert.deepEqual(added.publishes.map((p) => [p.platform, p.state]), [["xiaohongshu", "pending_confirm"]]);
   assert.ok(second.summary.drafts.length);
   assert.ok(second.summary.drafts.every((p) => p.accountId === kept.id));
+});
+
+test("ACC-publish-at-01/03/05/06/07/09/10 交片按账号排、过期顺延、复交保留原时间", async (t) => {
+  const now = Date.parse("2027-01-04T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "指定时间组" });
+  const b1 = store.addAccount({ platform: "tiktok", handle: "@times-one", groupId: group.id });
+  const secondary = store.addGroup({ name: "旧账号组" });
+  const b2 = store.addAccount({ platform: "tiktok-api", handle: "@times-two", groupId: secondary.id });
+  // Exercise a legacy group with both backends mapped to the same manifest platform.
+  core.open().prepare("UPDATE account SET group_id = ? WHERE id = ?").run(group.id, b2.id);
+  store.addAccount({ platform: "xiaohongshu", handle: "@times-x", groupId: group.id });
+  store.setGroupPlan(group.id, [{ kind: "video", language: "zh", platforms: ["tiktok", "xiaohongshu"], delayDays: 2 }]);
+  await publisher["relay.pull"]();
+  const occupied = store.createWork({ title: "占位", assetPath: "/tmp/times.mp4" });
+  const desired = "2027-01-04T21:00:00+08:00";
+  const at = Date.parse(desired);
+  store.createPublish({ workId: occupied.id, accountId: b1.id, scheduledAt: at + 5 * 60e3 });
+  const missing = "2027-01-04T22:00:00+08:00";
+  const doc = multiCutDelivery("test/publish-times", group.name, ["正常和撞车", "过去一分钟", "过去五天"]);
+  doc.cuts[0].publish_at = { tiktok: desired, youtube: missing };
+  doc.cuts[1].publish_at = { tiktok: new Date(now - 60e3).toISOString() };
+  doc.cuts[2].publish_at = { tiktok: new Date(now - 5 * 864e5).toISOString() };
+  const manifest = manifestFile("publish-times.json", doc);
+  as(MAKER);
+  const preview = await maker["work.push"]({ manifest, dryRun: true });
+  assert.equal(preview.cuts[0].publish_at.tiktok, desired);
+  assert.match(formatWorkPush(preview).join("\n"), /YouTube没有账号，指定时间用不上/);
+  assert.ok(!preview.warnings.some(({ code }) => /^publish_times_(unknown|unsupported)$/.test(code)));
+  const counts = [cloudBlobs().length, cloudDeliveries().length];
+  const invalid = structuredClone(doc);
+  invalid.cuts[0].publish_at.tiktok = "2027-02-30T21:00+08:00";
+  const wrong = structuredClone(doc);
+  wrong.cuts[0].platforms = ["tiktok", "youtube"];
+  for (const dryRun of [true, false]) {
+    await assert.rejects(maker["work.push"]({ manifest: manifestFile("times-invalid.json", invalid), dryRun }), {
+      code: "invalid_publish_at", message: /正常和撞车.*tiktok/,
+    });
+    await assert.rejects(maker["work.push"]({ manifest: manifestFile("times-explicit.json", wrong), dryRun }), {
+      code: "platform_not_in_group",
+    });
+  }
+  assert.deepEqual([cloudBlobs().length, cloudDeliveries().length], counts);
+
+  const sent = await maker["work.push"]({ manifest });
+  as(PUBLISHER);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, [sent.id]);
+  as(MAKER);
+  const receipt = await maker["delivery.show"]({ id: sent.id });
+  const find = (cut, accountId) => receipt.summary.schedule.find((item) => item.cut === cut && item.accountId === accountId);
+  assert.deepEqual([find("正常和撞车", b1.id).result, find("正常和撞车", b1.id).suggestedAt], ["shifted", at + 15 * 60e3]);
+  assert.deepEqual([find("正常和撞车", b2.id).result, find("正常和撞车", b2.id).suggestedAt], ["on_time", at]);
+  assert.deepEqual([find("正常和撞车", null).result, find("正常和撞车", null).platform, find("正常和撞车", null).requestedAt],
+    ["not_created", "youtube", missing]);
+  for (const cut of ["过去一分钟", "过去五天"]) assert.equal(find(cut, b1.id).result, "shifted");
+  assert.equal(find("过去一分钟", b1.id).suggestedAt, now + 60e3);
+  assert.equal(find("过去五天", b1.id).suggestedAt, now + 11 * 60e3);
+  assert.equal(receipt.summary.drafts.find(({ platform }) => platform === "xiaohongshu").suggestedAt, now + 60e3 + 2 * 864e5);
+  const output = formatDelivery(receipt, { showCuts: true }).join("\n");
+  assert.match(output, /收到时排在 .*原定 2027-01-04T21:00:00\+08:00/);
+  assert.match(output, /之后在发布机上改过的时间这里不会更新/);
+
+  as(PUBLISHER);
+  const { workId } = receipt.summary;
+  const show = () => publisher["work.show"]({ workId, group: group.id }).work.cuts.find(({ title }) => title === "正常和撞车");
+  const [first, second] = [b1, b2].map(({ id }) => receipt.summary.drafts
+    .find(({ cut, accountId }) => cut === "正常和撞车" && accountId === id).publishId);
+  assert.equal(show().publishes.find(({ id }) => id === first).originalAt, at);
+  const manual = at + 3600e3;
+  publisher["publish.edit"]({ publishId: first, at: manual });
+  assert.equal(show().publishes.find(({ id }) => id === first).originalAt, undefined);
+  assert.equal(store.getPublish(first).requested_at, null);
+  assert.equal(store.getPublish(second).requested_at, at);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, []);
+  assert.equal(store.getPublish(first).scheduled_at, manual);
+
+  doc.cuts[0].publish_at.tiktok = new Date(manual + 3600e3).toISOString();
+  const repeat = await deliver(doc);
+  assert.equal(repeat.summary.created.length, 0);
+  const sameCut = repeat.summary.schedule.filter(({ cut, platform }) => cut === "正常和撞车" && ["tiktok", "tiktok-api"].includes(platform));
+  for (const [account, time] of [[b1, manual], [b2, at]]) {
+    const row = sameCut.find(({ accountId }) => accountId === account.id);
+    assert.deepEqual([row.result, row.suggestedAt, row.requestedAt], ["kept", time, doc.cuts[0].publish_at.tiktok]);
+  }
+  assert.match(formatDelivery(repeat, { showCuts: true }).join("\n"), /这次指定的时间未采用/);
+
+  doc.cuts[0].platforms = ["xiaohongshu"];
+  delete doc.cuts[0].publish_at;
+  await deliver(doc);
+  as(PUBLISHER);
+  assert.equal(store.getPublish(first), null);
+  doc.cuts[0].platforms = ["tiktok", "xiaohongshu"];
+  doc.cuts[0].publish_at = { tiktok: "2027-01-05T21:00:00+08:00" };
+  const added = await deliver(doc);
+  assert.equal(added.summary.created.filter(({ cut }) => cut === "正常和撞车").length, 2);
+  assert.equal(added.summary.schedule.find(({ cut, accountId }) => cut === "正常和撞车" && accountId === b1.id).result, "on_time");
+});
+
+test("ACC-publish-at-08 旧发布机在线或尚未登记能力时仍可收件，收到后才显示未采用", async () => {
+  const old = createRelayServer({
+    dataDir: join(ROOT, "old-times-relay"), pushToken: PUSH, pullToken: PULL, freeBytes: () => freeBytes,
+  });
+  const oldUrl = `http://127.0.0.1:${await old.listen({ port: 0 })}`;
+  const oldPublisher = { url: oldUrl, token: PULL, accepts: ["hifabu.delivery/1"],
+    features: ["cut-targets", "cut-covers", "copy-overlimit"] };
+  const queued = new Map();
+  const state = { failures: () => [], notices: () => [] };
+  const background = createDeliveryHandlers({
+    state, makerConnection: () => ({ url: oldUrl, token: PUSH }), uploadQueue: { background: true,
+      register(job) { queued.set(job.id, job); return { ...job, queued: true }; },
+      list: () => [...queued.values()],
+    },
+  });
+  const online = createDeliveryHandlers({ state, makerConnection: () => ({ url: oldUrl, token: PUSH }) });
+  try {
+    for (const seen of [false, true]) {
+      if (seen) await listDeliveries(oldPublisher);
+      const doc = multiCutDelivery(`test/old-times-${seen}`, "主号组", ["兼容旧发布机"]);
+      doc.cuts[0].publish_at = { bilibili: "2027-01-04T21:00:00+08:00" };
+      const manifest = manifestFile(`old-times-${seen}.json`, doc);
+      const h = seen ? online : background;
+      const preview = await h["work.push"]({ manifest, dryRun: true });
+      assert.ok(preview.warnings.some(({ message }) => seen
+        ? message === "发布机版本旧，不会按你定的时间排"
+        : message === "暂时无法确认发布机是否支持指定时间"));
+      const { id } = await h["work.push"]({ manifest });
+      assert.equal((await h["delivery.show"]({ id })).publishTimesUnapplied, undefined);
+      if (!seen) {
+        const job = queued.get(id);
+        assert.deepEqual(job.manifest, doc);
+        await listDeliveries(oldPublisher);
+        await pushDelivery({ url: oldUrl, token: PUSH, id, group: job.group, manifest: job.manifest, files: job.files });
+        queued.delete(id);
+      }
+      const pulled = (await listDeliveries(oldPublisher)).find((row) => row.id === id);
+      assert.deepEqual(pulled.manifest, doc);
+      assert.equal(pulled.blobs[0].sha256, doc.cuts[0].video.sha256);
+      assert.equal((await h["delivery.show"]({ id })).publishTimesUnapplied, undefined);
+      await reportState({ ...oldPublisher, id, state: "downloaded" });
+      await reportState({ ...oldPublisher, id, state: "ingested", summary: { drafts: [] } });
+      const receipt = await h["delivery.show"]({ id });
+      assert.match(formatDelivery(receipt, { showCuts: true }).join("\n"), /已经?收到|已收到/);
+      assert.match(formatDelivery(receipt, { showCuts: true }).join("\n"), /没有采用这次指定的时间/);
+    }
+  } finally {
+    await old.close();
+  }
+});
+
+test("ACC-publish-at-09 发布方案未选中的实际账号各有一条排期回报", async () => {
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "只选 B 站排期组" });
+  const bili = store.addAccount({ platform: "bilibili", handle: "@time-selected", groupId: group.id });
+  const tiktok = store.addAccount({ platform: "tiktok-api", handle: "@time-unselected", displayName: "未选账号", groupId: group.id });
+  store.setGroupPlan(group.id, [{ kind: "video", language: "zh", platforms: ["bilibili"] }]);
+  await publisher["relay.pull"]();
+
+  const doc = multiCutDelivery("test/publish-times-unselected", group.name, ["方案筛选"]);
+  const requestedAt = "2027-01-04T21:00:00+08:00";
+  doc.cuts[0].publish_at = { tiktok: requestedAt, youtube: requestedAt };
+  as(MAKER);
+  const sent = await maker["work.push"]({ manifest: manifestFile("publish-times-unselected.json", doc) });
+  as(PUBLISHER);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, [sent.id]);
+  as(MAKER);
+  const receipt = await maker["delivery.show"]({ id: sent.id });
+  assert.deepEqual(receipt.summary.drafts.map(({ accountId }) => accountId), [bili.id]);
+  assert.deepEqual(receipt.summary.schedule.map(({ cutId, ...row }) => row), [
+    { cut: "方案筛选", platform: "tiktok-api", accountId: tiktok.id, account: "未选账号", handle: "@time-unselected",
+      requestedAt, suggestedAt: null, result: "not_created", reason: "发布方案没有选中这个平台的账号" },
+    { cut: "方案筛选", platform: "youtube", accountId: null, account: null,
+      requestedAt, suggestedAt: null, result: "not_created", reason: "账号组里没有这个平台的账号" },
+  ]);
+  assert.match(formatDelivery(receipt, { showCuts: true }).join("\n"), /TikTok 未选账号 · 没生成平台稿.*发布方案没有选中/);
+});
+
+test("ACC-publish-at-07/09 复交排期以实际平台稿为准，逐账号覆盖方案和显式去向组合", async (t) => {
+  const now = Date.parse("2027-01-04T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "复交回报组合组" });
+  store.addAccount({ platform: "bilibili", handle: "@times-matrix-b", groupId: group.id });
+  const account = store.addAccount({ platform: "tiktok-api", handle: "@times-matrix-tk", displayName: "组合测试账号", groupId: group.id });
+  await publisher["relay.pull"]();
+  const plan = (selected) => store.setGroupPlan(group.id, [{
+    kind: "video", language: "zh", platforms: selected ? ["bilibili", "tiktok"] : ["bilibili"],
+  }]);
+  const submit = async (doc) => {
+    as(MAKER);
+    const { id } = await maker["work.push"]({ manifest: manifestFile("publish-times-matrix.json", doc) });
+    as(PUBLISHER);
+    assert.deepEqual((await publisher["relay.pull"]()).ingested, [id]);
+    as(MAKER);
+    return maker["delivery.show"]({ id });
+  };
+  const findPublish = (workId, accountId) => core.open().prepare(
+    "SELECT id, state, scheduled_at FROM publish WHERE work_id = ? AND account_id = ?",
+  ).get(workId, accountId);
+
+  // 写了 platforms 时，显式去向覆盖发布方案，仍然逐账号按实际稿件回报。
+  const cases = [
+    { priorState: "pending_confirm", selected: false, explicit: false, result: "kept" },
+    { priorState: "queued", selected: true, explicit: false, result: "kept" },
+    { priorState: "published", selected: false, explicit: true, result: "kept" },
+    { priorState: "canceled", selected: true, explicit: true, result: "kept" },
+    { priorState: null, selected: false, explicit: false, result: "not_created" },
+    { priorState: null, selected: true, explicit: false, result: "on_time" },
+    { priorState: null, selected: false, explicit: true, result: "on_time" },
+    { priorState: null, selected: true, explicit: true, result: "on_time" },
+  ];
+
+  for (const [i, { priorState, selected, explicit, result }] of cases.entries()) {
+    await t.test(`${priorState ?? "没有稿"} / ${selected ? "方案选中" : "方案未选"} / ${explicit ? "显式去向" : "按方案"}`, async () => {
+      as(PUBLISHER);
+      plan(Boolean(priorState));
+      const doc = multiCutDelivery(`test/publish-times-matrix-${i}`, group.name, ["复交组合"]);
+      const cut = doc.cuts[0];
+      const initial = now + i * 864e5 + 3600e3;
+      cut.publish_at = { tiktok: new Date(initial).toISOString() };
+      const first = await submit(doc);
+      as(PUBLISHER);
+      const workId = first.summary.workId;
+      const prior = findPublish(workId, account.id);
+      assert.equal(Boolean(prior), Boolean(priorState));
+      if (prior) {
+        publisher["publish.edit"]({ publishId: prior.id, at: initial + 3600e3 });
+        if (["queued", "published"].includes(priorState)) core.transitionPublish(prior.id, "queued");
+        if (priorState === "published") {
+          core.transitionPublish(prior.id, "auto_running");
+          core.transitionPublish(prior.id, "published", { patch: { external_id: "matrix-history" } });
+        }
+        if (priorState === "canceled") core.transitionPublish(prior.id, "canceled", { patch: { scheduled_at: null } });
+      }
+      if (i === 0) store.pauseAccount(account.id, { until: now + 864e5, reason: "测试暂停" });
+      const expectedPrior = findPublish(workId, account.id);
+      assert.equal(expectedPrior?.state ?? null, priorState);
+      plan(selected);
+      const requestedAt = new Date(initial + 2 * 3600e3).toISOString();
+      cut.publish_at.tiktok = requestedAt;
+      if (explicit) cut.platforms = ["bilibili", "tiktok"];
+      const receipt = await submit(doc);
+      as(PUBLISHER);
+      assert.equal(receipt.summary.workId, workId);
+      const actual = findPublish(workId, account.id);
+      if (prior) assert.deepEqual(actual, expectedPrior);
+      else if (result === "on_time") assert.equal(actual.state, "pending_confirm");
+      else assert.equal(actual, undefined);
+
+      const item = receipt.summary.schedule.find((row) => row.accountId === account.id);
+      assert.deepEqual(
+        [item.cut, item.platform, item.account, item.handle, item.requestedAt, item.suggestedAt, item.result],
+        ["复交组合", "tiktok-api", "组合测试账号", "@times-matrix-tk", requestedAt, actual?.scheduled_at ?? null, result],
+      );
+      assert.equal(receipt.summary.schedule.length, 1);
+      if (result === "kept") {
+        assert.match(item.reason, /这次指定的时间未采用/);
+        if (actual.scheduled_at == null) assert.match(item.reason, /没有排期时间/);
+      }
+      if (result === "not_created") assert.match(item.reason, /发布方案没有选中/);
+      if (priorState === "queued") core.transitionPublish(prior.id, "canceled");
+    });
+  }
+
+  await t.test("同平台两账号分别报告已有稿和无稿", async () => {
+    as(PUBLISHER);
+    plan(true);
+    const doc = multiCutDelivery("test/publish-times-matrix-mixed", group.name, ["同平台两账号"]);
+    const requestedAt = new Date(now + 10 * 864e5).toISOString();
+    doc.cuts[0].publish_at = { tiktok: requestedAt };
+    const first = await submit(doc);
+    as(PUBLISHER);
+    const workId = first.summary.workId;
+    const kept = findPublish(workId, account.id);
+    const spare = store.addGroup({ name: "同平台后端临时组" });
+    const other = store.addAccount({ platform: "tiktok", handle: "@times-matrix-tk-other", groupId: spare.id });
+    // 兼容旧组可同时保留两个 TikTok 后端的账号。
+    core.open().prepare("UPDATE account SET group_id = ? WHERE id = ?").run(group.id, other.id);
+    plan(false);
+    const proposed = new Date(Date.parse(requestedAt) + 3600e3).toISOString();
+    doc.cuts[0].publish_at.tiktok = proposed;
+    const next = await submit(doc);
+    as(PUBLISHER);
+    assert.deepEqual(findPublish(workId, account.id), kept);
+    assert.equal(findPublish(workId, other.id), undefined);
+    const byAccount = new Map(next.summary.schedule.map((row) => [row.accountId, row]));
+    assert.equal(next.summary.schedule.length, 2);
+    assert.deepEqual([byAccount.get(account.id).result, byAccount.get(account.id).suggestedAt], ["kept", kept.scheduled_at]);
+    assert.deepEqual([byAccount.get(other.id).result, byAccount.get(other.id).suggestedAt], ["not_created", null]);
+    assert.ok(next.summary.schedule.every((row) => row.requestedAt === proposed));
+
+    store.removeAccount(account.id);
+    plan(true);
+    const afterRemoval = await submit(doc);
+    as(PUBLISHER);
+    assert.deepEqual({ ...findPublish(workId, account.id) }, { ...kept, state: "canceled" });
+    const current = findPublish(workId, other.id);
+    assert.equal(current.state, "pending_confirm");
+    const history = afterRemoval.summary.schedule.find((row) => row.accountId === account.id);
+    const fresh = afterRemoval.summary.schedule.find((row) => row.accountId === other.id);
+    assert.deepEqual([history.account, history.result, history.suggestedAt], ["组合测试账号", "kept", kept.scheduled_at]);
+    assert.deepEqual([fresh.result, fresh.suggestedAt], ["on_time", current.scheduled_at]);
+    assert.equal(current.scheduled_at, Date.parse(proposed));
+    assert.equal(afterRemoval.summary.schedule.length, 2);
+  });
 });

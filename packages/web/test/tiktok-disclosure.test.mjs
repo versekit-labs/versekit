@@ -49,3 +49,12 @@ test("直发队列立即说明处理要几分钟，草稿箱保留自己的状�
   }
   assert.doesNotMatch(render({ state: "queued", mode: "draft" }), /TikTok 处理视频需要几分钟/);
 });
+
+test("ACC-publish-at-06 TikTok 官方接口的确认区显示顺延时间和原定时间", () => {
+  const originalAt = new Date(2027, 0, 5, 20, 0).getTime();
+  const scheduledAt = new Date(2027, 0, 5, 20, 10).getTime();
+  const shifted = { originalAt, scheduledAt, shifted: true };
+  assert.match(render(shifted), /建议发布时间 [^<]*20:10（原定[^<]*20:00，已顺延）/);
+  assert.doesNotMatch(render({ scheduledAt }), /原定/);
+  assert.doesNotMatch(render({ ...shifted, state: "queued", mode: "auto" }), /原定/);
+});

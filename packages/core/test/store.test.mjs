@@ -133,3 +133,29 @@ test("range parsing rejects nonsense instead of returning everything", () => {
   assert.throws(() => store.rangeCutoff("last-year"), /时间范围/);
   assert.equal(store.rangeCutoff("all"), 0);
 });
+
+test("ACC-publish-at-06/ACC-arch-09 新库与旧库都有可空 requested_at，重启保留数据", () => {
+  const column = () => db().prepare("SELECT type, [notnull] FROM pragma_table_info('publish') WHERE name = 'requested_at'").get();
+  assert.deepEqual({ ...column() }, { type: "INTEGER", notnull: 0 });
+  const accountId = store.listAccounts({ groupId })[0].id;
+  const work = store.createWork({ title: "迁移旧排期", assetPath: "/tmp/old-publish-times.mp4" });
+  const scheduledAt = Date.now() + 3600e3;
+  const { id } = store.createPublish({ workId: work.id, accountId, scheduledAt });
+  assert.equal(store.getPublish(id).requested_at, null);
+  const snapshot = () => db().prepare("SELECT * FROM publish ORDER BY id").all();
+  db().exec("ALTER TABLE publish DROP COLUMN requested_at");
+  const before = snapshot();
+  core.close();
+  core.migrate();
+  assert.deepEqual({ ...column() }, { type: "INTEGER", notnull: 0 });
+  assert.deepEqual(snapshot().map(({ requested_at, ...row }) => {
+    assert.equal(requested_at, null);
+    return row;
+  }), before.map((row) => ({ ...row })));
+  db().prepare("UPDATE publish SET requested_at = ? WHERE id = ?").run(scheduledAt - 60e3, id);
+  const upgraded = snapshot();
+  core.close();
+  core.migrate();
+  assert.deepEqual(snapshot(), upgraded);
+  assert.equal(store.getPublish(id).requested_at, scheduledAt - 60e3);
+});

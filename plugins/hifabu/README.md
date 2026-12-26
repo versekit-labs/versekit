@@ -53,7 +53,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 交付与登录由 `lib/hifabu.mjs` 处理；查看作品数据时加载 `lib/maker-stats.mjs`，提交或查询产品问题时加载 `lib/user-feedback.mjs`。三个文件随插件一起安装。
 
-此版本对应源码标签 [hifabu--v0.3.40](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.40)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.41](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.41)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild

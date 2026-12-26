@@ -404,24 +404,27 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
   const immediate = when === "now";
   const lines = [];
   // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
+  const originalTime = (r) => r.originalAt != null ? `（原定${formatWhen(r.originalAt, now)}，已顺延）` : "";
   const ready = rows.filter((r) => !confirmationBlockers(r.blockers).length);
   rows.forEach((r, i) => {
     if (i) lines.push({ tag: "hr" });
     const blockers = confirmationBlockers(r.blockers);
+    const time = grey(formatWhen(r.at, now) + originalTime(r));
     const timeLine = blockers.length
       ? `<font color='red'>${blockers.map((b) => `${cardGuidance(b.message, "这条稿要先处理")}（${blockerGuidance(b, r.platform)}）`).join("；")}</font>`
-      : grey(formatWhen(r.at, now));
+      : time;
+    const shiftedTime = blockers.length && r.originalAt != null ? `\n${time}` : "";
     const login = r.blockers?.some((b) => b.blocksConfirm === false) ? `\n${grey(reloginCardLine(r.platform))}` : "";
     const reconfirm = r.reconfirmReason ? `\n${grey(r.reconfirmReason)}` : "";
     const visibilityLabel = isDirectPublishPlatform(r.platform) ? "公开发布" : r.platform === "youtube" && r.visibility !== "public" ? YOUTUBE_VISIBILITY[r.visibility] : null;
     const visibility = visibilityLabel ? `\n${grey(visibilityLabel)}` : "";
-    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${login}${reconfirm}${visibility}\n${copyLines(r)}`));
+    lines.push(md(`**${platformLabel(r.platform)}**　${r.title}\n${timeLine}${shiftedTime}${login}${reconfirm}${visibility}\n${copyLines(r)}`));
   });
   for (const r of perItem) {
     if (lines.length) lines.push({ tag: "hr" });
     const guide = r.needsPrivacy ? TIKTOK_PRIVACY_GUIDE : TIKTOK_REVIEW_GUIDE;
     const login = r.blockers?.some((b) => b.blocksConfirm === false) ? reloginCardLine(r.platform) : null;
-    lines.push(md(line(`**${platformLabel(r.platform)}**　${r.title}`, grey(guide), login && grey(login))));
+    lines.push(md(line(`**${platformLabel(r.platform)}**　${r.title}`, r.at != null && r.originalAt != null && grey(formatWhen(r.at, now) + originalTime(r)), grey(guide), login && grey(login))));
   }
   if (missing.length) {
     lines.push({ tag: "hr" });

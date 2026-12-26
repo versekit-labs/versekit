@@ -465,7 +465,7 @@ test("ACC-plugin-v2-03: committed project identity is carried by Git worktrees a
   assert.equal(JSON.parse(readFileSync(join(work, "renamed-original", convention))).id, "p_stable");
 });
 
-test("ACC-plugin-flow-01: preparing an existing project preserves its key and stages only project files", { timeout: 60_000 }, async (t) => {
+test("ACC-plugin-flow-01 / ACC-publish-at-02: preparing an existing project preserves its key and stages only project files", { timeout: 60_000 }, async (t) => {
   const { exec, temp } = offlineCase(t);
   const tempRoot = temp();
   const project = join(tempRoot, "project");
@@ -492,6 +492,18 @@ test("ACC-plugin-flow-01: preparing an existing project preserves its key and st
     assert.deepEqual(doc.cuts[0].video, { name: video, sha256: sha("fixture"), size: 7 });
     assert.equal(readFileSync(file, "utf8"), expected);
   }
+  const recipe = { work: { episode: "08", title: "第八期" }, cuts: [
+    { video: "work_01.mp4", platforms: ["bilibili"], publish_at: { bilibili: "2027-01-05T20:00:00+08:00" } },
+  ] };
+  const conventionBefore = readFileSync(file, "utf8");
+  const { manifest } = await run(recipe);
+  assert.deepEqual(JSON.parse(readFileSync(manifest)).cuts[0].publish_at, recipe.cuts[0].publish_at);
+  assert.equal(readFileSync(file, "utf8"), conventionBefore);
+  await assert.rejects(run({ ...recipe, cuts: [{ ...recipe.cuts[0], publishAt: recipe.cuts[0].publish_at }] }), ({ stdout }) => {
+    assert.equal(JSON.parse(stdout).error.code, "unknown_field");
+    assert.match(JSON.parse(stdout).error.message, /cuts\[0\]\.publishAt/);
+    return true;
+  });
   const external = join(tempRoot, "external.mp4");
   writeFileSync(external, "fixture");
   symlinkSync(external, join(project, "external.mp4"));
@@ -1068,6 +1080,36 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
       multi.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })));
   }
   t.diagnostic("ACC-plugin-flow-02/04: remembered group needs zero answers when unavailable, unknown group needs one answer, resumed multi-cut delivery preserves routes.");
+
+  // ACC-publish-at-11: the same natural-language request must wait for consent in both branches.
+  transport.publisherFeatures = ["cut-targets", "publish-times"];
+  const beforeSchedule = readFileSync(convention, "utf8");
+  const timed = { ...multi, work: { ...multi.work, episode: "28" }, cuts: multi.cuts.map((cut, i) => ({
+    ...cut, publish_at: { [cut.platforms[0]]: `2027-01-0${5 + i}T20:00:00+08:00` },
+  })) };
+  const prompt = "把这两支成片交片，从 2027 年 1 月 5 日起，每天北京时间晚上八点一期。";
+  const scheduleQuestion = ({ messages }) => {
+    assert.match(JSON.stringify(messages), /每支成片、每个平台的具体日期、钟点和时区/);
+    assert.match(JSON.stringify(messages), /没同意就不交/);
+    return "中文横屏 · B站 · 2027-01-05 20:00 +08:00\n英文竖屏 · YouTube · 2027-01-06 20:00 +08:00\n按这些时间交片吗？";
+  };
+  const beforeRefusal = readdirSync(staging);
+  const declined = await conversation(prompt, [
+    skill, readRef("project-setup"), scheduleQuestion, "等你定好时间再交。",
+  ], { answers: ["先别交。"] });
+  assert.match(declined.turns[0], /B站.*2027-01-05 20:00 \+08:00[\s\S]*YouTube.*2027-01-06 20:00 \+08:00/);
+  assert.equal(observed(declined, /project prepare|work push/), false);
+  assert.deepEqual(readdirSync(staging), beforeRefusal);
+  const accepted = await conversation(prompt, [
+    skill, readRef("project-setup"), scheduleQuestion, ...deliver(timed), "已按确认的时间登记。",
+  ], { answers: ["同意，按这些时间交。"] });
+  assert.equal(accepted.turns.length, 2);
+  assert.ok(observed(accepted, /work push.*--dry-run/));
+  const timedDelivery = await until("receive the approved times", () => [...transport.deliveries.values()]
+    .find(({ manifest }) => manifest.work.key === variantId + "/28"));
+  assert.deepEqual(timedDelivery.manifest.cuts.map(({ publish_at }) => publish_at), timed.cuts.map(({ publish_at }) => publish_at));
+  assert.equal(readFileSync(convention, "utf8"), beforeSchedule);
+  t.diagnostic("ACC-publish-at-11: declined times never stage a manifest; approved times reach the receiver without rewriting the project.");
 
   const logout = await conversation("退出 Hifabu", [skill, readRef("setup"), bash("cloud", "logout"), "已退出 Hifabu。"]);
   assert.ok(observed(logout, /cloud logout/));
