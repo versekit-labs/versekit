@@ -56,7 +56,7 @@ function rawCall({ path, method, body, socketPath, timeout = 30_000, timeoutMess
           }
           if (res.statusCode >= 400 || parsed.ok === false) {
             const details = {};
-            for (const key of ["hint", "conflicts", "suggestion", "suggestedAt"]) if (parsed.error?.[key] != null) details[key] = parsed.error[key];
+            for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current"]) if (parsed.error?.[key] != null) details[key] = parsed.error[key];
             return reject(Object.assign(new Error(parsed.error?.message ?? `HTTP ${res.statusCode}`), { code: parsed.error?.code, status: res.statusCode, ...details }));
           }
           resolve(parsed);

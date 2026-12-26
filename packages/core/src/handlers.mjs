@@ -30,10 +30,11 @@ import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copy
 import * as planModel from "./plan.mjs";
 import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, DAILY_MS, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
 import { AdapterError } from "./errors.mjs";
+import { timeSourceOf, timeUnset } from "./time-source.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
-import { describeReschedule, reschedulePublishes } from "./reschedule.mjs";
+import { describeReschedule, reschedulePublishes, resolveChosenTime } from "./reschedule.mjs";
 import * as overview from "./overview.mjs";
 import { RANK_WINDOW_DAYS, postRatios, postValues, rankPosts } from "./baseline.mjs";
 import { checkAccount, loadAdapters, notifyLogin } from "./adapters.mjs";
@@ -800,6 +801,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           accountId: account.id,
           visibility,
           scheduledAt: schedule ?? null,
+          ...(schedule != null ? { timeSource: "user" } : {}),
         });
         created.push({ publishId: id, cutId, platform: account.platform, handle: account.handle, state });
       }
@@ -1031,17 +1033,19 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       fail(`作品「${work.title}」已送到，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
     }
     const blockerMap = store.publishBlockers([...new Set([...created, ...updated, ...kept].map((x) => x.publishId))], preflightDraft);
+    // 系统排的建议时间不回报给制作机，旧版制作机照样会写「没定时间」（ACC-user-time-01）。
+    const suggested = (row) => ({ suggestedAt: timeUnset(row) ? null : row.scheduled_at, timeSource: timeSourceOf(row) });
     const entry = ({ cutId, publishId }) => {
       const row = store.getPublish(publishId);
       return {
         publishId, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle,
-        state: row.state, suggestedAt: row.scheduled_at, blockers: blockerMap[publishId] ?? [],
+        state: row.state, ...suggested(row), blockers: blockerMap[publishId] ?? [],
       };
     };
     const drafts = pendingIds.map((id) => {
       const row = store.getPublish(id);
       const cutId = [...created, ...updated, ...kept].find((x) => x.publishId === id)?.cutId;
-      return { publishId: id, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle, suggestedAt: row.scheduled_at, blockers: blockerMap[id] ?? [] };
+      return { publishId: id, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle, ...suggested(row), blockers: blockerMap[id] ?? [] };
     });
     const reason = [
       ...(published.length ? [`以下平台稿已发布，保留原发布：${published.join("、")}`] : []),
@@ -2035,7 +2039,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
       // 对去向变更已处理完的成片取一次快照，之后只把本次生成的稿记为新稿。
       const existingByAccount = new Map(conn.prepare(
-        "SELECT id, state, scheduled_at, requested_at, account_id FROM publish WHERE cut_id = ?",
+        "SELECT id, state, scheduled_at, requested_at, time_source, account_id FROM publish WHERE cut_id = ?",
       ).all(cut.id).map((row) => [row.account_id, row]));
       const outcomes = new Map();
       for (const account of targets) {
@@ -2090,9 +2094,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           const entry = { ...who(account), requestedAt };
           const existing = existingByAccount.get(account.id);
           if (existing) {
-            const { at: suggestedAt } = store.suggestedSchedule({ ...existing, platform: account.platform }, now);
-            const reason = "已经有平台稿，这次指定的时间未采用" + (suggestedAt == null ? "；原稿没有排期时间" : "");
-            return { ...entry, suggestedAt, result: "kept", reason };
+            const suggestedAt = timeUnset(existing) ? null : store.suggestedSchedule({ ...existing, platform: account.platform }, now).at;
+            const reason = "已经有平台稿，这次指定的时间未采用" + (suggestedAt != null ? "" : existing.scheduled_at == null ? "；原稿没有排期时间" : "；原稿还没定时间");
+            return { ...entry, suggestedAt, timeSource: timeSourceOf(existing), result: "kept", reason };
           }
           return { ...entry, ...(outcomes.get(account.id) ?? { ...notCreated, reason: "发布方案没有选中这个平台的账号" }) };
         });
@@ -2245,8 +2249,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。
-    "publish.approve": ({ cutId = null, publishId = null, when = "scheduled" }) => withTikTokReconfirmation(publishId, () => {
-      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when }, preflightDraft));
+    "publish.approve": ({ cutId = null, publishId = null, when = "scheduled", seen = null, at = null, time = null, timeZone = null }) => withTikTokReconfirmation(publishId, () => {
+      const chosen = resolveChosenTime({ at, time, timeZone });
+      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when, seen, ...chosen }, preflightDraft));
       if (!result.already) checkLoginOnConfirm(result);
       return result;
     }),

@@ -45,7 +45,7 @@
       const message = data.error?.message;
       const technical = /\bHTTP\s+\d+\b|\bfailed\s+to\s+fetch\b/i.test(message);
       const err = new Error(!message || technical ? "请求没成功，请再试一次" : message);
-      for (const k of ["code", "suggestedAt", "publishId", "problems", "conflicts", "suggestion"]) if (data.error?.[k] != null) err[k] = data.error[k];
+      for (const k of ["code", "suggestedAt", "publishId", "problems", "conflicts", "suggestion", "choice", "current"]) if (data.error?.[k] != null) err[k] = data.error[k];
       throw err;
     }
     return data;
@@ -435,10 +435,14 @@
   /* 确认、改、跳过、重试：每一个都对应 commands.mjs 里的命令，页面不自己拼状态。
    * 成功后由页面重新拉一次 today / work——数字只认服务端那一份。 */
   /** when：scheduled（预约发，默认）或 now（现在发）。整批在成片面板底栏选（ACC-v3-time-08）。 */
-  async function approveCut(cutId, when = "scheduled") {
+  /** seen：页面上看过的每条稿的核对标记，确认时由发布机核对；没有就不带。 */
+  async function approveCut(cutId, when = "scheduled", seen = null) {
     if (!cutId) throw new Error("先指定一支成片");
-    return request("/api/publishes/approve", { method: "POST", body: when === "now" ? { cutId, when } : { cutId } });
+    return request("/api/publishes/approve", { method: "POST", body: when === "now" ? { cutId, when } : seen ? { cutId, seen } : { cutId } });
   }
+
+  /** 选好时间再确认（ACC-user-time-02）：body 是 { seen, at 或 time, timeZone }，看过的这几条要么全确认，要么一条都不确认。 */
+  const approveAt = (body) => request("/api/publishes/approve", { method: "POST", body });
 
   /** 改内容 = 命令 cut.edit：一次提交；rev 是打开编辑时读到的成片版本号。 */
   async function editCut(cutId, { rev, language = null, generic = null, platforms = null }) {
@@ -603,6 +607,7 @@
   VK.work = work;
   VK.settleWork = (workId) => request(`/api/works/${encodeURIComponent(workId)}/settle`, { method: "POST" });
   VK.approveCut = approveCut;
+  VK.approveAt = approveAt;
   VK.applyPlan = applyPlan;
   VK.editCut = editCut;
   VK.approvePublish = approvePublish;

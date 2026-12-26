@@ -75,7 +75,7 @@ function newWork(cutTitles = ["成片一"]) {
 
 /** 一条平台稿。approve 为假时停在待确认。 */
 function draft(g, work, platform, at, { cut = 0, approve = true, mode = "auto" } = {}) {
-  const { id } = store.createPublish({ workId: work.workId, accountId: g.accounts[platform], cutId: work.cuts[cut], scheduledAt: at, mode });
+  const { id } = store.createPublish({ timeSource: "user", workId: work.workId, accountId: g.accounts[platform], cutId: work.cuts[cut], scheduledAt: at, mode });
   if (approve) h["publish.approve"]({ publishId: id });
   return id;
 }
@@ -859,12 +859,12 @@ test("ACC-reschedule-05：撤销等写锁期间原定时间已过，保留改期
 
 // ------------------------------------------------------------------ ACC-publish-at-06
 
-test("ACC-publish-at-06：改期和撤销改期都算人改，不再显示「原定…」", () => {
+test("ACC-publish-at-06：改期后不再显示「原定…」，撤销恢复原来的来源、交片指定时间和「原定…」", () => {
   const g = newGroup();
   const work = newWork(["一", "二"]);
   const at = Math.floor(Date.now() / MIN) * MIN + 50 * DAY;
   const [a, b] = [0, 1].map((cut) => draft(g, work, "bilibili", at + cut * HOUR, { cut, approve: false }));
-  const setRequested = () => sql("UPDATE publish SET requested_at = scheduled_at - ? WHERE id IN (?, ?)", HOUR, a, b);
+  const setRequested = () => sql("UPDATE publish SET requested_at = scheduled_at - ?, time_source = 'delivery' WHERE id IN (?, ?)", HOUR, a, b);
   const shown = (id) => store.suggestedSchedule({ ...row(id), platform: "bilibili" });
 
   setRequested();
@@ -875,7 +875,7 @@ test("ACC-publish-at-06：改期和撤销改期都算人改，不再显示「原
   assert.equal(shown(a).originalAt, null);
   assert.equal(row(b).requested_at, at);
 
-  setRequested();
-  run({ requestId: nextId(), items: moved.undo.map((u) => ({ ...u, rev: revOf(u.publishId) })) });
-  assert.equal(row(a).requested_at, null);
+  run({ requestId: nextId(), items: moved.undo });
+  assert.deepEqual([row(a).scheduled_at, row(a).requested_at, row(a).time_source], [at, at - HOUR, "delivery"]);
+  assert.equal(shown(a).originalAt, at - HOUR);
 });

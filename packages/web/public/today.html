@@ -99,7 +99,7 @@
   const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
   const { legacyDirectDraft, legacyDraftNote, resultUnconfirmed, reviewTitle, reviewReason, reviewActions, reviewText, draftText, directPublicPlatform } = panel;
   const { canDrop, forcedPrivate, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
-  const { canceledRow } = panel;
+  const { canceledRow, slotButton, planAt, needsTime, seenOf, chooseTime } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
@@ -217,7 +217,7 @@
           if (b.by?.label && b.by.workId) text = text.replace(esc(b.by.label), `<a class="link" href="${esc(workUrl(b.by.workId, { cutId: b.by.cutId }))}">${esc(b.by.label)}</a>`);
           rows.push(row(task, p, {
             bad: true, words: say("bad", `${b.immediate === false ? "不能按这个时间发" : "现在发不了"}：${text}`) + missed,
-            actions: b.nextAt != null ? `<button class="btn" type="button" data-slot-publish="${esc(p.id)}">按这个时间发</button>` : btnLink(url, "去改"),
+            actions: b.nextAt != null ? slotButton(p, "btn") : btnLink(url, "去改"),
           }));
         } else if (loginAdvisory(p)) {
           rows.push(row(task, p, {
@@ -316,7 +316,7 @@
   }
 
   const chipTime = (p) => {
-    const w = p.scheduledAt == null ? null : when(p.scheduledAt);
+    const w = planAt(p) == null ? null : when(planAt(p));
     const time = p.paused ? "暂停中" : !w ? "还没定时间" : w.day === "今天" ? w.t : w.text;
     return directPublicPlatform(p) ? `${time} · 公开发布` : time;
   };
@@ -550,15 +550,24 @@
   }
 
   /** 一个作品一次确认：待确认的成片逐支确认，部分没成功时说清是哪支。两个按钮各自就是一次确认。 */
-  function confirmWork(task, mode) {
+  function confirmWork(task, mode, anchor) {
     const batch = batchOf(task);
+    // 有没人定过时间的稿，先选时间，一起确认（ACC-user-time-02）；其余照旧点一次就确认。
+    if (mode !== "now" && needsTime(batch)) chooseTime({ title: task.title, rows: batch, anchor, done: (chosen, error) => sendConfirm(task, batch, mode, chosen, error) });
+    else sendConfirm(task, batch, mode);
+  }
+
+  /** chosen：选好时间后已经一起确认的结果，不再逐支提交。 */
+  function sendConfirm(task, batch, mode, chosen = null, error = null) {
     act(async () => {
+      if (error) throw error;
       const lines = [];
       const failures = [];
       let waitN = 0;
-      for (const cutId of cutIdsOf(task, batch)) {
+      const cutIds = cutIdsOf(task, batch);
+      for (const cutId of cutIds) {
         try {
-          const res = await VK.approveCut(cutId, mode);
+          const res = !chosen ? await VK.approveCut(cutId, mode, seenOf(batch.filter((p) => p.cutId === cutId))) : cutId === cutIds[0] ? chosen : {};
           waitN += pausedOf(batch.filter((p) => p.cutId === cutId)).length;
           if (res.blocked?.length) lines.push(res.message ?? [`已确认 ${res.approved?.length ?? 0} 条`,
             ...res.blocked.map((b) => `${pfName(b.platform)}：${b.reason}，没带上`)].join("；"));
@@ -603,7 +612,7 @@
           el.closest("[data-task]")?.querySelector("[data-stale-confirm-dialog]")?.showModal();
         }
       } else if (d.confirm) {
-        confirmWork(task, d.mode);
+        confirmWork(task, d.mode, el);
       }
       return;
     }

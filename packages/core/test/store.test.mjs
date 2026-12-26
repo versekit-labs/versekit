@@ -54,7 +54,7 @@ test("ACC-arch-09 旧本机库只加暂停列和账本，已有账号数据保�
 
 test("creating a publish waits for confirmation; confirming queues it on the account's lane", () => {
   const work = store.createWork({ title: "第一条", assetPath: "/tmp/a.mp4" });
-  const { id, state, queued } = store.createPublish({ workId: work.id, accountId: store.listAccounts()[0].id });
+  const { id, state, queued } = store.createPublish({ timeSource: "user", workId: work.id, accountId: store.listAccounts()[0].id });
   assert.equal(state, "pending_confirm");
   assert.equal(queued, false);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id=?").get(id).n, 0, "未确认不排 run");
@@ -68,21 +68,21 @@ test("creating a publish waits for confirmation; confirming queues it on the acc
 test("the same work cannot be published twice to the same account", () => {
   const work = store.createWork({ title: "重复", assetPath: "/tmp/a.mp4" });
   const account = store.listAccounts()[0];
-  store.createPublish({ workId: work.id, accountId: account.id });
-  assert.throws(() => store.createPublish({ workId: work.id, accountId: account.id }), /只能有一条发布/);
+  store.createPublish({ timeSource: "user", workId: work.id, accountId: account.id });
+  assert.throws(() => store.createPublish({ timeSource: "user", workId: work.id, accountId: account.id }), /只能有一条发布/);
 });
 
 test("mode and visibility are validated, not stored blindly", () => {
   const work = store.createWork({ title: "校验", assetPath: "/tmp/a.mp4" });
   const account = store.listAccounts()[0];
-  assert.throws(() => store.createPublish({ workId: work.id, accountId: account.id, mode: "yolo" }), /发布模式/);
-  assert.throws(() => store.createPublish({ workId: work.id, accountId: account.id, visibility: "unlisted" }), /可见性/);
+  assert.throws(() => store.createPublish({ timeSource: "user", workId: work.id, accountId: account.id, mode: "yolo" }), /发布模式/);
+  assert.throws(() => store.createPublish({ timeSource: "user", workId: work.id, accountId: account.id, visibility: "unlisted" }), /可见性/);
 });
 
 test("a scheduled publish, once confirmed, is queued but not runnable before its time", () => {
   const work = store.createWork({ title: "定时", assetPath: "/tmp/a.mp4" });
   const at = Date.now() + 3600e3;
-  const { id } = store.createPublish({ workId: work.id, accountId: store.listAccounts()[0].id, scheduledAt: at });
+  const { id } = store.createPublish({ timeSource: "user", workId: work.id, accountId: store.listAccounts()[0].id, scheduledAt: at });
   store.approvePublishes({ publishId: id });
   const run = db().prepare("SELECT run_after FROM run WHERE target_id=?").get(id);
   assert.equal(run.run_after, at);
@@ -90,7 +90,7 @@ test("a scheduled publish, once confirmed, is queued but not runnable before its
 
 test("manual mode does not queue work — nobody asked the machine to do anything", () => {
   const work = store.createWork({ title: "手动", assetPath: "/tmp/a.mp4" });
-  const { id, queued } = store.createPublish({ workId: work.id, accountId: store.listAccounts()[0].id, mode: "manual" });
+  const { id, queued } = store.createPublish({ timeSource: "user", workId: work.id, accountId: store.listAccounts()[0].id, mode: "manual" });
   assert.equal(queued, false);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id=?").get(id).n, 0);
   // 人确认了也一样：manual 只记跟踪，不排 run。
@@ -108,7 +108,7 @@ test("accountsForPlatforms reports what is missing instead of silently skipping 
 test("stats returns the latest snapshot per publish, with source and status", () => {
   const work = store.createWork({ title: "数据", assetPath: "/tmp/a.mp4" });
   const account = store.listAccounts().find(({ platform }) => platform === "tiktok");
-  const { id } = store.createPublish({ workId: work.id, accountId: account.id });
+  const { id } = store.createPublish({ timeSource: "user", workId: work.id, accountId: account.id });
   store.approvePublishes({ publishId: id });
   core.transitionPublish(id, "auto_running");
   core.transitionPublish(id, "published", { patch: { external_id: "7200000000000000001", published_at: 100 } });
@@ -140,7 +140,7 @@ test("ACC-publish-at-06/ACC-arch-09 新库与旧库都有可空 requested_at，�
   const accountId = store.listAccounts({ groupId })[0].id;
   const work = store.createWork({ title: "迁移旧排期", assetPath: "/tmp/old-publish-times.mp4" });
   const scheduledAt = Date.now() + 3600e3;
-  const { id } = store.createPublish({ workId: work.id, accountId, scheduledAt });
+  const { id } = store.createPublish({ timeSource: "user", workId: work.id, accountId, scheduledAt });
   assert.equal(store.getPublish(id).requested_at, null);
   const snapshot = () => db().prepare("SELECT * FROM publish ORDER BY id").all();
   db().exec("ALTER TABLE publish DROP COLUMN requested_at");

@@ -13,6 +13,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-edit-race-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
+const { shownArgs } = await import("./approve-shown.mjs");
 const sched = await import("../src/schedule.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 
@@ -116,7 +117,7 @@ function fixture({ copy = {}, approve = PLATFORMS } = {}) {
   assert.deepEqual(Object.keys(pub).sort(), PLATFORMS);
   const at = Math.floor(Date.now() / 1000) * 1000 + (n * 3 + 10) * DAY;
   db().prepare("UPDATE publish SET scheduled_at = ? WHERE work_id = ?").run(at, workId);
-  for (const platform of approve) h["publish.approve"]({ publishId: pub[platform] });
+  for (const platform of approve) h["publish.approve"](shownArgs({ publishId: pub[platform] }));
   // 公开的 YouTube 稿可能排成立即上传；这里统一成到点执行，先后顺序才由用例决定。
   db().prepare(`UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_id IN (SELECT id FROM publish WHERE work_id = ?)`).run(at, workId);
   return {
@@ -204,7 +205,7 @@ test("ACC-edit-race-01：schedule.move 的 force 不能绕过领取检查；撞�
   // 同一个 YouTube 账号在目标时间附近另有一条，不带 force 会撞车。
   const { account_id: accountId } = store.getPublish(f.pub.youtube);
   const other = store.createWork({ title: "占位作品", assetPath: asset });
-  store.createPublish({ workId: other.id, accountId, scheduledAt: f.at + HOUR });
+  store.createPublish({ timeSource: "user", workId: other.id, accountId, scheduledAt: f.at + HOUR });
   assert.equal(sched.moveSchedule({ workId: f.workId, at: f.at + HOUR }).code, "E_SCHEDULE_CONFLICT", "原有的撞车提示还在");
 
   claimed(f.pub.youtube, f.at);
@@ -235,9 +236,10 @@ test("ACC-edit-race-01：publish.edit 在事务里重读稿件，不覆盖另一
 test("ACC-edit-race-01：cut.edit 在事务里重读稿件，刚被确认的稿改时间会同步到队列", () => {
   const f = fixture({ approve: [] });
   const publishId = f.pub.xiaohongshu;
+  db().prepare("UPDATE publish SET time_source = 'user' WHERE id = ?").run(publishId); // 已经有人定过时间，确认不改成片版本
   const at = f.at + HOUR;
   atNextBegin(
-    { before: () => assert.equal(peer({ command: "publish.approve", args: { publishId } }).error, undefined) },
+    { before: () => assert.equal(peer({ command: "publish.approve", args: shownArgs({ publishId }) }).error, undefined) },
     () => f.edit({ platforms: { [publishId]: { at } } }),
   );
   assert.equal(store.getPublish(publishId).scheduled_at, at);

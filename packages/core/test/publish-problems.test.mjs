@@ -48,6 +48,7 @@ function fixture(cuts = [{ title: "中文横屏" }, { title: "中文竖屏" }]) 
   const account = (platform, group = groupId) => store.addAccount({ platform, groupId: group, handle: `测试账号 ${++sequence}` }).id;
   const otherAccount = (platform) => account(platform, store.addGroup({ name: `另一个组 ${sequence}` }).id);
   const publish = (accountId, index = 0, mode = "auto") => store.createPublish({
+    timeSource: "user",
     workId: work.id, cutId: cutIds[index], accountId, mode, scheduledAt: Date.now() + 3600e3,
   }).id;
   const show = () => handlers["work.show"]({ workId: work.id, group: groupId }).work;

@@ -205,7 +205,7 @@ test("ACC-shipinhao-05 确认视频号平台稿时查一次登录；脚本里没
   const group = store.addGroup({ name: `确认视频号 ${k}` });
   const acc = store.addAccount({ platform: "shipinhao", handle: `@c${k}`, groupId: group.id }).id;
   const work = store.createWork({ title: `作品 ${k}`, assetPath: "/tmp/a.mp4" });
-  const pub = store.createPublish({ workId: work.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
+  const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
   const preflight = ({ publishId }) => { if (publishId === pub.id && globalThis.__bad) throw new AdapterError("asset_invalid", "视频号短标题「x」超过 16 字（空格也算，现在是 20 字）：改短后再确认"); };
   const h = createCoreHandlers({ adapters: [{ platform: "shipinhao", adapter: { preflight } }], log: () => {} });
 
@@ -239,7 +239,7 @@ test("ACC-shipinhao-05 计划发布前 2 小时额外查一次：只查一次，
   const acc = store.addAccount({ platform: "shipinhao", handle: `@p${k}`, groupId: group.id }).id;
   const work = store.createWork({ title: `作品 ${k}`, assetPath: "/tmp/a.mp4" });
   const at = T0 + 6 * H; // 15:00 发
-  const pub = store.createPublish({ workId: work.id, accountId: acc, scheduledAt: at });
+  const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId: acc, scheduledAt: at });
   store.approvePublishes({ publishId: pub.id });
   assert.equal(store.getPublish(pub.id).state, "queued");
   db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(at, pub.id);
@@ -320,7 +320,7 @@ test("ACC-shipinhao-pub-02/04 只有确认后发，掉登录分别记过期和�
   const handlers = buildHandlers([adapter], { log: () => {} });
   const mk = () => {
     const work = store.createWork({ title: `视频号作品 ${++seq}`, assetPath: "/tmp/a.mp4" });
-    return store.createPublish({ workId: work.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
+    return store.createPublish({ timeSource: "user", workId: work.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
   };
   const run = (p) => handlers.publish({ id: `run_${p.id}`, target_id: p.id });
 
@@ -366,7 +366,7 @@ test("ACC-shipinhao-pub-05 升级还原旧稿的公开确认，迁移可重跑�
   const { id: dy } = account("douyin");
   const mk = (accountId, mode, state) => {
     const work = store.createWork({ title: `迁移演示 ${++seq}`, assetPath: "/tmp/a.mp4" });
-    const publish = store.createPublish({ workId: work.id, accountId, mode, scheduledAt: Date.now() + 3 * H });
+    const publish = store.createPublish({ timeSource: "user", workId: work.id, accountId, mode, scheduledAt: Date.now() + 3 * H });
     core.transitionPublish(publish.id, "queued", { reason: "approved_by_operator" });
     if (state === "draft_running") core.transitionPublish(publish.id, state);
     const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: publish.id, lane: accountId });

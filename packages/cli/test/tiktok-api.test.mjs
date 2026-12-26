@@ -166,7 +166,7 @@ test("vk account creator --human：展示 TikTok 返回的隐私选项与开关"
 
 function newPublish(video) {
   const work = store.upsertWork({ title: `CLI 作品 ${Math.random().toString(36).slice(2, 7)}`, cuts: [{ title: "c", versions: [{ language: "default", asset: video }] }] });
-  return store.createPublish({ workId: work.id, accountId }).id;
+  return store.createPublish({ timeSource: "user", workId: work.id, accountId }).id;
 }
 const video = () => {
   const f = join(mkdtempSync(join(tmpdir(), "vkt-vid-")), "v.mp4");

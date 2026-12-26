@@ -35,9 +35,10 @@ import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery, postStorageReady } from "./store.mjs";
-import { isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
+import { confirmChoice, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
+import { timeUnset } from "./time-source.mjs";
 
 const RETRY_AFTER_MS = 60e3;
 const MAX_ATTEMPTS = 3;
@@ -382,7 +383,7 @@ function groupNameOf(groupId) {
 function loadCut(cutId) {
   const rows = open()
     .prepare(
-      `SELECT p.id AS publish_id, p.state, p.mode, p.visibility, p.skipped_individually, p.scheduled_at, p.requested_at, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
+      `SELECT p.id AS publish_id, p.state, p.mode, p.visibility, p.skipped_individually, p.scheduled_at, p.requested_at, p.time_source, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
               a.platform, a.display_name, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
@@ -404,24 +405,28 @@ function loadCut(cutId) {
 }
 
 const toRow = (r, found = {}) => ({
-  ...effectiveCopyOfRow(r), publishId: r.publish_id, platform: r.platform, at: r.scheduled_at, blockers: found[r.publish_id] ?? [],
+  ...effectiveCopyOfRow(r), publishId: r.publish_id, platform: r.platform, at: timeUnset(r) ? null : r.scheduled_at, blockers: found[r.publish_id] ?? [],
   ...(r.platform === "youtube" ? { visibility: youtubeVisibilityOf(r) } : {}),
   ...(r.error_code === MISSED_WHILE_LOGGED_OUT ? { reconfirmReason: r.error_message } : {}),
 });
 
 function confirmCardRow(r, found, now) {
   const row = toRow(r, found);
-  if (r.requested_at == null) return row;
+  if (timeUnset(r)) return row;
   const { at, originalAt } = suggestedSchedule({ ...r, id: r.publish_id }, now);
   return { ...row, at, originalAt };
 }
 
-/** 缺稿用作品页同一份数据。 */
-const missingOf = (handlers, cutId, { work_id: workId, group_id: group }) => {
+/** 缺稿和被挡住的稿用作品页同一份数据。被挡住的不带核对标记，确认时照旧在回执里说明。 */
+const readingOf = (handlers, cutId, { work_id: workId, group_id: group }) => {
   try {
-    return handlers["work.show"]?.({ workId, group }).work.cuts.find((c) => c.id === cutId)?.missing ?? [];
+    const cut = handlers["work.show"]?.({ workId, group }).work.cuts.find((c) => c.id === cutId);
+    return {
+      missing: cut?.missing ?? [],
+      blocked: new Set((cut?.publishes ?? []).filter((p) => confirmationBlockers(p.blockers ?? []).length).map((p) => p.id)),
+    };
   } catch {
-    return [];
+    return { missing: [], blocked: new Set() };
   }
 };
 
@@ -446,14 +451,16 @@ function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", 
   if (!target) return null;
   const { index, total } = cutPosition(first.work_id, cutId);
   const found = publishBlockers([...batch, ...perItem].map((r) => r.publish_id));
+  const { missing, blocked } = readingOf(handlers, cutId, target);
   return buildConfirmCard({
+    ...confirmChoice({ cutId, now, blocked }),
     cut: { id: cutId, title: first.cut_title },
     index,
     total,
     workTitle: first.work_title,
     aiGenerated: aiGeneratedOfWork(first.work_meta_json),
     rows: batch.map((r) => confirmCardRow(r, found, now)),
-    missing: missingOf(handlers, cutId, target),
+    missing,
     groupId: target.group_id,
     groupName: groupNameOf(target.group_id),
     perItem: perItem.map((r) => ({ ...confirmCardRow(r, found, now), needsPrivacy: Boolean(missingPlatformSettings(r)) })),
@@ -585,8 +592,8 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, handlers
     if (!publish || publish.removed_at || !isCutConfirmable(publish)) return null;
     // 旧版单条小红书卡仍能重画，保持原先只对这条稿操作的范围。
     if (publish.platform === "xiaohongshu") {
-      const row = toRow(publish, publishBlockers([publish.publish_id]));
-      return buildXhsCard({ ...row, workTitle: publish.work_title, cutTitle: publish.cut_title, groupName: groupNameOf(publish.group_id), now, note });
+      const row = confirmCardRow(publish, publishBlockers([publish.publish_id]), now);
+      return buildXhsCard({ ...row, ...confirmChoice({ publishId: publish.publish_id, now }), workTitle: publish.work_title, cutTitle: publish.cut_title, groupName: groupNameOf(publish.group_id), now, note });
     }
     return null;
   }
@@ -929,6 +936,8 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       if (when !== "now" && typeof rawAt === "string" && rawAt.trim()) {
         const at = parsePickerTime(rawAt);
         if (at == null) problems.push(`${label}：时间「${rawAt}」格式不对，应是 2026-11-15 20:00`);
+        // 没人定过时间的那一行，选择器是空着给的，填了就是人选的，和建议一样也算。
+        else if (args.unsetIds?.includes?.(r.publish_id)) change.at = at;
         // 选择器只到分钟：没动它回来的值和库里（带秒）的时间差不到一分钟，不算改动，别凭空触发一次 publish.edit。
         else if (!Number.isFinite(r.scheduled_at) || formatPickerTime(at) !== formatPickerTime(r.scheduled_at)) change.at = at;
       }

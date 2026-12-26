@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
+import { backfillTimeSource } from "./time-source.mjs";
 import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -107,6 +108,7 @@ export function migrate() {
   backfillCuts(conn);
   dropLegacyPublishUnique(conn);
   backfillApprovedNow(conn);
+  backfillTimeSource(conn);
   unsnapshotGenericCopy(conn);
   retireBilibiliCaptionFollowups();
   cancelQueuedXiaohongshuCollections();
@@ -155,6 +157,7 @@ const COLUMNS = {
     acked_at: "INTEGER",
     skipped_individually: "INTEGER NOT NULL DEFAULT 0 CHECK (skipped_individually IN (0, 1))",
     requested_at: "INTEGER",
+    time_source: "TEXT",
   },
   work: { source: "TEXT" },
   cut: { rev: "INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0)" },

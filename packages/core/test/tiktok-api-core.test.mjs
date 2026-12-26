@@ -27,7 +27,7 @@ const group = () => store.addGroup({ name: `组 ${++seq}` }).id;
 const account = (platform, handle, groupId = group()) => store.addAccount({ platform, handle, groupId });
 function pub(accountId, extra = {}) {
   const work = store.createWork({ title: `作品 ${++seq}`, assetPath: "/tmp/a.mp4" });
-  return store.createPublish({ workId: work.id, accountId, ...extra }).id;
+  return store.createPublish({ timeSource: "user", workId: work.id, accountId, ...extra }).id;
 }
 
 test("互斥：同一个 handle 已挂浏览器后端，再挂官方接口要拒绝并给人话，反过来也一样", () => {
@@ -99,8 +99,8 @@ test("确认前必须选隐私级别：整支成片确认时，缺设置的单�
   const tk = account("tiktok-api", "@cut-tk", g);
   const bili = account("bilibili", "@cut-bili", g);
   const work = store.createWork({ title: `作品 ${++seq}`, assetPath: "/tmp/a.mp4" });
-  const p1 = store.createPublish({ workId: work.id, accountId: tk.id });
-  const p2 = store.createPublish({ workId: work.id, accountId: bili.id });
+  const p1 = store.createPublish({ timeSource: "user", workId: work.id, accountId: tk.id });
+  const p2 = store.createPublish({ timeSource: "user", workId: work.id, accountId: bili.id });
   const r = store.approvePublishes({ cutId: p1.cutId });
   assert.deepEqual(r.approved.map((x) => x.publishId), [p2.id]);
   assert.equal(r.incomplete.length, 1);

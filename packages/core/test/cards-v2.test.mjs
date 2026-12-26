@@ -54,7 +54,7 @@ function fakeChannel() {
 let seq = 0;
 /**
  * 一个账号组 + 三个平台账号 + 一个作品两支成片（长片、短片），每支成片每个平台一条平台稿。
- * 事件的 created_at 钉在 T0，deliverPending 用假时钟推进。
+ * 事件的 created_at 钉在 T0，deliverPending 用假时钟推进；发出那一刻就是现在，卡片上的时间和点击时一致。
  */
 function fixture({ groupName = null, twoGroups = false } = {}) {
   // 每个用例从空库开始：账号组数量会改变卡片标题，旧夹具留下的组与事件会互相串。
@@ -79,11 +79,11 @@ function fixture({ groupName = null, twoGroups = false } = {}) {
   const pubs = {};
   cutIds.forEach((cutId, ci) => {
     for (const p of PLATFORMS) {
-      pubs[`${ci}:${p}`] = store.createPublish({ workId: w.id, cutId, accountId: acc[p], scheduledAt: at + ci * H + PLATFORMS.indexOf(p) * 20 * 60e3 }).id;
+      pubs[`${ci}:${p}`] = store.createPublish({ timeSource: "user", workId: w.id, cutId, accountId: acc[p], scheduledAt: at + ci * H + PLATFORMS.indexOf(p) * 20 * 60e3 }).id;
     }
   });
   const eventRow = db().prepare("SELECT * FROM event WHERE type='work.awaiting_confirm' AND dedupe_key=?").get(`work:${w.id}:awaiting_confirm`);
-  const T0 = 1_800_000_000_000;
+  const T0 = Date.now() - NEW_WORK_DELAY_MS - 1e3;
   db().prepare("UPDATE event SET created_at = ? WHERE id = ?").run(T0, eventRow.id);
   return { workId: w.id, cutIds, pubs, groupId, acc, T0, eventId: eventRow.id, title: `露营小记 ${k}` };
 }
@@ -101,7 +101,7 @@ test("ACC-ytvis-01 飞书只在 YouTube 改稿表单里选择可见范围，保�
   const f = fixture();
   const cutId = f.cutIds[0];
   const { id: accountId } = store.addAccount({ platform: "youtube", handle: "@yt", groupId: f.groupId });
-  const { id: publishId } = store.createPublish({ workId: f.workId, cutId, accountId, scheduledAt: Date.now() + H });
+  const { id: publishId } = store.createPublish({ timeSource: "user", workId: f.workId, cutId, accountId, scheduledAt: Date.now() + H });
   const ch = fakeChannel();
   const first = await deliverNewWork(f, ch);
   await click(ch, first, "card.edit");
@@ -625,7 +625,7 @@ test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一�
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish' AND target_id = ?").get(f.pubs["0:douyin"]).n, 1, "只排了一次队");
 });
 
-test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按钮才确认", async () => {
+test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按钮才确认", async (t) => {
   const f = fixture();
   const ch = fakeChannel();
   await deliverNewWork(f, ch);
@@ -653,6 +653,8 @@ test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按�
   assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE name = 'publish.approve'").get().n, 0);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind = 'publish'").get().n, 0);
 
+  // 卡片是一天后重画的，确认命令读的也要是那时的钟。
+  t.mock.timers.enable({ apis: ["Date"], now });
   const confirmed = await click(ch, update.card, "publish.approve", { messageId, now });
   assert.equal(confirmed.ok, true);
   assert.equal(stateOf(f.pubs["0:douyin"]), "queued");
