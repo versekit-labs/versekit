@@ -8,23 +8,16 @@ import { pausedAccountIds } from "./egress.mjs";
 import { SampleUploadError, uploadSample } from "./stats-push.mjs";
 
 export const SAMPLE_REQUESTS = Object.freeze({
-  bilibili: Object.freeze({
-    page: "https://member.bilibili.com/platform/data-up/video",
-    latestPost: true,
-    hosts: Object.freeze(["member.bilibili.com", "api.bilibili.com"]),
-    purpose: "要补 B 站的完播率和涨粉，需要最近一条作品的数据样本。",
-  }),
-  douyin: Object.freeze({
-    page: "https://creator.douyin.com/creator-micro/content/manage",
-    hosts: Object.freeze(["creator.douyin.com"]),
-    purpose: "要补抖音作品的播放和互动数据，需要一份数据样本。",
-  }),
   shipinhao: Object.freeze({
     page: "https://channels.weixin.qq.com/platform/post/list",
     hosts: Object.freeze(["channels.weixin.qq.com"]),
     purpose: "要补视频号作品的播放和互动数据，需要一份数据样本。",
   }),
 });
+
+// Enough samples have arrived from these platforms. Their adapters can still sample,
+// and samples already on the publisher can still be reviewed, sent and deleted.
+export const SAMPLE_DONE = Object.freeze(["bilibili", "douyin"]);
 
 export const SAMPLE_LIMITS = Object.freeze({ responses: 30, bytes: 2 * 1024 * 1024, timeoutMs: 90_000 });
 
@@ -256,11 +249,14 @@ const saveSample = (sample) => open().prepare(
   "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
 ).run(keyPrefix + sample.id, JSON.stringify(sample));
 
-export function createSampleHandlers({ byPlatform, offline, access, now = Date.now, timeoutMs = SAMPLE_LIMITS.timeoutMs, log = () => {} }) {
+export function createSampleHandlers({
+  byPlatform, offline, access, now = Date.now, timeoutMs = SAMPLE_LIMITS.timeoutMs, log = () => {},
+  requests = SAMPLE_REQUESTS, done = SAMPLE_DONE,
+}) {
   const capturing = new Set();
   const sending = new Set();
-  const source = (platform) => Object.hasOwn(SAMPLE_REQUESTS, platform) &&
-    typeof byPlatform.get(platform)?.adapter?.sample === "function" ? SAMPLE_REQUESTS[platform] : null;
+  const source = (platform) => Object.hasOwn(requests, platform) &&
+    typeof byPlatform.get(platform)?.adapter?.sample === "function" ? requests[platform] : null;
 
   function report(operation, err, context = {}) {
     const safe = err instanceof SampleError || err instanceof SampleUploadError
@@ -280,8 +276,10 @@ export function createSampleHandlers({ byPlatform, offline, access, now = Date.n
   return {
     async "samples.capture"({ account: accountId }) {
       try {
-        if (offline) throw error("offline_mode", "发布机在离线模式，无法取样本。");
         const account = getAccount(accountId);
+        // Answered before any other check: no browser, budget or login state is involved.
+        if (done.includes(account?.platform)) throw error("samples_enough", "这个平台的样本已经够了，不用再取。");
+        if (offline) throw error("offline_mode", "发布机在离线模式，无法取样本。");
         if (!account) throw error("samples_account_missing", "找不到这个平台账号。");
         const request = source(account.platform);
         if (!request) throw error("samples_unsupported", "这个平台目前无法取样本。");
@@ -313,13 +311,13 @@ export function createSampleHandlers({ byPlatform, offline, access, now = Date.n
 
     "samples.list"() {
       try {
-        const platforms = offline ? [] : Object.entries(SAMPLE_REQUESTS).flatMap(([platform, { purpose }]) =>
+        const platforms = offline ? [] : Object.entries(requests).flatMap(([platform, { purpose }]) =>
           source(platform) ? [{ platform, purpose }] : []);
         const samples = open().prepare("SELECT value FROM meta WHERE key GLOB 'samples.local.*'").all()
           .map(({ value }) => JSON.parse(value))
           .filter((sample) => !sample.sentAt || sample.sentAt + DAILY_MS > now())
           .sort((a, b) => b.capturedAt - a.capturedAt);
-        return { platforms, samples };
+        return { platforms, done, samples };
       } catch (err) {
         return report("list", err);
       }

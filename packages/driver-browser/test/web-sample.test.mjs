@@ -3,13 +3,14 @@ import { test } from "node:test";
 import bilibili, { createBilibiliSample } from "../../adapter-bilibili/src/index.mjs";
 import douyin, { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
 import shipinhao from "../../adapter-shipinhao/src/index.mjs";
-import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../../core/src/samples.mjs";
+import { SAMPLE_LIMITS } from "../../core/src/samples.mjs";
 import { createBrowserSample } from "../src/web-sample.mjs";
 
 import { accountId, json, mockBrowser } from "./fixtures/sample-browser.mjs";
+import { ADAPTER_SAMPLE_REQUESTS } from "./fixtures/sample-requests.mjs";
 
-const douyinPage = SAMPLE_REQUESTS.douyin.page;
-const biliPage = SAMPLE_REQUESTS.bilibili.page;
+const douyinPage = ADAPTER_SAMPLE_REQUESTS.douyin.page;
+const biliPage = ADAPTER_SAMPLE_REQUESTS.bilibili.page;
 const detailPage = `${biliPage}/fixture-detail?bvid=BV1aa411c7mA`;
 
 function fixtureSample(mock, platform = "douyin") {
@@ -20,7 +21,7 @@ function fixtureSample(mock, platform = "douyin") {
 function capture(sample, platform = "douyin", opts = {}) {
   const responses = [];
   const done = sample({
-    accountId, ...SAMPLE_REQUESTS[platform], limits: SAMPLE_LIMITS,
+    accountId, ...ADAPTER_SAMPLE_REQUESTS[platform], limits: SAMPLE_LIMITS,
     onResponse: (entry) => responses.push(entry), ...opts,
   });
   return { responses, done };
@@ -150,7 +151,7 @@ test("ACC-bi-12: stop immediately on HTTP risk, a validation page, Bilibili risk
     ["login", "shipinhao", { redirect: "https://channels.weixin.qq.com/login.html", text: "输入验证码" }, "auth", undefined],
   ]) {
     await t.test(name, async () => {
-      const { page } = SAMPLE_REQUESTS[platform];
+      const { page } = ADAPTER_SAMPLE_REQUESTS[platform];
       const mock = mockBrowser({ [page]: spec });
       const { done, responses } = capture(fixtureSample(mock, platform), platform);
       await assert.rejects(done, platformCode ? { code, platformCode } : { code });

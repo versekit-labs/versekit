@@ -1940,7 +1940,7 @@ async function cmdInbox() {
 async function cmdRelay() {
   const sub = pos[1];
   const log = (m) => human && console.log(m);
-  const usage = "用法：hifabu relay serve [--port 8790] [--data <目录>] | status | connect <地址> --token <token> [--push] [--group <默认组名>] | disconnect | pull | token push|pull";
+  const usage = "用法：hifabu relay serve [--port 8790] [--data <目录>] | status | connect <地址> --token <token> [--push] [--group <默认组名>] | disconnect | pull | retry <投递号> | dismiss <投递号> | token push|pull";
   if (sub === "serve") {
     const { mkdirSync, chmodSync: chmod } = await import("node:fs");
     const { randomBytes } = await import("node:crypto");
@@ -2012,6 +2012,14 @@ async function cmdRelay() {
     if (!pos[2] || pos.length !== 3) throw new Error(command.cli.usage);
     const data = await send(command.name, { id: pos[2] }, { log, timeout: 3 * 3600e3 });
     if (human) console.log(data.state === "ingested" ? "已收下，到「今天」确认平台稿" : data.reason);
+    else out(data);
+    return data;
+  }
+  if (sub === "dismiss") {
+    const command = findCommand("relay.dismiss");
+    if (!pos[2] || pos.length !== 3) throw new Error(command.cli.usage);
+    const data = await send(command.name, { id: pos[2] }, { log });
+    if (human) console.log("这台发布机不再收这一期。");
     else out(data);
     return data;
   }
@@ -2877,6 +2885,7 @@ function usage() {
       "  hifabu relay connect <地址> --token <token> [--push] [--group <默认组名>]   连接中转并记住默认账号组",
       "  hifabu relay status | pull | token push|pull                中转连接状态 / 立刻拉一轮 / 在云端取 token",
       `  ${findCommand("relay.retry").cli.usage}`,
+      `  ${findCommand("relay.dismiss").cli.usage}`,
       `  ${findCommand("inbox.status").cli.usage}`,
       ...COMMANDS.filter(({ name }) => name.startsWith("cloud.")).map(({ cli }) => `  ${cli.usage}`),
       ...COMMANDS.filter(({ name }) => name.startsWith("samples.")).map(({ cli }) => `  ${cli.usage}`),

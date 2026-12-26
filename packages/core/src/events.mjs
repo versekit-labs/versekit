@@ -63,6 +63,7 @@ export const EVENTS = {
   "inbox.failed": { severity: "warn", required: false, internal: true },
   "relay.publisher_update_required": { severity: "warn", required: false, card: "system" },
   "relay.group_snapshot_failed": { severity: "warn", required: false, internal: true },
+  "relay.waiting_resolved": { severity: "info", required: false, internal: true },
 
   "approval.requested": { severity: "warn", required: true, card: "approval" },
 

@@ -17,7 +17,8 @@ import { isLoopback } from "../../cloud/src/transport.mjs";
 import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
-import { listDeliveries } from "../../relay/src/client.mjs";
+import { listDeliveries, relayConnectionKey } from "../../relay/src/client.mjs";
+import { publisherDeclined } from "../../relay/src/status.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
@@ -1175,6 +1176,31 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   const sourceScope = ({ accountId, sourceKey }) => sourceKey ?? accountId;
   const sourceDeliveryKey = (cfg, id) => deliveryKey(sourceScope(cfg), id);
+  function relaySourceIdentity(cfg) {
+    if (cfg.sourceKey) return cfg.sourceKey;
+    if (!cfg.url || !cfg.pullToken || (!cfg.accountId && typeof cfg.pullToken !== "string")) return null;
+    return JSON.stringify([cfg.url, relayConnectionKey({ accountId: cfg.accountId, token: cfg.pullToken })]);
+  }
+  const relayDecline = (cfg, id) => {
+    const declined = pullState(cfg.accountId).declined ?? {};
+    return Object.hasOwn(declined, id) ? declined[id] : undefined;
+  };
+
+  function localRelayDeclines(cfg, id) {
+    const source = relaySourceIdentity(cfg);
+    return Object.entries(pullState(cfg.accountId).declined ?? {}).filter(([key, decline]) =>
+      (id == null || id === key) && decline.pending.includes(source)).map(([key]) => key);
+  }
+
+  function markDeclineReported(cfg, id) {
+    const decline = relayDecline(cfg, id);
+    const source = relaySourceIdentity(cfg);
+    if (!decline?.pending.includes(source)) return;
+    const declined = pullState(cfg.accountId).declined;
+    patchPullState(cfg.accountId, { declined: {
+      ...declined, [id]: { ...decline, pending: decline.pending.filter((entry) => entry !== source) },
+    } });
+  }
 
   function getDeliveryRecord(cfg, id) {
     const shared = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
@@ -1194,7 +1220,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const recent = [{ id, state: rec.state, title: rec.title ?? null, at: rec.at }, ...(st.recent ?? []).filter((r) => r.id !== id)].slice(0, 5);
     const others = (st.failures ?? []).filter((f) => f.id !== id);
     const failures = rec.state === "failed" ? [{ id, at: rec.at, title: rec.title ?? null, message: rec.reason, ...(rec.nextStep ? { nextStep: rec.nextStep } : {}) }, ...others].slice(0, 20) : others;
-    const retries = delivery ? { ...st.retries, [id]: { url: cfg.sourceKey ?? cfg.url, delivery, reported: false } } : st.retries;
+    const retries = delivery ? { ...st.retries, [id]: {
+      url: cfg.sourceKey ?? cfg.url, source: relaySourceIdentity(cfg), delivery, reported: false,
+    } } : st.retries;
     patchPullState(scope, { recent, failures, retries });
   }
 
@@ -1208,8 +1236,31 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function localRelayRetries(cfg, retryId) {
+    const source = relaySourceIdentity(cfg);
     return Object.values(pullState(sourceScope(cfg)).retries ?? {}).filter((entry) =>
-      entry.url === (cfg.sourceKey ?? cfg.url) && (retryId == null || entry.delivery.id === retryId));
+      source && entry.url === (cfg.sourceKey ?? cfg.url) && (entry.source == null || entry.source === source)
+      && (retryId == null || entry.delivery.id === retryId) && !relayDecline(cfg, entry.delivery.id));
+  }
+
+  function clearWaitingRetry(cfg, id) {
+    const scope = sourceScope(cfg);
+    const { retries: previous, recent = [] } = pullState(scope);
+    if (!previous?.[id]) return;
+    const retries = { ...previous };
+    delete retries[id];
+    patchPullState(scope, { retries, recent: recent.filter((row) => row.id !== id || row.state !== "waiting") });
+  }
+
+  function resolveRelayWaiting(cfg, id, state) {
+    if (relayDecline(cfg, id) || getDeliveryRecord(cfg, id)?.state !== "waiting") return;
+    store.inTransaction(() => {
+      clearWaitingRetry(cfg, id);
+      emit({
+        type: "relay.waiting_resolved",
+        payload: { id, state, message: state === "ingested" ? "这期已被收下。" : "上游已没有这期投递。" },
+        dedupeKey: `relay:${sourceDeliveryKey(cfg, id)}:${relaySourceIdentity(cfg)}:resolved:${state}`,
+      });
+    }, { immediate: true });
   }
 
   async function pullRound(retryId) {
@@ -1225,7 +1276,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (retryId == null) return relayPulling;
       await relayPulling.catch(() => {}); // 这一轮的错误已记录；指定投递仍可以用本机文件处理。
       if (relayConfig().url !== cfg.url || relayConfig().accountId !== accountId) fail("传片连接已切换，请再试一次。");
-      if (!localRelayRetries(cfg, retryId).length) return;
+      if (!localRelayRetries(cfg, retryId).length && !localRelayDeclines(cfg, retryId).length) return;
       return pullRound(retryId);
     }
     relayRoundAccount = accountId;
@@ -1233,7 +1284,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     relayPulling = (async () => {
       try {
         await inbox()?.pendingPull();
-        const r = await pullSource(cfg, retryId);
+        const { declinePending: _declinePending, ...r } = await pullSource(cfg, retryId);
         const at = Date.now();
         if (retryId == null) patchPullState(accountId, { last_ok_at: at, last_error: null, pending: r.pending.length });
         if (r.ingested.length || r.failed.length) log(`[relay] 本轮：入库 ${r.ingested.length}，失败 ${r.failed.length}，没下完 ${r.pending.length}`);
@@ -1264,10 +1315,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       getRecord: (id) => getDeliveryRecord(cfg, id),
       record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
       localRetries: localRelayRetries(cfg, retryId),
+      localDeclines: localRelayDeclines(cfg, retryId),
+      isDeclined: (id) => Boolean(relayDecline(cfg, id)),
       retryOnly: retryId != null,
       onReported: (id, state) => markRetryReported(id, state, cfg),
+      onResolved: (id, state) => resolveRelayWaiting(cfg, id, state),
+      onDeclineReported: (id) => markDeclineReported(cfg, id),
       sourceBlobPath: cfg.blobPath,
-      isCurrent: cfg.isCurrent,
+      isCurrent: cfg.isCurrent ?? (() => relaySourceIdentity(relayConfig()) === relaySourceIdentity(cfg)),
       ingest(d, filePaths) {
         const result = ingestDelivery(d, filePaths, inboxDir, accountId);
         const name = d.manifest?.from?.device;
@@ -1316,8 +1371,45 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (!localRelayRetries(cfg, id).length) fail("这台发布机没有这期待处理的成片。");
     if (cfg.sourceKey) await inbox().retry(id);
     else await pullRound(id);
+    if (relayDecline(cfg, id)) return { id, state: "failed", ...publisherDeclined };
     const { state, reason, errorCode } = getDeliveryRecord(cfg, id);
     return { id, state, ...(reason ? { reason } : {}), ...(errorCode ? { errorCode } : {}) };
+  }
+
+  function dismissRelayDelivery({ id }) {
+    const relay = relayConfig();
+    const direct = inbox()?.connection();
+    const sources = [direct, relay].filter(Boolean);
+    const result = { id, state: "failed", ...publisherDeclined };
+    const candidates = sources.filter((source) => localRelayRetries(source, id).length
+      && getDeliveryRecord(source, id)?.state === "waiting");
+    const [cfg] = candidates;
+    if (!cfg) {
+      if (sources.some((source) => relayDecline(source, id))) return result;
+      const message = "这台发布机没有这期待处理的成片。";
+      const code = "delivery_not_waiting";
+      emitDeliveryFailure(id, { errorCode: code, reason: message }, `${deliveryKey(relay.accountId, id)}:dismiss_failed`);
+      throw Object.assign(new Error(message), { code });
+    }
+    const waiting = candidates.filter((source) => source.accountId === cfg.accountId);
+    store.inTransaction(() => {
+      for (const source of waiting) clearWaitingRetry(source, id);
+      const { declined } = pullState(cfg.accountId);
+      patchPullState(cfg.accountId, { declined: {
+        ...declined, [id]: { at: Date.now(), pending: waiting.map(relaySourceIdentity) },
+      } });
+      emitDeliveryFailure(id, result, `${deliveryKey(cfg.accountId, id)}:declined`);
+    }, { immediate: true });
+    if (relayRoundAccount === cfg.accountId) {
+      if (relayDownloading?.id === id) relayDownloading = null;
+      if (relayRound) relayRound.items = relayRound.items.filter((item) => item.id !== id);
+    }
+    for (const source of waiting) {
+      if (offline && !isLocalRelay(source.url)) continue;
+      const report = source.sourceKey ? inbox().retry(id) : pullRound(id);
+      void report.catch((err) => log(`[relay] 下轮补报 ${id} 拒收（${err.code ?? "relay_error"}）：${err.message}`));
+    }
+    return result;
   }
 
   function relayStatusView({ now = Date.now() } = {}) {
@@ -1329,6 +1421,16 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const connection = skipped ? "offline" : !configured ? "not_configured" : st.last_error && errAt >= (st.last_ok_at ?? 0) ? "error" : st.last_ok_at ? "ok" : "never";
     const ownRound = cfg.accountId === relayRoundAccount;
     const d = ownRound ? relayDownloading : null;
+    const direct = inbox()?.connection();
+    const waiting = new Map();
+    for (const source of [cfg, direct].filter(Boolean)) {
+      for (const { delivery: { id } } of localRelayRetries(source)) {
+        const rec = getDeliveryRecord(source, id);
+        if (rec?.state !== "waiting") continue;
+        const { at, title, reason, errorCode, action } = rec;
+        waiting.set(id, { id, at, title, reason, errorCode, action, ...(source.sourceKey && { route: "direct" }) });
+      }
+    }
     return {
       ...(skipped ? { offline: true } : {}),
       configured,
@@ -1346,12 +1448,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       waitingForPublisherUpdateCount: configured && st.waiting_for_update?.url === cfg.url ? st.waiting_for_update.count : 0,
       recent: st.recent ?? [],
       failures: (st.failures ?? []).filter((f) => now - f.at < RELAY_WEEK_MS),
-      waiting: localRelayRetries(cfg).flatMap(({ delivery: { id } }) => {
-        const rec = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
-        if (rec?.state !== "waiting") return [];
-        const { at, title, reason, errorCode, action } = rec;
-        return [{ id, at, title, reason, errorCode, action }];
-      }),
+      waiting: [...waiting.values()],
     };
   }
 
@@ -1412,6 +1509,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "relay.pull": () => pullRound(),
     "relay.retry": retryRelayDelivery,
+    "relay.dismiss": dismissRelayDelivery,
 
     "update.status": () => {
       const status = updates.statusView();
