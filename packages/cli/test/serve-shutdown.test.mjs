@@ -1,4 +1,4 @@
-// ACC-test-cleanup-01 (b)：`vk serve` 收到 SIGTERM / SIGINT 时，先把自己管着的账号 Chrome 关掉再退出。
+// ACC-test-cleanup-01 (b)：`hifabu serve` 收到 SIGTERM / SIGINT 时，先把自己管着的账号 Chrome 关掉再退出。
 // Chrome 是 detached 起的，守护进程一退就成孤儿——这条测试用假 Chrome 钉住「退出即关」。
 import { test } from "node:test";
 import assert from "node:assert/strict";

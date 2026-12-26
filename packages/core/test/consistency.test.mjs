@@ -2,7 +2,7 @@
 //   ① 作品列表「最好的一条」和数据页同一作品的倍数一致（同一个「平时」口径）
 //   ② 成片还没有平台稿时，成片列表不写「已发布」，和页头「还没有平台稿」是同一句
 //   ③ 系统页页头只合计四个分段，今天页单独处理平台稿
-// 数据用 vk demo seed 的演示数据（发布没挂成片，正是之前对不上的那种）。
+// 数据用 hifabu demo seed 的演示数据（发布没挂成片，正是之前对不上的那种）。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";

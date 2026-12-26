@@ -25,7 +25,7 @@ const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 /**
  * Loads every installed adapter. `only` restricts to some platforms (useful in tests and in
- * `vk doctor`). A broken adapter is reported, not fatal — one bad package must not stop the rest.
+ * `hifabu doctor`). A broken adapter is reported, not fatal — one bad package must not stop the rest.
  */
 export async function loadAdapters({ only = null, root = PACKAGES } = {}) {
   const dirs = existsSync(root)
@@ -78,10 +78,10 @@ export function recordLoginCheck(account, result, { at = Date.now(), trigger = "
 }
 
 /**
- * 「账号登录成功」：出口位置要在这一刻记基线（#310、#325）。直接调 egress.recordLogin，不依赖 `vk serve`
+ * 「账号登录成功」：出口位置要在这一刻记基线（#310、#325）。直接调 egress.recordLogin，不依赖 `hifabu serve`
  * 有没有在跑——命令行单独登录、网页登录、体检恢复为正常，三条路径走的都是这一处。
  * 探测失败 / 没有 IP 库时 recordLogin 不记基线（原基线保留）并留 egress.probe_failed 事件；出错也不让登录/检查失败。
- * 离线服务（vk serve --offline）不访问任何外部，调 setLoginRecording(false) 关掉；测试可用 setLoginHook 换实现。
+ * 离线服务（hifabu serve --offline）不访问任何外部，调 setLoginRecording(false) 关掉；测试可用 setLoginHook 换实现。
  */
 let loginHook = null;
 let loginRecording = true;

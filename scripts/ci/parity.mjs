@@ -431,7 +431,7 @@ if (COMMANDS && routesApi) {
     ok("parity.cards.label-unique", `${labels.length} 个按钮 label 唯一且非空`);
   }
 
-  // CLI 完整律：每条能力都必须先在 vk 上存在（有 usage、有 summary）。
+  // CLI 完整律：每条能力都必须先在 hifabu 上存在（有 usage、有 summary）。
   const incomplete = COMMANDS.filter((c) => !c.summary?.trim() || !c.cli?.usage?.trim()).map((c) => c.name);
   if (incomplete.length) {
     bad("parity.cli.projection-fields", `这些命令缺 summary 或 cli.usage：${incomplete.join(", ")}`, "CLI 完整律：任何能力必须先在 vk 上存在，help 文案也算能力的一部分");

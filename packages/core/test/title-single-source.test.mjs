@@ -41,7 +41,7 @@ test("ACC-v2-title-01 workView、确认卡片、适配器拿到的标题三者�
 
   const cases = [
     [null, "成片标题"], // 没有任何改写：成片标题先于作品标题
-    [{ copy: { title: "生成平台稿时写的" } }, "生成平台稿时写的"], // vk plan apply 写入的
+    [{ copy: { title: "生成平台稿时写的" } }, "生成平台稿时写的"], // hifabu plan apply 写入的
     [{ copy: { title: "生成平台稿时写的" }, title: "确认前改的" }, "确认前改的"], // 人改的优先
   ];
   for (const [overrides, expected] of cases) {

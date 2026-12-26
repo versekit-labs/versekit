@@ -472,7 +472,7 @@ EOF
     if [ -f "$rc" ] && grep -qF '# >>> versekit >>>' "$rc"; then return 0; fi
     {
       [ -s "$rc" ] && printf '\n'
-      printf '# >>> versekit >>>\n# 由 versekit 安装脚本添加；hifabu service uninstall 会删掉这一段\nexport PATH="%s/bin:$PATH"\n# <<< versekit <<<\n' "$PREFIX"
+      printf '# >>> versekit >>>\n# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这一段\nexport PATH="%s/bin:$PATH"\n# <<< versekit <<<\n' "$PREFIX"
     } >>"$rc"
   }
   local SHELL_NAME; SHELL_NAME="$(basename "${SHELL:-}")"
@@ -483,7 +483,7 @@ EOF
     fish)
       RC_FILE=""
       [ "$UPDATING" = 1 ] || { mkdir -p "$HOME/.config/fish/conf.d"
-      printf '# 由 versekit 安装脚本添加；hifabu service uninstall 会删掉这个文件\nfish_add_path "%s/bin"\n' "$PREFIX" >"$HOME/.config/fish/conf.d/versekit.fish"; }
+      printf '# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这个文件\nfish_add_path "%s/bin"\n' "$PREFIX" >"$HOME/.config/fish/conf.d/versekit.fish"; }
       ;;
     *) RC_FILE="$HOME/.profile" ;;
   esac

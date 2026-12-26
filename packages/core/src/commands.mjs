@@ -674,7 +674,7 @@ export const COMMANDS = [
   },
   {
     // 做：--check 只比较提交并说人话；--auto on|off 开关后台自动更新；都不带就更新（下载新包、用新包里的
-    // install.sh 非交互升级，保留 app.prev，数据不动；失败自动退回）。HTTP 上的「更新」交给脱离守护进程的 vk update 去做。
+    // install.sh 非交互升级，保留 app.prev，数据不动；失败自动退回）。HTTP 上的「更新」交给脱离守护进程的 hifabu update 去做。
     name: "update",
     summary: "更新程序：--check 只看有没有新版本；--auto on|off 开关后台自动更新；不带参数就更新（失败自动退回旧版本，数据保留）",
     remote: false,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 假的 lark-cli：用一个状态目录（FAKE_LARK_DIR）里的文件模拟飞书那一侧，测试往里放文件就是「用户在飞书里做了这一步」。
 //   profile      默认 profile 的应用 ID；secret 只从 stdin 读，长度记在 secret.len，内容不落盘
-//   authed       lark-cli 里有用户身份（只给 `vk channel bind` 不带 open_id 的老路径用；接飞书本身不再需要）
+//   authed       lark-cli 里有用户身份（只给 `hifabu channel bind` 不带 open_id 的老路径用；接飞书本身不再需要）
 //   subscribed   开发者后台开通了按钮订阅
 //   sendfail     里面写一句话：发卡片就失败并带这句话
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync } from "node:fs";

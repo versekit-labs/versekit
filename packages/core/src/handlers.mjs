@@ -795,7 +795,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   };
   let relayDownloading = null;
   let relayPulling = null;
-  // 这一轮（或刚结束的一轮）的逐个投递进展，给 vk relay pull 和 relay.status 看（ACC-relay-06）
+  // 这一轮（或刚结束的一轮）的逐个投递进展，给 hifabu relay pull 和 relay.status 看（ACC-relay-06）
   let relayRound = null;
   let relayRoundAccount;
   const inboxStatus = () => inbox()?.status() ?? inactiveInboxStatus(offline
@@ -1957,7 +1957,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       };
     },
 
-    /** 出口位置：线路、IP 库状态、每个账号的判断（系统页「设备」和 vk egress 读同一份）。 */
+    /** 出口位置：线路、IP 库状态、每个账号的判断（系统页「设备」和 hifabu egress 读同一份）。 */
     "egress.status": ({ group = null } = {}) => egress.view({ groupId: (group ? requireGroup(group) : store.currentGroup())?.id ?? null }),
 
     "egress.recheck": async ({ group = null } = {}) => {

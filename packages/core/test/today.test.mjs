@@ -1,5 +1,5 @@
 // issue #147 · ACC-v2-today-01 / ACC-v2-group-01 / ACC-v2-base-01
-// vk today 四块、work / today / stats 默认只看当前账号组、和平时比的倍数。
+// hifabu today 四块、work / today / stats 默认只看当前账号组、和平时比的倍数。
 // 只用临时库和假数据：不登录、不发布、不采集任何真实账号。
 import { test, after, mock } from "node:test";
 import assert from "node:assert/strict";

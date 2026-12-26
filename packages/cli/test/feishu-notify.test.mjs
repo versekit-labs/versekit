@@ -1,4 +1,4 @@
-// #311 系统页「通知」：整条接飞书的路径，用真实 vk 守护进程 + 假的 lark-cli（不碰任何真实飞书账号）。
+// #311 系统页「通知」：整条接飞书的路径，用真实 hifabu 守护进程 + 假的 lark-cli（不碰任何真实飞书账号）。
 // 页面只调命令（三端一致律），这里就按页面的方式调 HTTP：每一步状态自己往下走，没有「我弄好了」。
 import { test, after } from "node:test";
 import assert from "node:assert/strict";

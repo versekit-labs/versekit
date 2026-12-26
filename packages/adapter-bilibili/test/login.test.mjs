@@ -205,7 +205,7 @@ test("ACC-acct-iso-06：B站退出登录删掉这个账号自己的凭据文件�
   assert.equal(existsSync(fileB), true, "乙的凭据文件还在");
   assert.deepEqual(clearCredentials(a.id, fileA), [], "重复退出不报错");
 
-  // vk 的退出同步清账号行的 credential_ref：之后 check 判「没连上」（auth → expired），不会再拿旧号去发
+  // hifabu 的退出同步清账号行的 credential_ref：之后 check 判「没连上」（auth → expired），不会再拿旧号去发
   open().prepare("UPDATE account SET credential_ref=NULL WHERE id=?").run(a.id);
   await assert.rejects(bilibili.check({ accountId: a.id }), (err) => err.code === "auth" && /还没有凭证/.test(err.message));
 });

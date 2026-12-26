@@ -743,7 +743,7 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
 }
 
 /**
- * 入库一个作品（`vk work add`）：作品 → 成片 → 语言版本。
+ * 入库一个作品（`hifabu work add`）：作品 → 成片 → 语言版本。
  *
  * 「同一来源、同一标题」是同一个作品：重复入库只更新（成片按标题认、版本按语言认，素材路径换成新的），
  * 不新建，也不删掉这次没提到的成片/版本——入库是追加与更新，不是整体替换，
@@ -4069,7 +4069,7 @@ export function lastHeartbeat() {
 // ------------------------------------------------------------------ 云端中转（ACC-relay-03）
 //
 // 发布机拉取投递后「这个投递 id 入库过没有」记在 meta 表（不改 schema）：重复拉取、服务重启都不重复入库。
-// 连接状态（上次拉取时间、上次出错、最近失败）也放这里，系统页与 vk relay status 读同一份。
+// 连接状态（上次拉取时间、上次出错、最近失败）也放这里，系统页与 hifabu relay status 读同一份。
 
 const relayKey = (id) => `relay.delivery.${id}`;
 const RELAY_STATE_KEY = "relay.state";

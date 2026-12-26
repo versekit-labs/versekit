@@ -1,4 +1,4 @@
-// #180 · vk demo seed：只写临时 HIFABU_HOME，造出今天页的几种典型状态。
+// #180 · hifabu demo seed：只写临时 HIFABU_HOME，造出今天页的几种典型状态。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

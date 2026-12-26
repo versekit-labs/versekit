@@ -231,7 +231,7 @@ test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node �
   assert.match(readFileSync(rc, "utf8"), new RegExp(`export PATH="${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/bin:\\$PATH"`));
 
   assert.deepEqual(readdirSync(join(prefix, "bin")).sort(), ["hifabu", "vk"]);
-  // 装好的 vk 可以直接用。
+  // 装好的 hifabu 可以直接用。
   const v = await sh(main, vkOf(main), ["service", "status"]);
   const st = JSON.parse(v.stdout);
   assert.equal(st.running, true);
@@ -602,7 +602,7 @@ test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行�
   }
   assert.ok(names.some((n) => n.startsWith("packages/web/public/")), "控制台静态页要在包里");
 
-  // 解压后在临时 HOME 里真跑：vk init → doctor → serve（控制台各页 200）。
+  // 解压后在临时 HOME 里真跑：hifabu init → doctor → serve（控制台各页 200）。
   const dir = join(WORK, "slim-x");
   mkdirSync(dir, { recursive: true });
   tar(["-xf", out, "-C", dir]);

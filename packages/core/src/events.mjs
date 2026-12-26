@@ -15,7 +15,7 @@ export const EVENTS = {
   "account.expired": { severity: "critical", required: true, card: "account" },
   "account.banned": { severity: "critical", required: true, card: "account" },
 
-  // 登录要撑多久的原始记录（视频号，#275）：每次登录成功、每次检查的结果都记一条，页面和 `vk account show`
+  // 登录要撑多久的原始记录（视频号，#275）：每次登录成功、每次检查的结果都记一条，页面和 `hifabu account show`
   // 从这些记录算「这次登录已多久、平均撑多久」。内部事件，不推手机；过期那一下由 account.expired 负责提醒。
   "account.login_ok": { severity: "info", required: false, internal: true },
   "account.login_failed": { severity: "warn", required: false, internal: true },
@@ -82,7 +82,7 @@ export const EVENTS = {
   "component.failed": { severity: "warn", required: false, internal: true },
   component_missing: { severity: "warn", required: false, internal: true },
 
-  // 发布机出口位置（#310）：探测、位置变了暂停、恢复、接受新位置、IP 库下载失败。都是内部留痕，页面和 `vk egress` 读它们。
+  // 发布机出口位置（#310）：探测、位置变了暂停、恢复、接受新位置、IP 库下载失败。都是内部留痕，页面和 `hifabu egress` 读它们。
   "egress.moved": { severity: "warn", required: false, internal: true },
   "egress.restored": { severity: "info", required: false, internal: true },
   "egress.accepted": { severity: "info", required: false, internal: true },
