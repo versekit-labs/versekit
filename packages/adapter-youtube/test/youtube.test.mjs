@@ -27,6 +27,7 @@ const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { publishInputFor, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
 const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.mjs");
 const { startMock, ALL_SCOPES } = await import("./mock-youtube.mjs");
+const { injectStatusFault, statusFaults } = await import("../../core/test/submission-status-faults.mjs");
 const adapterModule = await import("../src/index.mjs");
 const quota = await import("../src/quota.mjs");
 const { clientCredentials, credentialPath } = await import("../src/settings.mjs");
@@ -575,6 +576,43 @@ for (const [label, mockState, expected, error] of [
   });
 }
 
+for (const [label, fault] of statusFaults) {
+  for (const recoverySucceeds of [true, false]) {
+    test(`ACC-intl-submit-02 YouTube ${label}，只读核对${recoverySucceeds ? "成功" : "失败"}`, async (t) => {
+      reset();
+      const id = plan(await connectedAccount(), { video: fakeMp4(5, { size: CHUNK / 2 }) });
+      const statusPath = "/youtube/v3/videos";
+      const statusCalls = () => calls(statusPath, "GET");
+      const setResponseHook = (hook) => { mock.state.statusResponseFault = hook; };
+      const fetchMock = injectStatusFault(t, statusPath, fault, setResponseHook);
+      const ledger = publishSubmissionLedger("youtube");
+      const runRow = () => db().prepare("SELECT state, attempts FROM run WHERE kind='publish' AND target_id=?").get(id);
+      db().prepare("UPDATE run SET attempts=? WHERE kind='publish' AND target_id=?").run(MAX_ATTEMPTS - 1, id);
+      const runner = () => createRunner({ handlers: buildHandlers(adapters, { publishTimeoutMs: 2000 }) });
+      await runner().tick();
+      const platformId = ledger.read(id)?.platformId;
+      const initialReads = statusCalls().length;
+      assert.ok(platformId);
+      assert.ok(initialReads >= 1);
+      assert.deepEqual({ ...runRow() }, { state: "running", attempts: MAX_ATTEMPTS - 1 });
+      if (recoverySucceeds) {
+        setResponseHook(null);
+        fetchMock?.mock.restore();
+      }
+
+      store.migrateInternationalSubmissions();
+      const restarted = runner();
+      for (let i = 0; i < 3; i++) await restarted.tick();
+      assert.equal(row(id).state, recoverySucceeds ? "published" : "notify_pending");
+      assert.equal(row(id).error_code, recoverySucceeds ? null : "result_unconfirmed");
+      assert.deepEqual({ ...runRow() }, { state: "done", attempts: MAX_ATTEMPTS - 1 });
+      assert.deepEqual(statusCalls().slice(initialReads).map(({ query }) => query.id), [platformId]);
+      assert.equal(inserts(), 1);
+      assert.equal(mock.state.puts.filter(({ kind }) => kind === "chunk").length, 1);
+    });
+  }
+}
+
 test("ACC-intl-submit-01/03 账本写入失败不传末片，非末片失败仍能重试", async () => {
   reset({ sessionExpired: true });
   const a = await connectedAccount();
@@ -871,7 +909,7 @@ test("回读读不到 / 被 YouTube 拒绝：视频已在，绝不重传——�
   await drain();
   assert.equal(row(lost).state, "notify_pending");
   assert.equal(row(lost).error_code, "result_unconfirmed");
-  assert.match(row(lost).error_message, /已上传.*没有重传/);
+  assert.match(row(lost).error_message, /YouTube Studio 核对发布结果/);
   assert.equal(inserts(), 1);
 
   reset({ rejectionReason: "copyright", uploadStatus: "rejected" });
@@ -937,7 +975,7 @@ test("ACC-ytapp-05 内置应用的共用额度用完后，原稿和后续稿等�
   assert.equal(run(pending), undefined);
 });
 
-test("内置应用上传后回读撞额度，需要核对结果且不会重传", async (t) => {
+test("内置应用上传后回读撞额度，只读核对成功且不会重传", async (t) => {
   removeClientEnv(t);
   mockBuiltinApp(t, () => ({ clientId: mock.state.clientId, clientSecret: mock.state.clientSecret }));
   reset({ listStatuses: [403] });
@@ -949,13 +987,14 @@ test("内置应用上传后回读撞额度，需要核对结果且不会重传",
   await drain();
   assert.equal(mock.state.videos.size, videosBefore + 1, "YouTube 已接收这条视频");
   assert.equal(inserts(), 1);
-  assert.equal(row(id).state, "notify_pending");
-  assert.equal(row(id).error_code, "result_unconfirmed");
-  assert.match(row(id).error_message, /Hifabu 的共用额度用完了.*没有重传/);
+  assert.equal(row(id).state, "published");
+  assert.equal(row(id).error_code, null);
+  assert.equal(quota.pausedUntil(mock.state.clientId), quota.nextPtMidnight(start));
+  assert.equal(calls("/youtube/v3/videos", "GET").length, 2);
   assert.equal(db().prepare("SELECT state FROM run WHERE kind = 'publish' AND target_id = ?").get(id).state, "done");
   t.mock.timers.setTime(quota.nextPtMidnight(start));
   await drain();
-  assert.equal(row(id).state, "notify_pending");
+  assert.equal(row(id).state, "published");
   assert.equal(inserts(), 1, "重置后也不会再上传");
 });
 

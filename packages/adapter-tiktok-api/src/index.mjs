@@ -175,8 +175,12 @@ export const creatorInfo = (args) => withClientCredentials(() => queryCreator(ar
 // ------------------------------------------------------------------ 发布
 
 const submissions = publishSubmissionLedger(PLATFORM);
-const unconfirmed = (cause) => new AdapterError("result_unconfirmed",
-  "TikTok 可能已收到发布请求，请先到 TikTok 核对作品和草稿箱。", { cause });
+const unconfirmed = (cause) => {
+  const error = new AdapterError("result_unconfirmed",
+    cause?.pause ? cause.message : "TikTok 可能已收到发布请求，请先到 TikTok 核对作品和草稿箱。", { cause });
+  if (cause?.pause) error.pause = cause.pause;
+  return error;
+};
 const publishClickError = (id) => submissions.hasPublishClick(id) ? unconfirmed() : null;
 
 async function initSubmission(path, { token, json, signal, check }) {

@@ -154,6 +154,7 @@ export async function startMock(opts = {}) {
       return json(res, 200, { items: state.channel ? [{ id: state.channel.id, snippet: { title: state.channel.title, thumbnails: { default: { url: state.channel.avatar } } } }] : [] });
     }
     if (url.pathname === "/youtube/v3/videos" && req.method === "GET") {
+      if (state.statusResponseFault) return state.statusResponseFault(res);
       await state.beforeVideoResponse?.();
       if (state.listStatuses.length) {
         const status = state.listStatuses.shift();

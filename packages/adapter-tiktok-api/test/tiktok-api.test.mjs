@@ -23,6 +23,7 @@ const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.mjs");
 const { mp4DurationSeconds } = await import("../src/mp4.mjs");
 const { startMock } = await import("./mock-tiktok.mjs");
+const { injectStatusFault, statusFaults } = await import("../../core/test/submission-status-faults.mjs");
 const adapterModule = await import("../src/index.mjs");
 const { credentialPath } = await import("../src/settings.mjs");
 const { updateConfig } = await import("../../core/src/config.mjs");
@@ -436,6 +437,74 @@ for (const [status, expected, error] of [
     assert.deepEqual(calls(statusPath).map(({ body }) => JSON.parse(body).publish_id), ["v_pub_1", "v_pub_1"]);
     assert.equal(publishSubmissionLedger("tiktok-api").hasPublishClick(id), status !== "FAILED");
     assert.equal(store.hasTikTokSubmission(id), status !== "FAILED");
+  });
+}
+
+for (const [label, fault] of statusFaults) {
+  for (const recoverySucceeds of [true, false]) {
+    test(`ACC-intl-submit-02 TikTok API ${label}，只读核对${recoverySucceeds ? "成功" : "失败"}`, async (t) => {
+      reset({ statusSequence: ["PUBLISH_COMPLETE"] });
+      const id = plan(await connectedAccount(), { edit: { privacy: "SELF_ONLY" } });
+      const statusPath = "/v2/post/publish/status/fetch/";
+      const statusCalls = () => calls(statusPath);
+      const setResponseHook = (hook) => { mock.state.statusResponseFault = hook; };
+      const fetchMock = injectStatusFault(t, statusPath, fault, setResponseHook);
+      const ledger = publishSubmissionLedger("tiktok-api");
+      const runRow = () => db().prepare("SELECT state, attempts FROM run WHERE kind='publish' AND target_id=?").get(id);
+      db().prepare("UPDATE run SET attempts=? WHERE kind='publish' AND target_id=?").run(MAX_ATTEMPTS - 1, id);
+      const runner = () => createRunner({ handlers: buildHandlers(adapters, { publishTimeoutMs: 2000 }) });
+      await runner().tick();
+      const platformId = ledger.read(id)?.platformId;
+      const initialReads = statusCalls().length;
+      assert.ok(platformId);
+      assert.ok(initialReads >= 1);
+      assert.deepEqual({ ...runRow() }, { state: "running", attempts: MAX_ATTEMPTS - 1 });
+      if (recoverySucceeds) {
+        setResponseHook(null);
+        fetchMock?.mock.restore();
+      }
+
+      store.migrateInternationalSubmissions();
+      const restarted = runner();
+      for (let i = 0; i < 3; i++) await restarted.tick();
+      assert.equal(row(id).state, recoverySucceeds ? "published" : "notify_pending");
+      assert.equal(row(id).error_code, recoverySucceeds ? null : "result_unconfirmed");
+      assert.deepEqual({ ...runRow() }, { state: "done", attempts: MAX_ATTEMPTS - 1 });
+      assert.deepEqual(statusCalls().slice(initialReads).map(({ body }) => JSON.parse(body).publish_id), [platformId]);
+      assert.equal(calls("/v2/post/publish/video/init/").length, 1);
+      assert.equal(mock.state.uploads.length, 1);
+    });
+  }
+}
+
+for (const platformCode of ["access_token_invalid", "spam_risk_too_many_posts"]) {
+  test(`ACC-intl-submit-02 TikTok API 核对前先记录账号限制：${platformCode}`, async (t) => {
+    reset({ statusSequence: ["PUBLISH_COMPLETE"] });
+    const account = await connectedAccount();
+    const id = plan(account, { edit: { privacy: "SELF_ONLY" } });
+    const statusPath = "/v2/post/publish/status/fetch/";
+    mock.state.statusResponseFault = (res) => res.writeHead(403, { "Content-Type": "application/json" })
+      .end(JSON.stringify({ error: { code: platformCode } }));
+    t.after(() => { mock.state.statusResponseFault = null; });
+
+    await createRunner({ handlers: buildHandlers(adapters) }).tick();
+    const restricted = store.getAccount(account.accountId);
+    if (platformCode === "access_token_invalid") {
+      assert.equal(restricted.state, "expired");
+      assert.equal(events(id, "account.expired").length, 1);
+    } else {
+      assert.equal(restricted.is_manual, 1);
+      assert.ok(restricted.paused_until > Date.now());
+      assert.equal(events(id, "publish.needs_human")[0]?.payload.platform_error, platformCode);
+    }
+    assert.equal(calls(statusPath).length, 1);
+
+    mock.state.statusResponseFault = null;
+    await drain();
+    assert.equal(row(id).state, "published");
+    assert.equal(calls(statusPath).length, 2);
+    assert.equal(calls("/v2/post/publish/video/init/").length, 1);
+    assert.equal(mock.state.uploads.length, 1);
   });
 }
 

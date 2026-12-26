@@ -626,18 +626,25 @@ export function buildHandlers(adapters, {
         return applied;
       } catch (err) {
         if (!stillCurrent()) return { skipped: true };
-        if (tracked) {
-          const submission = publishSubmissionLedger(row.platform).read(publishId);
-          const interrupted = controller.signal.aborted ||
-            ["timeout", "network_unreachable"].includes(err?.cause?.code ?? err?.code);
-          // Leave an interrupted publish with a known ID for the same read-only
-          // sweep used after a crash or an interrupted result write.
-          if (submission && (savingResult ||
-              (interrupted && submission.platformId && adapter.adapter.recoverSubmission))) throw err;
-        }
         const paused = recordPublishPause(publishId, row, err);
         if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
+        }
+        if (tracked) {
+          const submission = publishSubmissionLedger(row.platform).read(publishId);
+          // 已保存的编号可以交给清扫流程只读核对一次，底层查询错误不决定是否核对。
+          if (submission && (savingResult || (err?.code === "result_unconfirmed" &&
+              submission.platformId && submission.recoveryUntil === undefined && adapter.adapter.recoverSubmission))) {
+            if (err.cause?.code === "auth") {
+              recordAccountHealth(row.account_id, { state: "expired" });
+              emit({
+                type: "account.expired", severity: "critical", publishId,
+                payload: { accountId: row.account_id, platform: row.platform, handle: row.handle },
+                dedupeKey: `account:${row.account_id}:expired`,
+              });
+            }
+            throw err;
+          }
         }
         // 视频号发布途中落到二维码页（auth）：同样记一次「过期」，登录时长才算得准。
         if (LOGIN_TRACKED.has(row.platform) && (toAdapterError(err).code === "auth" ||

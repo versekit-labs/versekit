@@ -539,7 +539,7 @@ async function readBack({ token, id, signal, clientId, guard }) {
       const e = guard(err);
       lastError = e;
       if (["auth", "platform_reject"].includes(e.code) || e.pause) {
-        const out = new AdapterError("result_unconfirmed", `视频 ${id} 已上传，但回读核实失败（${String(e.message).slice(0, 160)}）：到 YouTube Studio 核对状态与可见性；没有重传`);
+        const out = new AdapterError("result_unconfirmed", `视频 ${id} 已上传，但回读核实失败（${String(e.message).slice(0, 160)}）：到 YouTube Studio 核对状态与可见性；没有重传`, { cause: e });
         out.pause = e.pause;
         out.platformCode = e.platformCode;
         throw out;

@@ -107,6 +107,7 @@ export async function startMock(opts = {}) {
       return ok(res, { publish_id: "v_pub_1", upload_url: `http://127.0.0.1:${server.address().port}/upload/v_pub_1` });
     }
     if (url.pathname === "/v2/post/publish/status/fetch/") {
+      if (state.statusResponseFault) return state.statusResponseFault(res);
       const status = state.statusSequence[Math.min(state.pollCount++, state.statusSequence.length - 1)];
       if (status === "FAILED") return ok(res, { status, fail_reason: state.failReason ?? "internal" });
       const done = status === "PUBLISH_COMPLETE";
