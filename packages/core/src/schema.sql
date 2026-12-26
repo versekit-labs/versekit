@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS publish (
   visibility      TEXT NOT NULL DEFAULT 'public',
   state           TEXT NOT NULL DEFAULT 'queued',
   scheduled_at    INTEGER,
+  requested_at    INTEGER,
   overrides_json  TEXT,
   external_id     TEXT,
   external_url    TEXT,
@@ -126,8 +127,7 @@ CREATE TABLE IF NOT EXISTS publish (
   version_id      TEXT REFERENCES cut_version(id),  -- 用的是哪个语言版本
   approved_now    INTEGER NOT NULL DEFAULT 0 CHECK (approved_now IN (0, 1)), -- 曾经确认「现在发」，不上日历
   acked_at        INTEGER,          -- 人已知晓这条发布被平台锁成私享
-  skipped_individually INTEGER NOT NULL DEFAULT 0 CHECK (skipped_individually IN (0, 1)),
-  requested_at    INTEGER
+  skipped_individually INTEGER NOT NULL DEFAULT 0 CHECK (skipped_individually IN (0, 1))
 );
 -- 每支成片在每个账号上最多一条平台稿（ACC-v2-cut-02）。旧库的 UNIQUE(work_id, account_id) 由 migrate() 重建表去掉。
 CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_cut_account ON publish(cut_id, account_id) WHERE cut_id IS NOT NULL;
