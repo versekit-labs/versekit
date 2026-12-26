@@ -149,7 +149,7 @@ test("ACC-plugin-update-01/05/06: business entry points share consent and tolera
   const entry = join(installed, "lib/hifabu.mjs");
   const fixture = await localFixture(directory, { maker: entry });
   t.after(() => fixture.close());
-  const config = join(directory, "claude-config");
+  const config = join(directory, ".claude");
   mkdirSync(config);
   const settings = join(config, "settings.json");
   writeFileSync(settings, JSON.stringify({ extraKnownMarketplaces: {
@@ -167,9 +167,10 @@ test("ACC-plugin-update-01/05/06: business entry points share consent and tolera
       ? { status: 503, body: { error_code: "feedback_unreachable", message: "fixture offline" } }
       : { status: 200, body: { feedback: [] } };
   };
-  const env = { ...process.env, HOME: directory, CLAUDE_CONFIG_DIR: config, HIFABU_HOME: directory,
+  const env = { ...process.env, HOME: directory, USERPROFILE: directory, HIFABU_HOME: directory,
     HIFABU_PLUGIN_MARKETPLACE_URL: fixture.origin + "/marketplace.json",
     DISABLE_UPDATES: "", DISABLE_AUTOUPDATER: "", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "" };
+  delete env.CLAUDE_CONFIG_DIR;
   delete env.HIFABU_DEVICE_TOKEN;
   const run = (area, action, ...args) => new Promise((resolve, reject) => {
     const [input, ...flags] = args;

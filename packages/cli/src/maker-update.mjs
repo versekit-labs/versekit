@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -81,10 +81,18 @@ function managedDocuments(config, system) {
 function policyLimits(config, system, cwd, home) {
   try {
     const documents = managedDocuments(config, system);
+    const userHome = readOptional(home, realpathSync) ?? home;
+    const userConfig = readOptional(config, realpathSync) ?? config;
     for (let directory = cwd;; directory = dirname(directory)) {
-      documents.push(readOptional(join(directory, ".claude/settings.json")), readOptional(join(directory, ".claude/settings.local.json")));
+      const projectDir = join(directory, ".claude");
+      const projectConfig = readOptional(projectDir, realpathSync);
+      if (projectConfig) {
+        // A session started in the home directory can see the user settings here.
+        if (directory !== userHome && projectConfig !== userConfig) documents.push(readOptional(join(projectConfig, "settings.json")));
+        documents.push(readOptional(join(projectConfig, "settings.local.json")));
+      }
       const parent = dirname(directory);
-      if (parent === directory || parent === home || readOptional(join(directory, ".git"), lstatSync)) break;
+      if (parent === directory || parent === userHome || readOptional(join(directory, ".git"), lstatSync)) break;
     }
     return documents.some((doc) => entryOf(doc) || doc?.strictKnownMarketplaces != null ||
       doc?.blockedMarketplaces != null || doc?.enabledPlugins?.[pluginId] === false ||
