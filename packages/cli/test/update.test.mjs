@@ -813,7 +813,16 @@ test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新
   // 装 v1 后再发布新版，避免安装过程中触发自动更新。
   await installV1(h);
   assert.equal(appVersion(h), "0.1.0");
-  await sleep(2500); // 启动检查：已是最新
+  // 等启动检查做完（已是最新）再发布新版，机器忙时它可能很晚才跑。
+  const logFile = join(h.home, ".local/state/versekit/vk.log");
+  let updateState;
+  await waitFor(
+    async () => {
+      updateState = await (await fetch(`http://127.0.0.1:${h.port}/api/update`)).json();
+      return updateState.lastCheckAt;
+    },
+    () => `启动检查没有完成。状态：${JSON.stringify(updateState)}\n日志：\n${existsSync(logFile) ? readFileSync(logFile, "utf8").replace(/^\[daemon\] update\.status ok .*\n/gm, "").slice(-1500) : "（没有日志文件）"}`,
+  );
   assert.equal(appVersion(h), "0.1.0");
 
   servedRelease = "app-2";
