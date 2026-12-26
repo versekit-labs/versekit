@@ -899,9 +899,10 @@ test("ACC-user-time-02 看过后任一条的时段被别的作品占了：不论
       assert.deepEqual(f.ids.flatMap(runs), []);
       assert.match(view(f, i).nowBlock.reason, /要隔 10 分钟/, "原因留在那一行上");
       // 新读数里它本来就排不进去：没被挡的照常确认，它留在回执里（ACC-xhs-confirm-01）。
-      assert.deepEqual(err.choice.seen, seen(f));
+      // 同一毫秒建的稿按随机编号排序，先后不固定，只比内容。
+      assert.deepEqual([...err.choice.seen].sort(), seen(f).sort());
       const done = h["publish.approve"]({ ...args, seen: err.choice.seen });
-      assert.deepEqual(done.approved.map((a) => a.platform), TRIO.filter((p) => p !== platform));
+      assert.deepEqual(done.approved.map((a) => a.platform).sort(), TRIO.filter((p) => p !== platform).sort());
       assert.deepEqual(done.held.map((x) => [x.publishId, x.code]), [[f.ids[i], "plan_min_gap"]]);
       assert.deepEqual(activeRuns(f.ids), TRIO.map((p) => (p === platform ? 0 : 1)));
     }
