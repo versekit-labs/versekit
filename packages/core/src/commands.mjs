@@ -1,4 +1,4 @@
-// The single source of truth for what versekit can do.
+// The single source of truth for what Hifabu can do.
 // CLI help, HTTP routes and Feishu card buttons are all derived from this table, and CI asserts
 // the three stay identical (docs/ARCHITECTURE.md §5, PRD §5.4).
 //
@@ -134,7 +134,7 @@ export const COMMANDS = [
     summary: "入库作品：一个视频文件 = 1 作品 1 成片 1 版本；多支成片、多语言用 cuts 完整形式。同一来源同一标题重复入库是更新",
     remote: false,
     localOnly: true,
-    args: { asset: "string?", title: "string?", source: "string?", cuts: "array?" }, // cuts[].copy / versions[].copy：各平台文案，见 .claude/skills/versekit-ingest
+    args: { asset: "string?", title: "string?", source: "string?", cuts: "array?" }, // cuts[].copy / versions[].copy：各平台文案，见 .claude/skills/hifabu-ingest
     http: { method: "POST", path: "/api/works" },
     cli: { usage: "hifabu work add <视频文件或图片目录> [--title <标题>] | hifabu work add <清单.json>" },
     card: null,

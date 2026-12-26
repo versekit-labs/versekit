@@ -120,7 +120,7 @@ test("ACC-flowfix-03 CLI 解析 --when next_available，并走确认命令排上
   const scheduled = Date.now() + 3600e3;
   const { id } = mk("CLI 预约", "横屏", scheduled);
   const daemon = await startDaemon({ offline: true, port: 0, handlers: h });
-  const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+  const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
   const run = (...args) => promisify(execFile)(process.execPath, [cli, "publish", "approve", ...args]);
   try {
     await assert.rejects(run("--publish", id, "--when"), (err) => JSON.parse(err.stdout).error.message.includes("--when 要给发布方式"));

@@ -207,7 +207,7 @@ test("CLI 与 HTTP 对部分编辑使用同一份保存值，拒绝同一组合�
     return { status: res.status, data: await res.json() };
   };
   const cli = (...flags) => promisify(execFile)(process.execPath, [
-    fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url)), "publish", "edit", publishId, ...flags,
+    fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url)), "publish", "edit", publishId, ...flags,
   ]);
   const empty = await post({ commercial: true });
   assert.equal(empty.status, 400);

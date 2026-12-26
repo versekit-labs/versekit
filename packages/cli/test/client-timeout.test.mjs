@@ -12,7 +12,7 @@ import { close, migrate } from "../../core/src/index.mjs";
 import { daemonSocketAddress } from "../../core/src/daemon.mjs";
 
 const exec = promisify(execFile);
-const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const timeScale = 100;
 
 test("ACC-login-status-01: CLI 对登录状态和其他命令使用各自的超时", async (t) => {

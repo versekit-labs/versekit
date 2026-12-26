@@ -67,13 +67,14 @@ export function testServiceProcesses(dirs, actions = ["serve"]) {
       } catch (err) { if (err.code !== "ENOENT") throw err; }
     }
     return windowsProcessCommands().flatMap(({ ProcessId: pid, CommandLine }) => {
-      const match = CommandLine.match(/(?:^|\s)(?:"([^"]*[\\/]vk\.mjs)"|([^\s"]*[\\/]vk\.mjs)) (serve|update)(?:\s|$)/i);
+      const match = CommandLine.match(/(?:^|\s)(?:"([^"]*[\\/](?:hifabu|vk)\.mjs)"|([^\s"]*[\\/](?:hifabu|vk)\.mjs)) (serve|update)(?:\s|$)/i);
       if (!match || !actions.includes(match[3])) return [];
-      const entryHome = dirname(match[1] ?? match[2]);
+      const entry = match[1] ?? match[2];
+      const entryHome = dirname(entry);
       const candidate = canonicalPath(resolve(entryHome)).toLowerCase();
       const entryIsOwned = roots.some((root) => candidate === root.toLowerCase() || candidate.startsWith(root.toLowerCase() + sep));
       const home = ready.get(pid) ?? (entryIsOwned ? entryHome : null);
-      return home ? [{ pid, pgid: pid, home, action: match[3] }] : [];
+      return home ? [{ pid, pgid: pid, home, entry: basename(entry), action: match[3] }] : [];
     });
   }
   const found = [];
@@ -81,13 +82,13 @@ export function testServiceProcesses(dirs, actions = ["serve"]) {
     const row = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
     if (!row) continue;
     const [, pid, pgid, command] = row;
-    const action = /(?:^|[ /])vk\.mjs (serve|update)(?: |$)/.exec(command)?.[1];
+    const [, entry, action] = /(?:^|[ /])((?:hifabu|vk)\.mjs) (serve|update)(?: |$)/.exec(command) ?? [];
     if (!actions.includes(action)) continue;
     const home = homeOf(pid);
     if (!home || !isAbsolute(home)) continue;
     const path = canonicalPath(home);
     if (roots.some((root) => path === root || path.startsWith(root + sep))) {
-      found.push({ pid: Number(pid), pgid: Number(pgid), home, action });
+      found.push({ pid: Number(pid), pgid: Number(pgid), home, entry, action });
     }
   }
   return found;
@@ -129,6 +130,6 @@ export async function stopTestServices(dirs) {
     }
   }
   if (remaining.length) {
-    throw new Error(remaining.map(({ pid, home, action }) => `vk.mjs ${action} pid ${pid} HOME=${home}`).join("\n"));
+    throw new Error(remaining.map(({ pid, home, entry, action }) => `${entry} ${action} pid ${pid} HOME=${home}`).join("\n"));
   }
 }

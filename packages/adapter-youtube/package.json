@@ -1,5 +1,5 @@
 {
-  "name": "@versekit-app/adapter-youtube",
+  "name": "@hifabu/adapter-youtube",
   "version": "0.1.0",
   "private": true,
   "type": "module",

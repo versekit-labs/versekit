@@ -13,7 +13,7 @@
 //   3b. 每种卡片（cards.mjs 的 sampleCards）上所有按钮的 cmd，都必须是 remote 命令，或在 CARD_VIEWS 里
 //      声明过的翻页。绕开命令表自己发明 callback（如旧的 card.save_edit）会在这里失败。
 //   3c. cards.mjs 源码里不许手写 callback：按钮只能经 commandButton / viewButton（commands.mjs 校验）造出。
-//   4. 真正 spawn `node packages/cli/src/vk.mjs commands`，解析 JSON，与注册表投影逐字段比对：
+//   4. 真正 spawn `node packages/cli/src/hifabu.mjs commands`，解析 JSON，与注册表投影逐字段比对：
 //      命令集合、http「方法 路径」、卡片 label（外加 remote，防止按钮语义漂移）。
 //      这是三端一致的执行版：不是读同一份源码，而是读产品真实吐出来的东西。
 //
@@ -257,7 +257,7 @@ if (!COMMANDS) {
 } else {
   let cli = null;
   try {
-    const stdout = execFileSync(process.execPath, ["packages/cli/src/vk.mjs", "commands"], {
+    const stdout = execFileSync(process.execPath, ["packages/cli/src/hifabu.mjs", "commands"], {
       cwd: ROOT,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -275,7 +275,7 @@ if (!COMMANDS) {
       .join(" | ");
     bad(
       "parity.cli.commands",
-      `运行 "node packages/cli/src/vk.mjs commands" 失败：${err.message}${stderr ? `（stderr: ${stderr}）` : ""}`,
+      `运行 "node packages/cli/src/hifabu.mjs commands" 失败：${err.message}${stderr ? `（stderr: ${stderr}）` : ""}`,
       "保证 CLI 能独立跑 commands；Node 22.13+ 的 node:sqlite 无需实验开关，且 .get() 无命中返回 undefined",
     );
   }
@@ -292,7 +292,7 @@ if (!COMMANDS) {
       bad(
         "parity.cli.command-set",
         `${missing.length ? `CLI 缺少：${missing.join(", ")}` : ""}${missing.length && extra.length ? "；" : ""}${extra.length ? `CLI 多出：${extra.join(", ")}` : ""}`,
-        "CLI 的命令列表必须由 COMMANDS 直接投影，不能手写；检查 vk.mjs 的 cmdCommands() 是否过滤/排序过",
+        "CLI 的命令列表必须由 COMMANDS 直接投影，不能手写；检查 hifabu.mjs 的 cmdCommands() 是否过滤/排序过",
       );
     } else if (JSON.stringify(wantNames) !== JSON.stringify(gotNames)) {
       bad("parity.cli.command-set", `命令集合相同但顺序不同：注册表 ${wantNames.join(" → ")}；CLI ${gotNames.join(" → ")}`, "命令顺序只能来自 COMMANDS 的数组顺序");

@@ -121,7 +121,7 @@ if (process.platform === "win32") {
 }
 // 服务可能在 HOME 被删除之后继续运行，检查时也要保留已记账的路径。
 const services = testServiceProcesses(ownedDirs, ["serve", "update"]);
-for (const { pid, home, action } of services) leftovers.push(`vk.mjs ${action} 进程 pid ${pid}（HOME=${home}）`);
+for (const { pid, home, entry, action } of services) leftovers.push(`${entry} ${action} 进程 pid ${pid}（HOME=${home}）`);
 
 const mine = new Set([...vkDirs(root).map((n) => join(root, n)), ...ownedDirs.slice(1).filter(existsSync)]);
 const mineDirs = [...mine];
@@ -170,5 +170,5 @@ if (leftovers.length) {
   for (const l of leftovers) console.error(`  - ${l}`);
   process.exit(code || 1);
 }
-console.log("测试残留检查：通过（临时目录 0、测试 Chrome 0、vk.mjs serve 0）");
+console.log("测试残留检查：通过（临时目录 0、测试 Chrome 0、Hifabu 服务 0）");
 process.exit(code);

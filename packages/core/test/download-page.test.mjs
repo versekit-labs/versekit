@@ -305,7 +305,7 @@ test("ACC-release-05、ACC-sitefix-02：发布页按版本渲染，撤回时展�
   };
   const git = (...args) => execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: repo, env, encoding: "utf8" });
   git("init", "-q", "--template=", "-b", "main");
-  put(join(repo, "packages/cli/src/vk.mjs"), "console.log('ok');\n", 0o755);
+  for (const entry of ["hifabu.mjs", "vk.mjs"]) put(join(repo, "packages/cli/src", entry), "console.log('ok');\n", 0o755);
   put(join(repo, "package.json"), JSON.stringify({ type: "module", version: "0.3.0" }, null, 2) + "\n");
   git("add", ".");
   git("commit", "-qm", "init");

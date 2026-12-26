@@ -15,7 +15,7 @@ process.env.HIFABU_NO_BROWSER = "1";
 process.env.HIFABU_TIKTOK_BACKOFF_MS = "1";
 process.env.HIFABU_TIKTOK_POLL_MS = "1";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { loadAdapters, buildHandlers, setLoginRecording } = await import("../../core/src/adapters.mjs");

@@ -1,5 +1,5 @@
 ---
-name: versekit-ingest
+name: hifabu-ingest
 description: 入库一个作品时用：写清单 JSON（成片、语言版本、各平台的标题/正文/话题文案），用 hifabu work add 入库，再用 hifabu plan apply 按成片生成平台稿。Claude 替用户入库时照这份写文案；Hifabu 本身不接 LLM。
 ---
 

@@ -31,7 +31,7 @@ export const MAX_CAPTION_CHARS = 2200;
 const MIN_CHUNK = 5 * 1024 * 1024;
 const DEFAULT_CHUNK = 10 * 1024 * 1024;
 
-/** creator_info 的 privacy_level_options → versekit 的可见性。未知级别按最严的 private 记。 */
+/** creator_info 的 privacy_level_options → Hifabu 的可见性。未知级别按最严的 private 记。 */
 export const VISIBILITY_OF = {
   PUBLIC_TO_EVERYONE: "public",
   MUTUAL_FOLLOW_FRIENDS: "friends",

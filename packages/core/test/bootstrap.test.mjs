@@ -27,7 +27,7 @@ const { daemonSocketAddress, startDaemon } = await import("../src/daemon.mjs");
 const { call } = await import("../../cli/src/client.mjs");
 
 const execFileAsync = promisify(execFile);
-const CLI = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const CLI = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 const H = 3600e3;
 const MIN = 60e3;
 

@@ -169,7 +169,7 @@ export function occupantOf(groupId, platform) {
   );
 }
 
-/** 账号名是 VerseKit 里给自己看的名字，不影响平台：只要求去掉首尾空格后非空、不超过 40 个字。
+/** 账号名是 Hifabu 里给自己看的名字，不影响平台：只要求去掉首尾空格后非空、不超过 40 个字。
  *  不要求和组名不同，也不要求和同组其他平台的账号不同（一个平台在一组里只有一个位置，靠平台区分）。
  *  添加与改名共用这一处，网页不另加限制。 */
 export const ACCOUNT_NAME_MAX = 40;
@@ -237,7 +237,7 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
   return { id, existed: false };
 }
 
-/** 改账号名：只改 display_name（VerseKit 里的名字）。id、handle / 平台用户 id、登录状态、凭据、
+/** 改账号名：只改 display_name（Hifabu 里的名字）。id、handle / 平台用户 id、登录状态、凭据、
  *  平台稿与发布记录都不碰。撞到自己的名字不算错（幂等）。 */
 export function renameAccount(accountId, name) {
   const n = accountName(name);

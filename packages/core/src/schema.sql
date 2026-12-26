@@ -1,4 +1,4 @@
--- versekit schema v1  (docs/ARCHITECTURE.md §3)
+-- Hifabu schema v1  (docs/ARCHITECTURE.md §3)
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 

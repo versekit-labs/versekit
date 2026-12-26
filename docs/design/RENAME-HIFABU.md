@@ -114,3 +114,5 @@
 - GitHub 组织和仓库改名（所有者定，以后单独迁）。
 - Orca 项目名、worktree 路径、协调器脚本里的 `versekit`（所有者定，等产品改名落地后再迁）。
 - 线上协议常量（§2 第 1 条）。
+
+以上各项的依赖、验收和回滚见 [RENAME-REMAINING.md](RENAME-REMAINING.md)。

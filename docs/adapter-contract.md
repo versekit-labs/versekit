@@ -1,7 +1,7 @@
 # 适配器契约（Adapter Contract）
 
 **依据**：本机视频工厂的已验证实现（`codes/trustbridge/videos/factory/publishers/`，其中 TikTok 151 行、小红书 194 行、B站 65 行、YouTube 143 行）+ Chrome CDP 驱动（`browser.mjs`，121 行）。
-**用途**：versekit 的每个平台适配器都必须满足这份契约；也是 code review 的检查表。
+**用途**：Hifabu 的每个平台适配器都必须满足这份契约；也是 code review 的检查表。
 
 ---
 
@@ -171,7 +171,7 @@ list({ accountId, since, pageBudget, deadline, shouldYield, beforePage, onPage, 
 | 11 | **发布后去平台核实**：跳主页取最新 `/video/` 链接得到 id/url，而不是相信返回页 | TikTok `@ACCOUNT` |
 | 12 | **失败必须留现场**：截图 + 错误信息里带路径（`~/.config/…/tiktok-error.png`），否则无法远程排障 | TikTok `catch` |
 | 13 | **dry-run 必须存在**，且产出截图：跑到"发布"前一步停下，截图存档 | TikTok `--dry-run` |
-| 14 | **每个平台可独立运行**（`node publishers/tiktok.mjs <dir> --dry-run`）；对应到 versekit 就是 `hifabu publish --platform tiktok --dry-run` 能单独跑，不需要跑整条流水线 | 各 publisher 的 `import.meta.url` 入口 |
+| 14 | **每个平台可独立运行**（`node publishers/tiktok.mjs <dir> --dry-run`）；对应到 Hifabu 就是 `hifabu publish --platform tiktok --dry-run` 能单独跑，不需要跑整条流水线 | 各 publisher 的 `import.meta.url` 入口 |
 
 补充两条工程性细节：
 

@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { beginRegistration, pollRegistration, RegistrationError } from "./registration.mjs";
 
 const exec = promisify(execFile);
-// 优先级：HIFABU_LARK_BIN（显式覆盖）→ install.sh 装在 versekit 目录下的 lark-cli → PATH 里的 lark-cli。
+// 优先级：HIFABU_LARK_BIN（显式覆盖）→ install.sh 装在 Hifabu 程序目录下的 lark-cli → PATH 里的 lark-cli。
 const bin = () => {
   if (process.platform === "win32") return componentBinary("lark-cli") ?? "lark-cli.exe";
   const configured = readEnv("HIFABU_LARK_BIN");
@@ -26,7 +26,7 @@ const bin = () => {
   return existsSync(own) ? own : "lark-cli";
 };
 const LARK_TIMEOUT = 25e3;
-// 只用 versekit 自己的 profile：用户在自己的应用上配的，不碰机器上别的应用。
+// 只用 Hifabu 自己的 profile：用户在自己的应用上配的，不碰机器上别的应用。
 const profile = () => readEnv("HIFABU_FEISHU_PROFILE") ?? "versekit";
 const unavailable = () => componentUnavailable("lark-cli");
 
@@ -462,7 +462,7 @@ export default {
         clearTimeout(timer);
         const text = `${out}\n${err}`;
         const url = text.match(/https:\/\/open\.feishu\.cn\/page\/launcher[^"\s]+/)?.[0] ?? null;
-        // 已经有一个消费者在跑（通常就是 versekit 自己的长连接）——这恰恰说明订阅是生效的，
+        // 已经有一个消费者在跑（通常就是 Hifabu 自己的长连接）——这恰恰说明订阅是生效的，
         // 不能误判成「未订阅」。
         if (/another consumer.*already running/i.test(text)) {
           return resolve({ ok: true, detail: "已有消费者在运行（订阅已生效）" });

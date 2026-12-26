@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const posixOnly = process.platform === "win32" && "requires a POSIX shebang lark-cli fixture";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const FAKE = fileURLToPath(new URL("./fixtures/fake-lark.mjs", import.meta.url));
 const FIXTURE_NETWORK = new URL("./fixtures/feishu-test-network.mjs", import.meta.url).href;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

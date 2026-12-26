@@ -1,5 +1,5 @@
 {
-  "name": "@versekit-app/adapter-tiktok",
+  "name": "@hifabu/adapter-tiktok",
   "version": "0.1.0",
   "private": true,
   "type": "module",

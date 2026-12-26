@@ -1,5 +1,5 @@
 {
-  "name": "@versekit-app/adapter-shipinhao",
+  "name": "@hifabu/adapter-shipinhao",
   "version": "0.1.0",
   "private": true,
   "type": "module",

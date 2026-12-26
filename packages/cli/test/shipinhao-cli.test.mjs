@@ -12,7 +12,7 @@ const HOME = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", 
 process.env.HIFABU_HOME = HOME;
 process.env.HIFABU_NO_BROWSER = "1";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { checkAccount } = await import("../../core/src/adapters.mjs");

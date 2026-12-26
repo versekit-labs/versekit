@@ -321,7 +321,7 @@ for (const p of problems) (byKind[p.kind] ||= []).push(p.msg);
 if (JSON_OUT) {
   console.log(JSON.stringify({ ok: problems.length === 0, problems, warnings: warn }, null, 2));
 } else {
-  console.log('\n设计闸门 — versekit' + (URL_ARG ? '（目标：' + URL_ARG + '）' : '（目标：静态文件）') + '\n');
+  console.log('\n设计闸门 — Hifabu' + (URL_ARG ? '（目标：' + URL_ARG + '）' : '（目标：静态文件）') + '\n');
   if (!problems.length) {
     console.log(`  通过：${PAGES.length} 个页面，全部有任务书、导航一致、无死链、控制台无报错、检测器干净、触控与溢出合规。`);
   } else {

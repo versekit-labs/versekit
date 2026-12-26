@@ -1,6 +1,6 @@
 # Hifabu 账号服务
 
-使用 Node 22.13 或更新版本。服务监听本机回环地址，由 HTTPS 入口转发。启动方式为 `npm run start --workspace @versekit-app/cloud`，也可运行 `node packages/cloud/src/cli.mjs serve`。
+使用 Node 22.13 或更新版本。服务监听本机回环地址，由 HTTPS 入口转发。启动方式为 `npm run start --workspace @hifabu/cloud`，也可运行 `node packages/cloud/src/cli.mjs serve`。
 
 | 配置 | 含义 |
 |---|---|

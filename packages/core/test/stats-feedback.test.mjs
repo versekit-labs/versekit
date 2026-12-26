@@ -19,7 +19,7 @@ const { formatFeedback } = await import("../src/stats-feedback.mjs");
 const { readDaemonReady } = await import("../src/daemon.mjs");
 
 const exec = promisify(execFile);
-const vk = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const vk = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 const day = 86_400_000;
 
 test.after(() => {

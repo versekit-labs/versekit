@@ -20,7 +20,7 @@ const NEW_SECRET = "rotated-registration-secret";
 const REJECTED_SECRET = "rejected-reg-secret";
 const DIR = mkdtempSync(join(tmpdir(), "vk-feishu-reg-"));
 const AUDIT = join(DIR, "audit.log");
-const VK = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 const FAKE_LARK = fileURLToPath(new URL("../../cli/test/fixtures/fake-lark.mjs", import.meta.url));
 const FIXTURE_NETWORK = new URL("../../cli/test/fixtures/feishu-test-network.mjs", import.meta.url).href;
 

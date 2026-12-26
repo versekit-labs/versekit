@@ -69,7 +69,7 @@ test("ready(): 有 lark-cli 返回 null，没有就给出人能照做的原因",
   process.env.HIFABU_LARK_BIN = BIN;
 });
 
-test("默认用 versekit 目录下的 lark-cli；HIFABU_LARK_BIN 仍可覆盖；没装就退回 PATH", { skip: posixOnly }, () => {
+test("默认用 Hifabu 程序目录下的 lark-cli；HIFABU_LARK_BIN 仍可覆盖；没装就退回 PATH", { skip: posixOnly }, () => {
   const prefix = mkdtempSync(join(tmpdir(), "vk-feishu-prefix-"));
   const own = join(prefix, "bin", "lark-cli");
   mkdirSync(join(prefix, "bin"), { recursive: true });
@@ -80,7 +80,7 @@ test("默认用 versekit 目录下的 lark-cli；HIFABU_LARK_BIN 仍可覆盖；
     delete process.env.HIFABU_LARK_BIN;
     process.env.HIFABU_PREFIX = prefix;
     process.env.PATH = "/nonexistent-vk-test";
-    assert.equal(channel.installed(), true, "PATH 里没有 lark-cli，也该找到 versekit 目录下的");
+    assert.equal(channel.installed(), true, "PATH 里没有 lark-cli，也该找到 Hifabu 程序目录下的");
     process.env.HIFABU_LARK_BIN = join(prefix, "missing");
     assert.equal(channel.installed(), false, "HIFABU_LARK_BIN 优先于默认位置");
     delete process.env.HIFABU_LARK_BIN;
@@ -345,7 +345,7 @@ test("configure(): 第一次接，直接 add，不调 remove", { skip: posixOnly
   });
 });
 
-test("configure(): 已有唯一 versekit 重新接——先加临时名、旧的改名备份、临时名转正、删备份，secret 只走 stdin", { skip: posixOnly }, async () => {
+test("configure(): 已有唯一的默认 profile 重新接——先加临时名、旧的改名备份、临时名转正、删备份，secret 只走 stdin", { skip: posixOnly }, async () => {
   await withFakeLark((s) => { writeFileSync(join(s, "profile"), "cli_old"); }, async (state) => {
     await channel.configure({ appId: "cli_new1", appSecret: "super-secret-value" });
     assert.deepEqual(profilesOf(state), ["versekit"]);
@@ -370,7 +370,7 @@ test("configure(): 替换中途失败——旧配置保留、临时名清掉、�
   });
 });
 
-test("configure(): 替换中途改名失败——profile list 仍只有一个 versekit、appId 是旧的，不留临时名", { skip: posixOnly }, async () => {
+test("configure(): 替换中途改名失败——profile list 仍只有一个默认 profile、appId 是旧的，不留临时名", { skip: posixOnly }, async () => {
   await withFakeLark((s) => { writeFileSync(join(s, "profile"), "cli_old"); writeFileSync(join(s, "failrename"), "1"); }, async (state) => {
     await assert.rejects(channel.configure({ appId: "cli_new4", appSecret: "super-secret-value" }), (e) => {
       assert.match(e.message, /旧的还在/);

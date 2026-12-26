@@ -128,7 +128,7 @@ for (const info of loaded.adapters) {
     db = open();
 
     const asset = join(home, "asset.mp4");
-    writeFileSync(asset, "versekit adapter-contract fixture：这不是真视频，只用来过 dry-run 的素材存在性检查\n");
+    writeFileSync(asset, "Hifabu adapter-contract fixture：这不是真视频，只用来过 dry-run 的素材存在性检查\n");
     const credential = join(home, "cookies.json");
     writeFileSync(credential, JSON.stringify({ cookie_info: { cookies: [{ name: "SESSDATA", value: "contract-fixture" }] } }));
 

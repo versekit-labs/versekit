@@ -387,7 +387,7 @@ test("ACC-acctname-06：手机确认页、GET /api/setup 和 vk setup 显示账�
   const setup = await response.json();
   const checks = setup.steps.find((step) => step.id === "account").checks;
   assert.equal(checks.find((check) => check.id === "account.healthy").detail, expected);
-  const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+  const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
   const { stdout, stderr } = await promisify(execFile)(process.execPath, [cli, "setup", "--human"], {
     env: { ...process.env, HIFABU_OFFLINE: "1" },
     timeout: 10_000,

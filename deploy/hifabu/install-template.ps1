@@ -97,10 +97,19 @@
         return $found[0].FullName
     }
 
+    # Upgrades and rollbacks replace the app directory, so resolve the entry on every call.
+    # Releases before the rename only ship vk.mjs.
+    function Get-HifabuCli {
+        $current = Join-Path $app 'packages/cli/src/hifabu.mjs'
+        $legacy = Join-Path $app 'packages/cli/src/vk.mjs'
+        if (!(Test-Path -LiteralPath $current) -and (Test-Path -LiteralPath $legacy)) { return $legacy }
+        return $current
+    }
+
     function Invoke-Hifabu {
         # Windows PowerShell turns redirected stderr into ErrorRecords for native commands.
         $ErrorActionPreference = 'Continue'
-        $result = & $node --no-warnings $cli @args 2> $cliErrors
+        $result = & $node --no-warnings (Get-HifabuCli) @args 2> $cliErrors
         if ($LASTEXITCODE -ne 0) {
             $detail = @($result) + @(Get-Content -LiteralPath $cliErrors -ErrorAction SilentlyContinue)
             throw "hifabu $($args -join ' ') 失败（退出码 $LASTEXITCODE）：$($detail -join ' ')"
@@ -178,7 +187,6 @@
         $previous = Join-Path $prefix 'app.prev'
         $nodeDir = Join-Path $prefix 'node'
         $node = Join-Path $nodeDir 'node.exe'
-        $cli = Join-Path $app 'packages/cli/src/vk.mjs'
         $state = Join-Path $env:HIFABU_HOME '.local/state/versekit'
         $metaFile = Join-Path $state 'service.json'
         $buildFile = Join-Path $app '.versekit-build.json'
@@ -199,7 +207,7 @@
         }
         if (Test-Path -LiteralPath $metaFile) {
             $oldService = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if (!(Test-Path -LiteralPath $cli) -or !(Test-Path -LiteralPath $node)) {
+            if (!(Test-Path -LiteralPath (Get-HifabuCli)) -or !(Test-Path -LiteralPath $node)) {
                 throw "数据目录已登记后台服务，但 $prefix 中找不到原程序"
             }
             if (!$env:HIFABU_SERVICE_LABEL) { Set-InstallEnv 'HIFABU_SERVICE_LABEL' $oldService.label }
@@ -267,6 +275,7 @@
         Expand-Package $appArchive $appStage $true
         $package = Get-Content -LiteralPath (Join-Path $appStage 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($package.version -cne $manifest.version -or
+            !(Test-Path -LiteralPath (Join-Path $appStage 'packages/cli/src/hifabu.mjs')) -or
             !(Test-Path -LiteralPath (Join-Path $appStage 'packages/cli/src/vk.mjs'))) {
             throw '程序包版本与锁定清单不符，或缺少 Hifabu CLI'
         }
@@ -301,13 +310,28 @@
         foreach ($name in $componentFiles.Keys) {
             Swap-Path (Join-Path $bin "$name.exe") $componentFiles[$name] (Join-Path $stage "old-$name.exe")
         }
+        # An older updater rolls back without rewriting this file, and older apps only ship vk.mjs.
+        # cmd.exe resumes a batch file by byte offset. "hifabu update" may still be running the
+        # previous launcher, whose exit line starts at byte 122 (126 with CRLF), so an exit line
+        # has to cover both offsets here. CRLF keeps goto labels reliable.
         $launcher = @'
 @echo off
+if exist "%~dp0..\app\packages\cli\src\hifabu.mjs" goto current
+goto legacy
+rem Keep byte 122 on exit......
+    exit /b %ERRORLEVEL%
+:current
+setlocal
+set "PATH=%~dp0;%PATH%"
+"%~dp0..\node\node.exe" --no-warnings "%~dp0..\app\packages\cli\src\hifabu.mjs" %*
+exit /b %ERRORLEVEL%
+:legacy
 setlocal
 set "PATH=%~dp0;%PATH%"
 "%~dp0..\node\node.exe" --no-warnings "%~dp0..\app\packages\cli\src\vk.mjs" %*
 exit /b %ERRORLEVEL%
 '@
+        $launcher = $launcher -replace "`r?`n", "`r`n"
         foreach ($name in @('hifabu', 'vk')) {
             $wrapper = Join-Path $stage "$name.cmd"
             [IO.File]::WriteAllText($wrapper, $launcher, [Text.Encoding]::ASCII)

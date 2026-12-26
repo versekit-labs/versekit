@@ -71,7 +71,7 @@ test("ACC-partial-01 视频号预检失败写在行上，三条里确认两条�
 
   const daemon = await startDaemon({ handlers, port: 0, runQueue: false, offline: true });
   try {
-    const vk = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+    const vk = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
     const { stdout } = await promisify(execFile)(process.execPath, [vk, "publish", "approve", "--cut", f.cutId, "--human"]);
     assert.match(stdout, /已确认 2 条；视频号：短标题.*没带上/);
     assert.doesNotMatch(stdout, /这次没有确认任何一条/);

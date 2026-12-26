@@ -104,7 +104,7 @@ test("ACC-win-02 real Windows task lifecycle, Chrome shutdown and verified Power
   const prefix = join(home, "安装 Hifabu");
   const app = join(prefix, "app");
   const privateNode = join(prefix, "node", "node.exe");
-  const cli = join(app, "packages", "cli", "src", "vk.mjs");
+  const cli = join(app, "packages", "cli", "src", "hifabu.mjs");
   const state = join(home, ".local", "state", "versekit");
   const marker = join(home, "installer-ran.txt");
   const cdpLog = join(home, "chrome-cdp.log");
@@ -196,7 +196,7 @@ if ($env:HIFABU_UPDATE -ne '1' -or $env:HIFABU_NO_OPEN -ne '1') { exit 12 }
 $app = Join-Path $env:HIFABU_PREFIX 'app'
 $prev = Join-Path $env:HIFABU_PREFIX 'app.prev'
 $node = Join-Path $env:HIFABU_PREFIX 'node/node.exe'
-$cli = Join-Path $app 'packages/cli/src/vk.mjs'
+$cli = Join-Path $app 'packages/cli/src/hifabu.mjs'
 & $node $cli service stop
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Move-Item -LiteralPath $app -Destination $prev

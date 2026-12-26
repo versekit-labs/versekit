@@ -217,7 +217,7 @@ test("页面改版（没有切换图标）：switchToQr 抛出人话，不静默
 // 回归：扫码成功、风控和异常都能交给守护进程记现场。
 test("扫码会话用 daemon 的日志核对身份，用统一的失败事件记录错误", async () => {
   const { readFileSync } = await import("node:fs");
-  const src = readFileSync(new URL("../src/vk.mjs", import.meta.url), "utf8");
+  const src = readFileSync(new URL("../src/hifabu.mjs", import.meta.url), "utf8");
   assert.match(src, /bindIdentity: \(tab\) => bindXhsIdentity\(accountId, tab, log\)/);
   assert.match(src, /adapter.loginQr\(\{ accountId, onFailure: reportLoginFailure\(account\) \}\)/);
   assert.match(src, /type: "account.login_failed"/);
@@ -225,7 +225,7 @@ test("扫码会话用 daemon 的日志核对身份，用统一的失败事件记
 
 test("ACC-v3-egress-03 / ACC-sysfix-06 小红书扫码、窗口、短信登录都记录成功时间和出口基线", async () => {
   const { readFileSync } = await import("node:fs");
-  const src = readFileSync(new URL("../src/vk.mjs", import.meta.url), "utf8");
+  const src = readFileSync(new URL("../src/hifabu.mjs", import.meta.url), "utf8");
   assert.match(src, /import \{[^}]*\bnotifyLogin\b[^}]*\} from "..\/..\/core\/src\/adapters\.mjs"/);
   assert.equal([...src.matchAll(/await recordConfirmedLogin\(accountId,/g)].length, 3);
   const [source] = src.match(/^function recordConfirmedLogin\([\s\S]+?^}/m);

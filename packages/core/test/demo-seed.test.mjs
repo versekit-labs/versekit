@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const { seedDemoAsync } = await import("../../../scripts/demo-seed.mjs");
-const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 
 test("没有 HIFABU_HOME 就拒绝，不写真实家目录", async () => {
   const saved = process.env.HIFABU_HOME;

@@ -1350,7 +1350,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
       const { node } = await command("DOM.describeNode", { nodeId });
       if (node.nodeName !== "IFRAME" || !node.frameId) return null;
       if (node.contentDocument) {
-        const { executionContextId } = await command("Page.createIsolatedWorld", { frameId: node.frameId, worldName: "versekit-frame" });
+        const { executionContextId } = await command("Page.createIsolatedWorld", { frameId: node.frameId, worldName: "hifabu-frame" });
         return evaluate(command, expression, executionContextId);
       }
 

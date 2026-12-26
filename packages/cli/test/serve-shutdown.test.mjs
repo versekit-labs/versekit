@@ -10,7 +10,7 @@ import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const FAKE_CHROME = fileURLToPath(new URL("../../driver-browser/test/fixtures/fake-chrome.mjs", import.meta.url));
 const START_FAKE_BROWSER = "data:text/javascript," + encodeURIComponent(`
   import { openAccount } from ${JSON.stringify(new URL("../../driver-browser/src/index.mjs", import.meta.url).href)};

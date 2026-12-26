@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { findChrome } from "../../driver-browser/src/index.mjs";
 import { serviceEnvVars } from "../src/service.mjs";
 
-const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const windowsOnly = process.platform !== "win32" && "exercises Windows native IPC and executables";
 const exec = promisify(execFile);
 
