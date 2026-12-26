@@ -915,7 +915,7 @@ export function canClaimInternationalPublish({ state = paths().state, prefix, st
   };
   if (active(update) || active(install)) return false;
   return now - startedAt >= ROLLBACK_GRACE_MS ||
-    !(existsSync(install) || (prefix && existsSync(join(prefix, "app.prev"))));
+    !(existsSync(update) || existsSync(install) || (prefix && existsSync(join(prefix, "app.prev"))));
 }
 
 function pidIsAlive(pid) {

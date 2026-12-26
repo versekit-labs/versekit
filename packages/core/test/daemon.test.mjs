@@ -570,6 +570,16 @@ test("ACC-intl-submit-09 回滚窗口覆盖 shell 与 Windows 暂存顺序、成
   rmSync(lock);
   assert.equal(canClaim(), true, "成功后自动恢复");
 
+  writeFileSync(lock, "43");
+  live.delete(43);
+  assert.equal(canClaim(), false, "只有退出的更新进程留下锁时仍须等待");
+  now += 10 * 60_000 - 1;
+  assert.equal(canClaim(), false);
+  now++;
+  assert.equal(canClaim(), true);
+  rmSync(lock);
+  now = 1000;
+
   writeFileSync(install, "42");
   mkdirSync(previous);
   live.clear();

@@ -14,9 +14,10 @@ const core = await import("../src/index.mjs");
 const { createRunner, MAX_ATTEMPTS, BACKOFF_MS } = await import("../src/runner.mjs");
 const { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseAccount, migrateInternationalSubmissions, recordTikTokSubmission } = await import("../src/store.mjs");
 
-const { publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
+const { applyTerminalFailure, publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { attachVersion } = await import("./fixtures/attach-version.mjs");
 const db = () => core.open();
 let n = 0;
 
@@ -372,11 +373,98 @@ test("ACC-intl-submit-08 启动筛查原子化，首次升级、重复启动及�
   assert.equal(db().prepare("SELECT count(*) AS n FROM event WHERE publish_id=?").get(modern.id).n, events);
 });
 
+for (const platform of INTERNATIONAL_SUBMISSION_PLATFORMS) {
+  const account = `recovery-${platform}`;
+  const result = { state: "published", id: "remote-id", url: "https://example.test/video", visibility: "public" };
+  const setupRecovery = () => {
+    db().prepare("INSERT OR IGNORE INTO account (id,platform,handle,created_at) VALUES (?,?,?,1)").run(account, platform, account);
+    const { id, runId } = queuedPublish(account);
+    attachVersion(db(), id);
+    const ledger = publishSubmissionLedger(platform);
+    const reserve = () => {
+      const token = ledger.reserve(id);
+      assert.ok(token);
+      if (platform !== "tiktok") assert.ok(ledger.setPlatformId(id, token, result.id));
+    };
+    return { id, runId, reserve };
+  };
+
+  test(`ACC-intl-submit-02 ${platform} 最后一次提交返回后写库中断，恢复时不重发`, async () => {
+    const { id, runId, reserve } = setupRecovery();
+    let submits = 0;
+    let reads = 0;
+    const handlers = buildHandlers([{ platform, publish: "api", collect: "none", adapter: {
+      publish() { reserve(); submits++; return result; },
+      ...(platform === "tiktok" ? {} : {
+        recoverSubmission() { reads++; return { status: "success", result }; },
+      }),
+    } }]);
+    const worker = createRunner({ handlers, onRunFailed: (run, err) => applyTerminalFailure(run.target_id, err) });
+    db().prepare("UPDATE run SET attempts=? WHERE id=?").run(MAX_ATTEMPTS - 1, runId);
+    db().exec("CREATE TEMP TRIGGER interrupt_result BEFORE UPDATE ON publish WHEN NEW.state='published' BEGIN SELECT RAISE(ABORT,'result write interrupted'); END");
+    try {
+      await worker.tick();
+    } finally {
+      db().exec("DROP TRIGGER interrupt_result");
+    }
+    await worker.tick();
+    assert.equal(submits, 1);
+    assert.equal(runRow(runId).state, "done");
+    assert.equal(reads, platform === "tiktok" ? 0 : 1);
+    assert.equal(publishRow(id).state, platform === "tiktok" ? "notify_pending" : "published");
+    assert.equal(publishRow(id).error_code, platform === "tiktok" ? "result_unconfirmed" : null);
+  });
+
+  if (platform === "tiktok") continue;
+  test(`ACC-intl-submit-04/06 ${platform} 两个清扫者对同一平台编号只回读一次`, async () => {
+    const { id, runId, reserve } = setupRecovery();
+    const pending = Promise.withResolvers();
+    let reads = 0;
+    const handlers = buildHandlers([{ platform, publish: "api", collect: "none", adapter: {
+      publish() { assert.fail("清扫不能重新提交"); },
+      recoverSubmission() { reads++; return pending.promise; },
+    } }]);
+    core.transitionPublish(id, "auto_running");
+    reserve();
+    db().prepare("UPDATE run SET state='running', lease_until=0 WHERE id=?").run(runId);
+    const first = createRunner({ handlers }).sweep();
+    const second = createRunner({ handlers }).sweep();
+    pending.resolve({ status: "success", result });
+    await Promise.all([first, second]);
+    assert.equal(reads, 1);
+    assert.equal(publishRow(id).state, "published");
+    assert.equal(runRow(runId).state, "done");
+  });
+
+  test(`ACC-intl-submit-04/06 ${platform} 回读后的写库中断也不再次查询`, async () => {
+    const { id, runId, reserve } = setupRecovery();
+    let reads = 0;
+    const handlers = buildHandlers([{ platform, publish: "api", collect: "none", adapter: {
+      publish() { assert.fail("恢复不能重新提交"); },
+      recoverSubmission() { reads++; return { status: "success", result }; },
+    } }]);
+    core.transitionPublish(id, "auto_running");
+    reserve();
+    db().prepare("UPDATE run SET state='running', lease_until=0 WHERE id=?").run(runId);
+    db().exec("CREATE TEMP TRIGGER interrupt_recovery BEFORE UPDATE ON publish WHEN NEW.state='published' BEGIN SELECT RAISE(ABORT,'recovery write interrupted'); END");
+    try {
+      await assert.rejects(createRunner({ handlers }).sweep(), /recovery write interrupted/);
+    } finally {
+      db().exec("DROP TRIGGER interrupt_recovery");
+    }
+    await createRunner({ handlers }).sweep();
+    assert.equal(reads, 1);
+    assert.equal(publishRow(id).error_code, "result_unconfirmed");
+    assert.equal(runRow(runId).state, "done");
+  });
+}
+
 test("ACC-intl-submit-07 迟到的只读查询不能覆盖经确认的人工重发", async () => {
   const { id, runId } = queuedPublish();
   core.transitionPublish(id, "auto_running");
   const ledger = publishSubmissionLedger("tiktok");
   const reservation = ledger.reserve(id);
+  ledger.setPlatformId(id, reservation, "old");
   const entered = Promise.withResolvers();
   const answer = Promise.withResolvers();
   const adapter = {

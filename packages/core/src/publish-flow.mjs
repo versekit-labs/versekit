@@ -80,6 +80,8 @@ export function publishSubmissionLedger(platform) {
   const insert = (id, value) => Boolean(open()
     .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
     .run(key(id), value).changes);
+  const replace = (id, revision, value) => Boolean(open().prepare("UPDATE meta SET value=? WHERE key=? AND value=?")
+    .run(JSON.stringify(value), key(id), revision).changes);
   const remove = (id) => {
     open().prepare("DELETE FROM meta WHERE key=?").run(key(id));
     if (legacy) recordTikTokSubmission(id, false);
@@ -105,8 +107,16 @@ export function publishSubmissionLedger(platform) {
       });
     },
     setPlatformId(id, reservation, platformId) {
-      return Boolean(open().prepare("UPDATE meta SET value=? WHERE key=? AND value=?")
-        .run(JSON.stringify({ ...reservation, platformId: String(platformId) }), key(id), JSON.stringify(reservation)).changes);
+      return replace(id, JSON.stringify(reservation), { ...reservation, platformId: String(platformId) });
+    },
+    startRecovery(id, submission, until) {
+      const { revision, ...data } = submission;
+      if (!replace(id, revision, { ...data, recoveryUntil: until })) return null;
+      return read(id);
+    },
+    endRecovery(id, submission) {
+      const { revision, ...data } = submission;
+      replace(id, revision, { ...data, recoveryUntil: 0 });
     },
     clearPublishClick: remove,
     reject(id, reservation) {

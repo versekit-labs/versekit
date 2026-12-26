@@ -14,7 +14,7 @@ import { pausedAccountIds } from "./egress.mjs";
 import { collectBudgetDay, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, recordAccountHealth, recordCollectSession, reserveCollectDetail, reserveCollectPage } from "./store.mjs";
 import { collectWindow, dailyCollectDetails, dailyCollectPages, DAILY_COLLECT_SESSIONS, isListKind, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
-import { applyPublishError, bilibiliLoginEvidence, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, submissionTransaction } from "./publish-flow.mjs";
+import { applyPublishError, bilibiliLoginEvidence, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction } from "./publish-flow.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
@@ -325,6 +325,20 @@ export function createRunner({
       }
       submissionTransaction(() => {
         if (!owned()) return;
+        const publish = error && getPublishRow(run.target_id);
+        if (publish && ["queued", "auto_running", "draft_running"].includes(publish.state) &&
+            publishSubmissionLedger(publish.platform).hasPublishClick(publish.id)) {
+          // The submit may already have succeeded. Give the sweeper the run
+          // even when there are no publish attempts left.
+          const message = "发布结果未写入，等待核对平台记录";
+          db().prepare("UPDATE run SET lease_until=0, last_error=? WHERE id=?").run(message, run.id);
+          emit({
+            type: "publish.attempt_failed", severity: "warn", publishId: publish.id,
+            payload: { runId: run.id, error_code: "result_unconfirmed", message },
+            dedupeKey: `run:${run.id}:recovery_pending`,
+          });
+          return;
+        }
         finish(run, error);
         recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
       });

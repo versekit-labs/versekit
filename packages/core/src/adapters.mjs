@@ -306,12 +306,24 @@ export function buildHandlers(adapters, {
   async function recoverRecordedPublish(row, stillCurrent = () => true, finishRecovery = () => {}) {
     const adapter = byPlatform.get(row.platform);
     const recover = adapter?.adapter.recoverSubmission;
-    if (!adapter || (!recover && !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform))) return null;
+    if (!recover && !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform)) return null;
     const ledger = publishSubmissionLedger(row.platform);
-    const original = ledger.read(row.id);
+    const samePublish = () => {
+      const current = getPublishRow(row.id);
+      return stillCurrent() && current?.state === row.state && current.updated_at === row.updated_at ? current : null;
+    };
+    let original = ledger.read(row.id);
     if (!original) return null;
+    let ownsRead = false;
     let recovered;
-    if (recover) {
+    if (recover && original.platformId && original.recoveryUntil === undefined) {
+      // Spend the one read before talking to the platform. An interrupted read
+      // leaves a deadline, after which another worker can record an unknown result.
+      original = submissionTransaction(() => samePublish()
+        ? ledger.startRecovery(row.id, original, Date.now() + timeoutMs)
+        : null);
+      if (!original) return { skipped: true };
+      ownsRead = true;
       const controller = new AbortController();
       const deadline = Promise.withResolvers();
       const timer = setTimeout(() => {
@@ -328,11 +340,12 @@ export function buildHandlers(adapters, {
       } finally {
         clearTimeout(timer);
       }
+    } else if (original.recoveryUntil > Date.now()) {
+      return { skipped: true };
     }
-    return submissionTransaction(() => {
-      const current = getPublishRow(row.id);
-      if (!stillCurrent() || current?.state !== row.state || current.updated_at !== row.updated_at ||
-          ledger.read(row.id)?.revision !== original.revision) return { skipped: true };
+    const saveRecovery = () => submissionTransaction(() => {
+      const current = samePublish();
+      if (!current || ledger.read(row.id)?.revision !== original.revision) return { skipped: true };
       const status = recovered?.status;
       if (status === "success" || status === "draft") {
         if (current.state === "queued") {
@@ -359,13 +372,23 @@ export function buildHandlers(adapters, {
           reason: error.code, patch: { error_code: error.code, error_message: error.message },
         });
       } else {
-        applyPublishError(row.id, recordedPublishError(adapter, row.id)
-          ?? new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。"));
+        const recorded = adapter && recordedPublishError(adapter, row.id);
+        applyPublishError(row.id, recorded?.code === "result_unconfirmed" ? recorded
+          : new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。"));
       }
       finishRecovery();
       const updated = getPublishRow(row.id);
       return { state: updated.state, ...(updated.error_code ? { error: updated.error_code } : {}) };
     });
+    try {
+      return saveRecovery();
+    } catch (err) {
+      if (!ownsRead) throw err;
+      // A failed writeback must not open a second read. Keep the spent marker
+      // and let the next sweep record the unconfirmed outcome.
+      ledger.endRecovery(row.id, original);
+      throw err;
+    }
   }
 
   if (adapters.some((a) => a.publish !== "none")) {
@@ -409,11 +432,11 @@ export function buildHandlers(adapters, {
         "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=?",
       ).get(run.id, run.attempts ?? 0));
       const recorded = recordedPublishError(adapter, publishId);
+      if (tracked || (recorded && adapter.adapter.recoverSubmission)) {
+        const recovered = await recoverRecordedPublish(row, stillCurrent);
+        if (recovered) return recovered;
+      }
       if (recorded) {
-        if (adapter.adapter.recoverSubmission) {
-          const recovered = await recoverRecordedPublish(row, stillCurrent);
-          if (recovered) return recovered;
-        }
         applyPublishError(publishId, recorded);
         return { state: getPublishRow(publishId)?.state, error: recorded.code };
       }
@@ -573,6 +596,7 @@ export function buildHandlers(adapters, {
         }, undefined, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
+      let savingResult = false;
       try {
         const result = await Promise.race([runAdapter, deadline.promise]);
         if (!stillCurrent()) return { skipped: true };
@@ -581,7 +605,9 @@ export function buildHandlers(adapters, {
         const saveResult = () => stillCurrent()
           ? applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" })
           : null;
+        savingResult = true;
         const applied = tracked ? submissionTransaction(saveResult) : saveResult();
+        savingResult = false;
         if (!applied) return { skipped: true };
         if (result?.notice?.code) recordNotice(publishId, result.notice);
         for (const note of input?.coverNotes ?? []) notes.add(note);
@@ -600,6 +626,7 @@ export function buildHandlers(adapters, {
         return applied;
       } catch (err) {
         if (!stillCurrent()) return { skipped: true };
+        if (savingResult && tracked && publishSubmissionLedger(row.platform).hasPublishClick(publishId)) throw err;
         const paused = recordPublishPause(publishId, row, err);
         if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
