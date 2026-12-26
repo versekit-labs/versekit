@@ -173,6 +173,13 @@ function observeWorker(dataDir, t) {
   return { preload, record };
 }
 
+// These queue tests use a real loopback inbox. Only the uploader's local
+// discovery deadline is disabled so runner scheduling cannot switch it to relay.
+const keepLocalProbe = `
+  const timeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => ms === 500 ? new AbortController().signal : timeout(ms);
+`;
+
 test("ACC-direct-04: same computer, disconnected account service, five minute clock skew and cached receipt", async (t) => {
   const directory = temp();
   const dataDir = join(directory, "maker");
@@ -822,6 +829,7 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
 
   const faults = join(directory, "sharing-violation");
   const resumeUpload = join(directory, "resume-upload");
+  const progressWait = join(directory, "progress-wait");
   const accepted = join(directory, "publisher-accepted");
   const blockedJob = join(directory, "blocked-job");
   const submissions = join(directory, "submissions");
@@ -833,10 +841,17 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
     import { basename } from "node:path";
     import { syncBuiltinESMExports } from "node:module";
     if (process.argv[2] === "_uploader") {
+      ${keepLocalProbe}
       const originalRename = fs.renameSync;
       const originalRead = fs.readFileSync;
+      const wait = Atomics.wait;
       let firstJob;
       let started = false;
+      let savingProgress = false;
+      Atomics.wait = (...args) => {
+        if (savingProgress) fs.writeFileSync(${JSON.stringify(progressWait)}, String(args[3]));
+        return wait(...args);
+      };
       fs.renameSync = (from, to) => {
         if (firstJob && basename(to) === firstJob + ".json" && fs.existsSync(${JSON.stringify(faults)})) {
           throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
@@ -861,7 +876,6 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
           fs.appendFileSync(${JSON.stringify(submissions)}, id + "\\n");
           const response = await originalFetch(input, options);
           if (id === firstJob && response.status === 201) {
-            Object.defineProperty(process, "platform", { value: "win32" });
             fs.writeFileSync(${JSON.stringify(accepted)}, String(process.pid));
           }
           return response;
@@ -870,10 +884,15 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
           started = true;
           firstJob = fs.readdirSync(${JSON.stringify(join(relay.dataDir, "queue"))})
             .find((name) => /^dl_.*\\.json$/.test(name)).slice(0, -5);
+          Object.defineProperty(process, "platform", { value: "win32" });
           fs.writeFileSync(${JSON.stringify(faults)}, "");
+          savingProgress = true;
           while (!fs.existsSync(${JSON.stringify(resumeUpload)})) {
             await new Promise((resolve) => setTimeout(resolve, 30));
           }
+          const response = await originalFetch(input, options);
+          savingProgress = false;
+          return response;
         }
         return originalFetch(input, options);
       };
@@ -892,16 +911,19 @@ test("ACC-win-10 ③⑦: a failed progress and receipt save leaves the direct up
   const first = await run(bundle, "work", "push", makeManifest(directory, 1));
   const failure = await eventually(t, "progress write failure", () => existsSync(failures) && readFileSync(failures, "utf8").trim());
   assert.equal(JSON.parse(failure).error_code, "EPERM");
+  assert.equal(existsSync(progressWait), false, "a busy progress write must never synchronously wait while an upload is in flight");
   const pid = record(first.id).job.uploaderPid;
   const second = await run(bundle, "work", "push", makeManifest(directory, 2));
   const third = await run(bundle, "work", "push", makeManifest(directory, 3));
   writeFileSync(blockedJob, second.id);
   writeFileSync(resumeUpload, "");
   await eventually(t, "publisher returned HTTP 201", () => existsSync(accepted));
+  assert.equal(existsSync(progressWait), false, "PUT must finish without waiting on the busy progress file");
   assert.equal(readFileSync(accepted, "utf8"), String(pid));
   await eventually(t, "unlocked delivery saved while other files are locked", () => record(third.id)?.receipt);
   assert.ok(record(second.id).job);
   const events = readFileSync(failures, "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(events.filter(({ type, id }) => type === "delivery.local_save_failed" && id === first.id).length, 1);
   assert.ok(events.some(({ type, id, error_code }) =>
     type === "delivery.local_read_failed" && id === second.id && error_code === "EPERM"));
 
@@ -954,6 +976,7 @@ for (const publisherReachable of [true, false]) {
       const useWindows = () => Object.defineProperty(process, "platform", { value: "win32" });
       const originalFetch = fetch;
       if (process.argv[2] === "_uploader") {
+        ${keepLocalProbe}
         let confirmed;
         const rename = fs.renameSync;
         fs.renameSync = (from, to) => {
@@ -1038,6 +1061,8 @@ for (const publisherReachable of [true, false]) {
     }
     const { id, pid } = read(accepted);
     assert.equal(result.id, id);
+    assert.equal(record(id).job.deliveryRoute, "direct");
+    assert.equal(relay.deliveries.size, 0);
     assert.equal(record(id).job.uploaderPid, pid);
     assert.equal(record(id).receipt, undefined);
     assert.deepEqual(readFileSync(queries, "utf8").trim().split("\n").map(JSON.parse), [{ method: "GET", path: `/v1/deliveries/${id}` }]);

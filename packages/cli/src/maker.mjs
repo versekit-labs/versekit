@@ -184,8 +184,8 @@ function readJson(filename) {
   }
 }
 
-function saveJson(target, value) {
-  atomicWriteSync(target, JSON.stringify(value, null, 2) + "\n");
+function saveJson(target, value, options) {
+  atomicWriteSync(target, JSON.stringify(value, null, 2) + "\n", options);
 }
 
 const projectPreference = (dataDir, id) => join(dataDir, "projects", `${id}.json`);
@@ -385,11 +385,11 @@ function fileUploadState(directory) {
     return rows;
   }
 
-  function save(id, record) {
+  function save(id, record, options) {
     const name = `${id}.json`;
     if (!queueFilename.test(name)) throw new Error("投递号不合法。");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    saveJson(join(directory, name), record);
+    saveJson(join(directory, name), record, options);
   }
 
   return {
@@ -399,9 +399,9 @@ function fileUploadState(directory) {
     receipt: (id) => readJson(filePath(id))?.receipt,
     job: (id) => readJson(filePath(id))?.job,
     putReceipt: (receipt) => save(receipt.id, { receipt }),
-    putJob(job) {
+    putJob(job, options) {
       const event = job.errorCode && { type: "delivery.upload_queued", at: job.updatedAt, error_code: job.errorCode };
-      save(job.id, { job, ...(event ? { event } : {}) });
+      save(job.id, { job, ...(event ? { event } : {}) }, options);
     },
     finishJob(id, failure, since, receipt) {
       if (failure) save(id, { failure, event: { type: "delivery.upload_failed", at: failure.updatedAt, error_code: failure.errorCode } });
@@ -817,7 +817,8 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
         const bytes = progress.sent - sample.sent;
         if (bytes > 0) progress.uploadBytesPerSecond = bytes * 1000 / (now - sample.at);
         try {
-          state.putJob({ ...progress, updatedAt: now });
+          // The next heartbeat can save fresh progress without stalling the upload.
+          state.putJob({ ...progress, updatedAt: now }, { retry: false });
         } catch (err) {
           if (!err.code) throw err;
           reportSaveFailure(progress.id, err);
