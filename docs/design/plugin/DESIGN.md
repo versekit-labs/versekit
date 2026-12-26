@@ -389,7 +389,7 @@ hifabu-0.2.0.zip
   "description": "Hand a finished video from Claude Code to your Hifabu publishing computer. Nothing is published until you confirm it there.",
   "author": { "name": "Hifabu", "url": "https://hifabu.com" },
   "homepage": "https://hifabu.com/plugin/",
-  "repository": "https://github.com/versekit-labs/versekit",
+  "repository": "https://github.com/hifabu/hifabu",
   "license": "MIT",
   "keywords": ["video", "publishing", "handoff"],
   "engines": { "claude-code": ">=2.1.292" },

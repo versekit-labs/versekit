@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../hifabu/", import.meta.url));
 const lockFile = "version-lock.json";
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const sourceTagLink = /\[hifabu--v([^\]]+)\]\(https:\/\/github\.com\/versekit-labs\/versekit\/tree\/hifabu--v([^)]+)\)/;
+const sourceTagLink = /\[hifabu--v([^\]]+)\]\(https:\/\/github\.com\/hifabu\/hifabu\/tree\/hifabu--v([^)]+)\)/;
 
 function contentHash(pluginDir) {
   const files = new Map();
@@ -51,7 +51,7 @@ if (process.argv[1] && process.argv.includes("--print-hash") && fileURLToPath(im
   const readme = readFileSync(path, "utf8");
   const [link] = readmeTag(readme);
   const tag = `hifabu--v${version}`;
-  const updatedReadme = readme.replace(link, `[${tag}](https://github.com/versekit-labs/versekit/tree/${tag})`);
+  const updatedReadme = readme.replace(link, `[${tag}](https://github.com/hifabu/hifabu/tree/${tag})`);
   if (updatedReadme !== readme) writeFileSync(path, updatedReadme);
   console.log(JSON.stringify({ [version]: contentHash(root) }, null, 2));
 }

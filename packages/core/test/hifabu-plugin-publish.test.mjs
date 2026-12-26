@@ -382,8 +382,8 @@ test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一�
   assert.ok(!txt.includes("{{"), "install.txt 不得残留 {{");
   assert.ok(html.includes(`<code class="hash" data-release="zip_sha256">${zipSha}</code>`));
   assert.ok(html.includes(`data-release="version">${manifest.version}<`));
-  assert.ok(html.includes(`https://github.com/versekit-labs/versekit/tree/hifabu--v${manifest.version}/plugins/hifabu`));
-  assert.ok(html.includes(`https://github.com/versekit-labs/versekit/blob/hifabu--v${manifest.version}/plugins/hifabu/CHANGELOG.md`));
+  assert.ok(html.includes(`https://github.com/hifabu/hifabu/tree/hifabu--v${manifest.version}/plugins/hifabu`));
+  assert.ok(html.includes(`https://github.com/hifabu/hifabu/blob/hifabu--v${manifest.version}/plugins/hifabu/CHANGELOG.md`));
   assert.ok(txt.includes(`    ${zipSha}  ${archive}`));
 
   // 6) install.txt 纯文本、英文在前中文在后、每行不超过 100 字符
@@ -415,7 +415,7 @@ test("ACC-plugin-v2-11: 插件页结构顺序、与 install.txt 同源逐句一�
   assert.equal(htmlFlowText, txtFlowJoined);
 
   // 8) 不含 VerseKit（除仓库地址外）、不含 curl | bash、不对 AI 下祈使命令
-  const scrubRepo = (text) => text.replaceAll("https://github.com/versekit-labs/versekit", "");
+  const scrubRepo = (text) => text.replaceAll("https://github.com/hifabu/hifabu", "");
   for (const [label, content] of [["index.html", html], ["install.txt", txt]]) {
     assert.doesNotMatch(scrubRepo(content), /versekit/i, `${label} 不得出现 VerseKit`);
     assert.doesNotMatch(content, /\bcurl\b/i, `${label} 不得出现 curl`);
@@ -430,8 +430,8 @@ test("ACC-plugin-v2-11: 生成结果若留有 {{ 占位符，渲染器与发布�
     zip_name: "hifabu-0.2.2.zip",
     zip_url: "https://hifabu.com/plugin/hifabu-0.2.2.zip",
     zip_sha256: "a".repeat(64),
-    source_url: "https://github.com/versekit-labs/versekit/tree/hifabu--v0.2.2/plugins/hifabu",
-    changelog_url: "https://github.com/versekit-labs/versekit/blob/hifabu--v0.2.2/plugins/hifabu/CHANGELOG.md",
+    source_url: "https://github.com/hifabu/hifabu/tree/hifabu--v0.2.2/plugins/hifabu",
+    changelog_url: "https://github.com/hifabu/hifabu/blob/hifabu--v0.2.2/plugins/hifabu/CHANGELOG.md",
   };
   const validTemplate = readFileSync(join(sitePluginDir, "index.html"), "utf8");
 

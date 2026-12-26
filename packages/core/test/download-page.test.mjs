@@ -93,6 +93,7 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.match(htmlA, /href="0\.3\.0\/SHA256SUMS"/);
   assert.match(htmlA, /href="0\.3\.0\/manifest\.json"/);
   assert.match(htmlA, /app-v0\.3\.0/);
+  assert.ok(htmlA.includes('href="https://github.com/hifabu/hifabu/tree/app-v0.3.0"'), "ACC-brand-11：源码标签链接用新仓库地址");
   assert.match(htmlA, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(htmlA, /<script>alert\(1\)<\/script>/);
   assert.doesNotMatch(htmlA, /\{\{[A-Z0-9_]+\}\}/);

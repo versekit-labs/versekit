@@ -139,6 +139,9 @@ test("项目名：FLOW_PROJECT 优先，否则取 origin 仓库名（https / ssh
   assert.equal(projectName({}, "git@github.com:buxibuxi/trustbridge.git"), "trustbridge");
   assert.equal(projectName({}, "https://github.com/a/market-research"), "market-research");
   assert.equal(projectName({}, "", "/tmp/some/dir"), "dir");
+  const moved = "https://github.com/hifabu/hifabu.git";
+  assert.equal(projectName({}, moved, "/tmp/some/dir", "versekit"), "versekit", "仓库改名后按 flow.json 的 project 认");
+  assert.equal(projectName({ FLOW_PROJECT: "x" }, moved, "/tmp/some/dir", "versekit"), "x", "环境变量仍最优先");
 });
 
 test("Task 前缀可换：别的项目用自己的前缀，互不认", () => {
@@ -163,7 +166,7 @@ test("by:coordinator 标记从看板的 labels 读", () => {
 
 test("flow.json：没有就是默认；钩子只收非空字符串；release:false 与 inbox:external 生效；写坏回默认并报错", () => {
   const d = flowConfig("{}");
-  assert.deepEqual(d, { hooks: { beforeTick: [], beforeMerge: [] }, release: true, inbox: "flow", ci: "npm run ci", settle: true, cleanup: true });
+  assert.deepEqual(d, { project: null, hooks: { beforeTick: [], beforeMerge: [] }, release: true, inbox: "flow", ci: "npm run ci", settle: true, cleanup: true });
   assert.equal(flowConfig(JSON.stringify({ settle: false })).settle, false);
   assert.equal(flowConfig(JSON.stringify({ ci: "npm --prefix research-console run ci" })).ci, "npm --prefix research-console run ci");
   assert.equal(flowConfig(JSON.stringify({ ci: "  " })).ci, "npm run ci");
@@ -173,6 +176,8 @@ test("flow.json：没有就是默认；钩子只收非空字符串；release:fal
   assert.equal(c.release, false);
   assert.equal(c.inbox, "external");
   assert.equal(flowConfig(JSON.stringify({ inbox: "whatever" })).inbox, "flow");
+  assert.equal(flowConfig(JSON.stringify({ project: "versekit" })).project, "versekit");
+  assert.equal(flowConfig(JSON.stringify({ project: "../x y" })).project, null, "不能当文件名的项目名不收");
   const bad = flowConfig("{ 不是 json");
   assert.match(bad.error, /flow\.json 解析失败/);
   assert.equal(bad.release, true);

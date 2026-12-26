@@ -10,7 +10,7 @@
 依据：所有者已定的「插件和发布机完全分开，发布机在 hifabu.com 单独下载」（11-26）、「做客户端、单机优先，测试期不签名」（11-22）、「界面上不出现命令行」（11-18，针对发布机）、改名计划 [../RENAME-HIFABU.md](../RENAME-HIFABU.md) §3「本机数据目录这次不搬」（11-26）。
 
 现状（origin/main @ bbb84a9，读代码得出）：
-- 安装：`curl -fsSL https://raw.githubusercontent.com/versekit-labs/versekit/main/install.sh | bash`。一次装上私有 Node、**main 分支最新代码**、biliup、lark-cli，再注册后台服务。Node、biliup、lark-cli 都按上游的校验和核对，**程序包本身默认不校验**（`VERSEKIT_APP_SHA256` 可选）。
+- 安装：`curl -fsSL https://raw.githubusercontent.com/hifabu/hifabu/main/install.sh | bash`。一次装上私有 Node、**main 分支最新代码**、biliup、lark-cli，再注册后台服务。Node、biliup、lark-cli 都按上游的校验和核对，**程序包本身默认不校验**（`VERSEKIT_APP_SHA256` 可选）。
 - 自动更新（`packages/core/src/update.mjs`）：后台每 6 小时查一次 GitHub **main 最新提交**，有新的就下载 main 的源码包，用包里的 install.sh 升级，起不来再退回 `app.prev`。也就是说，**main 上每合并一张单，6 小时内所有发布机都会自动装上**，没有「发版」这一步。
 
 ---
@@ -224,7 +224,7 @@ bash install.sh
 
 ### 6.3 旧安装命令怎么办
 
-- GitHub 上的 `raw.githubusercontent.com/versekit-labs/versekit/main/install.sh` 还会被旧文档和旧提示引用，**不能让它失效**。改法是：这个文件的 main 版本只做一件事，从 hifabu.com 读 `latest.json`，下载那一版的 install.sh，校验 sha256 后运行。运行前先打印一行「安装地址已改为 hifabu.com/download」。这样旧命令装到的也是正式版本，不再是 main 上的最新代码。
+- GitHub 上的 `raw.githubusercontent.com/hifabu/hifabu/main/install.sh` （以及转移前的旧仓库地址，靠 GitHub 跳转）还会被旧文档和旧提示引用，**不能让它失效**。改法是：这个文件的 main 版本只做一件事，从 hifabu.com 读 `latest.json`，下载那一版的 install.sh，校验 sha256 后运行。运行前先打印一行「安装地址已改为 hifabu.com/download」。这样旧命令装到的也是正式版本，不再是 main 上的最新代码。
 - `VERSEKIT_*` 这类覆盖用的环境变量，按改名 R4 的规则处理：新名字优先，旧名字作后备。
 
 ---
