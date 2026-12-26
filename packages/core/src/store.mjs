@@ -13,7 +13,8 @@ import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
 import { collectWindow, DAILY_MS, isScheduledList, planCollectDetails } from "./collect-plan.mjs";
-import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
+import { planRules, takenTimes, takenSlots, blockingSlot, groupViolations, nearestAvailable, suggestGroup, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
+import { TIME_SOURCES, timeSourceOf, timeUnset } from "./time-source.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, samePublishedField, textList } from "./plan-rules.mjs";
 import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
@@ -1480,7 +1481,7 @@ function workView(work, coverAdapters, preflightDraft) {
       });
     const publishes = conn
       .prepare(
-        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.requested_at, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
+        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.requested_at, p.time_source, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, a.removed_at, v.language, v.meta_json AS version_meta,
                 CASE WHEN p.state = 'canceled' THEN (${droppedAtSql}) END AS dropped_at
@@ -1496,7 +1497,8 @@ function workView(work, coverAdapters, preflightDraft) {
         const overrides = effectiveOverrides(p.overrides_json, p.state);
         const copy = effectiveCopy({ overrides, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
-        const schedule = suggestedSchedule(p);
+        const now = Date.now();
+        const schedule = suggestedSchedule(p, now);
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
         const reconfirmReason = p.state === "pending_confirm" ? restoredReviewReason(conn, p.id, p.platform) : null;
         return {
@@ -1524,6 +1526,7 @@ function workView(work, coverAdapters, preflightDraft) {
         // 建议时间过了还没确认的，读出来按平台规则顺延（ACC-v3-time-03）；原定时间一并给出，页面写「原定…，已顺延」。
         scheduledAt: schedule.at,
         ...(schedule.shifted ? { originalAt: schedule.originalAt, shifted: true } : {}),
+        ...timeView({ ...p, rev: c.rev }, now),
         url: p.external_url,
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
         ...(p.state === "queued" && p.account_state === "expired" ? { waitingForLogin: true, reloginAccountId: p.account_id } : {}),
@@ -1742,6 +1745,7 @@ export function createPublish({
   visibility = "public",
   scheduledAt = null,
   requestedAt = null,
+  timeSource = requestedAt != null ? "delivery" : "system",
   overrides = null,
   fromRelay = false,
 }) {
@@ -1751,6 +1755,7 @@ export function createPublish({
   if (!PUBLISH_MODES.includes(mode)) fail(`发布模式只能是 ${PUBLISH_MODES.join(" / ")}`);
   if (!PUBLISH_VISIBILITIES.includes(visibility)) fail(`可见性只能是 ${PUBLISH_VISIBILITIES.join(" / ")}`);
   if (scheduledAt != null && (!Number.isInteger(scheduledAt) || scheduledAt < 0)) fail("定时时间必须是毫秒时间戳");
+  if (!TIME_SOURCES.includes(timeSource)) fail(`时间来源只能是 ${TIME_SOURCES.join(" / ")}`);
 
   let cut = cutId, version = versionId;
   if (cut) {
@@ -1771,10 +1776,10 @@ export function createPublish({
   try {
     const inserted = open()
       .prepare(
-        `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, requested_at, overrides_json, created_at, updated_at)
-         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
+        `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, requested_at, time_source, overrides_json, created_at, updated_at)
+         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
       )
-      .run(id, workId, cut, version, mode, visibility, scheduledAt, requestedAt, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
+      .run(id, workId, cut, version, mode, visibility, scheduledAt, requestedAt, timeSource, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
     if (!inserted.changes) fail(`没有这个账号：${accountId}`);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) {
@@ -2974,21 +2979,85 @@ export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false
   return next == null ? { at, originalAt: null, shifted: false } : { at: next, originalAt: at, shifted: true };
 }
 
-/** 待确认稿显示发布机实际建议的时间，并优先说明制作机原定时间。 */
+/**
+ * 待确认稿显示发布机实际建议的时间，并优先说明制作机原定时间。
+ * 系统排的时间没有「原定」可说：只给顺延后的建议（ACC-user-time-01）。row 还要有 requested_at、time_source。
+ */
 export function suggestedSchedule(row, now = Date.now()) {
   const requested = row.requested_at;
   const schedule = effectiveSchedule(row, now, { confirmedOnly: requested != null });
+  if (timeUnset(row)) return { at: schedule.at, originalAt: null, shifted: false };
   return requested != null && schedule.at !== requested && CONFIRMABLE_STATES.includes(row.state)
     ? { ...schedule, originalAt: requested, shifted: true }
     : schedule;
 }
 
-/** 人工改期和撤销改期都清掉制作机给的时间。在改期的同一事务内调用。 */
-export function clearRequestedPublishTime(conn, publishId) {
-  conn.prepare("UPDATE publish SET requested_at = NULL WHERE id = ? AND requested_at IS NOT NULL").run(publishId);
+/** 人定了发布时间：来源记成人选的，制作机给的时间不再有效。在改时间的同一事务内调用。 */
+export function markPublishTimeChosen(conn, publishId) {
+  conn.prepare("UPDATE publish SET requested_at = NULL, time_source = 'user' WHERE id = ?").run(publishId);
+}
+
+/** 没人定过时间的稿现在建议排在哪；本来就没有时间的，给最近能用的。 */
+const suggestedAtOf = (row, now) => suggestedSchedule(row, now).at ??
+  nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id), planRules(row.platform), now);
+
+/** 给人看的发布时间，过期的是顺延后的；还没人定过的不给，页面不显示它，确认时由 at 核对。 */
+const shownAtOf = (row, now) => (timeUnset(row) ? null : suggestedSchedule(row, now).at);
+
+/**
+ * 「看过的是哪一版」：版本、状态、来源、时间任何一项变了，标记就对不上（ACC-user-time-02）。
+ * 格式是 编号:摘要[:当时显示的发布时间]。确认时原样带回来，由命令在事务里核对。
+ * 没人定过时间的稿不带显示时间：建议会随当前时刻滚动，带上就永远对不上。row 还要有所属成片的 rev。
+ * held：看的时候它自己的时间就已经排不进去。它不拦着别的稿确认；看的时候能排、后来排不进去的才算变了。
+ *
+ * seen 只用来发现确认前读数变了没有，没有签名，不能当作授权或时间来源的证明：调用方仍要通过原有的命令权限检查；
+ * 客户端带回的时间必须在写事务内重新检查是否有效、合不合平台规则、时段有没有被占；
+ * 不得凭 seen 放宽发布权限，也不得凭它修改已确认的稿。
+ */
+const seenMark = (row, shownAt, held) => {
+  const facts = [row.rev ?? 0, row.state, timeSourceOf(row), row.scheduled_at ?? null, row.requested_at ?? null, shownAt, ...(held ? ["held"] : [])];
+  return `${row.id}:${createHash("sha256").update(JSON.stringify(facts)).digest("hex").slice(0, 12)}${shownAt == null ? "" : `:${shownAt}`}`;
+};
+/** 有人定过、还没到的时间，现在被已确认的稿占着或撞平台规则。过期的会顺延，不算。 */
+const heldNow = (row, now) => CONFIRMABLE_STATES.includes(row.state) && !timeUnset(row) && row.scheduled_at > now
+  && Boolean(violationAt(row.scheduled_at, takenTimes(row.account_id, row.id, { confirmedOnly: true }), planRules(row.platform)));
+/** 这一行现在的标记。 */
+const currentMark = (row, now) => seenMark(row, shownAtOf(row, now), heldNow(row, now));
+const SEEN_MARK_RE = /^[^:]+:[0-9a-f]{12}(:\d+)?$/;
+const markedId = (mark) => mark.split(":")[0];
+
+/**
+ * 标记和现在是不是还一致。过期的稿每次读都从当前时刻重新顺延，逐毫秒比永远不同；
+ * 所以看「当时显示的那个时间」现在还能不能用：能用就按它发，已经过去或被占了才算变了。
+ * whole：整批确认，看的时候能排、现在排不进去的也算变了；单条的由时段校验直接说明原因。
+ */
+function matchesSeen(row, mark, now, whole = false) {
+  const shown = mark.split(":")[2];
+  const shownAt = shown == null ? null : Number(shown);
+  if (mark !== seenMark(row, shownAt, true) && (mark !== seenMark(row, shownAt, false) || (whole && heldNow(row, now)))) return false;
+  if (timeUnset(row) || row.scheduled_at == null) return shownAt == null;
+  if (row.scheduled_at > now) return shownAt === row.scheduled_at;
+  return shownAt > now && !violationAt(shownAt, takenTimes(row.account_id, row.id, { confirmedOnly: true }), planRules(row.platform));
+}
+
+/**
+ * 读数里关于时间来源的部分：作品页、今天页、成片面板用同一份。等确认的稿才带核对标记。
+ * now 要和同一行显示的时间用同一个，标记里的时间才是人看到的那个。
+ */
+export function timeView(row, now = Date.now()) {
+  return {
+    timeSource: timeSourceOf(row),
+    ...(timeUnset(row) ? { suggestedAt: suggestedAtOf(row, now) } : {}),
+    ...(CONFIRMABLE_STATES.includes(row.state) ? { seen: currentMark(row, now) } : {}),
+  };
 }
 
 const coded = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
+
+/** groupViolations() 的一条说成人话，改期和确认共用。 */
+export const violationText = (v, { at, rules }, now) => v.code === "E_TIME_PAST" ? `${whenLabel(at, now)} 已经过去了`
+  : v.code === "plan_daily_cap" ? `那天已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
+  : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
 
 /** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
 function approvalSlot(row, now, immediate, { nextAvailable = false } = {}) {
@@ -3075,7 +3144,8 @@ export function slotBlocks(ids, now = Date.now()) {
 const confirmRows = (where, ...params) =>
   open()
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually, a.platform, a.handle, a.display_name, a.removed_at, a.credential_ref, a.state AS account_state,
+      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.requested_at, p.time_source, p.account_id, p.work_id, p.cut_id, p.overrides_json, p.error_code, p.skipped_individually,
+              COALESCE(c.rev, 0) AS rev, c.title AS cut_title, a.platform, a.handle, a.display_name, a.removed_at, a.credential_ref, a.state AS account_state,
               CASE WHEN a.removed_at IS NOT NULL AND p.state = 'canceled' THEN (
                 SELECT CASE WHEN json_extract(e.payload_json, '$.reason') = '${ACCOUNT_REMOVED_REASON}'
                             THEN json_extract(e.payload_json, '$.from') END
@@ -3083,7 +3153,7 @@ const confirmRows = (where, ...params) =>
                   AND json_extract(e.payload_json, '$.to') = 'canceled'
                 ORDER BY e.rowid DESC LIMIT 1
               ) END AS removed_from
-         FROM publish p JOIN account a ON a.id = p.account_id
+         FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut c ON c.id = p.cut_id
         WHERE ${where}
         ORDER BY p.created_at, p.id`,
     )
@@ -3220,9 +3290,10 @@ const blockedReason = ({ platform, reason }) => {
 function admit(row, { now, immediate, schedule }) {
   const missing = missingPlatformSettings(row);
   if (missing) fail(missing);
-  const { at, shifted, originalAt } = schedule;
+  const { at, shifted, originalAt, chosen = false } = schedule;
   const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
-  const patch = immediate || shifted ? { scheduled_at: at } : {};
+  const patch = immediate || shifted || chosen ? { scheduled_at: at } : {};
+  if (chosen) Object.assign(patch, { time_source: "user", requested_at: null });
   const overridesJson = overridesForState(row.overrides_json, row.state);
   if (overridesJson !== row.overrides_json) patch.overrides_json = overridesJson;
   if (row.skipped_individually) patch.skipped_individually = 0;
@@ -3765,10 +3836,10 @@ function discardPendingEdit(row, request) {
   return { ...result, message: stale && overrides.pendingEdit ? `${message}。${newerDeliveryMessage}` : message };
 }
 
-function admitOne(publishId, now, when, preflightDraft, { acceptQueued = false } = {}) {
+function admitOne(publishId, now, when, preflightDraft, { acceptQueued = false, seen = null, at = null, missingClock = false } = {}) {
   const immediate = when === "now";
   try {
-    return admitOneIn(publishId, now, { immediate, nextAvailable: when === "next_available", acceptQueued }, preflightDraft);
+    return admitOneIn(publishId, now, { immediate, nextAvailable: when === "next_available", acceptQueued, seen, at, missingClock }, preflightDraft);
   } catch (err) {
     // 被时段挡住：事务已回滚，另记一笔让原因留在行上（ACC-confirm-fb-08）。
     if (err.slotBlock) recordSlotBlock(err.slotBlock, { reason: err.reason, suggestedAt: err.suggestedAt, immediate });
@@ -3776,28 +3847,44 @@ function admitOne(publishId, now, when, preflightDraft, { acceptQueued = false }
   }
 }
 
-function admitOneIn(publishId, now, { immediate, nextAvailable, acceptQueued }, preflightDraft) {
+/** 单独确认一条之前：TikTok 换过应用凭证的要重新授权并选好设置，有阻断的不能确认。 */
+function assertConfirmReady(row, preflightDraft) {
+  if (row.error_code === TIKTOK_APP_RECONFIRM) {
+    if (!row.credential_ref || !["ok", "expiring"].includes(row.account_state)) {
+      throw coded("tiktok_reauthorization_required", "TikTok 应用凭证已更换，请先到系统页重新授权，再确认这条稿。");
+    }
+    const missing = missingPlatformSettings(row);
+    if (missing) throw coded("tiktok_settings_required", missing);
+  }
+  const blockers = confirmationBlockers(publishBlockers([row.id], preflightDraft)[row.id]);
+  if (blockers.length) {
+    throw coded("publish_blocked", `${label(row)} 还不能确认：${blockedText(blockers)}`, { ...blockedItem(row, blockers) });
+  }
+}
+
+/** givenNow 只给测试固定时间用；平时等拿到写锁后再取，等锁时看过的时间可能已经过去。 */
+function admitOneIn(publishId, givenNow, { immediate, nextAvailable, acceptQueued, seen, at, missingClock }, preflightDraft) {
   return inTransaction(() => {
+    const now = givenNow ?? Date.now();
     const row = requireConfirmable(publishId, { acceptQueued });
     if (row.state === "queued") {
+      if (seen && !alreadyDone([row], seen, at)) assertSeen([], seen, now, { all: [row] }); // 在别处按另一个时间确认过
       return {
         publishId, platform: row.platform, handle: row.handle, state: row.state,
         scheduledAt: row.scheduled_at, runAfter: null, runId: null, already: true,
         ...(row.account_state === "expired" ? { waitingForLogin: true } : {}),
       };
     }
-    if (row.error_code === TIKTOK_APP_RECONFIRM) {
-      if (!row.credential_ref || !["ok", "expiring"].includes(row.account_state)) {
-        throw coded("tiktok_reauthorization_required", "TikTok 应用凭证已更换，请先到系统页重新授权，再确认这条稿。");
-      }
+    assertConfirmReady(row, preflightDraft);
+    let shown = new Map();
+    if (!immediate) {
+      if (!nextAvailable) shown = assertSeen([row], seen, now);
       const missing = missingPlatformSettings(row);
-      if (missing) throw coded("tiktok_settings_required", missing);
+      if (missing) fail(missing); // 先把必填设置补上，再谈时间
+      // 没人定过时间的，「按这个时间发」也先给出具体时间，由人看着再确认；定过的照旧重算后直接排上（ACC-flowfix-03）。
+      if (timeUnset(row)) return admitAtChosenTime([row], { seen, at, missingClock, now, shown, from: nextAvailable ? now + 60e3 : null })[0];
     }
-    const blockers = confirmationBlockers(publishBlockers([row.id], preflightDraft)[row.id]);
-    if (blockers.length) {
-      throw coded("publish_blocked", `${label(row)} 还不能确认：${blockedText(blockers)}`, { ...blockedItem(row, blockers) });
-    }
-    const { schedule, block } = approvalSlot(row, now, immediate, { nextAvailable });
+    const { schedule, block } = immediate || nextAvailable ? approvalSlot(row, now, immediate, { nextAvailable }) : seenSlot(row, shown, now);
     if (block) {
       const action = immediate ? "这条现在发不了" : "这条不能按时间发";
       throw coded(block.code, `${label(row)} ${action}：${block.reason}`, {
@@ -3806,30 +3893,187 @@ function admitOneIn(publishId, now, { immediate, nextAvailable, acceptQueued }, 
       });
     }
     return admit(row, { now, immediate, schedule });
-  });
+  }, { immediate: true });
+}
+
+// ---- 没人定过时间的稿：先选时间再确认（ACC-user-time-02）。网页小窗、飞书按钮、命令行都走这里。
+
+const namesOf = (rows) => [...new Set(rows.map((r) => platformName(r.platform)))].join("、");
+
+/** 没人定过时间的几条共用一个时间 at 时的排期材料：先排除它们自己原来占的时段，再看其他稿和本批内部。
+ * fixed 是同一批里已经定过时间的，按这次要排的时间 at 算，它们还没写库。 */
+function sharedEntries(unset, at, fixed) {
+  const moving = new Set([...unset, ...fixed].map((r) => r.id));
+  return unset.map((row) => ({
+    accountId: row.account_id, rules: planRules(row.platform), at, moved: true,
+    taken: [
+      ...takenSlots(row.account_id, "").filter((slot) => !moving.has(slot.publishId)).map((slot) => slot.t),
+      ...fixed.filter((f) => f.account_id === row.account_id && f.at != null).map((f) => f.at),
+    ],
+  }));
 }
 
 /**
- * publish.approve。
- *  · 给 cutId：确认这支成片下的待确认平台稿（含整支先不发的稿）。TikTok 官方接口由人单独决定。
- *  · 给 publishId：只确认这一条。next_available 在确认事务里从当前时间重算时段。
+ * 给人看着确认的那份：共用的时间、每条稿的核对标记、哪几条用这个时间、哪几条保持各自的时间。
+ * at 不给就从建议时间找起，整组都能用的才给；没有（或这批都定过时间）就是 null。split：同一账号有两支，排不进同一个时间。
  */
-export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", now = Date.now() } = {}, preflightDraft) {
-  if (Boolean(cutId) === Boolean(publishId)) fail("确认要指定一支成片或一条平台稿，二选一");
-  if (!["scheduled", "now", "next_available"].includes(when)) {
-    fail(`发布方式只能是 scheduled（预约发）或 now（现在发），单条也可以选 next_available（按最近时间发），收到：${when}`);
+function timeChoice(rows, now, from = null, planned = null) {
+  if (!rows.length) return null;
+  const unset = rows.filter(timeUnset);
+  const target = !unset.length ? null : Math.max(from ?? Math.max(...unset.map((r) => suggestedAtOf(r, now) ?? 0)), now + 60e3);
+  const entries = target == null ? [] : sharedEntries(unset, target, planned ?? rows.filter((r) => !timeUnset(r)).map((r) => ({ ...r, at: shownAtOf(r, now) })));
+  const clashes = groupViolations(entries.map((e) => ({ ...e, taken: [] })), now);
+  const split = clashes.map((v) => unset[v.index]);
+  const at = split.length || target == null ? null : groupViolations(entries, now).length ? suggestGroup(entries, now + 60e3)?.[0] ?? null : target;
+  const item = (r) => ({ publishId: r.id, platform: r.platform, cutId: r.cut_id });
+  return {
+    at,
+    seen: rows.map((r) => currentMark(r, now)),
+    unset: unset.map(item),
+    fixed: rows.filter((r) => !timeUnset(r)).map((r) => ({ ...item(r), at: shownAtOf(r, now) })),
+    ...(split.length ? { split: split.map(item) } : {}),
+  };
+}
+
+const splitText = (rows) => `${namesOf(rows)}有几支成片用同一个账号，排不进同一个时间，请分开选时间。这次一条都没确认`;
+
+/** 飞书卡片画按钮时用：这支成片（或这一条）现在能确认的稿和给人看的时间。blocked 是读数里已经被挡住的，不算看过能确认的。 */
+export function confirmChoice({ cutId = null, publishId = null, now = Date.now(), blocked = new Set() }) {
+  // 点名一条时，要单独确认的平台（TikTok 官方接口）也给。
+  const batch = publishId ? confirmRows("p.id = ?", publishId).filter((r) => r.removed_at == null && isCutConfirmable(r))
+    : confirmBatch(confirmRows("p.cut_id = ?", cutId)).batch.filter((r) => !blocked.has(r.id));
+  const choice = timeChoice(batch, now);
+  return { seen: choice?.seen ?? [], choice };
+}
+
+/** 带着建议时间拒绝：一条都不确认，把现在能用的时间给人再看一次。 */
+function choiceError(code, message, choice, extra = {}) {
+  const command = choice && (choice.at != null || !choice.unset.length) && {
+    hint: `按这个时间确认：hifabu publish approve ${[extra.target, choice.at != null && `--at ${choice.at}`, `--seen ${choice.seen.join(",")}`].filter(Boolean).join(" ")}`,
+  };
+  const { target: _, ...rest } = extra;
+  return coded(code, message, { ...(choice ? { choice } : {}), ...(choice?.at != null ? { suggestedAt: choice.at } : {}), ...command, ...rest });
+}
+
+const targetOf = (rows) => {
+  const cuts = new Set(rows.map((r) => r.cut_id));
+  return rows.length === 1 ? `--publish ${rows[0].id}` : cuts.size === 1 ? `--cut ${rows[0].cut_id}` : "";
+};
+
+/** 同一份确认重复提交：看过的每一条都已经排上，而且就在看到（或那次选）的时间。 */
+const alreadyDone = (all, seen, at) => seen.every((mark) => {
+  const [id, , shownAt] = mark.split(":");
+  const row = all.find((r) => r.id === id);
+  return row?.state === "queued" && row.removed_at == null && row.scheduled_at === (shownAt == null ? at : Number(shownAt));
+});
+
+/**
+ * 按原始标记逐条核对：每一条都还在这批里、和看到的一致，这批里也没有多出没看过的；否则整批不确认，带上最新读数。
+ * 不存在、已确认、先不发、取消、后来被挡住或账号移除的，都不在 rows 里。没带标记的旧入口不核对。
+ * 返回 平台稿编号 → 当时显示的发布时间。
+ */
+function assertSeen(rows, seen, now, { all = rows, reasons = [], whole = false } = {}) {
+  if (!seen) return new Map();
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const named = new Set(seen.map(markedId));
+  const bad = new Set([
+    ...seen.filter((mark) => !byId.has(markedId(mark)) || !matchesSeen(byId.get(markedId(mark)), mark, now, whole)).map(markedId),
+    ...rows.filter((r) => !named.has(r.id)).map((r) => r.id),
+  ]);
+  if (!bad.size) return new Map(seen.map((mark) => mark.split(":")).filter(([, , at]) => at != null).map(([id, , at]) => [id, Number(at)]));
+  const known = new Map(all.map((r) => [r.id, r]));
+  const why = new Map(reasons);
+  const current = [...new Set([...named, ...byId.keys()])].map((id) => {
+    const r = known.get(id);
+    return r ? { publishId: id, platform: r.platform, state: r.state, scheduledAt: shownAtOf(r, now), ...(why.has(id) ? { reason: why.get(id) } : {}) } : { publishId: id, state: null };
+  });
+  const changed = [...bad].map((id) => known.get(id)).filter(Boolean);
+  const lost = bad.size - changed.length;
+  const choice = timeChoice(rows, now);
+  const times = [
+    choice?.at != null && `按建议时间发 · ${whenLabel(choice.at, now)}`,
+    ...(choice?.fixed ?? []).filter((f) => bad.has(f.publishId) && !why.has(f.publishId) && f.at > now).map((f) => `${platformName(f.platform)} · ${whenLabel(f.at, now)}`),
+  ].filter(Boolean);
+  const what = [changed.length && `${namesOf(changed)}在你看过之后变了`, lost && `有 ${lost} 条稿已经不在了`].filter(Boolean).join("，");
+  const detail = [...bad].map((id) => why.get(id)).filter(Boolean).join("；");
+  throw choiceError("confirm_stale",
+    `${what}，这次一条都没确认${detail ? `（${detail}）` : ""}。${times.length ? `现在是：${times.join("；")}，请再确认一次` : "请看过现在的样子再确认"}`,
+    choice, { target: targetOf(rows), current });
+}
+
+/** 定过时间的稿这次按哪个时间发。带了标记的过期稿按人看到的那个顺延时间发（能不能用已经核对过），不再重算；没带的照旧现算。 */
+function seenSlot(row, shown, now) {
+  const at = shown.get(row.id);
+  if (at == null || row.scheduled_at > now) return approvalSlot(row, now, false);
+  return { schedule: { at, shifted: true, originalAt: row.scheduled_at } };
+}
+
+/**
+ * 整批里定过时间的稿各自排在哪，只算不写。单独看都能用、放在一起才撞的（几支成片用同一个账号），只能分开选。
+ */
+function planFixed(rows, shown, now) {
+  const planned = rows.map((row) => ({ row, ...seenSlot(row, shown, now) }));
+  const placed = planned.filter((p) => !p.block && p.schedule.at != null);
+  const clash = placed.filter(({ row, schedule }, i) => {
+    const beside = placed.slice(0, i).filter((p) => p.row.account_id === row.account_id).map((p) => p.schedule.at);
+    return beside.length && violationAt(schedule.at, [...takenTimes(row.account_id, row.id, { confirmedOnly: true }), ...beside], planRules(row.platform));
+  });
+  if (clash.length) throw choiceError("confirm_split", splitText(clash.map((p) => p.row)), null);
+  return planned;
+}
+
+/** 这批里没人定过时间的用同一个时间 at，定过的保持各自的时间；任何一条排不进就整批不确认。要在写事务里调用。 */
+function admitAtChosenTime(rows, { seen, at, missingClock = false, now, shown, from = null }) {
+  const unset = rows.filter(timeUnset);
+  const target = targetOf(rows);
+  if (at == null || !seen) {
+    const choice = timeChoice(rows, now, at ?? from);
+    if (choice.split) throw choiceError("confirm_split", splitText(unset.filter((r) => choice.split.some((x) => x.publishId === r.id))), choice, { target });
+    if (choice.at == null) throw choiceError("time_not_chosen", `${namesOf(unset)}还没定时间，近期也没有能一起用的时间，请先给它们分别选时间。这次一条都没确认`, choice, { target });
+    const kept = choice.fixed.map((f) => `${platformName(f.platform)}保持 ${whenLabel(f.at, now)}`).join("、");
+    throw choiceError("time_not_chosen",
+      `${namesOf(unset)}还没定时间，这次一条都没确认。${at == null ? "按建议时间发" : "按这个时间发"} · ${whenLabel(choice.at, now)}${kept ? `；${kept}` : ""}`, choice, { target });
   }
-  if (when === "next_available" && !publishId) fail("按最近时间发要指定一条平台稿");
-  const immediate = when === "now";
-  if (publishId) {
-    const approved = admitOne(publishId, now, when, preflightDraft, { acceptQueued: true });
-    return {
-      approved: [approved], perItem: [], ...(immediate ? { when } : {}),
-      ...(approved.already ? { already: true, message: "这条已经确认过了" } : {}),
-    };
+  // 先全部核对完再写：定过时间的按各自的时间算好，选的时间和它们一起核对。
+  const planned = planFixed(rows.filter((r) => !timeUnset(r)), shown, now);
+  for (const { row, block } of planned) {
+    if (block) {
+      throw coded(block.code, `${label(row)} 不能按原来的时间发：${block.reason}。这次一条都没确认`, {
+        conflicts: [{ publishId: row.id, platform: row.platform, code: block.code, reason: block.reason }],
+      });
+    }
   }
-  const cut = requireCut(cutId);
-  const all = confirmRows("p.cut_id = ?", cutId);
+  const fixed = planned.map(({ row, schedule }) => ({ ...row, at: schedule.at }));
+  const entries = sharedEntries(unset, at, fixed);
+  const violations = missingClock ? unset.map((_, index) => ({ index, code: "E_TIME_NONEXISTENT" })) : groupViolations(entries, now);
+  if (violations.length) {
+    const inside = groupViolations(entries.map((e) => ({ ...e, taken: [] })), Math.min(now, at - 1));
+    if (inside.length) throw choiceError("confirm_split", splitText(inside.map((v) => unset[v.index])), timeChoice(rows, now, at, fixed), { target });
+    const conflicts = violations.map((v) => ({
+      publishId: unset[v.index].id, platform: unset[v.index].platform, code: v.code, at,
+      reason: v.code === "E_TIME_NONEXISTENT" ? "那个钟点因夏令时不存在" : violationText(v, entries[v.index], now),
+    }));
+    const choice = timeChoice(rows, now, at, fixed);
+    const next = choice.at;
+    throw choiceError((conflicts.find((c) => c.code === "plan_daily_cap") ?? conflicts[0]).code,
+      `${conflicts.map((c) => `${platformName(c.platform)}：${c.reason}`).join("；")}。这次一条都没确认${next == null ? "。前后 14 天没有整组都能用的时间" : `。建议改到：${whenLabel(next, now)}，请再确认一次`}`,
+      choice, { target, conflicts, ...(next == null ? {} : { suggestion: unset.map((r) => ({ publishId: r.id, to: next })) }) });
+  }
+  const conn = open();
+  const admitted = new Map(planned.map(({ row, schedule }) => [row.id, admit(row, { now, immediate: false, schedule })]));
+  for (const row of unset) {
+    admitted.set(row.id, admit(row, { now, immediate: false, schedule: { at, shifted: false, chosen: true } }));
+    emit({
+      type: "publish.edited", severity: "info", publishId: row.id,
+      payload: { state: row.state, via: "publish.approve", changes: { at: { from: row.scheduled_at ?? null, to: at } }, timeSource: { from: "system", to: "user" } },
+    });
+  }
+  for (const cutId of new Set(unset.map((r) => r.cut_id).filter(Boolean))) conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(cutId);
+  return rows.map((r) => admitted.get(r.id));
+}
+
+/** 一批稿里哪些能一起确认，哪些带不上、为什么。 */
+function confirmBatch(all, preflightDraft) {
   const rows = all.filter((r) => r.removed_at == null && isCutConfirmable(r));
   // 账号已移除的不带上，回执里单独列出（不静默跳过）。
   const removed = all
@@ -3848,35 +4092,95 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   const perItem = rows
     .filter((r) => !isBlocked(r) && PER_ITEM_PLATFORMS.includes(r.platform))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, state: r.state, scheduledAt: r.scheduled_at }));
+  return { rows, removed, incomplete, blocked, batch, perItem };
+}
+
+/**
+ * publish.approve。
+ *  · 给 cutId：确认这支成片下的待确认平台稿（含整支先不发的稿）。TikTok 官方接口由人单独决定。
+ *  · 给 publishId：只确认这一条。next_available 在确认事务里从当前时间重算时段。
+ *  · 只给 seen：确认看过的这几条，可以跨同一作品的几支成片，要么全确认，要么一条都不确认。
+ * seen 是读数里每条稿的核对标记；at 是人看着确认的时间，给还没人定过时间的稿共用（ACC-user-time-02）。
+ */
+export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", seen = null, at = null, missingClock = false, now = null } = {}, preflightDraft) {
+  if (!(seen && !cutId && !publishId) && Boolean(cutId) === Boolean(publishId)) fail("确认要指定一支成片或一条平台稿，二选一");
+  if (!["scheduled", "now", "next_available"].includes(when)) {
+    fail(`发布方式只能是 scheduled（预约发）或 now（现在发），单条也可以选 next_available（按最近时间发），收到：${when}`);
+  }
+  if (when === "next_available" && !publishId) fail("按最近时间发要指定一条平台稿");
+  if (when !== "scheduled" && (at != null || seen)) fail("只有按时间发才能带发布时间和核对标记");
+  if (at != null && !Number.isSafeInteger(at)) fail("发布时间必须是毫秒时间戳");
+  if (seen && (!seen.length || seen.some((mark) => typeof mark !== "string" || !SEEN_MARK_RE.test(mark)))) fail("核对标记要用读数里给的原样");
+  const immediate = when === "now";
+  if (publishId) {
+    const approved = admitOne(publishId, now, when, preflightDraft, { acceptQueued: true, seen, at, missingClock });
+    return {
+      approved: [approved], perItem: [], ...(immediate ? { when } : {}),
+      ...(approved.already ? { already: true, message: "这条已经确认过了" } : {}),
+    };
+  }
+  // 过不了时段的先记在这里，等事务结束后再留痕：整批没确认的，原因也要留在那一行上。
+  const pendingMarks = [];
+  try {
+    // 拿到写锁后再取当前时间：等锁时看过的时间可能已经过去。显式传 now 的只有测试。
+    return inTransaction(() => approveBatchIn({ cutId, when, seen, at, missingClock, now: now ?? Date.now(), pendingMarks }, preflightDraft), { immediate: true });
+  } finally {
+    for (const [row, block] of pendingMarks) recordSlotBlock(row, { ...block, immediate });
+  }
+}
+
+function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks }, preflightDraft) {
+  const immediate = when === "now";
+  const cut = cutId ? requireCut(cutId) : null;
+  const all = cut ? confirmRows("p.cut_id = ?", cutId)
+    : confirmRows("p.id IN (SELECT value FROM json_each(?))", JSON.stringify(seen.map(markedId)));
+  if (new Set(all.map((r) => r.work_id)).size > 1) fail("一次只能确认同一个作品的平台稿");
+  const what = cut ? `成片「${cut.title}」` : "这几条";
+  const { removed, incomplete, blocked, batch: ready, perItem } = confirmBatch(all, preflightDraft);
+  const named = new Set((seen ?? []).map(markedId));
+  // 带了标记就只确认看过的；整支先不发的稿没在看的那份里，不顺带确认。
+  const batch = seen ? ready.filter((r) => named.has(r.id) || r.state === "pending_confirm") : ready;
+  let shown = new Map();
+  if (seen) {
+    if (perItem.some((p) => named.has(p.publishId))) fail("TikTok 官方接口的平台稿要在该条填写设置并单独确认");
+    // 看的时候能排、现在被占的，整批都不确认（ACC-user-time-02）。
+    const taken = batch.filter((r) => heldNow(r, now)).map((row) => [row, approvalSlot(row, now, false).block]);
+    pendingMarks.push(...taken);
+    if (batch.length || !alreadyDone(all, seen, at)) shown = assertSeen(batch, seen, now, { all, whole: true, reasons: [...taken.map(([row, block]) => [row.id, block.reason]), ...blocked.map((b) => [b.publishId, blockedReason(b)]), ...[...removed, ...incomplete].map((x) => [x.publishId, x.reason])] });
+  }
   if (!batch.length) {
     if (blocked.length) {
-      throw coded("publish_blocked", `成片「${cut.title}」还不能确认：${blocked.map((b) => `${blockedReason(b)}（${b.nextStep}）`).join("；")}。这次没有确认任何一条`, { blocked, cutId });
+      throw coded("publish_blocked", `${what}还不能确认：${blocked.map((b) => `${blockedReason(b)}（${b.nextStep}）`).join("；")}。这次没有确认任何一条`, { blocked, ...(cut ? { cutId } : {}) });
     }
-    if (incomplete.length) fail(`成片「${cut.title}」还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
-    if (perItem.length) fail(`成片「${cut.title}」只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
+    if (incomplete.length) fail(`${what}还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
+    if (perItem.length) fail(`${what}只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
     if (all.some((r) => r.state === "queued" && r.removed_at == null && !PER_ITEM_PLATFORMS.includes(r.platform))) {
-      return { cutId, title: cut.title, when, approved: [], perItem, already: true, message: "这支已经确认过了" };
+      return { ...(cut ? { cutId, title: cut.title } : {}), when, approved: [], perItem, already: true, message: cut ? "这支已经确认过了" : "这几条已经确认过了" };
     }
-    fail(`成片「${cut.title}」没有等确认的平台稿`);
+    fail(`${what}没有等确认的平台稿`);
   }
-  // 每一条确认前都校验时段；过不了的留在待确认，回执里写原因和最近能发的时间。
   const held = [];
-  const pendingMarks = [];
-  const approved = inTransaction(() => {
-    const items = [];
-    for (const row of batch) {
-      const { schedule, block } = approvalSlot(row, now, immediate);
-      if (block) {
-        held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
-        pendingMarks.push([row, block]);
-      } else items.push(admit(row, { now, immediate, schedule }));
+  const approved = [];
+  if (!immediate && batch.some(timeUnset)) {
+    approved.push(...admitAtChosenTime(batch, { seen, at, missingClock, now, shown }));
+  } else {
+    // 每一条都先校验时段，全部算完再写；过不了的留在待确认，回执里写原因和最近能发的时间。
+    const planned = immediate ? batch.map((row) => ({ row, ...approvalSlot(row, now, true) })) : planFixed(batch, shown, now);
+    for (const { row, block } of planned.filter((p) => p.block)) {
+      held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
+      if (!seen) pendingMarks.push([row, block]);
     }
-    return items;
-  });
-  for (const [row, block] of pendingMarks) recordSlotBlock(row, { ...block, immediate });
+    for (const { row, schedule } of planned.filter((p) => !p.block)) approved.push(admit(row, { now, immediate, schedule }));
+  }
+  // 只交了标记的，同几支成片里没放进去的稿（看的时候就被挡住）也在回执里说明。
+  if (!cut) {
+    const beside = confirmBatch(confirmRows("p.cut_id IN (SELECT value FROM json_each(?))", JSON.stringify([...new Set(all.map((r) => r.cut_id).filter(Boolean))])).filter((r) => !named.has(r.id)), preflightDraft);
+    blocked.push(...beside.blocked);
+    removed.push(...beside.removed);
+    incomplete.push(...beside.incomplete);
+  }
   return {
-    cutId,
-    title: cut.title,
+    ...(cut ? { cutId, title: cut.title } : {}),
     when,
     approved,
     perItem,
@@ -3888,7 +4192,7 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
 }
 
 /** publish.now：这一条现在就发（建议时间改成现在）。 */
-export function publishNow({ publishId, now = Date.now() }, preflightDraft) {
+export function publishNow({ publishId, now = null }, preflightDraft) {
   return admitOne(publishId, now, "now", preflightDraft);
 }
 
@@ -4121,6 +4425,8 @@ function editPublishIn({
     if (at <= now) fail(`不能改到过去的时间：${whenLabel(at, now)}`);
     changes.at = { from: row.scheduled_at ?? null, to: at };
   }
+  // 填的正好是系统排的那个时间，也算人选过。
+  const timeChosen = Boolean(changes.at) && (at !== row.scheduled_at || timeUnset(row));
   const conn = open();
   if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
   // 和现在实际生效的值比：填了同样的内容不算改。
@@ -4132,13 +4438,13 @@ function editPublishIn({
   const scheduledAt = changes.at ? at : row.scheduled_at;
   conn.prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), mode = ?, updated_at = ? WHERE id = ?")
     .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, visibility, mode, Date.now(), row.id);
-  if (changes.at && scheduledAt !== row.scheduled_at) clearRequestedPublishTime(conn, row.id);
+  if (timeChosen) markPublishTimeChosen(conn, row.id);
   if (row.state === "queued") {
     if (changes.at) rescheduleQueuedPublish(conn, row.id, scheduledAt);
     if (changes.visibility) holdYoutubeUpload(conn, row.id, scheduledAt, visibility);
   }
   if (row.cut_id) conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(row.cut_id);
-  emit({ type: "publish.edited", severity: "info", publishId: row.id, payload: { state: row.state, changes } });
+  emit({ type: "publish.edited", severity: "info", publishId: row.id, payload: { state: row.state, changes, ...(timeChosen ? { timeSource: { from: timeSourceOf(row), to: "user" } } : {}) } });
   return {
     publishId: row.id,
     platform: row.platform,
@@ -4224,7 +4530,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   const versions = conn.prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY rowid").all(cut.id);
   const rows = conn
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
+      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.requested_at, p.time_source, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
          FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut_version v ON v.id = p.version_id
         WHERE p.cut_id = ? ORDER BY p.created_at, p.id`,
     )
@@ -4295,7 +4601,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
       changes.visibility = editYoutubeVisibility(row, overrides, spec.visibility, previous);
     }
     let scheduledAt = row.scheduled_at;
-    if ("at" in spec && spec.at !== null && spec.at !== row.scheduled_at) {
+    if ("at" in spec && spec.at !== null && (spec.at !== row.scheduled_at || timeUnset(row))) {
       assertEditTime(row, spec.at, now);
       changes.at = { from: row.scheduled_at ?? null, to: spec.at };
       scheduledAt = spec.at;
@@ -4346,13 +4652,13 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
       conn
         .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), updated_at = ? WHERE id = ?")
         .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, changes.visibility?.to ?? null, Date.now(), id);
-      if (changes.at) clearRequestedPublishTime(conn, id);
+      if (changes.at) markPublishTimeChosen(conn, id);
       // 改时间时，队列里的开始时间跟着变。
       if (changes.at && row.state === "queued") {
         rescheduleQueuedPublish(conn, id, scheduledAt);
       }
       if (changes.visibility && row.state === "queued") holdYoutubeUpload(conn, id, scheduledAt, visibility);
-      emit({ type: "publish.edited", severity: "info", publishId: id, payload: { state: row.state, via: "cut.edit", changes } });
+      emit({ type: "publish.edited", severity: "info", publishId: id, payload: { state: row.state, via: "cut.edit", changes, ...(changes.at ? { timeSource: { from: timeSourceOf(row), to: "user" } } : {}) } });
     }
     const shown = effectiveCopy({
       overrides: JSON.stringify(overrides),
@@ -4371,6 +4677,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
       tags: shown.tags,
       ownFields: ownCopyFields(JSON.stringify(overrides)),
       scheduledAt,
+      timeSource: changes.at ? "user" : timeSourceOf(row),
       ...(row.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...row, visibility, overrides_json: overrides, work_meta_json: work.meta_json }) } : {}),
       changes,
     });

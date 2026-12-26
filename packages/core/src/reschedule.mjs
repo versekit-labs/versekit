@@ -2,9 +2,10 @@
 // （ACC-reschedule-01 至 05）。能不能改只在 blockReason() 判一次，日历读数和命令共用。
 
 import { emit, newId, open, sha256 } from "./index.mjs";
-import { clearRequestedPublishTime, inTransaction, publishStateMessage, whenLabel } from "./store.mjs";
+import { inTransaction, markPublishTimeChosen, publishStateMessage, violationText, whenLabel } from "./store.mjs";
 import { atWall, groupViolations, planRules, suggestGroup, takenSlots, wallOf } from "./schedule-rules.mjs";
 import { pausedAccountIds } from "./egress.mjs";
+import { timeSourceOf, timeUnset } from "./time-source.mjs";
 
 /** 另一个进程正在写时等它提交，让后来者看到结果后按原规则判断，而不是直接报库被锁。 */
 const BUSY_WAIT_MS = 5000;
@@ -73,7 +74,7 @@ export function describeReschedule(rows, now = Date.now()) {
   return rows.map((item) => {
     const row = facts.rows.get(item.id);
     const block = blockReason(facts, row, now);
-    return { ...item, rev: revOf(facts, row), reschedulable: !block, rescheduleReason: block?.reason ?? null };
+    return { ...item, rev: revOf(facts, row), reschedulable: !block, rescheduleReason: block?.reason ?? null, timeSource: timeSourceOf(row) };
   });
 }
 
@@ -103,9 +104,10 @@ function normalise({ requestId, items, days = null, hours = null, timeZone = nul
   if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 200) throw invalid("请求编号不能为空，最长 200 个字符");
   if (!Array.isArray(items) || !items.length || items.length > 500) throw invalid("要给 1 到 500 条平台稿");
   const list = items.map((item) => {
-    const { publishId, at, state, rev, to = null } = item ?? {};
+    const { publishId, at, state, rev, to = null, undoOf = null } = item ?? {};
     if (typeof publishId !== "string" || !publishId) throw invalid("每一条都要有平台稿编号 publishId");
-    return { publishId, at: at ?? null, state: state ?? null, rev: rev ?? null, to };
+    if (undoOf != null && typeof undoOf !== "string") throw invalid("撤销要带原来那次改期的请求编号");
+    return { publishId, at: at ?? null, state: state ?? null, rev: rev ?? null, to, ...(undoOf == null ? {} : { undoOf }) };
   });
   list.sort((a, b) => (a.publishId < b.publishId ? -1 : a.publishId > b.publishId ? 1 : 0));
   return { requestId, content: { items: list, days, hours, timeZone } };
@@ -152,10 +154,61 @@ function targetOf(item, shifting, { days, hours }) {
   return localClock(from) === text ? { at: from, exists: true } : resolve(wall);
 }
 
+/**
+ * 撤销：每一条都要对得上服务端那次改期的记录，恢复成什么由记录决定，请求里给的只用来核对（ACC-user-time-03）。
+ * 返回 平台稿编号 → { timeSource, requestedAt }；不是撤销返回空表。
+ */
+function recordedOriginals(conn, items) {
+  const out = new Map();
+  for (const item of items) {
+    if (item.undoOf == null) continue;
+    const event = conn.prepare("SELECT payload_json FROM event WHERE dedupe_key = ?").get(`publish.reschedule:${item.undoOf}`);
+    const { result, originals } = event ? JSON.parse(event.payload_json) : {};
+    const undo = result?.undo?.find((u) => u.publishId === item.publishId);
+    const original = originals?.find((o) => o.publishId === item.publishId);
+    if (!undo || !original || ["at", "state", "rev", "to"].some((key) => undo[key] !== item[key])) {
+      throw invalid("这条撤销和原来的改期记录对不上");
+    }
+    out.set(item.publishId, original);
+  }
+  if (out.size && out.size !== items.length) throw invalid("撤销和改期不能放在同一次请求里");
+  return out;
+}
+
+/**
+ * 升级前打开的页面发来的撤销没有 undoOf，不知道原来的来源，照普通改期存就成了「人选的」，不能当撤销成功。
+ * 认得出来的（整组逐条和同一次改期记下的 undo 完全一致）就拒绝，请人刷新后再改。
+ * 边界：只认精确时刻的目标，拖动和小窗交的是钟面，不会误认；对不上任何记录的按普通改期处理，
+ * 结果是人选的时间。命令行手写的条目恰好和某次 undo 一致，也会被当成旧撤销拒绝。
+ */
+function assertNotOldUndo(conn, items, workId) {
+  if (items.some((i) => i.undoOf != null || typeof i.to !== "number")) return;
+  if (items.every((i) => i.to === i.at)) return; // 旧版同时间保存不产生撤销，这只能是再存一次
+  const same = (undo) => undo.length === items.length && items.every((i) => undo.some((u) => ["publishId", "at", "state", "rev", "to"].every((key) => u[key] === i[key])));
+  for (const { payload_json: json } of conn.prepare("SELECT payload_json FROM event WHERE type = 'schedule.moved' AND json_extract(payload_json, '$.workId') = ?").iterate(workId)) {
+    const { result } = JSON.parse(json);
+    if (result?.undo && same(result.undo)) throw coded("E_UNDO_OUTDATED", "这个撤销是旧页面发来的，没有执行。请刷新页面后再改时间");
+  }
+}
+
 const suggestionExtra = (entries, ats) =>
   ats ? { suggestedAt: Math.min(...ats), suggestion: entries.map((e, i) => ({ publishId: e.row.id, to: ats[i] })) } : {};
 
 const suggestionText = (ats, now) => (ats ? `。建议改到：${[...new Set(ats)].map((at) => whenLabel(at, now)).join("、")}` : "。前后 14 天没有整组都能用的时间");
+
+/** 确认时选的时间：时刻，或网页小窗给的发布机钟面（总要带时区）。和改期用同一套核对。 */
+export function resolveChosenTime({ at = null, time = null, timeZone = null }) {
+  if (at == null && time == null) return {};
+  if (at != null && time != null) throw invalid("发布时间只能给一种写法");
+  if (time != null && !timeZone) throw invalid("缺少时区，请刷新页面再试");
+  if (time != null && !WALL_RE.test(time)) throw invalid(`看不懂这个时间：${time}`);
+  if (at != null && !Number.isFinite(new Date(at).getTime())) throw invalid("发布时间必须是毫秒时间戳");
+  const target = targetOf({ at: at ?? 0, to: at ?? time }, false, {});
+  if (timeZone && target.exists && zoneClock(timeZone)(target.at) !== localClock(target.at)) {
+    throw coded("E_TIMEZONE_MISMATCH", "这台设备和发布机显示的时间不同，请核对时区后再确认");
+  }
+  return { at: target.at, missingClock: !target.exists };
+}
 
 function apply({ requestId, content }, { origin, now }) {
   const conn = open();
@@ -172,6 +225,8 @@ function apply({ requestId, content }, { origin, now }) {
   }
 
   const shifting = checkShape(content);
+  const originals = recordedOriginals(conn, items);
+  if (originals.size && shifting) throw invalid("撤销不能同时平移");
   const seenClock = timeZone == null ? null : zoneClock(timeZone);
 
   const facts = loadFacts(items.map((i) => i.publishId));
@@ -182,6 +237,7 @@ function apply({ requestId, content }, { origin, now }) {
   });
   const platformOf = (row) => platformLabel(facts.accounts.get(row.account_id)?.platform);
   if (new Set(rows.map((r) => r.work_id)).size > 1) throw invalid("一次只能改同一个作品的平台稿");
+  assertNotOldUndo(conn, items, rows[0].work_id);
   if (new Set(rows.map((r) => facts.accounts.get(r.account_id)?.group_id ?? null)).size > 1) throw invalid("一次只能改同一个账号组的平台稿");
 
   const conflictError = (code, conflicts, message, extra = {}) => coded(code, message, { conflicts, ...extra });
@@ -214,13 +270,17 @@ function apply({ requestId, content }, { origin, now }) {
   // 先排除这次移动的稿原来占用的时段。
   const moving = new Set(items.map((i) => i.publishId));
   const takenOf = (accountId) => takenSlots(accountId, "").filter((slot) => !moving.has(slot.publishId)).map((slot) => slot.t);
+  // 没人定过时间的稿，选的时间和建议一样也算选过；撤销时按记录恢复来源。这两种时间不动也要写库。
+  const changesSource = (row) => originals.has(row.id)
+    ? timeSourceOf(row) !== originals.get(row.id).timeSource
+    : !shifting && row.state === "pending_confirm" && timeUnset(row);
   const entries = items.map((item, i) => ({
     row: rows[i],
     accountId: rows[i].account_id,
     rules: planRules(facts.accounts.get(rows[i].account_id).platform),
     at: targets[i].at,
     wall: targets[i].wall,
-    moved: targets[i].at !== item.at || !targets[i].exists,
+    moved: targets[i].at !== item.at || !targets[i].exists || changesSource(rows[i]),
     taken: takenOf(rows[i].account_id),
   }));
 
@@ -237,9 +297,7 @@ function apply({ requestId, content }, { origin, now }) {
   if (violations.length) {
     const conflicts = violations.map((v) => {
       const e = entries[v.index];
-      const reason = v.code === "E_TIME_PAST" ? `${whenLabel(e.at, now)} 已经过去了`
-        : v.code === "plan_daily_cap" ? `那天已经排了 ${v.count} 条，每日上限 ${e.rules.dailyCap} 条`
-        : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${e.rules.minGapMinutes} 分钟`;
+      const reason = violationText(v, e, now);
       return { publishId: e.row.id, platform: facts.accounts.get(e.accountId).platform, code: v.code, at: e.at, reason };
     });
     const ats = suggestGroup(entries, now);
@@ -252,7 +310,7 @@ function apply({ requestId, content }, { origin, now }) {
   const changed = entries.filter((e) => e.moved);
   const workId = rows[0].work_id;
   const result = { requestId, workId, saved: changed.length > 0, moved: [], unchanged: entries.filter((e) => !e.moved).map((e) => e.row.id), undo: [] };
-  // 没有实际移动：不写库、不加版本、不产生事件。
+  // 时间和来源都没变：不写库、不加版本、不产生事件。
   if (!changed.length) return result;
 
   const cutIds = new Set(changed.map((e) => e.row.cut_id).filter(Boolean));
@@ -261,19 +319,24 @@ function apply({ requestId, content }, { origin, now }) {
   const save = conn.prepare("UPDATE publish SET scheduled_at = ?, updated_at = ? WHERE id = ?");
   // 任务换一个编号：确认后还没来得及放行提前上传等手里拿着旧编号的操作，就改不到改期后的任务。
   const saveRun = conn.prepare("UPDATE run SET id = ?, run_after = ? WHERE id = ?");
+  const restore = conn.prepare("UPDATE publish SET requested_at = ?, time_source = ? WHERE id = ?");
   const stamp = Date.now();
+  const before = [];
   for (const e of changed) {
     const { row, at } = e;
     save.run(at, stamp, row.id);
-    clearRequestedPublishTime(conn, row.id);
+    before.push({ publishId: row.id, timeSource: timeSourceOf(row), requestedAt: row.requested_at ?? null });
+    const original = originals.get(row.id);
+    if (original) restore.run(original.requestedAt, original.timeSource, row.id);
+    else markPublishTimeChosen(conn, row.id);
     for (const run of facts.runs.get(row.id) ?? []) saveRun.run(newId("run"), at, run.id);
     const rev = revOf(facts, row) + (cutIds.has(row.cut_id) ? 1 : 0);
-    result.moved.push({ publishId: row.id, platform: facts.accounts.get(row.account_id).platform, cutId: row.cut_id, from: row.scheduled_at, to: at, state: row.state, rev });
-    result.undo.push({ publishId: row.id, at, state: row.state, rev, to: row.scheduled_at });
+    result.moved.push({ publishId: row.id, platform: facts.accounts.get(row.account_id).platform, cutId: row.cut_id, from: row.scheduled_at, to: at, state: row.state, rev, timeSource: original?.timeSource ?? "user" });
+    result.undo.push({ publishId: row.id, at, state: row.state, rev, to: row.scheduled_at, undoOf: requestId });
   }
   const recordedId = emit({
     type: "schedule.moved",
-    payload: { workId, publishIds: changed.map((e) => e.row.id), via: "publish.reschedule", requestHash, result },
+    payload: { workId, publishIds: changed.map((e) => e.row.id), via: "publish.reschedule", requestHash, result, originals: before },
     dedupeKey,
   });
   if (!recordedId) throw coded("E_REQUEST_REUSED", "这个请求编号已经用过了，换一个新编号");

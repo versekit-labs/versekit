@@ -876,8 +876,8 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 - [ACC-edit-05] （12-26 改：在发布机上改过的字段按 ACC-edit-base-01 比较）再交时，已发出的平台稿如果新的有效文案或封面和发出时的不一样，就记下 `pendingEdit`（只含不一样的字段），状态和已发出记录不变；回报的 `summary.publishedChanged` 列出成片、平台、账号、`url`、字段，以及 `how: "manual"`，`message` 单独写一句「……已经发出，这次改的……不会自动改到平台上，请在……里编辑」。一样时不出现。测试覆盖：只改正文、只换封面、没有改动，三种情况。
 - [ACC-edit-06] （2026-12-08 起，其中链接相关部分已失效，以 ACC-nolink-01..03 为准）不能放链接的平台上，已发出的文案里有链接时，进「今天」的要处理，带「打开这条」「我已改好」。测试：已发出的小红书稿正文带链接，出现在 `overview.problems` 里；点「我已改好」后消失。
-- [ACC-edit-07] （12-26 改：卡片上的说明文字按 ACC-edit-base-03；`publish.markEdited` 只清这次确认的字段，确认期间又收到新交片的，后来的改动仍留在 `pendingEdit`，见 ACC-edit-base-01）作品页：带 `pendingEdit` 的已发平台稿，显示按字段的新旧差异，以及「复制新文案」「打开这条」「我已在平台上改好」。`publish.markEdited` 把新文案写进发出时的文案记录、清掉 `pendingEdit`、留事件；`url` 和发布时间不变。这个命令在命令表里有，CLI 是 `hifabu publish mark-edited <publishId>`，HTTP 是 `POST /api/publishes/:publishId/mark-edited`。有测试。
-- [ACC-edit-08] 「今天」的要处理里，带 `pendingEdit` 的已发平台稿各有一条，可以点「我已在平台上改好」或「不改了」；「不改了」清掉 `pendingEdit`、留事件，不碰平台。
+- [ACC-edit-07] （12-26 改：卡片上的说明文字按 ACC-edit-base-03；`publish.markEdited` 只清这次确认的字段，确认期间又收到新交片的，后来的改动仍留在 `pendingEdit`，见 ACC-edit-base-01；命令增加可选 `deliveryId`，网页、CLI、HTTP 都支持，服务端在同一写事务内核对版本并处理，版本不符时，无法证明属于原版本的字段一律保留，提示「制作机又交了新内容，请看过后再确认」；不带 `deliveryId` 的旧客户端，能证明当前待处理内容从首次产生至今没有被替换的照旧处理，替换过或证据不足的不清理，并提示刷新或升级；没有待处理改动时仍返回 `already`，重复提交不重复留事件）作品页：带 `pendingEdit` 的已发平台稿，显示按字段的新旧差异，以及「复制新文案」「打开这条」「我已在平台上改好」。`publish.markEdited` 把新文案写进发出时的文案记录、清掉 `pendingEdit`、留事件；`url` 和发布时间不变。这个命令在命令表里有，CLI 是 `hifabu publish mark-edited <publishId>`，HTTP 是 `POST /api/publishes/:publishId/mark-edited`。有测试。
+- [ACC-edit-08] （12-26 改：`publish.discardEdit` 同样增加可选 `deliveryId`，核对规则和提示同 ACC-edit-07；只清这次看过的待处理字段，不改已发出记录，也不改制作机基准值；`work.settle` 整件作品收尾时清掉待处理改动的做法不变）「今天」的要处理里，带 `pendingEdit` 的已发平台稿各有一条，可以点「我已在平台上改好」或「不改了」；「不改了」清掉 `pendingEdit`、留事件，不碰平台。
 
 **E3**（逐个平台开单，每单只开一个平台）
 

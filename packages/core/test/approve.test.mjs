@@ -65,7 +65,7 @@ function fixture({ scheduledAt = Date.now() + 2 * H } = {}) {
   const groupId = store.addGroup({ name: `确认组 ${++seq}` }).id;
   const acc = Object.fromEntries(PLATFORMS.map((p) => [p, store.addAccount({ platform: p, handle: `@${p}${seq}`, groupId }).id]));
   const work = store.createWork({ title: `作品 ${seq}`, assetPath: "/tmp/a.mp4" });
-  const pub = Object.fromEntries(PLATFORMS.map((p) => [p, store.createPublish({ workId: work.id, accountId: acc[p], scheduledAt })]));
+  const pub = Object.fromEntries(PLATFORMS.map((p) => [p, store.createPublish({ timeSource: "user", workId: work.id, accountId: acc[p], scheduledAt })]));
   return { groupId, acc, work, cutId: pub.tiktok.cutId, pub: Object.fromEntries(PLATFORMS.map((p) => [p, pub[p].id])) };
 }
 

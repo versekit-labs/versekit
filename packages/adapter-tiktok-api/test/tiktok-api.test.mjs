@@ -100,7 +100,7 @@ async function connectedAccount() {
 /** 建作品 + 平台稿，按需填发布设置，确认后返回平台稿 id。 */
 function plan({ accountId }, { video = fakeMp4(5), meta = null, edit = null, approve = true } = {}) {
   const work = store.upsertWork({ title: `作品 ${++n}`, cuts: [{ title: `作品 ${n}`, versions: [{ language: "default", asset: video }] }], meta });
-  const pub = store.createPublish({ workId: work.id, accountId });
+  const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId });
   if (edit) store.editPublish({ publishId: pub.id, ...edit });
   if (approve) store.approvePublishes({ publishId: pub.id });
   return pub.id;
@@ -526,7 +526,7 @@ test("Direct Post：人打开的开关、AI 生成标记都进请求", async () 
   const workId = row(id).work_id;
   store.setWorkAiGenerated(workId, false);
   const anotherAccount = await connectedAccount();
-  const another = store.createPublish({ workId, accountId: anotherAccount.accountId });
+  const another = store.createPublish({ timeSource: "user", workId, accountId: anotherAccount.accountId });
   store.editPublish({ publishId: another.id, privacy: "SELF_ONLY" });
   const draft = row(another.id);
   db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
@@ -591,7 +591,7 @@ test("隐私级别没选：适配器拒绝，没有任何上传；核心在确�
   reset();
   const acct = await connectedAccount();
   const work = store.upsertWork({ title: `作品 ${++n}`, cuts: [{ title: "c", versions: [{ language: "default", asset: fakeMp4(5) }] }] });
-  const pub = store.createPublish({ workId: work.id, accountId: acct.accountId });
+  const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId: acct.accountId });
   assert.throws(() => store.approvePublishes({ publishId: pub.id }), /没选不会发/);
   assert.throws(() => store.publishNow({ publishId: pub.id }), /没选不会发/);
   assert.equal(row(pub.id).state, "pending_confirm");

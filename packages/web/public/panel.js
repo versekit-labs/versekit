@@ -156,6 +156,148 @@ window.VKPanel = function createPanel(state) {
     return { day, t, text: `${day} ${t}` };
   }
 
+  /** 有人定过时间（交片时指定，或在 Hifabu 里选的）才显示发布时间；来源由发布机给，页面不推断（ACC-user-time-01）。 */
+  const timeSet = (p) => !(p.timeSource === "system" && ["pending_confirm", "skipped"].includes(p.state));
+  const planAt = (p) => (timeSet(p) ? p.scheduledAt ?? null : null);
+
+  /**
+   * 选时间的小窗：日历改时间和确认前选时间共用（ACC-cal-edit-05、ACC-user-time-02）。
+   * onSubmit 收到钟面原样（夏令时里不存在的钟点由发布机判断），或没动过的预填时刻 at。
+   */
+  function timePopup({ heading, who, at, label, save = "保存", busyText = "正在保存", box = null, onSubmit }) {
+    const day = dayKey(new Date(at)), clock = when(at).t;
+    const el = document.createElement("form");
+    el.className = "tp";
+    el.noValidate = true;
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", label);
+    el.innerHTML = `<h2>${esc(heading)}</h2><p class="who">${esc(who)}</p><div class="f"><label>日期<input type="date" name="d" min="${dayKey(new Date())}" value="${day}" required data-no-dirty></label><label>时间<input type="time" name="t" value="${clock}" step="60" required data-no-dirty></label></div><div class="er" role="alert"></div><div class="acts"><button type="button" class="btn" data-ex>取消</button><button type="submit" class="btn pri">${save}</button></div>`;
+    document.body.append(el);
+    const date = el.querySelector("[name=d]"), time = el.querySelector("[name=t]"), button = el.querySelector(".pri");
+    date.value = day;
+    time.value = clock;
+    if (box) {
+      const height = el.offsetHeight;
+      el.style.left = `${Math.max(8, Math.min(box.left, document.documentElement.clientWidth - 308))}px`;
+      const above = box.bottom + 6 + height > window.innerHeight && box.top > height + 6;
+      el.style.top = `${(above ? box.top - 6 - height : box.bottom + 6) + window.scrollY}px`;
+    }
+    time.focus({ preventScroll: true });
+    const pop = {
+      el, suggested: null, waiting: null, working: false,
+      busy(on) {
+        pop.working = on;
+        button.disabled = on;
+        button.textContent = on ? busyText : save;
+      },
+      error(text, { suggested = null, label: use = "" } = {}) {
+        pop.busy(false);
+        pop.suggested = suggested;
+        if (text) time.setAttribute("aria-invalid", "true");
+        else time.removeAttribute("aria-invalid");
+        el.querySelector(".er").innerHTML = text
+          ? `<p class="err">${esc(text)}</p>${suggested == null ? "" : `<button type="button" class="use" data-use>${esc(use)}</button>`}`
+          : "";
+        if (text) (suggested == null ? time : el.querySelector("[data-use]")).focus();
+      },
+      /** 填上建议的时间，返回它。 */
+      useSuggested() {
+        date.value = dayKey(new Date(pop.suggested));
+        time.value = when(pop.suggested).t;
+        return pop.suggested;
+      },
+      /** 焦点留在小窗里。 */
+      trap(e) {
+        const items = [...el.querySelectorAll("input, button:not(:disabled)")];
+        const [head, tail] = [items[0], items.at(-1)];
+        if (!e.shiftKey && document.activeElement === tail) { e.preventDefault(); head.focus(); }
+        else if (e.shiftKey && document.activeElement === head) { e.preventDefault(); tail.focus(); }
+      },
+    };
+    el.addEventListener("input", () => { if (!pop.working && !pop.waiting) pop.error(null); });
+    el.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (pop.working || pop.waiting) return;
+      if (!date.value || !time.value) return pop.error("日期和时间都要填。");
+      onSubmit(`${date.value}T${time.value.slice(0, 5)}`);
+    });
+    return pop;
+  }
+
+  // 这几种拒绝留在小窗里重新选；其余的（稿子变了、账号被封）关掉小窗，重读页面。
+  const PICK_AGAIN = new Set(["E_TIME_PAST", "E_TIME_NONEXISTENT", "E_TIMEZONE_MISMATCH", "plan_daily_cap", "plan_min_gap", "confirm_split", "time_not_chosen"]);
+  let choosing = null;
+
+  /** 这一批里有没人定过时间的稿，按时间发之前要先选时间。 */
+  const needsTime = (rows) => rows.some((p) => !timeSet(p));
+  /** 看过的核对标记；有一条没带（旧数据）就不给，由发布机按原来的规则处理。 */
+  const seenOf = (rows) => (rows.length && rows.every((p) => p.seen) ? rows.map((p) => p.seen) : null);
+  /** 点一次「按时间发」带上几支成片的，一起提交：看过之后任何一条变了，这几支都不确认（ACC-user-time-02）。一支的照旧按成片确认，返回 null。 */
+  const approveTogether = async (mode, rows, cutCount) => {
+    const seen = mode !== "now" && cutCount > 1 ? seenOf(rows) : null;
+    return seen ? VK.approveAt({ seen }) : null;
+  };
+
+  /**
+   * 确认前选时间（ACC-user-time-02）：没人定过时间的共用一个时间，定过的保持各自的时间。
+   * 点确认才提交，取消什么都不变。done(result, error)：确认上了，或稿子变了要重读。
+   */
+  function chooseTime({ title, rows, publishId = null, anchor = null, done }) {
+    if (actionBlocked()) return;
+    choosing?.close(false);
+    const unset = rows.filter((p) => !timeSet(p)), fixed = rows.filter(timeSet);
+    const at = Math.max(Date.now() + 60e3, ...unset.map((p) => p.suggestedAt ?? 0));
+    const names = (list) => [...new Set(list.map((p) => pfName(p.platform)))].join("、");
+    const keep = fixed.map((p) => `${pfName(p.platform)} ${when(p.scheduledAt).text}`).join("、");
+    const shown = `${dayKey(new Date(at))}T${when(at).t}`;
+    const send = async (to) => {
+      pop.error(null);
+      pop.busy(true);
+      setActionBusy(true);
+      // 没动过预填的时间，就交那个时刻本身；动过的交钟面。
+      const time = typeof to === "number" ? { at: to } : to === shown ? { at } : { time: to };
+      let result, error;
+      try {
+        result = await VK.approveAt({ ...(publishId ? { publishId } : {}), seen: seenOf(rows), ...time, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+      } catch (err) {
+        error = err;
+      }
+      setActionBusy(false);
+      pop.busy(false);
+      if (error && (!error.code || PICK_AGAIN.has(error.code))) {
+        const next = error.code === "confirm_split" ? null : error.suggestedAt ?? null;
+        return pop.error(error.message || "没成功", { suggested: next, label: next == null ? "" : `改到最近可用时间（${when(next).text}）` });
+      }
+      pop.close(false);
+      done(result, error);
+    };
+    const pop = timePopup({
+      heading: title, at, label: "选发布时间", save: "确认", busyText: "正在确认", box: anchor?.getBoundingClientRect?.() ?? null, onSubmit: send,
+      who: `${names(unset)}还没定时间，先填了建议的时间。确认后${unset.length > 1 ? "都" : ""}按下面这个时间发。${keep ? `已经定过时间的不变：${keep}。` : ""}`,
+    });
+    const outside = (e) => { if (!pop.working && !pop.el.contains(e.target)) pop.close(false); };
+    const keys = (e) => {
+      if (e.key === "Escape" && !pop.working) pop.close(true);
+      if (e.key === "Tab") pop.trap(e);
+    };
+    pop.close = (focus) => {
+      pop.el.remove();
+      document.removeEventListener("click", outside);
+      document.removeEventListener("keydown", keys);
+      choosing = null;
+      if (focus) anchor?.focus?.({ preventScroll: true });
+    };
+    pop.el.addEventListener("click", (e) => {
+      if (pop.working) return;
+      if (e.target.closest("[data-ex]")) pop.close(true);
+      else if (e.target.closest("[data-use]")) send(pop.useSuggested());
+    });
+    document.addEventListener("keydown", keys);
+    // 打开小窗的这一下点击还在往上冒，等它过去再听外面的点击。
+    setTimeout(() => { if (choosing === pop) document.addEventListener("click", outside); }, 0);
+    choosing = pop;
+  }
+
   const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString("en-US"));
   const ratioText = (x) => (x == null ? "—" : `${x >= 10 ? Number(x).toFixed(0) : Number(x).toFixed(1)} 倍`);
   const ratioCls = (x) => (x == null ? "" : x >= 2 ? "up" : x <= 0.5 ? "dn" : "");
@@ -212,6 +354,8 @@ window.VKPanel = function createPanel(state) {
    * 原因里挡住它的那一条（作品名、成片名）可以点，跳到那支成片（ACC-confirm-fb-08/12）。
    */
   const nowBlocked = (p) => p?.state === "pending_confirm" && !blocked(p) && Boolean(p.nowBlock?.reason);
+  /** 「按这个时间发」。没人定过时间的，把时间和核对标记放在按钮上，点了先出选时间的小窗。 */
+  const slotButton = (p, cls) => `<button class="${cls}" type="button" data-slot-publish="${esc(p.id)}"${timeSet(p) ? "" : ` data-slot-at="${esc(p.nowBlock.nextAt)}" data-slot-seen="${esc(p.seen)}" data-slot-platform="${esc(p.platform)}"`}>按这个时间发</button>`;
   const nowBlockHtml = (p) => {
     const b = p.nowBlock;
     let text = esc(b.reason);
@@ -220,7 +364,7 @@ window.VKPanel = function createPanel(state) {
       const href = `/work?id=${encodeURIComponent(by.workId)}${by.cutId ? `&cut=${encodeURIComponent(by.cutId)}` : ""}`;
       text = text.replace(esc(by.label), `<a class="link" href="${esc(href)}">${esc(by.label)}</a>`);
     }
-    const act = b.nextAt != null ? ` <button class="link" type="button" data-slot-publish="${esc(p.id)}">按这个时间发</button>` : "";
+    const act = b.nextAt != null ? ` ${slotButton(p, "link")}` : "";
     return `<span class="why">${b.immediate === false ? "不能按这个时间发" : "现在发不了"}：${text}</span>${act}`;
   };
 
@@ -616,7 +760,7 @@ window.VKPanel = function createPanel(state) {
     const pubs = new Map(rows.map((p) => {
       const own = {};
       for (const f of p.ownFields ?? []) own[f] = f === "tags" ? tagStr(p.tags) : p[f] ?? "";
-      return [p.id, { p, own, ownWas: new Set(p.ownFields ?? []), at: p.scheduledAt ?? null, atText: p.scheduledAt == null ? "" : VK.toLocalStamp(p.scheduledAt), visibility: youtubeVisibility(p) }];
+      return [p.id, { p, own, ownWas: new Set(p.ownFields ?? []), at: planAt(p), atText: planAt(p) == null ? "" : VK.toLocalStamp(planAt(p)), visibility: youtubeVisibility(p) }];
     }));
     return {
       cutId: cut.id, workId: work.id, rev: cut.rev ?? 0, vid, open: new Set(focus ? [focus.id] : []), ask: false,
@@ -644,7 +788,7 @@ window.VKPanel = function createPanel(state) {
     for (const [vid, c] of Object.entries(ed.common)) for (const [f] of FIELDS) if (!sameField(f, c[f], ed.base[vid][f])) n++;
     for (const d of ed.pubs.values()) {
       for (const [f] of FIELDS) if (!sameOwn(f, d.own[f], ownBase(d, f))) n++;
-      if (d.at !== (d.p.scheduledAt ?? null)) n++;
+      if (d.at !== planAt(d.p)) n++;
       if (d.visibility !== youtubeVisibility(d.p)) n++;
     }
     return n;
@@ -840,7 +984,7 @@ window.VKPanel = function createPanel(state) {
       for (const [f] of FIELDS) if (!sameOwn(f, d.own[f], ownBase(d, f))) {
         spec[f] = d.own[f] == null ? null : f === "tags" ? tagList(d.own[f]) : d.own[f];
       }
-      if (d.at !== (d.p.scheduledAt ?? null) && d.at != null) spec.at = d.at;
+      if (d.at !== planAt(d.p) && d.at != null) spec.at = d.at;
       if (d.visibility !== youtubeVisibility(d.p)) spec.visibility = d.visibility;
       if (Object.keys(spec).length) platforms[id] = spec;
     }
@@ -885,7 +1029,7 @@ window.VKPanel = function createPanel(state) {
         if (f === "at") {
           const theirs = draft.at;
           const theirText = draft.atText;
-          if (theirs !== (prev.p.scheduledAt ?? null) && theirs !== prev.at) {
+          if (theirs !== planAt(prev.p) && theirs !== prev.at) {
             addConflict(draft.p.versionId, id, f, theirText || "还没定时间", () => { draft.at = theirs; draft.atText = theirText; });
           }
           draft.at = prev.at; draft.atText = prev.atText;
@@ -963,7 +1107,7 @@ window.VKPanel = function createPanel(state) {
           d.ownWas = new Set(p.ownFields ?? []);
           if (Object.hasOwn(platforms, p.publishId)) {
             d.own = Object.fromEntries([...d.ownWas].map((f) => [f, ownBase(d, f)]));
-            d.at = p.scheduledAt;
+            d.at = planAt(d.p);
             d.atText = d.at == null ? "" : VK.toLocalStamp(d.at);
             d.visibility = youtubeVisibility(d.p);
           }
@@ -1038,11 +1182,13 @@ window.VKPanel = function createPanel(state) {
     if (d.ed === "confirm") {
       // 两个按钮各自就是一次确认：「现在发」立刻开始，「按时间发」按各行的时间（ACC-confirm-fb-07）。
       const mode = d.arg === "now" ? "now" : "scheduled";
-      if (ctx?.confirm) { ctx.confirm(mode); return; }
+      if (ctx?.confirm) { ctx.confirm(mode, el); return; }
       const cur = ctx?.current();
       if (!cur?.cut) return;
-      ctx.act(async () => {
-        const res = await VK.approveCut(cur.cut.id, mode);
+      const batch = batchOf(cur.cut);
+      const confirm = (chosen, error) => ctx.act(async () => {
+        if (error) throw error;
+        const res = chosen ?? await VK.approveCut(cur.cut.id, mode, seenOf(batch));
         const held = res.held ?? [];
         // 暂停期间确认：不说「现在开始发」，说其中几条等位置处理完再发（ACC-v3-egress-05）。
         const waitN = pausedOf(batchOf(cur.cut)).length;
@@ -1057,6 +1203,8 @@ window.VKPanel = function createPanel(state) {
         else if (mode === "now") window.VKShell?.toast("已确认，现在开始发");
         else window.VKShell?.toast("已确认，会按时间发");
       }, null, { advance: true });
+      if (mode === "scheduled" && needsTime(batch)) chooseTime({ title: cur.work?.title ?? cur.cut.title, rows: batch, anchor: el, done: confirm });
+      else confirm();
       return;
     }
     if (!ed) return;
@@ -1122,12 +1270,17 @@ window.VKPanel = function createPanel(state) {
       // 点击时由确认命令重算时段，沿用实际排上的时间报回执（ACC-flowfix-03）。
       const slot = e.target.closest?.("[data-slot-publish]");
       if (slot && ctx) {
-        ctx.act(async () => {
-          const { approved: [item] } = await VK.request("/api/publishes/approve", {
-            method: "POST", body: { publishId: slot.dataset.slotPublish, when: "next_available" },
+        const { slotPublish: publishId, slotAt, slotSeen: seen, slotPlatform: platform } = slot.dataset;
+        const placed = (chosen, error) => ctx.act(async () => {
+          if (error) throw error;
+          const { approved: [item] } = chosen ?? await VK.request("/api/publishes/approve", {
+            method: "POST", body: { publishId, when: "next_available" },
           });
           window.VKShell?.toast(item.waitingForLogin ? reloginText(item.platform) : `已排到 ${when(item.scheduledAt).text}`);
         }, null, { advance: true });
+        // 没人定过时间的先选时间再确认，不直接排上（ACC-user-time-02）。
+        if (seen) chooseTime({ title: `${pfName(platform)} · 按这个时间发`, publishId, anchor: slot, done: placed, rows: [{ platform, state: "pending_confirm", timeSource: "system", suggestedAt: Number(slotAt), seen }] });
+        else placed();
         return;
       }
       // 「补上」：调已有的 plan apply，只建缺的；成功后重新读，这一行变成平台稿行（ACC-confirm-fb-04）。
@@ -1199,7 +1352,7 @@ window.VKPanel = function createPanel(state) {
 
     const rows = rest.map((p) => {
       const isPub = ["published", "published_limited"].includes(p.state);
-      const w = when(isPub && p.publishedAt != null ? p.publishedAt : p.scheduledAt);
+      const w = when(isPub && p.publishedAt != null ? p.publishedAt : planAt(p));
       const name = pfName(p.platform);
       const bad = canDrop(p) && !p.coveredBy;
       const missed = reconfirmReason(p);
@@ -1216,7 +1369,7 @@ window.VKPanel = function createPanel(state) {
         ? `<span class="tm pbk" role="alert">${blockerHtml(p)}</span>`
         : nowBlocked(p)
           ? `<span class="tm pbk" role="alert">${nowBlockHtml(p)}</span>`
-          : `<span class="tm${!nowCol && p.scheduledAt == null && !isPub ? " unset" : ""}">${esc(tm)}</span>`;
+          : `<span class="tm${!nowCol && planAt(p) == null && !isPub ? " unset" : ""}">${esc(tm)}</span>`;
       return `<div class="prow ${p.state === "skipped" ? "off" : ""} ${bad || probs || nowBlocked(p) ? "bad" : ""}">${pfBadge(p.platform, bad || probs || nowBlocked(p) ? "err" : ["published", "published_limited"].includes(p.state) ? "" : "off")}` +
         `<span class="nm">${esc(name)}</span>` +
         `<button class="ti tog" type="button" data-more="${esc(p.id)}" aria-expanded="${isOpen(p.id)}" title="${esc(p.title)}">${esc(p.title)}${late}</button>` +
@@ -1589,7 +1742,7 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), pausedOf, guard, startEdit,
     actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, ORDER, orderOf, PER_ITEM, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, blockedBatchOf, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
+    pending, batchOf, blockedBatchOf, slotButton, timeSet, planAt, timePopup, chooseTime, needsTime, seenOf, approveTogether, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
     resultUnconfirmed, reviewTitle, reviewMessage, reviewReason, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,

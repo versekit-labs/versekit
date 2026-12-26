@@ -114,6 +114,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .wcard .pf::before,.mcard .pf::before{width:9px;height:9px}
 .wcard .pf.xhs::before,.mcard .pf.xhs::before{width:11px;height:11px}
 .wcard .pf.yt::before,.mcard .pf.yt::before{width:10px;height:10px}
+.sg{font-size:12px;color:var(--ink2)}
 .mix{display:block;font-size:12px;line-height:1.35;color:var(--ink2)}
 .molist{display:none}
 .agenda .wcard,.molist .mcard{margin-bottom:6px;padding:8px 10px}
@@ -131,20 +132,6 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   .molist .mmore{min-height:44px}
 }
 /* 改时间的小窗；640px 以下是底部面板（ACC-cal-edit-05） */
-.tp{position:absolute;z-index:25;width:300px;padding:14px;border:1px solid var(--ctl);border-radius:12px;background:var(--paper);box-shadow:0 10px 28px rgb(26 28 31/.18);font-size:13px}
-.tp h2{margin:0;font-size:14px;line-height:1.4;font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--ink)}
-.tp .who{margin:4px 0 0;color:var(--ink2);line-height:1.5}
-.tp .f{display:grid;grid-template-columns:1.35fr 1fr;gap:8px;margin-top:12px}
-.tp label{display:grid;gap:4px;font-size:12px;color:var(--ink2);min-width:0}
-.tp input{box-sizing:border-box;width:100%;height:36px;min-width:0;padding:0 8px;border:1px solid var(--ctl);border-radius:7px;background:var(--paper);color:var(--ink);font:inherit;font-size:14px}
-.tp input[aria-invalid=true]{border-color:var(--bad)}
-.tp .err{display:block;margin:10px 0 0;color:var(--bad);line-height:1.5}
-.tp .use{min-height:32px;padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--ink);text-align:left;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
-.tp .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
-.tp .btn{min-height:34px;padding:0 12px;border-radius:7px;border:1px solid var(--ctl);background:var(--paper);font-size:13px}
-.tp .btn.pri{background:var(--ink);border-color:var(--ink);color:#fffffe;font-weight:600}
-.tp .btn:disabled{opacity:.45;cursor:default}
-@media (max-width:640px){.tp{position:fixed;left:0!important;right:0;top:auto!important;bottom:0;width:auto;max-height:100vh;overflow:auto;padding:18px 16px 22px;border-radius:14px 14px 0 0}.tp input{height:44px;font-size:16px}.tp .btn,.tp .use{min-height:44px}.tp .acts .btn{flex:1}}
 /* 拖动 */
 .dragging .calnav{position:sticky;top:0;z-index:6;background:var(--bg);padding-block:8px;margin-block:-8px 0}
 .can{cursor:grab;touch-action:auto;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}
@@ -200,7 +187,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const shell = window.VKShell;
   const {
     esc, cover, ORDER, pfBadge, pfName, when,
-    canDrop, forcedPrivate, resultUnconfirmed, needsAttention, reviewText, draftText,
+    canDrop, forcedPrivate, resultUnconfirmed, needsAttention, reviewText, draftText, timeSet, timePopup,
   } = window.VKPanel({ editing: new Set(), ver: new Map() });
 
   const PUBLISHED = new Set(["published", "published_limited"]);
@@ -404,7 +391,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const paused = rs.some((r) => r.paused);
     const wait = paused || rs.some((r) => r.cal === "wait");
     const cls = bad ? "bad" : wait ? "wait" : "";
-    const tips = rs.map((r) => `${when(r.at).t} ${r.calLabel}${r.cutCount > 1 && r.cutTitle ? `（${r.cutTitle}）` : ""}`);
+    const tips = rs.map((r) => `${timeSet(r) ? "" : "建议 "}${when(r.at).t} ${r.calLabel}${r.cutCount > 1 && r.cutTitle ? `（${r.cutTitle}）` : ""}`);
     const cut = rs.every((r) => r.cutId === rs[0].cutId) ? rs[0].cutId : null;
     return {
       cls: cls ? " " + cls : "",
@@ -506,15 +493,19 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const name = `${first.title}${version ? ` ${version}` : ""}`;
     const unsure = touches(rs, unsureIds());
     const cls = `${kind}card${c.cls}${movable ? " can" : ""}${touches(rs, state.moved) ? " moved" : ""}${touches(rs, state.saving) ? " saving" : ""}${state.drag && touches(rs, state.drag.ids) ? " src" : ""}`;
-    const time = movable
-      ? `<button class="tm" type="button" data-time="${esc(card.key)}" aria-haspopup="dialog" aria-expanded="${state.pop?.key === card.key}" title="改时间" aria-label="${md(new Date(at))} ${when(at).t}，改时间：${esc(name)}">${when(at).t}</button>`
-      : `<span class="tm">${when(at).t}</span>`;
+    // 没人定过时间的：时间是系统的建议，写明「建议」和「还没定」（ACC-user-time-03）。卡上的时间是最早那条的。
+    const unset = rs.filter((r) => !timeSet(r));
+    const sg = unset.some((r) => r.at === at);
+    const time = (sg ? '<span class="sg">建议 </span>' : "") + (movable
+      ? `<button class="tm" type="button" data-time="${esc(card.key)}" aria-haspopup="dialog" aria-expanded="${state.pop?.key === card.key}" title="改时间" aria-label="${sg ? "建议 " : ""}${md(new Date(at))} ${when(at).t}，${sg ? "还没定，" : ""}改时间：${esc(name)}">${when(at).t}</button>`
+      : `<span class="tm">${when(at).t}</span>`);
     const mixed = movable && new Set(rs.map((r) => r.at)).size > 1;
     const why = blockedReason(first);
     return `<div class="${cls}" data-card="${esc(card.key)}" title="${c.title}">` +
       `<a class="tt" href="${c.href}" draggable="false" title="${esc(name)}">${esc(first.title)}</a>` +
       (version ? `<span class="ver" title="${esc(version)}">${esc(version)}</span>` : "") +
       `<div class="meta">${c.dot}${time}<span class="pfs">${c.logos}</span></div>` +
+      (unset.length ? `<span class="mix">${unset.length < rs.length ? esc(nameOf(unset)) : ""}还没定</span>` : "") +
       (mixed ? '<span class="mix">各平台时间不同</span>' : "") +
       (c.paused ? '<span class="pz">暂停中</span>' : "") +
       (why ? `<span class="pz">${esc(why)}</span>` : "") +
@@ -696,7 +687,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     at: card.at,
     title: card.rows[0].title,
     version: card.split ? card.rows[0].cutTitle ?? "" : "",
-    rows: card.rows.map((r) => ({ id: r.id, at: r.at, state: r.state, rev: r.rev, platform: r.platform, workId: r.workId })),
+    rows: card.rows.map((r) => ({ id: r.id, at: r.at, state: r.state, rev: r.rev, platform: r.platform, workId: r.workId, timeSource: r.timeSource })),
     ids: new Set(card.rows.map((r) => r.id)),
   });
   /** 每一条都交同一个目标时刻（ACC-cal-edit-08）。 */
@@ -759,7 +750,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     if (pop) closePop(false);
     await redraw();
     if (job.kind === "undo") {
-      say({ text: new Set(times).size > 1 ? "已撤销，各平台回到原来各自的时间。" : `已改回 ${fullTime(times[0])}。` });
+      const back = result.moved.some((m) => m.timeSource === "system");
+      if (back) say({ text: result.moved.every((m) => m.timeSource === "system") ? `已撤销，时间还没定，建议 ${[...new Set(times)].map(fullTime).join("、")}。` : "已撤销，各平台回到原来各自的时间，其中有还没定时间的。" });
+      else say({ text: new Set(times).size > 1 ? "已撤销，各平台回到原来各自的时间。" : `已改回 ${fullTime(times[0])}。` });
     } else {
       // 同一天里这个作品发过或正在发的不跟着动，说一句。
       const day = dayOf(new Date(job.snap.at));
@@ -770,7 +763,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       // 刷新后读回来的请求没存平台，从结果和当前读数里找。
       const all = job.snap.rows.map((r) => ({ platform: r.platform ?? result.moved.find((m) => m.publishId === r.id)?.platform ?? state.rows.find((x) => x.id === r.id)?.platform })).filter((r) => r.platform);
       say({
-        text: `已改到 ${fullTime(times[0])}。${mixed ? `${nameOf(all)}原来时间不同，现在都是这个时间。` : ""}${rest ? `${rest}，不受影响。` : ""}${result.moved.some((m) => m.state === "pending_confirm") || job.snap.rows.some((r) => r.state === "pending_confirm") ? "还要你确认才会发。" : ""}`,
+        text: `${result.moved.every((m) => m.from === m.to) ? "已定在" : "已改到"} ${fullTime(times[0])}。${mixed ? `${nameOf(all)}原来时间不同，现在都是这个时间。` : ""}${rest ? `${rest}，不受影响。` : ""}${result.moved.some((m) => m.state === "pending_confirm") || job.snap.rows.some((r) => r.state === "pending_confirm") ? "还要你确认才会发。" : ""}`,
         go: "撤销",
         // 撤销用命令给的原时间，逐条恢复，不自己推算。
         run: () => submit({ kind: "undo", snap: job.snap, request: { requestId: newRequestId(), timeZone: browserZone(), items: result.undo } }),
@@ -862,77 +855,38 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const snap = snapshot(card);
     const rs = snap.rows;
     const mixed = new Set(rs.map((r) => r.at)).size > 1;
+    const unset = rs.filter((r) => !timeSet(r));
     const oneDay = new Set(rs.map((r) => dayOf(new Date(r.at)))).size === 1;
     const who = mixed
-      ? `现在 ${rs.map((r) => `${pfName(r.platform)} ${oneDay ? "" : md(new Date(r.at)) + " "}${hm(new Date(r.at))}`).join("、")}。保存后都用下面这个时间。`
-      : `${nameOf(rs)}${rs.length > 1 ? "一起改。" : ""}`;
-    const at = new Date(snap.at);
-    const el = document.createElement("form");
-    el.className = "tp";
-    el.noValidate = true;
-    el.setAttribute("role", "dialog");
-    el.setAttribute("aria-label", "改时间");
-    el.innerHTML = `<h2>${esc(snap.title)}${snap.version ? ` · ${esc(snap.version)}` : ""}</h2><p class="who">${esc(who)}</p><div class="f"><label>日期<input type="date" name="d" min="${dayOf(today0())}" value="${dayOf(at)}" required data-no-dirty></label><label>时间<input type="time" name="t" value="${hm(at)}" step="60" required data-no-dirty></label></div><div class="er" role="alert"></div><div class="acts"><button type="button" class="btn" data-ex>取消</button><button type="submit" class="btn pri">保存</button></div>`;
-    document.body.append(el);
-    const pop = { el, key, snap, job: null, waiting: null };
-    state.pop = pop;
-    const date = el.querySelector("[name=d]"), time = el.querySelector("[name=t]");
-    date.value = dayOf(at);
-    time.value = hm(at);
+      ? `现在 ${rs.map((r) => `${pfName(r.platform)} ${timeSet(r) ? "" : "建议 "}${oneDay ? "" : md(new Date(r.at)) + " "}${hm(new Date(r.at))}`).join("、")}。保存后都用下面这个时间。`
+      : `${nameOf(rs)}${rs.length > 1 ? "一起改。" : ""}${unset.length ? `${rs.length > 1 ? "" : " · "}${unset.length < rs.length ? nameOf(unset) : ""}还没定时间，这是建议的时间。` : ""}`;
     const anchor = timeButton(snap.ids);
     anchor?.setAttribute("aria-expanded", "true");
-    const box = anchor?.closest("[data-card]")?.getBoundingClientRect();
-    if (box) {
-      const height = el.offsetHeight;
-      el.style.left = `${Math.max(8, Math.min(box.left, document.documentElement.clientWidth - 308))}px`;
-      const above = box.bottom + 6 + height > window.innerHeight && box.top > height + 6;
-      el.style.top = `${(above ? box.top - 6 - height : box.bottom + 6) + window.scrollY}px`;
-    }
-    time.focus({ preventScroll: true });
-    el.addEventListener("input", () => { if (!state.busy && !pop.waiting) popError(null); });
-    el.addEventListener("submit", (e) => {
-      e.preventDefault();
-      if (state.busy || pop.waiting) return;
-      if (!date.value || !time.value) return popError("日期和时间都要填。");
-      // 交钟面原样：夏令时里不存在的钟点由发布机判断，浏览器不先换算（ACC-cal-edit-09）。
-      sendPop(`${date.value}T${time.value.slice(0, 5)}`);
+    const pop = timePopup({
+      heading: `${snap.title}${snap.version ? ` · ${snap.version}` : ""}`, who, at: snap.at, label: "改时间",
+      box: anchor?.closest("[data-card]")?.getBoundingClientRect(), onSubmit: (to) => { if (!state.busy) sendPop(to); },
     });
+    state.pop = Object.assign(pop, { key, snap, job: null });
   }
 
   function sendPop(to) {
     const pop = state.pop;
-    if (typeof to === "string" && unmoved(pop.snap, to)) return closePop(true);
+    // 还没人定过时间的，选的和建议一样也算选过，照样保存（ACC-user-time-03）。
+    if (typeof to === "string" && unmoved(pop.snap, to) && pop.snap.rows.every(timeSet)) return closePop(true);
     popError(null);
     pop.job = { kind: "pop", snap: pop.snap, request: requestFor(pop.snap, to) };
     return submit(pop.job);
   }
 
-  function popBusy(busy) {
-    const save = state.pop.el.querySelector(".pri");
-    save.disabled = busy;
-    save.textContent = busy ? "正在保存" : "保存";
-  }
-
-  function popError(text, { suggested = null, label = "" } = {}) {
-    const pop = state.pop;
-    if (!pop) return;
-    popBusy(false);
-    const time = pop.el.querySelector("[name=t]");
-    pop.suggested = suggested;
-    if (text) time.setAttribute("aria-invalid", "true");
-    else time.removeAttribute("aria-invalid");
-    pop.el.querySelector(".er").innerHTML = text
-      ? `<p class="err">${esc(text)}</p>${suggested == null ? "" : `<button type="button" class="use" data-use>${esc(label)}</button>`}`
-      : "";
-    if (text) (suggested == null ? time : pop.el.querySelector("[data-use]")).focus();
-  }
+  const popBusy = (busy) => state.pop.busy(busy);
+  const popError = (text, options) => state.pop?.error(text, options);
 
   /** 小窗里写在输入框下面；job 是要核实的那条（自己的，或占着这批稿的别的请求）。 */
   function popUnsure(job) {
+    popBusy(false);
     state.pop.waiting = job;
     const save = state.pop.el.querySelector(".pri");
     save.disabled = true;
-    save.textContent = "保存";
     state.pop.el.querySelector(".er").innerHTML = '<p class="err">还不确定有没有存上。</p><button type="button" class="use" data-verify>再核实一次</button>';
     state.pop.el.querySelector("[data-verify]").focus();
   }
@@ -1064,11 +1018,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       say(null);
     }
     if (e.key === "Tab" && state.pop) {
-      // 焦点留在小窗里。
-      const items = [...state.pop.el.querySelectorAll("input, button:not(:disabled)")];
-      const [head, tail] = [items[0], items.at(-1)];
-      if (!e.shiftKey && document.activeElement === tail) { e.preventDefault(); head.focus(); }
-      else if (e.shiftKey && document.activeElement === head) { e.preventDefault(); tail.focus(); }
+      state.pop.trap(e);
     }
   });
 
@@ -1086,10 +1036,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       if (e.target.closest("[data-ex]")) { if (!state.busy) closePop(true); return true; }
       if (e.target.closest("[data-verify]")) { if (state.pop.waiting) submit(state.pop.waiting); return true; }
       if (e.target.closest("[data-use]")) {
-        const to = state.pop.suggested;
-        state.pop.el.querySelector("[name=d]").value = dayOf(new Date(to));
-        state.pop.el.querySelector("[name=t]").value = hm(new Date(to));
-        sendPop(to);
+        sendPop(state.pop.useSuggested());
         return true;
       }
       if (e.target.closest(".tp")) return false;

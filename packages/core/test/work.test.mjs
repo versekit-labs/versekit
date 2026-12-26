@@ -199,15 +199,15 @@ test("ACC-v2-cut-02 平台稿挂在成片下并记录语言版本：同一账号
 
   const long = w.cuts[0];
   const en = long.versions.find((v) => v.language === "en");
-  const p0 = store.createPublish({ workId: w.id, cutId: long.id, versionId: en.id, accountId: acc, mode: "manual" });
-  for (const c of w.cuts.slice(1)) store.createPublish({ workId: w.id, cutId: c.id, accountId: acc, mode: "manual" });
+  const p0 = store.createPublish({ timeSource: "user", workId: w.id, cutId: long.id, versionId: en.id, accountId: acc, mode: "manual" });
+  for (const c of w.cuts.slice(1)) store.createPublish({ timeSource: "user", workId: w.id, cutId: c.id, accountId: acc, mode: "manual" });
   assert.equal(count("SELECT COUNT(*) n FROM publish WHERE work_id = ? AND account_id = ?", w.id, acc), 4, "长片 1 条 + 短片 3 条发同一个账号");
   assert.equal(p0.versionId, en.id);
 
   // 同一支成片同一个账号第二条：拒绝。
-  assert.throws(() => store.createPublish({ workId: w.id, cutId: long.id, accountId: acc, mode: "manual" }), /同一支成片对同一账号只能有一条/);
+  assert.throws(() => store.createPublish({ timeSource: "user", workId: w.id, cutId: long.id, accountId: acc, mode: "manual" }), /同一支成片对同一账号只能有一条/);
   // 版本/成片必须属于这个作品。
-  assert.throws(() => store.createPublish({ workId: w.id, cutId: w.cuts[1].id, versionId: en.id, accountId: acc, mode: "manual" }), /不属于成片/);
+  assert.throws(() => store.createPublish({ timeSource: "user", workId: w.id, cutId: w.cuts[1].id, versionId: en.id, accountId: acc, mode: "manual" }), /不属于成片/);
 
   const shown = handlers["work.show"]({ workId: w.id }).work;
   const longPub = shown.cuts[0].publishes[0];
@@ -275,7 +275,7 @@ test("ACC-v2-confirm-04 平台稿标题：work.show 给的就是「现在点确�
     // 改写结果落在作品 meta 上；确认前改的标题落在平台稿上。
     meta: { title: "改写后的标题" },
   });
-  const pub = store.createPublish({ workId: w.id, accountId: acc, cutId: store.showWork(w.id).cuts[0].id });
+  const pub = store.createPublish({ timeSource: "user", workId: w.id, accountId: acc, cutId: store.showWork(w.id).cuts[0].id });
   const adapterRow = () =>
     core
       .open()

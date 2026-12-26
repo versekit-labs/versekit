@@ -537,7 +537,8 @@ test("ACC-intl-submit-07/08 旧版 TikTok 布尔记录在升级后仍阻止重�
   store.dropPublish({ publishId: id });
   store.restorePublish({ publishId: id });
   db().prepare("UPDATE publish SET mode='draft' WHERE id=?").run(id);
-  store.approvePublishes({ publishId: id });
+  const { shownArgs } = await import("./approve-shown.mjs");
+  store.approvePublishes(shownArgs({ publishId: id }));
   assert.equal(publishRow(id).error_code, "result_unconfirmed");
   assert.equal(publishSubmissionLedger("tiktok-api").hasPublishClick(id), true);
 });

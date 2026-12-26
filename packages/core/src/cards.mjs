@@ -400,7 +400,7 @@ function blockerGuidance(blocker, platform) {
 const YOUTUBE_VISIBILITY = { public: "公开", friends: "不公开", private: "私享" };
 
 /** 一支成片的确认卡。需要逐条确认的 TikTok 官方接口平台稿单独说明。 */
-export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = true, rows, groupId = null, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null }) {
+export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = true, rows, groupId = null, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null, seen = null, choice = null }) {
   const immediate = when === "now";
   const lines = [];
   // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
@@ -439,8 +439,13 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
     }
   }
   const cutHeading = `${cut.title} · 第 ${index} 支，共 ${total} 支`;
+  // 没人定过时间的稿：按钮写出具体时间，人看着它点；定过时间的照旧按各自的时间（ACC-user-time-02）。
+  const suggestedAt = choice?.at ?? null;
+  const scheduledLabel = suggestedAt == null ? "按时间发" : `按建议时间发 · ${formatWhen(suggestedAt, now)}`;
+  const keptNote = suggestedAt != null && choice.fixed.length
+    ? [md(grey(`${choice.fixed.map((f) => `${platformLabel(f.platform)}保持 ${formatWhen(f.at, now)}`).join("、")}，其余按建议时间发。`))] : [];
   const approve = (mode, label) => cardButton(label, commandButton(
-    "publish.approve", { cutId: cut.id, ...(mode === "now" ? { when: "now" } : {}) },
+    "publish.approve", { cutId: cut.id, ...(mode === "now" ? { when: "now" } : { ...(suggestedAt == null ? {} : { at: suggestedAt }), ...(seen?.length ? { seen } : {}) }) },
     { key: `${cardKey}:publish.approve`, now },
   ), mode === when ? "primary" : "default");
   const edit = cardButton("改标题、正文或时间", viewButton("card.edit", { cutId: cut.id, ...(immediate ? { when: "now" } : {}) }, { now }));
@@ -455,7 +460,7 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
       ...(arrival?.blockedLines?.length ? [md(grey(`后续成片：${arrival.blockedLines.join("；")}。${WORK_PAGE_GUIDE}`))] : []),
       md(grey((aiGenerated ? "AI 生成的内容，每个平台都会按要求标注。" : "") + "确认之后才会排进发布；没确认的到时间也不会发。")),
       ...(ready.length
-        ? [md(grey(`这支有 ${ready.length} 条可以确认。`)), buttonRow(approve("scheduled", "按时间发"), approve("now", "现在发"))]
+        ? [md(grey(`这支有 ${ready.length} 条可以确认。`)), ...keptNote, buttonRow(approve("scheduled", scheduledLabel), approve("now", "现在发"))]
         : rows.length ? [md(`<font color='red'>这支成片的平台稿都有问题，先处理再确认。</font>`)] : []),
       rows.length ? buttonRow(edit, skip) : skip,
     ],
@@ -479,6 +484,7 @@ export function editFieldNames(rows) {
 export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), cardKey = `edit:${cut.id}:${now}`, note = null, when = "scheduled" }) {
   const immediate = when === "now";
   const names = editFieldNames(rows);
+  const unsetIds = immediate ? [] : rows.filter((r) => !Number.isFinite(r.at)).map((r) => r.publishId);
   // 选现在发时不出现时间输入（ACC-v3-time-06）。
   const fields = rows.flatMap((r, i) => [
     md(`**${platformLabel(r.platform)}**`),
@@ -552,7 +558,7 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
             name: "save",
             text: { tag: "plain_text", content: "改好了" },
             form_action_type: "submit",
-            behaviors: commandButton("publish.edit", { cutId: cut.id, publishIds: rows.map((r) => r.publishId), ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.edit`, now }),
+            behaviors: commandButton("publish.edit", { cutId: cut.id, publishIds: rows.map((r) => r.publishId), ...(unsetIds.length ? { unsetIds } : {}), ...(immediate ? { when: "now" } : {}) }, { key: `${cardKey}:publish.edit`, now }),
           },
         ],
       },
@@ -567,10 +573,12 @@ export function buildEditCard({ cut, rows, groupName = null, now = Date.now(), c
 }
 
 /** 小红书单独确认：三个按钮，各对应一条真命令（按建议时间发 / 现在发 / 我自己发）。 */
-export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}`, blockers = [], note = null }) {
+export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "", tags = [], at, assetNote = null, quotaLeft = null, groupName = null, now = Date.now(), cardKey = `xhs:${publishId}:${now}`, blockers = [], note = null, seen = null, choice = null }) {
   const when = formatWhen(at, now);
+  const suggestedAt = choice?.at ?? null;
   const hardBlocks = confirmationBlockers(blockers);
   const facts = [assetNote, Number.isFinite(at) ? `建议 ${when} 发` : "还没定时间", Number.isInteger(quotaLeft) ? `今天还能发 ${quotaLeft} 条` : null].filter(Boolean);
+  const approveArgs = { publishId, ...(suggestedAt == null ? {} : { at: suggestedAt }), ...(seen?.length ? { seen } : {}) };
   const half = (label, cmd) => ({
     tag: "column",
     width: "weighted",
@@ -591,8 +599,8 @@ export function buildXhsCard({ publishId, workTitle, cutTitle, title, body = "",
               tag: "button",
               type: "primary",
               width: "fill",
-              text: { tag: "plain_text", content: Number.isFinite(at) ? `${when} 发` : "按建议时间发" },
-              behaviors: commandButton("publish.approve", { publishId }, { key: `${cardKey}:publish.approve`, now }),
+              text: { tag: "plain_text", content: Number.isFinite(at) ? `${when} 发` : suggestedAt == null ? "按建议时间发" : `按建议时间发 · ${formatWhen(suggestedAt, now)}` },
+              behaviors: commandButton("publish.approve", approveArgs, { key: `${cardKey}:publish.approve`, now }),
             },
             { tag: "column_set", columns: [half("现在发", "publish.now"), half("我自己发", "publish.manual")] },
           ]),

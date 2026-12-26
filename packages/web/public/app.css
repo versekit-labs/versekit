@@ -380,3 +380,18 @@ video.cv{pointer-events:none}
 .cvlist{display:grid;gap:6px}
 [data-cover-overlay]{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
 [data-cover-overlay] img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px}
+/* 选时间的小窗：日历改时间、确认前选时间共用 */
+.tp{position:absolute;z-index:25;width:300px;padding:14px;border:1px solid var(--ctl);border-radius:12px;background:var(--paper);box-shadow:0 10px 28px rgb(26 28 31/.18);font-size:13px}
+.tp h2{margin:0;font-size:14px;line-height:1.4;font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--ink)}
+.tp .who{margin:4px 0 0;color:var(--ink2);line-height:1.5}
+.tp .f{display:grid;grid-template-columns:1.35fr 1fr;gap:8px;margin-top:12px}
+.tp label{display:grid;gap:4px;font-size:12px;color:var(--ink2);min-width:0}
+.tp input{box-sizing:border-box;width:100%;height:36px;min-width:0;padding:0 8px;border:1px solid var(--ctl);border-radius:7px;background:var(--paper);color:var(--ink);font:inherit;font-size:14px}
+.tp input[aria-invalid=true]{border-color:var(--bad)}
+.tp .err{display:block;margin:10px 0 0;color:var(--bad);line-height:1.5}
+.tp .use{min-height:32px;padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--ink);text-align:left;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.tp .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.tp .btn{min-height:34px;padding:0 12px;border-radius:7px;border:1px solid var(--ctl);background:var(--paper);font-size:13px}
+.tp .btn.pri{background:var(--ink);border-color:var(--ink);color:#fffffe;font-weight:600}
+.tp .btn:disabled{opacity:.45;cursor:default}
+@media (max-width:640px){.tp{position:fixed;left:0!important;right:0;top:auto!important;bottom:0;width:auto;max-height:100vh;overflow:auto;padding:18px 16px 22px;border-radius:14px 14px 0 0}.tp input{height:44px;font-size:16px}.tp .btn,.tp .use{min-height:44px}.tp .acts .btn{flex:1}}

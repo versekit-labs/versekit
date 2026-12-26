@@ -27,7 +27,7 @@ function account(platform = "tiktok") {
 }
 function pub(accountId, scheduledAt) {
   const work = store.createWork({ title: `作品 ${++seq}`, assetPath: "/tmp/a.mp4" });
-  return store.createPublish({ workId: work.id, accountId, scheduledAt }).id;
+  return store.createPublish({ timeSource: "user", workId: work.id, accountId, scheduledAt }).id;
 }
 /** 明天 00:00 本地时间，用来让「一天」的边界可控。 */
 const tomorrow = () => {

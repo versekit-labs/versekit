@@ -26,6 +26,7 @@ function as(home) {
   process.env.HIFABU_HOME = home;
 }
 const store = await import("../src/store.mjs");
+const { shownArgs } = await import("./approve-shown.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createDeliveryHandlers, formatDelivery, formatWorkPush } = await import("../src/maker-handlers.mjs");
 const { setLoginRecording } = await import("../src/adapters.mjs");
@@ -279,7 +280,7 @@ test("ACC-deliver-04 制作机读到入库摘要与来取时间，同一待确�
   assert.ok(row.lastPullAt > Date.now() - 60e3);
   assert.equal(row.summary.workId, work.id);
   assert.deepEqual(row.summary.drafts.map((d) => [d.platform, d.account]).sort(), [["bilibili", "@b"], ["xiaohongshu", "@x"]]);
-  assert.ok(row.summary.drafts.every((draft) => Number.isFinite(draft.suggestedAt)));
+  assert.ok(row.summary.drafts.every((draft) => draft.suggestedAt === null && draft.timeSource === "system"), "系统排的建议时间不回报给制作机（ACC-user-time-01）");
   assert.deepEqual(row.summary.rejected, []);
   assert.deepEqual((await maker["delivery.list"]()).deliveries.find((d) => d.id === deliveryId), row);
   assert.ok(!JSON.stringify(row).includes(ROOT), "查投递不会带上源文件路径");
@@ -1355,7 +1356,7 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   as(PUBLISHER);
   const cut = work.cuts[0];
   const [scheduled, published, skipped] = ["bilibili", "youtube", "xiaohongshu"].map((key) => cut.publishes.find(({ platform }) => platform === key));
-  store.approvePublishes({ publishId: scheduled.id });
+  store.approvePublishes(shownArgs({ publishId: scheduled.id }));
   core.transitionPublish(published.id, "notify_pending");
   core.transitionPublish(published.id, "published");
   core.transitionPublish(skipped.id, "skipped");
@@ -1440,7 +1441,7 @@ test("ACC-plugin-fb-19 已确认及已发的成片保留清单去向，CLI 说�
   const douyin = drafts.find(({ platform }) => platform === "douyin");
   store.publishManual({ publishId: xhs.id });
   core.transitionPublish(xhs.id, "published");
-  store.approvePublishes({ publishId: douyin.id });
+  store.approvePublishes(shownArgs({ publishId: douyin.id }));
 
   const id = await submit();
   as(MAKER);
@@ -1844,7 +1845,7 @@ test("ACC-problems-16 再交只撤下清单明确排除的失败和被挡稿", a
     const { id } = store.showWork(workId).cuts[0].publishes.find(({ platform }) => platform === "xiaohongshu");
     const hasProblem = state === "failed" || state === "blocked";
     const priorError = hasProblem ? { error_code: state === "blocked" ? "auth" : "asset_invalid", error_message: "原始失败原因" } : {};
-    store.approvePublishes({ publishId: id });
+    store.approvePublishes(shownArgs({ publishId: id }));
     core.transitionPublish(id, "auto_running");
     if (state !== "auto_running") core.transitionPublish(id, state, { patch: priorError });
     const run = core.open().prepare("SELECT id, state FROM run WHERE kind = 'publish' AND target_id = ?").get(id);
@@ -1912,7 +1913,7 @@ test("ACC-partial-02 发布机接收完整的超长专属标题，报告超量�
     assert.throws(() => publisher["publish.approve"]({ publishId }), (e) => e.code === "publish_blocked");
     publisher["publish.edit"]({ publishId, title: "改短的专属标题" });
     assert.deepEqual(store.publishBlockers([publishId])[publishId], []);
-    assert.equal(publisher["publish.approve"]({ publishId }).approved[0].state, "queued");
+    assert.equal(publisher["publish.approve"](shownArgs({ publishId })).approved[0].state, "queued");
   } finally {
     as(MAKER);
   }
@@ -1971,11 +1972,11 @@ test("ACC-edit-15 / ACC-nolink-01 B 站排队稿错过排期后，网页改正�
   const [cut] = store.showWork(workId).cuts;
   const [{ id: publishId }] = cut.publishes;
   const originalAsset = resolvePublishAsset(publishId).asset;
-  const { runId, scheduledAt } = publisher["publish.approve"]({ publishId }).approved[0];
+  const { runId, scheduledAt } = publisher["publish.approve"](shownArgs({ publishId })).approved[0];
   assert.ok(scheduledAt > Date.now());
   const linked = "旧文案的链接 assurelane.ai";
   const edit = (body) => ({ platforms: { [publishId]: { body } } });
-  publisher["cut.edit"]({ cutId: cut.id, rev: cut.rev, ...edit(linked) });
+  publisher["cut.edit"]({ cutId: cut.id, rev: store.showWork(workId).cuts[0].rev, ...edit(linked) });
   assert.equal(resolvePublishCopy(publishId).body, linked);
 
   const redelivery = manifest("v2");
@@ -2020,7 +2021,7 @@ test("ACC-edit-15 / ACC-nolink-01 B 站排队稿错过排期后，网页改正�
     assert.equal(row.body, body);
     assert.deepEqual(row.blockers, []);
 
-    const approved = publisher["publish.approve"]({ publishId }).approved[0];
+    const approved = publisher["publish.approve"](shownArgs({ publishId })).approved[0];
     assert.notEqual(approved.runId, runId);
     const input = publishInputFor(publishId);
     assert.equal(input.copy.body, body);
@@ -2056,7 +2057,7 @@ test("ACC-relogin-04 投递回报：3 个登录过期账号合并成 3 个提醒
   // 用户可以先在发布机确认，再登录，无需重新交付。
   as(PUBLISHER);
   const work = store.showWork(store.getRelayDelivery(row.id).workId);
-  const approved = publisher["publish.approve"]({ cutId: work.cuts[0].id });
+  const approved = publisher["publish.approve"](shownArgs({ cutId: work.cuts[0].id }));
   assert.ok(approved.approved.length + approved.perItem.length === 3);
   assert.ok(approved.approved.every((p) => p.waitingForLogin));
   for (const id of ids) store.setAccountState(id, "ok");
@@ -2230,12 +2231,14 @@ test("ACC-publish-at-01/03/05/06/07/09/10 交片按账号排、过期顺延、�
   for (const cut of ["过去一分钟", "过去五天"]) assert.equal(find(cut, b1.id).result, "shifted");
   assert.equal(find("过去一分钟", b1.id).suggestedAt, now + 60e3);
   assert.equal(find("过去五天", b1.id).suggestedAt, now + 11 * 60e3);
-  assert.equal(receipt.summary.drafts.find(({ platform }) => platform === "xiaohongshu").suggestedAt, now + 60e3 + 2 * 864e5);
+  const planned = receipt.summary.drafts.find(({ platform }) => platform === "xiaohongshu");
+  assert.deepEqual([planned.suggestedAt, planned.timeSource], [null, "system"]);
   const output = formatDelivery(receipt, { showCuts: true }).join("\n");
   assert.match(output, /收到时排在 .*原定 2027-01-04T21:00:00\+08:00/);
   assert.match(output, /之后在发布机上改过的时间这里不会更新/);
 
   as(PUBLISHER);
+  assert.equal(store.getPublish(planned.publishId).scheduled_at, now + 60e3 + 2 * 864e5);
   const { workId } = receipt.summary;
   const show = () => publisher["work.show"]({ workId, group: group.id }).work.cuts.find(({ title }) => title === "正常和撞车");
   const [first, second] = [b1, b2].map(({ id }) => receipt.summary.drafts

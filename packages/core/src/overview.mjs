@@ -10,7 +10,7 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
-import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES } from "./store.mjs";
+import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES, suggestedSchedule, timeView } from "./store.mjs";
 import { copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
@@ -548,6 +548,7 @@ function todayRows(conn, groupId) {
   return conn
     .prepare(
       `SELECT p.id, p.state, p.mode, p.scheduled_at AS scheduledAt, p.published_at AS publishedAt, p.updated_at AS updatedAt,
+              p.requested_at, p.time_source, COALESCE(c.rev, 0) AS rev,
               p.error_code, p.error_message, p.acked_at, p.external_url AS url, p.work_id AS workId, p.cut_id AS cutId, p.overrides_json,
               p.account_id AS accountId, a.platform, a.handle, a.state AS accountState, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, a.group_id AS groupId,
               w.title AS workTitle, c.title AS cutTitle, v.language
@@ -576,6 +577,14 @@ const baseItem = (r) => ({
   state: r.state,
   scheduledAt: r.scheduledAt,
 });
+
+/** 等确认、有人定过时间的稿，过期了显示顺延后的时间，和作品页、和确认时核对的是同一个。 */
+function shownTime(row, now) {
+  const view = timeView(row, now);
+  if (!view.seen || view.timeSource === "system") return view;
+  const { at, originalAt, shifted } = suggestedSchedule(row, now);
+  return { ...view, scheduledAt: at, ...(shifted ? { originalAt, shifted } : {}) };
+}
 
 /**
  * 「现在要我做什么」：四块 + 其他组的待办数。只读，不改任何状态；数字在这里算好，Web 和卡片只渲染。
@@ -610,6 +619,7 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
   const pausedSet = new Set(pausedAccountIds());
   const item = (r) => ({
     ...baseItem(r),
+    ...shownTime({ ...r, scheduled_at: r.scheduledAt, account_id: r.accountId }, now),
     ...verificationFields(r.id, r.state, now),
     paused: pausedSet.has(r.accountId),
     ...(r.state === "queued" && r.accountState === "expired" ? { waitingForLogin: true } : {}),

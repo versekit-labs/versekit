@@ -61,6 +61,7 @@ VALUE_FLAGS.add("--items");
 VALUE_FLAGS.add("--hours");
 VALUE_FLAGS.add("--request-id");
 VALUE_FLAGS.add("--time-zone");
+VALUE_FLAGS.add("--seen"); // 确认发布的核对标记，只有完整版用，不进制作机插件
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -2030,7 +2031,7 @@ async function cmdReschedule(log) {
   }
   if (human) {
     console.log(data.saved ? `已改 ${data.moved.length} 条（请求编号 ${data.requestId}）` : "时间没有变化，什么都没改");
-    for (const m of data.moved) console.log(`  ${rescheduleLabel(m.platform).padEnd(10)}${fmtTime(m.from)} → ${fmtTime(m.to)}  ${m.publishId}`);
+    for (const m of data.moved) console.log(`  ${rescheduleLabel(m.platform).padEnd(10)}${m.from === m.to ? `${fmtTime(m.to)}（${m.timeSource === "user" ? "已定" : "恢复原来的来源"}）` : `${fmtTime(m.from)} → ${fmtTime(m.to)}`}  ${m.publishId}`);
     // 不拼成一行命令：各系统的引号规则不一样。
     if (data.saved) console.log(`撤销数据（存成文件后用 --items 传回）：\n${JSON.stringify(data.undo)}`);
   } else out(data);
@@ -2053,7 +2054,7 @@ async function cmdPublish() {
     });
     if (human && data.quota) {
       // 日历口径（作品页的周 / 月视图同一份数据）：时间、状态、平台、作品·成片。
-      for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
+      for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.state === "pending_confirm" && r.timeSource === "system" ? "建议时间，还没定  " : ""}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
       if (!data.rows.length) console.log("这段时间没有安排");
       for (const q of data.quota) console.log(`额度 ${q.day} ${q.platform} ${q.used} / ${q.cap}${q.over ? "  超了" : ""}`);
     } else if (human) {
@@ -2069,11 +2070,14 @@ async function cmdPublish() {
   if (sub === "approve") {
     const cutId = val("--cut");
     const publishId = val("--publish") ?? (!cutId ? pos[2] : undefined);
-    if (!cutId && !publishId) throw new Error("用法：hifabu publish approve --cut <cutId> | --publish <publishId> [--now]");
+    if (!cutId && !publishId && !val("--seen")) throw new Error(`用法：${findCommand("publish.approve").cli.usage}`);
     const when = val("--when");
     if (Object.hasOwn(flags, "--when") && !when) throw new Error("--when 要给发布方式，例如 next_available");
     if (when && has("--now")) throw new Error("--now 和 --when 只能选一个");
-    const data = await send("publish.approve", { cutId, publishId, when: has("--now") ? "now" : when }, { log });
+    // 没人定过时间的稿：不带 --at 会给出具体时间和一条带核对标记的命令，看过再运行它才确认（ACC-user-time-02）。
+    const at = parseSchedule(val("--at"));
+    const seen = val("--seen")?.split(",").filter(Boolean);
+    const data = await send("publish.approve", { cutId, publishId, when: has("--now") ? "now" : when, ...(at != null ? { at } : {}), ...(seen?.length ? { seen } : {}) }, { log });
     if (human) {
       if (data.blocked?.length) console.log(data.message ?? [`已确认 ${data.approved.length} 条`,
         ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
@@ -2670,7 +2674,7 @@ function usage() {
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
       ...["retry", "approve", "skip", "unskip", "drop", "restore", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
-      "      单条确认可用 --when next_available，按当前能发的最近时间排上",
+      "      单条确认可用 --when next_available，按当前能发的最近时间排上；没人定过时间的先给出具体时间，看过再确认",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
       `  ${findCommand("publish.reschedule").cli.usage}`,
@@ -2746,7 +2750,7 @@ try {
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   const details = {};
-  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "requestId"]) if (err[key] != null) details[key] = err[key];
+  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "requestId"]) if (err[key] != null) details[key] = err[key];
   if (human) {
     console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
     for (const c of err.conflicts ?? []) console.error(`  ${rescheduleLabel(c.platform)}  ${c.publishId}：${c.reason}`);
