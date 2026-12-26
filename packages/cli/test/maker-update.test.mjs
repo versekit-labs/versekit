@@ -139,7 +139,7 @@ test("ACC-plugin-update-03: report unmodifiable settings and keep checking when 
 });
 
 test("ACC-plugin-update-04: verify trusted target, refreshed marketplace and actual installation", async (t) => {
-  for (const label of ["upgrade", "current session", "stale cache", "silent refresh failure", "silent install failure", "stale release", "wrong disk version"]) {
+  for (const label of ["upgrade", "current session", "stale cache", "silent refresh failure", "silent install failure", "stale release", "running a newer version", "wrong disk version"]) {
     await t.test(label, async (t) => {
       const f = fixture(t);
       const market = join(f.root, "market-cache");
@@ -171,16 +171,16 @@ test("ACC-plugin-update-04: verify trusted target, refreshed marketplace and act
           assert.fail(command);
         }
       };
-      const plugin = f.plugin({ run, currentVersion: () => label === "current session" ? "0.3.37" : "0.3.25",
+      const plugin = f.plugin({ run, currentVersion: () => ({ "current session": "0.3.37", "running a newer version": "0.3.38" })[label] ?? "0.3.25",
         request: async (url) => {
           assert.equal(url, official);
           return Response.json(manifest(label === "stale release" ? "0.3.25" : "0.3.37"));
         } });
       const errors = { "stale cache": "plugin_marketplace_stale", "silent refresh failure": "plugin_marketplace_refresh_failed",
-        "silent install failure": "plugin_install_failed", "stale release": "plugin_marketplace_stale", "wrong disk version": "plugin_version_mismatch" };
+        "silent install failure": "plugin_install_failed", "stale release": "plugin_marketplace_stale", "running a newer version": "plugin_marketplace_stale", "wrong disk version": "plugin_version_mismatch" };
       if (errors[label]) {
         await assert.rejects(plugin.upgrade("0.3.37"), { code: errors[label] });
-        if (label === "stale release") assert.deepEqual(calls, []);
+        if (["stale release", "running a newer version"].includes(label)) assert.deepEqual(calls, []);
         if (label === "stale cache") assert.ok(!calls.includes("plugin update hifabu@hifabu"));
         return;
       }
