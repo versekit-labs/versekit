@@ -28,7 +28,7 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getAccount, getBinding, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile, egressRevision } from "./store.mjs";
+import { getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile, egressRevision } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
 import { startAutoUpdate, buildInfo, displayVersion, hasLocalUpdateSource } from "./update.mjs";
@@ -901,6 +901,36 @@ export async function startDaemon({ socketPath = paths().socket, ...options } = 
   }
 }
 
+const ROLLBACK_GRACE_MS = 10 * 60_000;
+
+export function canClaimInternationalPublish({ state = paths().state, prefix, startedAt, now = Date.now(), processAlive = pidIsAlive }) {
+  const update = join(state, "update.lock");
+  const install = join(state, "install.in-progress");
+  const active = (file) => {
+    try {
+      const pid = Number(readFileSync(file, "utf8").trim());
+      return Number.isSafeInteger(pid) && pid > 0 && processAlive(pid);
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+  };
+  if (active(update) || active(install)) return false;
+  return now - startedAt >= ROLLBACK_GRACE_MS ||
+    !(existsSync(update) || existsSync(install) || (prefix && existsSync(join(prefix, "app.prev"))));
+}
+
+function pidIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM") return true;
+    throw error;
+  }
+}
+
 async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, offline = false, autoUpdate = null, inbox = null, statsAccess = null }) {
   // 离线服务不访问任何外部：登录成功也不探测出口位置（#325）。
   setLoginRecording(!offline);
@@ -910,6 +940,10 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     channels = [];
     handlers = offlineHandlers(handlers);
   }
+  const startedAt = Date.now();
+  const app = fileURLToPath(new URL("../../../", import.meta.url));
+  const prefix = readEnv("HIFABU_PREFIX") || (basename(app) === "app" ? dirname(app.replace(/[\\/]$/, "")) : null);
+  if (runQueue) migrateInternationalSubmissions();
   const stats = runQueue && statsAccess ? createStatsPusher({ access: statsAccess, log, canReadPosts: () => !runner.collecting }) : null;
   const runner = createRunner({
     handlers,
@@ -917,6 +951,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     heldCollectionLanes: stats?.heldLanes,
     onCollectionFinished: () => { void stats?.pulse({ collected: true }); },
     canClaimPublish: handlers.canClaimPublish,
+    canClaimInternationalPublish: () => canClaimInternationalPublish({ prefix, startedAt }),
     // When the queue gives up on a publish, the row has to end somewhere a person can see.
     onRunFailed: (run, err) => {
       if (run.kind === "publish") applyTerminalFailure(run.target_id, err);
@@ -975,7 +1010,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
       .then((ids) => { if (ids.length) log(`接管了 ${ids.length} 个遗留的账号浏览器：${ids.join(", ")}（空闲后自动回收）`); })
       .catch((err) => log(`接管遗留账号浏览器失败：${err.message}`));
     const sweep = () => stuckSweep ??= browsers
-      .then(() => sweepStuckPublishesWithBrowser({ timeoutMs: publishTimeoutMs(), recordedPublishError: handlers.recordedPublishError }))
+      .then(() => sweepStuckPublishesWithBrowser({ timeoutMs: publishTimeoutMs(), recordedPublishError: handlers.recordedPublishError, recoverRecordedPublish: handlers.recoverRecordedPublish }))
       .then(({ failed }) => {
         for (const publishId of failed) log(`[publish] 总时限到：${publishId} 已标为失败（${getPublishRow(publishId)?.error_code}）`);
       })

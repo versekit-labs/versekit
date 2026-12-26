@@ -17,13 +17,19 @@ import { isAbsolute, resolve } from "node:path";
 import { getPublish } from "../../core/src/store.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
-import { resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
+import { publishSubmissionLedger, resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
 import { openAccount, browserReady, evidencePath, sleep, findOpenTab } from "../../driver-browser/src/index.mjs";
 import { createWebList, listTimestamp } from "../../driver-browser/src/web-list.mjs";
 
 const UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?lang=en";
 const CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content";
 const LOGIN_DETAIL = "TikTok 登录过期：在浏览器里登录后重试";
+
+const submissions = publishSubmissionLedger("tiktok");
+const unconfirmed = (detail, cause) => new AdapterError("result_unconfirmed",
+  `已在 TikTok 尝试发布。请到 TikTok Studio 的作品管理核对。${detail ? ` ${detail}` : ""}`, { cause });
+const publishClickError = (id) => submissions.hasPublishClick(id) ? unconfirmed() : null;
+const POST_PROBLEM = /达到上限|发布太频繁|too many|try again later|rate limit|不符合|违反|violat|not eligible|can't post|cannot post/i;
 
 /** TikTok 文案上限；话题另算，截断文案时给话题留位置，避免发出后才被平台截掉。 */
 export const MAX_CAPTION_CHARS = 2200;
@@ -465,10 +471,15 @@ async function withEvidence(tab, accountId, tag, err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onNote, tab: injectedTab = null } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onNote, beforeSubmit, tab: injectedTab = null } = {}) {
   requirePublishId(publishId);
   let tab = null;
   let accountId = null;
+  let reservation;
+  const check = () => {
+    signal?.throwIfAborted();
+    beforeSubmit?.();
+  };
 
   try {
     const row = load(publishId, givenCopy ?? undefined);
@@ -506,7 +517,19 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       };
     }
 
-    tab = injectedTab ?? await openAccount({ accountId, onNote });
+    const recorded = publishClickError(publishId);
+    if (recorded) throw recorded;
+    check();
+    const driver = injectedTab ?? await openAccount({ accountId, onNote });
+    // Every press can be delayed by the browser driver (e.g. mouseMoved).
+    tab = Object.create(driver);
+    tab.click = (point, { beforePress } = {}) => {
+      check();
+      return driver.click(point, { beforePress: () => {
+        check();
+        return beforePress?.();
+      } });
+    };
     const startUpload = async () => {
       await uiStep("打开 TikTok Studio 上传页", () => tab.goto(UPLOAD_URL));
       steps.push("打开 TikTok Studio 上传页");
@@ -640,27 +663,30 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
     steps.push(aiStep);
 
-    await clickOn(tab, findButton, T.post, "发布");
+    const post = await pointOrNull(tab, findButton, T.post);
+    if (!post) throw new AdapterError("flaky_ui", "TikTok Studio 上找不到「发布」，页面可能改版了");
+    await tab.click(post, { beforePress: () => {
+      reservation = submissions.reserve(publishId, check);
+      if (!reservation) throw unconfirmed();
+      check();
+    } });
 
-    // 发布后平台先做内容检查；有时会弹「仍然发布 / Post now」。以跳进作品管理页为准，而不是点了按钮。
     const end = Date.now() + 180e3;
+    let continued = false;
     for (;;) {
-      if (await tab.eval(onContentPage).catch(() => false)) break;
-      const again = await pointOrNull(tab, findButton, T.postNow);
-      if (again) {
-        await tab.click(again);
-        await sleep(900);
-      }
-      if (Date.now() > end) {
-        const body = await tab.eval(pageText).catch(() => "");
-        if (/达到上限|发布太频繁|too many|try again later|rate limit/i.test(body)) {
-          throw new AdapterError("quota", "TikTok 提示发布频率受限，稍后再试");
+      check();
+      if (await tab.eval(onContentPage)) break;
+      const body = await tab.eval(pageText);
+      const problem = String(body ?? "").split("\n").find((line) => POST_PROBLEM.test(line));
+      if (problem) throw unconfirmed(problem.trim().slice(0, 300));
+      if (!continued) {
+        const again = await pointOrNull(tab, findButton, T.postNow);
+        if (again) {
+          continued = true;
+          await tab.click(again);
         }
-        if (/不符合|违反|violat|not eligible|can't post|cannot post/i.test(body)) {
-          throw new AdapterError("platform_reject", "TikTok 没有通过这条内容");
-        }
-        throw new AdapterError("flaky_ui", "点了发布，三分钟内没有跳到作品管理页");
       }
+      if (Date.now() > end) throw unconfirmed("三分钟内没有跳到作品管理页。");
       await sleep(2000);
     }
 
@@ -695,6 +721,10 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       ...(notes.length ? { notes } : {}),
     };
   } catch (err) {
+    if (reservation && err.code !== "result_unconfirmed") {
+      const detail = String(err.message ?? err).slice(0, 300);
+      err = unconfirmed(detail, err);
+    }
     throw await withEvidence(tab, accountId, "tiktok-publish", err);
   } finally {
     if (!injectedTab) await tab?.close().catch(() => {});
@@ -863,6 +893,8 @@ export function createLoginStatus({ find = findOpenTab } = {}) {
 
 export default {
   platform: "tiktok",
+  publishClickError,
+  clearPublishClick: submissions.clearPublishClick,
   capabilities: {
     cover: { slots: BUILTIN_COVER_SLOTS.tiktok },
     publish: "web",

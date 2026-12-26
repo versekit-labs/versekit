@@ -1058,11 +1058,9 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
   const { check } = release;
   if (check.upToDate) return { ok: true, updated: false, message: "已是最新", version: current.version, display: updates.displayVersion(current), commit: current.commit };
 
-  takeLock();
   const previous = meta ?? { label: labelOf(env), manager: detectManager(env), port: DEFAULT_PORT, offline: false };
   const { port, offline } = previous;
-  const work = mkdtempSync(join(layout.prefix, ".update-"));
-  updates.patchState({ in_progress: { since: Date.now(), to: check.latest } });
+  let work;
   const oldLabel = updates.displayVersion(current);
   const failed = (reason, extra = {}) => {
     const rolledBack = extra.restored !== false && !extra.untouched;
@@ -1075,7 +1073,11 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     log(message);
     return { ok: false, updated: false, rolledBack, message, reason, ...extra };
   };
+  // 新进程用更新锁识别自动回滚窗口。保留到新版自检或回滚完成，连准备目录失败也要释放。
+  takeLock();
   try {
+    work = mkdtempSync(join(layout.prefix, ".update-"));
+    updates.patchState({ in_progress: { since: Date.now(), to: check.latest } });
     log(`${check.message}，开始更新（${current.version} → ${check.latestVersion}）`);
     const installerName = updates.installerName(process.platform);
     const installer = join(work, installerName);
@@ -1120,9 +1122,12 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     log(message);
     return { ok: true, updated: true, message, version: now.version, display: updates.displayVersion(now), commit: now.commit, commits: check.commits, notes: check.notes };
   } finally {
-    updates.patchState({ in_progress: null });
-    rmSync(work, { recursive: true, force: true });
-    rmSync(lockFile(), { force: true });
+    try {
+      updates.patchState({ in_progress: null });
+      if (work) rmSync(work, { recursive: true, force: true });
+    } finally {
+      rmSync(lockFile(), { force: true });
+    }
   }
 }
 

@@ -8,6 +8,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
+import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger } from "./publish-flow.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
@@ -3077,7 +3078,16 @@ function admit(row, { now, immediate, schedule }) {
   if ([MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, TIKTOK_APP_RECONFIRM].includes(row.error_code)) {
     Object.assign(patch, { error_code: null, error_message: null });
   }
-  if (row.platform === TIKTOK_API) recordTikTokSubmission(row.id, false);
+  if (INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) &&
+      (publishSubmissionLedger(row.platform).hasPublishClick(row.id) || row.error_code === "result_unconfirmed")) {
+    const message = intlReviewMessage(row.platform);
+    transitionPublish(row.id, "notify_pending", {
+      reason: "result_unconfirmed",
+      patch: { approved_now: 0, error_code: "result_unconfirmed", error_message: message },
+    });
+    return { publishId: row.id, platform: row.platform, handle: row.handle, state: "notify_pending",
+      scheduledAt: row.scheduled_at, runAfter: null, runId: null };
+  }
   if (row.platform === "shipinhao" && row.mode === "draft") patch.mode = "auto";
   transitionPublish(row.id, "queued", { reason, patch });
   const runAfter = at > now ? at : null;
@@ -3120,6 +3130,87 @@ export const hasTikTokSubmission = (publishId) => readMeta(tiktokSubmissionKey(p
 export function recordTikTokSubmission(publishId, submitted) {
   if (submitted) putMeta(tiktokSubmissionKey(publishId), true);
   else open().prepare("DELETE FROM meta WHERE key = ?").run(tiktokSubmissionKey(publishId));
+}
+
+const intlReviewMessage = (platform) =>
+  `${platformName(platform)} 可能已收到这条稿。请先到平台核对发布结果，系统不会自动重发。`;
+const intlExecutionKey = (id) => `publish.execution.${id}`;
+const latestRunningEvent = (id) => open().prepare(
+  `SELECT rowid FROM event WHERE publish_id=? AND type='publish.state_changed'
+    AND json_extract(payload_json, '$.to') IN ('auto_running', 'draft_running') ORDER BY rowid DESC LIMIT 1`,
+).get(id)?.rowid ?? null;
+
+export function recordInternationalExecution(run, { claim = false, running = false } = {}) {
+  const key = intlExecutionKey(run.target_id);
+  const previous = claim ? null : readMeta(key);
+  if (!claim && previous?.runId !== run.id) return;
+  putMeta(key, {
+    runId: run.id,
+    claimedAt: claim ? run.heartbeat_at : previous.claimedAt,
+    attempts: run.attempts,
+    heartbeat: run.heartbeat_at,
+    runningEvent: claim || running ? latestRunningEvent(run.target_id) : previous.runningEvent,
+  });
+}
+
+export function matchesInternationalExecution(run, event = latestRunningEvent(run.target_id)) {
+  const mark = readMeta(intlExecutionKey(run.target_id));
+  return mark?.runId === run.id && mark.attempts === run.attempts &&
+    mark.heartbeat === run.heartbeat_at && mark.runningEvent === event;
+}
+
+/** Recheck each eligible row on every startup, including after a downgrade and re-upgrade. */
+export function migrateInternationalSubmissions() {
+  const conn = open();
+  return inTransaction(() => {
+    const rows = conn.prepare(
+      `SELECT p.id, p.state, p.error_code, a.platform,
+              (SELECT MAX(e.rowid) FROM event e WHERE e.publish_id=p.id AND e.type='publish.state_changed'
+                AND json_extract(e.payload_json, '$.to') IN ('auto_running','draft_running')) AS started,
+              (SELECT MAX(e.rowid) FROM event e WHERE e.publish_id=p.id AND e.type='publish.state_changed'
+                AND json_extract(e.payload_json, '$.reason')='manual_retry') AS manual_retry
+         FROM publish p JOIN account a ON a.id=p.account_id
+        WHERE a.platform IN (SELECT value FROM json_each(?))
+          AND p.state IN ('queued','auto_running','draft_running','failed')`,
+    ).all(JSON.stringify(INTERNATIONAL_SUBMISSION_PLATFORMS));
+    const latestRun = conn.prepare(
+      `SELECT * FROM run WHERE kind='publish' AND target_type='publish' AND target_id=?
+        ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    );
+    const stopRuns = conn.prepare(
+      `UPDATE run SET state='canceled', lease_until=NULL, last_error=?
+        WHERE kind='publish' AND target_type='publish' AND target_id=? AND state IN ('queued','running')`,
+    );
+    for (const row of rows) {
+      const ledger = publishSubmissionLedger(row.platform);
+      const submission = ledger.read(row.id);
+      if (row.state === "failed" && (row.error_code === "result_unconfirmed" ||
+          ![null, "timeout", "unknown", "network_unreachable", "flaky_ui"].includes(row.error_code))) continue;
+      const running = ["auto_running", "draft_running"].includes(row.state);
+      if (!submission && !running && (!row.started || row.started < row.manual_retry || row.error_code === "quota")) continue;
+
+      const run = latestRun.get(row.id);
+      if (submission && row.state !== "failed") {
+        // A restarted daemon can recover an interrupted submission before the old lease's deadline.
+        if (run?.state === "running") conn.prepare("UPDATE run SET lease_until=0 WHERE id=?").run(run.id);
+        continue;
+      }
+      if (!submission && run && matchesInternationalExecution(run, row.started)) continue;
+      const message = intlReviewMessage(row.platform);
+      if (row.state === "failed") {
+        conn.prepare("UPDATE publish SET error_code='result_unconfirmed', error_message=?, updated_at=? WHERE id=?")
+          .run(message, Date.now(), row.id);
+        emit({ type: "publish.attempt_failed", severity: "warn", publishId: row.id,
+          payload: { error_code: "result_unconfirmed", message } });
+      } else {
+        transitionPublish(row.id, "notify_pending", {
+          reason: "result_unconfirmed",
+          patch: { error_code: "result_unconfirmed", error_message: message },
+        });
+      }
+      stopRuns.run(message, row.id);
+    }
+  }, { immediate: true });
 }
 
 function tiktokRotationRows(conn) {
@@ -3293,11 +3384,19 @@ export function recordConfirmedPublish(row, { reason, patch, collectAt }) {
   });
 }
 
-export function requeuePublish(row, patch) {
+export function requeuePublish(row, patch, clearSubmission) {
   return inTransaction(() => {
+    const current = getPublish(row.id);
+    if (current?.state === "queued") return false;
+    if (current?.state !== row.state || current.updated_at !== row.updated_at ||
+        current.error_code !== row.error_code) {
+      throw coded("publish_changed", "这条稿的状态已经变了，请刷新后查看");
+    }
     transitionPublish(row.id, "queued", { reason: "manual_retry", patch });
+    clearSubmission?.();
     queuePublish(row);
-  });
+    return true;
+  }, { immediate: true });
 }
 
 export function dropPublish({ publishId }) {
@@ -3354,7 +3453,13 @@ export function restorePublish({ publishId }, preflightDraft) {
     }
     transitionPublish(publishId, "pending_confirm", {
       reason: RESTORED_BY_OPERATOR,
-      patch: { error_code: null, error_message: null, approved_now: 0, fallback_reason: null, skipped_individually: 0 },
+      patch: {
+        error_code: INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) && row.error_code === "result_unconfirmed"
+          ? row.error_code : null,
+        error_message: INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) && row.error_code === "result_unconfirmed"
+          ? row.error_message : null,
+        approved_now: 0, fallback_reason: null, skipped_individually: 0,
+      },
     });
     const reconfirmReason = row.error_code === "result_unconfirmed" ? restoredReviewMessage(row.platform) : null;
     return {

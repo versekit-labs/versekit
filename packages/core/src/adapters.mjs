@@ -10,14 +10,14 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence, publishSubmissionLedger, submissionTransaction, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { getAccount, migrateShipinhaoDrafts, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
+import { getAccount, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
 import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
 
@@ -303,7 +303,96 @@ export function buildHandlers(adapters, {
     return adapter;
   };
 
+  async function recoverRecordedPublish(row, stillCurrent = () => true, finishRecovery = () => {}) {
+    const adapter = byPlatform.get(row.platform);
+    const recover = adapter?.adapter.recoverSubmission;
+    if (!recover && !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform)) return null;
+    const ledger = publishSubmissionLedger(row.platform);
+    const samePublish = () => {
+      const current = getPublishRow(row.id);
+      return stillCurrent() && current?.state === row.state && current.updated_at === row.updated_at ? current : null;
+    };
+    let original = ledger.read(row.id);
+    if (!original) return null;
+    let ownsRead = false;
+    let recovered;
+    if (recover && original.platformId && original.recoveryUntil === undefined) {
+      // Spend the one read before talking to the platform. An interrupted read
+      // leaves a deadline, after which another worker can record an unknown result.
+      original = submissionTransaction(() => samePublish()
+        ? ledger.startRecovery(row.id, original, Date.now() + timeoutMs)
+        : null);
+      if (!original) return { skipped: true };
+      ownsRead = true;
+      const controller = new AbortController();
+      const deadline = Promise.withResolvers();
+      const timer = setTimeout(() => {
+        deadline.resolve(null);
+        controller.abort();
+      }, timeoutMs);
+      try {
+        recovered = await Promise.race([
+          recover({ publishId: row.id, accountId: row.account_id, signal: controller.signal }),
+          deadline.promise,
+        ]);
+      } catch (err) {
+        log(`[publish] ${row.platform} ${row.id} 没能回读提交结果（${toAdapterError(err).code}）`);
+      } finally {
+        clearTimeout(timer);
+      }
+    } else if (original.recoveryUntil > Date.now()) {
+      return { skipped: true };
+    }
+    const saveRecovery = () => submissionTransaction(() => {
+      const current = samePublish();
+      if (!current || ledger.read(row.id)?.revision !== original.revision) return { skipped: true };
+      const status = recovered?.status;
+      if (status === "success" || status === "draft") {
+        if (current.state === "queued") {
+          transitionPublish(row.id, status === "draft" ? "draft_running" : "auto_running");
+        } else if (current.state === "draft_running" && status === "success") {
+          transitionPublish(row.id, "draft_pending");
+        } else if (current.state === "auto_running" && status === "draft") {
+          transitionPublish(row.id, "draft_running");
+        }
+        applyPublishResult(row.id, recovered.result, undefined, {
+          collect: adapter.collect !== "none" && !(["api", "web"].includes(adapter.list) && postStorageReady()),
+        });
+        if (recovered.result.notice?.code) recordNotice(row.id, recovered.result.notice);
+        if (status === "draft" && recovered.result.note) emit({
+          type: "publish.needs_human", publishId: row.id,
+          payload: { kind: "draft_sent", platform: row.platform, message: recovered.result.note },
+          dedupeKey: `publish:${row.id}:draft_sent`,
+        });
+      } else if (status === "failed") {
+        const error = toAdapterError(recovered.error);
+        ledger.clearPublishClick(row.id);
+        recordPublishPause(row.id, row, error);
+        transitionPublish(row.id, "failed", {
+          reason: error.code, patch: { error_code: error.code, error_message: error.message },
+        });
+      } else {
+        const recorded = adapter && recordedPublishError(adapter, row.id);
+        applyPublishError(row.id, recorded?.code === "result_unconfirmed" ? recorded
+          : new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。"));
+      }
+      finishRecovery();
+      const updated = getPublishRow(row.id);
+      return { state: updated.state, ...(updated.error_code ? { error: updated.error_code } : {}) };
+    });
+    try {
+      return saveRecovery();
+    } catch (err) {
+      if (!ownsRead) throw err;
+      // A failed writeback must not open a second read. Keep the spent marker
+      // and let the next sweep record the unconfirmed outcome.
+      ledger.endRecovery(row.id, original);
+      throw err;
+    }
+  }
+
   if (adapters.some((a) => a.publish !== "none")) {
+    handlers.recoverRecordedPublish = recoverRecordedPublish;
     handlers.recordedPublishError = ({ id, platform }) => {
       const adapter = byPlatform.get(platform);
       return adapter && recordedPublishError(adapter, id);
@@ -338,7 +427,15 @@ export function buildHandlers(adapters, {
 
       const adapter = adapterFor(publishId);
       // 租约重领时，先保留上次点击的未确认结果，无论账号或文案后来发生了什么变化。
+      const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
+      const stillCurrent = () => !tracked || !run.id || Boolean(open().prepare(
+        "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=?",
+      ).get(run.id, run.attempts ?? 0));
       const recorded = recordedPublishError(adapter, publishId);
+      if (tracked || (recorded && adapter.adapter.recoverSubmission)) {
+        const recovered = await recoverRecordedPublish(row, stillCurrent);
+        if (recovered) return recovered;
+      }
       if (recorded) {
         applyPublishError(publishId, recorded);
         return { state: getPublishRow(publishId)?.state, error: recorded.code };
@@ -396,7 +493,16 @@ export function buildHandlers(adapters, {
       }
 
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
-      if (row.state === "queued") transitionPublish(publishId, running);
+      if (!stillCurrent()) return { skipped: true };
+      if (row.state === "queued") {
+        if (tracked && run.id) {
+          submissionTransaction(() => {
+            if (!stillCurrent()) return;
+            transitionPublish(publishId, running);
+            recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
+          });
+        } else transitionPublish(publishId, running);
+      }
 
       // ACC-pubtimeout-01：进展只续空闲时限。绝对上限仍约束整次发布。
       const controller = new AbortController();
@@ -454,6 +560,9 @@ export function buildHandlers(adapters, {
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
+          ...(tracked ? { beforeSubmit: () => {
+            if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+          } } : {}),
           ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
             if (!label || finished) return;
@@ -487,11 +596,19 @@ export function buildHandlers(adapters, {
         }, undefined, adapter.cover ?? null);
         return adapter.adapter.publish(input);
       });
+      let savingResult = false;
       try {
         const result = await Promise.race([runAdapter, deadline.promise]);
+        if (!stillCurrent()) return { skipped: true };
         if (result?.dryRun) return result;
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
-        const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
+        const saveResult = () => stillCurrent()
+          ? applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" })
+          : null;
+        savingResult = true;
+        const applied = tracked ? submissionTransaction(saveResult) : saveResult();
+        savingResult = false;
+        if (!applied) return { skipped: true };
         if (result?.notice?.code) recordNotice(publishId, result.notice);
         for (const note of input?.coverNotes ?? []) notes.add(note);
         if (Array.isArray(result?.notes)) for (const note of result.notes) notes.add(note);
@@ -508,9 +625,26 @@ export function buildHandlers(adapters, {
         if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
         return applied;
       } catch (err) {
+        if (!stillCurrent()) return { skipped: true };
         const paused = recordPublishPause(publishId, row, err);
         if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
+        }
+        if (tracked) {
+          const submission = publishSubmissionLedger(row.platform).read(publishId);
+          // 已保存的编号可以交给清扫流程只读核对一次，底层查询错误不决定是否核对。
+          if (submission && (savingResult || (err?.code === "result_unconfirmed" &&
+              submission.platformId && submission.recoveryUntil === undefined && adapter.adapter.recoverSubmission))) {
+            if (err.cause?.code === "auth") {
+              recordAccountHealth(row.account_id, { state: "expired" });
+              emit({
+                type: "account.expired", severity: "critical", publishId,
+                payload: { accountId: row.account_id, platform: row.platform, handle: row.handle },
+                dedupeKey: `account:${row.account_id}:expired`,
+              });
+            }
+            throw err;
+          }
         }
         // 视频号发布途中落到二维码页（auth）：同样记一次「过期」，登录时长才算得准。
         if (LOGIN_TRACKED.has(row.platform) && (toAdapterError(err).code === "auth" ||
@@ -518,7 +652,9 @@ export function buildHandlers(adapters, {
           const acct = open().prepare("SELECT * FROM account WHERE id = ?").get(row.account_id);
           recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
         }
-        const disposition = applyPublishError(publishId, err);
+        const saveError = () => stillCurrent() ? applyPublishError(publishId, err) : null;
+        const disposition = tracked ? submissionTransaction(saveError) : saveError();
+        if (!disposition) return { skipped: true };
         const evidence = err?.evidence?.kind === "douyin_description"
           ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
           : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence

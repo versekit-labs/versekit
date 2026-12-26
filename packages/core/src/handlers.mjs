@@ -5,6 +5,7 @@
 // cannot diverge. Adapter work is queued, never awaited here: an HTTP request that waits 20
 // minutes for an upload is a timeout, not a feature.
 
+import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger } from "./publish-flow.mjs";
 import { buildFeedback, feedbackOptions } from "./stats-feedback.mjs";
 import { createSampleHandlers } from "./samples.mjs";
 import { chmodSync, existsSync, statSync } from "node:fs";
@@ -28,7 +29,6 @@ import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copy
 import * as planModel from "./plan.mjs";
 import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, DAILY_MS, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
 import { AdapterError } from "./errors.mjs";
-import { publishSubmissionLedger } from "./publish-flow.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
@@ -428,7 +428,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       });
       row = store.getPublish(publishId);
     }
-    const unconfirmed = store.resultUnconfirmed(row);
+    const guarded = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
+    const ledger = guarded ? publishSubmissionLedger(row.platform) : null;
+    const unconfirmed = store.resultUnconfirmed(row) || Boolean(ledger &&
+      (row.error_code === "result_unconfirmed" || ledger.hasPublishClick(publishId)));
     if (unconfirmed && (!again || retryReady.get(publishId) !== row.updated_at)) {
       if (!checking.has(publishId)) {
         retryReady.delete(publishId);
@@ -443,7 +446,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const message = `这个作品在${platformLabel(row.platform)}已经用「${coveredBy.cutTitle}」${timing}；真要再发一条，加 --again`;
       throw Object.assign(new Error(message), { code: "already_covered" });
     }
-    if (adapters === byPlatform && offline && !adapters.has(row.platform) && row.error_code === "result_unconfirmed") {
+    if (!guarded && adapters === byPlatform && offline && !adapters.has(row.platform) && row.error_code === "result_unconfirmed") {
       return loadAdapters({ only: [row.platform] }).then(({ adapters: installed }) =>
         retryPublish({ publishId, again }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
     }
@@ -453,8 +456,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...(unconfirmed ? { error_code: null, error_message: null } : {}),
     };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
-    if (row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
-    store.requeuePublish(row, patch);
+    if (!guarded && row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
+    const changed = store.requeuePublish(row, patch, guarded && unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined);
+    if (!changed) return { publishId, already: true, state: "queued" };
     retryReady.delete(publishId);
     return { publishId, state: "queued" };
   }

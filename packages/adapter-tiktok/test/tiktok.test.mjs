@@ -87,7 +87,7 @@ test("planPost 从 work/meta 取默认值，标题在前、正文在后", () => 
   });
 });
 
-test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录的用户名核实作品", async () => {
+test("ACC-cover-01 / ACC-acctname-06 / ACC-intl-submit-01/03/05/07 TikTok 网页版用版本封面和已登录的用户名核实作品", async () => {
   core.migrate();
   const db = core.open();
   const now = Date.now();
@@ -103,8 +103,11 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
   setCover(cover);
   const publishId = "p_cover";
   assert.equal((await adapter.publish({ publishId, dryRun: true })).cover, cover);
-  for (const scenario of ["ok", "missing", "rejected", "unknown-owner"]) {
-    setCover(scenario === "missing" ? `${cover}.missing` : cover);
+  for (const scenario of ["ok", "missing", "rejected", "unknown-owner", "disconnected", "ledger-failure", "abort", "continue"]) {
+    adapter.clearPublishClick?.(publishId);
+    const submitTest = ["disconnected", "ledger-failure", "abort", "continue"].includes(scenario);
+    const aborter = new AbortController();
+    setCover(scenario === "missing" || submitTest ? `${cover}.missing` : cover);
     const aiGenerated = scenario !== "missing" && scenario !== "rejected";
     core.open().prepare("UPDATE work SET meta_json = ? WHERE id = (SELECT work_id FROM publish WHERE id = ?)")
       .run(JSON.stringify({ ai_generated: aiGenerated }), publishId);
@@ -113,7 +116,8 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
     const destinations = [];
     let modalOpen = false;
     let caption = "";
-    let aiChecked = scenario === "rejected" || scenario === "unknown-owner";
+    let aiChecked = scenario === "rejected" || scenario === "unknown-owner" || submitTest;
+    let contentChecks = 0;
     const tab = {
       async goto(url) { destinations.push(url); },
       async send() {},
@@ -143,7 +147,10 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
         if (labels?.[0] === "显示更多") return null;
         return labels?.[0] ?? "描述";
       },
-      async click(label) {
+      async click(label, { beforePress } = {}) {
+        if (scenario === "abort" && label === "发布") aborter.abort();
+        await beforePress?.();
+        if (label === "发布") assert.equal(adapter.publishClickError(publishId)?.code, "result_unconfirmed");
         clicks.push(label);
         if (label === "编辑封面") modalOpen = true;
         if (label === "保存" || label === "取消") modalOpen = false;
@@ -151,12 +158,15 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
         if (label === "发布") {
           assert.equal(modalOpen, false);
           assert.equal(aiChecked, aiGenerated);
+          if (scenario === "disconnected") throw new Error("发布回执断线");
         }
       },
       async clear() { caption = ""; },
       async type(value) { caption += value; },
       async key() {},
       async eval(fn) {
+        if (scenario === "continue" && fn.name === "onContentPage") return ++contentChecks > 2;
+        if (scenario === "continue" && fn.name === "pageText") return "正在进行内容检查";
         if (fn.name === "editorText") return caption;
         if (fn.name === "currentVisibility") return "Everyone";
         if (fn.name === "coverPreview") return "default.jpg";
@@ -166,6 +176,36 @@ test("ACC-cover-01 / ACC-acctname-06 TikTok 网页版用版本封面和已登录
         return true;
       },
     };
+    if (scenario === "ledger-failure") {
+      db.exec(`CREATE TEMP TRIGGER fail_tiktok_web_ledger BEFORE INSERT ON meta
+        WHEN NEW.key='publish.submission.tiktok.${publishId}'
+        BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END`);
+      try {
+        await assert.rejects(adapter.publish({ publishId, tab }), /ledger unavailable/);
+      } finally {
+        db.exec("DROP TRIGGER fail_tiktok_web_ledger");
+      }
+      assert.equal(clicks.includes("发布"), false);
+      assert.equal(adapter.publishClickError(publishId), null);
+      continue;
+    }
+    if (scenario === "abort") {
+      await assert.rejects(adapter.publish({ publishId, tab, signal: aborter.signal }));
+      assert.equal(clicks.includes("发布"), false);
+      assert.equal(adapter.publishClickError(publishId), null);
+      continue;
+    }
+    if (scenario === "continue") {
+      assert.equal((await adapter.publish({ publishId, tab })).state, "published");
+      assert.deepEqual(clicks.filter((label) => ["发布", "立即发布"].includes(label)), ["发布", "立即发布"]);
+      continue;
+    }
+    if (scenario === "disconnected") {
+      await assert.rejects(adapter.publish({ publishId, tab }), { code: "result_unconfirmed" });
+      await assert.rejects(adapter.publish({ publishId, tab }), { code: "result_unconfirmed" });
+      assert.equal(clicks.filter((label) => label === "发布").length, 1);
+      continue;
+    }
     if (scenario === "unknown-owner") {
       const stubAdapter = validateAdapter({ ...adapter, publish: (input) => adapter.publish({ ...input, tab }) }, "adapter-tiktok");
       const handlers = buildHandlers([stubAdapter]);
