@@ -69,6 +69,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
     entry = join(installed, "lib", "hifabu.mjs");
     assert.ok(existsSync(join(installed, "lib", "user-feedback.mjs")));
     assert.deepEqual(readFileSync(join(installed, "lib", "maker-stats.mjs")), readFileSync(join(plugin, "lib", "maker-stats.mjs")));
+    assert.deepEqual(readFileSync(join(installed, "lib", "plugin-update.mjs")), readFileSync(join(plugin, "lib", "plugin-update.mjs")));
   }
   const dataDir = join(directory, "cloud");
   const requests = [];
@@ -512,10 +513,12 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
   const scenarios = [
     { label: "newer", latest: "0.10.0", notify: true },
     { label: "automatic", latest: "0.10.0", automatic: true },
+    { label: "suppressed by environment", latest: "0.10.0", automatic: true, disabled: true, notify: true },
+    { label: "offline", latest: "0.10.0", offline: true },
     { label: "current", latest: version },
     { label: "unreachable", failed: true },
   ];
-  for (const { label, latest, notify, failed, automatic } of scenarios) {
+  for (const { label, latest, notify, failed, automatic, disabled, offline } of scenarios) {
     await t.test(label, { timeout: 30_000 }, async (t) => {
       const { exec, listen, temp, until } = offlineCase(t);
       const dir = temp();
@@ -530,15 +533,24 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
       await listen(market, "marketplace");
       const config = join(dir, "claude-config");
       mkdirSync(config);
-      writeFileSync(join(config, "settings.json"), pretty({ extraKnownMarketplaces: { hifabu: { autoUpdate: !!automatic } } }));
+      const source = { source: "url", url: "https://hifabu.com/plugin/marketplace.json" };
+      writeFileSync(join(config, "settings.json"), pretty({ extraKnownMarketplaces: { hifabu: { source, autoUpdate: !!automatic } } }));
+      mkdirSync(join(config, "plugins"));
+      writeFileSync(join(config, "plugins/known_marketplaces.json"), pretty({ hifabu: { source, autoUpdate: !!automatic } }));
       const env = {
         ...process.env,
         HOME: dir,
         CLAUDE_CONFIG_DIR: config,
+        DISABLE_UPDATES: disabled ? "1" : "",
+        DISABLE_AUTOUPDATER: "",
+        FORCE_AUTOUPDATE_PLUGINS: "",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "",
         HIFABU_PLUGIN_MARKETPLACE_URL: `http://127.0.0.1:${market.address().port}/plugin/marketplace.json`,
       };
+      delete env.HIFABU_DEVICE_TOKEN;
+      const flags = offline ? transport.args : transport.args.filter((arg) => arg !== "--offline");
       const run = async (...args) => {
-        const { stdout, stderr } = await exec(maker, [...transport.args, ...args], { env, timeout: 10_000 });
+        const { stdout, stderr } = await exec(maker, [...flags, ...args], { cwd: dir, env, timeout: 10_000 });
         assert.equal(stderr, "");
         return JSON.parse(stdout);
       };
@@ -560,7 +572,7 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
       const notices = [delivery, ...other].flatMap(({ update }) => update ? [update] : []);
       assert.deepEqual(notices, notify ? [{ current: version, latest, command, message }] : []);
       assert.ok(!Object.hasOwn(await run("delivery", "list"), "update"));
-      if (automatic) {
+      if ((automatic && !disabled) || offline) {
         assert.equal(requests.length, 0);
         assert.equal(existsSync(join(transport.dataDir, "plugin-updates")), false);
         return;
@@ -582,6 +594,183 @@ test("ACC-plugin-flow-07: only report newer versions when automatic updates are 
   }
 });
 
+test("ACC-plugin-update-04: the packaged command updates through a trusted loopback marketplace", {
+  skip: process.platform === "win32" && "uses a POSIX Claude CLI fixture", timeout: 15_000,
+}, async (t) => {
+  const { exec, listen, temp } = offlineCase(t);
+  const home = temp();
+  const config = join(home, "claude");
+  const marketCache = join(home, "marketplace.json");
+  const installedPath = join(home, "installed");
+  const log = join(home, "claude.log");
+  const cli = join(home, "claude-cli");
+  const manifest = join(installedPath, ".claude-plugin/plugin.json");
+  const old = "0.3.25";
+  let requests = 0;
+  const offer = { name: "hifabu", plugins: [{ name: "hifabu", version }] };
+  const market = createServer((_req, res) => { requests++; res.end(pretty(offer)); });
+  await listen(market, "Hifabu marketplace");
+  const url = `http://127.0.0.1:${market.address().port}/marketplace.json`;
+  const source = { source: "url", url };
+  mkdirSync(config);
+  mkdirSync(cli);
+  mkdirSync(dirname(manifest), { recursive: true });
+  writeFileSync(manifest, pretty({ name: "hifabu", version: old }));
+  writeFileSync(marketCache, pretty({ name: "hifabu", plugins: [{ name: "hifabu", version: old }] }));
+  writeFileSync(join(config, "settings.json"), pretty({ extraKnownMarketplaces: { hifabu: { source } } }));
+  writeFileSync(join(cli, "claude"), `#!${process.execPath}
+    const fs = require("node:fs");
+    const command = process.argv.slice(2).join(" ");
+    fs.appendFileSync(${JSON.stringify(log)}, command + ${JSON.stringify("\n")});
+    switch (command) {
+      case "plugin marketplace list --json":
+        console.log(${JSON.stringify(JSON.stringify([{ name: "hifabu", ...source, installLocation: marketCache }]))});
+        break;
+      case "plugin marketplace update hifabu":
+        fs.writeFileSync(${JSON.stringify(marketCache)}, ${JSON.stringify(pretty(offer))});
+        console.log("✔ Successfully updated marketplace: hifabu");
+        break;
+      case "plugin update hifabu@hifabu":
+        fs.writeFileSync(${JSON.stringify(manifest)}, ${JSON.stringify(pretty({ name: "hifabu", version }))});
+        break;
+      case "plugin list --json":
+        console.log(JSON.stringify([{ id: "hifabu@hifabu", installPath: ${JSON.stringify(installedPath)},
+          version: JSON.parse(fs.readFileSync(${JSON.stringify(manifest)}, "utf8")).version }]));
+        break;
+      default:
+        process.exitCode = 1;
+    }
+  `, { mode: 0o700 });
+  const bundle = join(home, "session");
+  mkdirSync(join(bundle, "lib"), { recursive: true });
+  mkdirSync(join(bundle, ".claude-plugin"));
+  for (const name of ["hifabu.mjs", "plugin-update.mjs"]) {
+    writeFileSync(join(bundle, "lib", name), readFileSync(join(plugin, "lib", name)));
+  }
+  writeFileSync(join(bundle, ".claude-plugin/plugin.json"), pretty({ name: "hifabu", version: old }));
+  const env = { PATH: [cli, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
+    HOME: home, CLAUDE_CONFIG_DIR: config, HIFABU_PLUGIN_MARKETPLACE_URL: url };
+  const { stdout } = await exec(process.execPath, [join(bundle, "lib/hifabu.mjs"), "--data", join(home, "state"),
+    "_plugin-update", "install", version, "--json"], { cwd: home, env });
+  const result = JSON.parse(stdout);
+  assert.equal(result.version, version);
+  assert.equal(result.loaded, false);
+  assert.match(result.message, /\/reload-plugins/);
+  assert.equal(requests, 1);
+  assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, version);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["plugin marketplace list --json", "plugin marketplace update hifabu",
+    "plugin marketplace list --json", "plugin update hifabu@hifabu", "plugin list --json"]);
+});
+
+test("ACC-plugin-update-01/03: Claude Code asks for Bash permission and reports an actual denial", {
+  skip: !realClaude && "requires a real Claude CLI", timeout: 60_000,
+}, async (t) => {
+  const { listen, spawn, temp } = offlineCase(t);
+  const model = await scriptedModel({ listen });
+  const denial = "Claude Code 拒绝了修改设置的命令，Hifabu 插件的自动更新设置未更改。";
+  const prompt = "请查询最近的 Hifabu 投递。";
+  for (const decision of ["decline", "deny Bash", "allow Bash"]) {
+    await t.test(decision, async (t) => {
+      const home = temp();
+      const cwd = join(home, "project");
+      const hostConfig = join(home, "claude-host");
+      const makerConfig = join(home, "claude-maker");
+      mkdirSync(cwd);
+      mkdirSync(makerConfig);
+      const settingsPath = join(makerConfig, "settings.json");
+      const settings = { extraKnownMarketplaces: {
+        hifabu: { source: { source: "url", url: "https://hifabu.com/plugin/marketplace.json" } },
+      }, model: "sonnet" };
+      writeFileSync(settingsPath, pretty(settings));
+      const transport = await localFixture(home, { listen });
+      transport.response = ({ pathname }) => {
+        if (pathname === "/marketplace.json") return { status: 200, body: { name: "hifabu", plugins: [{ name: "hifabu", version }] } };
+      };
+      // Claude itself uses a separate configuration with nonessential network
+      // disabled. The real maker uses the official setting in a temp directory,
+      // alongside the loopback-only marketplace fixture.
+      const env = isolatedClaudeEnv({ PATH: [dirname(realClaude), dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
+        SHELL: "/bin/bash", TMPDIR: home }, home, hostConfig, model.origin);
+      const prefix = [`CLAUDE_CONFIG_DIR=${quote(makerConfig)}`, "DISABLE_AUTOUPDATER=0",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0",
+        `HIFABU_PLUGIN_MARKETPLACE_URL=${quote(transport.origin + "/marketplace.json")}`,
+        quote(maker), "--data", quote(transport.dataDir), "--json"].join(" ");
+      const run = (args) => tool("Bash", { command: prefix + " " + args });
+      const list = run("delivery list");
+      const readSetup = read(join(plugin, refs, "setup.md"));
+      const marker = join(transport.dataDir, "plugin-updates", "auto-update-asked.json");
+      const history = (input) => JSON.stringify(input.messages);
+      let enable;
+      let prompts = 0;
+      const invite = (input) => {
+        const { fingerprint } = JSON.parse(readFileSync(marker, "utf8"));
+        assert.match(fingerprint, /^[a-f0-9]{64}$/);
+        assert.ok(history(input).includes(fingerprint), "the command returned the offer");
+        assert.ok(history(input).includes(denial), "Claude read the shared update instructions");
+        assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+        enable = run("_plugin-update enable " + fingerprint);
+        return "没有投递。要打开 Hifabu 插件的自动更新吗？这是持续授权，可以在 /plugin 里关闭。";
+      };
+      const steps = [skill, list, readSetup, invite];
+      if (decision === "decline") steps.push("好的，保留当前设置。");
+      else steps.push(() => enable, (input) => {
+        if (decision === "deny Bash") {
+          assert.ok(history(input).includes("离线评测拒绝此 Bash 操作"), "the denial reached Claude as a tool result");
+          assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+          return denial;
+        }
+        assert.ok(history(input).includes("已打开 Hifabu 插件自动更新设置"));
+        return "已打开 Hifabu 插件自动更新设置。可以在 /plugin 里关闭。";
+      });
+      const converse = async (steps, reply) => {
+        assert.equal(model.steps.length, 0);
+        model.steps.push(...steps);
+        try {
+          return await claudeConversation({ cwd, env, start: spawn, prompt,
+            args: ["--plugin-dir", plugin, "--tools", "Skill,Read,Bash", "--allowedTools", "Skill", "--max-turns", "16"],
+            permission: ({ tool_name, input }) => {
+              if (tool_name === "Bash") {
+                if (input.command === enable?.input.command) {
+                  prompts++;
+                  assert.notEqual(decision, "decline");
+                  assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+                  if (decision === "deny Bash") return { behavior: "deny", message: "离线评测拒绝此 Bash 操作" };
+                } else assert.equal(input.command, list.input.command);
+              } else {
+                assert.equal(tool_name, "Read");
+                assert.equal(input.file_path, readSetup.input.file_path);
+              }
+              return { behavior: "allow", updatedInput: input };
+            },
+            answer: (_result, turns) => turns.length === 1 ? reply : null,
+          });
+        } finally {
+          if (model.failure) throw model.failure;
+          assert.equal(model.steps.length, 0);
+        }
+      };
+      const trace = await converse(steps, decision === "decline" ? "不用打开。" : "同意打开自动更新。");
+      assert.equal(prompts, decision === "decline" ? 0 : 1);
+      assert.equal(trace.prompts.filter(({ input }) => input.command === enable.input.command).length, prompts);
+      if (decision === "allow Bash") {
+        assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+          ...settings, extraKnownMarketplaces: { hifabu: { ...settings.extraKnownMarketplaces.hifabu, autoUpdate: true } },
+        });
+      } else {
+        assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+        assert.doesNotMatch(trace.turns.at(-1), /已打开/);
+        if (decision === "deny Bash") assert.equal(trace.turns.at(-1), denial);
+      }
+      const repeat = await converse([skill, list, (input) => {
+        assert.doesNotMatch(history(input), /"fingerprint"|持续授权/);
+        return "没有投递。";
+      }]);
+      assert.deepEqual(repeat.turns, ["没有投递。"]);
+      t.diagnostic(`Bash permission prompts=${prompts}, update outcome=${decision}, later offer=absent`);
+    });
+  }
+});
+
 test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
   skip: !realClaude && "requires a real Claude CLI and its POSIX hook runtime", timeout: 120_000,
 }, async (t) => {
@@ -594,17 +783,8 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   mkdirSync(join(market, ".claude-plugin"), { recursive: true });
   mkdirSync(marketPlugin);
   mkdirSync(join(project, ".hifabu"), { recursive: true });
-  const bin = join(dir, "bin");
-  const updateLog = join(dir, "updates-run");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "claude"), `#!/bin/sh
-case "$*" in
-  'plugin marketplace update hifabu'|'plugin update hifabu@hifabu') printf '%s\\n' "$*" >> ${quote(updateLog)};;
-  *) exec ${quote(realClaude)} "$@";;
-esac
-`, { mode: 0o700 });
   const fixtureEnv = {
-    PATH: [bin, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter),
+    PATH: [dirname(realClaude), dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter),
     SHELL: "/bin/bash",
     TMPDIR: dir,
   };
@@ -672,7 +852,7 @@ esac
   const push = (manifest, ...flags) => bash("work", "push", quote(manifest), ...flags);
   const readRef = (filename) => read(join(installedRoot, refs, filename + ".md"));
   let prepared;
-  const conversation = async (prompt, steps, { answers = [], allowedUpdate = false, env = main.env } = {}) => {
+  const conversation = async (prompt, steps, { answers = [], env = main.env } = {}) => {
     assert.equal(model.steps.length, 0);
     model.steps.push(...steps);
     let bashCall;
@@ -688,7 +868,7 @@ esac
         args: ["--tools", "Skill,Read,Write,Edit,Bash", "--allowedTools", "Skill", "--max-turns", "32"],
         prompt, permission: ({ tool_name, input }) => {
           assert.ok(!["Edit", "Write"].includes(tool_name));
-          if (tool_name === "Bash") assert.match(input.command, allowedUpdate ? /^(?:hifabu |claude plugin )/ : /^hifabu /);
+          if (tool_name === "Bash") assert.match(input.command, /^hifabu /);
           return { behavior: "allow", updatedInput: input };
         },
         answer: () => answers.shift(),
@@ -888,27 +1068,6 @@ esac
       multi.cuts.map(({ title, language, platforms }) => ({ title, language, platforms })));
   }
   t.diagnostic("ACC-plugin-flow-02/04: remembered group needs zero answers when unavailable, unknown group needs one answer, resumed multi-cut delivery preserves routes.");
-
-  const updateMarket = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
-    .end(pretty({ name: "hifabu", plugins: [{ name: "hifabu", version: "99.0.0" }] })));
-  await listen(updateMarket, "marketplace for Claude update");
-  main.env.HIFABU_PLUGIN_MARKETPLACE_URL = `http://127.0.0.1:${updateMarket.address().port}/marketplace.json`;
-  const approvedUpdate = await conversation(`投递 ${secondMulti.id} 到了吗？`, [
-    skill, readRef("status"), bash("delivery", "show", secondMulti.id),
-    (input) => {
-      assert.match(JSON.stringify(input.messages), /99\.0\.0/);
-      assert.equal(existsSync(updateLog), false);
-      return "投递已到 Hifabu，等发布机来取。Hifabu 插件有新版本，要我现在更新吗？";
-    },
-    readRef("setup"),
-    tool("Bash", { command: "claude plugin marketplace update hifabu" }),
-    tool("Bash", { command: "claude plugin update hifabu@hifabu" }),
-    "Hifabu 插件已更新。",
-  ], { answers: ["同意更新。"], allowedUpdate: true });
-  assert.equal(approvedUpdate.turns.length, 2);
-  assert.equal(approvedUpdate.turns.join("\n").match(/要我现在更新吗/g)?.length, 1);
-  assert.doesNotMatch(approvedUpdate.turns.join("\n"), /claude plugin /);
-  assert.deepEqual(readFileSync(updateLog, "utf8").trim().split("\n"), ["plugin marketplace update hifabu", "plugin update hifabu@hifabu"]);
 
   const logout = await conversation("退出 Hifabu", [skill, readRef("setup"), bash("cloud", "logout"), "已退出 Hifabu。"]);
   assert.ok(observed(logout, /cloud logout/));

@@ -19,12 +19,11 @@ import { confirmBlockMessage, copyFieldLabel, copyLabel, copyPlatformOf } from "
 import { createCloudHandlers } from "./cloud.mjs";
 import { createMakerInbox, directRetryDelay, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
-import { checkPluginUpdate } from "./maker-update.mjs";
 
 const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
   ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments", "limit", "offset"].map((name) => [`--${name}`, name])]);
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
-const updateCheckCommands = new Set(["cloud.status", "work.push", "delivery.list", "delivery.show"]);
+
 const receiptSaveMessage = "已交到发布机，但本机记录没保存上。";
 const queuedProgressMessage = "已排进队列，暂时读不到进度，后台会接着交。";
 const queueFilename = /^dl_[0-9a-f]{12,32}\.json$/;
@@ -427,7 +426,7 @@ function makerOwnsDelivery(row, cfg) {
   return sameSource && row.connectionKey === relayConnectionKey(cfg);
 }
 
-function makerDirectDelivery({ inbox, state, offline }) {
+function makerDirectDelivery({ inbox, state, offline, onDeliveryRead }) {
   const relayAvailable = (cfg) => deliveryRouteAvailable(cfg, offline);
   let usingRelay = false;
   let submissionConnection;
@@ -453,16 +452,22 @@ function makerDirectDelivery({ inbox, state, offline }) {
   const queryPublisher = async (cfg, deviceId, query) => {
     const selected = await inbox.select(cfg, { deviceId });
     if (!selected.route) return null;
+    const read = async (connection) => {
+      const result = await query(connection);
+      if (result) onDeliveryRead();
+      return result;
+    };
     try {
-      return await query(selected.route.connection);
+      return await read(selected.route.connection);
     } catch (err) {
       if (err.status !== 401) return null;
       const again = await inbox.select(cfg, { deviceId, refresh: !selected.refreshed && err.data?.error !== "clock_skew" });
-      return again.route ? query(again.route.connection).catch(() => null) : null;
+      return again.route ? read(again.route.connection).catch(() => null) : null;
     }
   };
   return {
     relayAvailable,
+    hasSubmissionRoute: () => Boolean(submissionConnection || usingRelay),
     owns: makerOwnsDelivery,
     async choose(cfg, group) {
       const { route, name: publisherName, hasPublisherDirectory, directSnapshot } = await inbox.select(cfg, { group });
@@ -1017,13 +1022,26 @@ const { flags, pos } = parseArgv(process.argv.slice(2));
 const human = !flags["--json"] && (flags["--human"] || pos[0] === "group" || pos[0] === "stats");
 const out = (data) => console.log(JSON.stringify(data, null, 2));
 
-try {
+async function main() {
   if (Object.hasOwn(flags, "--data") && !flags["--data"]) throw new Error("--data 需要目录路径。");
   const dataDir = resolve(flags["--data"] ?? join(homedir(), ".local", "state", "hifabu", "maker"));
-  const statsCacheDir = join(dataDir, "stats");
   const offline = Boolean(flags["--offline"]);
-  const lockPath = join(dataDir, "uploader.lock");
   const log = (message) => console.error(message);
+  const loadUpdate = async () => (await import("./maker-update.mjs")).createPluginUpdate(
+    { dataDir, offline, acquireLock, saveJson, log }, { atomicWriteSync, isLoopback });
+  if (pos[0] === "_plugin-update" && !flags["--help"]) {
+    const [, action, value] = pos;
+    if (pos.length > 3 || !["enable", "install"].includes(action)) throw new Error("未知的 Hifabu 插件更新操作。");
+    const plugin = await loadUpdate().catch(() => {
+      throw Object.assign(new Error("Hifabu 插件的更新文件不可用。"), { code: "plugin_update_module_missing" });
+    });
+    const data = action === "enable" ? plugin.enable(value) : await plugin.upgrade(value);
+    if (human) console.log(data.message);
+    else out({ ...data, ok: true });
+    return;
+  }
+  const statsCacheDir = join(dataDir, "stats");
+  const lockPath = join(dataDir, "uploader.lock");
   const makeCloud = () => createCloudHandlers({
     offline, openBrowser, log, credentialsDir: dataDir,
     credentialName: "device.json", persistMachineToken: false, defaultRole: "maker",
@@ -1048,7 +1066,9 @@ try {
   });
   const state = fileUploadState(join(dataDir, "queue"));
   const uploadQueue = makerUploadQueue(state, lockPath);
-  const directDelivery = makerDirectDelivery({ inbox, state, offline });
+  let networkDeliveryRead = false;
+  const onDeliveryRead = () => { networkDeliveryRead = true; };
+  const directDelivery = makerDirectDelivery({ inbox, state, offline, onDeliveryRead });
   async function kickUploader({ registered = false } = {}) {
     if (!registered && !state.jobs().some((row) => !row.hold)) return;
     try {
@@ -1145,13 +1165,23 @@ try {
         directory: statsCacheDir, access: () => cloud.statsAccess(),
         projectId: () => findProjectId(process.cwd()), deliveries: () => readJson(deliveryLog(dataDir)) ?? {},
       }) : null;
+      let feedbackNetwork = false;
+      const feedbackCloud = { feedbackAccess() {
+        const access = cloud.feedbackAccess();
+        return access && { ...access, authorize() {
+          const headers = access.authorize();
+          feedbackNetwork = true;
+          return headers;
+        } };
+      } };
       const handlers = {
         ...cloud,
         ...(userFeedback && (await import("./maker-feedback.mjs")).createUserFeedback(
-          { dataDir, cloud, readJson, saveJson, acquireLock, pluginClientName, log }, { cloudCommands, cloudRoute })),
+          { dataDir, cloud: feedbackCloud, readJson, saveJson, acquireLock, pluginClientName, log }, { cloudCommands, cloudRoute })),
         ...createDeliveryHandlers({
           makerConnection, state, uploadQueue, directDelivery, copyAdvisories: copyLinkAdvisories,
           defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
+          ...(!offline && { onRelayDeliveryRead: onDeliveryRead }),
         }),
         scan: scanProject,
         async "group.list"() {
@@ -1210,19 +1240,29 @@ try {
       }
       if (command.name === "work.push" && !data.dryRun) data = await finishQueuedPush(data);
       if (["cloud.login", "delivery.retarget"].includes(command.name)) await kickUploader();
-      const update = updateCheckCommands.has(command.name) && !data.dryRun
-        ? await checkPluginUpdate({ dataDir, offline })
-        : undefined;
+      const deliverySubmitted = command.name === "work.push" && directDelivery.hasSubmissionRoute() &&
+        !data.dryRun && !data.offline && !data.warning && !["queued", "failed", "uploading"].includes(data.state);
+      const businessSucceeded = networkDeliveryRead || deliverySubmitted || feedbackNetwork || (stats && data.source === "service");
+      const statusChecked = command.name === "cloud.status" && data.loggedIn && data.reachable !== false;
+      const plugin = !offline && (businessSucceeded || statusChecked) ? await loadUpdate().catch(() => undefined) : undefined;
+      const autoUpdate = businessSucceeded ? plugin?.offer() : undefined;
+      const update = await plugin?.check();
       if (human) {
         if (stats) console.log(stats.format(data).join("\n"));
         else printHuman(command.name, data);
         if (update) console.log(update.message);
-      } else out({ ...data, ok: true, ...(update && { update }) });
+        if (autoUpdate) console.log(autoUpdate.message);
+      } else out({ ...data, ok: true, ...(update && { update }), ...(autoUpdate && { autoUpdate }) });
     }
   }
+}
+
+try {
+  await main();
 } catch (error) {
   const { code = "error", hint } = error;
   if (pos[0] === "user-feedback") console.error(`[user-feedback] ${code}`);
+  if (pos[0] === "_plugin-update") console.error(`[plugin.update_operation_failed] ${code}`);
   const message = code === "unauthorized" ? "请重新登录 Hifabu，已排队的投递会接着传。"
     : relayInterrupted(code) || code === "cloud_token_expired" ? "暂时连不上 Hifabu。" : error.message;
   if (human) console.error(`出错：${message}${hint ? "\n下一步：" + hint : ""}`);

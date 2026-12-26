@@ -1030,7 +1030,7 @@ for (const publisherReachable of [true, false]) {
     const run = makerCommand(relay.dataDir, directory, { offline: true, preloads: [timing, preload] });
     const result = await run(bundle, "work", "push", makeManifest(directory, 1));
     assert.equal(result.ok, true);
-    assert.ok(existsSync(updateCheck), "update-check write failure must be exercised before successful output");
+    assert.equal(existsSync(updateCheck), false, "offline delivery must not attempt a marketplace check");
     if (publisherReachable) assert.match(result.message, /已交到发布机，但本机记录没保存上/);
     else {
       assert.match(result.message, /已排进队列，暂时读不到进度，后台会接着交/);
