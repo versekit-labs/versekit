@@ -2,7 +2,7 @@
 // （ACC-reschedule-01 至 05）。能不能改只在 blockReason() 判一次，日历读数和命令共用。
 
 import { emit, newId, open, sha256 } from "./index.mjs";
-import { inTransaction, markPublishTimeChosen, publishStateMessage, violationText, whenLabel } from "./store.mjs";
+import { markPublishTimeChosen, publishStateMessage, violationText, whenLabel, withPublishWriteLock } from "./store.mjs";
 import { atWall, groupViolations, planRules, suggestGroup, takenSlots, wallOf } from "./schedule-rules.mjs";
 import { pausedAccountIds } from "./egress.mjs";
 import { timeSourceOf, timeUnset } from "./time-source.mjs";
@@ -349,13 +349,6 @@ function apply({ requestId, content }, { origin, now }) {
  */
 export function reschedulePublishes(args, { origin = "cli", now } = {}) {
   const request = normalise(args);
-  const conn = open();
-  const { timeout } = conn.prepare("PRAGMA busy_timeout").get();
-  conn.exec(`PRAGMA busy_timeout = ${BUSY_WAIT_MS}`);
-  try {
-    // 等到写锁后再取时间，排期和撤销的截止时刻可能在等锁时经过。
-    return inTransaction(() => apply(request, { origin, now: now ?? Date.now() }), { immediate: true });
-  } finally {
-    conn.exec(`PRAGMA busy_timeout = ${Number(timeout)}`);
-  }
+  // 等到写锁后再取时间，排期和撤销的截止时刻可能在等锁时经过。
+  return withPublishWriteLock(() => apply(request, { origin, now: now ?? Date.now() }), BUSY_WAIT_MS);
 }

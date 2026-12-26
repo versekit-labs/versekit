@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger } from "./publish-flow.mjs";
@@ -3148,11 +3149,15 @@ function slotText(by, now) {
  * 读的时候按当时的规则重算，所以挡住它的那条变了、时段空出来了，这一行就恢复。
  */
 function recordSlotBlock(row, err) {
-  emit({
-    type: "publish.slot_blocked",
-    publishId: row.id,
-    payload: { immediate: err.immediate !== false, scheduledAt: row.scheduled_at ?? null, reason: err.reason, nextAt: err.suggestedAt ?? err.nextAt ?? null },
-  });
+  try {
+    emit({
+      type: "publish.slot_blocked",
+      publishId: row.id,
+      payload: { immediate: err.immediate !== false, scheduledAt: row.scheduled_at ?? null, reason: err.reason, nextAt: err.suggestedAt ?? err.nextAt ?? null },
+    });
+  } catch (error) {
+    process.emitWarning(`没有记录发布时段冲突 ${row.id}：${error.message}`);
+  }
 }
 
 /**
@@ -3368,9 +3373,12 @@ function admit(row, { now, immediate, schedule }) {
   };
 }
 
+const activeTransactions = new WeakSet();
+
 export function inTransaction(fn, { immediate = false } = {}) {
   const conn = open();
   conn.exec(immediate ? "BEGIN IMMEDIATE" : "BEGIN");
+  activeTransactions.add(conn);
   try {
     const out = fn();
     conn.exec("COMMIT");
@@ -3378,6 +3386,54 @@ export function inTransaction(fn, { immediate = false } = {}) {
   } catch (err) {
     conn.exec("ROLLBACK");
     throw err;
+  } finally {
+    activeTransactions.delete(conn);
+  }
+}
+
+const CONFIRM_WAIT_MS = 500;
+const sqliteBusy = (err) => err?.code === "ERR_SQLITE_ERROR" && (err.errcode & 0xff) === 5;
+const busyPublish = (cause) => coded("publish_busy", "发布机正忙，这次什么都没排，请再点一次", { cause });
+
+/** 只在 BEGIN IMMEDIATE 时等锁。嵌套操作由外层事务提交或回滚。 */
+export function withPublishWriteLock(fn, waitMs) {
+  if (types.isAsyncFunction(fn) || types.isGeneratorFunction(fn)) throw new TypeError("发布写事务只接受同步操作");
+  if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 5000) throw new RangeError("无效的发布写锁等待时间");
+  const conn = open();
+  const run = () => {
+    const result = fn();
+    if (typeof result?.then === "function") throw new TypeError("发布写事务只接受同步操作");
+    return result;
+  };
+  if (activeTransactions.has(conn) || conn.isTransaction) return run();
+
+  const { timeout } = conn.prepare("PRAGMA busy_timeout").get();
+  conn.exec(`PRAGMA busy_timeout = ${waitMs}`);
+  let begun = false;
+  try {
+    try {
+      conn.exec("BEGIN IMMEDIATE");
+      begun = true;
+      activeTransactions.add(conn);
+    } finally {
+      conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+    }
+    const result = run();
+    conn.exec("COMMIT");
+    return result;
+  } catch (err) {
+    if (begun) {
+      try {
+        conn.exec("ROLLBACK");
+      } catch (rollbackError) {
+        throw coded("publish_outcome_unknown", "发布结果暂时无法确认，请先刷新核对后再操作", {
+          cause: new AggregateError([err, rollbackError]),
+        });
+      }
+    }
+    throw sqliteBusy(err) ? busyPublish(err) : err;
+  } finally {
+    activeTransactions.delete(conn);
   }
 }
 
@@ -3907,7 +3963,7 @@ function assertConfirmReady(row, preflightDraft) {
 
 /** givenNow 只给测试固定时间用；平时等拿到写锁后再取，等锁时看过的时间可能已经过去。 */
 function admitOneIn(publishId, givenNow, { immediate, nextAvailable, acceptQueued, seen, at, missingClock }, preflightDraft) {
-  return inTransaction(() => {
+  return withPublishWriteLock(() => {
     const now = givenNow ?? Date.now();
     const row = requireConfirmable(publishId, { acceptQueued });
     if (row.state === "queued") {
@@ -3936,7 +3992,7 @@ function admitOneIn(publishId, givenNow, { immediate, nextAvailable, acceptQueue
       });
     }
     return admit(row, { now, immediate, schedule });
-  }, { immediate: true });
+  }, CONFIRM_WAIT_MS);
 }
 
 // ---- 没人定过时间的稿：先选时间再确认（ACC-user-time-02）。网页小窗、飞书按钮、命令行都走这里。
@@ -4166,7 +4222,10 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
   const pendingMarks = [];
   try {
     // 拿到写锁后再取当前时间：等锁时看过的时间可能已经过去。显式传 now 的只有测试。
-    return inTransaction(() => approveBatchIn({ cutId, when, seen, at, missingClock, now: now ?? Date.now(), pendingMarks }, preflightDraft), { immediate: true });
+    return withPublishWriteLock(() => approveBatchIn({ cutId, when, seen, at, missingClock, now: now ?? Date.now(), pendingMarks }, preflightDraft), CONFIRM_WAIT_MS);
+  } catch (err) {
+    if (err.code === "publish_busy" || err.code === "publish_outcome_unknown") pendingMarks.length = 0;
+    throw err;
   } finally {
     for (const [row, block] of pendingMarks) recordSlotBlock(row, { ...block, immediate });
   }

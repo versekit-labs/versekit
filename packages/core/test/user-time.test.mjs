@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import vm from "node:vm";
@@ -776,27 +777,40 @@ test("ACC-user-time-02 同一批稿换顺序、换时间先后提交：先到的
  * 另一个连接真的握着写锁时执行 fn：走到 BEGIN IMMEDIATE 才拨钟、再让对方放锁，
  * 所以 fn 在等锁之前看到的是旧时间，拿到锁之后是新时间。
  */
-async function whileLocked(onWait, fn) {
+async function whileLocked(onWait, fn, { approve = null, waitMs = 500 } = {}) {
   const flag = new Int32Array(new SharedArrayBuffer(4));
   const worker = new Worker(`
-    const { workerData: { path, flag }, parentPort } = require("node:worker_threads");
-    const conn = new (require("node:sqlite").DatabaseSync)(path);
-    conn.exec("BEGIN IMMEDIATE");
-    parentPort.postMessage("locked");
-    Atomics.wait(flag, 0, 0, 20000);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-    conn.exec("ROLLBACK");
-    conn.close();
-  `, { eval: true, workerData: { path: core.paths().db, flag } });
+    const { workerData: { path, flag, approve, storeUrl }, parentPort } = require("node:worker_threads");
+    const wait = (finish) => {
+      parentPort.postMessage("locked");
+      if (Atomics.wait(flag, 0, 0, 20000) === "timed-out") throw new Error("没有收到放锁信号");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      finish();
+    };
+    if (approve) {
+      import(storeUrl).then((store) => store.withPublishWriteLock(() => {
+        store.approvePublishes(approve);
+        wait(() => {});
+      }, 500));
+    } else {
+      const conn = new (require("node:sqlite").DatabaseSync)(path);
+      conn.exec("BEGIN IMMEDIATE");
+      wait(() => conn.exec("ROLLBACK"));
+      conn.close();
+    }
+  `, { eval: true, workerData: { path: core.paths().db, flag, approve, storeUrl: new URL("../src/store.mjs", import.meta.url).href } });
   const exited = once(worker, "exit");
   await once(worker, "message");
   const conn = db(), exec = conn.exec.bind(conn);
   assert.throws(() => exec("BEGIN IMMEDIATE"), /locked/, "写锁确实在别人手里");
   let waited = false;
-  exec("PRAGMA busy_timeout = 10000");
+  const timeout = () => conn.prepare("PRAGMA busy_timeout").get().timeout;
+  const original = timeout();
+  exec("PRAGMA busy_timeout = 37");
   conn.exec = (sql) => {
     if (sql === "BEGIN IMMEDIATE" && !waited) {
       waited = true;
+      assert.equal(timeout(), waitMs);
       onWait();
       Atomics.store(flag, 0, 1);
       Atomics.notify(flag, 0);
@@ -807,19 +821,180 @@ async function whileLocked(onWait, fn) {
     return fn();
   } finally {
     delete conn.exec;
-    exec("PRAGMA busy_timeout = 0");
+    const restored = timeout();
+    exec(`PRAGMA busy_timeout = ${original}`);
     Atomics.store(flag, 0, 1);
     Atomics.notify(flag, 0);
-    await exited;
+    assert.deepEqual(await exited, [0]);
     assert.ok(waited, "没有走到写事务");
+    assert.equal(restored, 37);
   }
 }
+
+test("ACC-confirm-busy-01 整批、单条、现在发和改期都等写锁，两个连接确认同一条只排一个任务", async () => {
+  for (const mode of ["batch", "single", "now"]) {
+    const f = fixture(mode, [{ platform: "bilibili", source: "user", at: later(DAY) }]);
+    const confirm = mode === "batch" ? () => h["publish.approve"]({ cutId: f.cuts[0] })
+      : mode === "single" ? () => h["publish.approve"]({ publishId: f.ids[0] })
+        : () => h["publish.now"]({ publishId: f.ids[0] });
+    await whileLocked(() => {}, confirm);
+    assert.equal(row(f.ids[0]).state, "queued");
+    assert.equal(runs(f.ids[0]).length, 1);
+    if (mode !== "now") {
+      const at = later(2 * DAY);
+      const move = item(f.ids[0], at);
+      const result = await whileLocked(() => {}, () => reschedule([move]), { waitMs: 5000 });
+      assert.equal(result.saved, true);
+      assert.equal(row(f.ids[0]).scheduled_at, at);
+    }
+  }
+  const f = fixture("同时确认", [{ platform: "bilibili", source: "user", at: later(DAY) }]);
+  const approve = { publishId: f.ids[0] };
+  const result = await whileLocked(() => {}, () => h["publish.approve"](approve), { approve });
+  assert.equal(result.already, true);
+  assert.equal(runs(f.ids[0]).length, 1);
+});
+
+test("ACC-confirm-busy-01 事务内已恢复等待设置，嵌套不取锁，拒绝异步操作并回滚", (t) => {
+  const conn = db();
+  const exec = conn.exec.bind(conn);
+  const timeout = () => conn.prepare("PRAGMA busy_timeout").get().timeout;
+  const previous = timeout();
+  const statements = [];
+  exec("PRAGMA busy_timeout = 97");
+  t.mock.method(conn, "exec", (sql) => { statements.push(sql); return exec(sql); });
+  try {
+    const result = store.withPublishWriteLock(() => {
+      assert.equal(timeout(), 97);
+      return store.withPublishWriteLock(timeout, 5000);
+    }, 500);
+    assert.equal(result, 97);
+    assert.deepEqual(statements, ["PRAGMA busy_timeout = 500", "BEGIN IMMEDIATE", "PRAGMA busy_timeout = 97", "COMMIT"]);
+    let called = false;
+    assert.throws(() => store.withPublishWriteLock(async () => { called = true; }, 500), /同步/);
+    assert.equal(called, false);
+    assert.throws(() => store.withPublishWriteLock(() => {
+      conn.prepare("INSERT INTO meta (key, value) VALUES ('async-test', '1')").run();
+      return Promise.resolve();
+    }, 500), /同步/);
+    assert.equal(conn.prepare("SELECT 1 FROM meta WHERE key = 'async-test'").get(), undefined);
+    assert.equal(timeout(), 97);
+    assert.equal(statements.at(-1), "ROLLBACK");
+  } finally {
+    exec(`PRAGMA busy_timeout = ${previous}`);
+  }
+});
+
+const busyMessage = "发布机正忙，这次什么都没排，请再点一次";
+const publishFacts = (f) => ({
+  drafts: f.ids.map(row), runs: f.ids.flatMap(runs),
+  events: f.ids.flatMap((id) => db().prepare("SELECT * FROM event WHERE publish_id = ? ORDER BY rowid").all(id)),
+});
+
+test("ACC-confirm-busy-02 写锁超过 500ms 时，Web 和 CLI 返回相同提示，没有稿件、任务或事件写入", async () => {
+  const f = fixture("锁超时", [{ platform: "bilibili", source: "user", at: later(DAY) }]);
+  const page = await openPage("work", f);
+  const daemon = await startDaemon({ offline: true, port: 0, handlers: h });
+  const other = new DatabaseSync(core.paths().db);
+  const before = publishFacts(f);
+  const timeout = db().prepare("PRAGMA busy_timeout").get().timeout;
+  try {
+    other.exec("BEGIN IMMEDIATE");
+    const started = performance.now();
+    await assert.rejects(page.window.VK.approveCut(f.cuts[0]), { code: "publish_busy", message: busyMessage });
+    assert.ok(performance.now() - started >= 450, "没有立即报错");
+    assert.equal(db().prepare("PRAGMA busy_timeout").get().timeout, timeout);
+    const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
+    const err = await promisify(execFile)(process.execPath, [cli, "publish", "now", f.ids[0]])
+      .then(() => assert.fail("应当被拒绝"), (e) => JSON.parse(e.stdout).error);
+    assert.deepEqual(err, { code: "publish_busy", message: busyMessage });
+    assert.deepEqual(publishFacts(f), before);
+  } finally {
+    other.close();
+    await daemon.close();
+  }
+});
+
+test("ACC-confirm-busy-02 提交碰到真实读锁时先回滚，确认不重做，回滚报错则要求刷新核对", (t) => {
+  const f = fixture("提交忙", [{ platform: "bilibili", source: "user", at: later(DAY) }]);
+  const conn = db();
+  const other = new DatabaseSync(core.paths().db);
+  const before = publishFacts(f);
+  const exec = conn.exec.bind(conn);
+  conn.exec("PRAGMA journal_mode = DELETE");
+  try {
+    other.exec("BEGIN");
+    other.prepare("SELECT * FROM publish WHERE id = ?").get(f.ids[0]);
+    const operations = [];
+    t.mock.method(conn, "exec", (sql) => { operations.push(sql); return exec(sql); });
+    const confirm = () => h["publish.approve"]({ publishId: f.ids[0] });
+    assert.throws(confirm, { code: "publish_busy", message: busyMessage });
+    assert.deepEqual(operations.filter((sql) => !sql.startsWith("PRAGMA")), ["BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"]);
+    assert.deepEqual(publishFacts(f), before);
+    t.mock.restoreAll();
+    t.mock.method(conn, "exec", (sql) => {
+      exec(sql);
+      if (sql === "ROLLBACK") throw new Error("没有可靠的回滚回执");
+    });
+    assert.throws(confirm, { code: "publish_outcome_unknown", message: /先刷新核对/ });
+    assert.deepEqual(publishFacts(f), before);
+  } finally {
+    other.close();
+    exec("PRAGMA journal_mode = WAL");
+  }
+});
+
+test("ACC-confirm-busy-02 事务中断后整批回滚，磁盘、约束和 SQLITE_LOCKED 保留原错误", (t) => {
+  const f = fixture("事务中断", [
+    { platform: "bilibili", source: "user", at: later(DAY) },
+    { platform: "douyin", source: "user", at: later(DAY) },
+  ]);
+  const conn = db();
+  const before = publishFacts(f);
+  const prepare = conn.prepare.bind(conn);
+  for (const errcode of [5, 6, 10, 19]) {
+    const error = Object.assign(new Error(`SQLite ${errcode}`), { code: "ERR_SQLITE_ERROR", errcode });
+    let inserts = 0;
+    const mock = t.mock.method(conn, "prepare", (sql) => {
+      if (/^INSERT INTO run /i.test(sql.trim()) && ++inserts === 2) throw error;
+      return prepare(sql);
+    });
+    try {
+      assert.throws(() => h["publish.approve"]({ cutId: f.cuts[0] }), (err) =>
+        errcode === 5 ? err.code === "publish_busy" && err.message === busyMessage : err === error);
+      assert.equal(inserts, 2);
+      assert.deepEqual(publishFacts(f), before);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+});
+
+test("ACC-confirm-busy-02 提交后的提前上传和登录检查失败，确认仍成功并保留队列", (t) => {
+  const logs = [];
+  const handlers = createCoreHandlers({ adapters: [{ platform: "youtube", adapter: { nativeSchedule: true } }], offline: true, log: (line) => logs.push(line) });
+  const f = fixture("确认后附带操作失败", [
+    { platform: "youtube", source: "user", at: later(DAY) },
+    { platform: "bilibili", source: "user", at: later(DAY) },
+  ]);
+  const conn = db();
+  const prepare = conn.prepare.bind(conn);
+  t.mock.method(conn, "prepare", (sql) => {
+    if (sql.includes("UPDATE run SET run_after = NULL") || sql.startsWith("SELECT DISTINCT p.account_id AS id")) throw new Error("附带操作失败");
+    return prepare(sql);
+  });
+  assert.equal(handlers["publish.approve"]({ publishId: f.ids[0] }).approved[0].state, "queued");
+  assert.equal(handlers["publish.now"]({ publishId: f.ids[1] }).state, "queued");
+  assert.deepEqual(f.ids.map((id) => runs(id).length), [1, 1]);
+  assert.ok(logs.some((line) => line.includes("提前上传排队失败")));
+  assert.ok(logs.some((line) => line.includes("确认后的登录检查失败")));
+});
 
 for (const mode of ["整批", "单条"]) {
   const target = (f) => (mode === "整批" ? { cutId: f.cuts[0] } : { publishId: f.ids[0] });
   const marksOf = (f) => (mode === "整批" ? seen(f) : seen(f, [0]));
 
-  test(`ACC-user-time-02 ${mode}确认等写锁时看过的时间过期：不排期，返回按拿到锁那一刻算的最新时间`, async (t) => {
+  test(`ACC-confirm-busy-01 / ACC-user-time-02 ${mode}确认等写锁时看过的时间过期：不排期，返回按拿到锁那一刻算的最新时间`, async (t) => {
     const start = later(0);
     t.mock.timers.enable({ apis: ["Date"], now: start });
     for (const source of ["delivery", "system"]) {
