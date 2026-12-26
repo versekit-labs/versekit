@@ -1328,7 +1328,7 @@ function workView(work, coverAdapters, preflightDraft) {
       });
     const publishes = conn
       .prepare(
-        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
+        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.requested_at, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, a.removed_at, v.language, v.meta_json AS version_meta,
                 CASE WHEN p.state = 'canceled' THEN (${droppedAtSql}) END AS dropped_at
@@ -1344,7 +1344,7 @@ function workView(work, coverAdapters, preflightDraft) {
         const overrides = effectiveOverrides(p.overrides_json, p.state);
         const copy = effectiveCopy({ overrides, versionMeta: p.version_meta, workMeta: work.meta_json, cutTitle: c.title, workTitle: work.title });
         const pendingEdit = PUBLISHED_STATES.has(p.state) ? overrides.pendingEdit : null;
-        const schedule = effectiveSchedule({ id: p.id, state: p.state, scheduled_at: p.scheduled_at, account_id: p.account_id, platform: p.platform });
+        const schedule = suggestedSchedule(p);
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
         const reconfirmReason = p.state === "pending_confirm" ? restoredReviewReason(conn, p.id, p.platform) : null;
         return {
@@ -1589,6 +1589,7 @@ export function createPublish({
   mode = "auto",
   visibility = "public",
   scheduledAt = null,
+  requestedAt = null,
   overrides = null,
   fromRelay = false,
 }) {
@@ -1618,10 +1619,10 @@ export function createPublish({
   try {
     const inserted = open()
       .prepare(
-        `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, overrides_json, created_at, updated_at)
-         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
+        `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, requested_at, overrides_json, created_at, updated_at)
+         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
       )
-      .run(id, workId, cut, version, mode, visibility, scheduledAt, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
+      .run(id, workId, cut, version, mode, visibility, scheduledAt, requestedAt, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
     if (!inserted.changes) fail(`没有这个账号：${accountId}`);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) {
@@ -2821,6 +2822,20 @@ export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false
   return next == null ? { at, originalAt: null, shifted: false } : { at: next, originalAt: at, shifted: true };
 }
 
+/** 待确认稿显示发布机实际建议的时间，并优先说明制作机原定时间。 */
+export function suggestedSchedule(row, now = Date.now()) {
+  const requested = row.requested_at;
+  const schedule = effectiveSchedule(row, now, { confirmedOnly: requested != null });
+  return requested != null && schedule.at !== requested && CONFIRMABLE_STATES.includes(row.state)
+    ? { ...schedule, originalAt: requested, shifted: true }
+    : schedule;
+}
+
+/** 人工改期和撤销改期都清掉制作机给的时间。在改期的同一事务内调用。 */
+export function clearRequestedPublishTime(conn, publishId) {
+  conn.prepare("UPDATE publish SET requested_at = NULL WHERE id = ? AND requested_at IS NOT NULL").run(publishId);
+}
+
 const coded = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
 
 /** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
@@ -3819,6 +3834,7 @@ function editPublishIn({
   const scheduledAt = changes.at ? at : row.scheduled_at;
   conn.prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), mode = ?, updated_at = ? WHERE id = ?")
     .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, visibility, mode, Date.now(), row.id);
+  if (changes.at && scheduledAt !== row.scheduled_at) clearRequestedPublishTime(conn, row.id);
   if (row.state === "queued") {
     if (changes.at) rescheduleQueuedPublish(conn, row.id, scheduledAt);
     if (changes.visibility) holdYoutubeUpload(conn, row.id, scheduledAt, visibility);
@@ -4032,6 +4048,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
       conn
         .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), updated_at = ? WHERE id = ?")
         .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, changes.visibility?.to ?? null, Date.now(), id);
+      if (changes.at) clearRequestedPublishTime(conn, id);
       // 改时间时，队列里的开始时间跟着变。
       if (changes.at && row.state === "queued") {
         rescheduleQueuedPublish(conn, id, scheduledAt);

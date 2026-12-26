@@ -65,3 +65,22 @@ test("ACC-plugin-fb-06: validates per-cut targets, language and distinct titles"
   const old = { ...examples[1], cuts: [examples[1].cuts[0], examples[1].cuts[0]] };
   assert.doesNotThrow(() => validateDeliveryV1(old, { legacyTitles: true }));
 });
+
+test("ACC-publish-at-01: publish_at accepts valid zoned times only for recognized destinations", () => {
+  const source = examples[1];
+  const manifest = (publish_at, platforms = ["bilibili"]) => ({
+    ...source, cuts: [{ ...source.cuts[0], title: "时间校验片", platforms, publish_at }],
+  });
+  for (const at of ["2028-02-29T20:00:00+08:00", "2026-03-01T20:00Z", "2026-03-01T20:05:59.5-05:00"]) {
+    assert.doesNotThrow(() => validateDeliveryV1(manifest({ bilibili: at })));
+  }
+  for (const at of ["2026-02-30T20:00:00+08:00", "2026-02-29T20:00Z", "2026-03-01T20:00",
+    "2026-03-01T24:00Z", "2026-03-01T20:00+08:60", "/local/time", null]) {
+    assert.throws(() => validateDeliveryV1(manifest({ bilibili: at })),
+      { code: "invalid_publish_at", message: /时间校验片.*bilibili/ });
+  }
+  for (const platform of ["youtube", "unknown"]) {
+    assert.throws(() => validateDeliveryV1(manifest({ [platform]: "2026-03-01T20:00Z" })),
+      { code: "invalid_publish_at", message: new RegExp(`时间校验片.*${platform}`) });
+  }
+});

@@ -17,11 +17,11 @@ import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries } from "../../relay/src/client.mjs";
-import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets } from "../../relay/src/delivery-v1.mjs";
+import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
 import * as store from "./store.mjs";
-import { assertPlanSlot, planRules, takenTimes, nearestAvailable, describeRules, dayUsage } from "./schedule-rules.mjs";
+import { assertPlanSlot, planRules, takenTimes, nearestAvailable, placeRequestedTime, describeRules, dayUsage } from "./schedule-rules.mjs";
 import { createDeliveryHandlers, deliveryWorkPlan, reloginDeliveryNote } from "./maker-handlers.mjs";
 import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
 import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
@@ -525,18 +525,22 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
    * 这个账号现在能不能给这支成片生成平台稿。只剩三种不生成：没有适配器、平台发不了这种成片、账号近期排满；
    * 返回 { reject } 或 { suggestedAt }。文案超限和账号没登录不在这里挡（ACC-confirm-fb-01）。
    */
-  function placement(account, { kind, now, wanted }) {
+  function placement(account, { kind, now, wanted, requestedAt }) {
     const adapter = byPlatform.get(account.platform);
     if (!adapter) return { reject: `没有 ${account.platform} 适配器，发不出去`, code: "no_adapter" };
     if (kind && Array.isArray(adapter.assetTypes) && !adapter.assetTypes.includes(kind)) {
       return { reject: `${platformLabel(account.platform)}目前只能发${adapter.assetTypes.map((t) => ASSET_KIND_LABEL[t]).join("、")}，这支成片是${ASSET_KIND_LABEL[kind]}`, code: "unsupported_kind" };
     }
     const rules = planRules(account.platform);
-    const suggestedAt = nearestAvailable(wanted, takenTimes(account.id, ""), rules, now);
+    const taken = takenTimes(account.id, "");
+    const placed = requestedAt == null
+      ? { suggestedAt: nearestAvailable(wanted, taken, rules, now) }
+      : placeRequestedTime(requestedAt, taken, rules, now);
+    const { suggestedAt } = placed;
     if (suggestedAt == null) {
       return { reject: `近期排不进去：${account.platform} 这个账号已排满（每日上限 ${rules.dailyCap} 条，最小间隔 ${rules.minGapMinutes} 分钟）`, code: "full" };
     }
-    return { suggestedAt };
+    return placed;
   }
 
   /**
@@ -881,9 +885,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           groupPlanRow(group, assetSetOf(version.asset_path).kind, version.language, true);
         }
         if (!deliveryV1) return;
-        submitted = routes;
-        if (usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
-          result = applyDeliveryDrafts(delivery.id, store.showWork(workId), group, changes, routes);
+        // Routes retain the input cut order, including when an existing cut changes title.
+        submitted = routes.map((route, i) => ({ ...route, publishTimes: m.cuts[i].publish_at }));
+        if (usesPublishTimes(m) || usesCutTargets(m) || routes.some(({ targeted }) => targeted)) {
+          result = applyDeliveryDrafts(delivery.id, store.showWork(workId), group, changes, submitted);
         }
       },
     });
@@ -901,6 +906,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const pendingIds = [];
     const rejected = [];
     const cutReports = [];
+    const schedule = [];
     const warnings = [];
     const coverProblems = [];
     const accountNames = new Map(store.listAccounts({ groupId: group.id }).map((a) => [a.id, a.display_name || a.handle]));
@@ -910,7 +916,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const confirmed = [];
     for (const cut of cuts) {
       const route = routes.get(cut.id);
-      const r = handlers["plan.apply"]({ cutId: cut.id, group: group.id, fromRelay: true, targetPlatforms: route?.platforms });
+      const r = handlers["plan.apply"]({
+        cutId: cut.id, group: group.id, fromRelay: true, targetPlatforms: route?.platforms, publishTimes: route?.publishTimes,
+      });
+      for (const item of r.schedule ?? []) {
+        schedule.push({ ...item, cutId: cut.id, cut: cut.title, account: accountNames.get(item.accountId) ?? null });
+      }
       const platforms = route?.platforms ?? [...new Set([...r.created, ...r.skipped, ...r.rejected]
         .map((p) => p.platform).sort().map(store.copyPlatformOf))];
       const version = open().prepare("SELECT meta_json FROM cut_version WHERE cut_id = ? AND language = ?").get(cut.id, r.language);
@@ -954,7 +965,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       }
     }
     const noDrafts = !created.length && !cuts.some((c) => c.publishes?.length);
-    if (noDrafts) {
+    if (noDrafts && !schedule.length) {
       const notes = [...new Set(rejected.map((x) => `${x.platform}：${x.reason}`))];
       fail(`作品「${work.title}」已送到，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
     }
@@ -977,6 +988,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     ].join("；");
     const summary = deliverySummary({ workId: work.id, drafts, created: created.map(entry), updated: updated.map(entry), kept: kept.map(entry), rejected });
     summary.problems.push(...coverProblems);
+    if (schedule.length) summary.schedule = schedule;
+    if (noDrafts) summary.message = "已收到成片，这次没有生成平台稿。请查看排期回报。";
     if (submitted) summary.cuts = cutReports;
     if (warnings.length) summary.warnings = warnings;
     if (changes?.publishedChanged?.length) {
@@ -1808,7 +1821,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
      * 不给 --accounts：当前账号组（或 --group）里所有已接入平台的账号各一条，状态一律待确认。
      * 每条要么建出来，要么跳过（已有）、要么拒绝（说明原因）——没有静默丢掉的账号。
      */
-    "plan.apply": ({ cutId, accounts = null, group = null, fromRelay = false, targetPlatforms = null }) => {
+    "plan.apply": ({ cutId, accounts = null, group = null, fromRelay = false, targetPlatforms = null, publishTimes }) => {
       const conn = open();
       const cut = conn.prepare("SELECT * FROM cut WHERE id = ?").get(cutId);
       if (!cut) fail(`没有这支成片：${cutId}（到作品页看有哪些成片）`);
@@ -1838,7 +1851,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           targets = targets.filter((account) => targetPlatforms.includes(store.copyPlatformOf(account.platform)));
         } else if (planRow) {
           targets = targets.filter((a) => planModel.rowCovers(planRow, a));
-          if (!targets.length) fail(`发布方案「${planModel.rowLabel(planRow)}」发到 ${planRow.platforms.join("、")}，但${scope ? `账号组「${scope.name}」里` : "这里"}还没有这些平台的账号：到系统页改发布方案，或先接入账号`);
+          if (!targets.length && !Object.keys(publishTimes ?? {}).length) fail(`发布方案「${planModel.rowLabel(planRow)}」发到 ${planRow.platforms.join("、")}，但${scope ? `账号组「${scope.name}」里` : "这里"}还没有这些平台的账号：到系统页改发布方案，或先接入账号`);
         }
       }
 
@@ -1860,23 +1873,47 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // 建议时间：从现在起离「一分钟后」最近、守平台规则（每日上限、最小间隔）的时间。
       const wanted = now + 60e3 + (accounts == null && planRow ? planRow.delayDays * 86400e3 : 0);
 
+      const schedule = [];
+      const matchingPlatforms = new Set(targets.map((account) => store.copyPlatformOf(account.platform)));
+      for (const [platform, requestedAt] of Object.entries(publishTimes ?? {})) {
+        if (!matchingPlatforms.has(platform)) {
+          const inGroup = store.listAccounts({ groupId: scope?.id ?? null }).some((a) => store.copyPlatformOf(a.platform) === platform);
+          schedule.push({ platform, accountId: null, requestedAt, suggestedAt: null, result: "not_created",
+            reason: inGroup ? "发布方案没有选中这个平台的账号" : "账号组里没有这个平台的账号" });
+        }
+      }
       for (const account of targets) {
-        const existing = conn.prepare("SELECT id, state FROM publish WHERE cut_id = ? AND account_id = ?").get(cut.id, account.id);
+        const requestedAt = publishTimes?.[store.copyPlatformOf(account.platform)];
+        const report = (result, suggestedAt, reason) => {
+          if (requestedAt != null) schedule.push({ ...who(account), requestedAt, suggestedAt, result, reason });
+        };
+        const existing = conn.prepare("SELECT id, state, scheduled_at, requested_at, account_id FROM publish WHERE cut_id = ? AND account_id = ?").get(cut.id, account.id);
         if (existing) {
           skipped.push({ ...who(account), publishId: existing.id, state: existing.state, reason: "已经有这支成片的平台稿" });
+          if (requestedAt != null) {
+            report("kept", store.suggestedSchedule({ ...existing, platform: account.platform }, now).at, "已经有平台稿，这次指定的时间未采用");
+          }
           continue;
         }
         // 文案超限、账号没登录或登录过期不再挡住生成：平台稿照常建成待确认，问题在读取时现算（ACC-confirm-fb-01/02）。
         // 仍不生成的只有三种：没有适配器、平台发不了这种成片、账号近期排满。
         const ownCopy = ownCopyOf(versionCopy, account.platform);
-        const placed = placement(account, { kind, now, wanted });
+        const requestedMs = requestedAt == null ? null : Date.parse(requestedAt);
+        const placed = placement(account, { kind, now, wanted, requestedAt: requestedMs });
         if (placed.reject) {
           rejected.push({ ...who(account), reason: placed.reject });
+          report("not_created", null, placed.reject);
           continue;
         }
         const suggestedAt = placed.suggestedAt;
         const overrides = Object.keys(ownCopy).length ? { copy: ownCopy } : null;
-        const made = store.createPublish({ workId: cut.work_id, accountId: account.id, cutId: cut.id, versionId: version.id, scheduledAt: suggestedAt, overrides, fromRelay });
+        const made = store.createPublish({ workId: cut.work_id, accountId: account.id, cutId: cut.id, versionId: version.id, scheduledAt: suggestedAt, requestedAt: requestedMs, overrides, fromRelay });
+        const scheduleReason = {
+          too_soon: "离收到投递不足一分钟，或时间已过",
+          daily_cap: "达到账号每日上限",
+          min_gap: "和其他平台稿的间隔不足",
+        };
+        report(suggestedAt === requestedMs ? "on_time" : "shifted", suggestedAt, scheduleReason[placed.scheduleReason] ?? "按指定时间排");
         const shown = store.effectiveCopy({ overrides: overrides ? JSON.stringify(overrides) : null, versionMeta: version.meta_json, cutTitle: cut.title });
         created.push({
           ...who(account),
@@ -1896,6 +1933,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         created,
         skipped,
         rejected,
+        ...(schedule.length ? { schedule } : {}),
         next: created.length ? `确认后才会发：vk publish approve --cut ${cut.id}（TikTok 官方接口用 vk publish approve --publish <id>）` : null,
       };
     },

@@ -567,3 +567,34 @@ test("命令报错时返回原因，并留一条 error 审计", async () => {
   assert.match(res.message, /已经发布成功/);
   assert.equal(db().prepare("SELECT result FROM command_audit WHERE idempotency_key='k3'").get().result, "error");
 });
+
+test("ACC-publish-at-06 确认卡显示顺延的原定时间，人工改期后移除", async () => {
+  const { createWork, createPublish } = await import("../src/store.mjs");
+  const { formatWhen } = await import("../src/cards.mjs");
+  const now = Date.now();
+  const groupId = addGroup({ name: "指定时间的卡片" }).id;
+  const account = addAccount({ groupId, platform: "bilibili", handle: "@schedule-card" });
+  const work = createWork({ title: "已经顺延的成片", assetPath: "/tmp/card.mp4" });
+  const requestedAt = now + 3600e3;
+  const scheduledAt = requestedAt + 20 * 60e3;
+  const { id: publishId, cutId } = createPublish({ workId: work.id, accountId: account.id, requestedAt, scheduledAt });
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_times" };
+  const evt = { action_value: { cmd: "card.show", args: { cutId }, exp: now + 60e3 }, operator_id: "ou_times", message_id: "om_times" };
+  const handlers = createCoreHandlers({ adapters: [{ platform: "bilibili", adapter: { ready: () => null } }] });
+  const show = async (at = now) => {
+    await handleCardEvent({ evt: { ...evt, action_value: { ...evt.action_value, exp: at + 60e3 } }, channel, binding, handlers, now: at });
+    return JSON.stringify(channel.updates.at(-1).card);
+  };
+  const card = await show();
+  assert.ok(card.includes(formatWhen(scheduledAt, now)));
+  assert.ok(card.includes(`原定${formatWhen(requestedAt, now)}，已顺延`));
+  const after = scheduledAt + 60e3;
+  const expired = await show(after);
+  assert.ok(expired.includes(formatWhen(after + 60e3, after)));
+  assert.ok(expired.includes(`原定${formatWhen(requestedAt, after)}，已顺延`));
+  const shown = handlers["work.show"]({ workId: work.id, group: groupId }).work.cuts[0];
+  const manual = scheduledAt + 3600e3;
+  handlers["cut.edit"]({ cutId, rev: shown.rev, platforms: { [publishId]: { at: manual } } });
+  assert.doesNotMatch(await show(), /原定/);
+});

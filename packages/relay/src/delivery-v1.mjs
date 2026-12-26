@@ -11,10 +11,12 @@ export const DELIVERY_V1 = "hifabu.delivery/1";
 export const CUT_TARGETS = "cut-targets";
 export const CUT_COVERS = "cut-covers";
 export const COPY_OVERLIMIT = "copy-overlimit";
-export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS, COPY_OVERLIMIT]);
+export const PUBLISH_TIMES = "publish-times";
+export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS, COPY_OVERLIMIT, PUBLISH_TIMES]);
 export const supportedDeliveryFeatures = (features) => DELIVERY_FEATURES.filter((key) => Array.isArray(features) && features.includes(key));
 export const COVER_RATIOS = Object.freeze(["3:4", "4:3", "9:16", "16:9", "1:1"]);
 const platformKeys = ["bilibili", "douyin", "shipinhao", "tiktok", "xiaohongshu", "youtube"];
+const publishAtPattern = "^(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$";
 export const deliverySchema = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
   $id: "https://hifabu.com/schema/delivery-v1.json",
@@ -35,6 +37,10 @@ export const deliverySchema = {
       items: object(["video"], {
         title: label(200), language: label(32),
         platforms: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string", enum: platformKeys } },
+        publish_at: {
+          ...object([], Object.fromEntries(platformKeys.map((platform) => [platform, { type: "string", pattern: publishAtPattern }]))),
+          additionalProperties: false,
+        },
         video: file, cover: file,
         covers: {
           ...object([], Object.fromEntries(COVER_RATIOS.map((ratio) => [ratio, file]))),
@@ -65,6 +71,8 @@ export const usesCutTargets = (manifest) => manifest?.schema === DELIVERY_V1 && 
   manifest.cuts.some((cut) => cut && (Object.hasOwn(cut, "platforms") || Object.hasOwn(cut, "language")));
 export const usesCutCovers = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
   manifest.cuts.some((cut) => cut && Object.hasOwn(cut, "covers"));
+export const usesPublishTimes = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
+  manifest.cuts.some((cut) => Object.keys(cut?.publish_at ?? {}).length > 0);
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const problem = (code, message, hint) => Object.assign(new Error(message), { code, hint });
 
@@ -128,8 +136,29 @@ function validate(value, rule, field) {
   if (rule.enum && !rule.enum.includes(value)) invalid();
 }
 
+function validatePublishTimes(manifest) {
+  if (!Array.isArray(manifest.cuts)) return;
+  for (const [index, cut] of manifest.cuts.entries()) {
+    if (!isObject(cut) || !Object.hasOwn(cut, "publish_at")) continue;
+    const title = cut.title ?? (manifest.cuts.length === 1 ? manifest.work?.title : null) ?? `cuts[${index}]`;
+    const invalid = (platform) => problem("invalid_publish_at",
+      `成片「${title}」的 ${platform} 发布时间不正确。请核对平台，并用带时区的有效 ISO 8601 日期和时间。`);
+    if (!isObject(cut.publish_at)) throw invalid("publish_at");
+    for (const [platform, at] of Object.entries(cut.publish_at)) {
+      if (!platformKeys.includes(platform) || (Array.isArray(cut.platforms) && !cut.platforms.includes(platform))) throw invalid(platform);
+      const date = typeof at === "string" && new RegExp(publishAtPattern, "u").exec(at);
+      if (!date || !Number.isFinite(Date.parse(at))) throw invalid(platform);
+      const [, year, month, day] = date;
+      const calendar = new Date(0);
+      calendar.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+      if (calendar.getUTCDate() !== Number(day)) throw invalid(platform);
+    }
+  }
+}
+
 export function validateDeliveryV1(manifest, { legacyTitles = false } = {}) {
   if (manifest?.schema !== DELIVERY_V1) throw unsupportedDelivery();
+  validatePublishTimes(manifest);
   assertNoLocalPaths(manifest);
   validate(manifest, deliverySchema, "manifest");
   if (manifest.cuts.length < deliverySchema.properties.cuts.if.minItems ||

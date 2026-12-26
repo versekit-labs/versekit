@@ -59,7 +59,7 @@ export function projectInboxGroupSnapshot(snapshot, { deviceId, name }, invalid)
   if (!Number.isSafeInteger(snapshot.reportedAt) || snapshot.reportedAt <= 0 || !Array.isArray(snapshot.groups)) {
     throw invalid();
   }
-  const features = ["cut-targets", "cut-covers", "copy-overlimit", "direct-inbox"];
+  const features = ["cut-targets", "cut-covers", "copy-overlimit", "publish-times", "direct-inbox"];
   return {
     device: { id: deviceId, name },
     reportedAt: snapshot.reportedAt,

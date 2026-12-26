@@ -133,3 +133,20 @@ test("range parsing rejects nonsense instead of returning everything", () => {
   assert.throws(() => store.rangeCutoff("last-year"), /时间范围/);
   assert.equal(store.rangeCutoff("all"), 0);
 });
+
+test("ACC-publish-at-06/ACC-arch-09 requested_at 可空，旧发布记录和重启后的值都保留", () => {
+  const accountId = store.listAccounts({ groupId })[0].id;
+  const work = store.createWork({ title: "迁移旧排期", assetPath: "/tmp/old-publish-times.mp4" });
+  const scheduledAt = Date.now() + 3600e3;
+  const { id } = store.createPublish({ workId: work.id, accountId, scheduledAt });
+  db().exec("ALTER TABLE publish DROP COLUMN requested_at");
+  core.close();
+  core.migrate();
+  assert.equal(store.getPublish(id).scheduled_at, scheduledAt);
+  assert.equal(store.getPublish(id).requested_at, null);
+  db().prepare("UPDATE publish SET requested_at = ? WHERE id = ?").run(scheduledAt - 60e3, id);
+  core.close();
+  core.migrate();
+  assert.equal(store.getPublish(id).requested_at, scheduledAt - 60e3);
+  assert.equal(store.getPublish(id).state, "pending_confirm");
+});

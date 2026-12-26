@@ -106,6 +106,10 @@ export function migrate() {
   conn.exec(schema); // 幂等：补齐第一遍因缺列而没建成的索引
   backfillCuts(conn);
   dropLegacyPublishUnique(conn);
+  // The legacy rebuild above reads its column layout from schema.sql.
+  if (!conn.prepare("SELECT 1 FROM pragma_table_info('publish') WHERE name = 'requested_at'").get()) {
+    conn.exec("ALTER TABLE publish ADD COLUMN requested_at INTEGER");
+  }
   backfillApprovedNow(conn);
   unsnapshotGenericCopy(conn);
   retireBilibiliCaptionFollowups();
