@@ -1110,7 +1110,7 @@
         const describedBy = `aria-describedby="${description}"`;
         return notice("wait", `${heading}<p id="${description}" class="sub">这台发布机不再收这一期，制作机会看到没收下。</p>`,
           B(`data-relaydismiss-no="${esc(id)}" ${describedBy}`, "取消", "btn", disabled)
-          + B(`data-relaydismiss-yes="${esc(id)}" ${describedBy}`, "确认不收", "btn pri", disabled));
+          + B(`data-relaydismiss-yes="${esc(id)}" ${describedBy}`, "确认不收", "btn", disabled));
       }
       const fix = {
         delivery_group_missing: `建「${esc(action.group)}」组`,
