@@ -150,6 +150,7 @@ export function publishSubmissionLedger(platform) {
         });
       } catch (error) {
         if (error === guardError || error instanceof AdapterError) throw error;
+        if (route === undefined && platform !== "bilibili") throw error;
         // SQLite can include arbitrary record contents in its error text.
         throw new SubmissionReservationError(platform);
       }

@@ -201,3 +201,12 @@ test("ACC-net-route-13 海外提交占位写入失败时，错误字段、账本
   const stored = JSON.stringify([getPublishRow("publish"), run, events, db.prepare("SELECT * FROM meta").all(), lines]);
   for (const secret of sensitive) assert.ok(!stored.includes(secret));
 });
+
+test("海外 legacy 保留占位写入失败时的适配器接口", (t) => {
+  const { db, ledger } = setup(t);
+  db.exec(`CREATE TEMP TRIGGER fail_legacy_ledger BEFORE INSERT ON meta
+    WHEN NEW.key = 'publish.submission.youtube.publish'
+    BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END`);
+  assert.throws(() => ledger.reserve("publish"), /ledger unavailable/);
+  assert.equal(ledger.read("publish"), null);
+});
