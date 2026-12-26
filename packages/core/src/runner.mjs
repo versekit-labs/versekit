@@ -78,13 +78,20 @@ export function createRunner({
       }
       submissionTransaction(() => {
         if (!stillCurrent()) return;
-        const current = runnable ? getPublishRow(r.target_id) : null;
-        if (runnable && (current?.state !== publish.state || current.updated_at !== publish.updated_at)) return;
+        const alreadyUnconfirmed = !runnable && publish?.error_code === "result_unconfirmed";
+        const checkSubmission = runnable || alreadyUnconfirmed;
+        const current = checkSubmission ? getPublishRow(r.target_id) : null;
+        if (checkSubmission && (current?.state !== publish.state || current.updated_at !== publish.updated_at ||
+            current.error_code !== publish.error_code)) return;
         const submission = current && usesSubmissionLedger(current.platform) && publishSubmissionLedger(current.platform).read(current.id);
+        if (submission && alreadyUnconfirmed) {
+          recoverRun("done", r.attempts);
+          return;
+        }
         if (submission?.recoveryUntil > Date.now()) return;
         const attemptCount = submission ? r.attempts : r.attempts + 1;
         const terminal = managedList(r) || attemptCount >= maxAttempts;
-        const recorded = current && (submission || terminal) ? handlers.recordedPublishError?.(current) : null;
+        const recorded = runnable && (submission || terminal) ? handlers.recordedPublishError?.(current) : null;
         const unconfirmed = submission || recorded?.code === "result_unconfirmed";
         const state = unconfirmed ? "done" : terminal ? "failed" : "queued";
         if (recoverRun(state, attemptCount, unconfirmed ? null : "租约过期（进程中断）") && unconfirmed) {

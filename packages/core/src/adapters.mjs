@@ -10,7 +10,7 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
@@ -716,7 +716,9 @@ export function buildHandlers(adapters, {
           : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
             ? { screenshot: err.evidence }
             : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
-        if (evidence || notes.size || (row.platform === "bilibili" && disposition.retryable)) {
+        const reservationFailed = err instanceof SubmissionReservationError;
+        if (reservationFailed) log(`[publish] ${adapter.platform} ${publishId} ${err.message}（${err.code}）`);
+        if (reservationFailed || evidence || notes.size || (row.platform === "bilibili" && disposition.retryable)) {
           emit({
             type: "publish.attempt_failed",
             severity: "warn",

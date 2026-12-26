@@ -160,3 +160,44 @@ for (const kind of ["盐缺失", "代理含凭证", "系统 PAC", "解析器异�
     for (const secret of sensitive) assert.ok(!stored.includes(secret));
   });
 }
+
+test("ACC-net-route-13 海外提交占位写入失败时，错误字段、账本、事件和日志均脱敏", { skip: posixOnly }, async (t) => {
+  const { db, ledger, runId } = setup(t);
+  const sensitive = ["fake-user", "fake-password", "fake-pac-token", "private-proxy.test", "27773"];
+  db.exec(`CREATE TEMP TRIGGER fail_ledger BEFORE INSERT ON meta
+    WHEN NEW.key = 'publish.submission.youtube.publish'
+    BEGIN SELECT RAISE(ABORT, 'http://fake-user:fake-password@private-proxy.test:27773/fake-pac-token'); END`);
+
+  let submits = 0;
+  const lines = [];
+  const log = (line) => lines.push(line);
+  const handlers = buildHandlers([{ platform: "youtube", publish: "api", collect: "none", adapter: {
+    publish({ publishId, beforeSubmit, route }) {
+      ledger.reserve(publishId, beforeSubmit, route);
+      submits++;
+      return result;
+    },
+  } }], { resolveSubmissionRoute: (ctx) => selectRoute(ctx), log });
+
+  await assert.rejects(handlers.publish({ target_id: "publish" }), (err) => {
+    assert.equal(err.code, "unknown");
+    assert.match(err.detail, /投稿记录无法写入/);
+    assert.equal(err.cause, undefined);
+    const own = JSON.stringify(Object.getOwnPropertyDescriptors(err));
+    for (const secret of sensitive) assert.ok(!own.includes(secret));
+    return true;
+  });
+
+  await createRunner({ handlers, log }).tick();
+  assert.equal(submits, 0);
+  assert.equal(ledger.read("publish"), null);
+  assert.match(getPublishRow("publish").error_message, /投稿记录无法写入/);
+  const run = db.prepare("SELECT * FROM run WHERE id=?").get(runId);
+  assert.equal(run.attempts, 1);
+  assert.equal(run.state, "queued");
+  assert.ok(lines.some((line) => line.includes("投稿记录无法写入")));
+  const events = db.prepare("SELECT * FROM event").all();
+  assert.ok(events.some(({ type, payload_json }) => type === "publish.attempt_failed" && payload_json.includes("投稿记录无法写入")));
+  const stored = JSON.stringify([getPublishRow("publish"), run, events, db.prepare("SELECT * FROM meta").all(), lines]);
+  for (const secret of sensitive) assert.ok(!stored.includes(secret));
+});

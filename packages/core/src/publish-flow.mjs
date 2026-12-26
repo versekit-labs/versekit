@@ -92,6 +92,12 @@ export function submissionTransaction(fn) {
   }
 }
 
+export class SubmissionReservationError extends AdapterError {
+  constructor(platform) {
+    super(platform === "bilibili" ? "flaky_ui" : "unknown", "投稿记录无法写入，本次未提交，请检查发布机存储");
+  }
+}
+
 /** Local submission reservations with an atomic claim across workers sharing this database. */
 export function publishSubmissionLedger(platform) {
   const key = (id) => `publish.submission.${platform}.${id}`;
@@ -123,18 +129,30 @@ export function publishSubmissionLedger(platform) {
     hasPublishClick: (id) => raw(id) !== null,
     recordPublishClick: (id, at) => insert(id, String(at)),
     reserve(id, beforeSubmit, route) {
-      return submissionTransaction(() => {
-        beforeSubmit?.();
-        if (raw(id) !== null) return null;
-        const reservation = {
-          at: Date.now(),
-          token: newId("submission"),
-          ...(route !== undefined && { routeFingerprint: submissionRouteFingerprint(route) }),
-        };
-        if (!insert(id, JSON.stringify(reservation))) return null;
-        if (legacy) recordTikTokSubmission(id, true);
-        return reservation;
-      });
+      let guardError = Symbol("no submission guard error");
+      try {
+        return submissionTransaction(() => {
+          try {
+            beforeSubmit?.();
+          } catch (error) {
+            guardError = error;
+            throw error;
+          }
+          if (raw(id) !== null) return null;
+          const reservation = {
+            at: Date.now(),
+            token: newId("submission"),
+            ...(route !== undefined && { routeFingerprint: submissionRouteFingerprint(route) }),
+          };
+          if (!insert(id, JSON.stringify(reservation))) return null;
+          if (legacy) recordTikTokSubmission(id, true);
+          return reservation;
+        });
+      } catch (error) {
+        if (error === guardError || error instanceof AdapterError) throw error;
+        // SQLite can include arbitrary record contents in its error text.
+        throw new SubmissionReservationError(platform);
+      }
     },
     setPlatformId(id, reservation, platformId) {
       return replace(id, JSON.stringify(reservation), { ...reservation, platformId: String(platformId) });

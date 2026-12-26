@@ -631,3 +631,36 @@ test("ACC-net-route-11 原次数未变但执行租约已换时不写入过期查
   assert.equal(runRow(runId).lease_until, newerLease);
   assert.equal(runRow(runId).attempts, 0);
 });
+
+test("ACC-net-route-11 清扫已转结果待确认且仍有提交记录的过期执行", async () => {
+  for (const platform of ["bilibili", "tiktok"]) {
+    const { id, runId } = queuedPublish(platform === "bilibili" ? "a2" : "a1");
+    const ledger = publishSubmissionLedger(platform);
+    const reservation = ledger.reserve(id);
+    assert.ok(ledger.setPlatformId(id, reservation, "remote-id"));
+    core.transitionPublish(id, "notify_pending", {
+      reason: "result_unconfirmed",
+      patch: { error_code: "result_unconfirmed", error_message: "请核对原稿" },
+    });
+    db().prepare("UPDATE run SET state='running', lease_until=0, attempts=1 WHERE id=?").run(runId);
+    const handlers = buildHandlers([{ platform, publish: "api", collect: "none", adapter: {
+      publish() { assert.fail("清扫不能再次投稿"); },
+      recoverSubmission() { assert.fail("已经待确认的稿无需再次查询"); },
+    } }]);
+    assert.equal(await createRunner({ handlers }).tick(), 0);
+    assert.equal(runRow(runId).state, "done");
+    assert.equal(runRow(runId).attempts, 1);
+    assert.equal(publishRow(id).error_code, "result_unconfirmed");
+    assert.equal(publishRow(id).error_message, "请核对原稿");
+    assert.equal(ledger.read(id).platformId, "remote-id");
+  }
+});
+
+test("ACC-net-route-11 没有提交记录的过期执行仍按普通中断计数", async () => {
+  const { id, runId } = queuedPublish();
+  core.transitionPublish(id, "notify_pending", { patch: { error_code: "result_unconfirmed" } });
+  db().prepare("UPDATE run SET state='running', lease_until=0, attempts=1 WHERE id=?").run(runId);
+  await createRunner().sweep();
+  assert.equal(runRow(runId).state, "queued");
+  assert.equal(runRow(runId).attempts, 2);
+});
