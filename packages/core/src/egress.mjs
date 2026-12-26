@@ -581,7 +581,8 @@ function confirmationFor(snapshot, rows, { groupId, accountId = null, line = nul
     const [group, platform] = JSON.parse(key);
     return group === groupId && (!line || lineOf(platform) === line);
   }).sort(([a], [b]) => a.localeCompare(b));
-  return createHash("sha256").update(JSON.stringify([groupId, accountId, line, targets, membership])).digest("base64url");
+  const digest = createHash("sha256").update(JSON.stringify([groupId, accountId, line, targets, membership])).digest("base64url");
+  return `eg1_${digest}`;
 }
 
 function pausedRows(rows, { accountId = null, line = null }) {

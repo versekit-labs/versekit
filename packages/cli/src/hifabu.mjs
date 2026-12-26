@@ -48,7 +48,6 @@ VALUE_FLAGS.add("--url");
 VALUE_FLAGS.add("--when");
 VALUE_FLAGS.add("--followup-kind");
 VALUE_FLAGS.add("--account");
-VALUE_FLAGS.add("--code");
 VALUE_FLAGS.add("--days");
 VALUE_FLAGS.add("--metric");
 const { flags, pos } = parseArgv(process.argv.slice(2));

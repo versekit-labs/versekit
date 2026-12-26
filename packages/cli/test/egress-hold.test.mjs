@@ -64,7 +64,7 @@ test("ACC-egress-hold-02/03 CLI 报告未知位置，ACC-egress-auto-03 确认�
   const result = JSON.parse((await run("accept", ...selected)).stdout);
   assert.deepEqual(Object.keys(result), ["confirmation"]);
   const { confirmation } = result;
-  assert.ok(confirmation.code);
+  assert.match(confirmation.code, /^eg1_[A-Za-z0-9_-]+$/);
   assert.deepEqual(confirmation.accounts.map((a) => a.accountId), ["intl-account"]);
   const selectedHuman = (await run("accept", ...selected, "--yes", "--human")).stdout;
   assert.match(selectedHuman, /确认码：/);
