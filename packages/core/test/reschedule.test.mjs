@@ -386,6 +386,24 @@ for (const { zone, spring: [sm, sd, sh], fall: [fm, fd, fh] } of DST) {
   }));
 }
 
+test("ACC-reschedule-01：伦敦拨回日：加一天减 24 小时保留第二次 01:30", () => inZone("Europe/London", () => {
+  const at = Date.parse("2027-10-31T01:30:00Z");
+  const now = Date.parse("2027-10-01T00:00:00Z");
+  const publishId = draft(newGroup(), newWork(), "bilibili", at, { approve: false });
+  const was = snapshot();
+  const out = run({
+    requestId: "zero-wall-shift",
+    days: 1,
+    hours: -24,
+    items: [{ publishId, at, state: "pending_confirm", rev: 0 }],
+  }, { now });
+
+  assert.equal(out.saved, false);
+  assert.deepEqual(out.moved, []);
+  assert.deepEqual(out.undo, []);
+  assert.deepEqual(snapshot(), was);
+}));
+
 test("ACC-reschedule-01：上海没有夏令时，钟面平移就是整 24 小时", () => {
   const f = card({ approve: false });
   const a = f.pub.bilibili;

@@ -137,7 +137,8 @@ function targetOf(item, shifting, { days, hours }) {
   const from = item.at;
   const resolve = (wall) => ({ ...atWall(wall), wall });
   if (shifting) {
-    if (!days && !hours) return { at: from, exists: true };
+    // 净平移为零时保留原时刻，避免把拨回日的第二次钟点解析成第一次。
+    if ((days ?? 0) * 24 + (hours ?? 0) === 0) return { at: from, exists: true };
     const [y, mo, d, h, mi, s, ms] = wallOf(from);
     const carried = new Date(Date.UTC(y, mo, d + (days ?? 0), h + (hours ?? 0), mi));
     return resolve([carried.getUTCFullYear(), carried.getUTCMonth(), carried.getUTCDate(), carried.getUTCHours(), mi, s, ms]);
