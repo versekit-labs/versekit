@@ -57,8 +57,6 @@ packages/cli/test/ui.test.mjs	bound: false, profile: "versekit"	迁移代码	界
 packages/cli/src/service.mjs	"# (?:>>> versekit >>>|<<< versekit <<<)"|"versekit\.fish"	迁移代码	卸载时按已写进用户 shell 配置的标记和文件名清理。
 packages/core/test/install.test.mjs	/# >>> versekit >>>/g	迁移代码	安装测试统计已在使用的 shell 配置标记。
 packages/relay/test/rename-deploy.test.mjs	^# (?:>>> versekit relay \(managed by deploy/volc1\) >>>|<<< versekit relay <<<)$|replaceAll\("versekit relay",	迁移代码	服务器改名脚本的测试需要旧 Caddy 标记作输入。
-packages/core/src/plan-rules.mjs	随清单交来；versekit 不接 LLM	迁移代码	这行注释会打进制作机插件产物，改动要升插件版本，随下次插件发版一起改。
-plugins/hifabu/lib/hifabu.mjs	随清单交来；versekit 不接 LLM	迁移代码	已发布插件产物里的注释，随下次插件发版一起改。
 packages/core/test/env.test.mjs	\^\(\?:HIFABU\|VERSEKIT\|VK\)_	迁移代码	环境变量测试先清掉继承来的新旧变量。
 packages/core/test/download-page.test.mjs	页面上不出现 VerseKit 和独立的 vk（路径里的 \.versekit/versekit 除外）	迁移代码	说明下载页禁用旧名的检查。
 packages/core/test/hifabu-plugin-publish.test.mjs	不含 VerseKit（除仓库地址外）|/versekit/i, `\$\{label\} 不得出现 VerseKit`	迁移代码	插件页禁用旧名的检查必须写出旧名。

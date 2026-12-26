@@ -100,7 +100,7 @@ export const BUILTIN_COVER_SLOTS = Object.freeze({
 
 // ------------------------------------------------------------------ 平台文案（ACC-v2-copy-01）
 //
-// 各平台的标题、正文、话题在入库时由 Claude 写好、随清单交来；versekit 不接 LLM。
+// 各平台的标题、正文、话题在入库时由 Claude 写好、随清单交来；Hifabu 不接 LLM。
 // 限制只在这张表里写一次：入库、生成平台稿、`vk doctor` 都读它。超限一律拒绝并指出平台与字段，
 // 不悄悄截断。长度按字符（码点）算。
 //   title / body / tags:{max,each}  分开计
