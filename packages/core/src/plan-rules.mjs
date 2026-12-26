@@ -299,11 +299,17 @@ export function effectiveCopy({ overrides, versionMeta, workMeta, cutTitle = nul
   };
 }
 
+export function samePublishedField(field, before, after, coverIdentity) {
+  if (field === "cover") return coverIdentity(before) === coverIdentity(after);
+  if (field === "tags" && Array.isArray(before) && Array.isArray(after)) {
+    return JSON.stringify([...before].sort()) === JSON.stringify([...after].sort());
+  }
+  return before === after;
+}
+
 /** 文案逐字段比较，封面由调用方解析为文件身份。 */
 export function changedPublishedFields(before, after, coverIdentity) {
-  return Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => field === "cover"
-    ? coverIdentity(before.cover) !== coverIdentity(after.cover)
-    : JSON.stringify(before[field]) !== JSON.stringify(after[field]));
+  return Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => !samePublishedField(field, before[field], after[field], coverIdentity));
 }
 
 export const confirmBlockMessage = (count) => count > 0

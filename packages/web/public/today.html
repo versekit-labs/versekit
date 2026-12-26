@@ -28,6 +28,7 @@
 .row .grow.words{min-width:150px}
 .say{font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
 .say.wait{color:var(--ink)}
+.say.edit-copy{white-space:pre-wrap}
 .say.bad{color:var(--bad);font-weight:600}
 .say.good{color:var(--good);font-weight:600}
 .task-head{align-items:flex-start;padding:16px}
@@ -102,8 +103,8 @@
   const { canceledRow, slotButton, planAt, needsTime, seenOf, approveTogether, chooseTime } = panel;
 
   const editCommands = {
-    "publish.markEdited": VK.markPublishEdited,
-    "publish.discardEdit": VK.discardPublishEdit,
+    "publish.markEdited": "mark-edited",
+    "publish.discardEdit": "discard-edit",
   };
 
   async function openPrivateVideo(p) {
@@ -270,6 +271,21 @@
     })).join("");
   }
 
+  function publishedEditCopy(p) {
+    const fields = Object.entries({ title: "标题", body: "正文", tags: "话题", cover: "封面" })
+      .filter(([field]) => Object.hasOwn(p.pendingEdit, field));
+    const value = (field, input) => {
+      if (field === "cover") return input?.split(/[\\/]/).at(-1) || "没有封面文件";
+      if (field === "tags") return input?.map((tag) => "#" + tag).join(" ") || "无";
+      return input || "无";
+    };
+    const side = (label, source) => `<div class="say edit-copy"><b>${label}</b><br>` +
+      fields.map(([field, name]) => `${name}　${esc(value(field, source[field]))}`).join("<br>") + "</div>";
+    return (p.publishedEditBefore ? side("上次发出或确认改好的内容", p.publishedEditBefore) : "") +
+      side("制作机后来交的是", p.pendingEdit) +
+      say("", "已经发出去的不会自动改。请去平台上改，或点「不改了」保留平台上的内容。");
+  }
+
   function problemRow(task, p) {
     const url = workUrl(p.workId, { cutId: p.cutId, publishId: p.publishId });
     const history = `${url}#history`;
@@ -291,13 +307,13 @@
       const actions = (p.actions ?? []).map(({ label, url: href, command, args }) => {
         if (href) return openPublished(href, publishedLinkLabel(p, label));
         if (!Object.hasOwn(editCommands, command) || args?.publishId !== p.publishId) return "";
-        return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
+        return `<button class="btn" type="button" data-edit-command="${esc(command)}" data-delivery-id="${esc(args.deliveryId ?? "")}" data-publish-id="${esc(args.publishId)}">${esc(label)}</button>`;
       }).join("");
       return row(task, p, {
         // 成片和账号写在下面一行，名字旁不再重复版本。
         bad: Boolean(privateActions), note: "", attrs: ` data-published-todo="${esc(p.publishId)}"`,
         words: (account ? `<div class="say">${account}</div>` : "") +
-          say("wait", esc(edit)) +
+          say("wait", esc(edit)) + publishedEditCopy(p) +
           (privateActions ? say("bad", esc(p.error.message)) : "") +
           (privateDone ? '<div class="say" role="status">已标为改好</div>' : ""),
         actions: privateActions + actions + moreMenu([historyItem], `更多：${name}`),
@@ -647,7 +663,10 @@
     }
     if (Object.hasOwn(editCommands, d.editCommand)) {
       act(async () => {
-        const result = await editCommands[d.editCommand](d.publishId);
+        const action = editCommands[d.editCommand];
+        const result = await VK.request(`/api/publishes/${encodeURIComponent(d.publishId)}/${action}`, {
+          method: "POST", body: { publishId: d.publishId, deliveryId: d.deliveryId || undefined },
+        });
         window.VKShell?.toast(result.message);
       });
       return;

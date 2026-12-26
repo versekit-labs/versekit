@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
 import { backfillTimeSource } from "./time-source.mjs";
-import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
+import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migratePublishedEditBases, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCHEMA = join(HERE, "schema.sql");
@@ -115,6 +115,7 @@ export function migrate() {
   migrateDouyinPauses();
   migrateRemovedAccountDrafts();
   migrateShipinhaoDrafts();
+  migratePublishedEditBases();
   migrateAccountPosts(conn, accountPostsSchema);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(SCHEMA_VERSION);
   conn.prepare("INSERT INTO meta (key, value) VALUES ('installed_at', ?) ON CONFLICT(key) DO NOTHING").run(String(Date.now()));

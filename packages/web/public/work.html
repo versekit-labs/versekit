@@ -119,8 +119,7 @@
 .edit-diff{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:10px 0 0}
 .edit-diff dt{color:var(--ink2)}
 .edit-diff dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
-.edit-diff del{color:var(--ink2)}
-.edit-diff ins{background:var(--mark-bg);text-decoration:none}
+.note h3{margin:12px 0 0;font-size:13px}
 
 /* 看经过：页面底部折叠区，不占首屏 */
 details.hist{padding:0 16px}
@@ -201,7 +200,6 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const hasEdit = (p) => PUBLISHED.has(p.state) && Boolean(p.pendingEdit);
   const copyFields = { title: "标题", body: "正文", tags: "话题" };
   const tagText = (tags) => (tags ?? []).map((tag) => "#" + tag).join(" ");
-  const segmenter = new Intl.Segmenter();
 
   const allEntries = (work) => (work?.cuts ?? []).flatMap((cut, cutIndex) =>
     (cut.publishes ?? []).map((p) => ({ p, cut, cutIndex })));
@@ -765,64 +763,22 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       (asking ? confirm : buttons ? `<div class="acts">${buttons}</div>` : "") + "</div>";
   }
 
-  function textDiff(before, after) {
-    const tokens = (text) => Array.from(segmenter.segment(text ?? ""), ({ segment }) => segment);
-    const old = tokens(before);
-    const next = tokens(after);
-    let start = 0;
-    while (start < old.length && old[start] === next[start]) start++;
-    let end = 0;
-    while (end < Math.min(old.length, next.length) - start && old[old.length - 1 - end] === next[next.length - 1 - end]) end++;
-    const a = old.slice(start, old.length - end);
-    const b = next.slice(start, next.length - end);
-    const prefix = esc(old.slice(0, start).join(""));
-    const suffix = esc(old.slice(old.length - end).join(""));
-    const wrap = (tag, value) => tag && value ? `<${tag}>${esc(value)}</${tag}>` : esc(value);
-
-    // 两头相同的内容直接保留。限制中间对齐的开销，长段整换时直接显示前后两段。
-    if (!a.length || !b.length || a.length * b.length > 250_000) {
-      return prefix + wrap("del", a.join("")) + wrap("ins", b.join("")) + suffix;
-    }
-    const width = b.length + 1;
-    const common = new Uint16Array((a.length + 1) * width);
-    for (let i = a.length - 1; i >= 0; i--) {
-      for (let j = b.length - 1; j >= 0; j--) {
-        const k = i * width + j;
-        common[k] = a[i] === b[j] ? 1 + common[k + width + 1] : Math.max(common[k + width], common[k + 1]);
-      }
-    }
-    const runs = [];
-    const add = (tag, value) => {
-      if (runs.at(-1)?.tag === tag) runs.at(-1).value += value;
-      else runs.push({ tag, value });
-    };
-    let i = 0, j = 0;
-    while (i < a.length || j < b.length) {
-      const k = i * width + j;
-      if (i < a.length && a[i] === b[j]) { add("", a[i++]); j++; }
-      else if (i < a.length && (j === b.length || common[k + width] >= common[k + 1])) add("del", a[i++]);
-      else add("ins", b[j++]);
-    }
-    return prefix + runs.map(({ tag, value }) => wrap(tag, value)).join("") + suffix;
-  }
-
   function editNote(p) {
     const edit = p.pendingEdit;
-    const diff = (field, label) => {
-      if (!Object.hasOwn(edit, field)) return "";
-      const value = field === "tags" ? textDiff(tagText(p.tags), tagText(edit.tags)) : textDiff(p[field], edit[field]);
-      return `<dt>${label}</dt><dd>${value}</dd>`;
-    };
     const coverName = (path) => path?.split(/[\\/]/).at(-1) || "没有封面文件";
-    const coverDiff = Object.hasOwn(edit, "cover")
-      ? `<dt>封面</dt><dd><del>已发出：${esc(coverName(p.publishedCover))}</del><br><ins>最新：${esc(coverName(edit.cover))}</ins></dd>` : "";
+    const value = (field, input) => field === "cover" ? coverName(input) : (field === "tags" ? tagText(input) : input) || "无";
+    const fields = Object.entries({ ...copyFields, cover: "封面" }).filter(([field]) => Object.hasOwn(edit, field));
+    const side = (label, source) => `<h3>${label}</h3><dl class="edit-diff">` + fields.map(([field, name]) =>
+      `<dt>${name}</dt><dd>${esc(value(field, field === "cover" && source === p ? p.publishedCover : source[field]))}</dd>`).join("") + "</dl>";
     const account = p.accountName ? ` · ${esc(p.accountName)}` : "";
     return `<section class="note" data-published-edit="${esc(p.id)}"><h2>已发出的和最新文案不一样</h2>` +
       `<div class="sub"><span class="pfn">${pfBadge(p.platform)}${esc(pfName(p.platform))}</span>${account}</div>` +
-      `<dl class="edit-diff">${Object.entries(copyFields).map(([field, label]) => diff(field, label)).join("")}${coverDiff}</dl>` +
+      side("上次发出或确认改好的内容", p) + side("制作机后来交的是", edit) +
+      `<p class="why">已经发出去的不会自动改。请去平台上改，或点「不改了」保留平台上的内容。</p>` +
       `<div class="acts"><button class="btn" type="button" data-copy-published-edit="${esc(p.id)}">复制新文案</button>` +
       openPublished(p.url, publishedLinkLabel(p)) +
-      `<button class="btn" type="button" data-mark-published-edit="${esc(p.id)}">我已在平台上改好</button></div></section>`;
+      `<button class="btn" type="button" data-mark-published-edit="${esc(p.id)}">我已在平台上改好</button>` +
+      `<button class="btn" type="button" data-discard-published-edit="${esc(p.id)}">不改了</button></div></section>`;
   }
 
   async function copyNewText(p) {
@@ -1006,7 +962,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-ai-generated],[data-settle-work]");
+    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-discard-published-edit],[data-ai-generated],[data-settle-work]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     if (d.settleWork) {
@@ -1071,14 +1027,17 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       }
       return;
     }
-    const targetId = d.copyPublishedEdit ?? d.markPublishedEdit ?? d.drop ?? d.retry;
+    const targetId = d.copyPublishedEdit ?? d.markPublishedEdit ?? d.discardPublishedEdit ?? d.drop ?? d.retry;
     const hit = targetId ? findEntry(targetId) : null;
     const p = hit?.p;
     if (p && hasEdit(p)) {
       if (d.copyPublishedEdit) { copyNewText(p); return; }
-      if (d.markPublishedEdit) {
+      if (d.markPublishedEdit || d.discardPublishedEdit) {
         if (!panel.guard()) act(async () => {
-          const result = await VK.markPublishEdited(p.id);
+          const action = d.markPublishedEdit ? "mark-edited" : "discard-edit";
+          const result = await VK.request(`/api/publishes/${encodeURIComponent(p.id)}/${action}`, {
+            method: "POST", body: { publishId: p.id, deliveryId: p.pendingEdit.deliveryId },
+          });
           window.VKShell?.toast(result.message);
         });
         return;

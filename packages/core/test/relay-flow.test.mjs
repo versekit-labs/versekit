@@ -3,7 +3,7 @@
 // 不碰 volc1，不碰任何平台账号，视频是几个字节的假文件。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -895,6 +895,190 @@ test("ACC-edit-05/07/08 已发稿再交按字段和封面内容比较，CLI 与 
   } finally {
     await daemon.close();
   }
+});
+
+test("ACC-edit-base-01 本机改过的字段以发布时制作机文案为基准", async (t) => {
+  const group = "主号组";
+  const submit = async (revision, tags, body = "制作机正文") => {
+    const name = `edit-base-${revision}.mp4`;
+    const data = `edit base video ${revision}`;
+    const asset = { name, sha256: sha(data), size: Buffer.byteLength(data) };
+    const manifest = {
+      schema: "hifabu.delivery/1", work: { key: "edit/base-01", title: "复交基准" },
+      cuts: [{ video: asset, platforms: ["xiaohongshu"], copy: { default: { tags, body } } }],
+      target: { group }, from: { client: "offline-fixture" },
+    };
+    const { id } = await pushDelivery({ url, token: PUSH, group, manifest, files: [{ ...asset, path: video(name, data) }] });
+    as(PUBLISHER);
+    const result = await publisher["relay.pull"]();
+    assert.deepEqual(result.ingested, [id], JSON.stringify(result.failed));
+    return { id, ...store.getRelayDelivery(id) };
+  };
+
+  const original = ["制作机甲", "制作机乙"];
+  const first = await submit(0, original);
+  const daemon = await startDaemon({ handlers: publisher, port: 0, runQueue: false, offline: true });
+  t.after(() => daemon.close());
+  const cut = () => store.showWork(first.workId).cuts[0];
+  const publish = () => cut().publishes[0];
+  const { id: publishId } = publish();
+  store.editCut({ cutId: cut().id, rev: cut().rev, generic: { tags: ["本机修改"] } });
+  core.transitionPublish(publishId, "notify_pending");
+  const publishedAt = Date.now();
+  core.transitionPublish(publishId, "published", { patch: { published_at: publishedAt, external_url: "https://example.invalid/edit-base" } });
+  const facts = () => [publish().state, publish().url, publish().publishedAt];
+  const publishedFacts = facts();
+  for (const [i, tags] of [original, [...original].reverse(), original].entries()) {
+    const receipt = await submit(i + 1, tags);
+    assert.equal(receipt.summary.publishedChanged, undefined);
+    assert.equal(publish().pendingEdit, undefined);
+    assert.deepEqual(publish().tags, ["本机修改"]);
+  }
+
+  const fourth = await submit(4, ["新话题"]);
+  assert.deepEqual(fourth.summary.publishedChanged[0].fields, ["tags"]);
+  assert.deepEqual(publish().pendingEdit.tags, ["新话题"]);
+  await submit(5, original);
+  assert.equal(publish().pendingEdit, undefined);
+
+  // 人已经在平台改成旧卡片展示的话题，只是点确认前制作机交回了原话题。
+  const reverted = await submit("5-repeat", original);
+  assert.equal(reverted.summary.publishedChanged, undefined);
+  assert.equal(publish().pendingEdit, undefined);
+  assert.equal(JSON.parse(await cli("publish", "mark-edited", publishId)).already, true);
+  const confirmOld = () => cli("publish", "mark-edited", publishId, "--delivery-id", fourth.id).then(JSON.parse);
+  const confirmed = await confirmOld();
+  assert.deepEqual(confirmed.fields, ["tags"]);
+  assert.match(confirmed.message, /制作机又交了新内容/);
+  assert.deepEqual(publish().tags, ["新话题"]);
+  assert.deepEqual(JSON.parse(store.getPublish(publishId).overrides_json).relayEditBaseV1.tags, ["新话题"]);
+  assert.deepEqual(publish().pendingEdit.tags, original);
+  assert.equal(publish().pendingEdit.deliveryId, reverted.id);
+  assert.deepEqual(facts(), publishedFacts);
+  const actionEvents = () => store.listEvents().filter((event) => event.publish_id === publishId
+    && ["publish.edited", "publish.edit_discarded"].includes(event.type));
+  assert.match((await confirmOld()).message, /制作机又交了新内容/);
+  assert.equal(actionEvents().length, 1);
+
+  const shown = await submit(6, ["待确认"]);
+  const latest = await submit(7, ["后来交片"], "后来改正文");
+  const problem = publisher.today({ group }).problems.find((entry) => entry.publishId === publishId);
+  assert.deepEqual(problem.publishedEditBefore, { body: "制作机正文", tags: ["新话题"] });
+  assert.deepEqual(problem.actions[1].args, { publishId, deliveryId: latest.id });
+  assert.match(await cli("publish", "mark-edited", publishId, "--human"), /请刷新页面或升级/);
+  assert.match(await cli("publish", "discard-edit", publishId, "--human"), /请刷新页面或升级/);
+  assert.match(store.discardPublishEdit({ publishId, deliveryId: shown.id }).message, /制作机又交了新内容/);
+  const marked = JSON.parse(await cli("publish", "mark-edited", publishId, "--delivery-id", shown.id));
+  assert.deepEqual(marked.fields, ["tags"]);
+  assert.match(marked.message, /制作机又交了新内容/);
+  assert.deepEqual(publish().tags, ["待确认"]);
+  assert.equal(publish().title, "复交基准");
+  assert.equal(publish().body, "制作机正文");
+  assert.deepEqual(publish().pendingEdit.tags, ["后来交片"]);
+  assert.equal(publish().pendingEdit.body, "后来改正文");
+  assert.equal(publish().pendingEdit.deliveryId, latest.id);
+  assert.deepEqual(facts(), publishedFacts);
+  const repeated = await fetch(`http://127.0.0.1:${daemon.port}/api/publishes/${publishId}/mark-edited`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deliveryId: shown.id }),
+  });
+  assert.equal(repeated.status, 200);
+  assert.match((await repeated.json()).message, /制作机又交了新内容/);
+  assert.equal(actionEvents().length, 2);
+
+  await submit(8, ["待确认"], "制作机正文");
+  assert.equal(publish().pendingEdit, undefined);
+  const discard = await submit(9, ["又改话题"]);
+  await submit(10, ["又改话题"], "再改正文");
+  const discarded = JSON.parse(await cli("publish", "discard-edit", publishId, "--delivery-id", discard.id));
+  assert.match(discarded.message, /你选了不改了。制作机又交了新内容/);
+  assert.equal(publish().pendingEdit.tags, undefined);
+  assert.equal(publish().pendingEdit.body, "再改正文");
+  assert.deepEqual(publish().tags, ["待确认"]);
+  store.discardPublishEdit({ publishId, deliveryId: discard.id });
+  assert.equal(actionEvents().length, 3);
+  const cliCalls = core.open().prepare(`
+    SELECT name, args_json FROM command_audit WHERE origin = 'cli' AND json_extract(args_json, '$.publishId') = ?
+  `).all(publishId).map(({ name, args_json }) => ({ name, args: JSON.parse(args_json) }));
+  for (const [name, deliveryId] of [["publish.markEdited", shown.id], ["publish.discardEdit", discard.id]]) {
+    const args = cliCalls.filter((call) => call.name === name).map((call) => call.args);
+    assert.ok(args.some((a) => !Object.hasOwn(a, "deliveryId")), name);
+    assert.ok(args.some((a) => a.deliveryId === deliveryId), name);
+  }
+});
+
+test("ACC-edit-base-02 只用能对应发布素材的历史交片记录清理旧提示", (t) => {
+  const previousHome = process.env.HIFABU_HOME;
+  as(join(ROOT, "edit-base-upgrade"));
+  t.after(() => as(previousHome));
+  core.migrate();
+  const scope = "A".repeat(26);
+  const group = store.addGroup({ name: "升级测试" });
+  const { id: accountId } = store.addAccount({ platform: "xiaohongshu", handle: "升级测试", groupId: group.id });
+  const fixture = (n, pending, keepManifest) => {
+    const deliveryId = "dl_" + String(n).repeat(16);
+    const name = `legacy-${n}.mp4`;
+    const hash = sha(name);
+    const title = `旧稿 ${n}`;
+    const scopeDir = join(core.paths().state, "inbox-relay", scope, "deliveries");
+    const asset = join(core.paths().state, "inbox-files", scope, deliveryId, hash, name);
+    const ingest = (source, tags, id) => store.upsertWork({
+      title, cuts: [{ title, copy: { tags }, versions: [{ language: "zh", asset: source }] }],
+    }, { relay: true, deliveryKey: title, relayScope: scope, relayDelivery: { id }, relayTargetIds: () => new Set([accountId]) });
+    const work = ingest(asset, ["制作机 A"], deliveryId);
+    store.setRelayDelivery(`${scope}.${deliveryId}`, { state: "ingested", workId: work.id, at: 10 });
+    if (keepManifest) {
+      mkdirSync(scopeDir, { recursive: true });
+      writeFileSync(join(scopeDir, `${deliveryId}.json`), JSON.stringify({ id: deliveryId, manifest: {
+        schema: "hifabu.delivery/1", work: { key: title, title }, cuts: [{ title, language: "zh",
+          video: { name, sha256: hash, size: name.length }, copy: { default: { tags: ["制作机 A"] } } }],
+      } }));
+    }
+    const { id } = store.createPublish({ workId: work.id, accountId });
+    store.editPublish({ publishId: id, tags: ["本机 B"] });
+    core.transitionPublish(id, "notify_pending");
+    core.transitionPublish(id, "published", { patch: { published_at: 20, external_url: `https://example.invalid/${n}` } });
+    // Recreate what the old release wrote after a re-delivery, including an unrelated field change.
+    const conn = core.open();
+    const reingest = (tags) => ingest(video(name, name), tags, `replay-${n}`);
+    reingest(pending.tags);
+    const overrides = JSON.parse(store.getPublish(id).overrides_json);
+    delete overrides.relayEditBaseV1;
+    overrides.pendingEdit = { ...pending, at: 30, deliveryId: `old-replay-${n}` };
+    conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), id);
+    return { id, reingest, read: () => store.showWork(work.id).cuts[0].publishes[0] };
+  };
+
+  const unchanged = fixture(1, { tags: ["制作机 A"] }, true);
+  const changed = fixture(2, { tags: ["制作机 C"] }, true);
+  const partial = fixture(3, { tags: ["制作机 A"], body: "正文变了" }, true);
+  const unknown = fixture(4, { tags: ["制作机 A"] }, false);
+  const records = [unchanged, changed, partial, unknown];
+  const facts = () => records.map(({ read }) => {
+    const { state, tags, url, publishedAt } = read();
+    return { state, tags, url, publishedAt };
+  });
+  const publishedFacts = facts();
+  core.migrate();
+  assert.equal(unchanged.read().pendingEdit, undefined);
+  assert.deepEqual(changed.read().pendingEdit.tags, ["制作机 C"]);
+  assert.equal(partial.read().pendingEdit.tags, undefined);
+  assert.equal(partial.read().pendingEdit.body, "正文变了");
+  assert.deepEqual(unknown.read().pendingEdit.tags, ["制作机 A"]);
+  assert.deepEqual(facts(), publishedFacts);
+  const cleared = () => store.listEvents().filter(({ type, payload_json }) =>
+    type === "publish.edit_discarded" && JSON.parse(payload_json).via === "edit_base_migration");
+  assert.deepEqual(new Set(cleared().map(({ publish_id }) => publish_id)), new Set([unchanged.id, partial.id]));
+  const persisted = records.map(({ id }) => store.getPublish(id).overrides_json);
+  core.migrate();
+  assert.deepEqual(records.map(({ id }) => store.getPublish(id).overrides_json), persisted);
+  assert.equal(cleared().length, 2);
+
+  unknown.reingest(["制作机 A"]);
+  unknown.reingest(["本机 B"]);
+  assert.deepEqual(unknown.read().pendingEdit.tags, ["制作机 A"], "没有证据的提示必须保留到用户处理");
+  assert.match(store.discardPublishEdit({ publishId: unknown.id }).message, /请刷新页面或升级/);
+  assert.match(store.discardPublishEdit({ publishId: unknown.id, deliveryId: unknown.read().pendingEdit.deliveryId }).message, /不改了/);
+  assert.equal(unknown.read().pendingEdit, undefined);
 });
 
 test("ACC-nolink-01 已发出的小红书稿带链接时无需在今天处理", (t) => {
