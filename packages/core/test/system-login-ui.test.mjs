@@ -252,9 +252,8 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await tab.waitFor(`document.getElementById("add-platform")`, [], { timeout: 15e3, what: "接入账号表单" });
     assert.match(await text(), /接入后当场登录/);
     await tab.eval(`(() => {
-      const s = document.getElementById("add-platform");
-      s.value = "youtube";
-      s.dispatchEvent(new Event("change", { bubbles: true }));
+      document.getElementById("add-platform").click();
+      document.getElementById("add-pf-youtube").click();
       const i = document.getElementById("add-name");
       i.value = ${JSON.stringify(name)};
       i.dispatchEvent(new Event("input", { bubbles: true }));

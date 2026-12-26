@@ -223,20 +223,21 @@ test("ACC-v2-sys-12 接入下拉框：没装适配器 / 都接上了 / 还有可
   assert.match(html, /if \(allTaken\) return/, "都接上时不再画「接入账号」按钮");
 });
 
-// 渲染 addRow，按浏览器规则算「下拉框折叠后可见的选中项」：取最后一个带 selected 的，否则第一个未禁用的，再否则第一个。
+// 渲染 addRow（带它用到的平台选择器），读出按钮上可见的选中项。
 function renderAddRow(ui) {
   const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
-  const m = html.match(/function addRow\(group\) \{[\s\S]*?\n  \}\n/);
-  assert.ok(m, "找得到 addRow");
+  const parts = [/const pickerName = [^\n]+\n/, /function platformPicker\([\s\S]*?\n  \}\n/, /function addRow\(group\) \{[\s\S]*?\n  \}\n/].map((re) => {
+    const m = html.match(re);
+    assert.ok(m, `找得到 ${re}`);
+    return m[0];
+  });
   const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const B = (attrs, text, cls = "btn", extra = "") => `<button class="${cls}" ${attrs}${extra}>${text}</button>`;
-  const fn = new Function("ui", "esc", "labelOf", "TIKTOK_FAMILY", "B", `${m[0]}; return addRow({ name: "g1" });`);
-  const out = fn(ui, esc, (p) => ({ bilibili: "B站", xiaohongshu: "小红书" })[p] ?? p, ["tiktok", "tiktok-api"], B);
-  const sel = out.match(/<select[^>]*>([\s\S]*?)<\/select>/);
+  const fn = new Function("ui", "esc", "labelOf", "pfBadge", "TIKTOK_FAMILY", "B", `${parts.join("\n")}; return addRow({ name: "g1" });`);
+  const out = fn(ui, esc, (p) => ({ bilibili: "B站", xiaohongshu: "小红书" })[p] ?? p, () => "", ["tiktok", "tiktok-api"], B);
+  const sel = out.match(/<button[^>]*id="add-platform"([^>]*)>([\s\S]*?)<\/button>/);
   if (!sel) return { shown: out.replace(/<[^>]+>/g, ""), selectDisabled: true, btnDisabled: !/data-add/.test(out) };
-  const opts = [...sel[1].matchAll(/<option([^>]*)>([^<]*)<\/option>/g)].map((o) => ({ selected: /\bselected\b/.test(o[1]), disabled: /\bdisabled\b/.test(o[1]), text: o[2] }));
-  const shown = [...opts].reverse().find((o) => o.selected) ?? opts.find((o) => !o.disabled) ?? opts[0];
-  return { shown: shown.text, selectDisabled: /<select[^>]*disabled/.test(out), btnDisabled: /<button[^>]*data-add[^>]*disabled/.test(out) };
+  return { shown: sel[2].replace(/<[^>]+>/g, ""), selectDisabled: / disabled/.test(sel[1]), btnDisabled: /<button[^>]*data-add[ =>][^>]*disabled/.test(out) };
 }
 
 test("ACC-v2-sys-12 渲染后：都接上时这一行写明原因，没有可点的「接入账号」", () => {
@@ -251,7 +252,7 @@ test("ACC-v2-sys-12 渲染后：没装适配器 / 还有可接的", () => {
   assert.match(none.shown, /没有已安装的平台/);
   assert.ok(none.btnDisabled);
   const some = renderAddRow({ platforms: [{ platform: "bilibili" }, { platform: "xiaohongshu" }], accounts: [{ platform: "bilibili" }], addPlatform: "bilibili", addName: "", addNote: "" });
-  assert.equal(some.shown, "小红书", "选中项已接入（disabled）时落到第一个可接的");
+  assert.equal(some.shown, "小红书", "选中项已接入时落到第一个可接的");
   assert.ok(!some.selectDisabled && !some.btnDisabled);
 });
 

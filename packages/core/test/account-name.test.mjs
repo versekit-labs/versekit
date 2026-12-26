@@ -171,7 +171,7 @@ test("系统页（真浏览器）：组字中的回车不提交；改名就地�
     const typeInto = (id, v) => tab.eval(`(() => { const el = document.getElementById(${JSON.stringify(id)}); el.value = ${JSON.stringify(v)}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
 
     // 组字中的回车（isComposing、以及 keyCode 229 两种）：不提交。
-    await tab.eval(`(() => { const s = document.getElementById("add-platform"); s.value = "douyin"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await tab.eval(`(() => { document.getElementById("add-platform").click(); document.getElementById("add-pf-douyin").click(); })()`);
     await typeInto("add-name", groupName);
     await press("add-name", { isComposing: true });
     await press("add-name", { keyCode: 229 });

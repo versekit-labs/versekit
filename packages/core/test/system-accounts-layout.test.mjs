@@ -30,6 +30,8 @@ async function openSystem({
   samples = null,
   eventRows = [],
   hash = "",
+  search = "",
+  components = [],
 } = {}) {
   const requests = [];
   const mainEvents = {};
@@ -37,6 +39,7 @@ async function openSystem({
   const toasts = [];
   let healthRefreshes = 0;
   let html = "";
+  let focused = null;
 
   const main = {
     get innerHTML() { return html; },
@@ -50,7 +53,9 @@ async function openSystem({
     activeElement: null,
     readyState: "complete",
     documentElement: {},
-    getElementById: (id) => (id === "main" ? main : null),
+    // 平台按钮和选项：页面要给它们焦点、滚动到可见，这里记下焦点在谁身上。
+    getElementById: (id) => (id === "main" ? main : /^add-p(latform|f-)/.test(id) && html.includes(`id="${id}"`)
+      ? { focus() { focused = id; }, scrollIntoView() {} } : null),
     addEventListener(type, fn) { (docEvents[type] ??= []).push(fn); },
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -61,7 +66,7 @@ async function openSystem({
     document,
     history: { state: null, replaceState(s) { this.state = s; } },
     URLSearchParams,
-    location: { search: "", hash, reload() {}, replace() {} },
+    location: { search, hash, reload() {}, replace() {} },
     CSS: { escape: (s) => s },
     MutationObserver: class { observe() {} },
     Date,
@@ -100,7 +105,7 @@ async function openSystem({
       if (path === "/api/platforms") return ok({ platforms });
       if (path.startsWith("/api/machine")) return ok(machine);
       if (path === "/api/today") return ok({ awaiting: [], problems: [], others: [{ group: groups[1], total: 3 }] });
-      if (path === "/api/components") return ok({ components: [] });
+      if (path === "/api/components") return ok({ components });
       if (path === "/api/cloud/status") return ok({ loggedIn: true, email: "demo@example.com", role: "executor", relayEnabled: true, reachable: true });
       if (path === "/api/relay") return ok({ configured: false, failures: [], downloading: [], recent: [] });
       if (path === "/api/update") return ok({ version: "0.3.9" });
@@ -128,6 +133,7 @@ async function openSystem({
     const target = {
       closest: (sel) => {
         if (sel === "[data-accmenu-wrap]") return inWrap ? {} : null;
+        if (sel === "[data-pfsel]") return "pftoggle" in dataset || "pfopt" in dataset ? {} : null;
         if (sel.includes("cover")) return null;
         const attribute = (name) => `[data-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}]`;
         return Object.keys(dataset).some((name) => sel.includes(attribute(name))) ? { dataset } : null;
@@ -137,8 +143,9 @@ async function openSystem({
     if (!stopped) for (const fn of docEvents.click ?? []) await fn({ target });
     await settle();
   };
-  const clickOutside = async () => {
-    const target = { closest: () => null };
+  // control=true：点的是列表外的另一个可聚焦控件。
+  const clickOutside = async ({ control = false } = {}) => {
+    const target = { closest: (sel) => (control && sel.startsWith("a[href]") ? {} : null) };
     for (const fn of docEvents.click ?? []) await fn({ target });
     await settle();
   };
@@ -147,7 +154,28 @@ async function openSystem({
     await settle();
   };
 
+  const key = async (name, id = "add-platform") => {
+    let prevented = false;
+    const event = { key: name, target: { id }, preventDefault() { prevented = true; } };
+    for (const fn of mainEvents.keydown ?? []) await fn(event);
+    for (const fn of docEvents.keydown ?? []) await fn(event);
+    await settle();
+    return prevented;
+  };
+  const type = (id, value) => { for (const fn of mainEvents.input ?? []) fn({ target: { id, value } }); };
+  // 只触发页面自己的整页重画（展开详情的开关），不算「点外面」。
+  const redraw = async () => {
+    const target = { closest: () => ({ dataset: { details: "" } }) };
+    for (const fn of mainEvents.click ?? []) await fn({ target });
+    await settle();
+  };
+
   return {
+    key,
+    type,
+    redraw,
+    get focused() { return focused; },
+    blur() { focused = null; },
     get html() { return html; },
     requests,
     toasts,
@@ -452,3 +480,145 @@ for (const { label, offsets, showFailure } of [
     }
   });
 }
+
+// ── ACC-add-logo-01 / 02：接入账号选平台的列表 ────────────────────────────
+
+const PICK_PLATFORMS = ["bilibili", "douyin", "shipinhao", "tiktok", "tiktok-api", "xiaohongshu"].map((platform) => ({ platform }));
+const BILI = { id: "a_bili", platform: "bilibili", display_name: "主号", state: "ok", displayState: "ok" };
+const TK = { id: "a_tk", platform: "tiktok", display_name: "主号", state: "ok", displayState: "ok" };
+
+async function openPickerPage(options = {}) {
+  const ui = await openSystem({ platforms: PICK_PLATFORMS, accounts: [BILI, TK], ...options });
+  if (!ui.html.includes('id="addrow"')) await ui.click({ addopen: "" });
+  return ui;
+}
+const pickButton = (ui) => ui.html.match(/<button[^>]*id="add-platform"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? "";
+const pickOptions = (ui) => [...ui.html.matchAll(/<li ([^>]*)>([\s\S]*?)<\/li>/g)].map((m) => ({
+  platform: m[1].match(/data-pfopt="([^"]+)"/)[1],
+  selected: /aria-selected="true"/.test(m[1]),
+  disabled: /aria-disabled="true"/.test(m[1]),
+  active: /class="[^"]*\bactive\b/.test(m[1]),
+  text: m[2].replace(/<[^>]+>/g, ""),
+  html: m[2],
+}));
+const shownPlatform = (ui) => pickButton(ui).match(/data-logo="([^"]+)"/)?.[1];
+const isOpen = (ui) => /role="listbox"/.test(ui.html);
+const activeOf = (ui) => ui.html.match(/aria-activedescendant="add-pf-([^"]+)"/)?.[1];
+
+test("ACC-add-logo-01：每个平台前有标志、按钮上也有；已接入的仍列出、写「已接入」、不能选（TikTok 两种接法算一个）", async () => {
+  const ui = await openPickerPage();
+  assert.doesNotMatch(ui.html, /<select id="add-platform"/);
+  assert.equal(shownPlatform(ui), "douyin", "默认是第一个可接的，按钮上带它的标志");
+  assert.match(pickButton(ui), /<\/span><span>抖音<\/span>/);
+  await ui.click({ pftoggle: "" });
+  const options = pickOptions(ui);
+  assert.deepEqual(options.map((o) => o.platform), PICK_PLATFORMS.map((p) => p.platform), "来源仍是平台清单，顺序不变");
+  for (const o of options) assert.match(o.html, /^<span aria-hidden="true"><span class="pf [^"]+" data-logo="[^"]+"/, `${o.platform} 前面是标志`);
+  assert.deepEqual(options.filter((o) => o.disabled).map((o) => o.platform), ["bilibili", "tiktok", "tiktok-api"]);
+  for (const o of options) assert.equal(o.text.endsWith("已接入"), o.disabled);
+  await ui.click({ pfopt: "bilibili" });
+  assert.equal(shownPlatform(ui), "douyin", "已接入的点了不选");
+  assert.ok(isOpen(ui));
+});
+
+test("ACC-add-logo-02：回车、空格、方向键打开；上下键跳过不能选的；回车选中，焦点回按钮", async () => {
+  for (const open of ["Enter", " ", "ArrowDown", "ArrowUp"]) {
+    const ui = await openPickerPage();
+    ui.blur();
+    assert.equal(await ui.key(open), true, "拦掉默认动作，不会再触发一次点击");
+    assert.ok(isOpen(ui), `${JSON.stringify(open)} 打开`);
+    assert.equal(activeOf(ui), "douyin");
+    assert.equal(ui.focused, "add-platform");
+  }
+  const ui = await openPickerPage();
+  await ui.key("Enter");
+  await ui.key("ArrowUp");
+  assert.equal(activeOf(ui), "douyin", "到头停住（上面是已接入的 B 站）");
+  await ui.key("ArrowDown");
+  assert.equal(activeOf(ui), "shipinhao");
+  await ui.key("ArrowDown");
+  assert.equal(activeOf(ui), "xiaohongshu", "跳过两个 TikTok");
+  await ui.key("ArrowDown");
+  assert.equal(activeOf(ui), "xiaohongshu");
+  assert.equal(shownPlatform(ui), "douyin", "只移动高亮，还没改选择");
+  ui.blur();
+  await ui.key("Enter");
+  assert.equal(isOpen(ui), false);
+  assert.equal(shownPlatform(ui), "xiaohongshu");
+  assert.equal(ui.focused, "add-platform");
+  await ui.key("Enter");
+  assert.deepEqual(pickOptions(ui).filter((o) => o.selected).map((o) => o.platform), ["xiaohongshu"]);
+});
+
+test("ACC-add-logo-02：Esc、点外面、Tab 关闭且不改选择；Esc 和点空白处焦点回按钮，点别的控件不抢焦点", async () => {
+  const ui = await openPickerPage();
+  const moved = async () => { await ui.key("Enter"); await ui.key("ArrowDown"); ui.blur(); };
+  await moved();
+  await ui.key("Escape");
+  assert.deepEqual([isOpen(ui), shownPlatform(ui), ui.focused], [false, "douyin", "add-platform"]);
+  await moved();
+  await ui.clickOutside();
+  assert.deepEqual([isOpen(ui), shownPlatform(ui), ui.focused], [false, "douyin", "add-platform"]);
+  await moved();
+  await ui.clickOutside({ control: true });
+  assert.deepEqual([isOpen(ui), shownPlatform(ui), ui.focused], [false, "douyin", null]);
+  await moved();
+  assert.equal(await ui.key("Tab"), false, "Tab 照常移到下一个控件");
+  assert.deepEqual([isOpen(ui), shownPlatform(ui)], [false, "douyin"]);
+});
+
+test("ACC-add-logo-02：列表开着时整页重画，打开状态、高亮和焦点都还在", async () => {
+  const ui = await openPickerPage();
+  await ui.key("Enter");
+  await ui.key("ArrowDown");
+  await ui.redraw();
+  assert.ok(isOpen(ui));
+  assert.equal(activeOf(ui), "shipinhao");
+  assert.deepEqual(pickOptions(ui).filter((o) => o.active).map((o) => o.platform), ["shipinhao"]);
+  // 焦点靠按钮固定的 id：draw() 重画后按 id 放回去。
+  assert.match(pickButton(ui), /id="add-platform"[^>]*aria-expanded="true"/);
+});
+
+test("ACC-add-logo-01：看到的和提交的是同一个平台（默认、链接带了已接入的平台、选过之后）", async () => {
+  for (const [options, pick, expected] of [
+    [{}, null, "douyin"],
+    [{ search: "?platform=bilibili" }, null, "douyin"],
+    [{ search: "?platform=shipinhao" }, null, "shipinhao"],
+    [{}, "xiaohongshu", "xiaohongshu"],
+  ]) {
+    const ui = await openPickerPage({ ...options, onPost: (path) => (path === "/api/accounts" ? { id: "a_new", existed: true } : null) });
+    if (pick) { await ui.click({ pftoggle: "" }); await ui.click({ pfopt: pick }); }
+    assert.equal(shownPlatform(ui), expected);
+    ui.type("add-name", "新号");
+    await ui.click({ add: "" });
+    assert.equal(ui.requests.find((r) => r.method === "POST" && r.path === "/api/accounts").args.platform, expected);
+  }
+});
+
+test("ACC-add-logo-01：选别的平台收起安装步骤，重选原来的不收", async () => {
+  const ui = await openPickerPage({ accounts: [TK], components: [{ name: "biliup", installed: false, size: 1000 }] });
+  assert.equal(shownPlatform(ui), "bilibili");
+  ui.type("add-name", "新号");
+  await ui.click({ add: "" });
+  const installing = () => /class="subin wait"/.test(ui.html);
+  assert.ok(installing());
+  await ui.click({ pftoggle: "" });
+  await ui.click({ pfopt: "bilibili" });
+  assert.ok(installing());
+  await ui.click({ pftoggle: "" });
+  await ui.click({ pfopt: "douyin" });
+  assert.equal(installing(), false);
+});
+
+test("ACC-add-logo-01：正在安装组件时平台按钮禁用", async () => {
+  const ui = await openPickerPage({
+    accounts: [TK],
+    components: [{ name: "biliup", installed: false, size: 1000 }],
+    onPost: (path) => (path.startsWith("/api/components/") ? new Promise(() => {}) : null),
+  });
+  ui.type("add-name", "新号");
+  await ui.click({ add: "" });
+  void ui.click({ component: "biliup" });
+  await settle();
+  assert.match(pickButton(ui), / disabled>/);
+});

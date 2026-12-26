@@ -22,6 +22,18 @@
 .app .acc-add-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .app .acc-add-row input[type=text]{flex:1 1 200px;max-width:280px}
 .app .acc-add-row .acts{margin-left:auto}
+.app .pfsel{position:relative;min-width:0;max-width:100%}
+.app .pfsel-btn{display:flex;align-items:center;gap:8px;min-height:44px;max-width:100%;padding:0 12px;border:1px solid var(--ctl);border-radius:7px;background:var(--paper);color:var(--ink);font-size:14px;text-align:left}
+.app .pfsel-btn:hover:not(:disabled){background:var(--hover)}
+.app .pfsel-btn:disabled{opacity:.45;cursor:default}
+.app .pfsel-btn::after{content:"";width:6px;height:6px;border-right:1.5px solid var(--ink2);border-bottom:1.5px solid var(--ink2);transform:rotate(45deg);margin:-3px 2px 0 4px;flex:none}
+.app .pfsel-list{position:absolute;left:0;top:calc(100% + 4px);z-index:10;min-width:100%;width:max-content;max-width:calc(100vw - 72px);list-style:none;background:var(--paper);border:1px solid var(--ctl);border-radius:10px;padding:4px;display:grid;gap:2px}
+.app .pfsel-opt{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 10px;border-radius:6px;cursor:pointer;scroll-margin:8px}
+.app .pfsel-opt[aria-selected=true]{font-weight:600}
+.app .pfsel-opt:hover:not([aria-disabled=true]){background:var(--hover)}
+.app .pfsel-opt.active{background:var(--hover);outline:2px solid var(--ink);outline-offset:-2px}
+.app .pfsel-opt[aria-disabled=true]{color:var(--ink2);cursor:default}
+.app .pfsel-opt .taken{margin-left:auto;padding-left:12px;font-size:12px;font-weight:400;white-space:nowrap}
 .app .acc-item{border-top:1px solid var(--line2)}
 .app .acc-item:first-child{border-top:0}
 .app .acc-row{display:flex;align-items:center;gap:12px;padding:12px 16px;min-height:56px}
@@ -45,7 +57,7 @@
 .app .more-menu button:disabled{opacity:.45;cursor:default}
 .app .more-menu button.bad{color:var(--bad)}
 .app .sysrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
-.app .sysrow select,.app .acc-add-row select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
+.app .sysrow select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
 .app .sysrow input[type=text],.app .sysrow input[type=password]{width:220px}
 .app .sysrow .say{flex:1 1 100%;font-size:13px;color:var(--ink2);line-height:1.6}
 .app input[type=password],.app input[type=tel]{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);min-width:0;color:var(--ink);font-family:inherit}
@@ -210,6 +222,7 @@
     credOpen: null,       // 展开「填应用凭证」的账号 id
     credsMissingIds: new Set(), // 后端明确说「没有应用凭证」的账号 id（平台清单可能晚一拍，别让状态盖回去）
     addOpen: false, addPlatform: "", addName: "", addBusy: false, addNote: "",
+    pfOpen: false, pfActive: "", pfUsable: [], // 「接入账号」的平台列表：是否打开、键盘高亮在哪个平台、哪些能选
     addComponent: false, fsComponent: false,
     components: null, componentsError: "", componentActions: {},
     renamingAcc: null, renameAccName: "", renameAccBusy: false, renameAccNote: "",
@@ -789,18 +802,60 @@
       `${sub}</div>`;
   }
 
+  // 标志只给眼睛看：旁边就是平台名。光套 aria-hidden 不够，Chrome 算按钮当前值时仍会读到标志的标签，念成两遍，所以把标签也去掉。
+  const pickerName = (p) => `<span aria-hidden="true">${pfBadge(p).replace(/ (title|role|aria-label)="[^"]*"/g, "")}</span><span>${esc(labelOf(p))}</span>`;
+
+  /** 选平台的按钮和列表（原生下拉框放不了标志）。焦点一直在按钮上，高亮的项用 aria-activedescendant 告诉读屏。 */
+  function platformPicker(taken, disabled) {
+    const options = ui.pfOpen ? ui.platforms.map(({ platform: p }) =>
+      `<li class="pfsel-opt${p === ui.pfActive ? " active" : ""}" role="option" id="add-pf-${esc(p)}" data-pfopt="${esc(p)}" aria-selected="${p === ui.addPlatform}"${taken(p) ? ' aria-disabled="true"' : ""}>${pickerName(p)}${taken(p) ? '<span class="taken">已接入</span>' : ""}</li>`).join("") : "";
+    return `<div class="pfsel" data-pfsel><button type="button" class="pfsel-btn" id="add-platform" data-pftoggle role="combobox" aria-label="要接入的平台" aria-haspopup="listbox" aria-expanded="${ui.pfOpen}"` +
+      `${ui.pfOpen ? ` aria-controls="add-platform-list" aria-activedescendant="add-pf-${esc(ui.pfActive)}"` : ""}${disabled ? " disabled" : ""}>${pickerName(ui.addPlatform)}</button>` +
+      `${ui.pfOpen ? `<ul class="pfsel-list" id="add-platform-list" role="listbox" aria-label="要接入的平台">${options}</ul>` : ""}</div>`;
+  }
+
+  const focusPicker = () => document.getElementById("add-platform")?.focus();
+  function openPicker() {
+    ui.pfOpen = true; ui.pfActive = ui.addPlatform;
+    draw(); focusPicker();
+  }
+  function closePicker() {
+    ui.pfOpen = false;
+    draw();
+  }
+  function pickPlatform(p) {
+    if (!ui.pfUsable.includes(p)) return;
+    // 换了平台才收起安装步骤；重选原来那个不动。
+    if (p !== ui.addPlatform) ui.addComponent = false;
+    ui.addPlatform = p;
+    closePicker(); focusPicker();
+  }
+  /** 上下键：跳过不能选的，到头就停。 */
+  function movePicker(step) {
+    const next = ui.pfUsable[ui.pfUsable.indexOf(ui.pfActive) + step];
+    if (!next) return;
+    ui.pfActive = next;
+    draw();
+    document.getElementById(`add-pf-${next}`)?.scrollIntoView({ block: "nearest" });
+  }
+
   /** 接入账号：点右上角「接入账号」后在账号列表上方就地展开。 */
   function addRow(group) {
     const taken = (p) => ui.accounts.some((a) => a.platform === p || (TIKTOK_FAMILY.includes(p) && TIKTOK_FAMILY.includes(a.platform)));
     const none = !ui.platforms.length;
     const allTaken = !none && ui.platforms.every((p) => taken(p.platform));
     // 「读失败」和「真的一个平台都没装」不是一回事：前者要说出来，不能显示成后者（静默失败是 P0）。
+    if (ui.platformsErr || none || allTaken) ui.pfOpen = false;
     if (ui.platformsErr) return "";
     if (none) return '<div class="sub">没有已安装的平台。</div>';
     if (allTaken) return '<div class="sub">这个组能接的平台都接上了。一个组里每个平台接一个号；要接第二个号，新建一个账号组。</div>';
-    const opts = ui.platforms.map((p) => `<option value="${esc(p.platform)}"${p.platform === ui.addPlatform && !taken(p.platform) ? " selected" : ""}${taken(p.platform) ? " disabled" : ""}>${esc(labelOf(p.platform))}${taken(p.platform) ? "（已接入）" : ""}</option>`).join("");
+    // 按钮上看到的和提交的必须是同一个：没选过、选的已经接上或不在清单里时，落到第一个可接的。
+    ui.pfUsable = ui.platforms.filter((p) => !taken(p.platform)).map((p) => p.platform);
+    if (!ui.pfUsable.includes(ui.addPlatform)) ui.addPlatform = ui.pfUsable[0];
     const installing = ui.addComponent && ui.componentActions.biliup?.busy;
-    return `<div class="acc-add-row"><select id="add-platform" aria-label="要接入的平台"${installing ? " disabled" : ""}>${opts}</select>` +
+    if (installing) ui.pfOpen = false;
+    if (!ui.pfUsable.includes(ui.pfActive)) ui.pfActive = ui.addPlatform;
+    return `<div class="acc-add-row">${platformPicker(taken, installing)}` +
       `<input type="text" id="add-name" placeholder="账号名（你自己认得出就行，不影响平台）" aria-label="账号名" autocomplete="off" maxlength="40" value="${esc(ui.addName)}"${installing ? " disabled" : ""}>` +
       `<span class="acts">${B("data-addcancel", "取消", "link")}${B("data-add", "接入账号", "btn pri", ui.addBusy || ui.addComponent || !group ? " disabled" : "")}</span></div>` +
       `<div class="sub"><span class="say${ui.addBad ? " bad" : ""}" role="status">${ui.addNote ? esc(ui.addNote) : `接入后当场登录，归到「${esc(group.name)}」。`}</span></div>` +
@@ -2087,11 +2142,17 @@
     let redraw = false;
     if (ui.menuAcc && !e.target?.closest?.("[data-accmenu-wrap]")) { ui.menuAcc = null; redraw = true; }
     if (ui.fsMenu && !e.target?.closest?.("[data-fsmenu-wrap]")) { ui.fsMenu = false; redraw = true; }
+    const leftPicker = ui.pfOpen && !e.target?.closest?.("[data-pfsel]");
+    if (leftPicker) { ui.pfOpen = false; redraw = true; }
     if (redraw) draw();
+    // 点在空白处焦点回到按钮；点的是别的控件（比如账号名输入框）就让焦点留在那个控件上。
+    if (leftPicker && !e.target?.closest?.("a[href],button,input,select,textarea,summary,label,[tabindex]")) focusPicker();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (ui.menuAcc) {
+    if (ui.pfOpen) {
+      closePicker(); focusPicker();
+    } else if (ui.menuAcc) {
       const id = ui.menuAcc;
       ui.menuAcc = null;
       draw();
@@ -2117,11 +2178,7 @@
   });
   main.addEventListener("change", (e) => {
     const t = e.target;
-    if (t.id === "add-platform") {
-      ui.addPlatform = t.value;
-      if (ui.addComponent) { ui.addComponent = false; draw(); }
-    }
-    else if (t.id === "pe-kind" && ui.planEdit) ui.planEdit.kind = t.value;
+    if (t.id === "pe-kind" && ui.planEdit) ui.planEdit.kind = t.value;
     else if (t.id === "pe-lang" && ui.planEdit) ui.planEdit.language = t.value;
     else if (t.dataset?.pePf && ui.planEdit) {
       const set = new Set(ui.planEdit.platforms);
@@ -2130,6 +2187,7 @@
     }
   });
   main.addEventListener("keydown", (e) => {
+    if (e.target.id === "add-platform") return pickerKey(e);
     if (e.key !== "Enter") return;
     // 输入法组字时回车是「上屏」，不是提交（拼音打英文按回车会把字母连同空格存成名字）。
     if (e.isComposing || e.keyCode === 229) return;
@@ -2141,14 +2199,34 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
+  function pickerKey(e) {
+    const arrow = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    const choose = e.key === "Enter" || e.key === " ";
+    // Tab 照常走到下一个控件，只把列表收起来，不改选择。
+    if (e.key === "Tab" && ui.pfOpen) return closePicker();
+    if (!arrow && !choose) return;
+    // 不拦的话回车、空格还会再触发一次按钮的 click，方向键会滚页面。
+    e.preventDefault();
+    if (!ui.pfOpen) openPicker();
+    else if (arrow) movePicker(arrow);
+    else pickPlatform(ui.pfActive);
+  }
+  // Firefox 的空格在松开时触发 click。
+  main.addEventListener("keyup", (e) => { if (e.key === " " && e.target.id === "add-platform") e.preventDefault(); });
+  // 点列表时焦点不离开按钮。
+  main.addEventListener("mousedown", (e) => { if (e.target.closest?.(".pfsel-list")) e.preventDefault(); });
   const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
     "[data-relaydismiss],[data-relaydismiss-no],[data-relaydismiss-yes]," +
-    "[data-sample-capture],[data-sample-send],[data-sample-delete]";
+    "[data-sample-capture],[data-sample-send],[data-sample-delete],[data-pftoggle],[data-pfopt]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
     const d = b.dataset;
-    if ("details" in d) {
+    if ("pftoggle" in d) {
+      if (ui.pfOpen) { closePicker(); focusPicker(); } else openPicker();
+    } else if (d.pfopt) {
+      pickPlatform(d.pfopt);
+    } else if ("details" in d) {
       e.preventDefault?.();
       ui.detailsOpen = !ui.detailsOpen;
       draw();
