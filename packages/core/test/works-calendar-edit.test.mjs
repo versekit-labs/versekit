@@ -167,6 +167,10 @@ async function openPage(g, hash, { zone = null, storage = null, width = 1360 } =
 
   return {
     net, list, pop, toast, cards, click, settle, pointer, document,
+    /** 浏览器事件要测试自己发：不发就等于这个页面还没收到。 */
+    async storageEvent(key, newValue) { emit(windowListeners, "storage", { key, newValue }); await settle(); },
+    async visible() { document.hidden = false; emit(docListeners, "visibilitychange", {}); await settle(); },
+    async restored() { emit(windowListeners, "pageshow", { persisted: true }); await settle(); },
     card: (title) => cards().find((c) => c.html.includes(title)),
     ghost: () => attached.find((e) => e.className.startsWith("ghost")) ?? null,
     async key(name) { emit(windowListeners, "keydown", { key: name, preventDefault() {} }); await settle(); },
@@ -192,7 +196,11 @@ async function openPage(g, hash, { zone = null, storage = null, width = 1360 } =
       await settle();
     },
     /** 点结果条上的按钮。 */
-    go: () => click({ "[data-r]": { dataset: { r: "go" } } }),
+    go() {
+      pointer("pointerdown", { target: { closest: () => null } });
+      pointer("pointerup");
+      return click({ "[data-r]": { dataset: { r: "go" } } });
+    },
   };
 }
 
@@ -764,4 +772,144 @@ test("ACC-cal-edit-07 本地存储用不了或内容损坏：页面照常打开�
     await page.openTime(page.card(`存储${name}`));
     assert.equal(page.pop(), null, name);
   }
+});
+
+// ------------------------------------------------------------------ 两个已经打开的页面
+
+/** A、B 同时开着同一周，共用一份本地存储；B 之后不刷新。 */
+async function twoPages(title) {
+  const f = pair(title);
+  const storage = memoryStorage();
+  const hash = weekHash(wall(2031, 3, 4));
+  const b = await openPage(f.g, hash, { storage });
+  const a = await openPage(f.g, hash, { storage });
+  const lose = async () => {
+    a.net.mode = "drop-request";
+    await a.drag(a.card(title), { date: "2031-03-05", hour: "9" });
+    a.net.mode = "ok";
+  };
+  return { f, a, b, storage, lose };
+}
+const LOCKED = /还不确定有没有存上/;
+
+test("ACC-cal-edit-07 另一页没收到通知：拖动和小窗保存发送前重读，都发不出去；小窗保留填的内容，用原编号核实", async () => {
+  const { f, a, b, storage, lose } = await twoPages("没通知");
+  await lose();
+  assert.equal(b.toast(), "");
+  await b.drag(b.card("没通知"), { date: "2031-03-07", hour: "9" });
+  assert.equal(b.net.sent.length, 0);
+  assert.match(b.toast(), LOCKED);
+  await b.openTime(b.card("没通知"));
+  assert.equal(b.pop(), null);
+
+  const second = await twoPages("小窗没通知");
+  await second.b.openTime(second.b.card("小窗没通知"));
+  await second.lose();
+  await second.b.save("2031-03-08", "11:11");
+  assert.equal(second.b.net.sent.length, 0);
+  assert.match(second.b.error(), /还不确定有没有存上[\s\S]*data-verify/);
+  assert.equal(second.b.pop().querySelector("[name=d]").value, "2031-03-08");
+  assert.equal(second.b.pop().querySelector("[name=t]").value, "11:11");
+  assert.equal(second.b.pop().querySelector(".pri").disabled, true);
+  second.b.pop().fire("submit");
+  await second.b.settle();
+  assert.equal(second.b.net.sent.length, 0);
+  await second.b.click({ "[data-verify]": {}, ".tp": {} });
+  assert.deepEqual(second.b.net.sent, [second.a.net.sent[0]]);
+  assert.deepEqual(times(second.f.ids), ["2031-03-05 09:25", "2031-03-05 09:25"]);
+  assert.equal(second.storage.map.size, 0);
+  assert.equal(second.b.pop().querySelector("[name=t]").value, "11:11");
+  assert.equal(second.b.pop().querySelector(".pri").disabled, false);
+  assert.equal(second.b.error(), "");
+});
+
+test("ACC-cal-edit-07 另一页手上的撤销和建议时间按钮也发不出新请求", async () => {
+  const undo = await twoPages("撤销拦住");
+  await undo.b.drag(undo.b.card("撤销拦住"), { date: "2031-03-06", hour: "9" });
+  await undo.a.visible();
+  await undo.a.restored();
+  await undo.lose();
+  await undo.b.go();
+  assert.equal(undo.b.net.sent.length, 1);
+  assert.match(undo.b.toast(), LOCKED);
+
+  const hint = await twoPages("建议拦住");
+  occupy(hint.f.g, wall(2031, 3, 6, 9, 25));
+  await hint.b.drag(hint.b.card("建议拦住"), { date: "2031-03-06", hour: "9" });
+  assert.match(hint.b.toast(), /改到最近可用时间/);
+  await hint.lose();
+  await hint.b.go();
+  assert.equal(hint.b.net.sent.length, 1);
+  assert.match(hint.b.toast(), LOCKED);
+});
+
+test("ACC-cal-edit-07 别的页面正常保存只静静锁住，改到时才提示；存完解锁并换成新时间", async () => {
+  const { a, b, storage } = await twoPages("正常保存");
+  let release;
+  a.net.hold = new Promise((r) => { release = r; });
+  await a.drag(a.card("正常保存"), { date: "2031-03-05", hour: "9" });
+  const [[key, value]] = [...storage.map];
+  await b.storageEvent(key, value);
+  assert.equal(b.toast(), "");
+  assert.match(b.card("正常保存").html, LOCKED);
+  await b.drag(b.card("正常保存"), { date: "2031-03-07", hour: "9" });
+  assert.match(b.toast(), LOCKED);
+  assert.equal(b.net.sent.length, 0);
+  // 自己正在提交的不算别人的。
+  await a.visible();
+  assert.doesNotMatch(a.list(), LOCKED);
+  release();
+  await a.settle();
+  await b.storageEvent(key, null);
+  assert.equal(b.toast(), "");
+  assert.doesNotMatch(b.list(), LOCKED);
+  assert.equal(b.card("正常保存").time, "09:25");
+  await b.drag(b.card("正常保存"), { date: "2031-03-07", hour: "9" });
+  assert.match(b.toast(), /已改到 3 月 7 日/);
+});
+
+test("ACC-cal-edit-07 通知来得晚、记录已经删了：仍重新取日历数据", async () => {
+  const { a, b } = await twoPages("通知来晚");
+  await a.drag(a.card("通知来晚"), { date: "2031-03-05", hour: "9" });
+  assert.equal(b.card("通知来晚").time, "20:25");
+  await b.storageEvent("hifabu.reschedule.gone", null);
+  assert.equal(b.card("通知来晚").time, "09:25");
+});
+
+test("ACC-cal-edit-07 别的页面已经查清而通知还没到：点核实不再发请求，直接换成现在的时间", async () => {
+  const { f, a, b, lose } = await twoPages("别处查清");
+  await lose();
+  await b.drag(b.card("别处查清"), { date: "2031-03-07", hour: "9" });
+  db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(wall(2031, 3, 4, 22), f.ids[0]);
+  await a.go();
+  assert.match(a.toast(), /没有存上/);
+  await b.go();
+  assert.equal(b.net.sent.length, 0);
+  assert.match(b.toast(), /另一个页面已经查清/);
+  assert.doesNotMatch(b.list(), LOCKED);
+  assert.equal(b.card("别处查清").time, "21:25");
+});
+
+for (const [name, wake] of [["页面重新可见", "visible"], ["从前进后退缓存恢复", "restored"]]) {
+  test(`ACC-cal-edit-07 ${name}时重读本地记录`, async () => {
+    const { b, lose } = await twoPages(name);
+    await lose();
+    assert.doesNotMatch(b.list(), LOCKED);
+    await b[wake]();
+    assert.match(b.card(name).html, LOCKED);
+    assert.equal(b.toast(), "");
+  });
+}
+
+test("ACC-cal-edit-07 自己的回执丢了，但另一页已经用同一编号查清：不再锁着", async () => {
+  const { a, storage } = await twoPages("回执丢了别处清了");
+  let release;
+  a.net.hold = new Promise((r) => { release = r; });
+  a.net.mode = "drop-response";
+  await a.drag(a.card("回执丢了别处清了"), { date: "2031-03-05", hour: "9" });
+  storage.map.clear();
+  release();
+  await a.settle();
+  assert.doesNotMatch(a.list(), LOCKED);
+  assert.equal(a.card("回执丢了别处清了").time, "09:25");
 });

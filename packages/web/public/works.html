@@ -225,7 +225,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     works: [], filter: "all", q: "", view: v0, off: o0, cal: null, calKey: null, over: null, overQuota: [],
     cards: new Map(), rows: [], old: false,
     // 改时间：打开的小窗、正在拖的卡、提交中、结果还没查清的请求、刚改过的稿。
-    pop: null, press: null, drag: null, skipClick: false, busy: false, saving: new Set(), moved: new Set(), unsure: [], toast: null,
+    pop: null, press: null, drag: null, skipClick: false, busy: false, sending: null, saving: new Set(), moved: new Set(), unsure: [], toast: null,
   };
   const keyOf = (w) => w.status?.key ?? "none";
 
@@ -420,16 +420,21 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const unsureIds = () => new Set(state.unsure.flatMap((job) => job.request.items.map((i) => i.publishId)));
 
   // 改期和撤销发出前记进浏览器本地存储，拿到明确结果才删；刷新或另开页面时读回来，按「还不确定」锁住。
-  // 一条请求一个键，两个页面不会互相覆盖。存储不可用（被禁、写满）或内容损坏时不报错，
-  // 退回到只在当前页面有效：刷新后锁和核实入口就没有了。
+  // 一条请求一个键，两个页面不会互相覆盖。每次发送前重读一遍，别的页面占着的稿不再发。
+  // 存储不可用（被禁、写满）或内容损坏时不报错，退回到只在当前页面有效：
+  // 刷新后锁和核实入口就没有了，别的页面也看不到。
   const STORE = "hifabu.reschedule.";
   const remember = (job) => {
-    try { window.localStorage.setItem(STORE + job.request.requestId, JSON.stringify({ kind: job.kind, request: job.request })); } catch { /* 只在当前页面有效 */ }
+    try {
+      window.localStorage.setItem(STORE + job.request.requestId, JSON.stringify({ kind: job.kind, request: job.request }));
+      job.stored = true;
+    } catch { /* 只在当前页面有效 */ }
   };
   const forget = (job) => {
     try { window.localStorage.removeItem(STORE + job.request.requestId); } catch { /* 同上 */ }
   };
   const validItem = (i) => typeof i?.publishId === "string" && Number.isInteger(i.at) && typeof i.state === "string" && Number.isInteger(i.rev) && (typeof i.to === "string" || Number.isInteger(i.to));
+  /** 存储用不了返回 null，和「没有记录」分开。 */
   function recall() {
     const jobs = [];
     try {
@@ -442,11 +447,54 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
           const { requestId, timeZone, items } = request;
           if (key !== STORE + requestId || typeof timeZone !== "string" || !items.length || !items.every(validItem)) continue;
           const rows = items.map((i) => ({ id: i.publishId, at: i.at, state: i.state, rev: i.rev }));
-          jobs.push({ kind, request, snap: { rows, ids: new Set(rows.map((r) => r.id)), at: Math.min(...rows.map((r) => r.at)) } });
+          jobs.push({ kind, request, stored: true, pending: true, snap: { rows, ids: new Set(rows.map((r) => r.id)), at: Math.min(...rows.map((r) => r.at)) } });
         } catch { /* 这一条损坏，跳过 */ }
       }
-    } catch { /* 存储不可用 */ }
+    } catch {
+      return null;
+    }
     return jobs;
+  }
+
+  const sameRequest = (a, b) => a.request.requestId === b.request.requestId;
+
+  /**
+   * 按本地存储对一遍还不确定的请求：别的页面新记的加进来，查清删掉的拿掉。只在内存里的（没写成）照留。
+   * 本页正在提交的那条不算别人的。存储用不了返回 null，什么都不动。
+   */
+  function sync() {
+    const stored = recall();
+    if (!stored) return null;
+    const kept = state.unsure.filter((job) => !job.stored || job.request.requestId === state.sending || stored.some((x) => sameRequest(x, job)));
+    const added = stored.filter((x) => x.request.requestId !== state.sending && !kept.some((job) => sameRequest(x, job)));
+    const changed = { added: added.length > 0, removed: kept.length < state.unsure.length };
+    state.unsure = [...kept, ...added];
+    return changed;
+  }
+
+  /** 小窗在等的那条查清了：放开保存，填的内容不动。 */
+  function releasePop() {
+    if (!state.pop?.waiting || state.unsure.includes(state.pop.waiting)) return;
+    state.pop.waiting = null;
+    popError(null);
+  }
+
+  /** 别的页面动过记录，或本页重新回到眼前。只锁住或解锁，不弹结果条；stale 时重新取日历。 */
+  function resync(stale) {
+    const changed = sync();
+    if (!changed) return;
+    releasePop();
+    if (state.toast?.job && !state.unsure.includes(state.toast.job)) say(null);
+    if (stale || changed.removed) return redraw();
+    if (changed.added) return draw();
+  }
+
+  /** 这条请求在别的页面已经有了明确结果：不再发，换成现在的时间。 */
+  function settledElsewhere(job) {
+    state.unsure = state.unsure.filter((x) => x !== job);
+    releasePop();
+    say({ text: "另一个页面已经查清了这次改动，这里显示的是现在的时间。" });
+    return redraw();
   }
 
   /** 周、月同一种卡：作品名、时间、平台标志（ACC-cal-edit-03）。 */
@@ -675,6 +723,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   }
 
   const sayUnsure = (job) => say({
+    job,
     bad: true,
     text: "还不确定有没有存上。核实清楚之前，这几条不能再改。",
     go: "再核实一次",
@@ -745,14 +794,25 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     say({ bad: true, text: `没有存上：${reason}时间还是原来的。`, go: label, run: suggested == null ? null : accept });
   }
 
-  /** 提交一次。核实时带着原来的 job 再进来：请求编号和内容都不变。 */
+  /**
+   * 提交一次，拖动、小窗、建议时间、撤销都走这里。核实时带着原来的 job 再进来：请求编号和内容都不变。
+   * 从重读本地记录到写下自己的记录之间不能有 await。
+   */
   async function submit(job) {
     if (state.busy) return;
-    const locked = unsureIds();
-    if (!state.unsure.includes(job) && job.request.items.some((i) => locked.has(i.publishId))) {
-      return sayUnsure(state.unsure.find((x) => x.request.items.some((i) => job.snap.ids.has(i.publishId))) ?? state.unsure[0]);
+    sync();
+    const known = state.unsure.find((x) => sameRequest(x, job));
+    if (job.pending && job.stored && !known) return settledElsewhere(job);
+    if (!known) {
+      const blocker = state.unsure.find((x) => x.request.items.some((i) => job.snap.ids.has(i.publishId)));
+      if (blocker) {
+        if (state.pop?.job === job) popUnsure(blocker);
+        else sayUnsure(blocker);
+        return draw();
+      }
     }
     state.busy = true;
+    state.sending = job.request.requestId;
     state.saving = new Set(job.request.items.map((i) => i.publishId));
     if (state.pop?.job === job) popBusy(true);
     say(null);
@@ -765,18 +825,24 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       error = err;
     }
     state.saving = new Set();
+    state.sending = null;
     if (!error?.uncertain) forget(job);
     try {
       if (!error) {
-        state.unsure = state.unsure.filter((x) => x !== job);
+        state.unsure = state.unsure.filter((x) => !sameRequest(x, job));
+        releasePop();
         await saved(job, result);
       } else if (error.uncertain) {
+        job.pending = true;
+        // 回执丢了，但另一页已经用同一编号查清、删了记录。
+        if (job.stored && recall()?.every((x) => !sameRequest(x, job))) return await settledElsewhere(job);
         if (!state.unsure.includes(job)) state.unsure.push(job);
         await draw();
-        if (state.pop?.job === job) popUnsure();
+        if (state.pop?.job === job) popUnsure(job);
         else sayUnsure(job);
       } else {
-        state.unsure = state.unsure.filter((x) => x !== job);
+        state.unsure = state.unsure.filter((x) => !sameRequest(x, job));
+        releasePop();
         await refused(job, error);
       }
     } finally {
@@ -808,7 +874,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     el.setAttribute("aria-label", "改时间");
     el.innerHTML = `<h2>${esc(snap.title)}${snap.version ? ` · ${esc(snap.version)}` : ""}</h2><p class="who">${esc(who)}</p><div class="f"><label>日期<input type="date" name="d" min="${dayOf(today0())}" value="${dayOf(at)}" required data-no-dirty></label><label>时间<input type="time" name="t" value="${hm(at)}" step="60" required data-no-dirty></label></div><div class="er" role="alert"></div><div class="acts"><button type="button" class="btn" data-ex>取消</button><button type="submit" class="btn pri">保存</button></div>`;
     document.body.append(el);
-    const pop = { el, key, snap, job: null };
+    const pop = { el, key, snap, job: null, waiting: null };
     state.pop = pop;
     const date = el.querySelector("[name=d]"), time = el.querySelector("[name=t]");
     date.value = dayOf(at);
@@ -823,10 +889,10 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       el.style.top = `${(above ? box.top - 6 - height : box.bottom + 6) + window.scrollY}px`;
     }
     time.focus({ preventScroll: true });
-    el.addEventListener("input", () => { if (!state.busy && !state.unsure.includes(pop.job)) popError(null); });
+    el.addEventListener("input", () => { if (!state.busy && !pop.waiting) popError(null); });
     el.addEventListener("submit", (e) => {
       e.preventDefault();
-      if (state.busy || state.unsure.includes(pop.job)) return;
+      if (state.busy || pop.waiting) return;
       if (!date.value || !time.value) return popError("日期和时间都要填。");
       // 交钟面原样：夏令时里不存在的钟点由发布机判断，浏览器不先换算（ACC-cal-edit-09）。
       sendPop(`${date.value}T${time.value.slice(0, 5)}`);
@@ -861,7 +927,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     if (text) (suggested == null ? time : pop.el.querySelector("[data-use]")).focus();
   }
 
-  function popUnsure() {
+  /** 小窗里写在输入框下面；job 是要核实的那条（自己的，或占着这批稿的别的请求）。 */
+  function popUnsure(job) {
+    state.pop.waiting = job;
     const save = state.pop.el.querySelector(".pri");
     save.disabled = true;
     save.textContent = "保存";
@@ -1016,7 +1084,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     }
     if (state.pop) {
       if (e.target.closest("[data-ex]")) { if (!state.busy) closePop(true); return true; }
-      if (e.target.closest("[data-verify]")) { submit(state.pop.job); return true; }
+      if (e.target.closest("[data-verify]")) { if (state.pop.waiting) submit(state.pop.waiting); return true; }
       if (e.target.closest("[data-use]")) {
         const to = state.pop.suggested;
         state.pop.el.querySelector("[name=d]").value = dayOf(new Date(to));
@@ -1067,7 +1135,10 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     await draw();
   }
 
-  state.unsure = recall();
+  state.unsure = recall() ?? [];
+  window.addEventListener("storage", (e) => { if (e.key == null || e.key.startsWith(STORE)) resync(e.newValue == null); });
+  window.addEventListener("pageshow", (e) => resync(e.persisted));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) resync(false); });
 
   try {
     await VK.ready();
