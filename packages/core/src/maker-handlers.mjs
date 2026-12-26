@@ -336,8 +336,14 @@ async function estimateTransfer(cfg, files, details) {
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
-export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, log = () => {} }) {
+export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, onRelayDeliveryRead = () => {}, log = () => {} }) {
   const uploading = new Map();
+  const relayDeliveryRead = async (request) => {
+    const data = await request;
+    try { await onRelayDeliveryRead(); }
+    catch { /* An optional observer must not change the delivery result. */ }
+    return data;
+  };
   const sameMaker = (row, cfg) => directDelivery ? directDelivery.owns(row, cfg)
     : row.url === cfg.url && (row.connectionKey ? row.connectionKey === relayConnectionKey(cfg) : !cfg.accountId);
   const makerFailures = (cfg) => state.failures().filter((row) => sameMaker(row, cfg) && Date.now() - row.updatedAt < RETENTION_MS);
@@ -644,7 +650,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       const active = uploadQueue ? uploadQueue.list(cfg) : [...uploading.values()].filter((row) => sameMaker(row, cfg));
       const local = active.concat(makerFailures(cfg));
       const direct = await directDelivery?.list(cfg) ?? [];
-      const result = directDelivery && !directDelivery.relayAvailable(cfg) ? { deliveries: [] } : await listDeliveryStatus(cfg).catch((err) => {
+      const result = directDelivery && !directDelivery.relayAvailable(cfg) ? { deliveries: [] } : await relayDeliveryRead(listDeliveryStatus(cfg)).catch((err) => {
         if (!(local.length || direct.length) || (!err.retryable && !relayQueueBlockMessage(err.code) && err.code !== "unauthorized")) throw err;
         return { deliveries: [], warning: local.some((row) => row.hold === "login") ? undefined : "暂时无法查询 Hifabu 上的其他投递。" };
       });
@@ -672,7 +678,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         fail("找不到这条投递。请核对投递号，或查看最近的投递。");
       }
       try {
-        const cloud = await getDeliveryStatus({ ...cfg, id });
+        const cloud = await relayDeliveryRead(getDeliveryStatus({ ...cfg, id }));
         return withNotice(remoteDeliveryStatus(cloud, cloud), makerNotices(cfg));
       } catch (err) {
         if (failed && (err.status === 404 || err.retryable || err.code === "relay_disabled")) return localStatus(failed);

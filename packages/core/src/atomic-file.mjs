@@ -52,11 +52,12 @@ export function readStateFile(file, encoding = "utf8") {
 }
 
 export function atomicWriteSync(file, data, { flush, chmodMode, staged = file + "." + randomUUID() + ".tmp",
-  replace = renameSync, platform } = {}) {
+  replace = renameSync, platform, retry = true } = {}) {
   try {
     writeFileSync(staged, data, { mode: 0o600, flag: "wx", flush });
     if (chmodMode) chmodSync(staged, chmodMode);
-    retryFileSync(() => replace(staged, file), { platform });
+    if (retry) retryFileSync(() => replace(staged, file), { platform });
+    else replace(staged, file);
   } finally {
     rmSync(staged, { force: true });
   }

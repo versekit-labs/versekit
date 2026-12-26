@@ -29,7 +29,7 @@ const full = join(root, "packages/cli/src/hifabu.mjs");
 const buildScript = "scripts/build-maker-client.mjs";
 const build = join(root, buildScript);
 const registry = "packages/core/src/commands.mjs";
-const bundles = ["lib/hifabu.mjs", "lib/user-feedback.mjs", "lib/maker-stats.mjs"];
+const bundles = ["lib/hifabu.mjs", "lib/user-feedback.mjs", "lib/maker-stats.mjs", "lib/plugin-update.mjs"];
 const artifactFiles = ["bin/hifabu", "bin/hifabu-runtime", ...bundles];
 const exec = promisify(execFile);
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -97,6 +97,7 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     assert.equal(modulePaths.includes("packages/cloud/src/transport.mjs"), main);
     assert.equal(modulePaths.includes("packages/core/src/atomic-file.mjs"), main);
     assert.equal(modulePaths.includes("packages/cli/src/maker-feedback.mjs"), filename === "lib/user-feedback.mjs");
+    assert.equal(modulePaths.includes("packages/cli/src/maker-update.mjs"), filename === "lib/plugin-update.mjs");
     assert.equal(modulePaths.includes("packages/cli/src/maker-stats.mjs"), filename === "lib/maker-stats.mjs");
     assert.equal(modulePaths.includes("packages/core/src/stats-feedback.mjs"), filename === "lib/maker-stats.mjs");
     const launcherInputs = main ? ["plugins/hifabu/bin/hifabu", "plugins/hifabu/bin/hifabu-runtime"] : [];
@@ -117,7 +118,7 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     assert.ok(Buffer.byteLength(bundle) <= 256 * 1024, filename);
     assert.doesNotMatch(bundle, /node:sqlite|packages\/(?:adapter-|driver-browser|web\/)|\/src\/(?:server|daemon|store|login-page|account-page)\.mjs/);
   }
-  // Normal CLI startup works without either lazy bundle.
+  // Normal CLI startup works without the lazy bundles.
   for (const filename of bundles.slice(1)) rmSync(join(a, filename));
   const standalone = process.platform === "win32" ? [process.execPath, join(a, "lib/hifabu.mjs")] : [join(a, "bin/hifabu")];
   const output = execFileSync(standalone[0], [...standalone.slice(1), "--help"], { encoding: "utf8" });
@@ -136,6 +137,162 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     assert.equal(command.remote, false);
     assert.equal(command.http, null);
     assert.equal(command.card, null);
+  }
+});
+
+test("ACC-plugin-update-01/05/06: business entry points share consent and tolerate a missing update bundle", {
+  timeout: 30_000,
+}, async (t) => {
+  const directory = temp(t);
+  const installed = join(directory, "plugin");
+  cpSync(artifact, installed, { recursive: true });
+  const entry = join(installed, "lib/hifabu.mjs");
+  const fixture = await localFixture(directory, { maker: entry });
+  t.after(() => fixture.close());
+  const config = join(directory, ".claude");
+  mkdirSync(config);
+  const settings = join(config, "settings.json");
+  writeFileSync(settings, JSON.stringify({ extraKnownMarketplaces: {
+    hifabu: { source: { source: "url", url: "https://hifabu.com/plugin/marketplace.json" } },
+  } }));
+  let requests = 0;
+  let failFeedback = true;
+  fixture.response = ({ pathname }) => {
+    if (pathname === "/marketplace.json") {
+      requests++;
+      return { status: 200, body: { name: "hifabu", plugins: [{ name: "hifabu", version: "99.0.0" }] } };
+    }
+    if (pathname === "/api/stats/query") return { status: 200, body: { version: 1, posts: [], accounts: [] } };
+    if (pathname === "/api/feedback") return failFeedback
+      ? { status: 503, body: { error_code: "feedback_unreachable", message: "fixture offline" } }
+      : { status: 200, body: { feedback: [] } };
+  };
+  const env = { ...process.env, HOME: directory, USERPROFILE: directory, HIFABU_HOME: directory,
+    HIFABU_PLUGIN_MARKETPLACE_URL: fixture.origin + "/marketplace.json",
+    DISABLE_UPDATES: "", DISABLE_AUTOUPDATER: "", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "" };
+  delete env.CLAUDE_CONFIG_DIR;
+  delete env.HIFABU_DEVICE_TOKEN;
+  const run = (area, action, ...args) => new Promise((resolve, reject) => {
+    const [input, ...flags] = args;
+    const child = execFile(process.execPath, [entry, "--data", fixture.dataDir, "--json", area, action, ...flags],
+      { cwd: directory, env }, (err, stdout) => {
+        try {
+          const result = JSON.parse(stdout);
+          assert.equal(result.ok, !err);
+          resolve(result);
+        } catch (error) { reject(error); }
+      });
+    child.stdin.end(input);
+  });
+  const failed = await run("user-feedback", "list");
+  assert.equal(failed.ok, false);
+  assert.equal(failed.autoUpdate, undefined);
+  const preview = await run("user-feedback", "preview", JSON.stringify({ body: "预览" }));
+  assert.equal(preview.ok, true);
+  assert.equal(preview.autoUpdate, undefined);
+  assert.equal(requests, 0);
+
+  const [stats, delivery, feedback] = await Promise.all([
+    run("stats", "feedback"),
+    run("delivery", "list"),
+    (async () => { failFeedback = false; return run("user-feedback", "list"); })(),
+  ]);
+  assert.equal(stats.source, "service");
+  assert.deepEqual(delivery.deliveries, []);
+  assert.deepEqual(feedback.feedback, []);
+  const offers = [stats, delivery, feedback].flatMap(({ autoUpdate }) => autoUpdate ? [autoUpdate] : []);
+  assert.equal(offers.length, 1);
+  assert.match(offers[0].fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(requests, 1);
+  assert.equal((await run("stats", "feedback")).source, "cache");
+  assert.equal((await run("delivery", "list")).autoUpdate, undefined);
+  assert.equal((await run("user-feedback", "list")).autoUpdate, undefined);
+  const enabled = await run("_plugin-update", "enable", undefined, offers[0].fingerprint);
+  assert.equal(enabled.enabled, true);
+  assert.equal(JSON.parse(readFileSync(settings)).extraKnownMarketplaces.hifabu.autoUpdate, true);
+  assert.equal(requests, 1);
+
+  rmSync(join(installed, "lib/plugin-update.mjs"));
+  assert.equal((await run("cloud", "login")).ok, true);
+  assert.equal((await run("stats", "feedback", undefined, "--group", "另一个组")).source, "service");
+  assert.deepEqual((await run("delivery", "list")).deliveries, []);
+  assert.deepEqual((await run("user-feedback", "list")).feedback, []);
+  assert.equal(requests, 1);
+});
+
+test("ACC-plugin-update-05: delivery list and show only check for updates after a successful network read", {
+  timeout: 30_000,
+}, async (t) => {
+  const entry = join(artifact, "lib/hifabu.mjs");
+  const id = "dl_123456789abc";
+  const cases = [
+    { label: "relay disabled, empty list", command: ["list"], mode: "disabled" },
+    { label: "relay disabled, local show", command: ["show", id], mode: "disabled", local: true },
+    { label: "failed relay, list falls back", command: ["list"], mode: "failure", local: true },
+    { label: "failed relay, show falls back", command: ["show", id], mode: "failure", local: true },
+    { label: "successful relay, empty list", command: ["list"], mode: "empty", update: true },
+    { label: "successful relay, populated list", command: ["list"], mode: "populated", update: true },
+    { label: "successful relay, show found", command: ["show", id], mode: "populated", update: true },
+    { label: "relay show returns not found", command: ["show", id], mode: "empty", error: true },
+    { label: "offline, successful loopback relay list", command: ["list"], mode: "populated", offline: true },
+    { label: "offline, successful loopback relay show", command: ["show", id], mode: "populated", offline: true },
+  ];
+  for (const { label, command, mode, local, update, error, offline } of cases) {
+    await t.test(label, async (t) => {
+      const directory = temp(t);
+      const fixture = await localFixture(directory);
+      t.after(() => fixture.close());
+      const config = join(directory, "claude-config");
+      mkdirSync(config);
+      const hifabu = { source: { source: "url", url: "https://hifabu.com/plugin/marketplace.json" } };
+      writeFileSync(join(config, "settings.json"), JSON.stringify({ extraKnownMarketplaces: { hifabu } }));
+      const credential = JSON.parse(readFileSync(fixture.credentialPath));
+      if (mode === "disabled") {
+        writeFileSync(fixture.credentialPath, JSON.stringify({ ...credential, relayEnabled: false, relayUrl: null }));
+      }
+      const now = Date.now();
+      if (local) {
+        const queue = join(fixture.dataDir, "queue");
+        mkdirSync(queue);
+        writeFileSync(join(queue, id + ".json"), JSON.stringify({ failure: {
+          id, title: "本机记录", url: mode === "disabled" ? null : fixture.origin, connectionKey: credential.accountId,
+          createdAt: now, updatedAt: now, totalBytes: 10, errorCode: "unreachable", reason: "暂时无法交付", hold: "login",
+        } }));
+      }
+      let marketReads = 0;
+      let relayReads = 0;
+      const remote = { id, state: "pending", manifest: { title: "中转记录" }, blobs: [], created_at: now, updated_at: now };
+      fixture.response = ({ pathname }) => {
+        if (pathname === "/marketplace.json") {
+          marketReads++;
+          return { status: 200, body: { name: "hifabu", plugins: [{ name: "hifabu", version: "99.0.0" }] } };
+        }
+        if (!pathname.startsWith("/v1/deliveries")) return;
+        relayReads++;
+        if (mode === "failure") return { status: 503, body: { message: "中转暂时不可用" } };
+        if (pathname === "/v1/deliveries") return { status: 200, body: { deliveries: mode === "empty" ? [] : [remote] } };
+        return mode === "empty" ? { status: 404, body: { message: "找不到投递" } } : { status: 200, body: remote };
+      };
+      const env = { ...process.env, HOME: directory, CLAUDE_CONFIG_DIR: config, HIFABU_HOME: directory,
+        HIFABU_PLUGIN_MARKETPLACE_URL: fixture.origin + "/marketplace.json",
+        DISABLE_UPDATES: "", DISABLE_AUTOUPDATER: "", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "" };
+      delete env.HIFABU_DEVICE_TOKEN;
+      const args = [entry, "--data", fixture.dataDir, "--json", ...(offline ? ["--offline"] : []), "delivery", ...command];
+      const result = await exec(process.execPath, args, { cwd: directory, env }).then(
+        ({ stdout }) => JSON.parse(stdout),
+        (error) => JSON.parse(error.stdout),
+      );
+      assert.equal(result.ok, !error, JSON.stringify(result.error));
+      assert.equal(relayReads, mode === "disabled" ? 0 : 1);
+      if (mode === "disabled") assert.equal(fixture.refreshRequests, 0);
+      assert.equal(marketReads, update ? 1 : 0);
+      assert.equal(Boolean(result.autoUpdate?.fingerprint), Boolean(update));
+      assert.equal(result.update?.latest, update ? "99.0.0" : undefined);
+      assert.equal(existsSync(join(fixture.dataDir, "plugin-updates")), Boolean(update));
+      if (local) assert.equal(command[0] === "list" ? result.deliveries[0].title : result.title, "本机记录");
+      if (mode === "populated") assert.equal(command[0] === "list" ? result.deliveries[0].title : result.title, "中转记录");
+      if (mode === "empty" && command[0] === "list") assert.deepEqual(result.deliveries, []);
+    });
   }
 });
 
