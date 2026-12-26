@@ -222,13 +222,19 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const noFailureReason = "没发出去，原因没记下来";
   // 线路错误在有提交记录时会转成 result_unconfirmed，缺组件则发生在投稿前。
   const beforeSubmission = new Set(["component_missing", "route_unknown", "route_conflict"]);
+  const douyinFormatError = /^(\s*(?:成片|封面)格式不对（[^）]*），抖音收 [^：\r\n]+：)[\s\S]+$/;
   function canRetryFailure(p) {
     if (p.url || p.publishedAt != null) return false;
     if (beforeSubmission.has(p.error?.code)) return true;
-    // resolvePublishAsset() 在调用适配器前抛出的错误明确记录了「没有调用平台」。
     const { code, message } = p.error ?? {};
-    return code === "asset_invalid" && message?.startsWith(`平台稿 ${p.id} `) &&
-      /[，；]没有调用平台(?:[，。]|$)/.test(message);
+    if (p.platform === "douyin" && code === "flaky_ui") {
+      return message === "抖音封面弹窗关不掉，没有发布";
+    }
+    if (code !== "asset_invalid" || !message) return false;
+    // 只识别内核与适配器记录的投稿前校验。
+    if (message.startsWith(`平台稿 ${p.id} `) && /[，；]没有调用平台(?:[，。]|$)/.test(message)) return true;
+    if (p.platform === "douyin") return message.endsWith("；没有开浏览器") || douyinFormatError.test(message);
+    return ["youtube", "tiktok-api"].includes(p.platform) && message.endsWith("（没有上传）");
   }
   const retryButton = (p, cls) => `<button class="${cls}" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
   const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
@@ -241,8 +247,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       reason = reason.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");
     }
     if (code === "asset_invalid") {
-      // 这些适配器文案把未经引号包裹的本地路径作为整段后缀。
-      reason = reason.replace(/^(\s*(?:找不到(?:视频文件|成片|素材(?:文件)?)|视频文件是空的|(?:成片|封面)不存在|TikTok 拒收这个视频)：)[\s\S]+$/, "$1文件");
+      // 适配器在固定文案中插入未加引号的路径，保留前后的说明。
+      reason = reason
+        .replace(douyinFormatError, "$1文件")
+        .replace(/^(\s*(?:找不到(?:视频文件|成片|素材(?:文件)?)|视频文件是空的|(?:成片|封面)不存在|TikTok 拒收这个视频)：)[\s\S]+$/, "$1文件")
+        .replace(/^(\s*视频作品只能放一个视频文件：)[\s\S]+( 里有 \d+ 个文件)$/, "$1文件$2")
+        .replace(/^(\s*图文笔记至少要 1 张图片：)[\s\S]+( 里没有可上传的图片)$/, "$1素材$2");
     }
     return reason
       .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+/gi, (url) => url.split(/[?#]/, 1)[0])

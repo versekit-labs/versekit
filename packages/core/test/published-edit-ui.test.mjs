@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import vm from "node:vm";
+import { planDraft, requireMedia } from "../../adapter-douyin/src/plan.mjs";
 
 const source = (file) => readFileSync(new URL(`../../web/public/${file}`, import.meta.url), "utf8");
 const settle = () => new Promise(setImmediate);
@@ -151,9 +154,23 @@ function platformRow(html, id) {
   return row;
 }
 
-test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全文", async () => {
+function recordedAssetError(run) {
+  let error;
+  assert.throws(run, (err) => {
+    error = { code: err.code, message: err.message };
+    return err.code === "asset_invalid";
+  });
+  return error;
+}
+
+test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全文", async (t) => {
   const long = "平台上传后一直没有返回结果。".repeat(12) + "末尾原因。";
   const spacedPath = "/Users/demo/My Folder/Raw Clips/Final Video.mp4";
+  const dir = mkdtempSync(join(tmpdir(), "vk-fail-row-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const unsupportedPath = join(dir, "Folder With Spaces.txt");
+  writeFileSync(unsupportedPath, "");
+  const formatError = recordedAssetError(() => requireMedia(unsupportedPath, "成片", [".mp4", ".mov"]));
   const publishes = [
     { id: "invalid", platform: "bilibili", state: "failed", error: {
       code: "asset_invalid",
@@ -163,6 +180,11 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
       message: `找不到视频文件：${spacedPath}` } },
     { id: "windows-path", platform: "youtube", state: "failed", error: { code: "asset_invalid",
       message: "视频文件是空的：C:\\My Folder\\Raw Clips\\Final Video.mp4" } },
+    { id: "format", platform: "douyin", state: "failed", error: formatError },
+    { id: "multiple-files", platform: "xiaohongshu", state: "failed", error: { code: "asset_invalid",
+      message: "视频作品只能放一个视频文件：/Users/demo/My Folder 里有 2 个文件" } },
+    { id: "missing-images", platform: "xiaohongshu", state: "failed", error: { code: "asset_invalid",
+      message: "图文笔记至少要 1 张图片：/Users/demo/My Folder 里没有可上传的图片" } },
     { id: "missing", platform: "xiaohongshu", state: "blocked", error: { code: "auth", message: "  " } },
     { id: "long", platform: "tiktok-api", state: "expired", error: { code: "timeout", message: long } },
     { id: "covered", platform: "douyin", state: "failed", coveredBy: { cutTitle: "竖屏", state: "published" },
@@ -174,6 +196,12 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   assert.doesNotMatch(invalid, /asset_invalid|ENOENT|\/Users|视频\.mp4|exports\/|token=local|#debug|出了问题/);
   assert.match(platformRow(main.innerHTML, "path"), /failure-reason">找不到视频文件：文件<\/p>/);
   assert.match(platformRow(main.innerHTML, "windows-path"), /failure-reason">视频文件是空的：文件<\/p>/);
+  const format = platformRow(main.innerHTML, "format");
+  assert.match(format, /failure-reason">成片格式不对（\.txt），抖音收 \.mp4 \/ \.mov：文件<\/p>/);
+  assert.match(format, /平台上没有这条，可以再试/);
+  assert.match(format, /data-retry="format">再试一次/);
+  assert.match(platformRow(main.innerHTML, "multiple-files"), /failure-reason">视频作品只能放一个视频文件：文件 里有 2 个文件<\/p>/);
+  assert.match(platformRow(main.innerHTML, "missing-images"), /failure-reason">图文笔记至少要 1 张图片：素材 里没有可上传的图片<\/p>/);
   assert.match(platformRow(main.innerHTML, "missing"), /没发出去，原因没记下来/);
   assert.match(platformRow(main.innerHTML, "long"), /class="say bad failure-reason"/);
   assert.match(source("work.html"), /\.plat-row \.failure-reason\{[^}]*-webkit-line-clamp:2;[^}]*overflow:hidden/);
@@ -181,6 +209,7 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   const history = main.innerHTML.split('<details class="panel hist" id="history" open>')[1];
   assert.ok(history?.includes(long));
   assert.ok(history?.includes(spacedPath));
+  assert.ok(history?.includes(unsupportedPath));
   assert.match(platformRow(main.innerHTML, "covered"), /已用另一支发/);
   assert.doesNotMatch(platformRow(main.innerHTML, "covered"), /这支成片的失败原因|平台上可能已经有了/);
 });
@@ -190,6 +219,13 @@ test("ACC-fail-row-02 确认未提交才直接重试，其余先核对", async (
     { id: "safe", platform: "bilibili", state: "failed", error: { code: "component_missing", message: "B 站组件没装" } },
     { id: "early", platform: "bilibili", state: "failed", error: { code: "asset_invalid",
       message: "平台稿 early 没有挂语言版本（version_id 为空），不知道该发哪个文件；没有调用平台，请在作品里重新生成这条平台稿" } },
+    { id: "douyin-title", platform: "douyin", state: "failed",
+      error: recordedAssetError(() => planDraft({ title: "", body: "" })) },
+    { id: "douyin-cover", platform: "douyin", state: "failed", error: { code: "flaky_ui", message: "抖音封面弹窗关不掉，没有发布" } },
+    { id: "youtube-title", platform: "youtube", state: "failed", error: { code: "asset_invalid",
+      message: "这条平台稿没有标题：YouTube 必须有标题，先补上再发（没有上传）" } },
+    { id: "tiktok-duration", platform: "tiktok-api", state: "failed", error: { code: "asset_invalid",
+      message: "视频 90 秒，超过这个账号在 TikTok 允许的最长 60 秒：剪短后再发（没有上传）" } },
     { id: "asset-error", platform: "youtube", state: "failed", error: { code: "asset_invalid",
       message: "YouTube 处理不了这个视频文件" } },
     { id: "unknown", platform: "youtube", state: "failed", error: { code: "timeout", message: "超时" } },
@@ -200,6 +236,7 @@ test("ACC-fail-row-02 确认未提交才直接重试，其余先核对", async (
     "/api/works/w1": failedWork(publishes),
     "/api/publishes/safe/retry": () => ({ state: "queued" }),
     "/api/publishes/early/retry": () => ({ state: "queued" }),
+    "/api/publishes/douyin-title/retry": () => ({ state: "queued" }),
   });
 
   const safe = platformRow(main.innerHTML, "safe");
@@ -210,6 +247,14 @@ test("ACC-fail-row-02 确认未提交才直接重试，其余先核对", async (
   assert.match(early, /平台上没有这条，可以再试/);
   assert.match(early, /data-retry="early">再试一次/);
   assert.doesNotMatch(early, /去平台核对/);
+  const title = platformRow(main.innerHTML, "douyin-title");
+  assert.match(title, /没有开浏览器/);
+  for (const id of ["douyin-title", "douyin-cover", "youtube-title", "tiktok-duration"]) {
+    const row = platformRow(main.innerHTML, id);
+    assert.match(row, /平台上没有这条，可以再试/);
+    assert.ok(row.includes(`data-retry="${id}">再试一次`));
+    assert.doesNotMatch(row, /去平台核对/);
+  }
   for (const id of ["asset-error", "unknown", "clicked", "review"]) {
     const row = platformRow(main.innerHTML, id);
     assert.match(row, /平台上可能已经有了，先去看一眼/);
@@ -220,11 +265,12 @@ test("ACC-fail-row-02 确认未提交才直接重试，其余先核对", async (
   assert.match(review, /data-review-id="review".*data-review-action="confirm".*data-review-action="retry".*data-review-action="drop"/);
   assert.equal(publishes.at(-1).state, "notify_pending");
   assert.ok(requests.every(({ method }) => method === "GET"));
-  for (const id of ["safe", "early"]) {
+  const retryIds = ["safe", "early", "douyin-title"];
+  for (const id of retryIds) {
     click({ retry: id });
     await settle();
   }
-  assert.deepEqual(requests.filter(({ method }) => method === "POST"), ["safe", "early"].map((id) => ({
+  assert.deepEqual(requests.filter(({ method }) => method === "POST"), retryIds.map((id) => ({
     method: "POST", path: `/api/publishes/${id}/retry`, args: { publishId: id },
   })));
 });
