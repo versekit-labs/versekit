@@ -39,8 +39,12 @@ export function listTimestamp(value) {
 }
 
 /** Drive pagination through a platform's own page and report each captured page to core. */
-export function createWebList({ platform, label, url, responsePattern, parsePage, nextPage, loginDetail, maxPages = Infinity, riskStatuses = [412, 429] }, { open = openAccount } = {}) {
-  return async function list({ accountId, since, pageBudget = 1, deadline = Infinity, shouldYield, beforePage, onPage, signal, onTabPage, onTabEnd } = {}) {
+export function createWebList({
+  platform, label, url, responsePattern, parsePage, nextPage, loginDetail, maxPages = Infinity, riskStatuses = [412, 429],
+  // 按平台补充：额外风控字样、带暂停时间的风控错误、登录页判断、失败现场。
+  riskPattern = RISK_TEXT, riskError, signedOut, captureError,
+}, { open = openAccount } = {}) {
+  return async function list({ accountId, since, pageBudget = 1, deadline = Infinity, shouldYield, beforePage, beforeNavigate, onPage, signal, onTabPage, onTabEnd } = {}) {
     if (typeof accountId !== "string" || !accountId.trim()) throw new AdapterError("unknown", "list 需要 accountId");
     const budget = Math.min(pageBudget, maxPages);
     if (!Number.isSafeInteger(budget) || budget < 0) throw new AdapterError("unknown", "list 需要有效的 pageBudget");
@@ -53,16 +57,19 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
     const expired = () => signal?.aborted || Date.now() >= deadline;
     const close = () => (closing ??= tab?.close().catch(() => {}));
     const timeout = () => Math.max(1, Math.min(RESPONSE_TIMEOUT, deadline - Date.now()));
-    const risk = () => Object.assign(new AdapterError("platform_reject", `${label}要求安全验证或限制了访问，已停止采集`), { platformCode: `${platform}_risk_control` });
+    const risk = () => riskError?.() ??
+      Object.assign(new AdapterError("platform_reject", `${label}要求安全验证或限制了访问，已停止采集`), { platformCode: `${platform}_risk_control` });
     const checkResponse = ({ body, status }) => {
       if (riskStatuses.includes(status)) throw risk();
       if (status === 401) throw new AdapterError("auth", loginDetail);
       const messages = [body?.message, body?.msg, body?.status_msg];
-      if (messages.some((message) => typeof message === "string" && (RISK_TEXT.test(message.trim()) || CODE_PROMPT.test(message.trim())))) throw risk();
+      if (messages.some((message) => typeof message === "string" && (riskPattern.test(message.trim()) || CODE_PROMPT.test(message.trim())))) throw risk();
     };
     const checkPage = async () => {
       // Navigation can destroy the previous document's execution context.
-      const state = await tab.eval(listPageState, RISK_TEXT.source, CODE_PROMPT.source).catch(() => null);
+      // 登录页自己带「验证码」字样，先判登录。
+      if (await signedOut?.(tab).catch(() => false)) throw new AdapterError("auth", loginDetail);
+      const state = await tab.eval(listPageState, riskPattern.source, CODE_PROMPT.source).catch(() => null);
       if (state === "risk") throw risk();
       if (state === "auth") throw new AdapterError("auth", loginDetail);
     };
@@ -87,20 +94,30 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
         if (expired()) return result("deadline");
         let page;
         let checked = 0;
-        await tab.collectJson(responsePattern, advance, {
+        let held = false;
+        // 观察响应要先接好，之后、发出请求之前让调用方最后确认一次。
+        const request = async () => {
+          if (beforeNavigate?.() === false) held = true;
+          else await advance();
+        };
+        await tab.collectJson(responsePattern, request, {
           includeStatus: true,
           signal,
           timeout: timeout(),
           until: async (found) => {
+            if (held) return true;
             for (const response of found.slice(checked)) {
               checkResponse(response);
               page ??= parsePage(response.body, response.url, pages + 1);
             }
             checked = found.length;
             if (!expired()) await checkPage();
+            // 解析出的平台拒绝，等页面确认不是登录页或验证页后再抛。
+            if (page?.error) throw page.error;
             return Boolean(page) || expired();
           },
         });
+        if (held) return await finish("yield");
         if (expired()) return result("deadline");
         if (!page) throw new AdapterError("flaky_ui", `${label}第 ${pages + 1} 页没有等到作品列表响应`);
 
@@ -125,8 +142,14 @@ export function createWebList({ platform, label, url, responsePattern, parsePage
       }
     } catch (cause) {
       if (expired()) return result("deadline");
-      if (cause instanceof AdapterError) throw cause;
-      throw new AdapterError("flaky_ui", `${label}作品列表采集失败：${cause?.message ?? String(cause)}`, { cause });
+      const error = cause instanceof AdapterError ? cause
+        : new AdapterError("flaky_ui", `${label}作品列表采集失败：${cause?.message ?? String(cause)}`, { cause });
+      if (tab && !error.quiet) {
+        // 取证失败不能盖掉原始错误。
+        const evidence = await Promise.resolve(captureError?.(tab, accountId)).catch(() => null);
+        if (evidence) error.evidence = { ...error.evidence, ...evidence };
+      }
+      throw error;
     } finally {
       signal?.removeEventListener("abort", close);
       await close();

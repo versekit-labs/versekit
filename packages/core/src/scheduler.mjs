@@ -10,7 +10,7 @@
 import { open, enqueue, newId } from "./index.mjs";
 import { readConfig } from "./config.mjs";
 import { collectBudgetDay, nextCollectBudgetWindow, postStorageReady } from "./store.mjs";
-import { collectWindow, DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
+import { collectWindow, dailyListSessions, DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
 
 export const CHECK_INTERVAL_MS = 6 * 3600e3;
 const SWEEP_INTERVAL_MS = 10 * 60e3;
@@ -264,6 +264,8 @@ export function sweepAccountLists({ now = Date.now(), random = Math.random, list
       add(id, "list", deep ? LIST_DEEP : LIST_DAILY, `list:${id}:${day}`, 220, earliest + Math.floor(random() * (end - earliest)));
     }
 
+    // 一天只开一次列表的平台不排发布后的加密点，由每日巡检那一次带上。
+    if (dailyListSessions(platform) != null) continue;
     const through = now + SWEEP_INTERVAL_MS + LIST_HEAD_INTERVAL_MS;
     const times = recentPublishes.all(id, now - 8 * DAILY_MS)
       .flatMap(({ published_at }) => listHeadTimes(published_at, now - DAILY_MS, through, listPlatforms[platform]))

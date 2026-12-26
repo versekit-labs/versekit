@@ -41,7 +41,26 @@ export const COLLECT_SHAPE = "发布后 +1h · +6h · +24h · +3d · +7d，之�
 export const LIST_WINDOW_MS = 10 * 60e3;
 export const LIST_HEAD_INTERVAL_MS = 30 * 60e3;
 export const DAILY_COLLECT_SESSIONS = 3;
-export const dailyCollectPages = (platform) => platform === "xiaohongshu" ? 12 : 30;
+export const dailyCollectPages = (platform) => ["douyin", "xiaohongshu"].includes(platform) ? 12 : 30;
+/** 一天只开一次作品列表的平台（ACC-douyin-data-02）；其余返回 null。 */
+export const dailyListSessions = (platform) => platform === "douyin" ? 1 : null;
+
+/** 抖音作品列表明确回的普通业务拒绝；登录、风控、网络、解析和存储错误都不算。 */
+export const isListRejection = (platform, error) => platform === "douyin" &&
+  error?.code === "platform_reject" && /^douyin_work_list_-?\d+$/.test(error.platformCode ?? "");
+
+/**
+ * 今天这类任务还能不能开始；能就返回 null，不能返回给人看的原因。
+ * 领取任务、手动刷新和页面显示都只用这一份。
+ */
+export function collectQuotaBlock(platform, kind, { sessions = 0, pages = 0, listSessions = 0 } = {}) {
+  const lists = dailyListSessions(platform);
+  if (lists != null && isListKind(kind) && listSessions >= lists) return "今天已经打开过一次作品列表，明天再取";
+  // 列表那一次还没用时给它留一个位置，登录检查不能把它占掉。
+  const reserved = lists != null && !isListKind(kind) ? Math.max(0, lists - listSessions) : 0;
+  return sessions >= DAILY_COLLECT_SESSIONS - reserved || pages >= dailyCollectPages(platform)
+    ? "账号今天的采集额度已用完，明天再运行" : null;
+}
 export const dailyCollectDetails = (platform) => platform === "xiaohongshu" ? 3 : 0;
 const DETAIL_CHECKPOINTS = [1, 3, 7, 30];
 const DETAIL_HISTORY_MS = 90 * DAILY_MS;

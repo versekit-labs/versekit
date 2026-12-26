@@ -71,6 +71,7 @@ export const EVENTS = {
   "collect.recovered": { severity: "info", required: false, card: null },
   "collect.post_migration_failed": { severity: "warn", required: false, internal: true },
   "collect.post_link_conflict": { severity: "warn", required: false, internal: true },
+  "collect.list_rejected": { severity: "warn", required: false, internal: true },
   "collect.detail_fields": { severity: "info", required: false, internal: true },
   "collect.detail_entry_missing": { severity: "warn", required: false, internal: true },
 

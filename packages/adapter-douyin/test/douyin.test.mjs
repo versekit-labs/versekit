@@ -645,7 +645,7 @@ test("ACC-douyin-pub-03/04 自动稿现在发立即执行，预约发等 Hifabu 
   for (const scheduled of [false, true]) {
     const { pub, adapter, sim } = setup({ mode: "auto" });
     const at = Date.now() + 60e3;
-    db.prepare("UPDATE publish SET state = 'pending_confirm', scheduled_at = ? WHERE id = ?").run(at, pub);
+    db.prepare("UPDATE publish SET state = 'pending_confirm', scheduled_at = ?, time_source = 'user' WHERE id = ?").run(at, pub);
     const info = validateAdapter(adapter);
     const commands = createCoreHandlers({ adapters: [info] });
     commands["publish.approve"]({ publishId: pub, when: scheduled ? "scheduled" : "now" });

@@ -58,7 +58,7 @@ function newWork(title, cutTitles = ["成片一"]) {
   return { workId, cuts: store.showWork(workId).cuts.map((c) => c.id) };
 }
 function draft(g, work, platform, at, { cut = 0, approve = true, account = g.accounts[platform] } = {}) {
-  const { id } = store.createPublish({ workId: work.workId, accountId: account, cutId: work.cuts[cut], scheduledAt: at, mode: "auto" });
+  const { id } = store.createPublish({ timeSource: "user", workId: work.workId, accountId: account, cutId: work.cuts[cut], scheduledAt: at, mode: "auto" });
   if (approve) h["publish.approve"]({ publishId: id });
   return id;
 }
@@ -484,7 +484,7 @@ test("ACC-cal-edit-05 点时间打开小窗，精确到分钟；Esc、取消、�
   assert.deepEqual(times(f.ids), ["2031-03-07 07:43", "2031-03-07 07:43"]);
   assert.equal(page.pop(), null);
   assert.equal(page.document.activeElement.dataset.time, page.card("小窗").key);
-  const css = readWeb("works.html");
+  const css = readWeb("app.css");
   assert.match(css, /@media \(max-width:640px\)\{\.tp\{position:fixed;[^}]*bottom:0[\s\S]*?\.tp input\{height:44px[\s\S]*?\.tp \.btn,\.tp \.use\{min-height:44px\}/);
 });
 
@@ -912,4 +912,55 @@ test("ACC-cal-edit-07 自己的回执丢了，但另一页已经用同一编号�
   await a.settle();
   assert.doesNotMatch(a.list(), LOCKED);
   assert.equal(a.card("回执丢了别处清了").time, "09:25");
+});
+
+// ------------------------------------------------------------------ 还没人定过时间的稿（ACC-user-time-03）
+
+const suggested = (ids) => ids.forEach((id) => db().prepare("UPDATE publish SET time_source = 'system' WHERE id = ?").run(id));
+
+test("ACC-user-time-03 系统排的稿放在建议时间上，写「建议 <时间>」和「还没定」；拖动保存后去掉，撤销又回来", async () => {
+  const f = pair("还没定的", wall(2031, 3, 4, 20, 25), { approve: false });
+  suggested(f.ids);
+  const page = await openPage(f.g, weekHash(wall(2031, 3, 4)));
+  const card = page.card("还没定的");
+  assert.equal(card.time, "20:25");
+  const words = card.html.replace(/<[^>]+>/g, "");
+  assert.match(words, /建议 20:25/);
+  assert.match(words, /还没定/);
+  assert.doesNotMatch(card.html, /\d\d:\d\d 发/);
+  await page.drag(card, { date: "2031-03-06", hour: "9" });
+  assert.deepEqual(times(f.ids), ["2031-03-06 09:25", "2031-03-06 09:25"]);
+  assert.deepEqual(f.ids.map((id) => row(id).time_source), ["user", "user"]);
+  assert.doesNotMatch(page.card("还没定的").html, /建议|还没定</);
+  await page.go();
+  assert.match(page.toast(), /已撤销，时间还没定/);
+  assert.deepEqual(times(f.ids), ["2031-03-04 20:25", "2031-03-04 21:25"]);
+  assert.deepEqual(f.ids.map((id) => row(id).time_source), ["system", "system"]);
+  assert.match(page.card("还没定的").html.replace(/<[^>]+>/g, ""), /建议 20:25/);
+});
+
+test("ACC-user-time-03 小窗里时间不改直接保存也算选过；定过时间的稿不改就不提交", async () => {
+  const g = newGroup();
+  const work = newWork("原样保存");
+  const id = draft(g, work, "bilibili", wall(2031, 3, 4, 20, 25), { approve: false });
+  suggested([id]);
+  const page = await openPage(g, weekHash(wall(2031, 3, 4)));
+  await page.openTime(page.card("原样保存"));
+  assert.match(page.pop().innerHTML, /还没定时间，这是建议的时间/);
+  await page.save();
+  assert.equal(page.net.sent.length, 1);
+  assert.deepEqual([row(id).time_source, row(id).state, clock(row(id).scheduled_at)], ["user", "pending_confirm", "2031-03-04 20:25"]);
+  assert.match(page.toast(), /已定在 3 月 4 日.*20:25/);
+  assert.doesNotMatch(page.card("原样保存").html, /建议|还没定</);
+  await page.openTime(page.card("原样保存"));
+  await page.save();
+  assert.equal(page.net.sent.length, 1);
+});
+
+test("ACC-user-time-03 一张卡里只有一部分没定：点名是哪个平台", async () => {
+  const f = pair("部分没定", wall(2031, 3, 4, 20, 25), { approve: false });
+  suggested([f.ids[1]]);
+  const page = await openPage(f.g, weekHash(wall(2031, 3, 4)));
+  assert.match(page.card("部分没定").html, /抖音还没定</);
+  assert.doesNotMatch(page.card("部分没定").html.replace(/<[^>]+>/g, ""), /建议 20:25/);
 });

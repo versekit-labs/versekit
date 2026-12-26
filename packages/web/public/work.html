@@ -194,7 +194,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic,
-    detHtml, reloginText, reloginLink,
+    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, approveTogether, chooseTime,
   } = panel;
 
   const PUBLISHED = new Set(["published", "published_limited"]);
@@ -594,10 +594,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         actsHtml = editBtn +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
       } else if (p.state === "pending_confirm") {
-        const w = when(p.scheduledAt);
+        const w = when(planAt(p));
         const late = p.shifted && !missed ? `（原定${esc(when(p.originalAt).text)}，已顺延）` : "";
         const vis = directPublicPlatform(p) ? " · 公开发布" : "";
-        const tm = stopped ? "暂停中" : p.scheduledAt != null ? `${esc(w.text)} 发` : "还没定时间";
+        const tm = stopped ? "暂停中" : planAt(p) != null ? `${esc(w.text)} 发` : "还没定时间";
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${tm}${late}${vis}</span>`;
         actsHtml = editBtn +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
@@ -913,13 +913,24 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }
   }
 
-  /** 作品级批量确认：按待确认的成片依次调用 approveCut；部分失败时在页面上如实写出哪支没确认上，不静默。 */
-  function confirmAll(mode) {
+  /** 作品级批量确认：按时间发的几支一起提交，要么全确认要么都不确认；现在发按成片依次调用 approveCut，部分失败时在页面上如实写出哪支没确认上，不静默。 */
+  function confirmAll(mode, anchor) {
     const work = state.work;
     if (!work) return;
     const cuts = work.cuts.filter((c) => batchOf(c).length > 0);
     if (!cuts.length) return;
+    const rows = cuts.flatMap(batchOf);
+    // 有没人定过时间的稿，先选时间，这几支一起确认（ACC-user-time-02）；其余照旧点一次就确认。
+    if (mode === "scheduled" && needsTime(rows)) chooseTime({ title: work.title, rows, anchor, done: (chosen, error) => confirmCuts(cuts, mode, chosen, error) });
+    else confirmCuts(cuts, mode);
+  }
+
+  /** chosen：选好时间后已经一起确认的结果，不再逐支提交。 */
+  function confirmCuts(cuts, mode, chosen = null, error = null) {
+    const work = state.work;
     act(async () => {
+      if (error) throw error;
+      chosen ??= await approveTogether(mode, cuts.flatMap(batchOf), cuts.length);
       let approvedCount = 0;
       let waitN = 0;
       const heldLines = [];
@@ -928,7 +939,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const failures = [];
       for (const cut of cuts) {
         try {
-          const res = await VK.approveCut(cut.id, mode);
+          const res = !chosen ? await VK.approveCut(cut.id, mode, seenOf(batchOf(cut))) : cut === cuts[0] ? chosen : {};
           approvedCount += res.approved?.length ?? 0;
           waitN += pausedOf(batchOf(cut)).length;
           for (const h of res.held ?? []) {
@@ -1088,7 +1099,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     reload: () => load(),
     acceptLatest: (work) => { state.work = work; },
     act: (fn, msg, opts) => act(fn, msg, opts),
-    confirm: (mode) => confirmAll(mode),
+    confirm: (mode, anchor) => confirmAll(mode, anchor),
     current: () => ({ work: state.work, cut: state.work?.cuts.find((c) => c.id === state.cutId) ?? state.work?.cuts[0] ?? null }),
   });
 

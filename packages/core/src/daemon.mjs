@@ -679,6 +679,9 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       // 一起改时间被拒绝：每条为什么不行、整组建议改到什么时候（ACC-reschedule-05）。
       if (Array.isArray(err.conflicts)) detail.conflicts = err.conflicts;
       if (Array.isArray(err.suggestion)) detail.suggestion = err.suggestion;
+      // 没人定过时间的稿要看着具体时间确认：现在能用的时间、核对标记、哪几条保持各自的时间（ACC-user-time-02）。
+      if (err.choice) detail.choice = err.choice;
+      if (err.current) detail.current = err.current;
       // 被最小间隔或每日上限挡住：挡住它的那条（id、作品名、成片名、状态、时间），接口和命令行都能拿到（ACC-confirm-fb-12）。
       if (err.by && typeof err.by === "object") detail.by = err.by;
       // 带问题的平台稿不能确认：哪个平台、什么原因、下一步（ACC-confirm-fb-03）。
@@ -996,6 +999,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     handlers,
     log,
     heldCollectionLanes: stats?.heldLanes,
+    loginBusyLanes: () => handlers.loginBusyAccounts?.() ?? [],
     onCollectionFinished: () => { void stats?.pulse({ collected: true }); },
     canClaimPublish: handlers.canClaimPublish,
     canClaimInternationalPublish: () => canClaimInternationalPublish({ prefix, startedAt }),

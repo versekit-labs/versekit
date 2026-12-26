@@ -143,7 +143,7 @@ async function connectedAccount(handle = null, expectedScopes = null) {
 /** 建作品 + 平台稿；language 是成片版本的语言；youtube 是逐条平台稿参数；at 是预约时间。返回平台稿 id。 */
 function plan({ accountId }, { video = fakeMp4(5), meta = null, versionMeta = null, language = "default", youtube = null, at = null, approve = true, title = null } = {}) {
   const work = store.upsertWork({ title: title ?? `作品 ${++n}`, cuts: [{ title: title ?? `作品 ${n}`, versions: [{ language, asset: video, meta: versionMeta }] }], meta });
-  const pub = store.createPublish({ workId: work.id, accountId });
+  const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId });
   if (youtube) db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify({ youtube }), pub.id);
   if (at != null) db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(at, pub.id);
   if (approve) store.approvePublishes({ publishId: pub.id });
@@ -697,7 +697,7 @@ test("发布：标题、描述、标签来自平台稿，语言来自成片版�
   const workId = row(id).work_id;
   store.setWorkAiGenerated(workId, false);
   const anotherAccount = await connectedAccount();
-  const another = store.createPublish({ workId, accountId: anotherAccount.accountId });
+  const another = store.createPublish({ timeSource: "user", workId, accountId: anotherAccount.accountId });
   store.approvePublishes({ publishId: another.id });
   await drain();
   assert.equal(row(another.id).state, "published");

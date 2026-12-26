@@ -38,7 +38,7 @@ const addAccount = () => {
 };
 const approve = (accountId, scheduledAt) => {
   const work = store.createWork({ title: "测试平台稿", assetPath });
-  const { id: publishId } = store.createPublish({ workId: work.id, accountId, scheduledAt });
+  const { id: publishId } = store.createPublish({ timeSource: "user", workId: work.id, accountId, scheduledAt });
   return store.approvePublishes({ publishId }).approved[0];
 };
 

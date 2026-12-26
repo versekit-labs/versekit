@@ -28,12 +28,13 @@ import { createDeliveryHandlers, deliveryWorkPlan, reloginDeliveryNote } from ".
 import { checkCoverRatios, selectCovers } from "./cover-selection.mjs";
 import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyViolations } from "./plan-rules.mjs";
 import * as planModel from "./plan.mjs";
-import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, DAILY_MS, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
+import { collectWindow, collectQuotaBlock, dailyCollectPages, dailyListSessions, DAILY_COLLECT_SESSIONS, DAILY_MS, isListRejection, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
 import { AdapterError } from "./errors.mjs";
+import { timeSourceOf, timeUnset } from "./time-source.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
-import { describeReschedule, reschedulePublishes } from "./reschedule.mjs";
+import { describeReschedule, reschedulePublishes, resolveChosenTime } from "./reschedule.mjs";
 import * as overview from "./overview.mjs";
 import { RANK_WINDOW_DAYS, postRatios, postValues, rankPosts } from "./baseline.mjs";
 import { checkAccount, loadAdapters, notifyLogin } from "./adapters.mjs";
@@ -248,12 +249,15 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
   const account = store.getAccount(run.lane);
   const adapter = account && adapters.get(account.platform);
   if (!adapter?.adapter?.list || !budget) throw new AdapterError("component_missing", "这个账号没有作品列表采集能力");
+  const loginDeferred = () => Object.assign(new AdapterError("quota", "账号正在登录，采集让出，稍后再试"), { loginDeferred: true });
+  if (budget.loginBusy?.()) throw loginDeferred();
   if (budget.publishDue()) return { stopReason: "yield" };
 
   const capturedAt = now();
   const windowEnd = isScheduledList(run.target_type) ? collectWindow(account.platform, capturedAt).end : Infinity;
   const deadline = Math.min(capturedAt + LIST_WINDOW_MS, windowEnd);
-  const head = run.kind === "list_head";
+  // 限一次的平台不分轻重：手动进来的这一次也按完整列表翻，免得一页就用掉当天的机会。
+  const head = run.kind === "list_head" && dailyListSessions(account.platform) == null;
   const web = adapter.list === "web";
   const since = capturedAt - (run.target_type === LIST_DAILY ? 7 : 90) * DAILY_MS;
   const pageBudget = Math.min(budget.pagesLeft(), head ? 1 : web && run.target_type === LIST_DAILY ? 3 : Infinity);
@@ -265,6 +269,10 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
   let pagesCollected = 0;
   let pageAttempts = 0;
   let metered = false;
+  let loginYield = false;
+  // 限一次的平台整轮结束才记采集时间：后面的页被平台拒绝时，这一轮不算成功。
+  const markAtEnd = dailyListSessions(account.platform) != null;
+  const markCollected = () => { if (markAtEnd && pagesCollected > 0) store.markListCollected(account.id, capturedAt); };
 
   // Older list adapters return one aggregate. Hold their maximum before the first request;
   // a callback-aware adapter replaces that hold with actual per-request charges.
@@ -272,7 +280,10 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
   const shouldYield = () => {
     if (signal.aborted || now() >= deadline) stopReason = "deadline";
     else if (budget.publishDue()) stopReason = "yield";
-    else if (saved.size >= maxPosts) stopReason = "budget";
+    else if (budget.loginBusy?.()) {
+      loginYield = true;
+      stopReason = "yield";
+    } else if (saved.size >= maxPosts) stopReason = "budget";
     return stopReason != null;
   };
   const beforePage = async () => {
@@ -297,6 +308,15 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     pageAttempts++;
     return true;
   };
+  // 记账之后、请求发出之前的最后一次核对；没发出的这一页退账。
+  const beforeNavigate = () => {
+    if (!budget.loginBusy?.()) return true;
+    loginYield = true;
+    stopReason = "yield";
+    budget.cancelPage();
+    pageAttempts--;
+    return false;
+  };
   const beforeFollowers = async () => {
     const day = store.collectBudgetDay(account.platform, capturedAt);
     if (pageAttempts >= pageBudget || store.followerRequestDay(account.id) === day || !(await beforePage())) return false;
@@ -314,7 +334,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
       fresh.push(post);
       saved.add(post.externalId);
     }
-    return store.recordListPage(account.id, fresh, { capturedAt, ...meta, stopReason: stopReason ?? meta?.stopReason });
+    return store.recordListPage(account.id, fresh, { capturedAt, ...meta, stopReason: stopReason ?? meta?.stopReason, markCollected: !markAtEnd });
   }
   const onPage = (posts, meta) => {
     if (signal.aborted) return;
@@ -324,9 +344,9 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
   const detail = budget.beforeDetail && {
     candidates: () => store.collectDetailCandidates(account.id, now()).filter((id) => saved.has(id)),
     beforeRequest: async () => {
-      if (signal.aborted || now() >= deadline || budget.publishDue()) return false;
+      if (signal.aborted || now() >= deadline || budget.publishDue() || budget.loginBusy?.()) return false;
       await wait(4000 + Math.floor(random() * 5001), undefined, { signal });
-      if (signal.aborted || now() >= deadline || budget.publishDue()) return false;
+      if (signal.aborted || now() >= deadline || budget.publishDue() || budget.loginBusy?.()) return false;
       return budget.beforeDetail();
     },
     onResult: (externalId, data) => {
@@ -355,7 +375,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     });
     const result = await Promise.race([
       Promise.resolve().then(() => adapter.adapter.list({
-        accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal,
+        accountId: account.id, since, pageBudget, deadline, shouldYield, beforePage, beforeNavigate, beforeFollowers, onPage, signal,
         ...(detail && { detail }),
       })),
       timeout,
@@ -366,16 +386,24 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     if (pagesCollected > pageBudget || (metered && Math.max(pagesCollected, result.pages) > pageAttempts)) {
       throw new AdapterError("unknown", "适配器返回的作品列表页数多于已扣账页数");
     }
-    if (!metered) release(pageBudget - Math.max(pagesCollected, result.pages));
     pagesCollected = Math.max(pagesCollected, result.pages);
+    if (loginYield && pagesCollected === 0 && pageAttempts === 0) throw loginDeferred();
+    if (!metered) release(pageBudget - pagesCollected);
     stopReason ??= result.stopReason ?? null;
     if (pagesCollected > 0) {
       save(result.posts, { complete: !head && result.complete === true, oldestSeenAt: result.oldestSeenAt, followersTotal: result.followersTotal });
     } else if (!stopReason) {
       throw new AdapterError("unknown", "这次没有取到作品列表");
     }
+    markCollected();
     return { pages: pagesCollected, stopReason };
   } catch (err) {
+    // 只有主动让出才退账；授权、风控、网络这些错误即使撞上登录也按原样处理。
+    if (err?.loginDeferred) {
+      if (!metered) release(pageBudget);
+      throw err;
+    }
+    if (!isListRejection(account.platform, err)) markCollected();
     if (stopReason === "deadline" && signal.aborted && pagesCollected > 0) return { pages: pagesCollected, stopReason };
     const error = signal.aborted ? new AdapterError("timeout", "本次作品列表采集已到时限") : err;
     throw Object.assign(error instanceof Error ? error : new AdapterError("unknown", String(error)), { pagesCollected });
@@ -800,6 +828,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           accountId: account.id,
           visibility,
           scheduledAt: schedule ?? null,
+          ...(schedule != null ? { timeSource: "user" } : {}),
         });
         created.push({ publishId: id, cutId, platform: account.platform, handle: account.handle, state });
       }
@@ -1031,17 +1060,19 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       fail(`作品「${work.title}」已送到，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
     }
     const blockerMap = store.publishBlockers([...new Set([...created, ...updated, ...kept].map((x) => x.publishId))], preflightDraft);
+    // 系统排的建议时间不回报给制作机，旧版制作机照样会写「没定时间」（ACC-user-time-01）。
+    const suggested = (row) => ({ suggestedAt: timeUnset(row) ? null : row.scheduled_at, timeSource: timeSourceOf(row) });
     const entry = ({ cutId, publishId }) => {
       const row = store.getPublish(publishId);
       return {
         publishId, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle,
-        state: row.state, suggestedAt: row.scheduled_at, blockers: blockerMap[publishId] ?? [],
+        state: row.state, ...suggested(row), blockers: blockerMap[publishId] ?? [],
       };
     };
     const drafts = pendingIds.map((id) => {
       const row = store.getPublish(id);
       const cutId = [...created, ...updated, ...kept].find((x) => x.publishId === id)?.cutId;
-      return { publishId: id, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle, suggestedAt: row.scheduled_at, blockers: blockerMap[id] ?? [] };
+      return { publishId: id, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle, ...suggested(row), blockers: blockerMap[id] ?? [] };
     });
     const reason = [
       ...(published.length ? [`以下平台稿已发布，保留原发布：${published.join("、")}`] : []),
@@ -2035,7 +2066,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
       // 对去向变更已处理完的成片取一次快照，之后只把本次生成的稿记为新稿。
       const existingByAccount = new Map(conn.prepare(
-        "SELECT id, state, scheduled_at, requested_at, account_id FROM publish WHERE cut_id = ?",
+        "SELECT id, state, scheduled_at, requested_at, time_source, account_id FROM publish WHERE cut_id = ?",
       ).all(cut.id).map((row) => [row.account_id, row]));
       const outcomes = new Map();
       for (const account of targets) {
@@ -2090,9 +2121,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           const entry = { ...who(account), requestedAt };
           const existing = existingByAccount.get(account.id);
           if (existing) {
-            const { at: suggestedAt } = store.suggestedSchedule({ ...existing, platform: account.platform }, now);
-            const reason = "已经有平台稿，这次指定的时间未采用" + (suggestedAt == null ? "；原稿没有排期时间" : "");
-            return { ...entry, suggestedAt, result: "kept", reason };
+            const suggestedAt = timeUnset(existing) ? null : store.suggestedSchedule({ ...existing, platform: account.platform }, now).at;
+            const reason = "已经有平台稿，这次指定的时间未采用" + (suggestedAt != null ? "" : existing.scheduled_at == null ? "；原稿没有排期时间" : "；原稿还没定时间");
+            return { ...entry, suggestedAt, timeSource: timeSourceOf(existing), result: "kept", reason };
           }
           return { ...entry, ...(outcomes.get(account.id) ?? { ...notCreated, reason: "发布方案没有选中这个平台的账号" }) };
         });
@@ -2245,8 +2276,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。
-    "publish.approve": ({ cutId = null, publishId = null, when = "scheduled" }) => withTikTokReconfirmation(publishId, () => {
-      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when }, preflightDraft));
+    "publish.approve": ({ cutId = null, publishId = null, when = "scheduled", seen = null, at = null, time = null, timeZone = null }) => withTikTokReconfirmation(publishId, () => {
+      const chosen = resolveChosenTime({ at, time, timeZone });
+      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when, seen, ...chosen }, preflightDraft));
       if (!result.already) checkLoginOnConfirm(result);
       return result;
     }),
@@ -2327,7 +2359,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const accounts = store.listAccounts({ groupId: scope?.id }).map((account) => {
         const { id, platform, state, last_collected_at: lastCollectedAt, paused_until, pause_reason } = account;
         const day = store.collectBudgetDay(platform, now);
-        const budget = store.getCollectBudget(id, day);
+        const { listSessions, ...budget } = store.collectUsage(id, day);
+        const listSessionLimit = dailyListSessions(platform);
         const run = latestBackfill.get(id, LIST_DEEP);
         const backfill = Object.hasOwn(listPlatforms, platform)
           ? { state: run?.state ?? "pending", posts: countRecent ? countRecent.get(id, now - 90 * DAILY_MS).posts : 0,
@@ -2336,7 +2369,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         return {
           accountId: id, platform, state, lastCollectedAt, backfill,
           pausedUntil: paused_until > now ? paused_until : null, pauseReason: paused_until > now ? pause_reason : null,
-          budget: { day, ...budget, sessionLimit: DAILY_COLLECT_SESSIONS, pageLimit: dailyCollectPages(platform) },
+          budget: { day, ...budget, sessionLimit: DAILY_COLLECT_SESSIONS, pageLimit: dailyCollectPages(platform),
+            ...(listSessionLimit != null && { listSessions, listSessionLimit,
+              blocked: collectQuotaBlock(platform, "list", { ...budget, listSessions }) }),
+          },
         };
       });
       return { group: scope, accounts };

@@ -60,6 +60,7 @@ VALUE_FLAGS.add("--items");
 VALUE_FLAGS.add("--hours");
 VALUE_FLAGS.add("--request-id");
 VALUE_FLAGS.add("--time-zone");
+VALUE_FLAGS.add("--seen"); // 确认发布的核对标记，只有完整版用，不进制作机插件
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -525,6 +526,19 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     return true;
   }
 
+  // 短信登录和重新登录要等页面开好才记会话，开的过程中也算占用。
+  const loginStarting = new Map();
+  async function whileStartingLogin(accountId, start) {
+    loginStarting.set(accountId, (loginStarting.get(accountId) ?? 0) + 1);
+    try {
+      return await start();
+    } finally {
+      const left = loginStarting.get(accountId) - 1;
+      if (left) loginStarting.set(accountId, left);
+      else loginStarting.delete(accountId);
+    }
+  }
+
   async function pollQrLogin(account, session) {
     const accountId = account.id;
     const saving = { mode: "qr", state: "pending", note: "正在保存登录信息…" };
@@ -651,6 +665,9 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 嵌套按钮、倒计时、滑块），自动化踩过的坑比省下的时间多得多；而人自己输一次
      * 只要 20 秒。这里的职责只有两件：把窗口打开、把结果认出来。
      */
+    // 正在开窗口或登录没做完的账号：队列不打开它们的作品列表。
+    loginBusyAccounts: () => [...windowOpenings.keys(), ...loginStarting.keys(), ...updates.activeLoginAccounts(loginSessions, getAccount)],
+
     "account.login.open": async ({ accountId, attemptId, background = false, startId, replaceAttemptId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
@@ -784,7 +801,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 11-07 的审计结论「创作平台只有短信登录」已在 2026-11-14 被推翻：登录卡片右上角
      * 可切到「APP扫一扫登录」，见 account.login.qr。
      */
-    "account.login.start": async ({ accountId, phone: rawPhone }) => {
+    "account.login.start": ({ accountId, phone: rawPhone }) => whileStartingLogin(accountId, async () => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       if (account.platform !== "xiaohongshu") {
@@ -800,7 +817,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       rememberLogin(account, { phone });
       // 回给页面和日志的只有打了码的手机号：完整号码只留在这台电脑的内存里（重发要用），不落库。
       return { mode: "sms", phone: `${phone.slice(0, 3)}****${phone.slice(-4)}`, sent: true, next: "验证码已发送，填进页面上的输入框" };
-    },
+    }),
 
     "account.login.qr": async ({ accountId }) => {
       const account = getAccount(accountId);
@@ -1122,7 +1139,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 让人扫码。标签页故意不关——关掉就没法扫了。B站走 biliup CLI，没有网页可开，
      * 就沿用核心那句能照做的指引。
      */
-    "account.reauth": async ({ accountId }) => {
+    "account.reauth": ({ accountId }) => whileStartingLogin(accountId, async () => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       const adapter = adapterOf(account.platform);
@@ -1148,7 +1165,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         started: true,
         next: windowLoginNext(account.platform),
       };
-    },
+    }),
   };
 }
 
@@ -2277,7 +2294,7 @@ async function cmdReschedule(log) {
   }
   if (human) {
     console.log(data.saved ? `已改 ${data.moved.length} 条（请求编号 ${data.requestId}）` : "时间没有变化，什么都没改");
-    for (const m of data.moved) console.log(`  ${rescheduleLabel(m.platform).padEnd(10)}${fmtTime(m.from)} → ${fmtTime(m.to)}  ${m.publishId}`);
+    for (const m of data.moved) console.log(`  ${rescheduleLabel(m.platform).padEnd(10)}${m.from === m.to ? `${fmtTime(m.to)}（${m.timeSource === "user" ? "已定" : "恢复原来的来源"}）` : `${fmtTime(m.from)} → ${fmtTime(m.to)}`}  ${m.publishId}`);
     // 不拼成一行命令：各系统的引号规则不一样。
     if (data.saved) console.log(`撤销数据（存成文件后用 --items 传回）：\n${JSON.stringify(data.undo)}`);
   } else out(data);
@@ -2300,7 +2317,7 @@ async function cmdPublish() {
     });
     if (human && data.quota) {
       // 日历口径（作品页的周 / 月视图同一份数据）：时间、状态、平台、作品·成片。
-      for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
+      for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.state === "pending_confirm" && r.timeSource === "system" ? "建议时间，还没定  " : ""}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
       if (!data.rows.length) console.log("这段时间没有安排");
       for (const q of data.quota) console.log(`额度 ${q.day} ${q.platform} ${q.used} / ${q.cap}${q.over ? "  超了" : ""}`);
     } else if (human) {
@@ -2316,11 +2333,14 @@ async function cmdPublish() {
   if (sub === "approve") {
     const cutId = val("--cut");
     const publishId = val("--publish") ?? (!cutId ? pos[2] : undefined);
-    if (!cutId && !publishId) throw new Error("用法：hifabu publish approve --cut <cutId> | --publish <publishId> [--now]");
+    if (!cutId && !publishId && !val("--seen")) throw new Error(`用法：${findCommand("publish.approve").cli.usage}`);
     const when = val("--when");
     if (Object.hasOwn(flags, "--when") && !when) throw new Error("--when 要给发布方式，例如 next_available");
     if (when && has("--now")) throw new Error("--now 和 --when 只能选一个");
-    const data = await send("publish.approve", { cutId, publishId, when: has("--now") ? "now" : when }, { log });
+    // 没人定过时间的稿：不带 --at 会给出具体时间和一条带核对标记的命令，看过再运行它才确认（ACC-user-time-02）。
+    const at = parseSchedule(val("--at"));
+    const seen = val("--seen")?.split(",").filter(Boolean);
+    const data = await send("publish.approve", { cutId, publishId, when: has("--now") ? "now" : when, ...(at != null ? { at } : {}), ...(seen?.length ? { seen } : {}) }, { log });
     if (human) {
       if (data.blocked?.length) console.log(data.message ?? [`已确认 ${data.approved.length} 条`,
         ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
@@ -2486,7 +2506,7 @@ async function cmdCollect() {
       if (!data.accounts.length) console.log("这个账号组还没有账号");
       for (const account of data.accounts) {
         const { budget, backfill, pausedUntil, pauseReason, lastCollectedAt } = account;
-        console.log(`${shownAccountById(account)} · ${budget.day} 会话 ${budget.sessions}/${budget.sessionLimit} · 翻页 ${budget.pages}/${budget.pageLimit}`);
+        console.log(`${shownAccountById(account)} · ${budget.day} 会话 ${budget.sessions}/${budget.sessionLimit} · 翻页 ${budget.pages}/${budget.pageLimit}${budget.listSessionLimit ? ` · 作品列表 ${budget.listSessions}/${budget.listSessionLimit}` : ""}`);
         if (lastCollectedAt) console.log(`  最近采集 ${clock(lastCollectedAt)}`);
         if (account.state === "expired") console.log("  登录过期，重新登录后继续采集");
         if (pausedUntil) console.log(`  ${pausedUntil === Number.MAX_SAFE_INTEGER ? "等待手动恢复" : `暂停到 ${clock(pausedUntil)}`} · ${pauseReason}`);
@@ -2914,7 +2934,7 @@ function usage() {
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
       ...["retry", "approve", "skip", "unskip", "drop", "restore", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
-      "      单条确认可用 --when next_available，按当前能发的最近时间排上",
+      "      单条确认可用 --when next_available，按当前能发的最近时间排上；没人定过时间的先给出具体时间，看过再确认",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
       `  ${findCommand("publish.reschedule").cli.usage}`,
@@ -2990,7 +3010,7 @@ try {
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   const details = {};
-  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "requestId"]) if (err[key] != null) details[key] = err[key];
+  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "requestId"]) if (err[key] != null) details[key] = err[key];
   if (human) {
     console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
     for (const c of err.conflicts ?? []) console.error(`  ${rescheduleLabel(c.platform)}  ${c.publishId}：${c.reason}`);

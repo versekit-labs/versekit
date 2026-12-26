@@ -80,8 +80,8 @@ test("作品表素材列确实是长片：不按版本解析就会发错片（�
 });
 
 test("ACC-v2-confirm-07：同一作品长片、短片各一条平台稿，发短片那条时适配器拿到的是短片文件", async () => {
-  const long = store.createPublish({ workId, accountId: "acc_stub", cutId: cutOf("长片") });
-  const short = store.createPublish({ workId, accountId: "acc_stub", cutId: cutOf("短片") });
+  const long = store.createPublish({ timeSource: "user", workId, accountId: "acc_stub", cutId: cutOf("长片") });
+  const short = store.createPublish({ timeSource: "user", workId, accountId: "acc_stub", cutId: cutOf("短片") });
   assert.equal(short.versionId, versionOf(cutOf("短片"), "zh"));
 
   store.approvePublishes({ cutId: cutOf("短片") });
@@ -100,7 +100,7 @@ test("ACC-v2-confirm-07：同一作品长片、短片各一条平台稿，发短
 
 test("同一支成片的另一个语言版本：适配器拿到那个语言的文件", () => {
   db().prepare("INSERT INTO account (id, platform, handle, state, created_at) VALUES ('acc_stub_en','stub','@stub_en','ok',1)").run();
-  const en = store.createPublish({ workId, accountId: "acc_stub_en", cutId: cutOf("长片"), versionId: versionOf(cutOf("长片"), "en") });
+  const en = store.createPublish({ timeSource: "user", workId, accountId: "acc_stub_en", cutId: cutOf("长片"), versionId: versionOf(cutOf("长片"), "en") });
   const r = resolvePublishAsset(en.id);
   assert.equal(r.asset, LONG_EN);
   assert.equal(r.language, "en");
