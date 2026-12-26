@@ -178,6 +178,22 @@ test("204 没有响应体；空的 PUT 写明长度 0；Uint8Array 原样发出"
 
 // ---------------------------------------------------------------- 代理失败不直连
 
+test("macOS 静态 HTTPS 代理端口为空：线路不可用，假代理和假目标都未连接", async () => {
+  const target = await fakeTarget();
+  const proxy = await fakeProxy({ target });
+  const stdout = "<dictionary> {\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort :\n}";
+  const system = await readSystemProxy({ platform: "darwin", env: {}, run: async () => stdout });
+
+  for (const env of [{}, { HTTPS_PROXY: `http://127.0.0.1:${proxy.port}` }]) {
+    const route = resolveRoute({ env, system, hosts: [`127.0.0.1:${target.port}`], salt: "0123456789abcdef" });
+    assert.deepEqual([route.kind, route.code, route.reason], ["unavailable", "route_unknown", "invalid_address"]);
+    assert.throws(() => transport(route), { code: "route_unknown", reason: "invalid_address", requestSent: false });
+  }
+
+  assert.equal(proxy.hits, 0);
+  assert.equal(target.peers.length, 0);
+});
+
 test("代理失败：各有原因，不重试，假目标收到的直连都是 0", async () => {
   for (const [mode, reason, proxyStatus] of [
     [407, "proxy_auth_required", 407],

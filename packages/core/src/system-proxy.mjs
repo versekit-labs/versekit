@@ -107,7 +107,8 @@ async function readMac(run) {
     if (!enabled(`${kind}Enable`)) return null;
     const host = dict[`${kind}Proxy`];
     const port = dict[`${kind}Port`];
-    if (typeof host !== "string" || !host || typeof port !== "string") return ""; // 启用了却没有地址：选路时按地址无效处理
+    // scutil 单独报告端口。缺失或损坏时按地址无效处理，避免 URL 解析补上默认端口。
+    if (typeof host !== "string" || !host || typeof port !== "string" || !/^\d+$/.test(port)) return "";
     const user = dict[`${kind}User`] ? "user@" : ""; // 只标记「有账号」，不带原值
     return `${user}${host.includes(":") && !/[[/@]/.test(host) ? `[${host}]` : host}:${port}`;
   };
