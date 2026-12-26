@@ -48,6 +48,7 @@ VALUE_FLAGS.add("--url");
 VALUE_FLAGS.add("--when");
 VALUE_FLAGS.add("--followup-kind");
 VALUE_FLAGS.add("--account");
+VALUE_FLAGS.add("--code");
 VALUE_FLAGS.add("--days");
 VALUE_FLAGS.add("--metric");
 const { flags, pos } = parseArgv(process.argv.slice(2));
@@ -2234,26 +2235,40 @@ async function cmdMachine() {
   return data;
 }
 
-/** 发布机出口位置（#310）：hifabu egress [recheck|accept --yes|wait]。 */
+/** 发布机出口位置（#310）：accept 先查看，带确认码和 --yes 才提交。 */
 async function cmdEgress() {
   const sub = pos[1] ?? "status";
   const group = val("--group") ? { group: val("--group") } : {};
   const account = val("--account") ? { accountId: val("--account") } : {};
+  const code = val("--code");
+  const preview = sub === "accept" && !code;
+  const before = sub === "recheck" && human ? await send("egress.status", group) : null;
   const data =
     sub === "recheck" ? await send("egress.recheck", group)
     : sub === "geodb" ? await send("egress.geodb", group)
-    : sub === "accept" ? await send("egress.accept", { ...group, ...account, confirm: has("--yes") })
+    : preview ? await send("egress.status", { ...group, ...account })
+    : sub === "accept" ? await send("egress.accept", { ...group, ...account, confirm: has("--yes"), confirmationCode: code })
     : sub === "wait" ? await send("egress.wait", { ...group, ...account })
     : sub === "status" ? await send("egress.status", group)
-    : (() => { throw new Error(`没有 hifabu egress ${sub}：可用 status、recheck、geodb、accept --yes、wait`); })();
+    : (() => { throw new Error(`没有 hifabu egress ${sub}：可用 status、recheck、geodb、accept、wait`); })();
   if (human) {
     for (const l of data.lines) console.log(`${l.label}：${l.error ? l.error : `${l.place}  ${l.ip}${l.datacenter ? "  机房线路，可能是代理" : ""}`}`);
     if (!data.lines.length) console.log("还没有探测过出口位置");
-    for (const a of data.paused) {
+    for (const a of preview ? data.confirmation.accounts : data.paused) {
       const place = a.locationUnknown
         ? `现在查不到${a.lastKnown?.countryName ? `，上次测到 ${a.lastKnown.countryName}` : ""}`
         : `现在 ${a.now?.countryName}`;
-      console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）${a.waiting ? "，等发布机复查" : ""}`);
+      console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）`);
+    }
+    if (preview && data.confirmation.code) console.log(`确认码：${data.confirmation.code}（确认用新位置时加 --yes --code）`);
+    if (preview && !data.confirmation.accounts.length) console.log("没有待确认的账号");
+    if (before?.paused.length) {
+      if (data.paused.some((a) => a.locationUnknown)) console.log("这次没查到位置，先继续暂停");
+      else if (data.pausedCount) console.log("还没回到平时的位置，继续暂停");
+      else {
+        const places = [...new Set(before.paused.map((a) => a.baseline.countryName))];
+        console.log(`位置回到${places.join("、")}了，已恢复发布`);
+      }
     }
     for (const n of data.notes) console.log(n);
     console.log(data.source);
@@ -2564,7 +2579,7 @@ function usage() {
       "  hifabu plan show / set / reset                              看、改、恢复默认的发布方案（哪种成片发到哪些平台）",
       "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（待确认，建议时间守平台规则）",
       "  hifabu machine [--group <组>]                               发布机：心跳、排着要发、正在发、等你确认",
-      "  hifabu egress [recheck | geodb | accept --yes | wait] [--group <组>]  发布机出口位置：看、再探测、重新下载位置库、继续用新位置、等我关掉代理",
+      "  hifabu egress [recheck | geodb | accept [--yes --code <确认码>] | wait] [--group <组>]  发布机网络位置：查看、重新检查、下载位置库、确认新位置",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
       ...["retry", "approve", "skip", "unskip", "drop", "restore", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),

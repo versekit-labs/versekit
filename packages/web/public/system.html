@@ -216,7 +216,7 @@
     cred: { key: "", secret: "", busy: false, note: "", bad: false, replacing: false, loading: false },
     checktime: null,      // { time, value, busy, note }：视频号每天检查登录的钟点
     cloud: null, cloudError: null, cloudAction: null, cloudNote: "", cloudRecent: null,
-    egress: null, ipStep: null, ipBusy: false, // 出口位置：/api/egress；ipStep = null | stay（继续用新位置，行内再确认）
+    egress: null, ipSteps: new Map(), ipBusy: false,
     plan: null, machine: null, update: null, relay: null, planEdit: null, planNote: "", planBusy: false, planRulesOpen: false, sectionErr: null,
     notesOpen: false, upd: null, updNote: "", updError: null, updBusy: false,
     checking: false, checkError: "", detailsOpen: false, receiving: false,
@@ -968,31 +968,20 @@
 
   // ── 网络位置：平台看到的你在哪（ACC-v3-egress-01/06）────────────────────────
   const egressPaused = () => ui.egress?.paused ?? [];
-  const pfLabel = (a) => labelOf(a.platform);
-  const placeOf = (side) => (side?.countryName || side?.country) ? `${side.countryName || side.country}${side.city ? " " + side.city : ""}` : "";
-
-  /** 位置变了：「是我换了网络，继续发」要再确认一次；「再查一次」同时记下等复查，回到原地自动恢复。 */
   function egressNotice() {
-    const paused = egressPaused();
-    if (!paused.length) return "";
-    const missing = paused.find((a) => a.locationUnknown);
-    const pairs = [...new Set(paused.map((a) => {
-      const last = placeOf(a.lastKnown);
-      const current = a.locationUnknown
-        ? `现在查不到${last ? `，上次测到 ${last}` : ""}`
-        : `现在在 ${placeOf(a.now)}`;
-      return `${current}，平时在 ${placeOf(a.baseline)}`;
-    }))];
-    const names = [...new Set(paused.map(pfLabel))].join("、");
-    const from = placeOf(paused[0].baseline), to = placeOf(paused[0].now);
-    const busy = ui.ipBusy ? " disabled" : "";
-    if (ui.ipStep === "stay" && !missing) {
-      return notice("wait", `<b>以后把${esc(to)}当作这 ${paused.length} 个账号平时的位置，并恢复发布。</b><p class="sub">如果${esc(machineName())}其实开着代理，平台会看到这些账号突然换了国家，有被处罚的风险。确定是你自己换了地方再点。</p>`,
-        B('data-ipx="back"', "取消", "link") + B('data-ipx="stay-ok"', "就用新位置，恢复发布", "btn", busy));
-    }
-    const waiting = paused.every((a) => a.waiting) ? `发布机 1 分钟内会自己再查一次，位置回到${esc(from)}就自动恢复。` : "多半是开了代理，关掉后点「再查一次」。";
-    return notice("wait", `<b>这台电脑的网络位置变了：${esc(pairs.join("；"))}</b><p class="sub">为了账号安全，${paused.length} 个账号（${esc(names)}）先暂停发布，已确认的不会丢。${missing ? esc(missing.note) : ""}${waiting}</p>`,
-      B('data-ipx="stay"', "是我换了网络，继续发", "btn", missing ? " disabled" : "") + B('data-ipx="recheck"', "再查一次", "btn pri", busy));
+    return (ui.egress?.notices ?? []).map((item) => {
+      const line = esc(item.line);
+      const confirming = item.confirmationCode && ui.ipSteps.get(item.line) === item.confirmationCode;
+      const button = (action, label, disabled = false, style = "btn") =>
+        B(`data-ipx="${action}" data-ip-line="${line}"`, label, style, ui.ipBusy || disabled ? " disabled" : "");
+      const places = item.accountPlaces.map((a) => `<p class="sub">${esc(labelOf(a.platform))} ${esc(a.handle)}平时在${esc(a.place)}</p>`).join("");
+      const words = `<b>${esc(item.title)}</b>${places}<p class="sub">${esc(item.detail)}</p>` +
+        (item.reason ? `<p class="sub">${esc(item.reason)}</p>` : "") +
+        (confirming ? `<p class="sub">${esc(item.consequence)}</p>` : "");
+      return notice("wait", words, confirming
+        ? button("back", "取消", false, "link") + button("stay-ok", "继续用新位置")
+        : button("stay", "是我换了地方", !item.confirmationCode));
+    }).join("");
   }
 
   /** 查城市用的数据从来没下载成功。 */
@@ -1017,41 +1006,57 @@
     if (!want && geoTimer) { clearInterval(geoTimer); geoTimer = null; }
   }
 
-  async function ipAction(x) {
+  async function ipAction(action, line) {
     if (ui.ipBusy) return;
-    if (x === "back") { ui.ipStep = null; return draw(); }
-    if (x === "stay") { ui.ipStep = "stay"; return draw(); }
-    ui.ipBusy = true; draw();
+    const item = ui.egress?.notices?.find((notice) => notice.line === line);
+    if (action === "back") { ui.ipSteps.delete(line); return draw(); }
+    if (action === "stay") {
+      if (item?.confirmationCode) ui.ipSteps.set(line, item.confirmationCode);
+      return draw();
+    }
+    const confirmationCode = ui.ipSteps.get(line);
+    if (action === "stay-ok" && (!confirmationCode || confirmationCode !== item?.confirmationCode)) return draw();
+    ui.ipBusy = true;
+    draw();
     try {
-      if (x === "stay-ok") {
-        await post("/api/egress/accept", { group: VK.current()?.id, confirm: true });
-        toast("好，以后把新位置当作平时的位置，已恢复发布");
-      } else if (x === "geodb") {
-        const r = await post("/api/egress/geodb", { group: VK.current()?.id });
-        toast(r.started ? "开始重新下载了" : "已经在下载了，不用重复点");
-      } else if (x === "recheck") {
-        const paused = egressPaused();
-        // 先记下「等复查」：这次没回到原地，发布机之后每分钟自己查，回去就恢复。
-        await post("/api/egress/wait", { group: VK.current()?.id });
-        const result = await post("/api/egress/recheck", { group: VK.current()?.id });
-        const affected = result.accounts.filter((a) => paused.some((p) => p.accountId === a.accountId));
-        const places = [...new Set(affected.map((a) => placeOf(a.baseline)).filter(Boolean))];
-        ui.egress = result;
-        ui.ipBusy = false;
-        ui.ipStep = null;
-        draw();
-        window.VKShell?.refreshHealth();
-        const missing = result.paused.find((a) => a.locationUnknown);
-        if (result.pausedCount) toast(missing?.note || "还没回到平时的位置，继续暂停");
-        else if (affected.some((a) => a.status === "unknown" && a.locationUnknown == null)) toast("没查到出口位置，发布不再因位置暂停");
-        else if (!places.length || affected.some((a) => a.status === "unknown")) toast("这次没查到出口位置");
-        else toast(`位置回到${places.join("、")}了，已恢复发布`);
-        return;
+      if (action === "stay-ok") {
+        ui.egress = await post("/api/egress/accept", { group: VK.current()?.id, confirm: true, line, confirmationCode });
+        toast("已把新位置设为平时的位置");
+      } else if (action === "geodb") {
+        const result = await post("/api/egress/geodb", { group: VK.current()?.id });
+        toast(result.started ? "开始重新下载了" : "已经在下载了，不用重复点");
       }
-      ui.ipStep = null;
-    } catch (err) { toast(`没成功：${err.message}`); }
-    ui.ipBusy = false;
-    await refresh();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      ui.ipSteps.delete(line);
+      ui.ipBusy = false;
+      draw();
+      await refresh();
+    }
+  }
+
+  function watchEgress() {
+    let revision;
+    let reading = false;
+    window.VKShell.subscribeStream?.(async ({ egressRevision }) => {
+      if (!egressRevision || egressRevision === revision || reading || ui.ipBusy) return;
+      const group = VK.current()?.id;
+      if (!group) return;
+      const previous = ui.egress;
+      reading = true;
+      try {
+        const data = await VK.request(`/api/egress?group=${encodeURIComponent(group)}`);
+        if (group !== VK.current()?.id || previous !== ui.egress || ui.ipBusy) return;
+        revision = egressRevision;
+        ui.egress = data;
+        if (JSON.stringify(previous?.notices) !== JSON.stringify(data.notices) || ui.tab === "devices") draw();
+      } catch {
+        // 下一帧重新读取位置。
+      } finally {
+        reading = false;
+      }
+    });
   }
 
   // ── 组件：只在缺了又用得上时提示，不列清单 ─────────────────────────────────
@@ -1239,11 +1244,11 @@
 
   /** 「这台发布机」分段计入页头的件数：不在线，加上每条等人处理的提示。 */
   const deviceTodo = () => (publisherOffline() ? 1 : 0) + (!updateBusy() && (updFailure() || updateAvailable(ui.update) || waitingForPublisherUpdate()) ? 1 : 0) +
-    (egressPaused().length ? 1 : 0) + (ui.egress?.geoDb && !ui.egress.geoDb.hasCity && ui.egress.geoDb.error ? 1 : 0) +
+    (ui.egress?.notices?.length ?? 0) + (ui.egress?.geoDb && !ui.egress.geoDb.hasCity && ui.egress.geoDb.error ? 1 : 0) +
     missingComponents().length + (receiveBroken() ? 1 : 0) + relayFailures().length + relayWaiting().length;
 
   function tabDevices() {
-    const notices = updateNotice() + egressNotice() + cityDataNotice() + componentNotices() + receiveNotice() + cloudNotice() + `${relayFailureRows()}${relayWaitingRows()}`;
+    const notices = egressNotice() + updateNotice() + cityDataNotice() + componentNotices() + receiveNotice() + cloudNotice() + `${relayFailureRows()}${relayWaitingRows()}`;
     return (notices ? `<div class="pub-notes">${notices}</div>` : "") +
       `<div class="panel pub">${machineRow()}${versionRow()}${autoRow()}${detailsBlock()}</div>`;
   }
@@ -2299,7 +2304,7 @@
         await refresh();
       } catch (err) { f.busy = false; f.note = err.message; draw(); }
     }
-    else if (d.ipx) await ipAction(d.ipx);
+    else if (d.ipx) await ipAction(d.ipx, d.ipLine);
     else if (d.fs) { e.stopPropagation?.(); await fsAction(d.fs); }
     else if ("relayask" in d) { ui.relayAsk = true; draw(); }
     else if ("relayno" in d) { ui.relayAsk = false; draw(); }
@@ -2368,6 +2373,7 @@
       if (ui.upd) watchUpdate();
       draw();
       checkStaleAccounts();
+      watchEgress();
       void cloudTick();
       const params = new URLSearchParams(location.search);
       const hash = location.hash.slice(1);
