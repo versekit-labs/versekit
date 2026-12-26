@@ -10,6 +10,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-plan-apply-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
+const { shownArgs } = await import("./approve-shown.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { publishInputFor } = await import("../src/publish-flow.mjs");
 const { COMMANDS, findCommand, parseArgs } = await import("../src/commands.mjs");
@@ -203,7 +204,7 @@ test("ACC-nolink-01：平台稿可读取、编辑并确认带链接的文案", (
   const { title, body, tags, blockers } = read();
   assert.deepEqual({ title, body, tags }, copy);
   assert.deepEqual(blockers, []);
-  assert.equal(h["publish.approve"]({ publishId }).approved[0].state, "queued");
+  assert.equal(h["publish.approve"](shownArgs({ publishId })).approved[0].state, "queued");
 });
 
 test("ACC-confirm-fb-01：没有适配器、平台发不了这种成片、账号排满仍不生成，并给出原因", () => {

@@ -26,7 +26,7 @@ function setup() {
   const accountId = store.addAccount({ platform: "bilibili", handle: `@b${k}`, groupId }).id;
   const mk = (title, cutTitle, at) => {
     const w = store.createWork({ title, assetPath: "/tmp/a.mp4" });
-    const p = store.createPublish({ workId: w.id, accountId, scheduledAt: at });
+    const p = store.createPublish({ timeSource: "user", workId: w.id, accountId, scheduledAt: at });
     return { w, id: p.id };
   };
   return { accountId, mk, groupId };

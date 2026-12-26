@@ -13,6 +13,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-confirm-blockers-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
+const { shownArgs } = await import("./approve-shown.mjs");
 const cards = await import("../src/cards.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
@@ -72,7 +73,8 @@ test("ACC-partial-01 视频号预检失败写在行上，三条里确认两条�
   const daemon = await startDaemon({ handlers, port: 0, runQueue: false, offline: true });
   try {
     const vk = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
-    const { stdout } = await promisify(execFile)(process.execPath, [vk, "publish", "approve", "--cut", f.cutId, "--human"]);
+    const shown = shownArgs({ cutId: f.cutId, blocked: new Set([bad]) });
+    const { stdout } = await promisify(execFile)(process.execPath, [vk, "publish", "approve", "--cut", f.cutId, "--at", String(shown.at), "--seen", shown.seen.join(","), "--human"]);
     assert.match(stdout, /已确认 2 条；视频号：短标题.*没带上/);
     assert.doesNotMatch(stdout, /这次没有确认任何一条/);
   } finally {
@@ -87,7 +89,7 @@ test("ACC-partial-01 视频号预检失败写在行上，三条里确认两条�
   assert.deepEqual(cut().publishes.find((p) => p.id === bad).blockers.map((b) => b.field), ["body"]);
   handlers["publish.edit"]({ publishId: bad, body: "短正文" });
   assert.deepEqual(cut().publishes.find((p) => p.id === bad).blockers, []);
-  assert.equal(handlers["publish.approve"]({ publishId: bad }).approved[0].state, "queued");
+  assert.equal(handlers["publish.approve"](shownArgs({ publishId: bad })).approved[0].state, "queued");
 });
 
 test("ACC-relogin-01 按成片确认：过期的和正常的一起排队，被封禁的照旧留在待确认", () => {
@@ -138,10 +140,10 @@ test("ACC-relogin-01 HTTP：从未登录的账号可以单条确认，封禁的 
     assert.equal(one.body.error.platform, "bilibili");
     assert.equal(one.body.error.nextStep, "换号或申诉解封");
     assert.ok(one.body.error.blockers.length);
-    const loggedOut = await post("/api/publishes/approve", { publishId: f.pub.xiaohongshu });
+    const loggedOut = await post("/api/publishes/approve", shownArgs({ publishId: f.pub.xiaohongshu }));
     assert.equal(loggedOut.status, 200);
     assert.equal(loggedOut.body.approved[0].waitingForLogin, true);
-    const cut = await post("/api/publishes/approve", { cutId: f.cutId });
+    const cut = await post("/api/publishes/approve", shownArgs({ cutId: f.cutId }));
     assert.equal(cut.status, 200);
     assert.equal(cut.body.blocked[0].platform, "bilibili");
     assert.equal(stateOf(f.pub.bilibili), "pending_confirm");
@@ -155,7 +157,7 @@ test("ACC-relogin-01 飞书卡片：过期账号算进可确认条数，回执�
   expire(f.acc.bilibili);
   db().prepare("DELETE FROM command_audit").run();
   const rows = ["bilibili", "tiktok"].map((p) => ({ publishId: f.pub[p], platform: p, title: "标题", body: "", tags: [], at: Date.now() + 36e5, blockers: store.publishBlockers([f.pub[p]])[f.pub[p]] }));
-  const card = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows });
+  const card = cards.buildConfirmCard({ cut: { id: f.cutId, title: "长片" }, index: 1, total: 1, workTitle: "作品", rows, ...store.confirmChoice({ cutId: f.cutId }) });
   const t = JSON.stringify(card);
   assert.match(t, /确认后，等你重新登录B站后发。回到发布机那台电脑上，在 Hifabu 的「系统」页重新登录B站。/);
   assert.match(t, /这支有 2 条可以确认/);
@@ -215,6 +217,6 @@ test("ACC-confirm-fb-02/06 blockers 只出现在待确认的稿上；全部处�
   assert.deepEqual(view(f).publishes.find((p) => p.platform === "tiktok").blockers.map((b) => b.code), ["account_expired"]);
   assert.deepEqual(view(f).publishes.find((p) => p.platform === "bilibili").blockers, []);
   store.setAccountState(f.acc.tiktok, "ok");
-  h["publish.approve"]({ cutId: f.cutId });
+  h["publish.approve"](shownArgs({ cutId: f.cutId }));
   assert.ok(view(f).publishes.every((p) => p.blockers.length === 0));
 });

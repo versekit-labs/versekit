@@ -11,6 +11,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-cut-edit-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
+const { shownArgs } = await import("./approve-shown.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { updateConfig } = await import("../src/config.mjs");
 const { COMMANDS, findCommand, parseArgs } = await import("../src/commands.mjs");
@@ -152,7 +153,7 @@ test("ACC-v3-edit-02/08：通用文案超过跟通用平台的限制拒绝、不
 
 test("ACC-v3-edit-06：已确认、还没发的（按时间发的）也能改，保存后仍已确认、仍按原来的时间发；发出去的和正在发的不能改", () => {
   const f = fixture();
-  h["publish.approve"]({ publishId: f.pub.bilibili });
+  h["publish.approve"](shownArgs({ publishId: f.pub.bilibili }));
   const before = store.getPublish(f.pub.bilibili);
   assert.equal(before.state, "queued");
   const runBefore = core.open().prepare("SELECT run_after FROM run WHERE target_id = ?").get(f.pub.bilibili);
@@ -181,7 +182,7 @@ test("ACC-v3-edit-06：已确认、还没发的（按时间发的）也能改，
 test("ACC-nolink-01：排队时能保存带链接的通用和专属文案，已冻结的发布快照照旧", () => {
   const f = fixture();
   const publishId = f.pub.bilibili;
-  const approved = h["publish.approve"]({ publishId }).approved[0];
+  const approved = h["publish.approve"](shownArgs({ publishId })).approved[0];
   const { rev, id: cutId } = f.cut();
   const link = "https://ec.europa.eu/example";
   h["cut.edit"]({ cutId, rev, generic: { body: link } });
@@ -218,7 +219,7 @@ test("ACC-edit-15：已退回的旧稿读取和单条编辑都用当前文案", 
 test("ACC-flowfix-02：已确认的时间改动写进队列，仍然无需确认", () => {
   const f = fixture();
   const publishId = f.pub.bilibili;
-  h["publish.approve"]({ publishId });
+  h["publish.approve"](shownArgs({ publishId }));
   const before = store.getPublish(publishId);
   const at = before.scheduled_at + HOUR;
   const moved = h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [publishId]: { at } } });
@@ -277,6 +278,7 @@ test("ACC-v3-time-02：只改文案的保存不提交时间——建议时间已
 test("ACC-v3-time-03：过期的建议时间读出来时顺延并带原定时间；确认不会因为时间过期而失败", () => {
   const f = fixture();
   const original = Date.now() - 3 * HOUR;
+  core.open().prepare("UPDATE publish SET time_source = 'user' WHERE work_id = ?").run(store.getPublish(f.pub.bilibili).work_id);
   core.open().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(original, f.pub.bilibili);
   const shown = f.cut().publishes.find((p) => p.platform === "bilibili");
   assert.equal(shown.shifted, true);
@@ -300,7 +302,7 @@ test("ACC-v3-time-03：顺延守平台规则（最小间隔）", () => {
   const taken = Date.now() + 60e3;
   // 同账号另一条已占着「一分钟后」，顺延不能落在它的最小间隔内。
   const other = store.createWork({ title: `占位 ${seq}`, assetPath: "/tmp/x.mp4" });
-  store.createPublish({ workId: other.id, accountId: f.bili.id, scheduledAt: taken });
+  store.createPublish({ timeSource: "user", workId: other.id, accountId: f.bili.id, scheduledAt: taken });
   core.open().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(Date.now() - HOUR, f.pub.bilibili);
   const shown = f.cut().publishes.find((p) => p.platform === "bilibili");
   assert.ok(Math.abs(shown.scheduledAt - taken) >= 10 * 60e3, `顺延后的时间离已排的至少 10 分钟：${shown.scheduledAt - taken}`);
@@ -327,7 +329,7 @@ test("ACC-v3-time-04：预约的时间选到过去或碰到平台规则，说原
 
   // 碰到最小间隔：和 B站这条（at）隔 1 分钟再放一条。
   const other = store.createWork({ title: `间隔 ${seq}`, assetPath: "/tmp/y.mp4" });
-  const o = store.createPublish({ workId: other.id, accountId: f.bili.id, scheduledAt: at + 3 * HOUR });
+  const o = store.createPublish({ timeSource: "user", workId: other.id, accountId: f.bili.id, scheduledAt: at + 3 * HOUR });
   const gap = (() => {
     try {
       h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.bilibili]: { at: at + 3 * HOUR + 60e3 } } });
@@ -352,7 +354,7 @@ test("ACC-v3-time-09：现在发照样过每日上限；小红书当天已发 1 
     const f = fixture();
     // 小红书这个号今天已经发了 1 条。
     const earlier = store.createWork({ title: `已发 ${seq}`, assetPath: "/tmp/z.mp4" });
-    const done = store.createPublish({ workId: earlier.id, accountId: f.red.id });
+    const done = store.createPublish({ timeSource: "user", workId: earlier.id, accountId: f.red.id });
     core.open().prepare("UPDATE publish SET state = 'published', published_at = ? WHERE id = ?").run(publishedAt, done.id);
 
     // 逐条现在发：抛出带原因的错误，状态不变。
@@ -385,7 +387,7 @@ test("ACC-v3-time-09 / ACC-relogin-01：整批现在发仍检查时段，登录�
   try {
     const f = fixture();
     const earlier = store.createWork({ title: `B站已发 ${seq}`, assetPath: "/tmp/w.mp4" });
-    const done = store.createPublish({ workId: earlier.id, accountId: f.bili.id });
+    const done = store.createPublish({ timeSource: "user", workId: earlier.id, accountId: f.bili.id });
     core.open().prepare("UPDATE publish SET state = 'published', published_at = ? WHERE id = ?").run(publishedAt, done.id);
     const r = h["publish.approve"]({ cutId: f.cut().id, when: "now" });
     assert.deepEqual(r.approved.map((a) => a.platform), ["xiaohongshu"]);

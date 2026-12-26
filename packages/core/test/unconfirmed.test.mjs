@@ -31,7 +31,7 @@ function fixture({ platform = "xiaohongshu", verify, preflight, offline = false 
   const accountId = addAccount({ groupId, platform, handle: `test${sequence}` }).id;
   const title = `测试作品 ${sequence}`;
   const work = createWork({ title, assetPath });
-  const publishId = createPublish({ workId: work.id, accountId, scheduledAt: Date.now() + 3600e3 }).id;
+  const publishId = createPublish({ timeSource: "user", workId: work.id, accountId, scheduledAt: Date.now() + 3600e3 }).id;
   const calls = { verify: [], publish: [] };
   const url = `https://example.test/work/${publishId}`;
   const adapter = validateAdapter({

@@ -195,8 +195,10 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   const inkOn = (src) => [...src.matchAll(/class="btn pri[^"]*"[^>]*>([^<]*)/g)].map((m) => m[1]);
   assert.deepEqual(inkOn(today), [], "今天页自己不画墨色按钮");
   assert.deepEqual(inkOn(work), [], "作品详情页自己不画墨色按钮");
-  // 面板有两个状态、各一个墨色：看的时候是「现在发这 N 条」，改内容的时候是「保存改动」（两者不同屏出现）
-  assert.equal(inkOn(panel).length, 2, "成片面板每个状态只有一个墨色");
+  // 面板有两个状态、各一个墨色：看的时候是「现在发这 N 条」，改内容的时候是「保存改动」（两者不同屏出现）。
+  // 第三个是选时间小窗自己的确认键（日历和确认共用，ACC-user-time-02）。
+  assert.equal(inkOn(panel).filter((t) => t !== "${save}").length, 2, "成片面板每个状态只有一个墨色");
+  assert.equal(inkOn(panel).length, 3);
   assert.ok(inkOn(panel).some((t) => /nowText|^现在发/.test(t)));
   assert.doesNotMatch(panel, /预约发<\/button>|data-ed="mode"/, "底栏不再有预约发 | 现在发开关（ACC-confirm-fb-07）");
   assert.match(panel, /按时间发<\/button>/);
@@ -213,7 +215,7 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   assert.match(system, /B\(`data-login="\$\{esc\(a\.id\)\}"`, label, "btn pri"/, "ACC-layout-07：要重新登录的主按钮用墨色");
   assert.doesNotMatch(system, /data-retry=/, "平台稿重试在今天和作品详情");
   // 已发布的行，时间列是发布时间；竖版成片视频框 360px
-  assert.match(panel, /isPub && p\.publishedAt != null \? p\.publishedAt : p\.scheduledAt/);
+  assert.match(panel, /isPub && p\.publishedAt != null \? p\.publishedAt : planAt\(p\)/);
   assert.match(panel, /videoHeight > v\.videoWidth/);
   assert.match(css, /\.cp\.vert video[^{]*\{[^}]*height:360px/);
   // 侧栏（ACC-layout-09）：不跨平台相加限额、正常不标状态、三种情况可点直达系统页；摘要不折行

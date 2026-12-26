@@ -885,13 +885,15 @@ export const COMMANDS = [
   // 与 publish.confirm（notify 模式下确认已在 App 里发完）是两回事，与 approval.*（失败后的签名审批链接）也是两回事。
   {
     name: "publish.approve",
-    summary: "确认发布：给成片就确认这支的待确认平台稿（TikTok 官方接口需单独确认），给平台稿就只确认这一条。按建议时间发，when=now 则现在发，受平台规则和账号状态限制",
+    summary: "确认发布：给成片就确认这支的待确认平台稿（TikTok 官方接口需单独确认），给平台稿就只确认这一条。按时间发时，还没人定过时间的稿要带上看过的时间 at 和核对标记 seen 才确认；when=now 则现在发，受平台规则和账号状态限制",
     remote: true,
-    args: { cutId: "string?", publishId: "string?", when: "string?" },
-    idempotent: (a) => `approve:${a.cutId ?? a.publishId}:${a.when ?? "scheduled"}`,
+    // seen：读数里每条稿的核对标记，可以只给它、跨同一作品的几支成片一起确认。at 是毫秒，time 是发布机钟面（网页用，要带 timeZone）。
+    args: { cutId: "string?", publishId: "string?", when: "string?", at: "number?", time: "string?", timeZone: "string?", seen: "string[]?" },
+    // 换了时间或看的是新的一版，就是新的一次确认。
+    idempotent: (a) => [`approve:${a.cutId ?? a.publishId ?? ""}:${a.when ?? "scheduled"}`, a.at ?? a.time, a.seen?.join(",")].filter((x) => x != null).join(":"),
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/approve" },
-    cli: { usage: "hifabu publish approve --cut <cutId> | --publish <publishId> [--now]" },
+    cli: { usage: "hifabu publish approve --cut <cutId> | --publish <publishId> [--now] [--at <时间> --seen <核对标记>]" },
     card: { label: "按时间发", style: "primary", confirm: false },
     audit: "always",
   },
