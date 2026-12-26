@@ -1330,6 +1330,28 @@ test("平台已轮换、本机没保存就中断：auto 停止自动续期；leg
   assert.equal(uses(record.refresh_token), 2);
 });
 
+test("legacy 唯一一次恢复遇到 429 或应用凭证错误，换线路和进程也不再发请求", async (t) => {
+  const [a, b] = await routes(t);
+  for (const [status, error, code] of [[429, "rate_limit_exceeded", "quota"], [401, "invalid_client", "platform_reject"]]) {
+    const { ref, record } = expiring();
+    await interrupted(t, ref, a, "after");
+    assert.notEqual(mock.state.refreshToken, record.refresh_token);
+    assert.equal(uses(record.refresh_token), 1);
+
+    b.reply = [status, { error }];
+    b.seen.length = 0;
+    const recovery = await refresher(t, ref, b).done;
+    const next = await refresher(t, ref, a).done;
+    assert.deepEqual({
+      recoveryCode: recovery.code,
+      recoveryRequests: b.seen.filter((body) => new URLSearchParams(body).get("refresh_token") === record.refresh_token).length,
+      extraRequests: uses(record.refresh_token) - 1,
+    }, { recoveryCode: code, recoveryRequests: 1, extraRequests: 0 }, error);
+    assert.match(next.message, /结果不明.*重新连接/);
+    assert.deepEqual(readRecord(ref), record);
+  }
+});
+
 test("平台还没收到请求就中断：legacy 恢复一次成功并保存新令牌；auto 分不清，要求重新授权", async (t) => {
   const [a, b] = await routes(t);
   const { ref, record } = expiring();

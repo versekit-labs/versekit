@@ -220,7 +220,11 @@ async function accessToken(credentialRef, { now, signal, mode = "legacy", lockTi
     try {
       token = await callToken(
         { client_key: clientKey, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: latest.refresh_token },
-        { signal },
+        {
+          signal,
+          // 退避只在收到 429 后触发。恢复只允许发一次，到这里就返回限流。
+          sleep: prior ? () => { throw new AdapterError("quota", "TikTok 续期恢复请求被限流（429）"); } : undefined,
+        },
       );
     } catch (err) {
       if (err.tokenInvalid) {
@@ -229,11 +233,8 @@ async function accessToken(credentialRef, { now, signal, mode = "legacy", lockTi
           throw relogin("续期失败：" + err.message);
         });
       }
-      // 令牌肯定没用掉时撤回本次记录；其余（超时、断线、5xx）保留为结果不明。
-      if (tokenUnused(err)) {
-        if (prior) await writeRefreshState(file, prior);
-        else clearRefreshState(file);
-      }
+      // 首次续期确认未消费令牌时可以清理记录。恢复已占用唯一一次机会，保留计数。
+      if (!prior && tokenUnused(err)) clearRefreshState(file);
       throw err;
     }
     return settle(async () => {
