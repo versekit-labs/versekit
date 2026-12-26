@@ -1089,7 +1089,7 @@
   // ── 接收成片 ───────────────────────────────────────────────────────────────
   const directTransferOnly = (cloud = ui.cloud) => Boolean(cloud?.loggedIn && cloud.relayEnabled === false);
   const relayFailures = () => directTransferOnly() ? [] : ui.relay?.failures ?? [];
-  const relayWaiting = () => directTransferOnly() ? [] : ui.relay?.waiting ?? [];
+  const relayWaiting = () => (ui.relay?.waiting ?? []).filter((row) => !directTransferOnly() || row.route === "direct");
   const waitingForPublisherUpdate = () => directTransferOnly() ? 0 : ui.relay?.waitingForPublisherUpdateCount ?? 0;
   const receiveBroken = () => Boolean(!directTransferOnly() && ((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error")));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
@@ -1107,7 +1107,8 @@
       }[errorCode];
       const disabled = ui.receiving ? " disabled" : "";
       const actions = B(`data-relayfix="${esc(id)}"`, fix, "btn pri", disabled)
-        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled);
+        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled)
+        + B(`data-relaydismiss="${esc(id)}"`, "不收了", "btn", disabled);
       return notice("wait", `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b><p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
     }).join("");
   }
@@ -2046,6 +2047,24 @@
     }
   }
 
+  async function dismissReceiving(id) {
+    if (ui.receiving || !relayWaiting().some((row) => row.id === id)) return;
+    if (!window.confirm("这台发布机不再收这一期，制作机会看到没收下。")) return;
+    ui.receiving = true;
+    draw();
+    try {
+      await post(`/api/relay/deliveries/${encodeURIComponent(id)}/dismiss`, {});
+      if (ui.relay) ui.relay.waiting = ui.relay.waiting?.filter((row) => row.id !== id);
+      window.VKShell?.refreshHealth();
+      toast("这台发布机不再收这一期。");
+    } catch (err) {
+      toast(`没能取消接收：${err.message}`);
+    } finally {
+      ui.receiving = false;
+      draw();
+    }
+  }
+
   // ── 事件 ────────────────────────────────────────────────────────────────
   document.addEventListener("click", (e) => {
     let redraw = false;
@@ -2103,7 +2122,7 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
-  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
+  const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-relaydismiss],[data-component-reload]," +
     "[data-sample-capture],[data-sample-send],[data-sample-delete]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
@@ -2125,6 +2144,7 @@
     else if ("receive" in d) await receiveNow();
     else if (d.relayfix) await fixReceiving(d.relayfix);
     else if (d.relayretry) await retryReceiving(d.relayretry);
+    else if (d.relaydismiss) await dismissReceiving(d.relaydismiss);
     else if ("componentReload" in d) {
       clearTimeout(componentRetryTimer);
       componentRetryTimer = null;
