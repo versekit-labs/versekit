@@ -1,6 +1,8 @@
 // The runner loop is the part that can silently lose work, so the tests here are about failure:
 // a crashed process, a handler that throws, one account that must not run two jobs at once.
+import { execFile } from "node:child_process";
 import { test, before, beforeEach } from "node:test";
+import { promisify } from "node:util";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -296,6 +298,21 @@ function queuedPublish(accountId = "a1") {
   const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: accountId });
   return { id, runId };
 }
+
+test("ACC-intl-submit-01 两个进程共用 SQLite，每条海外路径都只能有一个提交者", async () => {
+  const run = promisify(execFile);
+  const flow = new URL("../src/publish-flow.mjs", import.meta.url).href;
+  const child = `
+    import { publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from ${JSON.stringify(flow)};
+    for (const platform of INTERNATIONAL_SUBMISSION_PLATFORMS) {
+      if (publishSubmissionLedger(platform).reserve("cross-process")) console.log(platform);
+    }
+  `;
+  const results = await Promise.all([1, 2].map(() =>
+    run(process.execPath, ["--input-type=module", "--eval", child])));
+  const submissions = results.flatMap(({ stdout }) => stdout.trim().split(/\s+/).filter(Boolean)).sort();
+  assert.deepEqual(submissions, [...INTERNATIONAL_SUBMISSION_PLATFORMS].sort());
+});
 
 test("ACC-intl-submit-08 启动筛查原子化，首次升级、重复启动及旧版重领分别处理", async () => {
   const old = queuedPublish();

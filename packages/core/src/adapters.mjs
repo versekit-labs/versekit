@@ -406,10 +406,12 @@ export function buildHandlers(adapters, {
       const stillCurrent = () => !tracked || !run.id || Boolean(open().prepare(
         "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=?",
       ).get(run.id, run.attempts ?? 0));
-      const recovered = await recoverRecordedPublish(row, stillCurrent);
-      if (recovered) return recovered;
       const recorded = recordedPublishError(adapter, publishId);
       if (recorded) {
+        if (adapter.adapter.recoverSubmission) {
+          const recovered = await recoverRecordedPublish(row, stillCurrent);
+          if (recovered) return recovered;
+        }
         applyPublishError(publishId, recorded);
         return { state: getPublishRow(publishId)?.state, error: recorded.code };
       }
