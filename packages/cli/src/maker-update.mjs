@@ -220,7 +220,8 @@ export function createPluginUpdate({ dataDir, offline, acquireLock, saveJson, lo
 
   function offer() {
     try {
-      if (readOptional(askedPath) !== undefined) return;
+      // A concurrent request may have claimed the file and still be writing it.
+      if (readOptional(askedPath, lstatSync)) return;
       const snapshot = writableSnapshot();
       if (!snapshot) return;
       mkdirSync(directory, { recursive: true, mode: 0o700 });

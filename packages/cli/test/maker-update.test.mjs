@@ -80,6 +80,13 @@ test("ACC-plugin-update-01/02: shared offer, explicit enable, declined consent a
   }
 });
 
+test("ACC-plugin-update-01: a concurrent offer owns the marker before its write completes", (t) => {
+  const { plugin, history } = fixture(t);
+  mkdirSync(history, { recursive: true });
+  writeFileSync(join(history, "auto-update-asked.json"), "");
+  assert.equal(plugin().offer(), undefined);
+});
+
 test("ACC-plugin-update-02: user and concurrent edits win over a pending offer", async (t) => {
   for (const change of ["source", "autoUpdate", "other setting"]) {
     await t.test(change, (t) => {
