@@ -662,6 +662,115 @@ test("ACC-plugin-update-04: the packaged command updates through a trusted loopb
     "plugin marketplace list --json", "plugin update hifabu@hifabu", "plugin list --json"]);
 });
 
+test("ACC-plugin-update-01/03: Claude Code asks for Bash permission and reports an actual denial", {
+  skip: !realClaude && "requires a real Claude CLI", timeout: 60_000,
+}, async (t) => {
+  const { listen, spawn, temp } = offlineCase(t);
+  const model = await scriptedModel({ listen });
+  const denial = "Claude Code 拒绝了修改设置的命令，Hifabu 插件的自动更新设置未更改。";
+  const prompt = "请查询最近的 Hifabu 投递。";
+  for (const decision of ["decline", "deny Bash", "allow Bash"]) {
+    await t.test(decision, async (t) => {
+      const home = temp();
+      const cwd = join(home, "project");
+      const hostConfig = join(home, "claude-host");
+      const makerConfig = join(home, "claude-maker");
+      mkdirSync(cwd);
+      mkdirSync(makerConfig);
+      const settingsPath = join(makerConfig, "settings.json");
+      const settings = { extraKnownMarketplaces: {
+        hifabu: { source: { source: "url", url: "https://hifabu.com/plugin/marketplace.json" } },
+      }, model: "sonnet" };
+      writeFileSync(settingsPath, pretty(settings));
+      const transport = await localFixture(home, { listen });
+      transport.response = ({ pathname }) => {
+        if (pathname === "/marketplace.json") return { status: 200, body: { name: "hifabu", plugins: [{ name: "hifabu", version }] } };
+      };
+      // Claude itself uses a separate configuration with nonessential network
+      // disabled. The real maker uses the official setting in a temp directory,
+      // alongside the loopback-only marketplace fixture.
+      const env = isolatedClaudeEnv({ PATH: [dirname(realClaude), dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
+        SHELL: "/bin/bash", TMPDIR: home }, home, hostConfig, model.origin);
+      const prefix = [`CLAUDE_CONFIG_DIR=${quote(makerConfig)}`, "DISABLE_AUTOUPDATER=0",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0",
+        `HIFABU_PLUGIN_MARKETPLACE_URL=${quote(transport.origin + "/marketplace.json")}`,
+        quote(maker), "--data", quote(transport.dataDir), "--json"].join(" ");
+      const run = (args) => tool("Bash", { command: prefix + " " + args });
+      const list = run("delivery list");
+      const readSetup = read(join(plugin, refs, "setup.md"));
+      const marker = join(transport.dataDir, "plugin-updates", "auto-update-asked.json");
+      const history = (input) => JSON.stringify(input.messages);
+      let enable;
+      let prompts = 0;
+      const invite = (input) => {
+        const { fingerprint } = JSON.parse(readFileSync(marker, "utf8"));
+        assert.match(fingerprint, /^[a-f0-9]{64}$/);
+        assert.ok(history(input).includes(fingerprint), "the command returned the offer");
+        assert.ok(history(input).includes(denial), "Claude read the shared update instructions");
+        assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+        enable = run("_plugin-update enable " + fingerprint);
+        return "没有投递。要打开 Hifabu 插件的自动更新吗？这是持续授权，可以在 /plugin 里关闭。";
+      };
+      const steps = [skill, list, readSetup, invite];
+      if (decision === "decline") steps.push("好的，保留当前设置。");
+      else steps.push(() => enable, (input) => {
+        if (decision === "deny Bash") {
+          assert.ok(history(input).includes("离线评测拒绝此 Bash 操作"), "the denial reached Claude as a tool result");
+          assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+          return denial;
+        }
+        assert.ok(history(input).includes("已打开 Hifabu 插件自动更新设置"));
+        return "已打开 Hifabu 插件自动更新设置。可以在 /plugin 里关闭。";
+      });
+      const converse = async (steps, reply) => {
+        assert.equal(model.steps.length, 0);
+        model.steps.push(...steps);
+        try {
+          return await claudeConversation({ cwd, env, start: spawn, prompt,
+            args: ["--plugin-dir", plugin, "--tools", "Skill,Read,Bash", "--allowedTools", "Skill", "--max-turns", "16"],
+            permission: ({ tool_name, input }) => {
+              if (tool_name === "Bash") {
+                if (input.command === enable?.input.command) {
+                  prompts++;
+                  assert.notEqual(decision, "decline");
+                  assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+                  if (decision === "deny Bash") return { behavior: "deny", message: "离线评测拒绝此 Bash 操作" };
+                } else assert.equal(input.command, list.input.command);
+              } else {
+                assert.equal(tool_name, "Read");
+                assert.equal(input.file_path, readSetup.input.file_path);
+              }
+              return { behavior: "allow", updatedInput: input };
+            },
+            answer: (_result, turns) => turns.length === 1 ? reply : null,
+          });
+        } finally {
+          if (model.failure) throw model.failure;
+          assert.equal(model.steps.length, 0);
+        }
+      };
+      const trace = await converse(steps, decision === "decline" ? "不用打开。" : "同意打开自动更新。");
+      assert.equal(prompts, decision === "decline" ? 0 : 1);
+      assert.equal(trace.prompts.filter(({ input }) => input.command === enable.input.command).length, prompts);
+      if (decision === "allow Bash") {
+        assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+          ...settings, extraKnownMarketplaces: { hifabu: { ...settings.extraKnownMarketplaces.hifabu, autoUpdate: true } },
+        });
+      } else {
+        assert.equal(readFileSync(settingsPath, "utf8"), pretty(settings));
+        assert.doesNotMatch(trace.turns.at(-1), /已打开/);
+        if (decision === "deny Bash") assert.equal(trace.turns.at(-1), denial);
+      }
+      const repeat = await converse([skill, list, (input) => {
+        assert.doesNotMatch(history(input), /"fingerprint"|持续授权/);
+        return "没有投递。";
+      }]);
+      assert.deepEqual(repeat.turns, ["没有投递。"]);
+      t.diagnostic(`Bash permission prompts=${prompts}, update outcome=${decision}, later offer=absent`);
+    });
+  }
+});
+
 test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery and logout on loopback", {
   skip: !realClaude && "requires a real Claude CLI and its POSIX hook runtime", timeout: 120_000,
 }, async (t) => {

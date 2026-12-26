@@ -45,8 +45,8 @@ function fixture(t, settings = makeSettings()) {
   return { config, settingsPath, history, known, env, plugin, logs, root, system };
 }
 
-test("ACC-plugin-update-01/02: shared offer, explicit enable, denial and later opt-out", async (t) => {
-  for (const decision of ["accept", "decline", "permission denied"]) {
+test("ACC-plugin-update-01/02: shared offer, explicit enable, declined consent and later opt-out", async (t) => {
+  for (const decision of ["accept", "decline"]) {
     await t.test(decision, (t) => {
       const { plugin, settingsPath, history, known } = fixture(t);
       const raw = readFileSync(settingsPath, "utf8");

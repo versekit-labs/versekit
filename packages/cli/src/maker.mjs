@@ -426,7 +426,7 @@ function makerOwnsDelivery(row, cfg) {
   return sameSource && row.connectionKey === relayConnectionKey(cfg);
 }
 
-function makerDirectDelivery({ inbox, state, offline }) {
+function makerDirectDelivery({ inbox, state, offline, onDeliveryRead }) {
   const relayAvailable = (cfg) => deliveryRouteAvailable(cfg, offline);
   let usingRelay = false;
   let submissionConnection;
@@ -452,16 +452,22 @@ function makerDirectDelivery({ inbox, state, offline }) {
   const queryPublisher = async (cfg, deviceId, query) => {
     const selected = await inbox.select(cfg, { deviceId });
     if (!selected.route) return null;
+    const read = async (connection) => {
+      const result = await query(connection);
+      if (result) onDeliveryRead();
+      return result;
+    };
     try {
-      return await query(selected.route.connection);
+      return await read(selected.route.connection);
     } catch (err) {
       if (err.status !== 401) return null;
       const again = await inbox.select(cfg, { deviceId, refresh: !selected.refreshed && err.data?.error !== "clock_skew" });
-      return again.route ? query(again.route.connection).catch(() => null) : null;
+      return again.route ? read(again.route.connection).catch(() => null) : null;
     }
   };
   return {
     relayAvailable,
+    hasSubmissionRoute: () => Boolean(submissionConnection || usingRelay),
     owns: makerOwnsDelivery,
     async choose(cfg, group) {
       const { route, name: publisherName, hasPublisherDirectory, directSnapshot } = await inbox.select(cfg, { group });
@@ -1060,7 +1066,9 @@ async function main() {
   });
   const state = fileUploadState(join(dataDir, "queue"));
   const uploadQueue = makerUploadQueue(state, lockPath);
-  const directDelivery = makerDirectDelivery({ inbox, state, offline });
+  let networkDeliveryRead = false;
+  const onDeliveryRead = () => { networkDeliveryRead = true; };
+  const directDelivery = makerDirectDelivery({ inbox, state, offline, onDeliveryRead });
   async function kickUploader({ registered = false } = {}) {
     if (!registered && !state.jobs().some((row) => !row.hold)) return;
     try {
@@ -1173,6 +1181,7 @@ async function main() {
         ...createDeliveryHandlers({
           makerConnection, state, uploadQueue, directDelivery, copyAdvisories: copyLinkAdvisories,
           defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
+          ...(!offline && { onRelayDeliveryRead: onDeliveryRead }),
         }),
         scan: scanProject,
         async "group.list"() {
@@ -1231,9 +1240,9 @@ async function main() {
       }
       if (command.name === "work.push" && !data.dryRun) data = await finishQueuedPush(data);
       if (["cloud.login", "delivery.retarget"].includes(command.name)) await kickUploader();
-      const delivery = ["work.push", "delivery.list", "delivery.show"].includes(command.name) &&
+      const deliverySubmitted = command.name === "work.push" && directDelivery.hasSubmissionRoute() &&
         !data.dryRun && !data.offline && !data.warning && !["queued", "failed", "uploading"].includes(data.state);
-      const businessSucceeded = delivery || feedbackNetwork || (stats && data.source === "service");
+      const businessSucceeded = networkDeliveryRead || deliverySubmitted || feedbackNetwork || (stats && data.source === "service");
       const statusChecked = command.name === "cloud.status" && data.loggedIn && data.reachable !== false;
       const plugin = !offline && (businessSucceeded || statusChecked) ? await loadUpdate().catch(() => undefined) : undefined;
       const autoUpdate = businessSucceeded ? plugin?.offer() : undefined;
