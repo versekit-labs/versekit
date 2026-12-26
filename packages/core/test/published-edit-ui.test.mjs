@@ -40,14 +40,15 @@ async function openPage(page, routes) {
   return { main, click, requests, clipboard, toasts };
 }
 
-test("ACC-edit-08 今天显示已发稿的待改动作，确认与放弃后按服务端刷新", async () => {
+test("ACC-edit-08 / ACC-edit-base-03 今天对比已发和交片文案，处理动作带卡片版本", async () => {
   const row = (publishId, fields) => ({
     publishId, workId: "w1", cutId: "c1", workTitle: "线下测试作品", cutTitle: "横屏", platform: "xiaohongshu",
     accountName: "@test", state: "published", ...fields,
   });
-  const action = (label, command, publishId) => ({ label, command: `publish.${command}`, args: { publishId } });
+  const action = (label, command, publishId) => ({ label, command: `publish.${command}`, args: { publishId, deliveryId: "d1" } });
   const pending = (publishId) => row(publishId, {
-    pendingEdit: { body: "新正文" },
+    pendingEdit: { body: "新正文", deliveryId: "d1" },
+    publishedEditBefore: { body: "旧正文" },
     error: { code: "published_copy_changed", message: "已发出的和最新文案不一样，请在小红书里编辑。" },
     actions: [
       { label: "打开这条", url: platformUrl },
@@ -71,23 +72,26 @@ test("ACC-edit-08 今天显示已发稿的待改动作，确认与放弃后按�
   assert.doesNotMatch(main.innerHTML, /今天没有要你处理的/);
   assert.match(main.innerHTML, /href="https:\/\/example\.invalid\/post" target="_blank" rel="noopener noreferrer">打开这条/);
   assert.match(main.innerHTML, /已发出的和最新文案不一样，请在小红书里编辑。/);
+  assert.match(main.innerHTML, /上次发出或确认改好的内容<\/b><br>正文　旧正文/);
+  assert.match(main.innerHTML, /制作机后来交的是<\/b><br>正文　新正文/);
+  assert.match(main.innerHTML, /已经发出去的不会自动改。请去平台上改，或点「不改了」保留平台上的内容。/);
   assert.match(main.innerHTML, /data-publish-id="mark">我已在平台上改好/);
   assert.match(main.innerHTML, /data-publish-id="discard">不改了/);
   assert.deepEqual([...main.innerHTML.matchAll(/data-published-todo="([^"]+)"/g)].map((m) => m[1]), ["mark", "discard"]);
 
   for (const [publishId, editCommand] of [["mark", "publish.markEdited"], ["discard", "publish.discardEdit"]]) {
-    click({ publishId, editCommand });
+    click({ publishId, editCommand, deliveryId: "d1" });
     await settle();
     assert.ok(!main.innerHTML.includes(`data-published-todo="${publishId}"`));
   }
   assert.match(main.innerHTML, /今天没有要你处理的/);
   assert.deepEqual(requests.filter(({ method }) => method === "POST"), [
-    { method: "POST", path: "/api/publishes/mark/mark-edited", args: { publishId: "mark" } },
-    { method: "POST", path: "/api/publishes/discard/discard-edit", args: { publishId: "discard" } },
+    { method: "POST", path: "/api/publishes/mark/mark-edited", args: { publishId: "mark", deliveryId: "d1" } },
+    { method: "POST", path: "/api/publishes/discard/discard-edit", args: { publishId: "discard", deliveryId: "d1" } },
   ]);
 });
 
-test("ACC-edit-07 作品页按成片展示字段差异，复制完整新文案，确认走已有命令", async () => {
+test("ACC-edit-07 / ACC-edit-base-03 作品页按成片显示新旧内容，复制完整文案，确认带卡片版本", async () => {
   const publish = {
     id: "p1", platform: "bilibili", accountName: "@test", state: "published",
     title: "标题未变", body: "旧开头。保留原句。旧结尾。", tags: ["旧话题"],
@@ -115,12 +119,13 @@ test("ACC-edit-07 作品页按成片展示字段差异，复制完整新文案�
   const note = main.innerHTML.match(/<section class="note" data-published-edit="p1">([\s\S]+?)<\/section>/)?.[1] ?? "";
   assert.match(note, /已发出的和最新文案不一样/);
   assert.doesNotMatch(note, /<dt>标题|\/demo\/|<补充>/);
-  assert.match(note, /<dt>正文<\/dt><dd><del>旧<\/del><ins>新<\/ins>开头。保留原句。<del>旧<\/del><ins>新<\/ins>结尾。<ins>&lt;补充&gt;<\/ins>/);
-  assert.match(note, /<dt>话题<\/dt><dd><del>#旧话题<\/del>/);
-  assert.match(note, /<dt>封面<\/dt><dd><del>已发出：old\.png<\/del><br><ins>最新：没有封面文件<\/ins>/);
+  assert.match(note, /上次发出或确认改好的内容[\s\S]*旧开头。保留原句。旧结尾。[\s\S]*#旧话题[\s\S]*old\.png/);
+  assert.match(note, /制作机后来交的是[\s\S]*新开头。保留原句。新结尾。&lt;补充&gt;[\s\S]*没有封面文件/);
+  assert.match(note, /已经发出去的不会自动改。请去平台上改，或点「不改了」保留平台上的内容。/);
   assert.match(note, /data-copy-published-edit="p1">复制新文案/);
   assert.match(note, /href="https:\/\/example\.invalid\/post"[^>]*>打开这条/);
   assert.match(note, /data-mark-published-edit="p1">我已在平台上改好/);
+  assert.match(note, /data-discard-published-edit="p1">不改了/);
 
   click({ copyPublishedEdit: "p1" });
   await settle();
@@ -132,6 +137,6 @@ test("ACC-edit-07 作品页按成片展示字段差异，复制完整新文案�
   assert.doesNotMatch(main.innerHTML, /data-published-edit=/);
   assert.match(main.innerHTML, /B站 已发布/);
   assert.deepEqual(requests.filter(({ method }) => method === "POST"), [
-    { method: "POST", path: "/api/publishes/p1/mark-edited", args: { publishId: "p1" } },
+    { method: "POST", path: "/api/publishes/p1/mark-edited", args: { publishId: "p1", deliveryId: "d1" } },
   ]);
 });

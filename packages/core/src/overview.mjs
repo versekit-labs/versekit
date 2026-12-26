@@ -647,16 +647,16 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     if (count) arrivals.push({ workId: work.workId, count, message: relayArrivalMessage(work.title, count) });
   }
 
-  const problems = problemEntries.map(({ row, pendingEdit }) => {
+  const problems = problemEntries.map(({ row, pendingEdit, publishedEditBefore }) => {
     const error = row.error_code ? { code: row.error_code, message: row.error_message } : null;
     if (!pendingEdit) return { ...item(row), error };
 
     const platform = copyLabel(row.platform);
     const editError = { code: "published_copy_changed", message: `已发出的和最新文案不一样，请在${platform}里编辑。` };
-    const args = { publishId: row.id };
+    const args = { publishId: row.id, ...(pendingEdit.deliveryId && { deliveryId: pendingEdit.deliveryId }) };
     return {
       ...item(row), error: error ?? editError, url: row.url,
-      pendingEdit,
+      pendingEdit, publishedEditBefore,
       actions: [
         ...(row.url ? [{ label: "打开这条", url: row.url }] : []),
         { label: "我已在平台上改好", command: "publish.markEdited", args },

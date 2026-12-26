@@ -52,6 +52,7 @@ import * as updates from "../../core/src/update.mjs";
 VALUE_FLAGS.add("--url");
 VALUE_FLAGS.add("--when");
 VALUE_FLAGS.add("--followup-kind");
+VALUE_FLAGS.add("--delivery-id");
 VALUE_FLAGS.add("--account");
 VALUE_FLAGS.add("--days");
 VALUE_FLAGS.add("--metric");
@@ -2146,8 +2147,11 @@ async function cmdPublish() {
   const editResultCommand = sub === "mark-edited" ? "publish.markEdited" : sub === "discard-edit" ? "publish.discardEdit" : null;
   if (editResultCommand) {
     const publishId = pos[2];
-    if (!publishId) throw new Error(`用法：${findCommand(editResultCommand).cli.usage}`);
-    const data = await send(editResultCommand, { publishId }, { log });
+    const deliveryId = val("--delivery-id");
+    if (!publishId || (Object.hasOwn(flags, "--delivery-id") && !deliveryId)) {
+      throw new Error(`用法：${findCommand(editResultCommand).cli.usage}`);
+    }
+    const data = await send(editResultCommand, { publishId, ...(deliveryId && { deliveryId }) }, { log });
     if (human) console.log(`${publishId}：${data.message}`);
     else out(data);
     return data;

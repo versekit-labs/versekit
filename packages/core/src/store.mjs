@@ -15,7 +15,9 @@ import {
 import { collectWindow, DAILY_MS, isScheduledList, planCollectDetails } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, nearestAvailable, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
-import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, textList } from "./plan-rules.mjs";
+import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, samePublishedField, textList } from "./plan-rules.mjs";
+import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
+import { deliveryWorkPlan } from "./maker-handlers.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
@@ -676,6 +678,14 @@ const editedList = (json) => {
   }
 };
 
+const relayVersionCopyKey = (versionId) => `relay.version_copy.${versionId}`;
+const makerCopyAtPublish = Symbol("makerCopyAtPublish");
+
+function relayMakerCopy(latest, platform) {
+  const platformCopy = latest.versionMeta?.copy?.[copyPlatformOf(platform)];
+  return effectiveCopy({ ...latest, overrides: { copy: platformCopy } });
+}
+
 /** 再次入库时：人改过的通用字段取库里现有的值（现有没有就保持没有），其余取这次入库的。 */
 function keepEditedCopy(meta, have, replace = false) {
   const edited = editedList(have.edited_fields);
@@ -815,6 +825,8 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
           : conn.prepare(fields + " AND language = ?").get(cut.id, v.language);
         // 人改过的通用文案字段不被再次入库覆盖（ACC-v3-edit-07）。
         const versionMeta = have ? keepEditedCopy(v.meta, have, relay) : v.meta;
+        const versionId = have?.id ?? newId("ver");
+        const latest = { versionMeta: v.meta, cutTitle: c.title, workTitle: t };
         const metaJson = versionMeta ? JSON.stringify(versionMeta) : null;
         if (have) {
           const wasTargeted = deliveryV1 && Array.isArray(asObject(have.meta_json).deliveryPlatforms);
@@ -825,7 +837,7 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
               copy: versionMeta?.copy, now, explicitPlatforms: explicit,
               draftTargets: targeted ? publishedTargets ?? relayTargetIds?.(v, explicit) : null,
               delivery: relayDelivery, publishedTargets,
-              latest: { versionMeta: v.meta, cutTitle: c.title, workTitle: t },
+              latest,
             });
             removed.push(...draftChanges.removed);
             refreshed.push(...draftChanges.changed);
@@ -837,8 +849,13 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
         } else {
           conn
             .prepare("INSERT INTO cut_version (id, cut_id, language, asset_path, meta_json, created_at) VALUES (?,?,?,?,?,?)")
-            .run(newId("ver"), cut.id, v.language, v.asset, metaJson, now);
+            .run(versionId, cut.id, v.language, v.asset, metaJson, now);
           stats.versions.created++;
+        }
+        // Freeze confirmed drafts before replacing the source values for this language version.
+        if (deliveryV1) {
+          const { copy, title, body, description, tags } = v.meta ?? {};
+          putMeta(relayVersionCopyKey(versionId), { ...latest, versionMeta: { copy, title, body, description, tags } });
         }
       }
       if (isExistingCut) conn.prepare("UPDATE cut SET title = ?, rev = rev + 1 WHERE id = ?").run(c.title, cut.id);
@@ -1079,7 +1096,7 @@ export function effectiveCopyOfRow(row) {
 export function resolvePublishCopy(publishId) {
   const row = open()
     .prepare(
-      `SELECT p.id, p.state, p.overrides_json, a.platform, c.title AS cut_title, c.id AS cut_id, v.language, v.meta_json AS version_meta,
+      `SELECT p.id, p.state, p.overrides_json, p.version_id, a.platform, c.title AS cut_title, c.id AS cut_id, v.language, v.meta_json AS version_meta,
               w.title AS work_title, w.meta_json AS work_meta
          FROM publish p
          JOIN account a ON a.id = p.account_id
@@ -1103,7 +1120,7 @@ export function resolvePublishCopy(publishId) {
     if (frozen.cover) meta.cover = frozen.cover;
     if (frozen.covers) meta.covers = frozen.covers;
   }
-  return {
+  const resolved = {
     ...copy,
     language: frozen?.language ?? row.language ?? null,
     cutId: row.cut_id ?? null,
@@ -1112,6 +1129,14 @@ export function resolvePublishCopy(publishId) {
     metaJson: JSON.stringify(meta),
     overridesJson: overridesForState(row.overrides_json, row.state),
   };
+  const baseline = frozen ? asObject(row.overrides_json).relayEditBaseV1 : currentRelayEditBase(row);
+  Object.defineProperty(resolved, makerCopyAtPublish, { value: baseline });
+  return resolved;
+}
+
+function currentRelayEditBase(row) {
+  const latest = readMeta(relayVersionCopyKey(row.version_id));
+  return latest ? relayMakerCopy(latest, row.platform) : null;
 }
 
 function publishedSnapshot(conn, row, input) {
@@ -1130,10 +1155,47 @@ function overridesForState(json, state) {
 
 /** Freeze the v1 draft's copy and media. Record the AI setting when publication succeeds. */
 export function frozenDeliveryOverrides(conn, row, overridesJson, input, { recordAi = true } = {}) {
-  if (!conn.prepare("SELECT 1 FROM relay_work_key WHERE work_id = ?").get(row.work_id)) return overridesJson;
-  const snapshot = publishedSnapshot(conn, row, input);
+  const key = conn.prepare("SELECT scope, work_key FROM relay_work_key WHERE work_id = ?").get(row.work_id);
+  if (!key) return overridesJson;
+  const copy = input?.copy ?? resolvePublishCopy(row.id);
+  const snapshot = publishedSnapshot(conn, row, { ...input, copy });
   if (!recordAi) delete snapshot.ai_generated;
-  return JSON.stringify({ ...asObject(overridesJson), relayPublishedV1: snapshot });
+  const baseline = copy[makerCopyAtPublish] ?? historicalRelayEditBase({
+    ...key, ...row, published_at: row.published_at ?? Date.now(),
+    platform: conn.prepare("SELECT platform FROM account WHERE id = ?").get(row.account_id)?.platform,
+  }, snapshot);
+  const overrides = { ...asObject(overridesJson), relayPublishedV1: snapshot };
+  if (baseline) overrides.relayEditBaseV1 = baseline;
+  return JSON.stringify(overrides);
+}
+
+/** A direct inbox retains the original manifest. The frozen asset identifies its exact delivery. */
+function historicalRelayEditBase(row, snapshot) {
+  if (typeof snapshot?.asset !== "string" || !row.published_at || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(row.scope ?? "")) return null;
+  const inbox = join(paths().state, "inbox-files", row.scope);
+  if (!snapshot.asset.startsWith(inbox + sep)) return null;
+  const [id] = snapshot.asset.slice(inbox.length + 1).split(sep);
+  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) return null;
+  const receipt = getRelayDelivery(`${row.scope}.${id}`);
+  if (receipt?.state !== "ingested" || receipt.workId !== row.work_id || !Number.isFinite(receipt.at) || receipt.at > row.published_at) return null;
+  const path = join(paths().state, "inbox-relay", row.scope, "deliveries", `${id}.json`);
+  try {
+    const { id: manifestId, manifest } = JSON.parse(readFileSync(path, "utf8"));
+    if (manifestId !== id || !isVersionedDelivery(manifest) || manifest.work?.key !== row.work_key) return null;
+    const plan = deliveryWorkPlan(manifest, (file) => join(inbox, id, file.sha256.toLowerCase(), file.name), DEFAULT_LANGUAGE);
+    const { t, plan: cuts } = checkWorkPlan(plan, { deliveryV1: true, allowCopyOverlimit: true });
+    const matches = cuts.filter((cut) => cut.title === snapshot.cutTitle && cut.versions[0].asset === snapshot.asset);
+    if (matches.length !== 1) return null;
+    return relayMakerCopy({ versionMeta: matches[0].versions[0].meta, cutTitle: matches[0].title, workTitle: t }, row.platform);
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    emit({
+      type: "inbox.failed", severity: "warn", publishId: row.id,
+      payload: { error_code: "edit_base_unreadable", message: "历史交片记录读不了，已保留待改提示。" },
+      dedupeKey: `publish:${row.id}:edit_base_unreadable`,
+    });
+    return null;
+  }
 }
 
 function coverIdentity(path) {
@@ -1144,6 +1206,97 @@ function coverIdentity(path) {
   return availableCoverFile(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : path;
 }
 
+const pendingEditFields = (edit) => Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => Object.hasOwn(edit ?? {}, field));
+const relayPendingEditKey = (publishId, deliveryId) => `relay.publish_edit.${publishId}.${deliveryId}`;
+const latestRelayEditKey = (publishId) => `relay.latest_publish_edit.${publishId}`;
+
+function clearRelayEditHistory(conn, publishId) {
+  conn.prepare("DELETE FROM meta WHERE key = ? OR key GLOB ?")
+    .run(latestRelayEditKey(publishId), relayPendingEditKey(publishId, "*"));
+}
+
+function backfillPublishedEditBase(row, overrides) {
+  const baseline = historicalRelayEditBase(row, overrides.relayPublishedV1);
+  if (!baseline) return false;
+  overrides.relayEditBaseV1 = baseline;
+  const pending = overrides.pendingEdit;
+  const fields = pendingEditFields(pending);
+  const cleared = fields.filter((field) => Object.hasOwn(baseline ?? {}, field)
+    && samePublishedField(field, pending[field], baseline[field], coverIdentity));
+  const unknown = fields.filter((field) => !Object.hasOwn(baseline ?? {}, field));
+  if (unknown.length) overrides.relayUnverifiedEditV1 = unknown;
+  if (!cleared.length) return true;
+  if (fields.length === cleared.length) delete overrides.pendingEdit;
+  else for (const field of cleared) delete pending[field];
+  emit({
+    type: "publish.edit_discarded", publishId: row.id,
+    payload: { via: "edit_base_migration", fields: cleared, deliveryId: pending.deliveryId, message: "已按历史交片记录清除误报的待改字段。" },
+  });
+  return true;
+}
+
+export function migratePublishedEditBases() {
+  return inTransaction(() => {
+    const conn = open();
+    const rows = conn.prepare(`
+      SELECT p.id, p.work_id, p.published_at, p.overrides_json, a.platform, k.scope, k.work_key
+      FROM publish p JOIN account a ON a.id = p.account_id
+      JOIN relay_work_key k ON k.work_id = p.work_id
+      WHERE p.state IN ('published', 'published_limited')
+        AND CASE WHEN json_valid(p.overrides_json)
+          THEN json_type(p.overrides_json, '$.relayEditBaseV1') IS NULL ELSE 0 END
+    `).all();
+    for (const row of rows) {
+      const overrides = asObject(row.overrides_json);
+      if (backfillPublishedEditBase(row, overrides)) {
+        conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), row.id);
+      }
+    }
+  }, { immediate: true });
+}
+
+function samePendingField(field, before, next) {
+  if (!Object.hasOwn(before, field) || !Object.hasOwn(next, field)) return false;
+  if (!samePublishedField(field, before[field], next[field], coverIdentity)) return false;
+  if (field !== "cover") return true;
+  const slots = new Set([...Object.keys(before.covers ?? {}), ...Object.keys(next.covers ?? {})]);
+  return [...slots].every((slot) => coverIdentity(before.covers?.[slot]) === coverIdentity(next.covers?.[slot]));
+}
+
+function compareDeliveryEdit(overrides, platform, latest, deliveryId, now) {
+  const before = overrides.relayPublishedV1;
+  const versionMeta = latest.versionMeta;
+  const after = { ...relayMakerCopy(latest, platform), cover: versionMeta?.cover ?? null };
+  const ratioCovers = before.covers || versionMeta?.covers;
+  let fields;
+  if (ratioCovers) {
+    const choices = (meta) => selectCovers({ platform, meta, overrides }).choices
+      .filter(({ path }) => path).map(({ slot, path }) => [slot, coverIdentity(path)]);
+    fields = changedPublishedFields({ ...before, cover: choices(before) }, { ...after, cover: choices(versionMeta) }, JSON.stringify);
+  } else {
+    fields = changedPublishedFields(before, after, coverIdentity);
+  }
+  const base = overrides.relayEditBaseV1 ?? {};
+  fields = fields.filter((field) => field === "cover" || !Object.hasOwn(base, field)
+    || !samePublishedField(field, base[field], after[field], coverIdentity));
+
+  const prior = overrides.pendingEdit;
+  const retained = (overrides.relayUnverifiedEditV1 ?? []).filter((field) => Object.hasOwn(prior ?? {}, field));
+  const pending = Object.fromEntries(retained.map((field) => [field, prior[field]]));
+  if (retained.includes("cover") && Object.hasOwn(prior, "covers")) pending.covers = prior.covers;
+  for (const field of fields) pending[field] = after[field];
+  if (ratioCovers && fields.includes("cover")) pending.covers = versionMeta?.covers ?? null;
+
+  delete overrides.pendingEdit;
+  if (fields.length || retained.length) {
+    const priorFields = pendingEditFields(prior);
+    const nextFields = pendingEditFields(pending);
+    const same = priorFields.length === nextFields.length && priorFields.every((field) => samePendingField(field, prior, pending));
+    overrides.pendingEdit = same ? prior : { ...pending, at: now, deliveryId };
+  }
+  return fields;
+}
+
 function refreshPublishedEdit(conn, row, latest, deliveryId, now, inDelivery) {
   const overrides = asObject(row.overrides_json);
   const stored = overrides.relayPublishedV1;
@@ -1152,26 +1305,18 @@ function refreshPublishedEdit(conn, row, latest, deliveryId, now, inDelivery) {
   overrides.relayPublishedV1 = before;
   let fields = [];
   if (inDelivery) {
-    const versionMeta = latest.versionMeta;
-    const platformCopy = versionMeta?.copy?.[copyPlatformOf(row.platform)];
-    const copy = effectiveCopy({ ...latest, versionMeta: JSON.stringify(versionMeta), overrides: JSON.stringify({ copy: platformCopy }) });
-    const after = { ...copy, cover: versionMeta?.cover ?? null };
-    const ratioCovers = before.covers || versionMeta?.covers;
-    if (ratioCovers) {
-      const choices = (meta) => selectCovers({ platform: row.platform, meta, overrides }).choices.filter(({ path }) => path);
-      const previous = choices(before);
-      const next = choices(versionMeta);
-      const identity = (selected) => JSON.stringify(selected.map(({ slot, path }) => [slot, coverIdentity(path)]));
-      fields = changedPublishedFields({ ...before, cover: previous }, { ...after, cover: next }, identity);
-    } else {
-      fields = changedPublishedFields(before, after, coverIdentity);
+    const prior = overrides.pendingEdit;
+    if (prior && !Object.hasOwn(overrides, "relayEditBaseV1")) {
+      overrides.relayUnverifiedEditV1 ??= pendingEditFields(prior);
     }
-    const priorEdit = overrides.pendingEdit;
-    delete overrides.pendingEdit;
-    if (fields.length) {
-      const changes = Object.fromEntries(fields.map((field) => [field, after[field]]));
-      if (ratioCovers && fields.includes("cover")) changes.covers = versionMeta?.covers ?? null;
-      overrides.pendingEdit = { ...changes, at: priorEdit?.deliveryId === deliveryId ? priorEdit.at : now, deliveryId };
+    fields = compareDeliveryEdit(overrides, row.platform, latest, deliveryId, now);
+    if (overrides.pendingEdit) {
+      if (prior?.deliveryId && prior !== overrides.pendingEdit) putMeta(relayPendingEditKey(row.id, prior.deliveryId), prior);
+      const stableDeliveryId = !prior ? deliveryId
+        : prior === overrides.pendingEdit ? readMeta(latestRelayEditKey(row.id))?.stableDeliveryId : null;
+      putMeta(latestRelayEditKey(row.id), { latest, deliveryId, at: now, stableDeliveryId });
+    } else if (prior) {
+      clearRelayEditHistory(conn, row.id);
     }
   }
   const json = JSON.stringify(overrides);
@@ -1185,7 +1330,13 @@ export const copyRowFields = (copy) => ({ work_title: copy.title, meta_json: cop
 const PUBLISHED_STATES = new Set(["published", "published_limited"]);
 
 export function publishedEditStatus(row) {
-  return { pendingEdit: PUBLISHED_STATES.has(row.state) ? asObject(row.overrides_json).pendingEdit ?? null : null };
+  const overrides = asObject(row.overrides_json);
+  const pendingEdit = PUBLISHED_STATES.has(row.state) ? overrides.pendingEdit ?? null : null;
+  const before = overrides.relayPublishedV1 ?? {};
+  return {
+    pendingEdit,
+    ...(pendingEdit && { publishedEditBefore: Object.fromEntries(pendingEditFields(pendingEdit).map((field) => [field, before[field] ?? null])) }),
+  };
 }
 
 /**
@@ -3533,43 +3684,85 @@ function requirePublishedForEdit(publishId) {
   return row;
 }
 
-export function markPublishEdited({ publishId }) {
+const newerDeliveryMessage = "制作机又交了新内容，请看过后再确认";
+const refreshEditMessage = "无法确认你看到的是哪次交片，请刷新页面或升级后再处理。";
+
+export function markPublishEdited({ publishId, deliveryId }) {
   return inTransaction(() => {
     const row = requirePublishedForEdit(publishId);
     const overrides = asObject(row.overrides_json);
-    const { pendingEdit } = overrides;
+    const currentEdit = overrides.pendingEdit;
     const result = { publishId, state: row.state };
-    if (!pendingEdit) return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
+    if (!currentEdit) return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
+    const latest = readMeta(latestRelayEditKey(publishId));
+    if (deliveryId == null && (!currentEdit.deliveryId || latest?.stableDeliveryId !== currentEdit.deliveryId)) {
+      return { ...result, message: refreshEditMessage };
+    }
+    const stale = deliveryId != null && currentEdit?.deliveryId !== deliveryId;
+    const pendingEdit = stale ? readMeta(relayPendingEditKey(publishId, deliveryId)) : currentEdit;
+    if (!pendingEdit) return { ...result, message: newerDeliveryMessage };
 
     const conn = open();
-    const fields = Object.keys(PUBLISHED_EDIT_FIELDS).filter((field) => Object.hasOwn(pendingEdit, field));
+    const fields = pendingEditFields(pendingEdit);
     const before = overrides.relayPublishedV1 ?? publishedSnapshot(conn, row);
-    overrides.relayPublishedV1 = { ...before, ...Object.fromEntries(fields.map((field) => [field, pendingEdit[field]])) };
+    const confirmed = Object.fromEntries(fields.map((field) => [field, pendingEdit[field]]));
+    overrides.relayPublishedV1 = { ...before, ...confirmed };
+    overrides.relayEditBaseV1 = { ...overrides.relayEditBaseV1, ...confirmed };
     if (fields.includes("cover") && Object.hasOwn(pendingEdit, "covers")) overrides.relayPublishedV1.covers = pendingEdit.covers;
-    delete overrides.pendingEdit;
+    clearUnverifiedEditFields(overrides, fields);
+    if (stale) {
+      if (latest) compareDeliveryEdit(overrides, row.platform, latest.latest, latest.deliveryId, latest.at);
+    } else {
+      delete overrides.pendingEdit;
+    }
+    if (overrides.pendingEdit) conn.prepare("DELETE FROM meta WHERE key = ?").run(relayPendingEditKey(publishId, pendingEdit.deliveryId));
+    else clearRelayEditHistory(conn, publishId);
     const message = `你在平台上改好了：${fields.map(copyFieldLabel).join("、")}`;
     conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
     const payload = { fields, deliveryId: pendingEdit.deliveryId };
     emit({ type: "publish.edited", publishId, payload: { via: "publish.markEdited", ...payload, message } });
-    return { ...result, ...payload, message };
-  });
+    return { ...result, ...payload, message: stale && overrides.pendingEdit ? `${message}。${newerDeliveryMessage}` : message };
+  }, { immediate: true });
 }
 
-export function discardPublishEdit({ publishId }) {
-  return inTransaction(() => discardPendingEdit(requirePublishedForEdit(publishId)));
+function clearUnverifiedEditFields(overrides, fields) {
+  if (!overrides.relayUnverifiedEditV1) return;
+  const remaining = overrides.relayUnverifiedEditV1.filter((field) => !fields.includes(field));
+  if (remaining.length) overrides.relayUnverifiedEditV1 = remaining;
+  else delete overrides.relayUnverifiedEditV1;
 }
 
-function discardPendingEdit(row) {
+export function discardPublishEdit({ publishId, deliveryId }) {
+  return inTransaction(() => discardPendingEdit(requirePublishedForEdit(publishId), { deliveryId }), { immediate: true });
+}
+
+function discardPendingEdit(row, request) {
   const publishId = row.id;
   const overrides = asObject(row.overrides_json);
   const { pendingEdit } = overrides;
   const result = { publishId, state: row.state };
   if (!pendingEdit) return { ...result, already: true, message: "这条稿没有待放弃的平台修改" };
-  delete overrides.pendingEdit;
-  open().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
+  const deliveryId = request?.deliveryId;
+  if (request && deliveryId == null && (!pendingEdit.deliveryId || readMeta(latestRelayEditKey(publishId))?.stableDeliveryId !== pendingEdit.deliveryId)) {
+    return { ...result, message: refreshEditMessage };
+  }
+  const stale = deliveryId != null && pendingEdit.deliveryId !== deliveryId;
+  const previous = stale ? readMeta(relayPendingEditKey(publishId, deliveryId)) : pendingEdit;
+  const fields = pendingEditFields(previous).filter((field) => !stale || samePendingField(field, previous, pendingEdit));
+  if (!fields.length) return { ...result, message: newerDeliveryMessage };
+  for (const field of fields) delete pendingEdit[field];
+  if (fields.includes("cover")) delete pendingEdit.covers;
+  if (!pendingEditFields(pendingEdit).length) {
+    delete overrides.pendingEdit;
+  }
+  clearUnverifiedEditFields(overrides, fields);
+  const conn = open();
+  if (overrides.pendingEdit) conn.prepare("DELETE FROM meta WHERE key = ?").run(relayPendingEditKey(publishId, previous.deliveryId));
+  else clearRelayEditHistory(conn, publishId);
+  conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(JSON.stringify(overrides), publishId);
   const message = "你选了不改了";
-  emit({ type: "publish.edit_discarded", publishId, payload: { deliveryId: pendingEdit.deliveryId, message } });
-  return { ...result, message };
+  emit({ type: "publish.edit_discarded", publishId, payload: { deliveryId: previous.deliveryId, ...(stale && { fields }), message } });
+  return { ...result, message: stale && overrides.pendingEdit ? `${message}。${newerDeliveryMessage}` : message };
 }
 
 function admitOne(publishId, now, when, preflightDraft, { acceptQueued = false } = {}) {
