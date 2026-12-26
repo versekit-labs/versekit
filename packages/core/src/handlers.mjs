@@ -909,7 +909,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const schedule = [];
     const warnings = [];
     const coverProblems = [];
-    const accountNames = new Map(store.listAccounts({ groupId: group.id }).map((a) => [a.id, a.display_name || a.handle]));
+    const accountNames = new Map(store.listAccounts({ groupId: group.id, includeRemoved: true }).map((a) => [a.id, a.display_name || a.handle]));
     const routes = new Map(submitted?.map((route) => [route.id, route]));
     const cuts = work.cuts.filter((cut) => delivered.has(cut.id));
     const published = [];
@@ -1831,7 +1831,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const planKind = assetSetOf(version.asset_path).kind;
       const planRow = targetPlatforms ? null : groupPlanRow(scope, planKind, version.language);
 
-      const pool = store.listAccounts({ groupId: scope?.id ?? null });
+      const requestedTimes = Object.entries(publishTimes ?? {});
+      const groupAccounts = store.listAccounts({ groupId: scope?.id ?? null, includeRemoved: requestedTimes.length > 0 });
+      const pool = groupAccounts.filter((account) => account.removed_at == null);
       let targets;
       if (accounts != null) {
         const refs = [...new Set((Array.isArray(accounts) ? accounts : String(accounts).split(",")).map((x) => String(x).trim()).filter(Boolean))];
@@ -1851,7 +1853,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           targets = targets.filter((account) => targetPlatforms.includes(store.copyPlatformOf(account.platform)));
         } else if (planRow) {
           targets = targets.filter((a) => planModel.rowCovers(planRow, a));
-          if (!targets.length && !Object.keys(publishTimes ?? {}).length) fail(`发布方案「${planModel.rowLabel(planRow)}」发到 ${planRow.platforms.join("、")}，但${scope ? `账号组「${scope.name}」里` : "这里"}还没有这些平台的账号：到系统页改发布方案，或先接入账号`);
+          if (!targets.length && !requestedTimes.length) fail(`发布方案「${planModel.rowLabel(planRow)}」发到 ${planRow.platforms.join("、")}，但${scope ? `账号组「${scope.name}」里` : "这里"}还没有这些平台的账号：到系统页改发布方案，或先接入账号`);
         }
       }
 
@@ -1873,31 +1875,16 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // 建议时间：从现在起离「一分钟后」最近、守平台规则（每日上限、最小间隔）的时间。
       const wanted = now + 60e3 + (accounts == null && planRow ? planRow.delayDays * 86400e3 : 0);
 
-      const schedule = [];
-      const targetIds = new Set(targets.map(({ id }) => id));
-      for (const [platform, requestedAt] of Object.entries(publishTimes ?? {})) {
-        const accountsForPlatform = pool.filter((account) => store.copyPlatformOf(account.platform) === platform);
-        const unscheduled = { requestedAt, suggestedAt: null, result: "not_created" };
-        if (!accountsForPlatform.length) {
-          schedule.push({ ...unscheduled, platform, accountId: null, reason: "账号组里没有这个平台的账号" });
-        }
-        for (const account of accountsForPlatform) {
-          if (!targetIds.has(account.id)) {
-            schedule.push({ ...unscheduled, ...who(account), reason: "发布方案没有选中这个平台的账号" });
-          }
-        }
-      }
+      // 对去向变更已处理完的成片取一次快照，之后只把本次生成的稿记为新稿。
+      const existingByAccount = new Map(conn.prepare(
+        "SELECT id, state, scheduled_at, requested_at, account_id FROM publish WHERE cut_id = ?",
+      ).all(cut.id).map((row) => [row.account_id, row]));
+      const outcomes = new Map();
       for (const account of targets) {
         const requestedAt = publishTimes?.[store.copyPlatformOf(account.platform)];
-        const report = (result, suggestedAt, reason) => {
-          if (requestedAt != null) schedule.push({ ...who(account), requestedAt, suggestedAt, result, reason });
-        };
-        const existing = conn.prepare("SELECT id, state, scheduled_at, requested_at, account_id FROM publish WHERE cut_id = ? AND account_id = ?").get(cut.id, account.id);
+        const existing = existingByAccount.get(account.id);
         if (existing) {
           skipped.push({ ...who(account), publishId: existing.id, state: existing.state, reason: "已经有这支成片的平台稿" });
-          if (requestedAt != null) {
-            report("kept", store.suggestedSchedule({ ...existing, platform: account.platform }, now).at, "已经有平台稿，这次指定的时间未采用");
-          }
           continue;
         }
         // 文案超限、账号没登录或登录过期不再挡住生成：平台稿照常建成待确认，问题在读取时现算（ACC-confirm-fb-01/02）。
@@ -1907,7 +1894,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         const placed = placement(account, { kind, now, wanted, requestedAt: requestedMs });
         if (placed.reject) {
           rejected.push({ ...who(account), reason: placed.reject });
-          report("not_created", null, placed.reject);
+          if (requestedAt != null) outcomes.set(account.id, { result: "not_created", suggestedAt: null, reason: placed.reject });
           continue;
         }
         const suggestedAt = placed.suggestedAt;
@@ -1918,7 +1905,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           daily_cap: "达到账号每日上限",
           min_gap: "和其他平台稿的间隔不足",
         };
-        report(suggestedAt === requestedMs ? "on_time" : "shifted", suggestedAt, scheduleReason[placed.scheduleReason] ?? "按指定时间排");
+        if (requestedAt != null) outcomes.set(account.id, {
+          suggestedAt, result: suggestedAt === requestedMs ? "on_time" : "shifted", reason: scheduleReason[placed.scheduleReason] ?? "按指定时间排",
+        });
         const shown = store.effectiveCopy({ overrides: overrides ? JSON.stringify(overrides) : null, versionMeta: version.meta_json, cutTitle: cut.title });
         created.push({
           ...who(account),
@@ -1932,6 +1921,24 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           blockers: store.publishBlockers([made.id], preflightDraft)[made.id] ?? [],
         });
       }
+      const schedule = requestedTimes.flatMap(([platform, requestedAt]) => {
+        const relevant = groupAccounts.filter((account) =>
+          store.copyPlatformOf(account.platform) === platform && (account.removed_at == null || existingByAccount.has(account.id)));
+        const notCreated = { suggestedAt: null, result: "not_created" };
+        if (!relevant.length) {
+          return [{ platform, accountId: null, requestedAt, ...notCreated, reason: "账号组里没有这个平台的账号" }];
+        }
+        return relevant.map((account) => {
+          const entry = { ...who(account), requestedAt };
+          const existing = existingByAccount.get(account.id);
+          if (existing) {
+            const { at: suggestedAt } = store.suggestedSchedule({ ...existing, platform: account.platform }, now);
+            const reason = "已经有平台稿，这次指定的时间未采用" + (suggestedAt == null ? "；原稿没有排期时间" : "");
+            return { ...entry, suggestedAt, result: "kept", reason };
+          }
+          return { ...entry, ...(outcomes.get(account.id) ?? { ...notCreated, reason: "发布方案没有选中这个平台的账号" }) };
+        });
+      });
       log(`[handlers] plan.apply ${cut.id}：建 ${created.length}、跳过 ${skipped.length}、拒绝 ${rejected.length}`);
       return {
         ...view,
