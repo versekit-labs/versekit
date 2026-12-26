@@ -8,6 +8,8 @@ import { submissionTransaction } from "./publish-flow.mjs";
 
 const SALT_BYTES = 32;
 const MARKER = "network.route_salt_initialized";
+// Windows uses the ACL inherited from the service user's state directory.
+const POSIX_PERMISSIONS = process.platform !== "win32";
 
 function readSalt(file) {
   try {
@@ -16,11 +18,16 @@ function readSalt(file) {
     if (error.code === "ENOENT") return null;
     throw error;
   }
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  const flags = POSIX_PERMISSIONS
+    ? constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+    : constants.O_RDONLY;
+  const fd = openSync(file, flags);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size !== SALT_BYTES || (stat.mode & 0o7777) !== 0o600 ||
-        stat.uid !== process.getuid()) throw new Error("invalid salt file");
+    if (!stat.isFile() || stat.size !== SALT_BYTES) throw new Error("invalid salt file");
+    if (POSIX_PERMISSIONS && ((stat.mode & 0o7777) !== 0o600 || stat.uid !== process.getuid())) {
+      throw new Error("invalid salt permissions");
+    }
     const bytes = Buffer.alloc(SALT_BYTES + 1);
     if (readSync(fd, bytes) !== SALT_BYTES) throw new Error("invalid salt file");
     return bytes.subarray(0, SALT_BYTES);
@@ -32,8 +39,6 @@ function readSalt(file) {
 /** Read or initialize the publishing machine's salt. Only the auto route selector calls this. */
 export function loadRouteSalt() {
   try {
-    // POSIX mode bits only establish private ownership on platforms with a POSIX user ID.
-    if (typeof process.getuid !== "function") throw new Error("cannot verify salt ownership");
     return submissionTransaction(() => {
       const db = open();
       const file = join(paths().state, "route-salt");
@@ -44,7 +49,11 @@ export function loadRouteSalt() {
           AND CASE WHEN json_valid(value) THEN json_type(value, '$.routeFingerprint') IS NOT NULL END LIMIT 1`).get();
         if (marker || hasFingerprints) throw new Error("missing initialized salt");
         salt = randomBytes(SALT_BYTES);
-        atomicWriteSync(file, salt, { flush: true, chmodMode: 0o600, replace: linkSync });
+        atomicWriteSync(file, salt, {
+          flush: true,
+          ...(POSIX_PERMISSIONS && { chmodMode: 0o600 }),
+          replace: linkSync,
+        });
       }
       const digest = createHash("sha256").update(salt).digest("hex");
       if (!marker) db.prepare("INSERT INTO meta(key,value) VALUES (?,?)").run(MARKER, digest);
