@@ -482,3 +482,4 @@ export function enqueue({ kind, targetType, targetId, lane = null, priority = 10
 export { randomUUID };
 export { isRoute, resolveDomesticRoute } from "./network-route.mjs";
 export { createTransport, NetworkTransportError } from "./network-transport.mjs";
+export { loadRouteSalt } from "./route-salt.mjs";

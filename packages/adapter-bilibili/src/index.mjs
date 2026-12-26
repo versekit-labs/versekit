@@ -204,7 +204,9 @@ function coverFailedBeforeSubmit(err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, queued = false, route }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, queued = false, route, beforeSubmit }) {
+  const recorded = !dryRun && publishClickError(publishId);
+  if (recorded) throw recorded;
   const unavailable = !dryRun && componentUnavailable("biliup");
   if (unavailable) throw new AdapterError("component_missing", unavailable);
   const copy = givenCopy ?? resolvePublishCopy(publishId);
@@ -235,21 +237,27 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   if (dryRun) return { dryRun: true, args: [...args, ...coverArgs], title, tags, tid, ...(notes.length ? { notes } : {}) };
 
-  const recorded = publishClickError(publishId);
-  if (recorded) throw recorded;
   const env = biliupEnv(route);
   onStep?.("续期 B 站登录");
   await renewLogin(row.credential_ref, { env, signal, queued });
 
   const upload = (options) => {
     onStep?.("等待视频上传完成");
+    beforeSubmit?.();
     return biliup(["-u", row.credential_ref, ...args, ...options], {
       env, signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
     });
   };
   if (signal?.aborted) throw new AdapterError("timeout", "B 站续期后已中止，尚未上传");
   // Write before spawning: a killed worker can leave the CLI running or lose its receipt.
-  if (!ledger.recordPublishClick(publishId, Date.now())) throw unconfirmed();
+  let reservation;
+  try {
+    reservation = ledger.reserve(publishId, beforeSubmit, route);
+  } catch (err) {
+    if (err instanceof AdapterError) throw err;
+    throw new AdapterError("flaky_ui", "B 站投稿记录无法写入，本次未启动投稿");
+  }
+  if (!reservation) throw unconfirmed();
   let out;
   try {
     try {
@@ -262,7 +270,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   } catch (err) {
     const failure = cliFailure(err);
     if (!signal?.aborted && (err?.code === "component_missing" || isLoginFailure(failure))) {
-      ledger.clearPublishClick(publishId);
+      ledger.reject(publishId, reservation);
       throw err?.code === "component_missing" ? err : loginError(failure);
     }
     const risk = riskFailure(failure);

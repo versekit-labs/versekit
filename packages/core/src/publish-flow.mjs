@@ -16,6 +16,7 @@ import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
 import { inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
+import { isRoute } from "./network-route.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
 // 适配器取文案的入口：标题、正文、话题由 core 按平台稿解析（ACC-v2-copy-03），适配器不 JOIN work 表。
@@ -69,7 +70,27 @@ export function publishClickLedger(platform, label) {
 
 export const INTERNATIONAL_SUBMISSION_PLATFORMS = ["youtube", "tiktok", "tiktok-api"];
 
-export const submissionTransaction = (fn) => inTransaction(fn, { immediate: true });
+export const usesSubmissionLedger = (platform) =>
+  platform === "bilibili" || INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform);
+
+export function submissionRouteFingerprint(route) {
+  if (!isRoute(route) || !["direct", "proxy"].includes(route.kind) || !/^[0-9a-f]{64}$/.test(route.fingerprint ?? "")) {
+    throw new AdapterError("route_unknown", "无法确认投稿线路的指纹");
+  }
+  return route.fingerprint;
+}
+
+export function submissionTransaction(fn) {
+  const db = open();
+  const { timeout } = db.prepare("PRAGMA busy_timeout").get();
+  if (timeout >= 5000) return inTransaction(fn, { immediate: true });
+  db.exec("PRAGMA busy_timeout=5000");
+  try {
+    return inTransaction(fn, { immediate: true });
+  } finally {
+    db.exec(`PRAGMA busy_timeout=${timeout}`);
+  }
+}
 
 /** Local submission reservations with an atomic claim across workers sharing this database. */
 export function publishSubmissionLedger(platform) {
@@ -89,18 +110,27 @@ export function publishSubmissionLedger(platform) {
   const read = (id) => {
     const value = raw(id);
     if (value == null) return null;
-    const data = value.startsWith("{") ? JSON.parse(value) : { at: Number(value) || null };
-    return { ...data, revision: value };
+    try {
+      const data = value.startsWith("{") ? JSON.parse(value) : { at: Number(value) || null };
+      return { ...data, revision: value };
+    } catch {
+      // An unreadable record still blocks resubmission.
+      return { revision: value };
+    }
   };
   return {
     read,
     hasPublishClick: (id) => raw(id) !== null,
     recordPublishClick: (id, at) => insert(id, String(at)),
-    reserve(id, beforeSubmit) {
+    reserve(id, beforeSubmit, route) {
       return submissionTransaction(() => {
         beforeSubmit?.();
         if (raw(id) !== null) return null;
-        const reservation = { at: Date.now(), token: newId("submission") };
+        const reservation = {
+          at: Date.now(),
+          token: newId("submission"),
+          ...(route !== undefined && { routeFingerprint: submissionRouteFingerprint(route) }),
+        };
         if (!insert(id, JSON.stringify(reservation))) return null;
         if (legacy) recordTikTokSubmission(id, true);
         return reservation;
@@ -485,9 +515,12 @@ function failStuckPublishes(rows, ms, networkErrors = new Map(), recordedPublish
   const minutes = Math.max(1, Math.round(ms / 60e3));
   const failed = [];
   for (const row of rows) {
+    const submission = usesSubmissionLedger(row.platform) && publishSubmissionLedger(row.platform).read(row.id);
+    if (submission?.recoveryUntil > Date.now()) continue;
     const recorded = recordedPublishError?.(row);
-    if (recorded?.code === "result_unconfirmed") {
-      applyPublishError(row.id, recorded);
+    if (submission || recorded?.code === "result_unconfirmed") {
+      applyPublishError(row.id, recorded?.code === "result_unconfirmed" ? recorded
+        : new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。"));
       continue;
     }
     const stage = row.state === "draft_running" ? "草稿" : "自动发布";
@@ -506,7 +539,7 @@ function failStuckPublishes(rows, ms, networkErrors = new Map(), recordedPublish
 }
 
 export function sweepStuckPublishes({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now() } = {}) {
-  return failStuckPublishes(stuckPublishRows(Number(timeoutMs), now), Number(timeoutMs));
+  return submissionTransaction(() => failStuckPublishes(stuckPublishRows(Number(timeoutMs), now), Number(timeoutMs)));
 }
 
 /** 守护进程判超时前先查一次每个账号已打开的 Chrome。 */
@@ -515,22 +548,21 @@ export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLI
   const queueOwns = (id) => Boolean(open().prepare(
     "SELECT 1 FROM run WHERE kind='publish' AND target_type='publish' AND target_id=? AND state IN ('queued','running')",
   ).get(id));
-  const eligible = (row) => !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) || !queueOwns(row.id);
-  const rows = stuckPublishRows(ms, now).filter(eligible);
-  if (!rows.length) return { failed: [] };
-  const accounts = [...new Set(rows.map((r) => r.account_id))];
-  const errors = new Map(await Promise.all(accounts.map(async (id) => [id, await currentPageNetworkError(id)])));
-  // 等 CDP 的时候 run 可能恢复或发布已推进，只处理读到的同一批残留稿。
-  const initial = new Map(rows.map((r) => [r.id, r]));
-  const unchanged = stuckPublishRows(ms, now).filter((r) => initial.get(r.id)?.state === r.state && initial.get(r.id)?.updated_at === r.updated_at);
+  const eligible = (row) => !usesSubmissionLedger(row.platform) || !queueOwns(row.id);
   const pending = [];
-  for (const row of unchanged.filter(eligible)) {
+  for (const row of stuckPublishRows(ms, now).filter(eligible)) {
     const recovered = await recoverRecordedPublish?.(row, () => eligible(row));
     if (!recovered) pending.push(row);
   }
-  const current = new Map(stuckPublishRows(ms, now).filter(eligible).map((row) => [row.id, row]));
-  return failStuckPublishes(pending.filter((row) => {
-    const latest = current.get(row.id);
-    return latest?.state === row.state && latest.updated_at === row.updated_at;
-  }), ms, errors, recordedPublishError);
+  if (!pending.length) return { failed: [] };
+  const accounts = [...new Set(pending.filter((row) => !recordedPublishError?.(row)).map((row) => row.account_id))];
+  const errors = new Map(await Promise.all(accounts.map(async (id) => [id, await currentPageNetworkError(id)])));
+  // 等 CDP 的时候 run 可能恢复或发布已推进，只处理读到的同一批残留稿。
+  return submissionTransaction(() => {
+    const current = new Map(stuckPublishRows(ms, now).filter(eligible).map((row) => [row.id, row]));
+    return failStuckPublishes(pending.filter((row) => {
+      const latest = current.get(row.id);
+      return latest?.state === row.state && latest.updated_at === row.updated_at;
+    }), ms, errors, recordedPublishError);
+  });
 }
