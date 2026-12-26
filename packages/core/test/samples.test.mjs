@@ -15,6 +15,7 @@ import { createBilibiliSample } from "../../adapter-bilibili/src/index.mjs";
 import { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mjs";
 import { createShipinhaoSample } from "../../adapter-shipinhao/src/index.mjs";
 import { json, mockBrowser } from "../../driver-browser/test/fixtures/sample-browser.mjs";
+import { ADAPTER_SAMPLE_REQUESTS } from "../../driver-browser/test/fixtures/sample-requests.mjs";
 import { cardCallbackValue } from "../src/commands.mjs";
 import { DAILY_MS } from "../src/collect-plan.mjs";
 import { createDispatcher } from "../src/daemon.mjs";
@@ -23,7 +24,7 @@ import { AdapterError } from "../src/errors.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
 import { close, ensureDirs, migrate, open, paths } from "../src/index.mjs";
 import { executeAction } from "../src/notify.mjs";
-import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../src/samples.mjs";
+import { SAMPLE_LIMITS } from "../src/samples.mjs";
 import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgressBaselines } from "../src/store.mjs";
 
 const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
@@ -76,7 +77,7 @@ afterEach(() => cleanHome(root));
 const handlersFor = (sample, { access, timeoutMs, offline, samplePlatform = platform } = {}) => createCoreHandlers({
   offline,
   collectClock: { now: () => time },
-  samples: { access, timeoutMs },
+  samples: { access, timeoutMs, requests: ADAPTER_SAMPLE_REQUESTS, done: [] },
   adapters: [
     { platform: samplePlatform, adapter: { sample } },
     { platform: "xiaohongshu", adapter: { sample } },
@@ -106,7 +107,7 @@ test("ACC-bi-12: capture filters domains and stores only the redacted platform r
   const handlers = handlersFor(({ accountId, latestPost, page, hosts, limits, onResponse }) => {
     assert.equal(accountId, account);
     assert.equal(latestPost, true);
-    assert.equal(page, SAMPLE_REQUESTS.bilibili.page);
+    assert.equal(page, ADAPTER_SAMPLE_REQUESTS.bilibili.page);
     assert.deepEqual(hosts, ["member.bilibili.com", "api.bilibili.com"]);
     assert.deepEqual(limits, { responses: 30, bytes: 2 * 1024 * 1024, timeoutMs: 90_000 });
     for (const url of ["https://evil.test/", "https://member.bilibili.com.evil.test", "http://api.bilibili.com/", "https://api.bilibili.com:9999/"]) {
@@ -298,7 +299,7 @@ for (const fixture of [
 ]) {
   test(`ACC-bi-13: ${fixture.name}`, async () => {
     open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run("douyin", account);
-    const mock = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: fixture.page }, { openError: fixture.openError });
+    const mock = mockBrowser({ [ADAPTER_SAMPLE_REQUESTS.douyin.page]: fixture.page }, { openError: fixture.openError });
     const handlers = handlersFor(douyinFixtureSample(mock), { samplePlatform: "douyin" });
     await assert.rejects(capture(handlers), { code: fixture.code, message: fixture.message });
     assert.deepEqual(list(handlers).samples, []);
@@ -361,7 +362,7 @@ for (const { platform, makeSample, configUrl, configBody, workUrl, workList } of
     test(`ACC-bi-13: ${platform} handles ${name}`, async () => {
       open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
       const browser = mockBrowser({
-        [SAMPLE_REQUESTS[platform].page]: { responses: [json(url, JSON.stringify(body))] },
+        [ADAPTER_SAMPLE_REQUESTS[platform].page]: { responses: [json(url, JSON.stringify(body))] },
       });
       const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
       if (success) {
@@ -434,7 +435,7 @@ async function assertQrSampleLoginFailure(handlers, platform) {
   assert.deepEqual(list(handlers).samples, []);
   assert.equal(getAccount(account).state, platform === "bilibili" ? "ok" : "expired");
   const { payload } = handlers["event.list"]({}).rows.find(({ type }) => type === "component.failed");
-  const { hostname, pathname } = new URL(SAMPLE_REQUESTS[platform].page);
+  const { hostname, pathname } = new URL(ADAPTER_SAMPLE_REQUESTS[platform].page);
   assert.equal(payload.error_code, "samples_login_required");
   assert.equal(payload.message, message);
   assert.equal(payload.diagnostic.reason, "login_request");
@@ -444,7 +445,7 @@ async function assertQrSampleLoginFailure(handlers, platform) {
 for (const pending of [true, false]) {
   test(`ACC-bi-13: Douyin round 3 inline QR and completed poll ${pending ? "with a hung work request" : "without a work request"}`, async () => {
     open().prepare("UPDATE account SET platform = 'douyin', state = 'ok' WHERE id = ?").run(account);
-    const browser = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: {
+    const browser = mockBrowser({ [ADAPTER_SAMPLE_REQUESTS.douyin.page]: {
       inline: ["请使用抖音 APP 扫码登录"],
       responses: [json(`${dyUrl}/passport/web/check_qrconnect/`)],
     } });
@@ -473,7 +474,7 @@ for (const [name, result] of [
   test(`ACC-bi-13: at the total deadline ${name}`, async () => {
     open().prepare("UPDATE account SET platform = 'douyin', state = 'ok' WHERE id = ?").run(account);
     const url = result === "none" ? `${dyUrl}/api/config` : `${dyUrl}/passport/web/check_qrconnect/`;
-    const browser = mockBrowser({ [SAMPLE_REQUESTS.douyin.page]: { responses: [json(url)] } });
+    const browser = mockBrowser({ [ADAPTER_SAMPLE_REQUESTS.douyin.page]: { responses: [json(url)] } });
     const body = { status_code: 0, aweme_list: [] };
     const driver = afterQrPoll(browser, `${dyUrl}/janus/douyin/creator/pc/work_list`, result, body);
     const { sample } = createDouyin({ driver: { openAccount: driver.open } });
@@ -521,7 +522,7 @@ for (const fixture of [
   const { platform, loginPage, qrResponses } = fixture;
   const { makeSample, workUrl, workList } = sampleResponseFixtures.find((entry) => entry.platform === platform);
   const loginPath = new URL(loginPage).pathname;
-  const platformPage = new URL(SAMPLE_REQUESTS[platform].page);
+  const platformPage = new URL(ADAPTER_SAMPLE_REQUESTS[platform].page);
   for (const [result, name] of [
     ["pending", "login evidence with a hung work request"],
     ["failed", "login evidence with a failed work request"],
@@ -624,7 +625,7 @@ for (const fixture of [
 
 test("ACC-bi-13: shipinhao detects a visible QR frame without its network event", async () => {
   open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
-  const browser = mockBrowser({ [SAMPLE_REQUESTS.shipinhao.page]: { frames: [{ src: wechatFrame }] } });
+  const browser = mockBrowser({ [ADAPTER_SAMPLE_REQUESTS.shipinhao.page]: { frames: [{ src: wechatFrame }] } });
   const sample = createShipinhaoSample({ open: browser.open, pollMs: 1, settleMs: 1 });
   const handlers = handlersFor(sample, { samplePlatform: "shipinhao" });
   await assert.rejects(capture(handlers), { code: "samples_login_required", message: loginCopy });
@@ -640,7 +641,7 @@ test("ACC-bi-13: shipinhao ignores hidden and foreign QR frames", async () => {
   open().prepare("UPDATE account SET platform = 'shipinhao', state = 'ok' WHERE id = ?").run(account);
   const foreign = "https://example.invalid/connect/qrconnect";
   const browser = mockBrowser({
-    [SAMPLE_REQUESTS.shipinhao.page]: {
+    [ADAPTER_SAMPLE_REQUESTS.shipinhao.page]: {
       frames: [{ src: wechatFrame, visible: false }, { src: foreign }],
       responses: [json(foreign, "", { mimeType: "text/html", type: "Document" })],
     },
@@ -662,7 +663,7 @@ test("ACC-bi-13: video channel can sample the work list after more than 30 irrel
   const oversized = { bytes: SAMPLE_LIMITS.bytes + 1 };
   const body = JSON.stringify(emptyShipinhaoList(0));
   const browser = mockBrowser({
-    [SAMPLE_REQUESTS.shipinhao.page]: {
+    [ADAPTER_SAMPLE_REQUESTS.shipinhao.page]: {
       responses: [
         json(config, '{"errCode":0,"data":{"theme":"light"}}', oversized),
         ...Array.from({ length: 34 }, () => json(config, '{"errCode":0}')),
@@ -838,3 +839,66 @@ test("ACC-bi-12: publisher cloud transport uses the refresh credential and the m
   assert(receipt.expiresAt > time);
   assert.deepEqual(requests, ["/api/devices/refresh", "/api/samples/push"]);
 });
+
+const doneCopy = "这个平台的样本已经够了，不用再取。";
+const releaseHandlers = (sample, { access, offline } = {}) => createCoreHandlers({
+  offline,
+  collectClock: { now: () => time },
+  samples: { access },
+  adapters: ["bilibili", "douyin", "shipinhao"].map((platform) => ({ platform, adapter: { sample } })),
+});
+const setPlatform = (value) => open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(value, account);
+
+test("ACC-sample-done-01: the release asks only for video channel samples", async () => {
+  let runs = 0;
+  const handlers = releaseHandlers(({ onResponse }) => {
+    runs++;
+    onResponse(request({ play: 1 }, wxPosts));
+  });
+  assert.deepEqual(list(handlers).platforms.map(({ platform }) => platform), ["shipinhao"]);
+  assert.deepEqual(list(handlers).done, ["bilibili", "douyin"]);
+  setPlatform("shipinhao");
+  assert.equal((await capture(handlers)).sample.platform, "shipinhao");
+  assert.equal(runs, 1);
+});
+
+for (const platform of ["bilibili", "douyin"]) {
+  test(`ACC-sample-done-01: capturing ${platform} only says enough, without a browser or a budget entry`, async () => {
+    setPlatform(platform);
+    const sample = () => assert.fail("样本够了的平台不能打开浏览器");
+    const rejected = async (options) => {
+      const before = getAccount(account);
+      await assert.rejects(capture(releaseHandlers(sample, options)), { code: "samples_enough", message: doneCopy });
+      assert.deepEqual(getAccount(account), before);
+    };
+    await rejected();
+    await rejected({ offline: true });
+    open().prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(account);
+    await rejected();
+    pauseAccount(account, { until: time + 1_000, reason: "暂停", source: "fixture" });
+    await rejected();
+    assert.equal(open().prepare("SELECT COUNT(*) AS n FROM collect_budget").get().n, 0);
+  });
+
+  test(`ACC-sample-done-01: an unsent ${platform} sample can still be seen, sent and deleted`, async () => {
+    setPlatform(platform);
+    const host = platform === "bilibili" ? "api.bilibili.com" : dyHost;
+    const earlier = handlersFor(({ onResponse }) => onResponse(request({ play: 1 }, `https://${host}/x/stats`)),
+      { samplePlatform: platform });
+    const { sample: first } = await capture(earlier);
+    time++;
+    const { sample: second } = await capture(earlier);
+    close();
+
+    const uploads = [];
+    const handlers = releaseHandlers(() => assert.fail("不应取样"), { access: () => ({ pushSample(payload) {
+      uploads.push(payload);
+      return { id: payload.id, expiresAt: time + 30 * DAILY_MS };
+    } }) });
+    assert.deepEqual(list(handlers).samples, [second, first]);
+    assert.equal((await handlers["samples.send"]({ id: first.id })).id, first.id);
+    assert.deepEqual(uploads, [{ id: first.id, platform, capturedAt: first.capturedAt, responses: first.responses }]);
+    assert.deepEqual(handlers["samples.delete"]({ id: second.id }), { id: second.id, deleted: true });
+    assert.deepEqual(list(handlers).samples.map(({ id }) => id), [first.id]);
+  });
+}

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { buildMmdb, city, asn } from "./fixtures/mmdb.mjs";
+import { ADAPTER_SAMPLE_REQUESTS } from "../../driver-browser/test/fixtures/sample-requests.mjs";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-egress-"));
 process.env.HIFABU_HOME = HOME;
@@ -618,6 +619,7 @@ test("ACC-egress-hold-03 超时、丢库、重启和回到境外期间，所有�
   const runner = createRunner({ now: () => now, handlers });
   const h = createCoreHandlers({
     adapters: [{ platform: "bilibili", adapter: { sample: () => assert.fail("暂停时不能取样") } }],
+    samples: { requests: ADAPTER_SAMPLE_REQUESTS, done: [] },
     collectClock: { now: () => now },
   });
   const stillPaused = async () => {
