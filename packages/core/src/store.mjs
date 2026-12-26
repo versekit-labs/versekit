@@ -4169,17 +4169,43 @@ export const setEgressBaselines = (map) => putMeta("egress.baselines", map);
 export const getEgressWaits = () => readMeta("egress.waits") ?? {};
 export const setEgressWaits = (map) => putMeta("egress.waits", map);
 const EGRESS_HOLDS = "egress.holds";
+const EGRESS_MEMBERSHIP = "egress.membership";
 export const getEgressHolds = () => readMeta(EGRESS_HOLDS);
-export const setEgressHolds = (map) => putMeta(EGRESS_HOLDS, map);
+export function setEgressHolds(map) {
+  const previous = getEgressHolds() ?? {};
+  const changed = [...new Set([...Object.keys(previous), ...Object.keys(map)])]
+    .filter((id) => Object.hasOwn(previous, id) !== Object.hasOwn(map, id));
+  if (changed.length) {
+    // Remember changes even if the same set returns before the user confirms.
+    const membership = readMeta(EGRESS_MEMBERSHIP) ?? {};
+    for (const id of changed) {
+      const account = getAccount(id, { includeRemoved: true });
+      if (!account) continue;
+      for (const groupId of new Set([null, account.group_id])) {
+        const key = JSON.stringify([groupId, account.platform]);
+        membership[key] = (membership[key] ?? 0) + 1;
+      }
+    }
+    putMeta(EGRESS_MEMBERSHIP, membership);
+  }
+  putMeta(EGRESS_HOLDS, map);
+}
 export const withEgressWrite = (fn) => inTransaction(fn, { immediate: true });
 
+export function egressRevision() {
+  const state = getEgress();
+  const membership = Object.values(readMeta(EGRESS_MEMBERSHIP) ?? {}).reduce((sum, n) => sum + n, 0);
+  return `${state?.sequence ?? ""}:${state?.at ?? ""}:${membership}`;
+}
+
 export function getEgressSnapshot() {
-  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS);
+  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, ?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS, EGRESS_MEMBERSHIP);
   const values = Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
   return {
     state: values["egress.state"],
     baselines: values["egress.baselines"] ?? {},
     waits: values["egress.waits"] ?? {},
+    membership: values[EGRESS_MEMBERSHIP] ?? {},
     holds: values[EGRESS_HOLDS],
   };
 }

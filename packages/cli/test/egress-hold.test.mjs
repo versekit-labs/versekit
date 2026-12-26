@@ -17,7 +17,7 @@ import { getEgressBaselines } from "../../core/src/store.mjs";
 const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const exec = promisify(execFile);
 
-test("ACC-egress-hold-02/03 CLI 报告未知位置但继续暂停，整组 --yes 也不接受", async (t) => {
+test("ACC-egress-hold-02/03 CLI 报告未知位置，ACC-egress-auto-03 确认码预览和提交", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-egress-cli-"));
   const originalHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
@@ -57,11 +57,25 @@ test("ACC-egress-hold-02/03 CLI 报告未知位置但继续暂停，整组 --yes
   assert.equal(held.now, null);
   assert.equal(held.lastKnown.country, "JP");
   assert.equal(held.baseline.country, "CN");
-  await assert.rejects(run("accept", "--yes"), (error) => {
-    const detail = JSON.parse(error.stdout).error;
-    assert.equal(detail.code, "egress_accept_location_unknown");
-    assert.match(detail.message, /查到当前位置后才能确认用新位置/);
+  const preview = JSON.parse((await run("accept", "--yes")).stdout);
+  assert.equal(preview.confirmation.code, null);
+  assert.equal(preview.confirmation.accounts.length, 2);
+  const selected = ["--account", "intl-account"];
+  const result = JSON.parse((await run("accept", ...selected)).stdout);
+  assert.deepEqual(Object.keys(result), ["confirmation"]);
+  const { confirmation } = result;
+  assert.match(confirmation.code, /^eg1_[A-Za-z0-9_-]+$/);
+  assert.deepEqual(confirmation.accounts.map((a) => a.accountId), ["intl-account"]);
+  const selectedHuman = (await run("accept", ...selected, "--yes", "--human")).stdout;
+  assert.match(selectedHuman, /确认码：/);
+  assert.doesNotMatch(selectedHuman, /抖音|douyin|国内平台看到|位置库/);
+  assert.equal(getEgressBaselines()["intl-account"].country, "US");
+
+  const confirm = () => run("accept", ...selected, "--yes", "--code", confirmation.code);
+  assert.deepEqual(JSON.parse((await confirm()).stdout).accepted, ["intl-account"]);
+  assert.equal(getEgressBaselines()["intl-account"].country, "JP");
+  await assert.rejects(confirm(), (error) => {
+    assert.equal(JSON.parse(error.stdout).error.code, "egress_accept_stale");
     return true;
   });
-  assert.equal(getEgressBaselines()["intl-account"].country, "US");
 });

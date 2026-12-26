@@ -92,6 +92,8 @@
   const shell = window.VKShell;
   const main = document.getElementById("main");
   const state = { covers: new Map(), data: null, privateDone: new Map() };
+  const ipSteps = new Map();
+  let ipBusy = false;
   const panel = window.VKPanel(state);
   const { esc, cover, pfBadge, pfName, when, ratioText, ratioCls, WD, orderOf, PER_ITEM } = panel;
   const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
@@ -367,14 +369,17 @@
   /** 要人动手、又不属于某个作品的事，页顶各一句话。 */
   function hintsOf(data, hasTasks) {
     const out = [];
-    // 出口位置变了：排在最上面（ACC-v3-egress-03）。
-    const eg = data.egress;
-    if (eg?.pausedCount) {
-      const a = eg.paused[0];
-      const place = (x) => `${x?.countryName ?? "?"}${x?.city ? " " + x.city : ""}`;
-      out.push(hint(`出口位置变了：平时在${esc(place(a.baseline))}，现在是${esc(place(a.now))}。` +
-        `${esc([...new Set(eg.paused.map((x) => pfName(x.platform)))].join("、"))}先暂停发布，已确认的不会丢。`,
-        btnLink("system.html#tab=devices", "去处理"), { attrs: " data-egress-todo" }));
+    for (const item of data.egress?.notices ?? []) {
+      const confirming = item.confirmationCode && ipSteps.get(item.line) === item.confirmationCode;
+      const button = (action, label, disabled = false) =>
+        `<button class="btn" type="button" data-ip-action="${action}" data-ip-line="${esc(item.line)}"${ipBusy || disabled ? " disabled" : ""}>${label}</button>`;
+      const places = item.accountPlaces.map((a) => `<div class="sub">${esc(pfName(a.platform))} ${esc(a.handle)}平时在${esc(a.place)}</div>`).join("");
+      const words = `<b>${esc(item.title)}</b>${places}<div class="sub">${esc(item.detail)}</div>` +
+        (item.reason ? `<div class="sub">${esc(item.reason)}</div>` : "") +
+        (confirming ? `<div class="sub">${esc(item.consequence)}</div>` : "");
+      out.push(hint(words, confirming
+        ? button("back", "取消") + button("accept", "继续用新位置")
+        : button("ask", "是我换了地方", !item.confirmationCode), { attrs: " data-egress-todo" }));
     }
     // 视频号登录过期：提前放在这里，不等到发布失败才知道。
     for (const r of data.relogin ?? []) {
@@ -469,6 +474,36 @@
         `<div>${staleTasks.map((task) => taskBlock(task, false)).join("")}</div></details>` : ""));
   }
 
+  async function locationAction(action, line) {
+    if (ipBusy) return;
+    const data = state.data;
+    const item = data.egress?.notices?.find((notice) => notice.line === line);
+    if (!item) return;
+    if (action === "back") { ipSteps.delete(line); return render(); }
+    if (action === "ask") {
+      if (item.confirmationCode) ipSteps.set(line, item.confirmationCode);
+      return render();
+    }
+    const confirmationCode = ipSteps.get(line);
+    if (!confirmationCode || confirmationCode !== item.confirmationCode) return render();
+    ipBusy = true;
+    render();
+    try {
+      await VK.request("/api/egress/accept", {
+        method: "POST", body: { group: data.group?.id, line, confirm: true, confirmationCode },
+      });
+      shell.toast("已把新位置设为平时的位置");
+    } catch (err) {
+      shell.toast(err.message);
+    } finally {
+      ipSteps.delete(line);
+      ipBusy = false;
+      render();
+      await refresh().catch(() => {});
+      await shell.refreshTodo?.(state.data);
+    }
+  }
+
   async function act(fn, okMessage) {
     if (panel.actionBlocked()) return;
     panel.setActionBusy(true);
@@ -548,11 +583,12 @@
   }
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-confirm],[data-stale-send],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
+    const el = event.target.closest("[data-ip-action],[data-confirm],[data-stale-send],[data-skip-work],[data-settle-work],[data-retry],[data-drop],[data-ack],[data-open-studio],[data-edit-command]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     const problem = (id) => state.data.problems?.find((p) => p.publishId === id);
 
+    if (d.ipAction) return locationAction(d.ipAction, d.ipLine);
     if (d.confirm || d.staleSend) {
       const task = tasksOf(state.data).find((t) => t.workId === (d.confirm ?? d.staleSend));
       if (!task) return;
@@ -636,6 +672,22 @@
 
   const editing = () => Boolean(main.querySelector("[data-review-form], [data-stale-confirm-dialog][open], [data-action-controls]:disabled"));
   const canRefreshVerification = () => !editing() && !shell.hasUnsavedInput();
+  let egressRevisionSeen;
+  let readingEgress = false;
+  shell.subscribeStream(async ({ egressRevision }) => {
+    const canDraw = () => !ipBusy && canRefreshVerification();
+    if (!egressRevision || egressRevision === egressRevisionSeen || readingEgress || !canDraw()) return;
+    readingEgress = true;
+    try {
+      if (await refresh({ canDraw }) === false) return;
+      egressRevisionSeen = egressRevision;
+      await shell.refreshTodo?.(state.data);
+    } catch {
+      // 下一帧重新读取位置。
+    } finally {
+      readingEgress = false;
+    }
+  });
   let readingVerification = false;
   shell.subscribeStream(async () => {
     const running = (state.data.scheduled ?? []).some((p) => p.platform === "xiaohongshu" &&
