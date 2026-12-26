@@ -33,7 +33,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { effectiveFailCount, latestVerdict, latestVoidedFailId } from "./agentctl.mjs";
+import { effectiveFailCount, latestVerdict, latestVoidedFailId, parseVerdict, voidedCommentIds } from "./agentctl.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
@@ -1136,6 +1136,7 @@ function rerouteQuotaWorkers(state, ctx, {
       if (err instanceof NoWorkerChannel && startup) {
         startup.unavailable(issue, kind, err, detail);
       } else {
+        if (err.deferRequeue && kind !== "accept") startup?.requeue.set(issue, kind === "rework" ? "changes" : "ready");
         failed(issue, `${source} ${reason}后的改派失败`, err);
       }
     }
@@ -1325,8 +1326,13 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
     if (!entry.review) return false;
     const { pull, head } = entry.review;
     const { comments } = pullView(pull);
-    const verdict = latestVerdict(comments);
-    return Boolean(verdict?.headSha && head.startsWith(verdict.headSha));
+    const voided = voidedCommentIds(comments);
+    const normalizedHead = head.toLowerCase();
+    return comments.some((comment) => {
+      if (voided.has(String(comment.id))) return false;
+      const sha = parseVerdict(comment.body)?.headSha;
+      return sha && normalizedHead.startsWith(sha.toLowerCase());
+    });
   }
 
   function clearStop(entry) {

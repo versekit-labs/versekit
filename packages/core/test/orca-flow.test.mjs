@@ -785,6 +785,8 @@ import { readFileSync } from "node:fs";
 export function effectiveFailCount() {}
 export function latestVerdict() {}
 export function latestVoidedFailId() {}
+export function parseVerdict() {}
+export function voidedCommentIds() {}
 const [command, , role] = process.argv.slice(2);
 if (command === "claim" && role === "rework") {
   const { starts } = JSON.parse(readFileSync(process.env.FAKE_ORCA_STATE, "utf8"));
@@ -1505,6 +1507,29 @@ test("ACC-harness-orca-24：重试也失败就停止第二个 dispatch 并退回
   }
 });
 
+test("ACC-harness-orca-24：额度改派重试失败，确认停止后才将实现退回队列", { skip: posixOnly }, async (t) => {
+  for (const confirmed of [true, false]) {
+    await t.test(confirmed ? "已停止" : "停止未确认", async (t) => {
+      const runner = await offlineTick(t, {
+        issues: [boardIssue(1280, "doing", "bin/orca-flow.mjs")],
+        tasks: [{ ...task("impl", "vk#1280 实现"), spec: "原实现任务书" }],
+        workers: [neonWorker("exhausted", "impl", 1280, [LIMIT], "codex")],
+        unknownStarts: { 1280: ["state", "state"] },
+        stopModes: confirmed ? {} : { "start-2": "exit" },
+      });
+      const { starts, stops, shows, report } = await runner.tick(confirmed ? { expectError: /turn_start_unobserved/ } : {});
+      assert.deepEqual(starts.map(({ dispatchId, retryOf }) => [dispatchId, retryOf]), [
+        ["start-1", null], ["start-2", "start-1"],
+      ]);
+      assert.deepEqual(stops, ["exhausted", "start-1", "start-2"]);
+      assert.deepEqual(shows, confirmed ? ["start-1", "start-2"] : ["start-1"]);
+      assert.deepEqual(report.dispatched, []);
+      assert.deepEqual(runner.labelChanges, confirmed ? [[1280, "s:ready"]] : []);
+      assert.equal(report.needsCoordinator.length, 1);
+    });
+  }
+});
+
 test("ACC-harness-orca-24：已有 retry-of 时换成刚停的 dispatch，保留工作区文件和提交", { skip: posixOnly }, async (t) => {
   const cwd = mkdtempSync(join(testState, "orca-retry-wt-"));
   execFileSync("git", ["init", "--quiet"], { cwd });
@@ -1603,24 +1628,30 @@ test("ACC-harness-orca-25：复用终端时仅在停止确认后改派，改派�
 });
 
 test("ACC-harness-orca-25：已有完成回执或当前 head 判定时交协调器核对", { skip: posixOnly }, async (t) => {
-  for (const result of ["worker_done", "verdict"]) {
+  for (const result of ["worker_done", "当前 head 判定后到达旧 head 判定", "当前 head 判定已作废"]) {
     await t.test(result, async (t) => {
       const completed = result === "worker_done";
+      const voided = result === "当前 head 判定已作废";
+      const verdict = (id, head, status) => ({
+        id, body: `verdict: ${status.toUpperCase()}\nround: 1\nhead_sha: ${head}\nacceptance:\n  - id: ACC-harness-orca-25\n    status: ${status}`,
+      });
+      const commentsAfterStop = completed ? [] : [verdict(1, testHead, voided ? "fail" : "pass"), verdict(2, "b".repeat(40), "pass")];
+      if (voided) commentsAfterStop.push({ id: 3, body: "<!-- agent-verdict-void -->\nvoids: 1" });
       const runner = await offlineTick(t, {
         issues: [boardIssue(1280, "review")],
         pulls: [{ number: 1316, body: "Closes #1280", head: { ref: "issue-1280", sha: testHead } }],
         comments: { 1316: [] },
         prViews: { 1316: {
-          headRefName: "issue-1280", comments: [],
-          commentsAfterStop: completed ? [] : [{ body: `verdict: PASS\nhead_sha: ${testHead}\nacceptance:\n  - id: ACC-harness-orca-25\n    status: pass` }],
+          headRefName: "issue-1280", comments: [], commentsAfterStop,
         } },
         stopModes: completed ? { "start-1": "completed" } : {}, unknownStarts: { 1280: ["state"] }, acceptMax: 1,
       });
       const { starts, stops, report, tasks } = await runner.tick();
-      assert.equal(starts.length, 1);
+      assert.equal(starts.length, voided ? 2 : 1);
       assert.deepEqual(stops, ["start-1"]);
-      assert.deepEqual(report.dispatched, []);
-      assert.match(report.needsCoordinator[0].body, /已有完成回执或当前 head 的验收判定/);
+      assert.equal(report.dispatched.length, voided ? 1 : 0);
+      if (voided) assert.deepEqual(report.needsCoordinator, []);
+      else assert.match(report.needsCoordinator[0].body, /已有完成回执或当前 head 的验收判定/);
       if (completed) {
         assert.equal(tasks[0].result, "原 worker 的 worker_done");
         assert.equal((await runner.tick()).starts.length, 1);
