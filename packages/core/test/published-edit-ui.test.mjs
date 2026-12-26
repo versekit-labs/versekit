@@ -156,7 +156,7 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   const publishes = [
     { id: "invalid", platform: "bilibili", state: "failed", error: {
       code: "asset_invalid",
-      message: "[asset_invalid] 素材读不到 ENOENT：'/Users/demo/my clip.mp4'、C:\\素材\\视频.mp4。请检查 https://example.invalid/help?token=local#debug <提示>",
+      message: "[asset_invalid] 素材读不到 ENOENT：'/Users/demo/my clip.mp4'、C:\\素材\\视频.mp4、exports/cut.mp4。请检查 https://example.invalid/help/index.html?token=local#debug <提示>",
     } },
     { id: "missing", platform: "xiaohongshu", state: "blocked", error: { code: "auth", message: "  " } },
     { id: "long", platform: "tiktok-api", state: "expired", error: { code: "timeout", message: long } },
@@ -165,8 +165,8 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   ];
   const { main, click } = await openPage("work", { "/api/works/w1": failedWork(publishes) });
   const invalid = platformRow(main.innerHTML, "invalid");
-  assert.match(invalid, /素材读不到.*https:\/\/example\.invalid\/help &lt;提示&gt;/);
-  assert.doesNotMatch(invalid, /asset_invalid|ENOENT|\/Users|视频\.mp4|token=local|#debug|出了问题/);
+  assert.match(invalid, /素材读不到.*https:\/\/example\.invalid\/help\/index\.html &lt;提示&gt;/);
+  assert.doesNotMatch(invalid, /asset_invalid|ENOENT|\/Users|视频\.mp4|exports\/|token=local|#debug|出了问题/);
   assert.match(platformRow(main.innerHTML, "missing"), /没发出去，原因没记下来/);
   assert.match(platformRow(main.innerHTML, "long"), /class="say bad failure-reason"/);
   assert.match(source("work.html"), /\.plat-row \.failure-reason\{[^}]*-webkit-line-clamp:2;[^}]*overflow:hidden/);

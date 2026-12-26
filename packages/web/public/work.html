@@ -237,6 +237,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+/gi, (url) => url.split(/[?#]/, 1)[0])
       .replace(/(["'`])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?[\\/])[^\r\n]*?\1/gi, "文件")
       .replace(/(?<![\w:/])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/)[^\s<>"'`，。；：！？、（）()[\]]+/gi, "文件")
+      .replace(/(?<![\p{L}\p{N}_.:/\\-])(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.\w+/gu, "文件")
       .replace(/\b(?:ERR_[A-Z_0-9]+|ENOENT|EACCES|EPERM|EEXIST|EISDIR|ENOTDIR|ETIMEDOUT|ECONNRESET|ECONNREFUSED)\b/g, "")
       .replace(/\[\s*\]|\(\s*\)|（\s*）/g, "")
       .replace(/^[\s:：,，;-]+|[\s:：,，;-]+$/g, "")
