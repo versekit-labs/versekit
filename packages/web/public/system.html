@@ -623,7 +623,7 @@
       case "win":
         return accSub(`<div class="how"><b role="status">${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${lg.opening ? alt() : alt(qr, sms)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
       case "windowfail":
-        return accSub(`<p role="status">${esc(lg.text)}</p><span class="acts">${cancel}${B(`data-retrywindow="${id}"`, "重试", "btn pri")}</span>`, "bad");
+        return accSub(`<p role="status">${esc(lg.text)}</p><span class="acts">${cancel}${B(`data-window-retry="${id}"`, "重试")}</span>`, "bad");
       case "auth": {
         const platform = OFFICIAL[a.platform].name;
         const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
@@ -2368,7 +2368,7 @@
       startLogin(d.login);
     }
     else if (d.loginmode) startLogin(d.id, d.loginmode);
-    else if (d.retrywindow) startWindow(d.retrywindow);
+    else if (d.windowRetry) startWindow(d.windowRetry);
     else if (d.smssend) smsSend(d.smssend);
     else if (d.smsresend) smsSend(d.smsresend, true);
     else if (d.smsgo) smsVerify(d.smsgo);
