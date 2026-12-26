@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { after, before, test } from "node:test";
 import { inspect } from "node:util";
-import { ROUTE_REASONS, isRoute, resolveRoute, routeAllows, routeProxy } from "../src/network-route.mjs";
+import { ROUTE_REASONS, isRoute, resolveDomesticRoute, resolveRoute, routeAllows, routeProxy } from "../src/network-route.mjs";
 import { createTransport } from "../src/network-transport.mjs";
 import { readSystemProxy } from "../src/system-proxy.mjs";
 
@@ -52,6 +52,19 @@ function assertUnknown(r, source, reason, label) {
   assert.equal(routeAllows(r, `https://127.0.0.1:${fakes.target.address().port}/`), false, label);
   assert.deepEqual([fakes.proxy.hits, fakes.target.hits], [0, 0], label);
 }
+
+test("ACC-net-route-02 国内线路忽略代理设置，只有国内 system 开关使线路不可用", () => {
+  const env = { HTTPS_PROXY: P(), https_proxy: "other.test:80", NO_PROXY: "api.video.test" };
+  const direct = resolveDomesticRoute({ env, salt: SALT });
+  assert.deepEqual(brief(direct), ["direct", null, "domestic_direct"]);
+  assert.equal(isRoute(direct), true);
+  assert.equal(Object.isFrozen(direct), true);
+  assert.equal(routeProxy(direct), null);
+  assert.equal(routeAllows(direct, "https://cdn.other.test/"), true);
+  env.HIFABU_DOMESTIC_PROXY = "system";
+  assertUnknown(resolveDomesticRoute({ env, salt: SALT }), "env", "domestic_proxy_system");
+  assert.equal(routeAllows(direct, "https://cdn.other.test/"), true);
+});
 
 test("选路表：能确定的几种", async () => {
   const p = P();
