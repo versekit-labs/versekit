@@ -255,8 +255,19 @@ test("ACC-net-route-01/03 假 biliup 的继承环境、固定快照和封面回�
 
 test("ACC-net-route-02 线路不可用时停止，已有提交记录优先转结果待确认", async (t) => {
   const target = seed();
-  changeEnv(t, { HIFABU_DOMESTIC_PROXY: "system", HTTPS_PROXY: "http://private-proxy.test:8080" });
+  // Give ready() a valid executable path on Windows as well as POSIX. Nothing may start it.
+  changeEnv(t, {
+    HIFABU_BILIUP_BIN: process.execPath,
+    HIFABU_DOMESTIC_PROXY: "system",
+    HTTPS_PROXY: "http://private-proxy.test:8080",
+  });
   const route = domesticRoute({ env: process.env });
+  const noSpawn = t.mock.method(childProcess, "execFile", () => assert.fail("线路不可用时不应启动 biliup"));
+  syncBuiltinESMExports();
+  t.after(() => {
+    noSpawn.mock.restore();
+    syncBuiltinESMExports();
+  });
   const noFetch = t.mock.method(globalThis, "fetch", () => assert.fail("线路不可用时不应请求"));
   const noConnect = t.mock.method(net, "connect", () => assert.fail("线路不可用时不应连接"));
   const ledger = publishSubmissionLedger("bilibili");
@@ -296,6 +307,7 @@ test("ACC-net-route-02 线路不可用时停止，已有提交记录优先转结
   assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(runId).state, "done");
   assert.equal(noFetch.mock.callCount(), 0);
   assert.equal(noConnect.mock.callCount(), 0);
+  assert.equal(noSpawn.mock.callCount(), 0);
   assert.deepEqual(calls(), []);
 });
 
