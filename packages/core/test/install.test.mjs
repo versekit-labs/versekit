@@ -438,16 +438,28 @@ test("ACC-install-03：下载失败——退出码非 0 并指出文件", { skip
 });
 
 test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重试后清理半截文件", { skip: posixOnly, timeout: 60000 }, async (t) => {
-  for (const [scenario, succeeds, corrupt, ignoresRange] of [
-    ["中途断线后续传并通过校验", true, false, false],
-    ["续传后的 SHA-256 不符时丢弃并从头下载", true, true, false],
-    ["镜像忽略 Range 时从头下载", true, false, true],
-    ["持续断线时报告下载失败并清理半截文件", false, false, false],
+  const retryBin = join(WORK, "retry-bin");
+  mkdirSync(retryBin);
+  writeFileSync(join(retryBin, "sleep"), `#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = "2" ]; then
+  printf '%s\\n' "$1" >> "$RETRY_SLEEP_LOG"
+else
+  command -p sleep "$@"
+fi
+`, { mode: 0o755 });
+
+  for (const [scenario, succeeds, corrupt, ignoresRange, retrySleeps] of [
+    ["中途断线后续传并通过校验", true, false, false, 1],
+    ["续传后的 SHA-256 不符时丢弃并从头下载", true, true, false, 1],
+    ["镜像忽略 Range 时从头下载", true, false, true, 2],
+    ["持续断线时报告下载失败并清理半截文件", false, false, false, 5],
   ]) {
     await t.test(scenario, async (t) => {
       const h = await newHome(t);
       const downloads = join(h.home, "downloads");
       mkdirSync(downloads);
+      const retryLog = join(h.home, "retry-sleep.log");
+      writeFileSync(retryLog, "");
       const offsets = [];
       let halfway;
       serveNode = (req, res, body) => {
@@ -470,7 +482,9 @@ test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重
       };
       t.after(() => { serveNode = undefined; });
 
-      const r = await sh(h, "bash", [join(WORK, "release-install.sh")], { env: { TMPDIR: downloads } });
+      const r = await sh(h, "bash", [join(WORK, "release-install.sh")], {
+        env: { TMPDIR: downloads, PATH: `${retryBin}:${h.env.PATH}`, RETRY_SLEEP_LOG: retryLog },
+      });
       assert.deepEqual(readdirSync(downloads), []);
       if (succeeds) {
         assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -485,6 +499,7 @@ test("ACC-release-07：安装器续传、校验失败后重下，耗尽五次重
         assert.ok(offsets.slice(1).every((offset, i) => offset > offsets[i]));
         assert.ok(!existsSync(join(h.home, ".versekit")));
       }
+      assert.equal(readFileSync(retryLog, "utf8"), "2\n".repeat(retrySleeps), "每次下载重试前应请求等待 2 秒");
     });
   }
 });
