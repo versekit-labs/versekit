@@ -223,6 +223,7 @@
     cloudNoteAction: null,
     relayForm: null,      // { url, token, busy, note }：接入中转
     relayAsk: false,      // 正在二次确认「断开中转」
+    relayDismissAsk: null,
     fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsBusyKind: null, fsNote: "", fsPaused: false, fsMenu: false, fsDetailsOpen: false, // 飞书通知：/api/channels/feishu/status
   };
   const polls = new Map();
@@ -1091,7 +1092,7 @@
   // ── 接收成片 ───────────────────────────────────────────────────────────────
   const directTransferOnly = (cloud = ui.cloud) => Boolean(cloud?.loggedIn && cloud.relayEnabled === false);
   const relayFailures = () => directTransferOnly() ? [] : ui.relay?.failures ?? [];
-  const relayWaiting = () => directTransferOnly() ? [] : ui.relay?.waiting ?? [];
+  const relayWaiting = () => (ui.relay?.waiting ?? []).filter((row) => !directTransferOnly() || row.route === "direct");
   const waitingForPublisherUpdate = () => directTransferOnly() ? 0 : ui.relay?.waitingForPublisherUpdateCount ?? 0;
   const receiveBroken = () => Boolean(!directTransferOnly() && ((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error")));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
@@ -1102,15 +1103,24 @@
 
   function relayWaitingRows() {
     return relayWaiting().map(({ id, title, reason, errorCode, action }) => {
+      const heading = `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b>`;
+      const disabled = ui.receiving ? " disabled" : "";
+      if (ui.relayDismissAsk === id) {
+        const description = `relay-dismiss-${esc(id)}`;
+        const describedBy = `aria-describedby="${description}"`;
+        return notice("wait", `${heading}<p id="${description}" class="sub">这台发布机不再收这一期，制作机会看到没收下。</p>`,
+          B(`data-relaydismiss-no="${esc(id)}" ${describedBy}`, "取消", "btn", disabled)
+          + B(`data-relaydismiss-yes="${esc(id)}" ${describedBy}`, "确认不收", "btn", disabled));
+      }
       const fix = {
         delivery_group_missing: `建「${esc(action.group)}」组`,
         delivery_group_empty: "去接入账号",
         delivery_plan_row_missing: "到发布方案加上",
       }[errorCode];
-      const disabled = ui.receiving ? " disabled" : "";
       const actions = B(`data-relayfix="${esc(id)}"`, fix, "btn pri", disabled)
-        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled);
-      return notice("wait", `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b><p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
+        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled)
+        + B(`data-relaydismiss="${esc(id)}"`, "不收了", "btn", disabled);
+      return notice("wait", `${heading}<p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
     }).join("");
   }
 
@@ -2048,6 +2058,30 @@
     }
   }
 
+  async function dismissReceiving(id) {
+    if (ui.receiving || ui.relayDismissAsk !== id || !relayWaiting().some((row) => row.id === id)) return;
+    ui.receiving = true;
+    draw();
+    try {
+      await post(`/api/relay/deliveries/${encodeURIComponent(id)}/dismiss`, {});
+      if (ui.relay) ui.relay.waiting = ui.relay.waiting?.filter((row) => row.id !== id);
+      ui.relayDismissAsk = null;
+      window.VKShell?.refreshHealth();
+      toast("这台发布机不再收这一期。");
+    } catch (err) {
+      toast(`没能取消接收：${err.message}`);
+    } finally {
+      ui.receiving = false;
+      draw();
+    }
+  }
+
+  function cancelDismissReceiving(id) {
+    ui.relayDismissAsk = null;
+    draw();
+    main.querySelector(`[data-relaydismiss="${CSS.escape(id)}"]`)?.focus();
+  }
+
   // ── 事件 ────────────────────────────────────────────────────────────────
   document.addEventListener("click", (e) => {
     let redraw = false;
@@ -2066,6 +2100,8 @@
       ui.fsMenu = false;
       draw();
       main.querySelector("[data-fsmenu]")?.focus();
+    } else if (ui.relayDismissAsk && !ui.receiving) {
+      cancelDismissReceiving(ui.relayDismissAsk);
     }
   });
   main.addEventListener("input", (e) => {
@@ -2106,6 +2142,7 @@
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
   const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
+    "[data-relaydismiss],[data-relaydismiss-no],[data-relaydismiss-yes]," +
     "[data-sample-capture],[data-sample-send],[data-sample-delete]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
@@ -2127,6 +2164,13 @@
     else if ("receive" in d) await receiveNow();
     else if (d.relayfix) await fixReceiving(d.relayfix);
     else if (d.relayretry) await retryReceiving(d.relayretry);
+    else if (d.relaydismiss) {
+      if (ui.receiving) return;
+      ui.relayDismissAsk = d.relaydismiss;
+      draw();
+      main.querySelector(`[data-relaydismiss-no="${CSS.escape(d.relaydismiss)}"]`)?.focus();
+    } else if (d.relaydismissNo) cancelDismissReceiving(d.relaydismissNo);
+    else if (d.relaydismissYes) await dismissReceiving(d.relaydismissYes);
     else if ("componentReload" in d) {
       clearTimeout(componentRetryTimer);
       componentRetryTimer = null;
