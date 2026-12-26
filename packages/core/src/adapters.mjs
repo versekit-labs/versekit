@@ -10,7 +10,7 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence, publishSubmissionLedger, submissionTransaction, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
@@ -20,6 +20,7 @@ import { componentBinary } from "./components.mjs";
 import { getAccount, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
 import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
+import { loadRouteSalt } from "./route-salt.mjs";
 
 const PACKAGES = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -272,6 +273,7 @@ function recordNotes(publishId, platform, notes, run) {
 export const RUNNABLE_PUBLISH_STATES = ["queued", "auto_running", "draft_running"];
 
 export function buildHandlers(adapters, {
+  resolveSubmissionRoute,
   log = () => {}, publishTimeoutMs = configuredPublishTimeoutMs(), publishMaxMs = configuredPublishMaxMs(),
 } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
@@ -285,6 +287,19 @@ export function buildHandlers(adapters, {
       return toAdapterError(err);
     }
   };
+
+  // The daemon leaves this unset until auto routing is wired. Legacy never reads the salt.
+  const autoRoute = resolveSubmissionRoute && (async (row) => {
+    const salt = loadRouteSalt();
+    try {
+      const route = await resolveSubmissionRoute({ platform: row.platform, accountId: row.account_id, salt });
+      submissionRouteFingerprint(route);
+      return route;
+    } catch (error) {
+      if (error?.code === "route_conflict") throw new AdapterError("route_conflict");
+      throw new AdapterError("route_unknown", "无法确认投稿线路及其指纹");
+    }
+  });
 
   // The platform lives on the publish row, not on the run: the runner stays platform-agnostic.
   const platformOf = (publishId) =>
@@ -306,7 +321,7 @@ export function buildHandlers(adapters, {
   async function recoverRecordedPublish(row, stillCurrent = () => true, finishRecovery = () => {}) {
     const adapter = byPlatform.get(row.platform);
     const recover = adapter?.adapter.recoverSubmission;
-    if (!recover && !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform)) return null;
+    if (!usesSubmissionLedger(row.platform) && !recover) return null;
     const ledger = publishSubmissionLedger(row.platform);
     const samePublish = () => {
       const current = getPublishRow(row.id);
@@ -316,7 +331,19 @@ export function buildHandlers(adapters, {
     if (!original) return null;
     let ownsRead = false;
     let recovered;
-    if (recover && original.platformId && original.recoveryUntil === undefined) {
+    let route;
+    let routeError;
+    if (original.recoveryUntil > Date.now()) return { skipped: true };
+    const canQuery = row.platform !== "bilibili" && recover && original.platformId && original.recoveryUntil === undefined;
+    if (autoRoute && original.routeFingerprint) {
+      try {
+        route = await autoRoute(row);
+      } catch (error) {
+        routeError = error;
+        log(`[publish] ${row.platform} ${row.id} 无法核对已记录的投稿线路（${error.code}）：${error.message}`);
+      }
+    }
+    if (canQuery && (!autoRoute || (route && route.fingerprint === original.routeFingerprint))) {
       // Spend the one read before talking to the platform. An interrupted read
       // leaves a deadline, after which another worker can record an unknown result.
       original = submissionTransaction(() => samePublish()
@@ -332,7 +359,7 @@ export function buildHandlers(adapters, {
       }, timeoutMs);
       try {
         recovered = await Promise.race([
-          recover({ publishId: row.id, accountId: row.account_id, signal: controller.signal }),
+          recover({ publishId: row.id, accountId: row.account_id, signal: controller.signal, ...(route && { route }) }),
           deadline.promise,
         ]);
       } catch (err) {
@@ -340,8 +367,6 @@ export function buildHandlers(adapters, {
       } finally {
         clearTimeout(timer);
       }
-    } else if (original.recoveryUntil > Date.now()) {
-      return { skipped: true };
     }
     const saveRecovery = () => submissionTransaction(() => {
       const current = samePublish();
@@ -373,9 +398,12 @@ export function buildHandlers(adapters, {
         });
       } else {
         const recorded = adapter && recordedPublishError(adapter, row.id);
-        applyPublishError(row.id, recorded?.code === "result_unconfirmed" ? recorded
+        applyPublishError(row.id, routeError
+          ? new AdapterError("result_unconfirmed", `${routeError.message}。平台可能已收到发布请求，请核对发布结果。`)
+          : recorded?.code === "result_unconfirmed" ? recorded
           : new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。"));
       }
+      if (ownsRead && status !== "failed") ledger.endRecovery(row.id, original);
       finishRecovery();
       const updated = getPublishRow(row.id);
       return { state: updated.state, ...(updated.error_code ? { error: updated.error_code } : {}) };
@@ -386,7 +414,9 @@ export function buildHandlers(adapters, {
       if (!ownsRead) throw err;
       // A failed writeback must not open a second read. Keep the spent marker
       // and let the next sweep record the unconfirmed outcome.
-      ledger.endRecovery(row.id, original);
+      submissionTransaction(() => {
+        if (samePublish()) ledger.endRecovery(row.id, original);
+      });
       throw err;
     }
   }
@@ -395,9 +425,11 @@ export function buildHandlers(adapters, {
     handlers.recoverRecordedPublish = recoverRecordedPublish;
     handlers.recordedPublishError = ({ id, platform }) => {
       const adapter = byPlatform.get(platform);
-      return adapter && recordedPublishError(adapter, id);
+      return (adapter && recordedPublishError(adapter, id)) ??
+        (usesSubmissionLedger(platform) && publishSubmissionLedger(platform).hasPublishClick(id)
+          ? new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。") : null);
     };
-    handlers.publish = async (run) => {
+    handlers.publish = async (run, _budget, execution) => {
       const publishId = run.target_id;
       const row = getPublishRow(publishId);
       if (!row) throw new Error(`找不到发布：${publishId}`);
@@ -425,20 +457,29 @@ export function buildHandlers(adapters, {
         return { state: current.state, error: current.error_code };
       }
 
-      const adapter = adapterFor(publishId);
-      // 租约重领时，先保留上次点击的未确认结果，无论账号或文案后来发生了什么变化。
+      // 租约重领时，先保留上次提交的未确认结果，无论账号或文案后来发生了什么变化。
       const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
-      const stillCurrent = () => !tracked || !run.id || Boolean(open().prepare(
-        "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=?",
-      ).get(run.id, run.attempts ?? 0));
-      const recorded = recordedPublishError(adapter, publishId);
-      if (tracked || (recorded && adapter.adapter.recoverSubmission)) {
-        const recovered = await recoverRecordedPublish(row, stillCurrent);
+      const usesLedger = usesSubmissionLedger(row.platform);
+      const stillCurrent = () => !usesLedger || !run.id || (
+        execution ? execution.stillCurrent() : (!tracked && run.lease_until == null) || Boolean(open().prepare(
+          "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?",
+        ).get(run.id, run.attempts ?? 0, run.heartbeat_at ?? null, run.lease_until ?? null))
+      );
+      const registered = byPlatform.get(row.platform);
+      if (usesLedger || registered?.adapter.recoverSubmission) {
+        const recovered = await recoverRecordedPublish(row, stillCurrent, execution?.finishRecorded);
+        if (recovered?.skipped && stillCurrent()) throw new AdapterError("result_unconfirmed", "发布结果尚未确认，等待核对平台记录");
         if (recovered) return recovered;
       }
+      const adapter = adapterFor(publishId);
+      const recorded = recordedPublishError(adapter, publishId);
       if (recorded) {
-        applyPublishError(publishId, recorded);
-        return { state: getPublishRow(publishId)?.state, error: recorded.code };
+        const saveRecorded = () => {
+          if (!stillCurrent()) return { skipped: true };
+          applyPublishError(publishId, recorded);
+          return { state: getPublishRow(publishId)?.state, error: recorded.code };
+        };
+        return usesLedger ? submissionTransaction(saveRecorded) : saveRecorded();
       }
 
       // 暂停中的账号不再发（#143）：TikTok 判了 spam_risk_* / 活跃用户上限后，账号已被暂停；
@@ -495,12 +536,14 @@ export function buildHandlers(adapters, {
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
       if (!stillCurrent()) return { skipped: true };
       if (row.state === "queued") {
-        if (tracked && run.id) {
-          submissionTransaction(() => {
-            if (!stillCurrent()) return;
+        if (usesLedger && run.id) {
+          const started = submissionTransaction(() => {
+            if (!stillCurrent()) return false;
             transitionPublish(publishId, running);
-            recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
+            if (tracked) recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
+            return true;
           });
+          if (!started) return { skipped: true };
         } else transitionPublish(publishId, running);
       }
 
@@ -556,11 +599,15 @@ export function buildHandlers(adapters, {
       startMaxTimer();
       reportProgress();
       let input;
-      const runAdapter = Promise.resolve().then(() => {
+      const runAdapter = Promise.resolve().then(async () => {
+        const route = usesLedger && autoRoute ? await autoRoute(row) : undefined;
+        controller.signal.throwIfAborted();
+        if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
-          ...(tracked ? { beforeSubmit: () => {
+          ...(route && { route }),
+          ...(usesLedger ? { beforeSubmit: () => {
             if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
           } } : {}),
           ...(row.platform === "bilibili" && { queued: true }),
@@ -606,7 +653,7 @@ export function buildHandlers(adapters, {
           ? applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" })
           : null;
         savingResult = true;
-        const applied = tracked ? submissionTransaction(saveResult) : saveResult();
+        const applied = usesLedger ? submissionTransaction(saveResult) : saveResult();
         savingResult = false;
         if (!applied) return { skipped: true };
         if (result?.notice?.code) recordNotice(publishId, result.notice);
@@ -633,7 +680,7 @@ export function buildHandlers(adapters, {
         if (tracked) {
           const submission = publishSubmissionLedger(row.platform).read(publishId);
           // 已保存的编号可以交给清扫流程只读核对一次，底层查询错误不决定是否核对。
-          if (submission && (savingResult || (err?.code === "result_unconfirmed" &&
+          if (submission && (savingResult || ((autoRoute || err?.code === "result_unconfirmed") &&
               submission.platformId && submission.recoveryUntil === undefined && adapter.adapter.recoverSubmission))) {
             if (err.cause?.code === "auth") {
               recordAccountHealth(row.account_id, { state: "expired" });
@@ -652,15 +699,26 @@ export function buildHandlers(adapters, {
           const acct = open().prepare("SELECT * FROM account WHERE id = ?").get(row.account_id);
           recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
         }
-        const saveError = () => stillCurrent() ? applyPublishError(publishId, err) : null;
-        const disposition = tracked ? submissionTransaction(saveError) : saveError();
+        const saveError = () => {
+          if (!stillCurrent()) return null;
+          const recordedSubmission = usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId);
+          if (recordedSubmission && err?.code !== "result_unconfirmed" && (autoRoute || row.platform === "bilibili")) {
+            err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
+          }
+          const disposition = applyPublishError(publishId, err);
+          if (recordedSubmission && disposition.code === "result_unconfirmed") execution?.finishRecorded();
+          return disposition;
+        };
+        const disposition = usesLedger ? submissionTransaction(saveError) : saveError();
         if (!disposition) return { skipped: true };
         const evidence = err?.evidence?.kind === "douyin_description"
           ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
           : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
             ? { screenshot: err.evidence }
             : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
-        if (evidence || notes.size || (row.platform === "bilibili" && disposition.retryable)) {
+        const reservationFailed = err instanceof SubmissionReservationError;
+        if (reservationFailed) log(`[publish] ${adapter.platform} ${publishId} ${err.message}（${err.code}）`);
+        if (reservationFailed || evidence || notes.size || (row.platform === "bilibili" && disposition.retryable)) {
           emit({
             type: "publish.attempt_failed",
             severity: "warn",

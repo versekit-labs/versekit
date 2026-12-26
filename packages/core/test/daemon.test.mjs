@@ -2,28 +2,35 @@
 // bad args are 400 not 500, and the unix socket behaves exactly like the loopback port.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { request } from "node:http";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { doctorReport, readNetworkDoctor } from "../src/doctor.mjs";
+import { createCoreHandlers } from "../src/handlers.mjs";
+import { readSystemProxy } from "../src/system-proxy.mjs";
+import { proxyFor } from "../../adapter-youtube/src/proxy.mjs";
 import { Writable } from "node:stream";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-daemon-"));
 process.env.HIFABU_HOME = HOME;
 
 const core = await import("../src/index.mjs");
-const { startDaemon, coerceArgs, createDispatcher, canClaimInternationalPublish } = await import("../src/daemon.mjs");
+const { startDaemon, coerceArgs, createDispatcher, canClaimInternationalPublish, DOCTOR_NETWORK_IPC, DOCTOR_ADDRESSES_IPC } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 
 let daemon;
 let base;
 
-const unix = (method, path, body) =>
+const unix = (method, path, body, socketPath = daemon.socketPath) =>
   new Promise((resolve, reject) => {
     const payload = body ? JSON.stringify(body) : null;
     const req = request(
       {
-        socketPath: daemon.socketPath,
+        socketPath,
         path,
         method,
         headers: payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {},
@@ -491,9 +498,9 @@ test("/media 的访问控制和 /api 一样：非本机请求拿不到任何字�
   assert.equal(local.body, "0123456789abcdef");
 });
 
-test("GET /api/stream 推实时状态，第一帧就带队列与通道", async () => {
+async function firstStateFrame(port) {
   const res = await new Promise((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port: daemon.port, path: "/api/stream", headers: { accept: "text/event-stream" } }, resolve);
+    const req = request({ host: "127.0.0.1", port, path: "/api/stream", headers: { accept: "text/event-stream" } }, resolve);
     req.on("error", reject);
     req.end();
   });
@@ -511,11 +518,15 @@ test("GET /api/stream 推实时状态，第一帧就带队列与通道", async (
     });
   });
 
-  const frame = JSON.parse(dataLine);
+  res.destroy();
+  return JSON.parse(dataLine);
+}
+
+test("GET /api/stream 推实时状态，第一帧就带队列与通道", async () => {
+  const frame = await firstStateFrame(daemon.port);
   assert.ok(frame.status.queue && typeof frame.status.queue.queued === "number");
   assert.ok(Array.isArray(frame.publishes));
   assert.ok(Array.isArray(frame.runs));
-  res.destroy();
 });
 
 test("#245：HTTP 错误体有结构化细节才带（suggestedAt / publishId / problems），code 和 message 不变", async () => {
@@ -589,4 +600,148 @@ test("ACC-intl-submit-09 回滚窗口覆盖 shell 与 Windows 暂存顺序、成
   assert.equal(canClaim(), true);
   live.add(42);
   assert.equal(canClaim(), false, "安装器活着时持续暂停");
+});
+
+test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地址", async () => {
+  const exec = promisify(execFile);
+  const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
+  const cliEnv = { ...process.env, HTTPS_PROXY: "http://terminal-only.test:9331", NO_PROXY: "*" };
+  const runDoctor = (...args) => exec(process.execPath, [cli, "doctor", ...args], { env: cliEnv, timeout: 15_000 });
+  const secrets = /private-doctor\.test|not-for-output|7349|pac-secret|terminal-only\.test|9331/;
+  const privateSocket = process.platform !== "win32";
+  const logs = [];
+  let privateReads = 0;
+  let fail = false;
+  const options = { proxyFor, targets: () => ["https://video.test"] };
+  const networkDoctor = ({ includeAddresses }) => {
+    if (includeAddresses) privateReads += 1;
+    if (fail) throw Object.assign(new Error("not-for-output"), { cause: "private-doctor.test:7349" });
+    return readNetworkDoctor({
+      official: { youtube: options, tiktokApi: options },
+      env: { HTTPS_PROXY: "https://service:not-for-output@private-doctor.test:7349" },
+      nodeEnvProxy: false,
+      readSystem: () => readSystemProxy({
+        platform: "darwin",
+        run: async () => "<dictionary> {\nProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : https://pac.test/pac-secret\n}",
+      }),
+      includeAddresses,
+    });
+  };
+  const doctor = async () => doctorReport(await networkDoctor({ includeAddresses: false }));
+  const socketFetch = (path) => unix("GET", path, null, d.socketPath);
+  const d = await startDaemon({
+    offline: true,
+    port: 0,
+    log: (message) => logs.push(message),
+    handlers: { ...createCoreHandlers({ doctor }), doctor },
+    doctor,
+    networkDoctor,
+  });
+  try {
+    const http = `http://127.0.0.1:${d.port}`;
+    for (const method of ["GET", "POST"]) {
+      const res = await fetch(`${http}${DOCTOR_ADDRESSES_IPC}?local=true`, {
+        method, headers: { host: "localhost", "x-vk-origin": "cli", "x-local": "true" },
+      });
+      assert.equal(res.status, 404);
+      assert.doesNotMatch(await res.text(), secrets);
+    }
+    assert.equal((await fetch(`${http}${DOCTOR_NETWORK_IPC}`)).status, 404);
+
+    const httpDoctor = await (await fetch(`${http}/api/doctor`)).json();
+    const ipcDoctor = (await socketFetch(DOCTOR_NETWORK_IPC)).body;
+    assert.deepEqual(ipcDoctor.network, httpDoctor.network);
+    assert.deepEqual(Object.keys(ipcDoctor), ["network"]);
+    assert.equal(httpDoctor.network.youtube.protocol, "HTTPS CONNECT");
+    assert.match(httpDoctor.checks.find(({ id }) => id === "proxy").detail, /未验证出口/);
+    const { stdout, stderr } = await runDoctor();
+    assert.deepEqual(JSON.parse(stdout).network, httpDoctor.network);
+
+    const setup = await (await fetch(`${http}/api/setup`)).json();
+    const stream = await firstStateFrame(d.port);
+    assert.ok(setup.steps.length);
+    assert.ok(stream.setup.steps.length);
+    assert.doesNotMatch(JSON.stringify({ httpDoctor, ipcDoctor, stdout, stderr, setup, stream }), secrets);
+    assert.equal(privateReads, 0);
+
+    const human = await runDoctor("--human");
+    assert.doesNotMatch(human.stdout + human.stderr, /not-for-output|pac-secret|terminal-only\.test/);
+    if (privateSocket) {
+      assert.equal(statSync(d.socketPath).mode & 0o777, 0o600);
+      assert.equal(statSync(dirname(d.socketPath)).mode & 0o077, 0);
+      assert.match(human.stdout, /private-doctor\.test:7349/);
+      assert.equal(privateReads, 1);
+
+      const folder = dirname(d.socketPath);
+      chmodSync(folder, 0o755);
+      try {
+        assert.equal((await socketFetch(DOCTOR_ADDRESSES_IPC)).status, 404);
+        assert.equal((await socketFetch(DOCTOR_NETWORK_IPC)).status, 200);
+        assert.equal(privateReads, 1);
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+
+      if (process.platform === "darwin") {
+        await exec("/usr/bin/xattr", ["-w", "hifabu.test", "fixture", folder]);
+        await exec("/bin/chmod", ["+a", "everyone allow search", folder]);
+        try {
+          assert.equal((await socketFetch(DOCTOR_ADDRESSES_IPC)).status, 404);
+          assert.equal((await socketFetch(DOCTOR_NETWORK_IPC)).status, 200);
+          assert.equal(privateReads, 1);
+        } finally {
+          await exec("/bin/chmod", ["-a", "everyone allow search", folder]);
+          await exec("/usr/bin/xattr", ["-d", "hifabu.test", folder]);
+        }
+      }
+
+      if (process.platform === "linux" && process.env.GITHUB_ACTIONS === "true") {
+        const probe = `
+          const http = require("node:http");
+          http.get({ socketPath: process.argv[1], path: process.argv[2] })
+            .on("response", () => process.exitCode = 1)
+            .on("error", (error) => { if (error.code !== "EACCES") process.exitCode = 2; });`;
+        await exec("sudo", ["-n", "-u", "nobody", "--", process.execPath, "-e", probe, d.socketPath, DOCTOR_ADDRESSES_IPC], {
+          cwd: tmpdir(), timeout: 5000,
+        });
+      }
+    } else {
+      // Even the service user gets 404 on a pipe whose DACL Node cannot verify.
+      assert.doesNotMatch(human.stdout + human.stderr, secrets);
+      assert.equal((await socketFetch(DOCTOR_ADDRESSES_IPC)).status, 404);
+      assert.equal(privateReads, 0);
+    }
+
+    fail = true;
+    const error = await socketFetch(DOCTOR_NETWORK_IPC);
+    assert.equal(error.status, 503);
+    assert.deepEqual(error.body.error, { code: "route_unknown", message: "无法取得后台线路判定" });
+    const db = core.open({ readonly: true });
+    assert.doesNotMatch(JSON.stringify({
+      error,
+      logs,
+      events: db.prepare("SELECT * FROM event").all(),
+      audit: db.prepare("SELECT * FROM command_audit").all(),
+    }), secrets);
+  } finally {
+    await d.close();
+  }
+
+  const old = await startDaemon({
+    offline: true,
+    port: 0,
+    handlers: { doctor: () => ({ ok: true, checks: [{ id: "proxy", detail: "private-doctor.test:7349" }] }) },
+  });
+  try {
+    const fallback = await runDoctor();
+    assert.equal(JSON.parse(fallback.stdout).network.youtube.available, null);
+    assert.doesNotMatch(fallback.stdout + fallback.stderr, secrets);
+  } finally {
+    await old.close();
+  }
+
+  const stopped = await runDoctor();
+  assert.equal(JSON.parse(stopped.stdout).network.youtube.available, null);
+  assert.match(stopped.stdout, /无法从发布机后台获取线路判定/);
+  assert.doesNotMatch(stopped.stdout + stopped.stderr, secrets);
 });

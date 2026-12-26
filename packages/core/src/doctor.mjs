@@ -9,24 +9,123 @@ import { COPY_LIMITS, unverifiedCopyPlatforms } from "./store.mjs";
 import { COVER_SPECS } from "./plan-rules.mjs";
 import { coverPlatformLabel } from "./cover-selection.mjs";
 import { componentBinary, componentUnavailable } from "./components.mjs";
+import { readSystemProxy, systemProxyConfig } from "./system-proxy.mjs";
+import { ROUTE_REASONS } from "./network-route.mjs";
 
 /** 这些红灯不阻塞使用（还没配账号、还没配对通道），所以不算整体失败。 */
 export const OPTIONAL_CHECKS = ["copy_limits", "cover_specs", "adapters", "channel_feishu", "browser_profile", "accounts", "daemon", "account_probe", "proxy", "biliup"];
 
-/** 当前生效的代理：只给主机和端口，绝不带账号密码（ACC-tiktok-api-07）。 */
-export function proxySummary(env = process.env) {
-  const pick = (n) => env[n] || env[n.toLowerCase()] || "";
-  const found = [];
-  for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]) {
-    const raw = pick(name);
-    if (!raw) continue;
-    try {
-      found.push(`${name}=${new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`).host}`);
-    } catch {
-      found.push(`${name}=（格式无法解析）`);
+export const NETWORK_LABELS = Object.freeze({
+  youtube: "YouTube 官方接口",
+  tiktokApi: "TikTok 官方接口",
+  overseasBrowser: "海外浏览器",
+  domesticBrowser: "国内浏览器",
+  domesticNode: "B 站 Node 请求",
+  biliup: "biliup",
+});
+
+const line = (source, protocol, available, reason) => ({ source, protocol, available, reason });
+const unknown = (source, reason, protocol = null) => line(source, protocol, null, reason);
+
+function proxyEndpoint(raw, defaultPort = 80) {
+  const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`);
+  const port = Number(url.port || (url.protocol === "https:" ? 443 : defaultPort));
+  if (!url.hostname || port === 0) throw new Error("代理地址无效");
+  // Legacy CONNECT decodes these fields before dialing. Never return either one.
+  decodeURIComponent(url.username);
+  decodeURIComponent(url.password);
+  return { scheme: url.protocol.slice(0, -1), host: url.hostname, port };
+}
+
+const direct = (source, reason) => line(source, "直连", true, reason);
+
+function officialRoute({ proxyFor, targets }, { env, nodeEnvProxy, includeAddresses }) {
+  try {
+    const destinations = targets().map((target) => new URL(target));
+    if (destinations.some(({ protocol }) => protocol !== "https:")) {
+      return { route: unknown("后台环境", "官方接口设有非 HTTPS 目标，线路未知") };
+    }
+    const selected = destinations.map((target) => proxyFor(target, env));
+    if (selected.every((proxy) => !proxy)) {
+      if (nodeEnvProxy) return { route: unknown("Node fetch", "启用了 Node 环境代理，fetch 的线路未知") };
+      const bypassed = destinations.some((target) => proxyFor(target, { ...env, NO_PROXY: "", no_proxy: "" }));
+      return { route: direct("后台环境", bypassed ? "已知接口目标均被 NO_PROXY 绕过" : "没有对已知 HTTPS 接口生效的代理变量") };
+    }
+    if (selected.some((proxy) => !proxy)) {
+      return { route: unknown("后台环境", "NO_PROXY 只绕过部分已知接口目标，线路按目标变化") };
+    }
+    const { scheme, host, port } = proxyEndpoint(selected[0]);
+    if (scheme !== "http" && scheme !== "https") {
+      return { route: line("后台环境", scheme.startsWith("socks") ? "SOCKS" : null, false, "官方接口只支持 HTTP / HTTPS CONNECT 代理") };
+    }
+    const variable = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].find((key) => env[key]);
+    return {
+      route: line("后台环境", `${scheme.toUpperCase()} CONNECT`, true, `已知接口目标使用 ${variable}，上传服务返回的新目标会重新选路`),
+      ...(includeAddresses ? { address: { host, port } } : {}),
+    };
+  } catch {
+    return { route: line("后台环境", null, false, "官方接口目标或代理地址无法解析") };
+  }
+}
+
+function browserRoute(system, includeAddresses) {
+  if (system?.status === "none") return { route: direct("系统设置", "系统未启用代理") };
+  const config = systemProxyConfig(system);
+  if (!config || system.status !== "configured") {
+    return { route: unknown("系统设置", ROUTE_REASONS[system?.reason] ?? "读不到系统代理设置") };
+  }
+  if (config.pac) return { route: unknown("系统设置", "浏览器跟随 PAC，实际线路未知", "PAC") };
+  if (config.autoDetect) return { route: unknown("系统设置", "系统启用了自动检测代理，浏览器实际线路未知") };
+  const socks = config.https == null && config.socks != null;
+  const raw = config.https ?? config.socks;
+  if (raw == null) return { route: unknown("系统设置", "只读到其他协议的静态代理，浏览器 HTTPS 线路未知") };
+  try {
+    const { scheme, host, port } = proxyEndpoint(raw, socks ? 1080 : 80);
+    if (!["http", "https", "socks", "socks4", "socks5"].includes(scheme)) {
+      return { route: unknown("系统设置", "浏览器静态代理的协议未知") };
+    }
+    const protocol = socks || scheme.startsWith("socks") ? "SOCKS" : `${scheme.toUpperCase()} CONNECT`;
+    const reason = config.bypass.length ? "浏览器跟随系统静态代理和例外名单，按目标选路" : "浏览器跟随系统静态代理";
+    return {
+      route: line("系统设置", protocol, true, reason),
+      ...(includeAddresses ? { address: { host, port } } : {}),
+    };
+  } catch {
+    return { route: line("系统设置", null, false, "系统静态代理地址无法解析") };
+  }
+}
+
+/** 在发布机后台执行。只在已授权的本机请求中构造 addresses，不放入公开报告。 */
+export async function readNetworkDoctor({
+  official,
+  env = process.env,
+  nodeEnvProxy = env.NODE_USE_ENV_PROXY === "1" || /(?:^|\s)--use-env-proxy(?:\s|$)/.test(env.NODE_OPTIONS ?? "") || process.execArgv.includes("--use-env-proxy"),
+  readSystem = readSystemProxy,
+  includeAddresses = false,
+} = {}) {
+  const system = await readSystem({ env });
+  const browser = browserRoute(system, includeAddresses);
+  const useSystem = env.HIFABU_DOMESTIC_PROXY === "system";
+  const routes = {
+    overseasBrowser: browser,
+    domesticBrowser: useSystem
+      ? { ...browser, route: { ...browser.route, reason: `HIFABU_DOMESTIC_PROXY=system 排障例外：${browser.route.reason}` } }
+      : { route: direct("浏览器启动参数", "国内浏览器固定直连") },
+    domesticNode: { route: nodeEnvProxy
+      ? unknown("Node fetch", "启用了 Node 环境代理，B 站 Node 请求的线路未知")
+      : direct("Node fetch", "B 站 Node 请求使用默认 fetch") },
+    biliup: { route: unknown("biliup 进程", "继承后台环境，实际选路由 biliup 决定") },
+  };
+  for (const key of ["youtube", "tiktokApi"]) {
+    const info = routes[key] = officialRoute(official[key], { env, nodeEnvProxy, includeAddresses });
+    if (system?.status === "configured" && info.route.protocol === "直连") {
+      info.route.reason += "。提醒：系统启用了代理，官方接口仍预计直连";
     }
   }
-  return { found, noProxy: Boolean(pick("NO_PROXY")) };
+  const network = Object.fromEntries(Object.keys(NETWORK_LABELS).map((key) => [key, routes[key].route]));
+  if (!includeAddresses) return { network };
+  const addresses = Object.fromEntries(Object.keys(NETWORK_LABELS).filter((key) => routes[key].address).map((key) => [key, routes[key].address]));
+  return { network, addresses };
 }
 
 export function doctorReport({
@@ -36,7 +135,7 @@ export function doctorReport({
   adapters = [],
   adapterErrors = [],
   now = Date.now(),
-  env = process.env,
+  network = null,
 } = {}) {
   const checks = [];
   const add = (id, ok, detail, next) => checks.push({ id, ok, detail, ...(next ? { next } : {}) });
@@ -51,8 +150,16 @@ export function doctorReport({
   add("database", initialised, initialised ? p.db : "还没有初始化", initialised ? null : "运行 vk init");
   add("schema_version", getMeta("schema_version") === "1", getMeta("schema_version") ?? "（无）", initialised ? null : "运行 vk init");
 
-  const proxy = proxySummary(env);
-  add("proxy", true, proxy.found.length ? `${proxy.found.join("、")}${proxy.noProxy ? "（NO_PROXY 已设置）" : ""}` : "未设置代理（直连）");
+  network ??= Object.fromEntries(Object.keys(NETWORK_LABELS).map((key) => [
+    key, unknown(null, "无法从发布机后台获取线路判定"),
+  ]));
+  const networkDetail = Object.entries(NETWORK_LABELS).map(([key, label]) => {
+    const { source, protocol, available, reason } = network[key];
+    return `${label}：${source ?? "来源未知"}，${protocol ?? "协议未知"}，${available == null ? "未知" : available ? "配置可用" : "配置不可用"}（${reason}）`;
+  });
+  const routes = Object.values(network);
+  add("proxy", routes.some((route) => route.available === true) && routes.every((route) => route.available !== false),
+    `配置与预期走法（未验证出口）。${networkDetail.join("；")}`);
 
   const chrome = browserReady();
   add("chrome", chrome === null, chrome ?? "已找到 Chrome", chrome);
@@ -128,5 +235,6 @@ export function doctorReport({
     passed,
     total: checks.length,
     checks,
+    network,
   };
 }

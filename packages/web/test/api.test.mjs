@@ -93,3 +93,19 @@ test("ACC-words-04 页面源码没有原始请求错误提示", () => {
     assert.doesNotMatch(source(name), /\bHTTP\s+(?:\d+|\$\{)|\bFailed to fetch\b/i, name);
   }
 });
+
+test("ACC-reschedule-05 网页改发布时间总是带浏览器时区，冲突明细和建议时间留在错误上", async () => {
+  const requests = [];
+  const error = { message: "B站：隔得太近", code: "plan_min_gap", suggestedAt: 5, conflicts: [{ publishId: "p1" }], suggestion: [{ publishId: "p1", to: 5 }] };
+  const { api } = loadApi(async (path, options) => {
+    requests.push([path, options.method, JSON.parse(options.body)]);
+    return Response.json({ ok: false, error }, { status: 400 });
+  });
+  const items = [{ publishId: "p1", at: 1, state: "queued", rev: 0, to: 2 }];
+  await assert.rejects(api.reschedulePublishes({ requestId: "r1", items }), (err) => {
+    for (const key of ["message", "code", "suggestedAt", "conflicts", "suggestion"]) assert.equal(JSON.stringify(err[key]), JSON.stringify(error[key]), key);
+    return true;
+  });
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  assert.deepEqual(requests, [["/api/publishes/reschedule", "POST", { requestId: "r1", timeZone, items }]]);
+});

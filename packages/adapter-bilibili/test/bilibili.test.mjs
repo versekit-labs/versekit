@@ -228,7 +228,7 @@ test("ACC-net-route-01/03 假 biliup 的继承环境、固定快照和封面回�
   assert.deepEqual(logged().map(({ command }) => command), ["renew", "upload"]);
   writeFileSync(envLog, "");
 
-  const route = domesticRoute({ env });
+  const route = core.resolveDomesticRoute({ env, salt: core.loadRouteSalt() });
   const routed = seed();
   const cover = join(process.env.HIFABU_HOME, "route-cover.png");
   writeFileSync(cover, "fake cover");
@@ -236,7 +236,15 @@ test("ACC-net-route-01/03 假 biliup 的继承环境、固定快照和封面回�
   const result = await adapter.publish({
     ...routed, route, covers: { "4:3": cover },
     onStep(step) {
-      if (step === "续期 B 站登录") process.env.TEST_BILIUP_ENV = "changed-after-snapshot";
+      const record = publishSubmissionLedger("bilibili").read(routed.publishId);
+      if (step === "续期 B 站登录") {
+        assert.equal(record, null);
+        process.env.TEST_BILIUP_ENV = "changed-after-snapshot";
+      }
+      if (step === "等待视频上传完成") {
+        assert.ok(record.at > 0);
+        assert.equal(record.routeFingerprint, route.fingerprint);
+      }
     },
   });
   assert.match(result.notes[0], /上传封面失败/);
@@ -251,6 +259,73 @@ test("ACC-net-route-01/03 假 biliup 的继承环境、固定快照和封面回�
   process.env.STYLE = "submit";
   await assert.rejects(adapter.publish({ ...seed(), route, covers: { "4:3": cover } }), { code: "result_unconfirmed" });
   assert.deepEqual(calls(), ["renew", "upload", "renew", "upload", "upload", "renew", "renew", "upload"]);
+});
+
+test("ACC-net-route-11 B 站队列使用本机盐，盐缺失时已提交和新稿均不再启动投稿", { skip: posixOnly }, async () => {
+  const resolveSubmissionRoute = ({ salt }) => core.resolveDomesticRoute({ env: {}, salt });
+  const handlers = buildHandlers([validated], { resolveSubmissionRoute });
+  const runner = createRunner({ handlers });
+  const old = seed();
+  process.env.STYLE = "disconnect";
+  queuePublish({ id: old.publishId, accountId: old.accountId });
+  await runner.tick();
+  const ledger = publishSubmissionLedger("bilibili");
+  const submission = ledger.read(old.publishId);
+  assert.ok(submission, JSON.stringify(db().prepare("SELECT state, error_code, error_message FROM publish WHERE id=?").get(old.publishId)));
+  assert.equal(submission.routeFingerprint, resolveSubmissionRoute({ salt: core.loadRouteSalt() }).fingerprint);
+  unlinkSync(join(core.paths().state, "route-salt"));
+
+  // Model the durable state after the CLI already tried to submit but the result was never saved.
+  db().prepare("UPDATE publish SET state='auto_running' WHERE id=?").run(old.publishId);
+  db().prepare("UPDATE run SET state='running', lease_until=0, attempts=1 WHERE target_id=?").run(old.publishId);
+  const fresh = seed();
+  queuePublish({ id: fresh.publishId, accountId: fresh.accountId });
+  await runner.tick();
+
+  assert.deepEqual(calls(), ["renew", "upload"]);
+  assert.equal(db().prepare("SELECT attempts FROM run WHERE target_id=?").get(old.publishId).attempts, 1);
+  assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(old.publishId).error_code, "result_unconfirmed");
+  assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(fresh.publishId).error_code, "route_unknown");
+  assert.equal(ledger.read(fresh.publishId), null);
+});
+
+test("ACC-net-route-11 B 站记录冲突或写入失败时不启动投稿", { skip: posixOnly }, async () => {
+  const ledger = publishSubmissionLedger("bilibili");
+  const route = domesticRoute({ env: {} });
+  const old = seed();
+  assert.ok(ledger.recordPublishClick(old.publishId, 42));
+  await assert.rejects(adapter.publish({ ...old, route: {} }), { code: "result_unconfirmed" });
+  assert.equal(ledger.read(old.publishId).at, 42);
+
+  const missing = seed();
+  await assert.rejects(adapter.publish({ ...missing, route: { kind: "direct" } }), { code: "route_unknown" });
+  assert.equal(ledger.read(missing.publishId), null);
+  assert.deepEqual(calls(), []);
+
+  const competing = seed();
+  await assert.rejects(adapter.publish({
+    ...competing, route,
+    onStep(step) {
+      if (step === "续期 B 站登录") assert.ok(ledger.recordPublishClick(competing.publishId, 43));
+    },
+  }), { code: "result_unconfirmed" });
+  assert.equal(ledger.read(competing.publishId).at, 43);
+
+  const broken = seed();
+  db().exec(`CREATE TEMP TRIGGER failed_submission BEFORE INSERT ON meta
+    WHEN NEW.key GLOB 'publish.submission.bilibili.*' BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END`);
+  try {
+    await assert.rejects(adapter.publish({ ...broken, route }), (error) => {
+      assert.equal(error.code, "flaky_ui");
+      assert.match(error.message, /投稿记录无法写入/);
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+  } finally {
+    db().exec("DROP TRIGGER failed_submission");
+  }
+  assert.equal(ledger.read(broken.publishId), null);
+  assert.deepEqual(calls(), ["renew", "renew"]);
 });
 
 test("ACC-net-route-02 线路不可用时停止，已有提交记录优先转结果待确认", async (t) => {
@@ -827,7 +902,7 @@ test("ACC-bili-auth-03 人工核对确认未发后可明确重发", { skip: posi
   assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "published");
 });
 
-for (const attempts of [0, MAX_ATTEMPTS - 1]) {
+for (const attempts of [0, 1, MAX_ATTEMPTS - 1]) {
   test(`ACC-bili-auth-03 进程退出后租约重领仍待确认（此前已尝试 ${attempts} 次）`, { skip: posixOnly }, async () => {
     const { publishId, accountId } = seed({ state: "auto_running" });
     const runId = queuePublish({ id: publishId, accountId });
@@ -844,7 +919,8 @@ for (const attempts of [0, MAX_ATTEMPTS - 1]) {
 
     now += 101;
     const runner = createRunner({ handlers: buildHandlers([validated]), now: () => now });
-    assert.equal(await runner.tick(), attempts === 0 ? 1 : 0);
+    assert.equal(await runner.tick(), 0);
+    assert.equal(db().prepare("SELECT attempts FROM run WHERE id=?").get(runId).attempts, attempts);
     for (const delay of BACKOFF_MS) {
       now += delay + 1;
       assert.equal(await runner.tick(), 0);

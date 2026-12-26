@@ -11,10 +11,12 @@ import { atomicWrite, atomicWriteSync, readStateFileSync } from "./atomic-file.m
 
 import { readEnv } from "./env.mjs";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { paths, newId, open } from "./index.mjs";
@@ -38,6 +40,8 @@ import { adoptOrphanAccounts } from "../../driver-browser/src/index.mjs";
 const MAX_BODY = 1 << 20;
 const MAX_ASSET = 4 * 1024 * 1024 * 1024; // 4GB：单条视频的上限，超了直接拒绝而不是写满磁盘
 export const DAEMON_START_TIMEOUT_MS = 6000;
+export const DOCTOR_NETWORK_IPC = "/internal/doctor/network";
+export const DOCTOR_ADDRESSES_IPC = "/internal/doctor/addresses";
 
 const WEB_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "web", "public");
 const MIME = {
@@ -658,7 +662,8 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     }
 
     try {
-      const result = (await handler(args)) ?? {};
+      // 改发布时间按来源区分要求（网页必须带时区），只有它需要知道是谁调的。
+      const result = (await (command.name === "publish.reschedule" ? handler(args, { origin }) : handler(args))) ?? {};
       audit({ command, args, origin, actor, result: "ok" });
       log(`[daemon] ${command.name} ok ${Date.now() - started}ms`);
       return send(res, 200, { ...(origin === "web" ? withoutCommandHints(result) : result), ok: result.ok ?? true });
@@ -671,6 +676,9 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       if (Number.isFinite(err.suggestedAt)) detail.suggestedAt = err.suggestedAt;
       if (typeof err.publishId === "string") detail.publishId = err.publishId;
       if (Array.isArray(err.problems)) detail.problems = err.problems;
+      // 一起改时间被拒绝：每条为什么不行、整组建议改到什么时候（ACC-reschedule-05）。
+      if (Array.isArray(err.conflicts)) detail.conflicts = err.conflicts;
+      if (Array.isArray(err.suggestion)) detail.suggestion = err.suggestion;
       // 被最小间隔或每日上限挡住：挡住它的那条（id、作品名、成片名、状态、时间），接口和命令行都能拿到（ACC-confirm-fb-12）。
       if (err.by && typeof err.by === "object") detail.by = err.by;
       // 带问题的平台稿不能确认：哪个平台、什么原因、下一步（ACC-confirm-fb-03）。
@@ -931,7 +939,46 @@ function pidIsAlive(pid) {
   }
 }
 
-async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, offline = false, autoUpdate = null, inbox = null, statsAccess = null }) {
+async function privateSocketDirectory(socketPath) {
+  // Node does not let us set or verify a service-user-only DACL on its Windows pipe.
+  if (process.platform === "win32" || !process.geteuid) return false;
+  try {
+    const directory = dirname(socketPath);
+    const info = lstatSync(directory);
+    if (!info.isDirectory() || info.uid !== process.geteuid() || (info.mode & 0o077) !== 0) return false;
+    // macOS ACLs can grant directory search even when the mode bits deny it.
+    if (process.platform === "darwin") {
+      const { stdout } = await promisify(execFile)("/bin/ls", ["-lde", resolve(directory)], { timeout: 1000 });
+      // Extended attributes can occupy the permission marker even when an ACL is present.
+      return /^d[rwx-]{9}@? +[^\n]+\n$/.test(stdout);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function privateSocketFile(socketPath) {
+  try {
+    const socket = lstatSync(socketPath);
+    return socket.isSocket() && socket.uid === process.geteuid() && (socket.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function listenLocal(server, address) {
+  if (process.platform === "win32") return listen(server, { path: address });
+  // Bind synchronously with private permissions, so the socket is never briefly public.
+  const previous = process.umask(0o177);
+  try {
+    return listen(server, { path: address });
+  } finally {
+    process.umask(previous);
+  }
+}
+
+async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "127.0.0.1", socketPath, runQueue = true, webRoot, channels = [], doctor = null, networkDoctor = null, offline = false, autoUpdate = null, inbox = null, statsAccess = null }) {
   // 离线服务不访问任何外部：登录成功也不探测出口位置（#325）。
   setLoginRecording(!offline);
   if (offline) {
@@ -959,26 +1006,34 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   });
 
   const dispatch = createDispatcher({ handlers, log, doctor, offline, ...(webRoot ? { webRoot } : {}) });
-  const httpServer = createServer(dispatch);
-  const socketServer = createServer(dispatch);
+  const socketAddress = daemonSocketAddress(socketPath);
+  const privateAtBind = networkDoctor && await privateSocketDirectory(socketPath);
+  const listener = (ipc) => async (req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    const includeAddresses = pathname === DOCTOR_ADDRESSES_IPC;
+    if (pathname !== DOCTOR_NETWORK_IPC && !includeAddresses) return dispatch(req, res);
+    const notFound = () => send(res, 404, { ok: false, error: { code: "not_found", message: "没有这个接口" } });
+    if (!ipc || !networkDoctor || req.method !== "GET") return notFound();
+    if (includeAddresses && (!privateAtBind || !privateSocketFile(socketPath) || !await privateSocketDirectory(socketPath))) return notFound();
+    try {
+      const { network, addresses } = await networkDoctor({ includeAddresses });
+      return send(res, 200, includeAddresses ? { network, addresses } : { network });
+    } catch {
+      return send(res, 503, { ok: false, error: { code: "route_unknown", message: "无法取得后台线路判定" } });
+    }
+  };
+  const httpServer = createServer(listener(false));
+  const socketServer = createServer(listener(true));
 
   const closeListeners = () => Promise.all([httpServer, socketServer].map((server) => {
     server.closeAllConnections?.();
     return new Promise((resolve) => server.close(() => resolve()));
   }));
   const infoFile = readyFile(socketPath);
-  const socketAddress = daemonSocketAddress(socketPath);
   let boundPort;
   try {
     await listen(httpServer, { host, port });
-    await listen(socketServer, { path: socketAddress });
-    if (process.platform !== "win32") {
-      try {
-        chmodSync(socketPath, 0o600);
-      } catch {
-        /* Filesystems without POSIX permissions. */
-      }
-    }
+    await listenLocal(socketServer, socketAddress);
     boundPort = httpServer.address().port;
   } catch (err) {
     await closeListeners();

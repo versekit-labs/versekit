@@ -749,6 +749,18 @@ export const COMMANDS = [
     audit: "always",
   },
   {
+    // 一张日历卡上的多条平台稿一起改发布时间，全改或全不改（ACC-reschedule-01 至 05）。
+    // items: [{ publishId, at, state, rev, to? }]，at / state / rev 是调用方看到的值；days / hours 与逐条 to 二选一。
+    name: "publish.reschedule",
+    summary: "一起改同一作品多条平台稿的发布时间：要么全改，要么全不改",
+    remote: false,
+    args: { requestId: "string", items: "array", days: "number?", hours: "number?", timeZone: "string?" },
+    http: { method: "POST", path: "/api/publishes/reschedule" },
+    cli: { usage: "hifabu publish reschedule --items <JSON或文件> [--days <天>] [--hours <小时>] [--time-zone <时区>] [--request-id <编号>]" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "schedule.cancel",
     summary: "取消排期：整个作品不再发（保留现场，不删行）",
     remote: false,

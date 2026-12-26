@@ -22,19 +22,24 @@ import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { DIRECT_TRANSFER_SETUP, formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
+import { platformLabel as rescheduleLabel } from "../../core/src/reschedule.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordAccountCredentialRef, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, readCreatorId } from "./login-xhs.mjs";
-import { doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
+import { NETWORK_LABELS, readNetworkDoctor, doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
 import channelFeishu from "../../channel-feishu/src/index.mjs";
 import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
-import { call, send, ensureDaemon } from "./client.mjs";
+import { call, callNetworkDoctor, send, ensureDaemon } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
 import { formatBytes } from "../../relay/src/status.mjs";
 import { parseArgv, loginCommandOf, VALUE_FLAGS } from "./argv.mjs";
 import { finishWindowLogin, fallbackLoginStatus } from "./login-web.mjs";
+import { proxyFor as youtubeProxyFor } from "../../adapter-youtube/src/proxy.mjs";
+import { apiBase as youtubeApi, tokenBase as youtubeToken, analyticsBase as youtubeAnalytics } from "../../adapter-youtube/src/settings.mjs";
+import { proxyFor as tiktokProxyFor } from "../../adapter-tiktok-api/src/proxy.mjs";
+import { apiBase as tiktokApi } from "../../adapter-tiktok-api/src/settings.mjs";
 import { LOGIN_PAGE as SHIPINHAO_LOGIN } from "../../adapter-shipinhao/src/login.mjs";
 import { createRelayUploadQueue } from "./relay-upload.mjs";
 import * as service from "./service.mjs";
@@ -50,6 +55,11 @@ VALUE_FLAGS.add("--followup-kind");
 VALUE_FLAGS.add("--account");
 VALUE_FLAGS.add("--days");
 VALUE_FLAGS.add("--metric");
+// publish reschedule
+VALUE_FLAGS.add("--items");
+VALUE_FLAGS.add("--hours");
+VALUE_FLAGS.add("--request-id");
+VALUE_FLAGS.add("--time-zone");
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -142,10 +152,22 @@ function cmdNow() {
   return data;
 }
 
-async function doctorReport() {
+const networkDoctor = ({ includeAddresses = false } = {}) => readNetworkDoctor({
+  official: {
+    youtube: { proxyFor: youtubeProxyFor, targets: () => [youtubeApi(), youtubeToken(), youtubeAnalytics()] },
+    tiktokApi: { proxyFor: tiktokProxyFor, targets: () => [tiktokApi()] },
+  },
+  includeAddresses,
+});
+
+async function daemonDoctorReport() {
+  const { network } = await networkDoctor();
+  return doctorReport(network, daemonSocketAddress());
+}
+
+async function doctorReport(network, daemonAddress) {
   const loaded = await loadAdapters();
-  let daemonAddress;
-  if (process.platform === "win32") {
+  if (daemonAddress === undefined && process.platform === "win32") {
     const socketPath = paths().socket;
     daemonAddress = readDaemonReady(socketPath) && await probeDaemonSocket(socketPath) === "listening"
       ? daemonSocketAddress(socketPath)
@@ -155,6 +177,7 @@ async function doctorReport() {
     browserReady,
     browser: { profile: PROFILE, port: PORT },
     daemonAddress,
+    network,
     adapters: loaded.adapters,
     adapterErrors: loaded.errors,
   });
@@ -168,11 +191,15 @@ async function doctorReport() {
 }
 
 async function cmdDoctor() {
-  const data = await doctorReport();
+  const { network, addresses } = await callNetworkDoctor({ human });
+  const data = await doctorReport(network);
   if (human) {
     for (const c of data.checks) {
       console.log(`${c.ok ? "✓" : "✗"} ${c.id.padEnd(18)}${c.detail}`);
       if (!c.ok && c.next) console.log(`  ${" ".repeat(19)}→ ${c.next}`);
+    }
+    for (const [key, address] of Object.entries(addresses ?? {})) {
+      console.log(`  ${NETWORK_LABELS[key]}代理 ${address.host}:${address.port}`);
     }
     console.log(`\n${data.passed}/${data.total} 项通过`);
   } else out(data);
@@ -352,7 +379,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   const core = createCoreHandlers({
     adapters,
     log,
-    doctor: doctorReport,
+    doctor: daemonDoctorReport,
     // 更新要停掉守护进程本身，所以交给脱离它的 `hifabu update --now`（#217）。
     updater: service.installLayout().installed ? { apply: () => startManualUpdate(log) } : null,
     uploadQueue,
@@ -841,8 +868,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!binding) throw new Error("还没有接飞书：先在系统页「通知」里接上");
       return sendTestCard(binding);
     },
-    // 控制台的「自检」页与 CLI 用的是同一份检查，避免「网页说没问题、命令行说有问题」。
-    doctor: () => doctorReport(),
+    doctor: daemonDoctorReport,
 
     /**
      * 「重新授权」要有实际动作：在这个账号自己的 Chrome profile 里打开登录页，
@@ -976,7 +1002,7 @@ async function cmdServe() {
     apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
     busy: activeLogins,
   } : null;
-  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate, inbox, statsAccess: publisherStatsAccess });
+  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: daemonDoctorReport, networkDoctor, offline, autoUpdate, inbox, statsAccess: publisherStatsAccess });
   void handlers.reportPublisherGroups();
   uploadQueue.start();
   if (offline) log("离线模式：不会访问任何平台");
@@ -1965,6 +1991,43 @@ async function cmdCut() {
   return data;
 }
 
+/** 一起改发布时间。--items 是 JSON 或装着 JSON 的文件；返回里的 undo 原样传回来就是撤销。 */
+async function cmdReschedule(log) {
+  const usageText = `用法：${findCommand("publish.reschedule").cli.usage}`;
+  const raw = val("--items");
+  if (!raw) throw new Error(usageText);
+  const amount = (flag) => {
+    if (!Object.hasOwn(flags, flag)) return undefined;
+    const n = Number(val(flag));
+    if (!val(flag) || !Number.isInteger(n)) throw new Error(usageText);
+    return n;
+  };
+  const items = JSON.parse(existsSync(raw) ? readFileSync(raw, "utf8") : raw);
+  const days = amount("--days");
+  const hours = amount("--hours");
+  const requestId = val("--request-id") ?? randomUUID();
+  let data;
+  try {
+    data = await send("publish.reschedule", {
+      requestId,
+      items,
+      ...(days !== undefined ? { days } : {}),
+      ...(hours !== undefined ? { hours } : {}),
+      ...(val("--time-zone") ? { timeZone: val("--time-zone") } : {}),
+    }, { log });
+  } catch (err) {
+    // 回执丢失时要用同一个编号重试，所以失败也要让人拿得到编号。
+    throw Object.assign(err, { requestId });
+  }
+  if (human) {
+    console.log(data.saved ? `已改 ${data.moved.length} 条（请求编号 ${data.requestId}）` : "时间没有变化，什么都没改");
+    for (const m of data.moved) console.log(`  ${rescheduleLabel(m.platform).padEnd(10)}${fmtTime(m.from)} → ${fmtTime(m.to)}  ${m.publishId}`);
+    // 不拼成一行命令：各系统的引号规则不一样。
+    if (data.saved) console.log(`撤销数据（存成文件后用 --items 传回）：\n${JSON.stringify(data.undo)}`);
+  } else out(data);
+  return data;
+}
+
 async function cmdPublish() {
   const sub = pos[1];
   const log = (m) => human && console.log(m);
@@ -1990,6 +2053,8 @@ async function cmdPublish() {
     } else out(data);
     return data;
   }
+
+  if (sub === "reschedule") return cmdReschedule(log);
 
   // 发布前人确认（#146）。
   if (sub === "approve") {
@@ -2595,6 +2660,7 @@ function usage() {
       "      单条确认可用 --when next_available，按当前能发的最近时间排上",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
+      `  ${findCommand("publish.reschedule").cli.usage}`,
       "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>] [--visibility public|friends|private]  改标题、时间或 YouTube 的可见范围",
       "  hifabu cut edit <cutId> --rev <版本号> [--title ..] [--platforms <JSON>]  改成片内容（通用文案 + 各平台），一次提交",
       "  hifabu approval list | link <publishId> | apply <token> retry|cancel",
@@ -2666,7 +2732,13 @@ try {
   }
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
-  if (human) console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
-  else out({ ok: false, error: { code: err.code ?? "error", message, ...(err.hint ? { hint: err.hint } : {}) } });
+  const details = {};
+  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "requestId"]) if (err[key] != null) details[key] = err[key];
+  if (human) {
+    console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
+    for (const c of err.conflicts ?? []) console.error(`  ${rescheduleLabel(c.platform)}  ${c.publishId}：${c.reason}`);
+    for (const s of err.suggestion ?? []) console.error(`  建议 ${s.publishId} → ${fmtTime(s.to)}（${s.to}）`);
+    if (err.requestId) console.error(`请求编号：${err.requestId}`);
+  } else out({ ok: false, error: { code: err.code ?? "error", message, ...details } });
   process.exit(1);
 }
