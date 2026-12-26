@@ -209,7 +209,7 @@
   const ui = {
     tab: TABS.some(([k]) => k === HASH.tab) ? HASH.tab : (LEGACY_TAB[location.hash.slice(1)] ?? "accounts"),
     accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
-    sampleRequests: [], samples: [], sampleError: "", sampleActions: new Map(), sampleFailures: new Map(), sampleDetails: new Set(), sampleDiagnosticDetails: new Set(),
+    sampleRequests: [], sampleDone: [], samples: [], sampleError: "", sampleActions: new Map(), sampleFailures: new Map(), sampleDetails: new Set(), sampleDiagnosticDetails: new Set(),
     // accountId → { step, qr, text, masked }
     login: {},
     menuAcc: null,        // 正在展开「⋯」菜单的账号 id
@@ -321,8 +321,9 @@
   async function loadSamples(group) {
     if (!group) return;
     try {
-      const { platforms, samples } = await VK.request("/api/samples");
+      const { platforms, done, samples } = await VK.request("/api/samples");
       ui.sampleRequests = platforms ?? [];
+      ui.sampleDone = done ?? [];
       ui.samples = samples ?? [];
       ui.sampleError = "";
     } catch (err) {
@@ -678,7 +679,8 @@
     const samples = ui.samples.filter(({ accountId, sentAt }) => accountId === a.id && (!sentAt || sentAt + 86_400_000 > Date.now()));
     const pending = samples.filter(({ sentAt }) => !sentAt);
     const capture = ui.sampleActions.get(a.id);
-    const failure = ui.sampleFailures.get(a.id);
+    // 样本已经够了的平台，以前的失败记录不再提示，免得又请用户去取。
+    const failure = ui.sampleDone.includes(a.platform) ? null : ui.sampleFailures.get(a.id);
     const comparisonSamples = pending.length ? pending : samples;
     const visibleFailure = failure && !comparisonSamples.some(({ capturedAt }) => capturedAt >= failure.createdAt) ? failure : null;
     const failureMessage = visibleFailure?.error_code === "samples_login_required" && a.last_ok_at > visibleFailure.createdAt

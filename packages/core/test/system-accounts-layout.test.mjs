@@ -379,6 +379,42 @@ test("ACC-bi-12：系统页只给支持取样的账号显示入口，能审核�
   assert.equal(page.requests.filter(({ path }) => path.endsWith("/send")).length, 1);
 });
 
+test("ACC-sample-done-01：系统页不再请用户取 B 站、抖音样本，视频号保留，已有样本照常能审核", async () => {
+  const capturedAt = Date.now();
+  const pending = (accountId, platform) => ({
+    id: `pending-${accountId}`, accountId, platform, capturedAt, fieldCount: 1, responseCount: 1, responses: [],
+  });
+  const failure = (accountId) => ({
+    type: "component.failed", created_at: capturedAt + 1,
+    payload: { component: "samples.capture", accountId, error_code: "samples_login_required",
+      message: "先去登录，再取样本。不影响发布。",
+      diagnostic: { stage: "wait_for_api", reason: "login_page", responses: [] } },
+  });
+  for (const state of ["ok", "expired"]) {
+    for (const samples of [[], [pending("bili", "bilibili"), pending("dy", "douyin")]]) {
+      const page = await openSystem({
+        accounts: [["bili", "bilibili"], ["dy", "douyin"], ["sph", "shipinhao"]]
+          .map(([id, platform]) => ({ id, platform, state, last_ok_at: capturedAt })),
+        samples: {
+          platforms: [{ platform: "shipinhao", purpose: "需要视频号的数据样本。" }],
+          done: ["bilibili", "douyin"], samples,
+        },
+        eventRows: [failure("bili"), failure("dy")],
+      });
+      assert.doesNotMatch(page.html, /data-sample-capture="(bili|dy)"/);
+      assert.doesNotMatch(page.html, /data-sample-diagnostic="(bili|dy)"|这份样本是在本次取样失败前取得的/);
+      // 剩下唯一一处「取样本」提示属于视频号。
+      assert.equal((page.html.match(/需要视频号的数据样本|再取样本/g) ?? []).length, 1);
+      assert.equal(page.html.includes('data-sample-capture="sph"'), state === "ok");
+      for (const { id } of samples) {
+        assert.match(page.html, new RegExp(`data-sample-full="${id}"`));
+        assert.match(page.html, new RegExp(`data-sample-send="${id}"`));
+        assert.match(page.html, new RegExp(`data-sample-delete="${id}"`));
+      }
+    }
+  }
+});
+
 test("ACC-bi-13：取样失败后系统页保留技术诊断，并给需要登录的账号一个登录入口", async () => {
   const now = Date.now();
   const eventRows = [];
