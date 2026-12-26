@@ -11,7 +11,7 @@
 import { readEnv } from "../../packages/core/src/env.mjs";
 import { findChrome } from "../../packages/driver-browser/src/index.mjs";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, readdirSync as ls, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, readdirSync as ls, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename, delimiter, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -68,9 +68,14 @@ function macChromeFixture(root) {
   // and keep short-lived fixtures from creating further code-sign clones.
   const copy = join(root, basename(app));
   execFileSync("/bin/cp", ["-cRp", app, copy]);
-  const launcher = join(root, "chrome-fixture");
-  const executable = join(basename(app), relative(app, chrome));
-  writeFileSync(launcher, `#!/bin/sh\nexec "\${0%/*}/${executable}" --disable-features=MacAppCodeSignClone "$@"\n`, { mode: 0o700 });
+  // chromeUserAgent reads ../Info.plist next to the executable, so the launcher
+  // needs the same layout. Keep it outside the copy to leave its signature intact.
+  const contents = join(root, "chrome-fixture", "Contents");
+  mkdirSync(join(contents, "MacOS"), { recursive: true });
+  copyFileSync(join(app, "Contents", "Info.plist"), join(contents, "Info.plist"));
+  const launcher = join(contents, "MacOS", "chrome");
+  const executable = join(copy, relative(app, chrome));
+  writeFileSync(launcher, `#!/bin/sh\nexec "${executable}" --disable-features=MacAppCodeSignClone "$@"\n`, { mode: 0o700 });
   return launcher;
 }
 
