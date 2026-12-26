@@ -607,7 +607,7 @@ async function recoverWindowsChrome(accountId, profile, chrome) {
   throw browserWindowOpen();
 }
 
-// 账号 → 实例；端口 → 账号；正在启动的账号 → Promise（同账号并发只起一次）。
+// 账号 → 实例；端口 → 账号；正在启动的账号 → 启动任务（同账号并发只起一次）。
 const instances = new Map();
 const claimedPorts = new Map();
 const starting = new Map();
@@ -622,12 +622,28 @@ function checkNotShuttingDown() {
 }
 
 /** 池满时在这里排号；接到下一个空位才继续，不抛「池满」错误。 */
-function acquireSlot() {
+function acquireSlot(signal, onOpenStage) {
+  signal?.throwIfAborted();
   if (activeInstances < POOL_LIMIT) {
     activeInstances += 1;
     return Promise.resolve();
   }
-  return new Promise((resolve, reject) => slotWaiters.push({ resolve, reject }));
+  onOpenStage?.("queue");
+  return new Promise((resolve, reject) => {
+    const detach = () => signal?.removeEventListener("abort", cancel);
+    const waiter = {
+      resolve() { detach(); resolve(); },
+      reject(error) { detach(); reject(error); },
+    };
+    function cancel() {
+      const index = slotWaiters.indexOf(waiter);
+      if (index !== -1) slotWaiters.splice(index, 1);
+      waiter.reject(signal.reason);
+    }
+    slotWaiters.push(waiter);
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) cancel();
+  });
 }
 
 function releaseSlot() {
@@ -707,8 +723,9 @@ async function markedChrome(accountId, profile) {
   return { port, pid: listener.pid, headless: marker.headless === true, network: marker.network ?? "system" };
 }
 
-async function startChrome({ accountId, chrome, port, profile, headless, network, deadline, userAgent }) {
+async function startChrome({ accountId, chrome, port, profile, headless, network, deadline, userAgent, signal }) {
   checkNotShuttingDown();
+  signal?.throwIfAborted();
   const fixture = process.env.NODE_TEST_CONTEXT && chrome?.endsWith(".mjs");
   const args = chromeArgs({ port, profile, headless, network, userAgent });
   // Windows cannot execute the test fixture's Node shebang directly.
@@ -742,9 +759,11 @@ async function startChrome({ accountId, chrome, port, profile, headless, network
   try {
     do {
       checkNotShuttingDown();
+      signal?.throwIfAborted();
       if (spawnError) throw new Error(`Chrome 启动失败：${spawnError.message}`);
       const expectedSocket = listeningSocket;
       const status = await probeVersion(port, expectedSocket);
+      signal?.throwIfAborted();
       if (isWindows && child.exitCode === 0) {
         const recovered = await recoverWindowsChrome(accountId, profile, chrome);
         if (recovered) return { recovered };
@@ -797,7 +816,7 @@ async function closeStartupTabs(port, targets) {
   }
 }
 
-async function startInstance(accountId, { headless = false, background = false, network, qrLogin, preserveWindow } = {}) {
+async function startInstance(accountId, { headless = false, background = false, network, qrLogin, preserveWindow, signal, onOpenStage } = {}) {
   const profile = accountProfile(accountId);
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   try {
@@ -806,11 +825,13 @@ async function startInstance(accountId, { headless = false, background = false, 
     /* 非 POSIX 文件系统上尽力而为 */
   }
 
-  await acquireSlot();
+  await acquireSlot(signal, onOpenStage);
   const instance = { accountId, profile, port: null, pid: null, tabs: new Set(), slotHeld: true, headless, network };
 
   try {
     checkNotShuttingDown();
+    signal?.throwIfAborted();
+    onOpenStage?.("launch");
     let deadline = Date.now() + 30e3;
     const candidates = candidatePorts(accountId);
     let existing = await markedChrome(accountId, profile);
@@ -818,10 +839,11 @@ async function startInstance(accountId, { headless = false, background = false, 
     let userAgent;
     let adopted;
     for (;;) {
+      signal?.throwIfAborted();
       if (existing && !claimedPorts.has(existing.port)) {
         requireHeadlessLogin(existing, qrLogin);
         if (existing.network !== network || (!headless && existing.headless)) {
-          if (preserveWindow) throw browserWindowOpen();
+          if (preserveWindow || signal) throw browserWindowOpen();
           await closeVerifiedBrowser(existing, profile);
           clearStaleSingleton(profile, existing.pid);
         } else {
@@ -845,7 +867,7 @@ async function startInstance(accountId, { headless = false, background = false, 
       }
       const port = await pickPort(accountId, candidates, deadline);
       instance.port = port;
-      const started = await startChrome({ accountId, chrome, port, profile, headless, network, deadline, userAgent });
+      const started = await startChrome({ accountId, chrome, port, profile, headless, network, deadline, userAgent, signal });
       if (!started || started.recovered) {
         claimedPorts.delete(port);
         instance.port = null;
@@ -855,6 +877,7 @@ async function startInstance(accountId, { headless = false, background = false, 
       }
       instance.child = started;
       instance.pid = started.pid;
+      instance.openingSignal = signal;
       if (background) instance.idleLimit = 2 * 60e3;
       break;
     }
@@ -863,7 +886,7 @@ async function startInstance(accountId, { headless = false, background = false, 
       headless: instance.headless, network: instance.network,
     });
 
-    if (!adopted) {
+    if (!adopted && !signal?.aborted) {
       const { port } = instance;
       // Chrome 启动时会自带一个 about:blank 标签页；不清掉的话，每次自动化都会
       // 在用户屏幕上留一个空白窗口。
@@ -885,6 +908,7 @@ async function startInstance(accountId, { headless = false, background = false, 
 
     instances.set(accountId, instance);
     if (adopted) scheduleIdleClose(instance);
+    else if (signal?.aborted) scheduleIdleClose(instance, 0);
     return instance;
   } catch (err) {
     if (instance.slotHeld) {
@@ -897,12 +921,29 @@ async function startInstance(accountId, { headless = false, background = false, 
 }
 
 async function ensureInstance(accountId, opts = {}) {
+  const { signal, onOpenStage } = opts;
+  signal?.throwIfAborted();
   checkNotShuttingDown();
   const shutdown = closing.get(accountId);
   if (shutdown) await shutdown;
+  signal?.throwIfAborted();
   const pending = starting.get(accountId);
   if (pending) {
-    const instance = await pending;
+    onOpenStage?.(pending.stage);
+    if (onOpenStage) pending.listeners.add(onOpenStage);
+    const detach = () => pending.listeners.delete(onOpenStage);
+    signal?.addEventListener("abort", detach, { once: true });
+    let instance;
+    try {
+      instance = await pending.task;
+    } catch (error) {
+      if (pending.signal?.aborted && !signal?.aborted) return ensureInstance(accountId, opts);
+      throw error;
+    } finally {
+      detach();
+      signal?.removeEventListener("abort", detach);
+    }
+    signal?.throwIfAborted();
     requireHeadlessLogin(instance, opts.qrLogin);
     if (instance.network !== opts.network || (opts.headless === false && instance.headless)) return ensureInstance(accountId, opts);
     return instance;
@@ -920,7 +961,9 @@ async function ensureInstance(accountId, opts = {}) {
       return ensureInstance(accountId, opts);
     }
     if ((wantsVisible && live.headless) || live.network !== opts.network) {
-      if (opts.preserveWindow) {
+      const inUse = live.tabs.size || live.openingTabs;
+      if (opts.preserveWindow || (signal && (inUse || !live.headless || !live.child))) {
+        if (inUse) throw browserWindowOpen();
         const ready = await up(live.port);
         if (closing.has(accountId) || instances.get(accountId) !== live) return ensureInstance(accountId, opts);
         if (ready || portBelongsToProfile(live.port, live.profile)) throw browserWindowOpen();
@@ -941,9 +984,18 @@ async function ensureInstance(accountId, opts = {}) {
     }
   }
   checkNotShuttingDown();
-  const task = startInstance(accountId, opts).finally(() => starting.delete(accountId));
-  starting.set(accountId, task);
-  return task;
+  signal?.throwIfAborted();
+  const startup = { signal, stage: "launch", listeners: new Set() };
+  startup.task = startInstance(accountId, {
+    ...opts,
+    onOpenStage(stage) {
+      startup.stage = stage;
+      onOpenStage?.(stage);
+      for (const listener of startup.listeners) listener(stage);
+    },
+  }).finally(() => starting.delete(accountId));
+  starting.set(accountId, startup);
+  return startup.task;
 }
 
 async function browserSocket(port) {
@@ -1083,11 +1135,11 @@ async function hasUserPages(port) {
   }
 }
 
-function scheduleIdleClose(instance) {
-  if (instance.tabs.size > 0) return;
+function scheduleIdleClose(instance, delay = Math.min(idleCloseMs(), instance.idleLimit ?? Infinity)) {
+  if (instance.tabs.size || instance.openingTabs) return;
   clearTimeout(instance.idleTimer);
   const timer = setTimeout(async () => {
-    const idle = () => instance.idleTimer === timer && instance.tabs.size === 0 && instances.get(instance.accountId) === instance;
+    const idle = () => instance.idleTimer === timer && !instance.tabs.size && !instance.openingTabs && instances.get(instance.accountId) === instance;
     if (!idle()) return;
     // 有头窗口里若还开着用户的页面（比如正在扫码的登录窗口），不强关，下个周期再看。
     if (!instance.headless && (await hasUserPages(instance.port))) {
@@ -1095,7 +1147,7 @@ function scheduleIdleClose(instance) {
       return;
     }
     if (idle()) closeAccount(instance.accountId).catch(() => {});
-  }, Math.min(idleCloseMs(), instance.idleLimit ?? Infinity));
+  }, delay);
   instance.idleTimer = timer;
   instance.idleTimer.unref?.();
 }
@@ -1148,28 +1200,43 @@ class NavigationDialogError extends AdapterError {
   }
 }
 
-async function newTab(instance, { background, platformLabel, onNote }) {
+async function newTab(instance, { background, platformLabel, onNote, signal }) {
   clearTimeout(instance.idleTimer);
   instance.idleTimer = null;
   const target = await (background ? createBackgroundTarget(instance.port) : createForegroundTarget(instance.port));
-  if (!target.webSocketDebuggerUrl) throw new Error(`Chrome 没有返回 tab 调试地址（端口 ${instance.port}）`);
-
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((resolveOpen, rejectOpen) => {
-    const timer = setTimeout(() => rejectOpen(new Error("连不上 Chrome 调试端口")), 10e3);
-    timer.unref?.();
-    ws.onopen = () => {
-      clearTimeout(timer);
-      resolveOpen();
-    };
-    ws.onerror = () => {
-      clearTimeout(timer);
-      rejectOpen(new Error("连不上 Chrome 调试端口"));
-    };
-  });
+  const closeTarget = async () => {
+    if (instances.get(instance.accountId) !== instance) return;
+    await fetch(`${base(instance.port)}/json/close/${encodeURIComponent(target.id)}`, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+  };
+  let ws;
+  try {
+    signal?.throwIfAborted();
+    if (!target.webSocketDebuggerUrl) throw new Error(`Chrome 没有返回 tab 调试地址（端口 ${instance.port}）`);
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolveOpen, rejectOpen) => {
+      const failed = () => finish(new Error("连不上 Chrome 调试端口"));
+      const abort = () => finish(signal.reason);
+      const timer = setTimeout(failed, 10e3);
+      timer.unref?.();
+      function finish(error) {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (error) rejectOpen(error);
+        else resolveOpen();
+      }
+      ws.onopen = () => finish();
+      ws.onerror = ws.onclose = failed;
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  } catch (err) {
+    ws?.close();
+    await closeTarget();
+    throw err;
+  }
 
   let n = 0;
   let closed = false;
+  let closingTarget;
   let openDialog = null;
   let dialogAcceptance;
   const pending = new Map();
@@ -1738,20 +1805,18 @@ async function newTab(instance, { background, platformLabel, onNote }) {
 
     /** 只关这个 tab，Chrome 实例和别的 tab 都不动。 */
     async close() {
-      if (closed) return;
+      if (closingTarget) return closingTarget;
       closed = true;
       instance.tabs.delete(tab);
       scheduleIdleClose(instance);
+      rejectPending(new Error("tab 已关闭"));
       try {
         ws.close();
       } catch {
         /* 已经断了 */
       }
-      try {
-        await fetch(`${base(instance.port)}/json/close/${encodeURIComponent(target.id)}`, { signal: AbortSignal.timeout(5000) });
-      } catch {
-        /* 实例先退出了也无妨，tab 已经没了 */
-      }
+      closingTarget = closeTarget();
+      return closingTarget;
     },
   };
 
@@ -1760,6 +1825,7 @@ async function newTab(instance, { background, platformLabel, onNote }) {
     enumerable: false,
     value: () => {
       closed = true;
+      closingTarget ??= Promise.resolve();
       instance.tabs.delete(tab);
       rejectPending(new Error("tab 已关闭"));
       try {
@@ -1771,12 +1837,18 @@ async function newTab(instance, { background, platformLabel, onNote }) {
   });
 
   if (!background) {
+    const abort = () => void tab.close();
+    signal?.addEventListener("abort", abort, { once: true });
     try {
+      signal?.throwIfAborted();
       await tab.bringToFront();
       await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+      signal?.throwIfAborted();
     } catch (err) {
       await tab.close();
       throw err;
+    } finally {
+      signal?.removeEventListener("abort", abort);
     }
   }
 
@@ -1794,9 +1866,9 @@ async function newTab(instance, { background, platformLabel, onNote }) {
  */
 export async function openAccount(options = {}) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
-  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote, qrLogin = false, preserveWindow = false } = options;
+  const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote, qrLogin = false, preserveWindow = false, signal, onOpenStage } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
-  const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: true, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
+  const gotoOpts = loginWindow ? { waitUntil: "domcontentloaded", tolerateTimeout: !signal, ...(gotoTimeout ? { timeout: gotoTimeout } : {}) } : {};
   const id = requireAccountId(accountId);
   if (url !== undefined && url !== null) {
     if (typeof url !== "string" || !url.trim()) throw new TypeError("url 必须是非空字符串（或省略）");
@@ -1809,7 +1881,8 @@ export async function openAccount(options = {}) {
     if (!["http:", "https:", "about:"].includes(parsed.protocol)) throw new TypeError(`url 只支持 http/https：${url}`);
   }
 
-  const instance = await ensureInstance(id, { headless: qrLogin || headless, background, network: browserNetwork(network), qrLogin, preserveWindow });
+  const instance = await ensureInstance(id, { headless: qrLogin || headless, background, network: browserNetwork(network), qrLogin, preserveWindow, signal, onOpenStage });
+  onOpenStage?.("page");
   // reuse：复用已有标签页。传字符串时按 URL 匹配，避免拿到 about:blank
   // 这种空页（会把「已登录」误判成未登录）。
   let existing = null;
@@ -1835,15 +1908,33 @@ export async function openAccount(options = {}) {
     }
   }
   let tab;
+  let failed = false;
+  let cleanup;
+  const abort = () => {
+    if (tab) cleanup ??= tab.close();
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  instance.openingTabs = (instance.openingTabs ?? 0) + 1;
   try {
-    tab = await newTab(instance, { background, platformLabel, onNote });
+    signal?.throwIfAborted();
+    tab = await newTab(instance, { background, platformLabel, onNote, signal });
+    signal?.throwIfAborted();
     if (instance.closeStartupTabs) await instance.closeStartupTabs();
+    signal?.throwIfAborted();
     if (clearCookiesFor) await tab.clearSiteCookies(clearCookiesFor);
+    signal?.throwIfAborted();
     if (url) await tab.goto(url, gotoOpts);
+    signal?.throwIfAborted();
   } catch (err) {
-    if (tab) await tab.close().catch(() => {});
-    else scheduleIdleClose(instance);
+    failed = true;
+    abort();
+    await cleanup;
     throw err;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    instance.openingTabs -= 1;
+    if (signal && instance.openingSignal === signal && (failed || signal.aborted)) scheduleIdleClose(instance, 0);
+    else scheduleIdleClose(instance);
   }
   return tab;
 }
@@ -1934,7 +2025,7 @@ export async function closeAllAccounts({ shutdown = false } = {}) {
     // 等空位的启动任务要先退出，否则下面会一直等它们，而它们又在等实例关闭。
     for (const { reject } of slotWaiters.splice(0)) reject(new Error("服务正在关闭，不能启动 Chrome"));
   }
-  await Promise.allSettled([...starting.values()]);
+  await Promise.allSettled([...starting.values()].map(({ task }) => task));
   const ids = [...instances.keys()];
   const results = await Promise.allSettled(ids.map((id) => closeAccount(id)));
   return ids.filter((_, i) => results[i].status === "fulfilled").length;
@@ -2000,17 +2091,26 @@ export async function adoptOrphanAccounts() {
  * cookieUrl：给了就要求该站点至少有一个持久 cookie（expires>0）才关——纯内存会话关掉就丢，
  * 这种情况保持窗口并返回 false。
  */
-export async function closeLoginWindow(accountId, { delayMs = 3000, cookieUrl = null } = {}) {
+export async function closeLoginWindow(accountId, { delayMs = 3000, cookieUrl = null, expectedTab } = {}) {
   const id = requireAccountId(accountId);
   const instance = instances.get(id);
   if (!instance || instance.headless) return false;
+  if (expectedTab && !instance.tabs.has(expectedTab)) return false;
   if (cookieUrl) {
-    const tab = [...instance.tabs][0];
+    const tab = expectedTab ?? [...instance.tabs][0];
     const cookies = tab ? await tab.cookies(cookieUrl).catch(() => []) : [];
     if (!cookies.some((c) => c.value && c.expires > 0)) return false;
   }
   const timer = setTimeout(() => {
-    if (instances.get(id) === instance) closeAccount(id).catch(() => {});
+    if (instances.get(id) !== instance) return;
+    if (expectedTab) {
+      if (!instance.tabs.has(expectedTab)) return;
+      if (instance.tabs.size > 1 || instance.openingTabs) {
+        void expectedTab.close().catch(() => {});
+        return;
+      }
+    }
+    closeAccount(id).catch(() => {});
   }, delayMs);
   timer.unref?.();
   return true;

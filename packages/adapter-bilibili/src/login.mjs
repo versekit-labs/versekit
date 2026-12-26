@@ -157,7 +157,12 @@ export function bilibiliTransport(route) {
   };
 }
 
-async function postForm(url, fields, { request, userAgent, cookie = null }) {
+function exchangeSignal(signal) {
+  const timeout = AbortSignal.timeout(15e3);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function postForm(url, fields, { request, userAgent, cookie = null, signal }) {
   const res = await request(url, {
     method: "POST",
     headers: {
@@ -167,7 +172,7 @@ async function postForm(url, fields, { request, userAgent, cookie = null }) {
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: fields,
-    signal: AbortSignal.timeout(15e3),
+    signal: exchangeSignal(signal),
   });
   const json = await res.json().catch(() => ({}));
   if (json.code !== 0) throw new Error(`B站接口返回 ${json.code}：${json.message ?? "未知错误"}`);
@@ -178,7 +183,8 @@ async function postForm(url, fields, { request, userAgent, cookie = null }) {
  * 用网页登录拿到的 SESSDATA / bili_jct 确认一次 TV 二维码，换回 biliup 需要的
  * access_token / refresh_token。biliup-rs 的 login_by_web_cookies 也是这两步。
  */
-async function exchangeForBiliup(cookies, route) {
+async function exchangeForBiliup(cookies, route, signal) {
+  signal?.throwIfAborted();
   const request = bilibiliTransport(route)?.fetch ?? ((url, options) => fetch(url, options));
   const userAgent = chromeUserAgent();
   const byName = new Map(cookies.map((c) => [c.name, c.value]));
@@ -187,26 +193,28 @@ async function exchangeForBiliup(cookies, route) {
 
   const ts = String(Math.floor(Date.now() / 1000));
   const authForm = signed({ appkey: APP_KEY, local_id: "0", ts });
-  const auth = await postForm(AUTH_CODE_URL, `${authForm.query}&sign=${authForm.sign}`, { request, userAgent });
+  const auth = await postForm(AUTH_CODE_URL, `${authForm.query}&sign=${authForm.sign}`, { request, userAgent, signal });
   const authCode = auth?.auth_code;
   if (!authCode) throw new Error("B站没有返回 TV 登录 auth_code");
 
+  signal?.throwIfAborted();
   await postForm(
     CONFIRM_URL,
     new URLSearchParams({ auth_code: authCode, csrf, scanning_type: "3" }).toString(),
-    { request, userAgent, cookie: `SESSDATA=${sessdata}; bili_jct=${csrf}` },
+    { request, userAgent, cookie: `SESSDATA=${sessdata}; bili_jct=${csrf}`, signal },
   );
 
   // confirm 之后通常 1–2 秒就能拿到 token；最多等 10 秒，超时给出可读原因。
   for (let i = 0; i < 10; i++) {
     if (i) await new Promise((r) => setTimeout(r, 1000));
+    signal?.throwIfAborted();
     const pollTs = String(Math.floor(Date.now() / 1000));
     const pollForm = signed({ appkey: APP_KEY, local_id: "0", auth_code: authCode, ts: pollTs });
     const res = await request(POLL_URL, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", "User-Agent": userAgent, Referer: "https://www.bilibili.com/" },
       body: `${pollForm.query}&sign=${pollForm.sign}`,
-      signal: AbortSignal.timeout(15e3),
+      signal: exchangeSignal(signal),
     });
     const json = await res.json().catch(() => ({}));
     // 86039 = 二维码尚未确认，继续等；86038 = 已失效。
@@ -280,6 +288,7 @@ export function createBilibiliQrLogin({ exchange = exchangeForBiliup, write = wr
 
 /** 登录窗口留在内存里；daemon 重启后靠账号 profile 的 marker 重新认领。 */
 const sessions = new Map();
+const activeWindow = (accountId, session) => sessions.get(accountId) === session && !session.signal?.aborted;
 
 async function liveLoginTab(accountId, session) {
   if (session?.tab) {
@@ -303,11 +312,12 @@ async function liveLoginTab(accountId, session) {
  * 打开登录窗口。返回后页面每 2 秒问一次 loginStatus；二维码由 B站自己的页面渲染，
  * 不依赖终端，也不依赖我们把二维码画出来。
  */
-export async function login({ accountId, headless = false, openTab = openAccount, verificationUrl, route } = {}) {
+export async function login({ accountId, headless = false, openTab = openAccount, verificationUrl, route, signal } = {}) {
   if (!accountId) throw new Error("login 需要 accountId");
+  signal?.throwIfAborted();
   const previous = sessions.get(accountId);
-  if (previous?.opening) return previous.opening;
-  const session = { route };
+  if (previous?.opening && previous.signal === signal && !signal?.aborted) return previous.opening;
+  const session = { route, signal };
   sessions.set(accountId, session);
   session.opening = openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl });
   try {
@@ -322,14 +332,21 @@ export async function login({ accountId, headless = false, openTab = openAccount
 
 async function openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl }) {
   await previous?.tab?.close().catch(() => {});
+  session.signal?.throwIfAborted();
   const tab = await openTab({
     accountId, headless, url: verificationUrl ?? LOGIN_URL, loginWindow: true,
     ...(!verificationUrl ? { clearCookiesFor: "bilibili.com" } : {}),
     network: "direct", platformLabel: "B 站",
   });
   session.tab = tab;
+  if (!activeWindow(accountId, session)) {
+    await tab.close().catch(() => {});
+    session.signal?.throwIfAborted();
+    return idleLogin();
+  }
   // 页面加载失败也把窗口留着：人可以在窗口里刷新，登录结果仍然能读到。
   await tab.waitFor("document.readyState === 'complete'", [], { timeout: 20e3, every: 250, what: "B站登录页" }).catch(() => {});
+  session.signal?.throwIfAborted();
   return {
     opened: true,
     url: LOGIN_URL,
@@ -350,6 +367,7 @@ export async function loginStatus({ accountId, credentialRef = null, onFailure, 
     session = {};
     sessions.set(accountId, session);
   }
+  if (!activeWindow(accountId, session)) return idleLogin();
   if (session.opening) return pendingScan();
   if (session.completed) return session.completed;
   // 页面每 2 秒轮询一次，交换 token 要几秒；并发的第二次请求直接等第一次的结果。
@@ -369,20 +387,20 @@ function pendingScan() {
 
 async function readAndExchange({ accountId, credentialRef, session, onFailure, route }) {
   const tab = await liveLoginTab(accountId, session);
-  if (sessions.get(accountId) !== session) return pendingScan();
+  if (!activeWindow(accountId, session)) return pendingScan();
   if (!tab) return idleLogin();
   session.tab = tab;
 
   const raw = await tab.cookies("https://www.bilibili.com").catch(() => []);
   const cookies = cookiesFrom(raw);
-  if (!cookies || sessions.get(accountId) !== session) return pendingScan();
+  if (!cookies || !activeWindow(accountId, session)) return pendingScan();
 
   const file = credentialPathFor(accountId, credentialRef);
   let payload;
   try {
-    payload = await exchangeForBiliup(cookies, route);
+    payload = await exchangeForBiliup(cookies, route, session.signal);
   } catch (err) {
-    if (sessions.get(accountId) !== session) return pendingScan();
+    if (!activeWindow(accountId, session)) return pendingScan();
     const failure = {
       state: "failed",
       mode: "browser-qrcode",
@@ -395,12 +413,12 @@ async function readAndExchange({ accountId, credentialRef, session, onFailure, r
     session.completed = failure;
     return failure;
   }
-  if (sessions.get(accountId) !== session) return pendingScan();
+  if (!activeWindow(accountId, session)) return pendingScan();
 
   writeCookieFile(file, payload);
   const note = "已拿到完整 B站登录信息（含续期 token），写入本机凭证文件；正在用 biliup 确认";
   session.completed = { state: "ok", mode: "browser-qrcode", credentialRef: file, note };
   // cookie 已换成凭证文件，登录窗口没用了：几秒后收掉，别一直占屏幕和内存（#91）。
-  closeLoginWindow(accountId).catch(() => {});
+  closeLoginWindow(accountId, { expectedTab: tab }).catch(() => {});
   return session.completed;
 }
