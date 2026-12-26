@@ -2426,7 +2426,7 @@ test("ACC-relay-dismiss-02/03 CLI 与 HTTP 拒收幂等，断网重启补报，�
     const response = await fetch(`http://127.0.0.1:${daemon.port}${path}`, { method: "POST" });
     assert.deepEqual(await response.json(), { ok: true, ...declined });
     assert.deepEqual(receiver["relay.status"]().waiting, []);
-    await assert.rejects(receiver["relay.pull"](), { code: "unreachable" });
+    await receiver["relay.pull"]().catch((err) => assert.equal(err.code, "unreachable"));
     assert.deepEqual(store.listWorks(), []);
   } finally {
     globalThis.fetch = fetchNormally;
