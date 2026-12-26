@@ -61,10 +61,14 @@ test("ACC-egress-hold-02/03 CLI 报告未知位置，ACC-egress-auto-03 确认�
   assert.equal(preview.confirmation.code, null);
   assert.equal(preview.confirmation.accounts.length, 2);
   const selected = ["--account", "intl-account"];
-  const { confirmation } = JSON.parse((await run("accept", ...selected)).stdout);
+  const result = JSON.parse((await run("accept", ...selected)).stdout);
+  assert.deepEqual(Object.keys(result), ["confirmation"]);
+  const { confirmation } = result;
   assert.ok(confirmation.code);
   assert.deepEqual(confirmation.accounts.map((a) => a.accountId), ["intl-account"]);
-  assert.match((await run("accept", ...selected, "--yes", "--human")).stdout, /确认码：/);
+  const selectedHuman = (await run("accept", ...selected, "--yes", "--human")).stdout;
+  assert.match(selectedHuman, /确认码：/);
+  assert.doesNotMatch(selectedHuman, /抖音|douyin|国内平台看到|位置库/);
   assert.equal(getEgressBaselines()["intl-account"].country, "US");
 
   const confirm = () => run("accept", ...selected, "--yes", "--code", confirmation.code);

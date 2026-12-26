@@ -2242,11 +2242,26 @@ async function cmdEgress() {
   const account = val("--account") ? { accountId: val("--account") } : {};
   const code = val("--code");
   const preview = sub === "accept" && !code;
+  const showPaused = (a) => {
+    const place = a.locationUnknown
+      ? `现在查不到${a.lastKnown?.countryName ? `，上次测到 ${a.lastKnown.countryName}` : ""}`
+      : `现在 ${a.now?.countryName}${a.now?.city ? ` ${a.now.city}` : ""}`;
+    console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）`);
+  };
+  if (preview) {
+    const { confirmation } = await send("egress.status", { ...group, ...account });
+    if (human) {
+      for (const a of confirmation.accounts) showPaused(a);
+      if (confirmation.code) console.log(`确认码：${confirmation.code}（确认用新位置时加 --yes --code）`);
+      else if (confirmation.accounts.length) console.log(confirmation.accounts.find((a) => a.locationUnknown).note);
+      else console.log("没有待确认的账号");
+    } else out({ confirmation });
+    return { confirmation };
+  }
   const before = sub === "recheck" && human ? await send("egress.status", group) : null;
   const data =
     sub === "recheck" ? await send("egress.recheck", group)
     : sub === "geodb" ? await send("egress.geodb", group)
-    : preview ? await send("egress.status", { ...group, ...account })
     : sub === "accept" ? await send("egress.accept", { ...group, ...account, confirm: has("--yes"), confirmationCode: code })
     : sub === "wait" ? await send("egress.wait", { ...group, ...account })
     : sub === "status" ? await send("egress.status", group)
@@ -2254,20 +2269,15 @@ async function cmdEgress() {
   if (human) {
     for (const l of data.lines) console.log(`${l.label}：${l.error ? l.error : `${l.place}  ${l.ip}${l.datacenter ? "  机房线路，可能是代理" : ""}`}`);
     if (!data.lines.length) console.log("还没有探测过出口位置");
-    for (const a of preview ? data.confirmation.accounts : data.paused) {
-      const place = a.locationUnknown
-        ? `现在查不到${a.lastKnown?.countryName ? `，上次测到 ${a.lastKnown.countryName}` : ""}`
-        : `现在 ${a.now?.countryName}`;
-      console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）`);
-    }
-    if (preview && data.confirmation.code) console.log(`确认码：${data.confirmation.code}（确认用新位置时加 --yes --code）`);
-    if (preview && !data.confirmation.accounts.length) console.log("没有待确认的账号");
+    for (const a of data.paused) showPaused(a);
     if (before?.paused.length) {
       if (data.paused.some((a) => a.locationUnknown)) console.log("这次没查到位置，先继续暂停");
       else if (data.pausedCount) console.log("还没回到平时的位置，继续暂停");
       else {
-        const places = [...new Set(before.paused.map((a) => a.baseline.countryName))];
-        console.log(`位置回到${places.join("、")}了，已恢复发布`);
+        const restored = data.accounts.filter((a) => !a.locationUnknown && before.paused.some((p) =>
+          p.accountId === a.accountId && p.baseline?.country === a.now?.country));
+        const places = [...new Set(restored.map((a) => [a.baseline.countryName, a.baseline.city].filter(Boolean).join(" ")))];
+        if (places.length) console.log(`位置回到${places.join("、")}了，已恢复发布`);
       }
     }
     for (const n of data.notes) console.log(n);
