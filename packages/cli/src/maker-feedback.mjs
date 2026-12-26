@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { callFeedback } from "../../cloud/src/feedback-client.mjs";
+import { callFeedback, canonicalFeedbackId } from "../../cloud/src/feedback-client.mjs";
 import { imageMaxBytes } from "../../cloud/src/feedback-image.mjs";
 
 // Keep in sync with the feedback-policy-version marker on the Hifabu privacy page.
@@ -9,7 +9,6 @@ const policyVersion = "2026-12-24.1";
 const privacy = "会发给 Hifabu，由 Hifabu 的人查看。Hifabu 本批不会把这些反馈材料交给 AI 模型处理。";
 const accountPage = "https://hifabu.com/account/feedback";
 const draftId = /^[a-f0-9-]{36}$/;
-const feedbackId = /^F-[1-9][0-9]{0,18}$/;
 const revisionNumber = (value) => Number.isSafeInteger(value) && value > 0;
 const problem = (code, message, hint) => Object.assign(new Error(message), { code, hint });
 const invalid = () => problem("feedback_invalid", "请检查反馈文字、反馈号或截图参数。");
@@ -109,6 +108,14 @@ export function createUserFeedback({ dataDir, cloud, readJson, saveJson, acquire
     if (!draft) throw problem("feedback_draft_not_found", "找不到这份本机草稿，请重新预览。");
     return draft;
   };
+  function savedResult({ result, identity }) {
+    if (!result.displayId) return result;
+    try {
+      if (identity && cloud.feedbackAccess()?.identity === identity) return result;
+    } catch { /* A saved receipt is still available after logout. */ }
+    const { displayId, ...receipt } = result;
+    return receipt;
+  }
   async function locked(id, action) {
     const path = draftPath(id);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -140,14 +147,15 @@ export function createUserFeedback({ dataDir, cloud, readJson, saveJson, acquire
     async "user-feedback.preview"({ id }) {
       if (id) {
         const draft = load(draftPath(id));
-        return draft.result ?? previewOf(draft);
+        return draft.result ? savedResult(draft) : previewOf(draft);
       }
       const input = await readInput();
       if (!record(input)) throw invalid();
-      const { operation = "submit", body = "", title, files = [], id: replyTo, revision, round } = input;
+      const { operation = "submit", body = "", title, files = [], id: inputId, revision, round } = input;
+      const replyTo = canonicalFeedbackId(inputId);
       const removal = operation === "withdraw" || operation === "erase";
       if (!["submit", "reply", "withdraw", "erase"].includes(operation) ||
-          (operation !== "submit" && !feedbackId.test(replyTo ?? "")) ||
+          (operation !== "submit" && !replyTo) ||
           (["reply", "withdraw"].includes(operation) && !revisionNumber(revision)) ||
           (operation === "reply" && !revisionNumber(round)) || !Array.isArray(files) ||
           typeof body !== "string" || (title !== undefined && typeof title !== "string")) throw invalid();
@@ -182,12 +190,13 @@ export function createUserFeedback({ dataDir, cloud, readJson, saveJson, acquire
     }),
     "user-feedback.list": (args) => request(getAccess(), "list", args),
     "user-feedback.show": ({ id }) => {
-      if (!feedbackId.test(id)) throw invalid();
-      return request(getAccess(), "show", { id });
+      const canonicalId = canonicalFeedbackId(id);
+      if (!canonicalId) throw invalid();
+      return request(getAccess(), "show", { id: canonicalId });
     },
     "user-feedback.send": ({ id }) => locked(id, async (path, beat) => {
       const draft = load(path);
-      if (draft.result) return draft.result;
+      if (draft.result) return savedResult(draft);
       const { operation, args, images } = draft;
       const received = new Set(draft.received ?? []);
       const remaining = images.flatMap((image, index) => {
@@ -208,11 +217,11 @@ export function createUserFeedback({ dataDir, cloud, readJson, saveJson, acquire
         draft.identity = access.identity;
         saveJson(path, draft);
         const reply = await request(access, operation, args);
-        if (typeof reply?.id !== "string" || !feedbackId.test(reply.id)) {
+        if (!reply?.id || canonicalFeedbackId(reply.id) !== reply.id) {
           throw problem("feedback_unreachable", "未能核对反馈回执，请用原草稿号重试。");
         }
         if (operation === "withdraw" || operation === "erase") {
-          saveJson(path, { result: reply });
+          saveJson(path, { result: reply, identity: access.identity });
           return reply;
         }
         draft.feedbackId = reply.id;
@@ -239,9 +248,9 @@ export function createUserFeedback({ dataDir, cloud, readJson, saveJson, acquire
           }
         }
         const nextStep = `运行 hifabu user-feedback show ${reply.id}，或到 ${accountPage} 查看进度。`;
-        const result = { id: reply.id, status, nextStep, missingImages,
+        const result = { id: reply.id, ...(reply.displayId && { displayId: reply.displayId }), status, nextStep, missingImages,
           ...(missingImages.length && { draftId: id, retry: `用原草稿号 ${id} 重试缺失截图，或到「我的反馈」补传。` }) };
-        saveJson(path, missingImages.length ? { ...draft, received: [...received] } : { result });
+        saveJson(path, missingImages.length ? { ...draft, received: [...received] } : { result, identity: access.identity });
         return result;
       } catch (error) {
         const next = error.code === "feedback_closed" ? "开放后可以使用原草稿号。" : "内容不变时用原草稿号重试。";
