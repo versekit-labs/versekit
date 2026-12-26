@@ -226,9 +226,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const retryButton = (p, cls) => `<button class="${cls}" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
   const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
 
-  function failureReason(p) {
+  function failureReason(p, message = p.error?.message) {
     const code = p.error?.code;
-    let reason = String(p.error?.message ?? "")
+    let reason = String(message ?? "")
       .replace(/(?:错误码|\berror[_ ]?code|\bcode)\s*[:：=]\s*["']?[\w-]+["']?/gi, "");
     if (/^[a-z0-9_-]+$/i.test(code ?? "")) {
       reason = reason.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");
@@ -613,9 +613,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
 
       if (resultUnconfirmed(p)) {
-        const hint = p.platform === "shipinhao" ? `<div class="sub">${esc(reviewReason(p))}</div>` : "";
+        const reason = reviewReason(p);
         statusHtml = `<div class="failure-status"><span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>` +
-          `<p class="say failure-reason">${esc(failureReason(p))}</p><div class="sub">${checkFirst}</div>${hint}</div>`;
+          `<p class="say failure-reason">${esc(failureReason(p, reason))}</p><div class="sub">${checkFirst}</div></div>`;
         actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") }) + reviewLink(p);
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;
