@@ -1705,7 +1705,9 @@
   }
 
   const WINDOW_OPEN_MS = 60_000;
-  const windowStops = new Map();
+  const WINDOW_UPDATE_PUBLISHER = "发布机版本较旧，请更新后重试";
+  const canceledWindows = new Map();
+  const windowStartSupported = new Set();
   const WINDOW_OPEN_STEPS = {
     queue: ["正在等其他账号用完浏览器", "等浏览器名额", "等其他账号用完浏览器，再重试。"],
     launch: ["正在打开登录窗口…", "启动浏览器", "到发布机确认 Chrome 能打开，再重试。"],
@@ -1728,14 +1730,10 @@
   function cancelWindow(id, login) {
     stopWindowWatch(login);
     if (login.canceling) return login.canceling;
-    const cancel = async () => {
-      const attemptId = login.attemptId ?? (await login.started)?.attemptId;
-      if (attemptId) await post(accPath(id, "login/cancel"), { accountId: id, attemptId });
-    };
-    login.canceling = cancel().catch(() => {}).finally(() => {
-      if (windowStops.get(id) === login.canceling) windowStops.delete(id);
-    });
-    windowStops.set(id, login.canceling);
+    const attemptId = login.attemptId ?? (login.sent ? login.startId : null);
+    if (!attemptId) return;
+    canceledWindows.set(id, attemptId);
+    login.canceling = post(accPath(id, "login/cancel"), { accountId: id, attemptId }).catch(() => {});
     return login.canceling;
   }
 
@@ -1746,9 +1744,12 @@
     const verifying = ui.login[id]?.step === "qrverify" || resume?.verification === true;
     stopPoll(id);
     const request = globalThis.AbortController ? new AbortController() : null;
+    let probing = !resume && !windowStartSupported.has(id);
     let stage = "launch";
     if (resume?.openingStage && Object.hasOwn(WINDOW_OPEN_STEPS, resume.openingStage)) stage = resume.openingStage;
     const pending = { step: "win", text: WINDOW_OPEN_STEPS[stage][0], opening: true, windowLogin: true, request };
+    if (resume) pending.attemptId = resume.attemptId;
+    else pending.startId = globalThis.crypto?.randomUUID?.() ?? `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2).padEnd(12, "0")}`;
     const failOpen = (text) => {
       ui.login[id] = { step: "windowfail", text };
       draw();
@@ -1756,6 +1757,7 @@
     };
     const timeout = () => {
       if (ui.login[id] !== pending) return;
+      if (probing) return failOpen("连接发布机超时。请确认发布机在线，再重试。");
       const [, step, next] = WINDOW_OPEN_STEPS[stage];
       failOpen(`打开登录窗口超时（${step}）。${next}`);
     };
@@ -1781,15 +1783,23 @@
     rememberWindow(id, true);
     pending.openTimer = setTimeout(timeout, resume?.remainingMs ?? WINDOW_OPEN_MS);
     pending.progressTimer = setInterval(progress, POLL_MS);
-    pending.started = (async () => {
-      if (resume) return resume;
-      await windowStops.get(id);
-      if (ui.login[id] === pending) return post(accPath(id, "login/open"), { accountId: id, background: true });
-    })();
     draw();
+    const previous = canceledWindows.get(id);
     try {
-      let r = await pending.started;
+      if (probing) {
+        const status = await post(accPath(id, "login/status"), { accountId: id, background: true }, request?.signal);
+        if (ui.login[id] !== pending) return;
+        if (!status.startIdSupported) return failOpen(WINDOW_UPDATE_PUBLISHER);
+        windowStartSupported.add(id);
+        probing = false;
+      }
+      pending.sent = !resume;
+      let r = resume ?? await post(accPath(id, "login/open"), {
+        accountId: id, background: true, startId: pending.startId,
+        ...(previous ? { replaceAttemptId: previous } : {}),
+      }, request?.signal);
       if (ui.login[id] !== pending) return;
+      if (canceledWindows.get(id) === previous) canceledWindows.delete(id);
       if (r.attemptId) pending.attemptId = r.attemptId;
       if (Object.hasOwn(WINDOW_OPEN_STEPS, r.openingStage)) {
         stage = r.openingStage;
@@ -1807,6 +1817,17 @@
       startPoll(id);
     } catch (err) {
       if (ui.login[id] !== pending) return;
+      if (!pending.attemptId && err.code === "bad_request") {
+        pending.sent = false;
+        windowStartSupported.delete(id);
+        return failOpen(WINDOW_UPDATE_PUBLISHER);
+      }
+      if (probing) return failOpen("连不上发布机。请确认发布机在线，再重试。");
+      if (["login_open_stale", "login_open_start_limit", "login_open_start_invalid"].includes(err.code)) {
+        pending.sent = false;
+        if (err.code === "login_open_stale" && canceledWindows.get(id) === previous) canceledWindows.delete(id);
+        return failOpen(err.message);
+      }
       failOpen(/^login_open_(failed|timeout)_/.test(err.code) ? err.message : "打不开登录窗口。请确认发布机在线，再重试。");
     } finally {
       stopWindowWatch(pending);
@@ -1818,6 +1839,8 @@
       if (!acc(id) || ui.login[id]) continue;
       void post(accPath(id, "login/status"), { accountId: id, background: true }).then((r) => {
         if (ui.login[id] || !(history.state?.windowLogins ?? []).includes(id)) return;
+        if (!r.startIdSupported) return rememberWindow(id, false);
+        windowStartSupported.add(id);
         if (r.openingState === "opening" || (r.openingState === "opened" && r.active)) void startWindow(id, r);
         else if (r.openingState === "failed" || r.openingState === "timeout") {
           ui.login[id] = { step: "windowfail", text: r.note };
@@ -2227,7 +2250,7 @@
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
   const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
-    "[data-sample-capture],[data-sample-send],[data-sample-delete]";
+    "[data-sample-capture],[data-sample-send],[data-sample-delete],[data-window-retry]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;

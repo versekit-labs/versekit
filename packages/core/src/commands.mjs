@@ -376,7 +376,7 @@ export const COMMANDS = [
     name: "account.login.open",
     summary: "打开这个账号的登录窗口（由人完成登录，浏览器保持不关）",
     remote: false,
-    args: { accountId: "string", attemptId: "string?", background: "boolean?" },
+    args: { accountId: "string", attemptId: "string?", background: "boolean?", startId: "string?", replaceAttemptId: "string?" },
     http: { method: "POST", path: "/api/accounts/:accountId/login/open" },
     cli: { usage: "hifabu account login <accountId> --open" },
     card: null,

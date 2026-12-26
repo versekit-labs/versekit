@@ -300,6 +300,10 @@ async function sendTestCard(binding) {
 // 只放进程内存，不落库；daemon 重启就失效，这是有意的（验证码是一次性的）。
 const loginSessions = new Map();
 const LOGIN_OPEN_TIMEOUT_MS = 60_000;
+const WINDOW_START_RETENTION_MS = 300_000;
+const WINDOW_START_ACCOUNT_LIMIT = 64;
+const WINDOW_START_TOTAL_LIMIT = 1024;
+const WINDOW_START_ID = /^[a-zA-Z0-9_-]{16,64}$/;
 const LOGIN_OPEN_STEPS = {
   queue: ["等浏览器名额", "等其他账号用完浏览器，再重试。"],
   launch: ["启动浏览器", "到发布机确认 Chrome 能打开，再重试。"],
@@ -411,6 +415,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   const adapterOf = (platform) => adapters.find((a) => a.platform === platform)?.adapter ?? null;
   const windowOpenings = new Map();
   const windowResults = new Map();
+  const windowStarts = new Map();
   const qrWindowTransitions = new Map();
   const staleWindow = { state: "idle", mode: "manual", note: "这次登录已结束，请重新打开登录窗口。" };
 
@@ -439,6 +444,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     if (windowOpenings.get(accountId) !== opening) return;
     windowOpenings.delete(accountId);
     opening.error = error;
+    opening.endedAt = Date.now();
     opening.state = error.code === "login_open_canceled" ? "canceled"
       : error.code.startsWith("login_open_timeout_") ? "timeout" : "failed";
     opening.controller.abort(error);
@@ -450,7 +456,62 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     const attempt = session.windowOpening;
     attempt.state = "canceled";
     attempt.error = loginOpenCanceled();
+    attempt.endedAt = Date.now();
     attempt.controller.abort(attempt.error);
+  }
+
+  function sweepWindowStarts() {
+    const now = Date.now();
+    let count = 0;
+    for (const [accountId, starts] of windowStarts) {
+      for (const [startId, record] of starts) {
+        const attempt = record.attempt;
+        const active = attempt && (windowOpenings.get(accountId) === attempt ||
+          (loginSessions.get(accountId)?.windowOpening === attempt && !attempt.tab?.closed));
+        if (!active) {
+          record.expiresAt ??= (attempt?.endedAt ?? now) + WINDOW_START_RETENTION_MS;
+          if (record.expiresAt <= now) starts.delete(startId);
+        }
+      }
+      if (!starts.size) windowStarts.delete(accountId);
+      count += starts.size;
+    }
+    return count;
+  }
+
+  function reserveWindowStart(accountId, startId, count, canceledId) {
+    const starts = windowStarts.get(accountId) ?? new Map();
+    const reserveCanceled = canceledId && !starts.has(canceledId);
+    const slots = reserveCanceled ? 2 : 1;
+    if (starts.size + slots > WINDOW_START_ACCOUNT_LIMIT || count + slots > WINDOW_START_TOTAL_LIMIT) {
+      throw Object.assign(new Error("登录请求太多，请稍等几分钟再重试。"), { code: "login_open_start_limit" });
+    }
+    if (reserveCanceled) starts.set(canceledId, { expiresAt: Date.now() + WINDOW_START_RETENTION_MS });
+    const record = {};
+    starts.set(startId, record);
+    windowStarts.set(accountId, starts);
+    return record;
+  }
+
+  function rememberCanceledStart(accountId, startId, count) {
+    if (!WINDOW_START_ID.test(startId) || windowStarts.get(accountId)?.has(startId)) return;
+    reserveWindowStart(accountId, startId, count).expiresAt = Date.now() + WINDOW_START_RETENTION_MS;
+  }
+
+  function currentWindowAttempt(accountId, id) {
+    const last = windowResults.get(accountId);
+    return last && (last.id === id || windowStarts.get(accountId)?.get(id)?.attempt === last) ? last : null;
+  }
+
+  function cancelCurrentWindow(accountId, attempt) {
+    if (windowOpenings.get(accountId) === attempt) {
+      stopWindowOpening(accountId, attempt, loginOpenCanceled());
+      return true;
+    }
+    const session = loginSessions.get(accountId);
+    if (session?.windowOpening !== attempt) return false;
+    stopWindowSession(accountId, session);
+    return true;
   }
 
   async function pollQrLogin(account, session) {
@@ -579,11 +640,11 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 嵌套按钮、倒计时、滑块），自动化踩过的坑比省下的时间多得多；而人自己输一次
      * 只要 20 秒。这里的职责只有两件：把窗口打开、把结果认出来。
      */
-    "account.login.open": async ({ accountId, attemptId, background = false }) => {
+    "account.login.open": async ({ accountId, attemptId, background = false, startId, replaceAttemptId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
-      const existing = windowOpenings.get(accountId);
       if (attemptId) {
+        const existing = windowOpenings.get(accountId);
         if (existing?.id === attemptId) return background ? openingStatus(existing) : existing.promise;
         const last = windowResults.get(accountId);
         if (last?.id !== attemptId) throw loginOpenStale();
@@ -591,10 +652,34 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         if (last.error) throw last.error;
         return last.promise;
       }
-      if (existing) return background ? openingStatus(existing) : existing.promise;
+      let start;
+      if (startId || replaceAttemptId) {
+        if (!WINDOW_START_ID.test(startId ?? "") || (replaceAttemptId && !WINDOW_START_ID.test(replaceAttemptId))) {
+          throw Object.assign(new Error("登录请求编号无效，请重新打开登录窗口。"), { code: "login_open_start_invalid" });
+        }
+        const count = sweepWindowStarts();
+        const known = windowStarts.get(accountId)?.get(startId);
+        if (known) {
+          if (!known.attempt) throw loginOpenCanceled();
+          if (background) return windowStatus(accountId, known.attempt);
+          if (known.attempt.error) throw known.attempt.error;
+          return known.attempt.promise;
+        }
+        const replaced = replaceAttemptId && currentWindowAttempt(accountId, replaceAttemptId);
+        if (replaceAttemptId && !replaced && windowResults.has(accountId)) throw loginOpenStale();
+        if (replaceAttemptId === startId) throw loginOpenStale();
+        start = reserveWindowStart(accountId, startId, count, replaced ? undefined : replaceAttemptId);
+        if (replaced) cancelCurrentWindow(accountId, replaced);
+      }
+      const existing = windowOpenings.get(accountId);
+      if (existing) {
+        if (start) start.attempt = existing;
+        return background ? openingStatus(existing) : existing.promise;
+      }
       const session = loginSessions.get(accountId);
-      if (background && session?.windowOpening && !session.windowOpening.tab?.closed) {
-        return windowStatus(accountId, session.windowOpening);
+      if ((background || start) && session?.windowOpening && !session.windowOpening.tab?.closed) {
+        if (start) start.attempt = session.windowOpening;
+        return background ? windowStatus(accountId, session.windowOpening) : session.windowOpening.promise;
       }
       if (session?.windowOpening) stopWindowSession(accountId, session);
       const opening = {
@@ -605,6 +690,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         stage: "launch",
         stopped: Promise.withResolvers(),
       };
+      if (start) start.attempt = opening;
       windowOpenings.set(accountId, opening);
       const { signal } = opening.controller;
       const timer = setTimeout(() => stopWindowOpening(accountId, opening, loginOpenError(opening.stage, { timeout: true })), LOGIN_OPEN_TIMEOUT_MS);
@@ -736,8 +822,9 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       const latest = windowResults.get(accountId);
       if (background) {
-        if (!latest && !attemptId) return { state: "idle", openingState: "idle" };
-        return windowStatus(accountId, !attemptId || latest?.id === attemptId ? latest : null);
+        const status = !latest && !attemptId ? { state: "idle", openingState: "idle" }
+          : windowStatus(accountId, !attemptId || latest?.id === attemptId ? latest : null);
+        return { ...status, startIdSupported: true };
       }
       const opening = windowOpenings.get(accountId);
       if (opening && (!attemptId || opening.id === attemptId)) return openingStatus(opening);
@@ -856,21 +943,17 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     },
 
     "account.login.cancel": async ({ accountId, attemptId }) => {
-      const opening = windowOpenings.get(accountId);
-      if (opening && (!attemptId || opening.id === attemptId)) {
-        stopWindowOpening(accountId, opening, loginOpenCanceled());
-        return { canceled: true };
-      }
-      const session = loginSessions.get(accountId);
-      if (session?.windowOpening && (!attemptId || session.windowOpening.id === attemptId)) {
-        stopWindowSession(accountId, session);
-        return { canceled: true };
-      }
       if (attemptId) {
-        const latest = windowResults.get(accountId);
-        if (latest?.id === attemptId && latest.state === "canceled") return { canceled: true };
+        const count = sweepWindowStarts();
+        const attempt = currentWindowAttempt(accountId, attemptId);
+        if (attempt && (cancelCurrentWindow(accountId, attempt) || attempt.state === "canceled")) return { canceled: true };
+        if (!attempt) rememberCanceledStart(accountId, attemptId, count);
         return { ...staleWindow, openingState: "stale", canceled: false };
       }
+      const opening = windowOpenings.get(accountId);
+      const session = loginSessions.get(accountId);
+      const current = opening ?? session?.windowOpening;
+      if (current && cancelCurrentWindow(accountId, current)) return { canceled: true };
       const account = getAccount(accountId);
       const adapter = account && adapterOf(account.platform);
       if (await cancelQr(accountId, adapter)) return { canceled: true };

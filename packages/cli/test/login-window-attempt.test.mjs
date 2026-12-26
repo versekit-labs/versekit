@@ -19,7 +19,7 @@ function harness(t, openAccount, adapter = {}, platform = account.platform) {
     daemonHandlers([{ platform, adapter }], () => {}, { cloud: {} });
   `, {
     adapter, platform, AbortController, Date, setTimeout, clearTimeout, randomUUID, emit, closeAccount, setAccountState,
-    getAccount: () => ({ ...account, platform }),
+    getAccount: (id) => ({ ...account, id, platform }),
     createCoreHandlers: () => ({}), buildHandlers: () => ({}), daemonDoctorReport() {},
     service: { installLayout: () => ({}), status() {} },
     LOGIN_URL: { [platform]: "https://example.invalid/login" }, LOGIN_SITE: {}, SHIPINHAO_LOGIN: "https://example.invalid",
@@ -109,7 +109,8 @@ test("后台标识与生命周期可反复读，查询不会重置时限或消�
     return new Promise(() => {});
   });
   const { call } = harness(t, openAccount);
-  const first = await call("open", { background: true });
+  const startId = "web-window-start-timeout";
+  const first = await call("open", { background: true, startId });
   assert.equal(first.openingState, "opening");
   const { attemptId } = first;
   await flush();
@@ -130,6 +131,8 @@ test("后台标识与生命周期可反复读，查询不会重置时限或消�
     assert.match(result.note, /等浏览器名额.*重试/);
   }
   await assert.rejects(call("open", { attemptId }), { code: "login_open_timeout_queue" });
+  assert.equal((await call("open", { startId, background: true })).openingState, "timeout");
+  assert.equal(openAccount.mock.callCount(), 1);
   const second = await call("open", { background: true });
   assert.notEqual(second.attemptId, attemptId);
   assert.equal((await call("status", { attemptId, background: true })).openingState, "stale");
@@ -165,6 +168,84 @@ test("后台打开报错和打开成功都保留结果及当前标识", async (t
   assert.equal((await call("status", { background: true })).openingState, "canceled");
 });
 
+test("ACC-login-open-02 请求编号按账号幂等，迟到的取消和替换只作用于旧尝试", async (t) => {
+  const oldTab = Promise.withResolvers();
+  const closeOld = t.mock.fn(async () => {});
+  const closeNew = t.mock.fn(async () => {});
+  const oldStartId = "web-window-start-old";
+  const concurrentStartId = "web-window-start-parallel";
+  const nextStartId = "web-window-start-new";
+  const otherAccount = "acc_other";
+  const openBrowser = t.mock.fn(async (options) => {
+    if (options.accountId === account.id && openBrowser.mock.callCount() === 0) return oldTab.promise;
+    return { close: closeNew };
+  });
+  const { call } = harness(t, openBrowser);
+  const open = (startId, args) => call("open", { startId, background: true, ...args });
+  const { attemptId } = await open(oldStartId);
+  assert.notEqual(attemptId, oldStartId);
+  assert.equal((await open(oldStartId)).attemptId, attemptId);
+  assert.equal((await open(concurrentStartId)).attemptId, attemptId);
+  await flush();
+  assert.equal(openBrowser.mock.callCount(), 1);
+  const other = await open(oldStartId, { accountId: otherAccount });
+  assert.notEqual(other.attemptId, attemptId);
+
+  const second = await open(nextStartId, { replaceAttemptId: concurrentStartId });
+  assert.notEqual(second.attemptId, attemptId);
+  const result = await call("open", { attemptId: second.attemptId });
+  assert.equal(result.opened, true);
+  assert.equal((await open(oldStartId)).openingState, "canceled");
+  assert.equal((await call("cancel", { attemptId: oldStartId })).canceled, false);
+  const lateStartId = "web-window-start-late";
+  await assert.rejects(open(lateStartId, { replaceAttemptId: attemptId }), { code: "login_open_stale" });
+  assert.equal((await call("cancel", { attemptId: lateStartId })).canceled, false);
+  assert.equal((await open(nextStartId, { replaceAttemptId: concurrentStartId })).attemptId, second.attemptId);
+  assert.equal((await open(lateStartId, {
+    attemptId: second.attemptId, replaceAttemptId: attemptId,
+  })).attemptId, second.attemptId, "带 attemptId 的旧读请求仍只读");
+  assert.equal(openBrowser.mock.callCount(), 3);
+  oldTab.resolve({ close: closeOld });
+  await flush();
+  assert.equal(closeOld.mock.callCount(), 1);
+  assert.equal(closeNew.mock.callCount(), 0);
+  assert.equal((await call("status", { background: true, accountId: otherAccount })).attemptId, other.attemptId);
+});
+
+test("取消先到时拦住打开，同编号在别的账号仍可用", async (t) => {
+  const openBrowser = t.mock.fn(async () => ({ close: async () => {} }));
+  const { call } = harness(t, openBrowser);
+  const startId = "web-window-start-canceled";
+  await call("cancel", { attemptId: startId });
+  await assert.rejects(call("open", { startId, background: true }), { code: "login_open_canceled" });
+  await assert.rejects(call("open", { startId: "不合法", background: true }), { code: "login_open_start_invalid" });
+  assert.equal(openBrowser.mock.callCount(), 0);
+  const { attemptId } = await call("open", { accountId: "acc_other", startId, background: true });
+  assert.equal((await call("open", { accountId: "acc_other", attemptId })).opened, true);
+
+  const replace = { accountId: "acc_early_retry", background: true };
+  await call("open", { ...replace, startId: "web-window-start-retry", replaceAttemptId: startId });
+  await assert.rejects(call("open", { ...replace, startId }), { code: "login_open_canceled" });
+});
+
+test("容量满时保留有效的取消编号，五分钟后释放容量", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { call } = harness(t, async () => ({ close: async () => {} }));
+  const id = (index) => `web-window-start-${index}`;
+  for (let i = 0; i < 64; i++) await call("cancel", { attemptId: id(i) });
+  await assert.rejects(call("open", { startId: id(64), background: true }), { code: "login_open_start_limit" });
+  for (let a = 0; a < 15; a++) {
+    for (let i = 0; i < 64; i++) await call("cancel", { accountId: `acc_${a}`, attemptId: id(i) });
+  }
+  const open = () => call("open", { accountId: "acc_additional", startId: id(64), background: true });
+  await assert.rejects(open(), { code: "login_open_start_limit" });
+  t.mock.timers.tick(299_999);
+  await assert.rejects(call("open", { startId: id(0), background: true }), { code: "login_open_canceled" });
+  t.mock.timers.tick(1);
+  const { attemptId } = await open();
+  assert.ok(attemptId);
+});
+
 for (const platform of ["xiaohongshu", "bilibili"]) {
   test(`${platform} 后台 status 只读快照，旧调用保留原有检查`, async (t) => {
     const openAccount = t.mock.fn(async () => ({}));
@@ -191,4 +272,6 @@ test("命令表接受后台读取和带标识的取消，旧请求仍然有效",
     assert.equal(parse(method, { attemptId: "server-generated" }).attemptId, "server-generated");
   }
   for (const method of ["open", "status"]) assert.equal(parse(method, { background: true }).background, true);
+  const optIn = { startId: "window-request-new", replaceAttemptId: "window-request-old" };
+  assert.deepEqual(parse("open", optIn), { accountId: account.id, ...optIn });
 });
