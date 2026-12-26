@@ -3,7 +3,7 @@ import { atomicWrite, isWindowsFileBusy, readStateFile } from "../../core/src/at
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { buildFeedback, feedbackOptions, feedbackTime } from "../../core/src/stats-feedback.mjs";
+import { buildFeedback, feedbackOptions, feedbackTime, formatFeedback } from "../../core/src/stats-feedback.mjs";
 
 const freshMs = 3_600_000;
 const maxPages = 25;
@@ -14,8 +14,6 @@ const messages = {
   stats_rate_limited: "取数据太频繁了，过一会儿再试。",
   offline_mode: "离线模式取不到数据，本机也还没有缓存。",
 };
-
-export const statsCacheDir = (dataDir) => join(dataDir, "stats");
 
 async function readCache(filename) {
   try {
@@ -45,8 +43,7 @@ async function download(access, params, cached) {
 
 const unreachable = (err) => ["offline_mode", "cloud_unavailable", "stats_rate_limited"].includes(err.code) || err.status >= 500;
 
-async function fetchStats({ dataDir, access, params, now }) {
-  const directory = statsCacheDir(dataDir);
+async function fetchStats({ directory, access, params, now }) {
   // 每组查询参数各记各的缓存和版本号；登录凭据进键里，换账号不会读到别人的缓存。
   const key = createHash("sha256").update(JSON.stringify([access.identity, params])).digest("hex");
   const filename = join(directory, `${key}.json`);
@@ -72,18 +69,25 @@ async function fetchStats({ dataDir, access, params, now }) {
   }
 }
 
-export async function makerFeedback({ dataDir, access, args, projectId, deliveries, now = Date.now() }) {
+async function makerFeedback({ directory, access, args, projectId, deliveries, now = Date.now() }) {
   const options = feedbackOptions(args);
   if (!access) throw Object.assign(new Error("这台电脑还没登录 Hifabu。"), { code: "cloud_login_required", hint: "hifabu cloud login" });
   if (access.role !== "maker") throw Object.assign(new Error(messages.device_role_required), { code: "device_role_required" });
   const include = [...(options.detail ? ["detail"] : []), ...(options.comments ? ["comments"] : [])];
   // 不按 workKeys 取：升级前交过的期本机没有记录，按项目标识在本机筛才不会漏。
   const params = { days: options.days, ...(options.group && { group: options.group }), ...(include.length && { include }) };
-  const data = await fetchStats({ dataDir, access, params, now });
+  const data = await fetchStats({ directory, access, params, now });
   const scoped = !options.group && projectId;
   return {
     asOf: data.fetchedAt, source: data.source, ...(data.notice && { notice: data.notice }),
     ...(scoped && { projectId }),
     ...buildFeedback({ posts: data.posts, accounts: data.accounts, deliveries, projectId, options }),
+  };
+}
+
+export function createMakerStats({ directory, access, projectId, deliveries }) {
+  return {
+    run: (args) => makerFeedback({ directory, access: access(), args, projectId: projectId(), deliveries: deliveries() }),
+    format: formatFeedback,
   };
 }

@@ -112,10 +112,10 @@ async function openPage(page, routes, hash = "", {
     for (const listen of documentEvents.input ?? []) listen(event);
   };
   const domReady = () => documentEvents.DOMContentLoaded.forEach((listener) => listener());
-  const frame = async (publishes, commit = "initial", status) => {
+  const frame = async (publishes, commit = "initial", status, egressRevision) => {
     assert.equal(streams.length, 1);
     assert.equal(streams[0].path, "/api/stream");
-    streams[0].onmessage({ data: JSON.stringify({ build: { commit }, publishes, status }) });
+    streams[0].onmessage({ data: JSON.stringify({ build: { commit }, publishes, status, egressRevision }) });
     await settle();
   };
   return { main, click, edit, scheduleNext, input, element, requests, toasts, history, ready, domReady, frame, reloads: () => reloads };
@@ -552,22 +552,41 @@ test("ACC-layout-08 更新在排队：只说等哪一条发完，没有按钮", 
   assert.deepEqual(buttonsOf(notes[0]), []);
 });
 
-test("ACC-layout-08 位置变了：两个按钮，继续发要再确认一次", async (t) => {
+test("ACC-egress-auto-04 系统页两条提示分开确认，自动复查恢复后自己消失", async (t) => {
   const { state, routes, open } = publisherRoutes();
-  const paused = { accountId: "a1", platform: "xiaohongshu", status: "paused", baseline: { countryName: "美国", city: "洛杉矶" }, now: { countryName: "日本", city: "东京" } };
-  state.egress = { ...state.egress, paused: [paused], accounts: [paused] };
-  const accepted = [];
-  routes["POST /api/egress/accept"] = (args) => { accepted.push(args); state.egress = { ...state.egress, paused: [] }; return {}; };
+  const domestic = {
+    line: "cn", confirmationCode: "cn-code", accountPlaces: [],
+    title: "国内平台先停发：这台电脑现在的网络位置在日本，平时在中国",
+    detail: "如果开着 VPN 或代理，关掉就行。发布机会每分钟检查一次，确认位置恢复后自动接着发，已确认的稿不会丢。",
+    consequence: "以后把日本当作这 1 个账号平时的位置，并恢复发布。",
+  };
+  const overseas = {
+    ...domestic, line: "intl", confirmationCode: "intl-code",
+    title: "海外平台先停发：现在的网络位置在日本，平时在美国",
+    detail: "如果换了代理线路，切回原来的线路就行。发布机会每分钟检查一次，确认位置恢复后自动接着发，已确认的稿不会丢。",
+  };
+  state.egress = { ...state.egress, notices: [domestic, overseas] };
+  const accept = [];
+  routes["POST /api/egress/accept"] = (args) => {
+    accept.push(args);
+    state.egress = { ...state.egress, notices: [overseas] };
+    return state.egress;
+  };
   const ui = await open(t);
   const notes = noticesOf(ui.main.innerHTML);
-  assert.equal(notes.length, 1);
-  assert.match(notes[0], /这台电脑的网络位置变了：现在在 日本 东京，平时在 美国 洛杉矶.*为了账号安全，1 个账号.*先暂停发布/s);
-  assert.deepEqual(buttonsOf(notes[0]), ["是我换了网络，继续发", "再查一次"]);
-  await ui.click({ ipx: "stay" });
-  assert.equal(accepted.length, 0);
-  assert.match(ui.main.innerHTML, /就用新位置，恢复发布/);
-  await ui.click({ ipx: "stay-ok" });
-  assert.deepEqual(accepted, [{ group: "g1", confirm: true }]);
+  assert.equal(notes.length, 2);
+  assert.ok(notes[0].includes(domestic.title));
+  assert.ok(notes[1].includes(overseas.detail));
+  assert.deepEqual(notes.map(buttonsOf), [["是我换了地方"], ["是我换了地方"]]);
+  await ui.click({ ipx: "stay", ipLine: "cn" });
+  assert.equal(accept.length, 0);
+  assert.match(ui.main.innerHTML, /继续用新位置/);
+  await ui.click({ ipx: "stay-ok", ipLine: "cn" });
+  assert.deepEqual(accept, [{ group: "g1", line: "cn", confirm: true, confirmationCode: "cn-code" }]);
+  assert.equal(noticesOf(ui.main.innerHTML).length, 1);
+  state.egress = { ...state.egress, notices: [] };
+  ui.domReady();
+  await ui.frame([], "initial", null, "restored");
   assert.equal(noticesOf(ui.main.innerHTML).length, 0);
 });
 
@@ -677,32 +696,21 @@ test("ACC-layout-08 旧的接法只对配过的机器显示在「详情」里", 
   assert.match(fresh.main.innerHTML, /登录 Hifabu/);
 });
 
-for (const [status, message] of [
-  ["ok", "位置回到英国 伦敦了，已恢复发布"],
-  ["paused", "还没回到平时的位置，继续暂停"],
-  ["unknown", "没查到出口位置，发布不再因位置暂停"],
-]) {
-  test(`ACC-sysfix-01 用本次复查更新出口状态和提示 (${status})`, async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const { routes } = systemRoutes();
-    const baseline = { countryName: "英国", city: "伦敦" };
-    const old = { accountId: "a1", platform: "xiaohongshu", status: "paused", baseline, now: { countryName: "美国" }, waiting: true };
-    const view = (row, place) => ({ accounts: [row], paused: row.status === "paused" ? [row] : [],
-      pausedCount: Number(row.status === "paused"), lines: [{ place }], notes: [] });
-    routes["/api/egress?group=g1"] = () => view(old, "美国");
-    routes["POST /api/egress/wait"] = () => ({ waiting: ["a1"] });
-    routes["POST /api/egress/recheck"] = () => view({ ...old, status }, status === "ok" ? "英国 伦敦" : status === "paused" ? "美国" : "出口位置暂不可用");
-    const ui = await openPage("system", routes, "#tab=devices");
-    assert.match(ui.main.innerHTML, /网络位置变了：现在在 美国，平时在 英国 伦敦/);
-    assert.match(ui.main.innerHTML, /data-ipx="recheck"[^>]*>再查一次/);
-    await ui.click({ ipx: "recheck" });
-    assert.equal(ui.toasts.at(-1), message);
-    assert.equal(ui.main.innerHTML.includes("网络位置变了"), status === "paused");
-    assert.deepEqual(ui.requests.filter((r) => r.method === "POST").map((r) => r.path), ["/api/egress/wait", "/api/egress/recheck"]);
-    if (status === "ok") assert.match(ui.main.innerHTML, /英国 伦敦/);
-    if (status === "unknown") assert.match(ui.main.innerHTML, /出口位置暂不可用/);
-  });
-}
+test("ACC-egress-auto-03 系统页确认前位置改变，从第一步重新问", async (t) => {
+  const { state, open } = publisherRoutes();
+  const notice = { line: "cn", confirmationCode: "old-code", accountPlaces: [], title: "国内平台先停发：现在在美国", detail: "", consequence: "使用美国" };
+  state.egress = { ...state.egress, notices: [notice] };
+  const ui = await open(t);
+  await ui.click({ ipx: "stay", ipLine: "cn" });
+  assert.match(ui.main.innerHTML, /使用美国/);
+  state.egress = { ...state.egress, notices: [{ ...notice, confirmationCode: "new-code", title: "国内平台先停发：现在在日本", consequence: "使用日本" }] };
+  ui.domReady();
+  await ui.frame([], "initial", null, "new");
+  assert.match(ui.main.innerHTML, /现在在日本.*是我换了地方/s);
+  assert.doesNotMatch(ui.main.innerHTML, /继续用新位置|使用美国/);
+  await ui.click({ ipx: "stay-ok", ipLine: "cn" });
+  assert.equal(ui.requests.filter(({ method }) => method === "POST").length, 0);
+});
 
 test("ACC-sysfix-02 读不到更新状态、过了旧超时或页面重载，仍等同一次更新的结果", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
@@ -1241,4 +1249,37 @@ test("ACC-xhs-verify-02 今天页的旧作品确认框关闭后才刷新扫码�
   await ui.frame([]);
   assert.ok(ui.main.innerHTML.includes(message));
   assert.match(ui.main.innerHTML, /<dialog[^>]*data-stale-confirm-dialog/);
+});
+
+test("ACC-egress-auto-04 今天页原地确认，提交已过期时重问，恢复后自动去掉待办", async () => {
+  let notices = [{
+    line: "intl", confirmationCode: "seen-code",
+    title: "海外平台先停发：现在的网络位置在日本，平时在美国",
+    detail: "如果换了代理线路，切回原来的线路就行。",
+    accountPlaces: [], consequence: "以后把日本当作这 1 个账号平时的位置，并恢复发布。",
+  }];
+  const ui = await openPage("today", {
+    "/api/today": () => ({ group: { id: "g1" }, awaiting: [], problems: [], egress: { notices, pausedCount: notices.length } }),
+    "/api/works": () => ({ works: [] }),
+    "POST /api/egress/accept": () => {
+      notices = [{ ...notices[0], title: "海外平台先停发：现在的网络位置在英国，平时在美国", confirmationCode: "new-code" }];
+      return reject("待确认的位置或账号已变化，请重新确认。", "egress_accept_stale");
+    },
+  });
+  assert.match(ui.main.innerHTML, /日本.*是我换了地方/s);
+  await ui.click({ ipAction: "ask", ipLine: "intl" });
+  assert.match(ui.main.innerHTML, /以后把日本当作.*继续用新位置/s);
+  await ui.click({ ipAction: "accept", ipLine: "intl" });
+  await settle();
+  assert.deepEqual(ui.requests.filter(({ method }) => method === "POST").map(({ args }) => args),
+    [{ group: "g1", line: "intl", confirm: true, confirmationCode: "seen-code" }]);
+  assert.match(ui.toasts.at(-1), /请重新确认/);
+  assert.match(ui.main.innerHTML, /英国.*是我换了地方/s);
+  assert.doesNotMatch(ui.main.innerHTML, /继续用新位置|再查一次/);
+
+  notices = [];
+  ui.domReady();
+  await ui.frame([], "initial", null, "restored");
+  assert.doesNotMatch(ui.main.innerHTML, /data-egress-todo/);
+  assert.equal(ui.reloads(), 0);
 });

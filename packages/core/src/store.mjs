@@ -3748,10 +3748,23 @@ function editYoutubeVisibility(row, overrides, visibility, from) {
   return { from, to: visibility };
 }
 
+const publishClaimed = (conn, id) =>
+  Boolean(conn.prepare("SELECT 1 FROM run WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'running'").get(id));
+
+/**
+ * 内容或时间会变的稿，只要有一条的发布任务已被领取，就整次拒绝（ACC-edit-race-01）。
+ * 领取只改 run，稿件要等处理函数开始才离开 queued，所以不能只看稿件状态。
+ * 要在写入用的同一个 BEGIN IMMEDIATE 事务里调用。rows 要有 id、platform。
+ */
+export function assertNotClaimed(conn, rows, { code = "publish_started" } = {}) {
+  const started = rows.filter((row) => publishClaimed(conn, row.id));
+  if (!started.length) return;
+  const names = [...new Set(started.map((row) => platformName(row.platform)))].join("、");
+  throw coded(code, `${names} 已经开始发布，这次修改没有保存`);
+}
+
 function assertYoutubeUploadNotStarted(conn, row) {
-  if (row.state !== "queued") return;
-  const started = conn.prepare("SELECT 1 FROM run WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'running'").get(row.id);
-  if (started) throw coded("publish_started", "这条 YouTube 稿已经开始发布，不能再改可见范围");
+  if (row.state === "queued" && publishClaimed(conn, row.id)) throw coded("publish_started", "这条 YouTube 稿已经开始发布，不能再改可见范围");
 }
 
 function holdYoutubeUpload(conn, id, at, visibility) {
@@ -3767,7 +3780,18 @@ function holdYoutubeUpload(conn, id, at, visibility) {
  * 改一个平台的标题不该波及同一支成片的其他平台。时间只拦过去；平台的每日上限、
  * 最小间隔不在这里判（#151）。状态不变，所以不走 transitionPublish，但留 publish.edited 事件。
  */
-export function editPublish({
+export function editPublish(args) {
+  let rejected = null;
+  try {
+    return inTransaction(() => editPublishIn(args, (event) => { rejected = event; }), { immediate: true });
+  } catch (err) {
+    // 被平台规则拒绝的现场要留下，所以在回滚之后写。
+    if (rejected) emit(rejected);
+    throw err;
+  }
+}
+
+function editPublishIn({
   publishId,
   title = null,
   at = null,
@@ -3784,7 +3808,7 @@ export function editPublish({
   tags = null,
   visibility = null,
   now = Date.now(),
-}) {
+}, onRejected) {
   const row = requireConfirmable(publishId, { acceptQueued: visibility != null });
   const tiktokFields = { privacy, comment, duet, stitch, caption, draft, commercial, brandOrganic, brandContent };
   const touchesTiktok = Object.values(tiktokFields).some((v) => v != null);
@@ -3880,7 +3904,7 @@ export function editPublish({
   const disclosureProblem = row.platform === TIKTOK_API && tiktokDisclosureProblem(overrides.tiktok ?? {});
   if (disclosureProblem) {
     const code = "platform_reject";
-    emit({ type: "publish.not_runnable", severity: "warn", publishId: row.id,
+    onRejected({ type: "publish.not_runnable", severity: "warn", publishId: row.id,
       payload: { via: "publish.edit", error_code: code, message: disclosureProblem } });
     throw coded(code, disclosureProblem, { publishId: row.id });
   }
@@ -3889,34 +3913,36 @@ export function editPublish({
     if (at <= now) fail(`不能改到过去的时间：${whenLabel(at, now)}`);
     changes.at = { from: row.scheduled_at ?? null, to: at };
   }
-  return inTransaction(() => {
-    const conn = open();
-    if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
-    // 「送到草稿箱」走现有的 draft 模式（draft_running → draft_pending），不新增状态。
-    const mode = changes.draft ? (changes.draft.to ? "draft" : row.mode === "draft" ? "auto" : row.mode) : row.mode;
-    const scheduledAt = changes.at ? at : row.scheduled_at;
-    conn.prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), mode = ?, updated_at = ? WHERE id = ?")
-      .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, visibility, mode, Date.now(), row.id);
-    if (row.state === "queued") {
-      if (changes.at) rescheduleQueuedPublish(conn, row.id, scheduledAt);
-      if (changes.visibility) holdYoutubeUpload(conn, row.id, scheduledAt, visibility);
-    }
-    if (row.cut_id) conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(row.cut_id);
-    emit({ type: "publish.edited", severity: "info", publishId: row.id, payload: { state: row.state, changes } });
-    return {
-      publishId: row.id,
-      platform: row.platform,
-      handle: row.handle,
-      state: row.state,
-      title: overrides.title ?? null,
-      body: overrides.body ?? null,
-      tags: overrides.tags ?? null,
-      scheduledAt,
-      ...(changes.visibility ? { visibility } : {}),
-      ...(touchesTiktok ? { tiktok: { ...(overrides.tiktok ?? {}), caption: overrides.caption ?? null, draft: overrides.draft === true } } : {}),
-      changes,
-    };
-  });
+  const conn = open();
+  if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
+  // 和现在实际生效的值比：填了同样的内容不算改。
+  const current = { title: now0.title, body: now0.body, tags: now0.tags };
+  const affected = Object.entries(changes).some(([key, { from, to }]) => JSON.stringify(current[key] ?? from) !== JSON.stringify(to));
+  if (affected) assertNotClaimed(conn, [row]);
+  // 「送到草稿箱」走现有的 draft 模式（draft_running → draft_pending），不新增状态。
+  const mode = changes.draft ? (changes.draft.to ? "draft" : row.mode === "draft" ? "auto" : row.mode) : row.mode;
+  const scheduledAt = changes.at ? at : row.scheduled_at;
+  conn.prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), mode = ?, updated_at = ? WHERE id = ?")
+    .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, visibility, mode, Date.now(), row.id);
+  if (row.state === "queued") {
+    if (changes.at) rescheduleQueuedPublish(conn, row.id, scheduledAt);
+    if (changes.visibility) holdYoutubeUpload(conn, row.id, scheduledAt, visibility);
+  }
+  if (row.cut_id) conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(row.cut_id);
+  emit({ type: "publish.edited", severity: "info", publishId: row.id, payload: { state: row.state, changes } });
+  return {
+    publishId: row.id,
+    platform: row.platform,
+    handle: row.handle,
+    state: row.state,
+    title: overrides.title ?? null,
+    body: overrides.body ?? null,
+    tags: overrides.tags ?? null,
+    scheduledAt,
+    ...(changes.visibility ? { visibility } : {}),
+    ...(touchesTiktok ? { tiktok: { ...(overrides.tiktok ?? {}), caption: overrides.caption ?? null, draft: overrides.draft === true } } : {}),
+    changes,
+  };
 }
 
 // ------------------------------------------------------------------ 改内容：cut.edit（ACC-v3-edit-*）
@@ -3970,7 +3996,11 @@ function assertEditTime(row, at, now) {
  * 只校验这次动过的字段：超出某个平台限制的新问题拒绝、不截断；入库时就有的问题不拦无关的保存（ACC-v3-edit-08）。
  * 现在发 / 预约发不在这里选（ACC-v3-time-08）。
  */
-export function editCut({ cutId, rev, language = null, generic = null, platforms = null, now = Date.now() }) {
+export function editCut(args) {
+  return inTransaction(() => editCutIn(args), { immediate: true });
+}
+
+function editCutIn({ cutId, rev, language = null, generic = null, platforms = null, now = Date.now() }) {
   const conn = open();
   const cut = conn.prepare("SELECT id, work_id, title, rev FROM cut WHERE id = ?").get(cutId);
   if (!cut) fail(`没有这支成片：${cutId}`);
@@ -4064,17 +4094,30 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
     after.set(id, { row, overrides, scheduledAt, changes });
   }
 
+  const ctx = { workMeta: work.meta_json, cutTitle: cut.title, workTitle: work.title };
+  const copiesOf = (row) => {
+    const live = effectiveOverrides(row.overrides_json, row.state);
+    return {
+      was: effectiveCopy({ overrides: live, versionMeta: row.version_meta, ...ctx }),
+      next: effectiveCopy({
+        overrides: after.get(row.id)?.overrides ?? live,
+        versionMeta: version && version.id === row.version_id ? nextMeta : row.version_meta,
+        ...ctx,
+      }),
+    };
+  };
+
+  // 从全部平台稿里找，不只看 after：到点被领走的稿已经不能单独编辑，但仍会继承通用文案。
+  for (const { row, changes } of after.values()) if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
+  assertNotClaimed(conn, rows.filter((row) => {
+    const { was, next } = copiesOf(row);
+    return after.get(row.id)?.changes.at || JSON.stringify(was) !== JSON.stringify(next);
+  }));
+
   // 只拦这次新出现的超限（入库时就超的不拦无关的保存）。
   const problems = [];
-  for (const [id, { row, overrides }] of after) {
-    const ctx = { workMeta: work.meta_json, cutTitle: cut.title, workTitle: work.title };
-    const was = effectiveCopy({ overrides: effectiveOverrides(row.overrides_json, row.state), versionMeta: row.version_meta, ...ctx });
-    const editsGeneric = version?.id === row.version_id;
-    const next = effectiveCopy({
-      overrides,
-      versionMeta: editsGeneric ? nextMeta : row.version_meta,
-      ...ctx,
-    });
+  for (const [id, { row }] of after) {
+    const { was, next } = copiesOf(row);
     const had = copyViolations(row.platform, was);
     for (const message of copyViolations(row.platform, next)) if (!had.includes(message)) problems.push({ publishId: id, platform: row.platform, message });
   }
@@ -4082,62 +4125,59 @@ export function editCut({ cutId, rev, language = null, generic = null, platforms
     throw coded("E_COPY_LIMIT", `${problems.map((p) => p.message).join("；")}（超限不会自动截断，请改短，或给该平台单独写一份）`, { problems });
   }
 
-  return inTransaction(() => {
-    const bumped = conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ? AND rev = ?").run(cut.id, rev);
-    if (!bumped.changes) throw coded("E_REV_CONFLICT", "这支成片刚在别处改过，重新打开再改");
-    if (version) {
-      conn.prepare("UPDATE cut_version SET meta_json = ?, edited_fields = ? WHERE id = ?").run(JSON.stringify(nextMeta), JSON.stringify(nextEdited), version.id);
-    }
-    const out = [];
-    for (const [id, { row, overrides, scheduledAt, changes }] of after) {
-      const visibility = changes.visibility?.to ?? row.visibility;
-      if (Object.keys(changes).length) {
-        if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
-        conn
-          .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), updated_at = ? WHERE id = ?")
-          .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, changes.visibility?.to ?? null, Date.now(), id);
-        // 改时间时，队列里的开始时间跟着变。
-        if (changes.at && row.state === "queued") {
-          rescheduleQueuedPublish(conn, id, scheduledAt);
-        }
-        if (changes.visibility && row.state === "queued") holdYoutubeUpload(conn, id, scheduledAt, visibility);
-        emit({ type: "publish.edited", severity: "info", publishId: id, payload: { state: row.state, via: "cut.edit", changes } });
+  const bumped = conn.prepare("UPDATE cut SET rev = rev + 1 WHERE id = ? AND rev = ?").run(cut.id, rev);
+  if (!bumped.changes) throw coded("E_REV_CONFLICT", "这支成片刚在别处改过，重新打开再改");
+  if (version) {
+    conn.prepare("UPDATE cut_version SET meta_json = ?, edited_fields = ? WHERE id = ?").run(JSON.stringify(nextMeta), JSON.stringify(nextEdited), version.id);
+  }
+  const out = [];
+  for (const [id, { row, overrides, scheduledAt, changes }] of after) {
+    const visibility = changes.visibility?.to ?? row.visibility;
+    if (Object.keys(changes).length) {
+      conn
+        .prepare("UPDATE publish SET overrides_json = ?, scheduled_at = ?, visibility = COALESCE(?, visibility), updated_at = ? WHERE id = ?")
+        .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, scheduledAt, changes.visibility?.to ?? null, Date.now(), id);
+      // 改时间时，队列里的开始时间跟着变。
+      if (changes.at && row.state === "queued") {
+        rescheduleQueuedPublish(conn, id, scheduledAt);
       }
-      const shown = effectiveCopy({
-        overrides: JSON.stringify(overrides),
-        versionMeta: version && row.version_id === version.id ? JSON.stringify(nextMeta) : row.version_meta,
-        workMeta: work.meta_json,
-        cutTitle: cut.title,
-        workTitle: work.title,
-      });
-      out.push({
-        publishId: id,
-        platform: row.platform,
-        handle: row.handle,
-        state: row.state,
-        title: shown.title,
-        body: shown.body,
-        tags: shown.tags,
-        ownFields: ownCopyFields(JSON.stringify(overrides)),
-        scheduledAt,
-        ...(row.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...row, visibility, overrides_json: overrides, work_meta_json: work.meta_json }) } : {}),
-        changes,
-      });
+      if (changes.visibility && row.state === "queued") holdYoutubeUpload(conn, id, scheduledAt, visibility);
+      emit({ type: "publish.edited", severity: "info", publishId: id, payload: { state: row.state, via: "cut.edit", changes } });
     }
-    const confirmed = out.filter((p) => p.state === "queued");
-    const moved = confirmed.filter((p) => p.changes.at);
-    const note = moved.length
-      ? moved.map((p) => `${platformName(p.platform)}改到${whenLabel(p.scheduledAt, now)}，不用再确认`).join("；")
-      : confirmed.length ? "已确认的仍按原来的时间发" : null;
-    return {
-      cutId: cut.id,
-      title: cut.title,
-      rev: rev + 1,
-      ...(version ? { language: version.language, generic: nextMeta.copy.default, editedFields: nextEdited, genericChanges } : {}),
-      publishes: out,
-      ...(note ? { note } : {}),
-    };
-  });
+    const shown = effectiveCopy({
+      overrides: JSON.stringify(overrides),
+      versionMeta: version && row.version_id === version.id ? JSON.stringify(nextMeta) : row.version_meta,
+      workMeta: work.meta_json,
+      cutTitle: cut.title,
+      workTitle: work.title,
+    });
+    out.push({
+      publishId: id,
+      platform: row.platform,
+      handle: row.handle,
+      state: row.state,
+      title: shown.title,
+      body: shown.body,
+      tags: shown.tags,
+      ownFields: ownCopyFields(JSON.stringify(overrides)),
+      scheduledAt,
+      ...(row.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...row, visibility, overrides_json: overrides, work_meta_json: work.meta_json }) } : {}),
+      changes,
+    });
+  }
+  const confirmed = out.filter((p) => p.state === "queued");
+  const moved = confirmed.filter((p) => p.changes.at);
+  const note = moved.length
+    ? moved.map((p) => `${platformName(p.platform)}改到${whenLabel(p.scheduledAt, now)}，不用再确认`).join("；")
+    : confirmed.length ? "已确认的仍按原来的时间发" : null;
+  return {
+    cutId: cut.id,
+    title: cut.title,
+    rev: rev + 1,
+    ...(version ? { language: version.language, generic: nextMeta.copy.default, editedFields: nextEdited, genericChanges } : {}),
+    publishes: out,
+    ...(note ? { note } : {}),
+  };
 }
 
 // ------------------------------------------------------------------ 发布方案 / 发布机心跳（#209）
@@ -4274,17 +4314,43 @@ export const setEgressBaselines = (map) => putMeta("egress.baselines", map);
 export const getEgressWaits = () => readMeta("egress.waits") ?? {};
 export const setEgressWaits = (map) => putMeta("egress.waits", map);
 const EGRESS_HOLDS = "egress.holds";
+const EGRESS_MEMBERSHIP = "egress.membership";
 export const getEgressHolds = () => readMeta(EGRESS_HOLDS);
-export const setEgressHolds = (map) => putMeta(EGRESS_HOLDS, map);
+export function setEgressHolds(map) {
+  const previous = getEgressHolds() ?? {};
+  const changed = [...new Set([...Object.keys(previous), ...Object.keys(map)])]
+    .filter((id) => Object.hasOwn(previous, id) !== Object.hasOwn(map, id));
+  if (changed.length) {
+    // Remember changes even if the same set returns before the user confirms.
+    const membership = readMeta(EGRESS_MEMBERSHIP) ?? {};
+    for (const id of changed) {
+      const account = getAccount(id, { includeRemoved: true });
+      if (!account) continue;
+      for (const groupId of new Set([null, account.group_id])) {
+        const key = JSON.stringify([groupId, account.platform]);
+        membership[key] = (membership[key] ?? 0) + 1;
+      }
+    }
+    putMeta(EGRESS_MEMBERSHIP, membership);
+  }
+  putMeta(EGRESS_HOLDS, map);
+}
 export const withEgressWrite = (fn) => inTransaction(fn, { immediate: true });
 
+export function egressRevision() {
+  const state = getEgress();
+  const membership = Object.values(readMeta(EGRESS_MEMBERSHIP) ?? {}).reduce((sum, n) => sum + n, 0);
+  return `${state?.sequence ?? ""}:${state?.at ?? ""}:${membership}`;
+}
+
 export function getEgressSnapshot() {
-  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS);
+  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, ?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS, EGRESS_MEMBERSHIP);
   const values = Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
   return {
     state: values["egress.state"],
     baselines: values["egress.baselines"] ?? {},
     waits: values["egress.waits"] ?? {},
+    membership: values[EGRESS_MEMBERSHIP] ?? {},
     holds: values[EGRESS_HOLDS],
   };
 }

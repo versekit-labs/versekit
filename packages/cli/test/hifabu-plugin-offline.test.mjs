@@ -68,6 +68,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
     await fixture.exec("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", installed]);
     entry = join(installed, "lib", "hifabu.mjs");
     assert.ok(existsSync(join(installed, "lib", "user-feedback.mjs")));
+    assert.deepEqual(readFileSync(join(installed, "lib", "maker-stats.mjs")), readFileSync(join(plugin, "lib", "maker-stats.mjs")));
   }
   const dataDir = join(directory, "cloud");
   const requests = [];
@@ -76,6 +77,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
   let lostReceipt = true;
   let failImage = true;
   let legacy = false;
+  let withoutDisplayId = false;
   const listener = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     requests.push([req.method, url.pathname, url.searchParams.get("position")]);
@@ -100,6 +102,14 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
         lostReceipt = false;
         res.end = () => res.destroy();
       }
+    }
+    if (withoutDisplayId) {
+      const end = res.end.bind(res);
+      res.end = (body, ...args) => {
+        const data = JSON.parse(body);
+        delete data.displayId;
+        return end(JSON.stringify(data), ...args);
+      };
     }
     service.emit("request", req, res);
   });
@@ -150,6 +160,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
 
   const partial = await send();
   assert.equal(partial.id, "F-1");
+  assert.equal(partial.displayId, "maker-F-1");
   assert.equal(partial.status, "received");
   assert.deepEqual(partial.missingImages.map(({ position, name, code }) => [position, name, code]), [
     [2, "演示二.png", "feedback_image_failed"],
@@ -161,17 +172,23 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
   assert.equal(complete.id, partial.id);
   assert.deepEqual(complete.missingImages, []);
   assert.equal((await send()).id, complete.id);
+  assert.equal((await anonymous(["preview", preview.draftId])).displayId, undefined);
   assert.deepEqual(submissions, [preview.payload, preview.payload, preview.payload]);
   assert.deepEqual(requests.filter(([, path]) => path.endsWith("/images")).map(([, path, position]) => [path, position]),
     [["/api/feedback/F-1/images", "1"], ["/api/feedback/F-1/images", "2"], ["/api/feedback/F-1/images", "2"]]);
   const own = await run(["list", "--limit", "1", "--offset", "0"]);
   assert.deepEqual(own.feedback.map(({ id }) => id), ["F-1"]);
+  assert.equal(own.feedback[0].displayId, "maker-F-1");
+  const alias = "任意/前缀-x-F-9-" + complete.id;
+  assert.equal((await run(["show", alias])).displayId, "maker-F-1");
+  assert.equal(requests.at(-1)[1], "/api/feedback/F-1");
   await admin("ask", { id: complete.id, revision: 1, body: "请补充演示版本" });
   const beforeReply = await run(["show", complete.id]);
   assert.equal(beforeReply.status, "needs_info");
   assert.equal(beforeReply.messages[0].body, "请补充演示版本");
-  const reply = await run(["preview"], { operation: "reply", id: complete.id,
+  const reply = await run(["preview"], { operation: "reply", id: alias,
     revision: beforeReply.revision, round: beforeReply.activeRound, body: "演示补充", files: [files[2]] });
+  assert.equal(reply.payload.id, complete.id);
   assert.equal((await run(["show", complete.id])).status, "needs_info");
   assert.equal((await run(["send", reply.draftId])).id, complete.id);
   assert.equal((await run(["show", complete.id])).messages.at(-1).body, "演示补充");
@@ -181,8 +198,15 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
   assert.equal((await run(["show", complete.id])).body, null);
 
   const another = await run(["preview"], { body: "演示第二条" });
+  withoutDisplayId = true;
   const next = await run(["send", another.draftId]);
-  const withdraw = await run(["preview"], { operation: "withdraw", id: next.id, revision: 1 });
+  assert.equal(next.id, "F-2");
+  assert.equal(next.displayId, undefined);
+  const oldDetail = await run(["show", next.id]);
+  assert.equal(oldDetail.id, next.id);
+  assert.equal(oldDetail.displayId, undefined);
+  withoutDisplayId = false;
+  const withdraw = await run(["preview"], { operation: "withdraw", id: "wrong-" + next.id, revision: 1 });
   assert.equal((await run(["send", withdraw.draftId])).withdrawn, true);
   assert.equal((await run(["show", "F-2"])).error.code, "feedback_not_found");
   const waiting = await run(["preview"], { body: "演示保留的文字" });

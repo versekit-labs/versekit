@@ -15,6 +15,7 @@ import { CLOUD_COMMANDS } from "../../core/src/commands.mjs";
 import { openControlStore, sessionTtlMs } from "../src/control-store.mjs";
 import { feedbackPolicyVersion } from "../src/feedback-api.mjs";
 import { callFeedback } from "../src/feedback-client.mjs";
+import { openFeedbackStore } from "../src/feedback-store.mjs";
 import { tokenHash } from "../src/google.mjs";
 import { createCloudServer, sessionCookieName } from "../src/server.mjs";
 import { cloudRoute } from "../src/transport.mjs";
@@ -102,7 +103,10 @@ test("ACC-userfb-api-01 云端命令从注册表派生，CLI 与 HTTP 回执、�
   const { data, err, code } = await s.cli(["submit"], s.maker, draft("request"));
   assert.equal(code, 0, err);
   const { id } = data;
-  assert.deepEqual(await s.submit("request", s.maker), { id });
+  // Published 0.3.34 validates this exact receipt pattern before uploading images.
+  // hifabu-0.3.34.zip SHA-256: 56f34c62a72720675b8b7365f3a9c22ce67adcb0e996e39b03571e8d34f4aa90
+  assert.match(id, /^F-[1-9][0-9]{0,18}$/);
+  assert.deepEqual(await s.submit("request", s.maker), { id, displayId: "alice-" + id });
   await assert.rejects(s.call("feedback.submit", { ...draft("request"), body: "不同演示内容" }, s.maker), { code: "feedback_conflict" });
   assert.deepEqual((await s.cli(["show", id], s.alice)).data, await s.call("feedback.show", { id }));
   const denied = await s.raw("feedback.show", { id }, { identity: s.bob });
@@ -163,6 +167,56 @@ test("ACC-userfb-api-01 云端命令从注册表派生，CLI 与 HTTP 回执、�
   s.advance(sessionTtlMs);
   await assert.rejects(s.call("feedback.show", { id }), { code: "feedback_login_required" });
   assert.equal((await s.call("feedback.show", { id }, s.maker)).id, id);
+});
+
+test("ACC-userfb-name-01—04: old feedback keeps its references and uses authorized display names", async (t) => {
+  const s = await service(t);
+  const prior = openFeedbackStore(s.directory, { clock: () => Date.UTC(2026, 11, 24) });
+  const user = s.alice.user.id;
+  const { id } = prior.submit(user, { ...draft("existing"), expectedImages: 1 });
+  prior.ask(id, { revision: 1, body: "原有提问" }, s.owner.user.id);
+  const before = JSON.parse(JSON.stringify(prior.show(null, id)));
+  prior.close();
+  assert.equal(id, "F-1");
+  assert.deepEqual(await s.show(id), { ...before, displayId: "alice-F-1" });
+  for (const [name, identity] of [["feedback.list", s.maker], ["feedback.admin.list", s.owner]]) {
+    assert.deepEqual((await s.call(name, {}, identity)).feedback.map(({ id, displayId }) => [id, displayId]),
+      [["F-1", "alice-F-1"]]);
+  }
+  for (const candidate of [id, "x-F-9-" + id, "a.b+c-" + id, "中文/反馈-" + id, "a".repeat(508) + "-" + id]) {
+    const own = await s.raw("feedback.show", { id: candidate });
+    assert.equal((await own.json()).displayId, "alice-F-1");
+    const foreign = await s.raw("feedback.show", { id: candidate }, { identity: s.bob });
+    const absent = await s.raw("feedback.show", { id: "F-999" }, { identity: s.bob });
+    assert.equal(foreign.status, 404);
+    assert.deepEqual(await foreign.json(), await absent.json());
+  }
+  for (const candidate of ["F-0", "F-1x", "F-1\n", "a".repeat(509) + "-" + id]) {
+    const response = await s.raw("feedback.show", { id: candidate });
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).error_code, "feedback_not_found");
+  }
+  const alias = "wrong/前缀-" + id;
+  const png = demoPng();
+  const screenshot = await callFeedback(s.origin, "feedback.image.upload", {
+    id: alias, requestId: "existing", position: 1, mediaType: "image/png", policyVersion: feedbackPolicyVersion,
+  }, s.maker.headers, png);
+  assert.equal(screenshot.id, id);
+  assert.equal(screenshot.position, 1);
+  assert.equal(screenshot.status, "received");
+  assert.deepEqual((await callFeedback(s.origin, "feedback.image.get", { id: alias, clientId: screenshot.clientId }, s.owner.headers)).bytes, png);
+  const reply = { ...draft("supplement"), id: alias, revision: 2, round: 2 };
+  const foreignReply = await s.raw("feedback.reply", { id: alias }, {
+    identity: s.bob, fields: { ...draft("supplement"), revision: 2, round: 2 },
+  });
+  assert.equal(foreignReply.status, 404);
+  assert.equal((await s.call("feedback.reply", reply, s.maker)).id, id);
+  const scheduled = await s.move(alias, 3, "scheduled", { basis: "#1217" });
+  await s.call("feedback.admin.undo", { id: alias, revision: scheduled.revision, reason: "演示" }, s.owner);
+  assert.equal((await s.call("feedback.erase", { id: alias }, s.maker)).id, id);
+  const next = await s.submit("withdraw");
+  assert.equal((await s.call("feedback.withdraw", { id: "wrong-" + next.id, revision: 1 }, s.maker)).id, next.id);
+  await assert.rejects(s.call("feedback.show", { id: alias }, null), { code: "feedback_login_required" });
 });
 
 test("ACC-userfb-api-01 CLI 和 HTTP 对无效提交使用同一鉴权、错误和活动事件", async (t) => {
@@ -420,7 +474,7 @@ test("ACC-userfb-api-02 隐私版本默认关闭，关停后仍可查看撤回�
     assert.equal((await s.call("feedback.show", { id })).status, "needs_info");
   }
   assert.equal((await s.call("feedback.withdraw", { id, revision })).withdrawn, true);
-  assert.equal((await s.call("feedback.erase", erasable)).erased, true);
+  assert.equal((await s.call("feedback.erase", { id: erasable.id })).erased, true);
   s.advance(366 * 86_400_000);
   s.restart(undefined);
   const freshOwner = s.store.signIn({ provider: "google", subject: "owner", email: "owner@example.test" });

@@ -1,7 +1,8 @@
 import { parseArgs } from "../../core/src/commands.mjs";
 import { activityMessage } from "./activity-log.mjs";
 import { createImageReceiver, imageMaxBytes, imageTimeoutMs, sanitizeFeedbackImage } from "./feedback-image.mjs";
-import { FeedbackError } from "./feedback-store.mjs";
+import { canonicalFeedbackId } from "./feedback-client.mjs";
+import { FeedbackError, feedbackDisplayId } from "./feedback-store.mjs";
 import { cloudTextArgs } from "./transport.mjs";
 
 // Must match the feedback-policy-version marker in site/privacy/index.html.
@@ -83,7 +84,10 @@ function checkedArgs(command, params, fields) {
   } catch {
     throw invalid();
   }
-  if (args.id !== undefined && !identifier.test(args.id)) throw absent();
+  if (args.id !== undefined) {
+    args.id = canonicalFeedbackId(args.id);
+    if (!args.id) throw absent();
+  }
   if (command.args.revision && !positiveInteger(args.revision)) throw invalid();
   if (args.round !== undefined && !positiveInteger(args.round)) throw invalid();
   return args;
@@ -109,13 +113,13 @@ async function readFields(req, url, command, readSmallBody) {
   }
 }
 
-function list(feedback, userId, { limit = 50, offset = 0 }) {
+function list(feedback, userId, { limit = 50, offset = 0 }, emailFor) {
   if (!positiveInteger(limit) || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) throw invalid();
-  return feedback.list(userId, { limit, offset });
+  return feedback.list(userId, { limit, offset }, emailFor);
 }
 
-function show(feedback, userId, { id }) {
-  const detail = feedback.show(userId, id);
+function show(feedback, userId, { id }, emailFor) {
+  const detail = feedback.show(userId, id, emailFor);
   if (!detail) throw absent();
   return detail;
 }
@@ -137,8 +141,8 @@ const handlers = {
   "feedback.reply": (feedback, userId, args) => feedback.reply(userId, args.id, args),
   "feedback.withdraw": (feedback, userId, args) => erase(feedback, userId, args, true),
   "feedback.erase": (feedback, userId, args) => erase(feedback, userId, args, false),
-  "feedback.admin.list": (feedback, actor, args) => list(feedback, null, args),
-  "feedback.admin.show": (feedback, actor, args) => show(feedback, null, args),
+  "feedback.admin.list": (feedback, actor, args, emailFor) => list(feedback, null, args, emailFor),
+  "feedback.admin.show": (feedback, actor, args, emailFor) => show(feedback, null, args, emailFor),
   "feedback.admin.ask": (feedback, actor, args) => feedback.ask(args.id, args, actor),
   "feedback.admin.move": (feedback, actor, { id, revision, status, evidence }) =>
     feedback.changeProgress(id, { revision, status, evidence: moveEvidence(status, evidence) }, actor),
@@ -148,6 +152,7 @@ const handlers = {
 
 export function createFeedbackApi({ store, withFeedback, sessionFor, isOwner, isDeleting, configuredVersion, readSmallBody, json, log, clock, quotas }) {
   const receiveImage = createImageReceiver({ clock, quotas });
+  const emailFor = (id) => store.findUser(id)?.email;
   function authorize(req, command) {
     if (req.headers.authorization !== undefined) {
       if (command.permission !== "feedback") throw new FeedbackError("forbidden");
@@ -231,7 +236,11 @@ export function createFeedbackApi({ store, withFeedback, sessionFor, isOwner, is
       const actor = authorize(req, command);
       const args = checkedArgs(command, route.params, fields);
       if (needsPolicy && args.policyVersion !== configuredVersion) throw new FeedbackError("feedback_closed");
-      json(res, 200, withFeedback((feedback) => handlers[command.name](feedback, actor, args)));
+      const result = withFeedback((feedback) => handlers[command.name](feedback, actor, args, emailFor));
+      if (result.id && command.permission === "feedback" && !Object.hasOwn(result, "displayId")) {
+        result.displayId = feedbackDisplayId(result.id, emailFor(actor));
+      }
+      json(res, 200, result);
     } catch (error) {
       if (!command.http.binaryInput) req.resume();
       const code = error.code === "feedback_progress_conflict" ? "feedback_state_conflict" :

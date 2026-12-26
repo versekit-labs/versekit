@@ -76,7 +76,7 @@ after(() => core.close());
 
 beforeEach(() => {
   // 每条用例从「没探测过」开始，但库、账号保留。
-  for (const k of ["egress.state", "egress.baselines", "egress.waits", "egress.holds", "egress.probe_sequence"]) core.open().prepare("DELETE FROM meta WHERE key=?").run(k);
+  for (const k of ["egress.state", "egress.baselines", "egress.waits", "egress.holds", "egress.probe_sequence", "egress.membership"]) core.open().prepare("DELETE FROM meta WHERE key=?").run(k);
   core.open().prepare("DELETE FROM run").run();
   core.open().prepare("DELETE FROM publish").run();
   core.open().prepare("DELETE FROM event WHERE type LIKE 'egress.%'").run();
@@ -418,7 +418,8 @@ test("ACC-v3-egress-06 「继续用新位置」要再确认；确认后才改基
   assert.equal(store.getEgressBaselines().xhs.country, "CN", "没确认，基线不变");
   assert.equal(egress.view().pausedCount, 1);
 
-  const done = h["egress.accept"]({ group: "g1", confirm: true });
+  const confirmationCode = h["egress.status"]({ group: "g1" }).confirmation.code;
+  const done = h["egress.accept"]({ group: "g1", confirm: true, confirmationCode });
   assert.deepEqual(done.accepted, ["xhs"]);
   assert.equal(store.getEgressBaselines().xhs.country, "JP", "确认后基线改成新位置");
   assert.equal(done.pausedCount, 0);
@@ -577,15 +578,17 @@ test("ACC-egress-hold-02 新位置须整组查到才接受，移除账号会清�
   await egress.probeNow(fakeProbe(now, BJ));
   await egress.probeNow(fakeProbe(now + 1, TYO, TYO));
   egress.waitForRecheck({ now });
+  const wholeGroupCode = egress.view({ groupId: "g1" }).confirmation.code;
   await egress.probeNow(fakeProbe(now + 2, timeout(), TYO));
   const baselines = store.getEgressBaselines();
   const h = createCoreHandlers({ adapters: [] });
-  assert.throws(() => h["egress.accept"]({ group: "g1", confirm: true }), { code: "egress_accept_location_unknown" });
+  assert.throws(() => h["egress.accept"]({ group: "g1", confirm: true, confirmationCode: wholeGroupCode }), { code: "egress_accept_location_unknown" });
   assert.deepEqual(store.getEgressBaselines(), baselines);
   assert.deepEqual(store.getEgressWaits(), { tt: now, xhs: now });
   assert.equal(eventCount("egress.accepted"), 0);
   assert.equal(egress.view().pausedCount, 2);
-  const done = h["egress.accept"]({ group: "g1", accountId: "tt", confirm: true });
+  const confirmationCode = h["egress.status"]({ group: "g1", accountId: "tt" }).confirmation.code;
+  const done = h["egress.accept"]({ group: "g1", accountId: "tt", confirm: true, confirmationCode });
   assert.deepEqual(done.accepted, ["tt"]);
   assert.equal(store.getEgressBaselines().tt.country, "JP");
   try {
@@ -943,4 +946,291 @@ test("ACC-v3-egress-09 下载进度：按收到的字节写进度（含总大小
   clearInterval(watch);
   assert.ok(seen.some((d) => d.total === gz.length && d.received > 0 && d.received < gz.length), "中途读到过 已收到/总大小");
   assert.equal(store.getEgressGeoDb().downloading, null);
+});
+
+const flush = () => new Promise(setImmediate);
+const clockAt = (clock) => {
+  const start = Date.now();
+  return () => start + clock.now;
+};
+
+test("ACC-egress-auto-01 按探测开始计时，位置库下载不挡复查，恢复后回到十分钟", async (t) => {
+  const clock = fakeClock();
+  const now = () => base() + 31 * 864e5;
+  const base = clockAt(clock);
+  const download = Promise.withResolvers();
+  const starts = [];
+  let downloads = 0;
+  let cn = BJ;
+  let recordResult = true;
+  const stop = egress.startEgressWatcher({
+    ...clock, now,
+    probe: async () => {
+      const started = now();
+      starts.push(clock.now);
+      await new Promise((resolve) => clock.setTimer(resolve, 12_000));
+      return recordResult ? egress.probeNow(fakeProbe(started, cn)) : { paused: ["xhs"] };
+    },
+    refresh: () => { downloads++; return download.promise; },
+  });
+  t.after(() => { stop(); download.resolve(); });
+  const advance = async (ms) => { clock.advance(ms); await flush(); };
+  await advance(2_000);
+  await advance(12_000);
+  cn = LA;
+  await advance(588_000);
+  await advance(12_000);
+  assert.deepEqual(starts, [2_000, 602_000]);
+  assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
+  assert.deepEqual(store.getEgressWaits(), {});
+  // 三天重复同一个探测结果，只推进调度，沿用前面已经入库的暂停。
+  recordResult = false;
+  for (let minute = 1; minute <= 3 * 24 * 60; minute++) {
+    await advance(48_000);
+    await advance(12_000);
+    assert.equal(starts.at(-1), 602_000 + minute * 60_000);
+    assert.equal(starts.length, minute + 2);
+  }
+  assert.equal(downloads, 1);
+  recordResult = true;
+  cn = BJ;
+  await advance(48_000);
+  await advance(12_000);
+  assert.deepEqual(egress.pausedAccountIds(), []);
+  const restored = starts.length;
+  await advance(587_999);
+  assert.equal(starts.length, restored);
+  await advance(1);
+  assert.equal(starts.length, restored + 1);
+  stop();
+  await advance(600_000);
+  assert.equal(starts.length, restored + 1);
+});
+
+test("ACC-egress-auto-01 手动查和别的账号登录均唤醒，重启后也按暂停复查", async (t) => {
+  installDbs();
+  const clock = fakeClock();
+  const now = clockAt(clock);
+  const h = createCoreHandlers({ adapters: [] });
+  const starts = [];
+  let cn = BJ;
+  const watch = (offline = false) => egress.startEgressWatcher({
+    ...clock, now, offline, refresh: async () => {},
+    probe: () => { starts.push(clock.now); return egress.probeNow(fakeProbe(now(), cn)); },
+  });
+  let stop = watch();
+  t.after(() => stop());
+  const advance = async (ms) => { clock.advance(ms); await flush(); };
+  await advance(2_000);
+  await advance(30_000);
+  await withFakePage({ cn: LA, intl: LA }, () => h["egress.recheck"]({ group: "g1" }));
+  assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
+  await advance(60_000);
+  assert.equal(starts.length, 2);
+  assert.deepEqual(egress.pausedAccountIds(), []);
+
+  await egress.recordLogin("tt", fakeProbe(now(), LA));
+  assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
+  await advance(59_999);
+  assert.equal(starts.length, 2);
+  await advance(1);
+  assert.equal(starts.length, 3);
+  assert.deepEqual(egress.pausedAccountIds(), []);
+  cn = LA;
+  await egress.recordLogin("tt", fakeProbe(now(), cn));
+  stop();
+  core.close();
+  stop = watch();
+  await advance(2_000);
+  assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
+  await advance(60_000);
+  assert.equal(starts.length, 5);
+  stop();
+  stop = watch(true);
+  await advance(600_000);
+  assert.equal(starts.length, 5);
+});
+
+test("ACC-egress-auto-01 同时手动探测和登录只访问每条回显线路一次", async (t) => {
+  installDbs();
+  const gate = Promise.withResolvers();
+  const browser = fakeBrowser({ cn: BJ, intl: LA });
+  egress.setPageText(async (...args) => { await gate.promise; return browser.getText(...args); });
+  t.after(() => egress.setPageText(null));
+  const manual = egress.probeNow();
+  const login = egress.recordLogin("xhs");
+  const another = egress.probeNow();
+  gate.resolve();
+  assert.equal((await login).baseline.country, "CN");
+  assert.deepEqual(await manual, await another);
+  assert.equal(browser.calls.length, 2);
+});
+
+test("ACC-egress-auto-02 无人操作时自动复查，队列等到回国才领取，其他暂停和结果待确认保留", async (t) => {
+  installDbs();
+  const clock = fakeClock();
+  const now = clockAt(clock);
+  let cn = BJ;
+  let stop;
+  const watch = () => egress.startEgressWatcher({
+    ...clock, now, refresh: async () => {},
+    probe: () => egress.probeNow(fakeProbe(now(), cn)),
+  });
+  for (const [id, platform] of [["auto-expired", "douyin"], ["auto-risk", "bilibili"], ["auto-manual", "shipinhao"]]) addAccount(id, platform);
+  t.after(() => {
+    stop?.();
+    installDbs();
+    core.open().prepare("DELETE FROM run").run();
+    core.open().prepare("DELETE FROM publish").run();
+    core.open().prepare("DELETE FROM account WHERE id LIKE 'auto-%'").run();
+  });
+  stop = watch();
+  const advance = async (ms) => { clock.advance(ms); await flush(); };
+  await advance(2_000);
+  queuePublishRun("p-main", "xhs");
+  for (const kind of ["collect", "list", "check"]) core.enqueue({ kind, targetType: "account", targetId: "xhs" });
+  core.open().prepare("INSERT INTO publish (id, work_id, account_id, state, error_code, created_at, updated_at) VALUES ('p-unconfirmed','w1','xhs','blocked','result_unconfirmed',1,1)").run();
+  core.open().prepare("UPDATE account SET state='expired' WHERE id='auto-expired'").run();
+  store.pauseAccount("auto-risk", { until: now() + 864e5, reason: "平台风控", source: "test" });
+  store.pauseAccount("auto-manual", { until: Number.MAX_SAFE_INTEGER, reason: "用户暂停", source: "test" });
+  const accounts = ["auto-expired", "auto-risk", "auto-manual"].map((id) => store.getAccount(id));
+  const unconfirmed = store.getPublish("p-unconfirmed");
+  const calls = [];
+  const runner = createRunner({ now, handlers: Object.fromEntries(
+    ["publish", "collect", "list", "check"].map((kind) => [kind, () => calls.push(kind)]),
+  ) });
+  const held = async () => {
+    await runner.tick();
+    assert.deepEqual(calls, []);
+    assert.equal(core.open().prepare("SELECT SUM(attempts) AS n FROM run").get().n, 0);
+  };
+  cn = LA;
+  await advance(600_000);
+  await held();
+  cn = timeout();
+  await advance(60_000);
+  await held();
+  rmSync(GEO, { recursive: true, force: true });
+  cn = LA;
+  await advance(60_000);
+  assert.equal(egress.view().paused.find((row) => row.accountId === "xhs").locationUnknown, true);
+  await held();
+  stop();
+  core.close();
+  stop = watch();
+  await advance(2_000);
+  await held();
+  installDbs();
+  cn = TYO;
+  await advance(60_000);
+  assert.equal(egress.view().paused.find((row) => row.accountId === "xhs").now.country, "JP");
+  await held();
+  cn = BJ;
+  await advance(60_000);
+  while (await runner.tick()) { /* 恢复后领取原任务 */ }
+  assert.deepEqual(calls.sort(), ["check", "collect", "list", "publish"]);
+  assert.deepEqual(accounts.map(({ id }) => store.getAccount(id)), accounts);
+  assert.deepEqual(store.getPublish("p-unconfirmed"), unconfirmed);
+  assert.equal(core.open().prepare("SELECT count(*) AS n FROM event WHERE type='egress.restored' AND json_extract(payload_json, '$.accountId')='xhs'").get().n, 1);
+});
+
+test("ACC-egress-auto-03 确认拒绝国家、基线、暂停和账号集合的中途变化，成功只一次", async (t) => {
+  installDbs();
+  const h = createCoreHandlers({ adapters: [] });
+  const confirm = (code, line = "cn") => h["egress.accept"]({ group: "g1", line, confirmationCode: code, confirm: true });
+  const code = (line = "cn") => egress.view({ groupId: "g1" }).notices.find((x) => x.line === line)?.confirmationCode;
+  const assertStale = (previous) => {
+    const before = store.getEgressSnapshot();
+    const runs = core.open().prepare("SELECT * FROM run").all();
+    assert.throws(() => confirm(previous), { code: "egress_accept_stale" });
+    assert.deepEqual(store.getEgressSnapshot(), before);
+    assert.deepEqual(core.open().prepare("SELECT * FROM run").all(), runs);
+  };
+  assert.throws(() => confirm(null), { code: "egress_accept_confirmation_required" });
+  let now = 1780000000000;
+  const check = (cn, intl = TYO) => egress.probeNow(fakeProbe(now++, cn, intl));
+  await check(BJ, LA);
+  queuePublishRun("p-confirm", "xhs");
+  await check(LA);
+  const overseas = code("intl");
+  const initial = code();
+  await check(SJ);
+  assert.equal(code(), initial, "探测版本和城市变化，国家没变");
+  await check(timeout());
+  assert.throws(() => confirm(initial), { code: "egress_accept_location_unknown" });
+  await check(LA);
+  assertStale(initial);
+  let previous = code();
+  await check(TYO);
+  await check(LA);
+  assertStale(previous);
+  previous = code();
+  await check(BJ);
+  await check(LA);
+  assertStale(previous);
+  previous = code();
+  const baselines = store.getEgressBaselines();
+  store.setEgressBaselines({ ...baselines, xhs: { ...baselines.xhs, country: "JP" } });
+  await check(LA);
+  store.setEgressBaselines(baselines);
+  await check(LA);
+  assertStale(previous);
+
+  addAccount("more-cn", "douyin");
+  t.after(() => core.open().prepare("DELETE FROM account WHERE id='more-cn'").run());
+  store.setEgressBaselines({ ...baselines, "more-cn": baselines.xhs });
+  previous = code();
+  await check(LA);
+  assertStale(previous);
+  const withSecond = code();
+  store.removeAccount("more-cn");
+  assertStale(withSecond);
+  assertStale(previous);
+  assert.equal(code("intl"), overseas, "国内账号变化不作废海外确认");
+  assert.throws(() => confirm(overseas), { code: "egress_accept_stale" });
+
+  const final = code();
+  const settled = await Promise.allSettled([
+    Promise.resolve().then(() => confirm(final)),
+    Promise.resolve().then(() => confirm(final)),
+  ]);
+  assert.deepEqual(settled[0].value.accepted, ["xhs"]);
+  assert.equal(settled[1].reason.code, "egress_accept_stale");
+  assert.equal(eventCount("egress.accepted"), 1);
+  assert.equal(egress.view().pausedCount, 1);
+  assert.deepEqual(confirm(overseas, "intl").accepted, ["tt"]);
+  assert.equal(eventCount("egress.accepted"), 2);
+});
+
+test("ACC-egress-auto-04 两页共用国内、海外、多基线和未知位置的提示", async (t) => {
+  installDbs();
+  addAccount("cn-second", "douyin");
+  t.after(() => core.open().prepare("DELETE FROM account WHERE id='cn-second'").run());
+  const h = createCoreHandlers({ adapters: [] });
+  const notices = () => {
+    const system = h["egress.status"]({ group: "g1" }).notices;
+    assert.deepEqual(h.today({ group: "g1" }).egress.notices, system);
+    return system;
+  };
+  assert.deepEqual(notices(), []);
+  await probe({ cn: BJ, intl: LA });
+  await egress.recordLogin("cn-second", fakeProbe(Date.now(), LA, LA));
+  await probe({ cn: TYO, intl: TYO });
+  const [domestic, overseas] = notices();
+  assert.match(domestic.title, /^国内平台先停发：这台电脑现在的网络位置在Japan Tokyo/);
+  assert.match(domestic.detail, /^如果开着 VPN 或代理，关掉就行。发布机会每分钟检查一次/);
+  assert.deepEqual(domestic.accountPlaces.map((a) => [a.handle, a.place]), [["@cn-second", "United States Los Angeles"], ["@xhs", "China"]]);
+  assert.match(overseas.title, /^海外平台先停发：现在的网络位置在Japan Tokyo，平时在United States Los Angeles/);
+  assert.match(overseas.detail, /^如果换了代理线路，切回原来的线路就行。/);
+  assert.doesNotMatch(overseas.detail, /关掉|出口|直连|分流/);
+
+  await probe({ cn: timeout(), intl: LA });
+  const [unknown] = notices();
+  assert.equal(notices().length, 1);
+  assert.match(unknown.title, /现在查不到，上次在Japan Tokyo/);
+  assert.match(unknown.reason, /这次没查到位置，先继续暂停/);
+  assert.equal(unknown.confirmationCode, null);
+  await probe({ cn: BJ, intl: LA });
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].title, /平时在United States Los Angeles/);
 });

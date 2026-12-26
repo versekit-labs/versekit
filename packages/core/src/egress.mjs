@@ -15,7 +15,7 @@ import { readStateFile, retryFile } from "./atomic-file.mjs";
 
 import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { emit, open, paths } from "./index.mjs";
@@ -274,7 +274,14 @@ export function ipFromEcho(text) {
 /** 默认的取页面文字：用探测专用的 Chrome 打开回显地址（和账号浏览器同一个系统代理设置）。 */
 export async function browserPageText(url) {
   const driver = await import("../../driver-browser/src/index.mjs");
-  return driver.fetchPageText(url, { accountId: "egress-probe" });
+  const tab = await driver.openAccount({ accountId: "egress-probe", headless: true });
+  try {
+    await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 10e3 });
+    const { result } = await tab.send("Runtime.evaluate", { expression: "document.body?.innerText", returnByValue: true }, 5e3);
+    return result?.value;
+  } finally {
+    await tab.close();
+  }
 }
 
 let pageText = browserPageText;
@@ -301,7 +308,7 @@ export async function probeEgress({ geo = loadGeoDb(), lines = LINES, getText = 
         label: line.label,
         echo: line.echo,
         ip: null,
-        error: `探测不出口位置：${err.message}`,
+        error: `探测不到出口位置：${err.message}`,
         code: err.code ?? "egress_probe_failed",
       });
     }
@@ -411,28 +418,44 @@ export function judge({ accounts, state, baselines, waits = {}, holds = {} }) {
 function egressHolds() {
   return store.initializeEgressHolds(() => {
     const rows = judge({ accounts: activeAccounts(), state: store.getEgress(), baselines: store.getEgressBaselines() });
-    return Object.fromEntries(rows.filter((r) => r.paused).map((r) => [r.accountId, { lastKnown: r.lastKnown }]));
+    return Object.fromEntries(rows.filter((r) => r.paused).map((r) => [r.accountId, probeHold(r)]));
   });
+}
+
+function probeHold(row, previous) {
+  const current = row.now?.country ?? null;
+  const baseline = row.baseline?.country ?? null;
+  const unchanged = previous && current !== null &&
+    current === (previous.current === undefined ? previous.lastKnown?.country : previous.current) &&
+    (previous.baseline === undefined || baseline === previous.baseline);
+  return {
+    lastKnown: row.lastKnown, current, baseline,
+    revision: unchanged ? (previous.revision ?? "legacy") : randomUUID(),
+  };
 }
 
 /** 队列和取样只看尚未解除的暂停。 */
 export const pausedAccountIds = () => Object.keys(egressHolds());
 
 /** 在同一个写事务中记探测、基线、暂停和事件。 */
-function applyProbe(result, { holds, sequence, loginId, loginAt }) {
+function applyProbe(result, { holds, sequence, logins = new Map() }) {
   const previous = store.getEgress();
   const stale = sequence != null && previous?.sequence != null
     ? sequence <= previous.sequence
     : result.at < previous?.at;
   const before = new Set(Object.keys(holds));
   if (stale) {
-    return { paused: [...before], resumed: [], adopted: [], baseline: null };
+    return { paused: [...before], resumed: [], adopted: [], loginBaselines: new Map(), stale: true };
   }
   const accounts = activeAccounts();
   const baselines = store.getEgressBaselines();
   const waits = store.getEgressWaits();
-  const login = accounts.find((a) => a.id === loginId);
-  const baseline = login ? recordLoginBaseline(login, result, loginAt, holds, baselines, waits) : null;
+  const loginBaselines = new Map();
+  for (const account of accounts) {
+    if (!logins.has(account.id)) continue;
+    const baseline = recordLoginBaseline(account, result, logins.get(account.id), holds, baselines, waits);
+    if (baseline) loginBaselines.set(account.id, baseline);
+  }
   const adopted = [];
   for (const row of judge({ accounts, state: result, baselines, holds })) {
     if (row.status !== "adopt") continue;
@@ -440,14 +463,14 @@ function applyProbe(result, { holds, sequence, loginId, loginAt }) {
     baselines[row.accountId] = { country: row.now.country, countryName: row.now.countryName, city: row.now.city, at: result.at, source: "first_probe" };
     adopted.push(row.accountId);
   }
-  if (baseline || adopted.length) store.setEgressBaselines(baselines);
+  if (loginBaselines.size || adopted.length) store.setEgressBaselines(baselines);
   store.setEgress(sequence == null ? result : { ...result, sequence });
   const rows = judge({ accounts, state: result, baselines, waits, holds });
   const paused = rows.filter((r) => r.paused);
   const restored = rows.filter((r) => before.has(r.accountId) && !r.locationUnknown && r.now.country === r.baseline?.country);
   for (const r of restored) delete waits[r.accountId];
-  if (baseline || restored.length) store.setEgressWaits(waits);
-  store.setEgressHolds(Object.fromEntries(paused.map((r) => [r.accountId, { lastKnown: r.lastKnown }])));
+  if (loginBaselines.size || restored.length) store.setEgressWaits(waits);
+  store.setEgressHolds(Object.fromEntries(paused.map((r) => [r.accountId, probeHold(r, holds[r.accountId])])));
 
   const probeKey = sequence ?? result.at;
   for (const r of paused.filter((p) => !before.has(p.accountId))) {
@@ -474,11 +497,19 @@ function applyProbe(result, { holds, sequence, loginId, loginAt }) {
       dedupeKey: `egress.probe_failed:${line.key}:${line.code}:${Math.floor(result.at / 36e5)}`,
     });
   }
-  return { paused: paused.map((r) => r.accountId), resumed: restored.map((r) => r.accountId), adopted, baseline };
+  return { paused: paused.map((r) => r.accountId), resumed: restored.map((r) => r.accountId), adopted, loginBaselines };
+}
+
+const probeListeners = new Set();
+
+function commitProbe(result, { sequence, logins } = {}) {
+  const outcome = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, logins }));
+  if (!outcome.stale) for (const listener of probeListeners) listener(result.at);
+  return outcome;
 }
 
 export function recordProbe(result, { sequence } = {}) {
-  const { paused, resumed, adopted } = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence }));
+  const { paused, resumed, adopted } = commitProbe(result, { sequence });
   return { paused, resumed, adopted };
 }
 
@@ -511,29 +542,90 @@ function recordLoginBaseline(account, result, at, holds, baselines, waits) {
 export async function recordLogin(accountId, { at = Date.now(), ...options } = {}) {
   const account = store.getAccount(accountId);
   if (!account || account.removed_at) return { baseline: null };
+  const { loginBaselines } = await runProbe(options, [accountId, at]);
+  return { baseline: loginBaselines.get(accountId) ?? null };
+}
+
+let deviceProbe = null;
+
+// Timer, login and manual commands share an in-progress device probe.
+function runProbe(options, login = null) {
+  const shared = Object.keys(options).length === 0;
+  if (shared && deviceProbe) {
+    if (login) deviceProbe.logins.set(...login);
+    return deviceProbe.promise;
+  }
   egressHolds();
   const sequence = store.nextEgressProbeSequence();
-  const result = await probeEgress({ ...options });
-  const { baseline } = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, loginId: accountId, loginAt: at }));
-  return { baseline };
+  const logins = new Map(login ? [login] : []);
+  const startedAt = Date.now();
+  const promise = probeEgress({ now: startedAt, ...options })
+    .then((result) => ({ result, ...commitProbe(result, { sequence, logins }) }))
+    .finally(() => { if (shared) deviceProbe = null; });
+  if (shared) deviceProbe = { logins, promise, startedAt };
+  return promise;
 }
 
 /** 探测一次并记下来。 */
 export async function probeNow(options = {}) {
-  egressHolds();
-  const sequence = store.nextEgressProbeSequence();
-  const result = await probeEgress(options);
-  return { result, ...recordProbe(result, { sequence }) };
+  const { result, paused, resumed, adopted } = await runProbe(options);
+  return { result, paused, resumed, adopted };
+}
+
+function confirmationFor(snapshot, rows, { groupId, accountId = null, line = null }) {
+  if (!rows.length || rows.some((r) => r.locationUnknown)) return null;
+  const targets = rows.map((r) => [
+    r.accountId, r.baseline.country, r.now.country, snapshot.holds[r.accountId]?.revision ?? "legacy",
+  ]).sort(([a], [b]) => a.localeCompare(b));
+  const membership = accountId ? [] : Object.entries(snapshot.membership).filter(([key]) => {
+    const [group, platform] = JSON.parse(key);
+    return group === groupId && (!line || lineOf(platform) === line);
+  }).sort(([a], [b]) => a.localeCompare(b));
+  const digest = createHash("sha256").update(JSON.stringify([groupId, accountId, line, targets, membership])).digest("base64url");
+  return `eg1_${digest}`;
+}
+
+function pausedRows(rows, { accountId = null, line = null }) {
+  return rows.filter((r) => (!accountId || r.accountId === accountId) && (!line || r.line === line));
+}
+
+function locationNotices(snapshot, paused, groupId) {
+  const place = (side) => placeText(side && { ...side, country: side.countryName || side.country });
+  return LINES.flatMap(({ key: line }) => {
+    const rows = pausedRows(paused, { line });
+    if (!rows.length) return [];
+    const domestic = line === "cn";
+    const unknown = rows.some((r) => r.locationUnknown);
+    const last = rows.find((r) => r.lastKnown)?.lastKnown;
+    const current = unknown
+      ? `现在查不到${last ? `，上次在${place(last)}` : ""}`
+      : `${domestic ? "这台电脑现在的" : "现在的"}网络位置在${place(rows[0].now)}`;
+    const usual = new Set(rows.map((r) => place(r.baseline)));
+    const accountPlaces = usual.size > 1 ? rows.map((r) => ({
+      platform: r.platform, handle: r.handle, place: place(r.baseline),
+    })) : [];
+    return [{
+      line,
+      title: `${domestic ? "国内" : "海外"}平台先停发：${current}${usual.size === 1 ? `，平时在${[...usual][0]}` : ""}`,
+      detail: (domestic ? "如果开着 VPN 或代理，关掉就行。" : "如果换了代理线路，切回原来的线路就行。") +
+        "发布机会每分钟检查一次，确认位置恢复后自动接着发，已确认的稿不会丢。",
+      reason: unknown ? HOLD_UNKNOWN_NOTE : null,
+      accountPlaces,
+      confirmationCode: confirmationFor(snapshot, rows, { groupId, line }),
+      consequence: unknown ? null : `以后把${place(rows[0].now)}当作这 ${rows.length} 个账号平时的位置，并恢复发布。如果其实开着代理，平台会看到账号突然换了国家，有被处罚的风险。`,
+    }];
+  });
 }
 
 /** 页面和 CLI 读的一份：线路、IP 库状态、每个账号的判断、暂停数。 */
-export function view({ groupId = null } = {}) {
+export function view({ groupId = null, accountId = null, line = null } = {}) {
   egressHolds();
   const snapshot = store.getEgressSnapshot();
   const { state } = snapshot;
   const geo = geoDbStatus();
   const accounts = judge({ accounts: activeAccounts(groupId), ...snapshot });
   const paused = accounts.filter((a) => a.paused);
+  const confirmationTargets = pausedRows(paused, { accountId, line });
   const lines = (state?.lines ?? []).map((l) => ({ ...l, place: placeText(l) }));
   const notes = paused.some((a) => a.locationUnknown) ? [HOLD_UNKNOWN_NOTE] : [];
   const geoNote = geoDbNote(geo, { paused: paused.length > 0 });
@@ -553,6 +645,8 @@ export function view({ groupId = null } = {}) {
     pausedCount: paused.length,
     waitingCount: paused.filter((a) => a.waiting).length,
     notes,
+    notices: locationNotices(snapshot, paused, groupId),
+    confirmation: { code: confirmationFor(snapshot, confirmationTargets, { groupId, accountId, line }), accounts: confirmationTargets },
   };
 }
 
@@ -564,23 +658,31 @@ const targets = ({ groupId = null, accountId = null }) => {
 };
 
 /** 「继续用新位置」：把现在的国家定为这些账号平时的位置，并恢复发布。 */
-export function acceptNewPlace({ groupId = null, accountId = null, now = Date.now() } = {}) {
+export function acceptNewPlace({ groupId = null, accountId = null, line = null, confirm = false, confirmationCode = null, now = Date.now() } = {}) {
   const result = store.withEgressWrite(() => {
-    const rows = targets({ groupId, accountId });
-    const unknown = rows.filter((r) => r.locationUnknown);
-    if (unknown.length) {
-      const code = "egress_accept_location_unknown";
-      const message = `${HOLD_UNKNOWN_NOTE} 涉及账号：${unknown.map((r) => `${r.platform} ${r.handle}`).join("、")}`;
+    const holds = egressHolds();
+    const snapshot = store.getEgressSnapshot();
+    const rows = pausedRows(judge({ accounts: activeAccounts(groupId), ...snapshot }).filter((r) => r.paused), { accountId, line });
+    const expected = confirmationFor(snapshot, rows, { groupId, accountId, line });
+    const failure = !confirmationCode
+      ? ["egress_accept_confirmation_required", "继续用新位置要再确认一次。请刷新页面或重新查看待确认的位置。"]
+      : confirm !== true
+        ? ["egress_accept_confirmation_required", "继续用新位置要再确认一次。"]
+        : rows.some((r) => r.locationUnknown)
+          ? ["egress_accept_location_unknown", HOLD_UNKNOWN_NOTE]
+          : expected !== confirmationCode
+            ? ["egress_accept_stale", "待确认的位置或账号已变化，请重新确认。"]
+            : null;
+    if (failure) {
+      const [code, message] = failure;
       emit({
         type: "egress.probe_failed",
         severity: "warn",
-        payload: { code, message, accountIds: unknown.map((r) => r.accountId) },
+        payload: { action: "accept", code, message, accountIds: rows.map((r) => r.accountId) },
       });
       return { code, message };
     }
-    const baselines = store.getEgressBaselines();
-    const waits = store.getEgressWaits();
-    const holds = egressHolds();
+    const { baselines, waits } = snapshot;
     for (const r of rows) {
       baselines[r.accountId] = { country: r.now.country, countryName: r.now.countryName, city: r.now.city, at: now };
       delete waits[r.accountId];
@@ -598,6 +700,7 @@ export function acceptNewPlace({ groupId = null, accountId = null, now = Date.no
     return { accepted: rows.map((r) => r.accountId) };
   });
   if (result.code) throw Object.assign(new Error(result.message), { code: result.code });
+  for (const listener of probeListeners) listener();
   return result;
 }
 
@@ -783,40 +886,56 @@ async function doRefreshGeoDb({ now = Date.now(), dir = geoDir(), fetchImpl = (.
 // ---------------------------------------------------------------- 守护进程里的时钟
 
 /**
- * 启动时探测一次，之后每 10 分钟一次（有人在「等发布机复查」时改成每分钟）；IP 库到期就下载。
- * 离线模式什么都不做。每次出错只记日志，不让定时器停下。
+ * 按探测开始时间排下一次。位置库更新在独立的后台任务中进行。
  */
-export function startEgressWatcher({ log = () => {}, offline = false, probe = probeNow, refresh = refreshGeoDb, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+export function startEgressWatcher({ log = () => {}, offline = false, probe = probeNow, refresh = refreshGeoDb, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   if (offline) return () => {};
   let timer = null;
   let stopped = false;
-  const check = async () => {
+  let probing = false;
+  let refreshing = false;
+  let startedAt = null;
+  const schedule = (delay) => {
+    if (timer !== null) clearTimer(timer);
+    timer = setTimer(tick, delay);
+    timer?.unref?.();
+  };
+  const interval = () => pausedAccountIds().length ? WAIT_PROBE_EVERY_MS : PROBE_EVERY_MS;
+  const reschedule = (probeAt) => {
+    if (probeAt != null && probeAt <= now()) startedAt = Math.max(startedAt ?? probeAt, probeAt);
+    if (stopped || probing || startedAt === null) return;
+    schedule(Math.max(0, startedAt + interval() - now()));
+  };
+  const tick = async () => {
+    timer = null;
+    if (stopped) return;
+    const dueAt = startedAt === null ? now() : startedAt + interval();
+    if (dueAt > now()) return schedule(dueAt - now());
+    probing = true;
+    startedAt = probe === probeNow && deviceProbe ? deviceProbe.startedAt : now();
     try {
       const r = await probe();
       if (r.paused?.length) log(`[egress] ${r.paused.length} 个账号暂停发布`);
       if (r.resumed?.length) log(`[egress] ${r.resumed.length} 个账号恢复发布`);
     } catch (err) {
       log(`[egress] 探测出错：${err.message}`);
-    }
-  };
-  const tick = async () => {
-    await check();
-    if (stopped) return;
-    try {
-      const updated = geoDbDue() ? await refresh({ log }) : null;
-      if (!stopped && updated?.updated?.length) await check();
-    } catch (err) {
-      log(`[egress] IP 库更新出错：${err.message}`);
+    } finally {
+      probing = false;
     }
     if (stopped) return;
-    const waiting = store.getEgressWaits() && Object.keys(store.getEgressWaits()).length > 0;
-    timer = setTimer(tick, waiting ? WAIT_PROBE_EVERY_MS : PROBE_EVERY_MS);
-    timer.unref?.();
+    reschedule();
+    if (!refreshing && geoDbDue({ now: now() })) {
+      refreshing = true;
+      Promise.resolve().then(() => refresh({ log }))
+        .catch((err) => log(`[egress] IP 库更新出错：${err.message}`))
+        .finally(() => { refreshing = false; });
+    }
   };
-  timer = setTimer(tick, 2000);
-  timer.unref?.();
+  probeListeners.add(reschedule);
+  schedule(2000);
   return () => {
     stopped = true;
-    if (timer) clearTimer(timer);
+    probeListeners.delete(reschedule);
+    if (timer !== null) clearTimer(timer);
   };
 }

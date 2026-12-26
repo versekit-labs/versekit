@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { canonicalFeedbackId } from "./feedback-client.mjs";
 import { escapeHtml, loginStyleHash, page } from "./login-page.mjs";
 import { cloudRoutes } from "./transport.mjs";
 
@@ -30,6 +31,9 @@ const style = `
 .mine .item-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .meta, .muted { color: var(--ink-muted); font-size: 13px; }
 .meta { overflow-wrap: anywhere; }
+.feedback-number { overflow-wrap: anywhere; }
+.feedback-number-id { white-space: nowrap; }
+#feedback[data-admin=true] .feedback-number-prefix { user-select: none; }
 .pill { width: fit-content; border: 1px solid var(--line); border-radius: 999px; padding: 0 9px; font-size: 13px; }
 .warning { border-color: #e6c84f; background: #fff8dc; color: #6b5d1c; }
 .good { border-color: var(--success-line); background: var(--success-bg); color: var(--success); }
@@ -76,13 +80,18 @@ const routes = Object.fromEntries(cloudRoutes.filter(({ command }) => command.st
   .map(({ command, method, path }) => [command, { method, path }]));
 
 // Runs in the page. All material read from the commands is rendered as text nodes.
-function runFeedbackPage(routes) {
+function runFeedbackPage(routes, canonicalFeedbackId) {
   const root = document.getElementById("feedback");
   const admin = root.dataset.admin === "true";
   const policyVersion = root.dataset.policy;
   const base = location.pathname;
-  const requestedId = new URLSearchParams(location.search).get("id");
-  const id = requestedId === null || /^[A-Za-z0-9_-]{1,128}$/.test(requestedId) ? requestedId : "!";
+  const query = new URLSearchParams(location.search);
+  const requestedId = query.get("id");
+  const id = requestedId === null ? null : canonicalFeedbackId(requestedId) ?? "!";
+  if (requestedId !== id) {
+    query.set("id", id);
+    history.replaceState(history.state, "", base + "?" + query + location.hash);
+  }
   const command = admin ? "feedback.admin." : "feedback.";
   const labels = { received: "已收到", needs_info: "需要补充", scheduled: "已排期", in_progress: "处理中", released: "已发布", declined: "暂不做" };
   const parts = { plugin: "插件", executor: "发布机", website: "网站" };
@@ -112,6 +121,29 @@ function runFeedbackPage(routes) {
     const chars = line ? [...line] : [];
     return chars.length > 48 ? chars.slice(0, 48).join("") + "…" : line || id;
   };
+
+  function feedbackNumber({ id, displayId = id }, compact) {
+    const suffix = "-" + id;
+    const prefix = displayId.endsWith(suffix) ? displayId.slice(0, -suffix.length) : "";
+    const chars = [...prefix];
+    const name = compact && chars.length > 14 ? chars.slice(0, 13).join("") + "…" : prefix;
+    return el("span", { class: "feedback-number", "data-feedback-id": id, ...(compact && { title: displayId }) },
+      name ? el("span", { class: "feedback-number-prefix" }, name) : null,
+      name ? el("wbr") : null,
+      el("span", { class: "feedback-number-id" },
+        name ? el("span", { class: "feedback-number-prefix" }, "-") : null, id));
+  }
+
+  if (admin) document.addEventListener("copy", (event) => {
+    const selected = window.getSelection();
+    if (!selected || selected.isCollapsed || !event.clipboardData) return;
+    const anchor = selected.anchorNode;
+    const element = anchor?.nodeType === 1 ? anchor : anchor?.parentElement;
+    const number = element?.closest("[data-feedback-id]");
+    if (!number?.contains(selected.focusNode)) return;
+    event.clipboardData.setData("text/plain", number.dataset.feedbackId);
+    event.preventDefault();
+  });
   const status = (item) => labels[item.status];
   const question = (item) => item.messages.find(({ sender, round }) => sender === "owner" && round === item.activeRound)?.body;
   const instructions = (components) => Object.entries(parts).flatMap(([key, label]) => {
@@ -161,10 +193,11 @@ function runFeedbackPage(routes) {
       item.status === "declined" ? item.declineReason :
       item.status === "received" ? "已收到，看过后会在这里更新" : "");
     const description = admin ? [
-      el("span", {}, title), el("span", { class: "meta" }, item.id + " · " + (adminStatus[item.status] ?? status(item))),
+      el("span", {}, title), el("span", { class: "meta" },
+        el("span", {}, feedbackNumber(item, true), " · " + (adminStatus[item.status] ?? status(item)))),
     ] : [
       el("span", { class: "item-title" }, el("span", {}, title), statusPill(item)),
-      el("span", { class: "meta" }, item.id), tip && p(tip, "muted plain"),
+      el("span", { class: "meta" }, feedbackNumber(item, true)), tip && p(tip, "muted plain"),
     ];
     return link(description.filter(Boolean), base + "?id=" + encodeURIComponent(item.id), "item");
   }
@@ -533,7 +566,7 @@ function runFeedbackPage(routes) {
       root.classList.add("detail");
       root.replaceChildren(el("div", {}, link(admin ? "返回" : "返回我的反馈", base)),
         el("div", { class: "section" }, title, el("div", { class: "meta" },
-          statusPill(item), el("span", {}, item.id), el("span", {}, time(item.submittedAt), " 提交"),
+          statusPill(item), feedbackNumber(item, false), el("span", {}, time(item.submittedAt), " 提交"),
           ...(admin && item.supplemented ? [el("span", {}, "对方已补充")] : []))),
         ...[alert, ...(admin ? [adminControls(item), materials(item), timeline(item)] :
           [...mineProgress(item), materials(item), privacyControls(item)])].filter(Boolean));
@@ -554,7 +587,7 @@ function runFeedbackPage(routes) {
   else loadDetail();
 }
 
-const script = "(" + runFeedbackPage.toString() + ")(" + JSON.stringify(routes) + ");";
+const script = "(" + runFeedbackPage.toString() + ")(" + JSON.stringify(routes) + ", " + canonicalFeedbackId.toString() + ");";
 const hash = (source) => createHash("sha256").update(source).digest("base64");
 export const feedbackPageCsp = [
   "default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'",

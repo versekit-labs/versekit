@@ -5,7 +5,7 @@
 // Web 和 CLI 都只读这里的结果——同一个数字只算一遍，才不会「页面 ≠ CLI --json ≠ /api」。
 
 import { open, transitionPublish, emit } from "./index.mjs";
-import { whenLabel } from "./store.mjs";
+import { assertNotClaimed, inTransaction, whenLabel } from "./store.mjs";
 
 /** 同一账号前后两条排期相隔不超过这个分钟数就算撞车：一个号不可能同时发两条。 */
 export const CONFLICT_WINDOW_MIN = 30;
@@ -229,7 +229,7 @@ function conflictsIfMoved(conn, work, movable, at) {
 /**
  * schedule.move：整个作品一起改期——不是逐条改。
  *  · 过去时间直接拦截；
- *  · 有平台正在上传时拒绝（半个作品改期 = 两张卡）；
+ *  · 有平台正在上传、或发布任务已被队列领取时拒绝（半个作品改期 = 两张卡），force 也不能绕过；
  *  · 撞车时不保存，返回结构化冲突，force=true 才落盘（「保存前提示」）。
  * 只改时间字段与对应队列的 run_after，状态不变，所以不走 transitionPublish。
  */
@@ -237,6 +237,10 @@ export function moveSchedule({ workId, at, force = false, now = Date.now() }) {
   if (!Number.isInteger(at) || at < 0) throw coded("E_BAD_TIME", "改到的时间必须是毫秒时间戳");
   if (at <= now) throw coded("E_SCHEDULE_PAST", `不能改到过去的时间：${whenLabel(at, now)}`);
 
+  return inTransaction(() => moveScheduleIn({ workId, at, force }), { immediate: true });
+}
+
+function moveScheduleIn({ workId, at, force }) {
   const conn = open();
   const { work, rows } = workPublishes(conn, workId);
   const running = rows.filter((r) => RUNNING.has(r.state));
@@ -245,6 +249,7 @@ export function moveSchedule({ workId, at, force = false, now = Date.now() }) {
   }
   const movable = rows.filter((r) => r.state === "queued");
   if (!movable.length) throw coded("E_SCHEDULE_NOTHING", "这个作品没有还在排队的发布，没有可以改期的");
+  assertNotClaimed(conn, movable.filter((r) => r.at !== at).map((r) => ({ id: r.publish_id, platform: r.platform })), { code: "E_SCHEDULE_RUNNING" });
   const skipped = rows
     .filter((r) => r.state !== "queued")
     .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state }));
@@ -266,23 +271,16 @@ export function moveSchedule({ workId, at, force = false, now = Date.now() }) {
   }
 
   const ts = Date.now();
-  conn.exec("BEGIN");
-  try {
-    const upd = conn.prepare("UPDATE publish SET scheduled_at = ?, updated_at = ? WHERE id = ? AND state = 'queued'");
-    const run = conn.prepare("UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'");
-    for (const r of movable) {
-      upd.run(at, ts, r.publish_id);
-      run.run(at, r.publish_id);
-    }
-    emit({
-      type: "schedule.moved",
-      payload: { workId, from: base.from, to: at, publishIds: movable.map((r) => r.publish_id), forced: Boolean(conflicts.length) },
-    });
-    conn.exec("COMMIT");
-  } catch (err) {
-    conn.exec("ROLLBACK");
-    throw err;
+  const upd = conn.prepare("UPDATE publish SET scheduled_at = ?, updated_at = ? WHERE id = ? AND state = 'queued'");
+  const run = conn.prepare("UPDATE run SET run_after = ? WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'");
+  for (const r of movable) {
+    upd.run(at, ts, r.publish_id);
+    run.run(at, r.publish_id);
   }
+  emit({
+    type: "schedule.moved",
+    payload: { workId, from: base.from, to: at, publishIds: movable.map((r) => r.publish_id), forced: Boolean(conflicts.length) },
+  });
   return { ...base, saved: true, moved: movable.map((r) => ({ publishId: r.publish_id, platform: r.platform })) };
 }
 

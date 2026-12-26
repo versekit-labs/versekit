@@ -1469,6 +1469,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       return {
         ...today,
+        egress: { ...today.egress, notices: egress.view({ groupId }).notices },
         canceled: store.listDroppedPublishes(groupId),
         awaiting: today.awaiting.map((w) => ({
           ...w,
@@ -1963,7 +1964,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     /** 出口位置：线路、IP 库状态、每个账号的判断（系统页「设备」和 hifabu egress 读同一份）。 */
-    "egress.status": ({ group = null } = {}) => egress.view({ groupId: (group ? requireGroup(group) : store.currentGroup())?.id ?? null }),
+    "egress.status": ({ group = null, accountId = null } = {}) => egress.view({ groupId: (group ? requireGroup(group) : store.currentGroup())?.id ?? null, accountId }),
 
     "egress.recheck": async ({ group = null } = {}) => {
       try {
@@ -1980,10 +1981,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       return { started, alreadyRunning: !started, ...egress.view({ groupId: (group ? requireGroup(group) : store.currentGroup())?.id ?? null }) };
     },
 
-    "egress.accept": ({ group = null, accountId = null, confirm = false } = {}) => {
+    "egress.accept": ({ group = null, accountId = null, line = null, confirm = false, confirmationCode = null } = {}) => {
       const g = group ? requireGroup(group) : store.currentGroup();
-      if (confirm !== true) fail("继续用新位置要再确认一次：如果这台电脑其实开着代理，平台会看到这些账号突然换了国家，有被处罚的风险", "加 --yes");
-      const done = egress.acceptNewPlace({ groupId: g?.id ?? null, accountId });
+      const done = egress.acceptNewPlace({ groupId: g?.id ?? null, accountId, line, confirm, confirmationCode });
       return { ...done, ...egress.view({ groupId: g?.id ?? null }) };
     },
 

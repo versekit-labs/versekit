@@ -29,7 +29,8 @@ const full = join(root, "packages/cli/src/hifabu.mjs");
 const buildScript = "scripts/build-maker-client.mjs";
 const build = join(root, buildScript);
 const registry = "packages/core/src/commands.mjs";
-const artifactFiles = ["bin/hifabu", "bin/hifabu-runtime", "lib/hifabu.mjs", "lib/user-feedback.mjs"];
+const bundles = ["lib/hifabu.mjs", "lib/user-feedback.mjs", "lib/maker-stats.mjs"];
+const artifactFiles = ["bin/hifabu", "bin/hifabu-runtime", ...bundles];
 const exec = promisify(execFile);
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const bearer = (token) => ({ Authorization: `Bearer ${token}` });
@@ -83,7 +84,8 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     table("CLOUD_COMMANDS", cloudCommands.map(({ name, args, http }) => ({ name, args, http }))),
     validation,
   ].join("\n\n");
-  for (const [filename, main] of [["lib/hifabu.mjs", true], ["lib/user-feedback.mjs", false]]) {
+  for (const filename of bundles) {
+    const main = filename === "lib/hifabu.mjs";
     const bundle = readFileSync(join(a, filename), "utf8");
     const headerEnd = bundle.indexOf("\n\n");
     assert.ok(headerEnd > 0, `${filename} 缺少文件头`);
@@ -93,7 +95,10 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     assert.equal(modulePaths.includes("packages/cli/src/maker.mjs"), main);
     assert.equal(modulePaths.includes(registry), main);
     assert.equal(modulePaths.includes("packages/cloud/src/transport.mjs"), main);
-    assert.equal(modulePaths.includes("packages/cli/src/maker-feedback.mjs"), !main);
+    assert.equal(modulePaths.includes("packages/core/src/atomic-file.mjs"), main);
+    assert.equal(modulePaths.includes("packages/cli/src/maker-feedback.mjs"), filename === "lib/user-feedback.mjs");
+    assert.equal(modulePaths.includes("packages/cli/src/maker-stats.mjs"), filename === "lib/maker-stats.mjs");
+    assert.equal(modulePaths.includes("packages/core/src/stats-feedback.mjs"), filename === "lib/maker-stats.mjs");
     const launcherInputs = main ? ["plugins/hifabu/bin/hifabu", "plugins/hifabu/bin/hifabu-runtime"] : [];
     const inputs = [...modulePaths, buildScript, ...launcherInputs].sort().map((file) => {
       if (file === registry) return [file, hash(projectedRegistry)];
@@ -112,8 +117,8 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     assert.ok(Buffer.byteLength(bundle) <= 256 * 1024, filename);
     assert.doesNotMatch(bundle, /node:sqlite|packages\/(?:adapter-|driver-browser|web\/)|\/src\/(?:server|daemon|store|login-page|account-page)\.mjs/);
   }
-  // Normal CLI startup should never load the second file.
-  rmSync(join(a, "lib/user-feedback.mjs"));
+  // Normal CLI startup works without either lazy bundle.
+  for (const filename of bundles.slice(1)) rmSync(join(a, filename));
   const standalone = process.platform === "win32" ? [process.execPath, join(a, "lib/hifabu.mjs")] : [join(a, "bin/hifabu")];
   const output = execFileSync(standalone[0], [...standalone.slice(1), "--help"], { encoding: "utf8" });
   const listed = output.split("\n").filter((line) => line.startsWith("hifabu "));
@@ -132,6 +137,50 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
     assert.equal(command.http, null);
     assert.equal(command.card, null);
   }
+});
+
+test("ACC-maker-split-01: delivery, login and product feedback work without the stats bundle", (t) => {
+  const directory = temp(t);
+  cpSync(artifact, directory, { recursive: true });
+  const entry = join(directory, "lib/hifabu.mjs");
+  const data = join(directory, "data");
+  const env = { ...process.env, HIFABU_ORIGIN: "https://example.invalid" };
+  delete env.HIFABU_DEVICE_TOKEN;
+  const run = (args, input) => {
+    const result = spawnSync(process.execPath, [entry, "--data", data, "--offline", ...args], { env, input, encoding: "utf8" });
+    assert.ifError(result.error);
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  };
+
+  const preview = run(["user-feedback", "preview", "--json"], JSON.stringify({ body: "测试反馈" }));
+  assert.equal(preview.status, 0, preview.stderr);
+  const { draftId } = JSON.parse(preview.stdout);
+  const commands = [
+    ["status", "--details", "--json"],
+    ["cloud", "login", "--json"],
+    ["user-feedback", "preview", draftId, "--json"],
+    ["cloud", "logout", "--json"],
+  ];
+  const before = commands.map((args) => run(args));
+  assert.equal(JSON.parse(before[0].stdout).ok, true);
+  assert.equal(JSON.parse(before[1].stdout).error.code, "offline_mode");
+  assert.equal(before[2].stdout, preview.stdout);
+  rmSync(join(directory, "lib/maker-stats.mjs"));
+  mkdirSync(join(data, "stats"), { recursive: true });
+  writeFileSync(join(data, "stats", "cached.json"), "{}");
+  assert.deepEqual(commands.map((args) => run(args)), before);
+  assert.equal(existsSync(join(data, "stats")), false, "logout clears cached stats without importing the bundle");
+
+  const missing = run(["stats", "feedback", "--json"]);
+  assert.equal(missing.status, 1);
+  assert.deepEqual(JSON.parse(missing.stdout), {
+    ok: false,
+    error: { code: "stats_module_missing", message: "缺少作品数据文件 maker-stats.mjs，请重新安装 Hifabu 插件。" },
+  });
+  assert.match(missing.stderr, /^\[stats\] stats_module_missing$/m);
+  const human = run(["stats", "feedback"]);
+  assert.equal(human.status, 1);
+  assert.match(human.stderr, /出错：缺少作品数据文件 maker-stats\.mjs/);
 });
 
 test("ACC-maker-03: publishing-machine versions and unrelated commands leave maker artifacts unchanged", (t) => {

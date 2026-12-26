@@ -130,7 +130,7 @@ async function openNotify({
   };
 }
 
-test("ACC-egress-hold-03 系统页区分查不到、上次位置和平时位置，继续暂停并保留复查按钮", async () => {
+test("ACC-egress-hold-03 系统页区分查不到、上次位置和平时位置，继续暂停并禁用确认按钮", async () => {
   const held = {
     accountId: "acc1", platform: "douyin", paused: true, waiting: true,
     baseline: { country: "CN", countryName: "中国" }, now: null,
@@ -140,18 +140,20 @@ test("ACC-egress-hold-03 系统页区分查不到、上次位置和平时位置�
   const egress = {
     paused: [held], pausedCount: 1, accounts: [held], lines: [],
     geoDb: { hasCity: false, error: "下载超时" },
+    notices: [{ line: "cn", confirmationCode: null, accountPlaces: [],
+      title: "国内平台先停发：现在查不到，上次在日本，平时在中国", detail: "", reason: held.note }],
+
   };
   const ui = await openNotify({
     tab: "devices", egress,
-    onPost: (path) => path === "/api/egress/recheck" ? egress : null,
   });
-  assert.match(ui.html, /现在查不到，上次测到 日本，平时在 中国/);
+  assert.match(ui.html, /现在查不到，上次在日本，平时在中国/);
   assert.match(ui.html, /这次没查到位置，先继续暂停。查到当前位置后才能确认用新位置/);
-  assert.match(ui.html, /data-ipx="stay" disabled/);
-  assert.match(ui.html, /data-ipx="recheck">再查一次/);
+  assert.match(ui.html, /data-ipx="stay"[^>]* disabled/);
+  assert.doesNotMatch(ui.html, /data-ipx="recheck"|再查一次/);
   assert.doesNotMatch(ui.html, /不会因为位置变了暂停发布|现在在 日本/);
-  await ui.click({ ipx: "recheck" });
-  assert.ok(ui.toasts.some((message) => message.includes("这次没查到位置，先继续暂停")));
+  await ui.click({ ipx: "stay", ipLine: "cn" });
+  assert.doesNotMatch(ui.html, /继续用新位置/);
 });
 
 test("ACC-layout-15：接好了不标状态标签，无表格；三类通知开关调 channel.settings；上一张卡片收进详情", async () => {

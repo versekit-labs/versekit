@@ -155,7 +155,8 @@ test("ACC-layout-11 不能直接确认的稿：原因和一个按钮各占一行
       cutId: "c", title: "成片", publishes: [pending("p", "douyin", null, { blockers })],
       missing: [{ accountId: "a", platform: "youtube", reason: "YouTube · 送到时没生成", canApply: true }],
     }])],
-    egress: { pausedCount: 1, paused: [{ platform: "douyin", baseline: { countryName: "美国" }, now: { countryName: "日本" } }] },
+    egress: { pausedCount: 1, notices: [{ line: "cn", confirmationCode: "code", accountPlaces: [],
+      title: "国内平台先停发：这台电脑现在的网络位置在日本，平时在中国", detail: "发布机会每分钟检查一次" }] },
     relogin: [{ accountId: "s", platform: "shipinhao", text: "视频号要重新扫码" }],
     notify: { why: "failed", reason: "网络超时" },
   }));
@@ -164,7 +165,7 @@ test("ACC-layout-11 不能直接确认的稿：原因和一个按钮各占一行
   assert.doesNotMatch(html, /确认，按时间发|0 条等你确认/);
   assert.match(html, /抖音的标题太长。[^]*?href="\/work\?id=w&amp;cut=c">去改/);
   assert.match(html, /data-miss="a" data-cut="c">补上/);
-  assert.match(html, /data-egress-todo[^]*?出口位置变了[^]*?去处理[^]*?视频号要重新扫码[^]*?去扫码[^]*?data-notify-note[^]*?去看通知[^]*?data-task="w"/);
+  assert.match(html, /data-egress-todo[^]*?国内平台先停发[^]*?是我换了地方[^]*?视频号要重新扫码[^]*?去扫码[^]*?data-notify-note[^]*?去看通知[^]*?data-task="w"/);
 });
 
 test("ACC-layout-11 同一个平台会发两条：一个平台只说一句，能选不发哪一条", async () => {

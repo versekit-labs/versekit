@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { openAccountDeletions } from "../src/account-deletions.mjs";
-import { feedbackQuotas, openFeedbackStore } from "../src/feedback-store.mjs";
+import { feedbackDisplayId, feedbackQuotas, openFeedbackStore } from "../src/feedback-store.mjs";
 
 const exec = promisify(execFile);
 const storeModule = new URL("../src/feedback-store.mjs", import.meta.url).href;
@@ -20,6 +20,12 @@ const user = "01HF7YAT00A000000000000001";
 const other = "demo-other";
 const text = (clientId, body = "演示反馈") => ({ clientId, body, policyVersion: "demo-v1" });
 const image = (clientId, bytes = Buffer.from("demo screenshot")) => ({ clientId, mediaType: "image/png", bytes });
+
+test("ACC-userfb-name-01/03: missing email or empty cleaned name falls back to the stored ID", () => {
+  assert.equal(feedbackDisplayId("F-3"), "F-3");
+  assert.equal(feedbackDisplayId("F-3", "\u0001\u202E\u2066@example.test"), "F-3");
+  assert.equal(feedbackDisplayId("F-3", "<b>\u0001中文\u202E</b>@example.test"), "<b>中文</b>-F-3");
+});
 
 function setup(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hifabu-feedback-"));
