@@ -1,6 +1,7 @@
 // B 站作品列表：fixture 按稿件列表接口的响应形状写，fetch 全部替换，不访问真实站点。
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,8 @@ mockChromeVersion();
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-list-"));
 
 const core = await import("../../core/src/index.mjs");
+const { resolveRoute } = await import("../../core/src/network-route.mjs");
+const { readSystemProxy } = await import("../../core/src/system-proxy.mjs");
 const store = await import("../../core/src/store.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
@@ -22,6 +25,33 @@ const fixture = JSON.parse(readFileSync(new URL("./fixtures/archives.json", impo
 const db = () => core.open();
 const credential = join(process.env.HIFABU_HOME, "cookies.json");
 const DAY = 864e5;
+
+test("ACC-net-route-02 列表保留线路不可用和主机冲突的错误码", async (t) => {
+  const salt = "0123456789abcdef";
+  const unknown = core.resolveDomesticRoute({ env: { HIFABU_DOMESTIC_PROXY: "system" }, salt });
+  const restricted = resolveRoute({
+    env: { HTTPS_PROXY: "http://private-proxy.test:8080", NO_PROXY: "elsewhere.test" },
+    system: await readSystemProxy({
+      platform: "darwin", env: {}, run: async () => "<dictionary> {\n HTTPSEnable : 0\n}",
+    }),
+    hosts: ["elsewhere.test"], salt,
+  });
+  const noFetch = t.mock.method(globalThis, "fetch", () => assert.fail("线路错误时不应请求"));
+  const noConnect = t.mock.method(net, "connect", () => assert.fail("线路错误时不应连接"));
+  const onPage = t.mock.fn();
+  for (const [route, code] of [[unknown, "route_unknown"], [restricted, "route_conflict"]]) {
+    await assert.rejects(adapter.list({ accountId: "a1", route, onPage }), (err) => {
+      assert.equal(err.code, code);
+      assert.equal(err.cause, undefined);
+      assert.doesNotMatch(JSON.stringify(err), /private-proxy/);
+      return true;
+    });
+  }
+  assert.equal(noFetch.mock.callCount(), 0);
+  assert.equal(noConnect.mock.callCount(), 0);
+  assert.equal(onPage.mock.callCount(), 0);
+  assert.equal(db().prepare("SELECT state FROM account WHERE id='a1'").get().state, "ok");
+});
 
 before(() => {
   core.migrate();

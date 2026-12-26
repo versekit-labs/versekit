@@ -73,6 +73,18 @@ export const ERROR_CODES = {
     human: "连不上平台：网络或代理有问题，请检查网络和代理设置",
     action: "check_network",
   },
+  route_unknown: {
+    retryable: false,
+    publishState: "failed",
+    human: "无法确定平台线路，请检查代理设置",
+    action: "check_network",
+  },
+  route_conflict: {
+    retryable: false,
+    publishState: "failed",
+    human: "平台请求与固定线路冲突，请检查代理设置",
+    action: "check_network",
+  },
   unknown: {
     retryable: true,
     human: "发布时出错了，现场已留存",

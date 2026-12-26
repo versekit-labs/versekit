@@ -7,6 +7,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, chmodSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
 import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
@@ -21,7 +25,9 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-"));
 
 const core = await import("../../core/src/index.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
-const { AdapterError } = await import("../../core/src/errors.mjs");
+const { AdapterError, describeError } = await import("../../core/src/errors.mjs");
+const { applyPublishError, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
+const { readSystemProxy } = await import("../../core/src/system-proxy.mjs");
 const { buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { collectBudgetDay, showWork } = await import("../../core/src/store.mjs");
@@ -36,10 +42,30 @@ const expiredEvents = () => db().prepare("SELECT payload_json FROM event WHERE t
   .map(({ payload_json }) => JSON.parse(payload_json));
 const callLog = join(process.env.HIFABU_HOME, "biliup-calls.log");
 const acceptedLog = join(process.env.HIFABU_HOME, "biliup-accepted.log");
+const envLog = join(process.env.HIFABU_HOME, "biliup-env.log");
 const calls = () => readFileSync(callLog, "utf8").trim().split("\n").filter(Boolean);
 const refreshUrl = "https://passport.bilibili.com/x/passport-login/oauth2/refresh_token";
 // 声明了 list 的平台 core 不再调单条 collect；它仍是账号作品表没就绪时的退路，这些用例按那条路测。
 const singleCollect = { ...adapter, capabilities: { ...adapter.capabilities, list: "none" } };
+// Test-only TLS identity for the loopback Bilibili target.
+const fakeTargetTls = {
+  key: `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWiLhesx7zvkn+4mv
+TQZQBoCBJf2B0FX+kubCXtqtx92hRANCAASR9m/XidjdYa3YCBxRu1KlMsf8Agcm
+vEvzWDYvVF0sGEuqf31C/xeyX4XPqZDKv2ccwOXT7BKS5qJnPdI8wVEO
+-----END PRIVATE KEY-----`,
+  cert: `-----BEGIN CERTIFICATE-----
+MIIBVjCB/qADAgECAgEBMAoGCCqGSM49BAMCMA8xDTALBgNVBAMMBGZha2UwHhcN
+MjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjAPMQ0wCwYDVQQDDARmYWtlMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkfZv14nY3WGt2AgcUbtSpTLH/AIHJrxL
+81g2L1RdLBhLqn99Qv8Xsl+Fz6mQyr9nHMDl0+wSkuaiZz3SPMFRDqNLMEkwRwYD
+VR0RBEAwPoIVcGFzc3BvcnQuYmlsaWJpbGkuY29tghNtZW1iZXIuYmlsaWJpbGku
+Y29tghBhcGkuYmlsaWJpbGkuY29tMAoGCCqGSM49BAMCA0cAMEQCICoG/b8rJLDt
+mba16SaPudlYTTJO+AX0AeGz399p6rBRAiAaZaqiRbsYFS/obH9VdG+SRu/Heft1
+bZ/0kpn6MwYREA==
+-----END CERTIFICATE-----`,
+};
+
 let seq = 0;
 
 /** 一个只会照剧本说话的 biliup：STYLE 决定是成功、登录失效还是拿不到 BV 号。 */
@@ -54,6 +80,10 @@ const args = process.argv.slice(2);
 const mode = process.env.STYLE || "ok";
 const command = args[2];
 appendFileSync(${JSON.stringify(callLog)}, command + "\\n");
+if (process.env.TEST_BILIUP_ENV) {
+  const proxy = Object.fromEntries(Object.entries(process.env).filter(([name]) => /(?:^|_)proxy$/i.test(name)));
+  appendFileSync(${JSON.stringify(envLog)}, JSON.stringify({ command, proxy, marker: process.env.TEST_BILIUP_ENV }) + "\\n");
+}
 const reject = (message) => { console.error("Error: " + message); process.exit(1); };
 if (command === "renew") {
   if (mode === "auth") {
@@ -146,6 +176,288 @@ beforeEach(() => {
   process.env.STYLE = "ok";
   writeFileSync(callLog, "");
   writeFileSync(acceptedLog, "");
+  writeFileSync(envLog, "");
+});
+
+function changeEnv(t, values) {
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  const set = (entries) => {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  t.after(() => set(previous));
+  set(values);
+}
+
+const domesticRoute = (options = {}) => core.resolveDomesticRoute({ env: {}, salt: "0123456789abcdef", ...options });
+
+test("ACC-net-route-01/03 假 biliup 的继承环境、固定快照和封面回退", { skip: posixOnly }, async (t) => {
+  const env = {
+    HTTPS_PROXY: "http://upper.test:8080",
+    hTtP_pRoXy: "http://mixed.test:8081",
+    all_proxy: "http://all.test:8082",
+    nO_pRoXy: "local.test",
+    NODE_USE_ENV_PROXY: "1",
+    TEST_BILIUP_ENV: "same-snapshot",
+    HIFABU_NETWORK_MODE: "auto",
+  };
+  changeEnv(t, env);
+  writeFileSync(core.paths().configFile, JSON.stringify({ network: { mode: "auto" } }));
+  t.after(() => unlinkSync(core.paths().configFile));
+  const logged = () => readFileSync(envLog, "utf8").trim().split("\n").map(JSON.parse);
+
+  const legacy = seed();
+  await adapter.publish(legacy);
+  db().prepare("UPDATE publish SET external_id='BV1yy411c7mF' WHERE id=?").run(legacy.publishId);
+  const legacyFetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    code: 0, data: { arc_audits: [{ Archive: { bvid: "BV1yy411c7mF" }, stat: { view: 3 } }] },
+  }));
+  assert.equal((await adapter.collect(legacy)).metrics.play, 3);
+  assert.equal(legacyFetch.mock.callCount(), 1);
+  const [url, options] = legacyFetch.mock.calls[0].arguments;
+  assert.equal(url, "https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=50");
+  assert.deepEqual(Object.keys(options), ["headers", "signal"]);
+  assert.equal(options.headers.Cookie, "SESSDATA=PRIVATE_COOKIE; bili_jct=y");
+  for (const { proxy } of logged()) {
+    for (const key of ["HTTPS_PROXY", "hTtP_pRoXy", "all_proxy", "nO_pRoXy", "NODE_USE_ENV_PROXY"]) {
+      assert.equal(proxy[key], env[key]);
+    }
+  }
+  assert.deepEqual(logged().map(({ command }) => command), ["renew", "upload"]);
+  writeFileSync(envLog, "");
+
+  const route = domesticRoute({ env });
+  const routed = seed();
+  const cover = join(process.env.HIFABU_HOME, "route-cover.png");
+  writeFileSync(cover, "fake cover");
+  process.env.STYLE = "cover";
+  const result = await adapter.publish({
+    ...routed, route, covers: { "4:3": cover },
+    onStep(step) {
+      if (step === "续期 B 站登录") process.env.TEST_BILIUP_ENV = "changed-after-snapshot";
+    },
+  });
+  assert.match(result.notes[0], /上传封面失败/);
+  assert.deepEqual(logged(), ["renew", "upload", "upload"].map((command) => ({
+    command, proxy: { NO_PROXY: "*", no_proxy: "*" }, marker: env.TEST_BILIUP_ENV,
+  })));
+  assert.equal(process.env.HTTPS_PROXY, env.HTTPS_PROXY);
+  assert.equal(process.env.nO_pRoXy, env.nO_pRoXy);
+  await adapter.check({ accountId: routed.accountId, route });
+  assert.deepEqual(logged().at(-1), { command: "renew", proxy: { NO_PROXY: "*", no_proxy: "*" }, marker: "changed-after-snapshot" });
+
+  process.env.STYLE = "submit";
+  await assert.rejects(adapter.publish({ ...seed(), route, covers: { "4:3": cover } }), { code: "result_unconfirmed" });
+  assert.deepEqual(calls(), ["renew", "upload", "renew", "upload", "upload", "renew", "renew", "upload"]);
+});
+
+test("ACC-net-route-02 线路不可用时停止，已有提交记录优先转结果待确认", async (t) => {
+  const target = seed();
+  changeEnv(t, { HIFABU_DOMESTIC_PROXY: "system", HTTPS_PROXY: "http://private-proxy.test:8080" });
+  const route = domesticRoute({ env: process.env });
+  const noFetch = t.mock.method(globalThis, "fetch", () => assert.fail("线路不可用时不应请求"));
+  const noConnect = t.mock.method(net, "connect", () => assert.fail("线路不可用时不应连接"));
+  const ledger = publishSubmissionLedger("bilibili");
+  const reason = (err) => {
+    assert.equal(err.code, "route_unknown");
+    assert.match(err.message, /HIFABU_DOMESTIC_PROXY=system/);
+    assert.doesNotMatch(JSON.stringify(err), /private-proxy/);
+    assert.equal(err.cause, undefined);
+    return true;
+  };
+  for (const code of ["route_unknown", "route_conflict"]) assert.equal(describeError(code).retryable, false);
+  await assert.rejects(adapter.publish({ ...target, route }), reason);
+  assert.equal(ledger.hasPublishClick(target.publishId), false);
+  const routed = validateAdapter({
+    ...adapter,
+    check: (context) => adapter.check({ ...context, route }),
+    publish: (context) => adapter.publish({ ...context, route }),
+  });
+  await assert.rejects(checkAccount([routed], target.accountId), reason);
+  assert.equal(accountState(target.accountId), "ok");
+  assert.deepEqual(expiredEvents(), []);
+  const runner = createRunner({ handlers: buildHandlers([routed]) });
+  const blocked = seed();
+  const blockedRun = queuePublish({ id: blocked.publishId, accountId: blocked.accountId });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(blocked.publishId).error_code, "route_unknown");
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(blockedRun).state, "done");
+  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(blocked.publishId).state, "failed");
+  assert.equal(ledger.hasPublishClick(blocked.publishId), false);
+  assert.equal(accountState(blocked.accountId), "ok");
+  assert.equal(ledger.recordPublishClick(target.publishId, Date.now()), true);
+  await assert.rejects(adapter.publish({ ...target, route }), { code: "result_unconfirmed" });
+  const runId = queuePublish({ id: target.publishId, accountId: target.accountId });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(target.publishId).state, "notify_pending");
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(runId).state, "done");
+  assert.equal(noFetch.mock.callCount(), 0);
+  assert.equal(noConnect.mock.callCount(), 0);
+  assert.deepEqual(calls(), []);
+});
+
+test("两个线路错误只结束尚未提交的稿件，每条稿只发一次失败事件", () => {
+  for (const code of ["route_unknown", "route_conflict"]) {
+    for (const state of ["queued", "auto_running", "draft_running"]) {
+      const { publishId, accountId } = seed({ state });
+      const error = new AdapterError(code, "线路设置需要检查");
+      assert.equal(applyPublishError(publishId, error).retryable, false);
+      applyPublishError(publishId, error); // 迟到的同一错误不能再次改状态或发事件。
+      const publish = db().prepare("SELECT state, error_code, error_message FROM publish WHERE id=?").get(publishId);
+      assert.deepEqual({ ...publish }, { state: "failed", error_code: code, error_message: error.message });
+      assert.equal(accountState(accountId), "ok");
+      const events = db().prepare("SELECT payload_json FROM event WHERE type='publish.failed' AND publish_id=?").all(publishId);
+      assert.deepEqual(events.map(({ payload_json }) => JSON.parse(payload_json).reason), [code]);
+    }
+  }
+});
+
+test("已有提交记录或线路错误报告请求已发出时，结果待确认且普通重试不再投稿", async () => {
+  const ledger = publishSubmissionLedger("bilibili");
+  const handlers = { ...buildHandlers([validated]), ...createCoreHandlers({ adapters: [validated] }) };
+  const runner = createRunner({ handlers });
+  for (const code of ["route_unknown", "route_conflict"]) {
+    for (const recorded of [true, false]) {
+      const { publishId, accountId } = seed({ state: "auto_running" });
+      if (recorded) assert.equal(ledger.recordPublishClick(publishId, Date.now()), true);
+      const error = Object.assign(new AdapterError(code), { requestSent: !recorded });
+      assert.equal(applyPublishError(publishId, error).code, "result_unconfirmed");
+      const publish = db().prepare("SELECT state, error_code FROM publish WHERE id=?").get(publishId);
+      assert.deepEqual({ ...publish }, { state: "notify_pending", error_code: "result_unconfirmed" });
+      assert.equal(ledger.hasPublishClick(publishId), recorded);
+      assert.equal(accountState(accountId), "ok");
+      assert.equal(db().prepare("SELECT count(*) n FROM event WHERE type='publish.failed' AND publish_id=?").get(publishId).n, 0);
+      assert.equal((await handlers["publish.retry"]({ publishId })).requiresConfirmation, true);
+      assert.equal(await runner.tick(), 0);
+      assert.equal(ledger.hasPublishClick(publishId), recorded);
+    }
+  }
+  assert.deepEqual(calls(), []);
+});
+
+test("普通重试也保护已有提交记录但状态被标成失败的稿件", async () => {
+  const { publishId } = seed({ state: "failed" });
+  const ledger = publishSubmissionLedger("bilibili");
+  assert.equal(ledger.recordPublishClick(publishId, Date.now()), true);
+  const handlers = { ...buildHandlers([validated]), ...createCoreHandlers({ adapters: [validated] }) };
+  assert.throws(() => handlers["publish.retry"]({ publishId }), { code: "result_unconfirmed" });
+  assert.equal(ledger.hasPublishClick(publishId), true);
+  assert.equal(await createRunner({ handlers }).tick(), 0);
+  assert.deepEqual(calls(), []);
+});
+
+test("迟到的线路错误保留原稿状态和错误信息，旧错误码仍按原规则处理", () => {
+  for (const code of ["route_unknown", "route_conflict"]) {
+    for (const state of ["draft_pending", "published", "published_limited", "notify_pending"]) {
+      const { publishId } = seed({ state });
+      const previous = state === "notify_pending" ? "result_unconfirmed" : "unknown";
+      db().prepare("UPDATE publish SET error_code=?, error_message=? WHERE id=?").run(previous, "原有提示", publishId);
+      applyPublishError(publishId, new AdapterError(code));
+      const publish = db().prepare("SELECT state, error_code, error_message FROM publish WHERE id=?").get(publishId);
+      assert.deepEqual({ ...publish }, { state, error_code: previous, error_message: "原有提示" });
+      assert.equal(db().prepare("SELECT count(*) n FROM event WHERE publish_id=?").get(publishId).n, 0);
+    }
+  }
+  for (const [code, state, retryable] of [["flaky_ui", "auto_running", true], ["platform_reject", "notify_pending", false], ["timeout", "failed", false]]) {
+    const { publishId } = seed({ state: "auto_running" });
+    assert.equal(applyPublishError(publishId, new AdapterError(code)).retryable, retryable);
+    const publish = db().prepare("SELECT state, error_code FROM publish WHERE id=?").get(publishId);
+    assert.deepEqual({ ...publish }, { state, error_code: code });
+  }
+});
+
+test("ACC-net-route-02 登录换令牌、采集、列表和粉丝数直达本机假目标", async (t) => {
+  const { accountId, publishId, credPath } = seed();
+  const bvid = "BV1yy411c7mF";
+  db().prepare("UPDATE publish SET state='published', external_id=? WHERE id=?").run(bvid, publishId);
+  const credentials = JSON.parse(readFileSync(credPath, "utf8"));
+  credentials.cookie_info.cookies.push({ name: "DedeUserID", value: "42" });
+  writeFileSync(credPath, JSON.stringify(credentials));
+  const requests = [];
+  const target = createServer(fakeTargetTls, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const url = new URL(req.url, `https://${req.headers.host}`);
+    requests.push({ url, method: req.method, cookie: req.headers.cookie, body });
+    const data = {
+      auth_code: { auth_code: "fake-tv-code" },
+      confirm: {},
+      poll: credentials,
+      archives: { arc_audits: [{ Archive: { bvid }, stat: { view: 21 } }] },
+      stat: { mid: 42, follower: 7 },
+    }[url.pathname.split("/").at(-1)];
+    res.end(JSON.stringify({ code: data === undefined ? -1 : 0, data }));
+  });
+  let proxyConnections = 0;
+  const proxy = net.createServer((socket) => {
+    proxyConnections++;
+    socket.destroy();
+  });
+  for (const server of [target, proxy]) {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+  }
+  const proxyPort = proxy.address().port;
+  changeEnv(t, { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`, NO_PROXY: "", no_proxy: "" });
+  const system = await readSystemProxy({
+    platform: "darwin", env: {},
+    run: async () => `<dictionary> {
+      HTTPSEnable : 1
+      HTTPSProxy : 127.0.0.1
+      HTTPSPort : ${proxyPort}
+    }`,
+  });
+  assert.equal(system.status, "configured");
+  const route = domesticRoute({ env: process.env, system });
+
+  // Retain the original HTTPS host and certificate checks, mapping only the test dial to loopback.
+  const connect = net.connect;
+  const hosts = ["passport.bilibili.com", "member.bilibili.com", "api.bilibili.com"];
+  t.mock.method(net, "connect", (options) => {
+    if (hosts.includes(options.host)) return connect({ host: "127.0.0.1", port: target.address().port });
+    assert.deepEqual([options.host, options.port], ["127.0.0.1", proxyPort]);
+    return connect(options);
+  });
+  const tlsConnect = tls.connect;
+  let ca = fakeTargetTls.cert;
+  t.mock.method(tls, "connect", (options) => tlsConnect({ ...options, ca }));
+  const noFetch = t.mock.method(globalThis, "fetch", () => assert.fail("显式线路不能走全局 fetch"));
+  const tab = {
+    url: async () => "https://passport.bilibili.com/login",
+    waitFor: async () => {},
+    cookies: async () => credentials.cookie_info.cookies.map(({ name, value }) => ({ name, value, expires: -1 })),
+  };
+  await adapter.login({ accountId, route, openTab: async () => tab });
+  assert.equal((await adapter.loginStatus({ accountId, credentialRef: credPath })).state, "ok");
+  assert.equal((await adapter.collect({ publishId, route })).metrics.play, 21);
+  const listed = await adapter.list({ accountId, route, beforeFollowers: async () => true });
+  assert.equal(listed.posts[0].externalId, bvid);
+  assert.equal(listed.followersTotal, 7);
+  assert.deepEqual(requests.map(({ url, method }) => [url.host, url.pathname.split("/").at(-1), method]), [
+    ["passport.bilibili.com", "auth_code", "POST"],
+    ["passport.bilibili.com", "confirm", "POST"],
+    ["passport.bilibili.com", "poll", "POST"],
+    ["member.bilibili.com", "archives", "GET"],
+    ["member.bilibili.com", "archives", "GET"],
+    ["api.bilibili.com", "stat", "GET"],
+  ]);
+  assert.match(requests[1].body, /auth_code=fake-tv-code&csrf=y&scanning_type=3/);
+  assert.equal(requests[1].cookie, "SESSDATA=PRIVATE_COOKIE; bili_jct=y");
+  assert.equal(requests[3].url.searchParams.get("status"), "is_pubing,pubed,not_pubed");
+  assert.equal(requests[4].url.searchParams.get("status"), "pubed");
+  ca = [];
+  await assert.rejects(adapter.collect({ publishId, route }), (err) => {
+    assert.equal(err.code, "network_unreachable");
+    assert.equal(err.cause, undefined);
+    return true;
+  });
+  assert.equal(requests.length, 6);
+  assert.equal(proxyConnections, 0);
+  assert.equal(noFetch.mock.callCount(), 0);
 });
 
 test("publish 返回 BV 号与 published，但自己不落库", { skip: posixOnly }, async () => {

@@ -28,6 +28,7 @@ import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copy
 import * as planModel from "./plan.mjs";
 import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, DAILY_MS, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
 import { AdapterError } from "./errors.mjs";
+import { publishSubmissionLedger } from "./publish-flow.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
@@ -416,6 +417,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
     if (!RETRYABLE_STATES.has(row.state)) fail(`${store.publishStateMessage(row)}，不能重试`);
     const unconfirmed = store.resultUnconfirmed(row);
+    if (!unconfirmed && row.platform === "bilibili" && publishSubmissionLedger(row.platform).hasPublishClick(publishId)) {
+      throw new AdapterError("result_unconfirmed", "B 站有提交记录，请到创作中心核对稿件");
+    }
     if (unconfirmed && (!again || retryReady.get(publishId) !== row.updated_at)) {
       if (!checking.has(publishId)) {
         retryReady.delete(publishId);

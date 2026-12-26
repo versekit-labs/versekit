@@ -11,7 +11,8 @@
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
-import { paths } from "../../core/src/index.mjs";
+import { createTransport, isRoute, NetworkTransportError, paths } from "../../core/src/index.mjs";
+import { AdapterError } from "../../core/src/errors.mjs";
 import { chromeUserAgent, closeLoginWindow, hasLiveBrowser, openAccount } from "../../driver-browser/src/index.mjs";
 import { createQrLogin } from "../../driver-browser/src/qr-login.mjs";
 
@@ -127,8 +128,37 @@ function signed(params) {
   return { query, sign };
 }
 
-async function postForm(url, fields, { userAgent, cookie = null }) {
-  const res = await fetch(url, {
+function requestError(err) {
+  if (err instanceof NetworkTransportError) {
+    return Object.assign(new AdapterError(err.code, err.message), { requestSent: err.requestSent });
+  }
+  if (["AbortError", "TimeoutError"].includes(err?.name)) return new AdapterError("network_unreachable", "B 站请求已中止或超时");
+  return err;
+}
+
+export function bilibiliTransport(route) {
+  if (route === undefined) return null;
+  if (!isRoute(route)) throw new AdapterError("route_unknown");
+  if (route.kind === "proxy") throw new AdapterError("route_conflict", "B 站请求需要固定直连线路");
+  let transport;
+  try {
+    transport = createTransport({ route });
+  } catch (err) {
+    throw requestError(err);
+  }
+  return {
+    async fetch(url, options) {
+      try {
+        return await transport.fetch(url, options);
+      } catch (err) {
+        throw requestError(err);
+      }
+    },
+  };
+}
+
+async function postForm(url, fields, { request, userAgent, cookie = null }) {
+  const res = await request(url, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
@@ -148,7 +178,8 @@ async function postForm(url, fields, { userAgent, cookie = null }) {
  * 用网页登录拿到的 SESSDATA / bili_jct 确认一次 TV 二维码，换回 biliup 需要的
  * access_token / refresh_token。biliup-rs 的 login_by_web_cookies 也是这两步。
  */
-async function exchangeForBiliup(cookies) {
+async function exchangeForBiliup(cookies, route) {
+  const request = bilibiliTransport(route)?.fetch ?? ((url, options) => fetch(url, options));
   const userAgent = chromeUserAgent();
   const byName = new Map(cookies.map((c) => [c.name, c.value]));
   const sessdata = byName.get("SESSDATA");
@@ -156,14 +187,14 @@ async function exchangeForBiliup(cookies) {
 
   const ts = String(Math.floor(Date.now() / 1000));
   const authForm = signed({ appkey: APP_KEY, local_id: "0", ts });
-  const auth = await postForm(AUTH_CODE_URL, `${authForm.query}&sign=${authForm.sign}`, { userAgent });
+  const auth = await postForm(AUTH_CODE_URL, `${authForm.query}&sign=${authForm.sign}`, { request, userAgent });
   const authCode = auth?.auth_code;
   if (!authCode) throw new Error("B站没有返回 TV 登录 auth_code");
 
   await postForm(
     CONFIRM_URL,
     new URLSearchParams({ auth_code: authCode, csrf, scanning_type: "3" }).toString(),
-    { userAgent, cookie: `SESSDATA=${sessdata}; bili_jct=${csrf}` },
+    { request, userAgent, cookie: `SESSDATA=${sessdata}; bili_jct=${csrf}` },
   );
 
   // confirm 之后通常 1–2 秒就能拿到 token；最多等 10 秒，超时给出可读原因。
@@ -171,7 +202,7 @@ async function exchangeForBiliup(cookies) {
     if (i) await new Promise((r) => setTimeout(r, 1000));
     const pollTs = String(Math.floor(Date.now() / 1000));
     const pollForm = signed({ appkey: APP_KEY, local_id: "0", auth_code: authCode, ts: pollTs });
-    const res = await fetch(POLL_URL, {
+    const res = await request(POLL_URL, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", "User-Agent": userAgent, Referer: "https://www.bilibili.com/" },
       body: `${pollForm.query}&sign=${pollForm.sign}`,
@@ -223,13 +254,16 @@ async function inspectQr(tab) {
 export function createBilibiliQrLogin({ exchange = exchangeForBiliup, write = writeCookieFile } = {}) {
   return createQrLogin({
     label: "B 站", ...QR_LOGIN, url: LOGIN_URL, site: "bilibili.com", inspect: inspectQr,
-    async save(tab, { accountId, credentialRef, active }) {
+    async save(tab, { accountId, credentialRef, active, route }) {
       const cookies = cookiesFrom(await tab.cookies("https://www.bilibili.com"));
       let payload;
       try {
         if (!cookies) throw new Error("B 站的登录状态已丢失");
-        payload = await exchange(cookies);
+        payload = route === undefined ? await exchange(cookies) : await exchange(cookies, route);
       } catch (err) {
+        if (route !== undefined && err instanceof AdapterError) {
+          return { state: "failed", reason: err.code, note: err.message, details: { error_code: err.code } };
+        }
         return {
           state: "failed", reason: "bilibili_token_exchange_failed",
           note: err?.code === "chrome_version_unavailable" ? err.message : "B 站没给续期凭据，请重新扫码",
@@ -269,11 +303,11 @@ async function liveLoginTab(accountId, session) {
  * 打开登录窗口。返回后页面每 2 秒问一次 loginStatus；二维码由 B站自己的页面渲染，
  * 不依赖终端，也不依赖我们把二维码画出来。
  */
-export async function login({ accountId, headless = false, openTab = openAccount, verificationUrl } = {}) {
+export async function login({ accountId, headless = false, openTab = openAccount, verificationUrl, route } = {}) {
   if (!accountId) throw new Error("login 需要 accountId");
   const previous = sessions.get(accountId);
   if (previous?.opening) return previous.opening;
-  const session = {};
+  const session = { route };
   sessions.set(accountId, session);
   session.opening = openLoginTab({ accountId, headless, openTab, session, previous, verificationUrl });
   try {
@@ -309,7 +343,7 @@ async function openLoginTab({ accountId, headless, openTab, session, previous, v
  * LoginInfo（含 token_info）写进本机凭证文件。
  * 真正的「能不能用」仍由 check()（`biliup renew`）确认——这里不冒充登录成功。
  */
-export async function loginStatus({ accountId, credentialRef = null, onFailure } = {}) {
+export async function loginStatus({ accountId, credentialRef = null, onFailure, route } = {}) {
   if (!accountId) throw new Error("loginStatus 需要 accountId");
   let session = sessions.get(accountId);
   if (!session) {
@@ -319,7 +353,9 @@ export async function loginStatus({ accountId, credentialRef = null, onFailure }
   if (session.opening) return pendingScan();
   if (session.completed) return session.completed;
   // 页面每 2 秒轮询一次，交换 token 要几秒；并发的第二次请求直接等第一次的结果。
-  session.inflight ??= readAndExchange({ accountId, credentialRef, session, onFailure }).finally(() => delete session.inflight);
+  session.inflight ??= readAndExchange({
+    accountId, credentialRef, session, onFailure, route: session.route === undefined ? route : session.route,
+  }).finally(() => delete session.inflight);
   return session.inflight;
 }
 
@@ -331,7 +367,7 @@ function pendingScan() {
   return { state: "pending", mode: "browser-qrcode", note: "等待扫码：在登录窗口里用 B站 App 扫码并确认" };
 }
 
-async function readAndExchange({ accountId, credentialRef, session, onFailure }) {
+async function readAndExchange({ accountId, credentialRef, session, onFailure, route }) {
   const tab = await liveLoginTab(accountId, session);
   if (sessions.get(accountId) !== session) return pendingScan();
   if (!tab) return idleLogin();
@@ -344,14 +380,16 @@ async function readAndExchange({ accountId, credentialRef, session, onFailure })
   const file = credentialPathFor(accountId, credentialRef);
   let payload;
   try {
-    payload = await exchangeForBiliup(cookies);
+    payload = await exchangeForBiliup(cookies, route);
   } catch (err) {
     if (sessions.get(accountId) !== session) return pendingScan();
     const failure = {
       state: "failed",
       mode: "browser-qrcode",
-      error_code: "bilibili_token_exchange_failed",
-      note: err?.code === "chrome_version_unavailable" ? err.message : "B 站没给续期凭据，请在登录窗口里重新扫码",
+      error_code: err instanceof AdapterError ? err.code : "bilibili_token_exchange_failed",
+      note: err instanceof AdapterError || err?.code === "chrome_version_unavailable"
+        ? err.message
+        : "B 站没给续期凭据，请在登录窗口里重新扫码",
     };
     onFailure?.(failure);
     session.completed = failure;
