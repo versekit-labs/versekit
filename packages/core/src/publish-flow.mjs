@@ -14,7 +14,7 @@ import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields } from "./store.mjs";
+import { inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
@@ -67,15 +67,53 @@ export function publishClickLedger(platform, label) {
   return { hasPublishClick, recordPublishClick, clearPublishClick };
 }
 
+export const INTERNATIONAL_SUBMISSION_PLATFORMS = ["youtube", "tiktok", "tiktok-api"];
+
+export const submissionTransaction = (fn) => inTransaction(fn, { immediate: true });
+
 /** Local submission reservations with an atomic claim across workers sharing this database. */
 export function publishSubmissionLedger(platform) {
   const key = (id) => `publish.submission.${platform}.${id}`;
+  const legacy = platform === "tiktok-api";
+  const raw = (id) => open().prepare("SELECT value FROM meta WHERE key=?").get(key(id))?.value
+    ?? (legacy && hasTikTokSubmission(id) ? "true" : null);
+  const insert = (id, value) => Boolean(open()
+    .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
+    .run(key(id), value).changes);
+  const remove = (id) => {
+    open().prepare("DELETE FROM meta WHERE key=?").run(key(id));
+    if (legacy) recordTikTokSubmission(id, false);
+  };
+  const read = (id) => {
+    const value = raw(id);
+    if (value == null) return null;
+    const data = value.startsWith("{") ? JSON.parse(value) : { at: Number(value) || null };
+    return { ...data, revision: value };
+  };
   return {
-    hasPublishClick: (id) => Boolean(open().prepare("SELECT 1 FROM meta WHERE key=?").get(key(id))),
-    recordPublishClick: (id, at) => Boolean(open()
-      .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
-      .run(key(id), String(at)).changes),
-    clearPublishClick: (id) => { open().prepare("DELETE FROM meta WHERE key=?").run(key(id)); },
+    read,
+    hasPublishClick: (id) => raw(id) !== null,
+    recordPublishClick: (id, at) => insert(id, String(at)),
+    reserve(id, beforeSubmit) {
+      return submissionTransaction(() => {
+        beforeSubmit?.();
+        if (raw(id) !== null) return null;
+        const reservation = { at: Date.now(), token: newId("submission") };
+        if (!insert(id, JSON.stringify(reservation))) return null;
+        if (legacy) recordTikTokSubmission(id, true);
+        return reservation;
+      });
+    },
+    setPlatformId(id, reservation, platformId) {
+      return Boolean(open().prepare("UPDATE meta SET value=? WHERE key=? AND value=?")
+        .run(JSON.stringify({ ...reservation, platformId: String(platformId) }), key(id), JSON.stringify(reservation)).changes);
+    },
+    clearPublishClick: remove,
+    reject(id, reservation) {
+      submissionTransaction(() => {
+        if (read(id)?.token === reservation.token) remove(id);
+      });
+    },
   };
 }
 
@@ -447,14 +485,27 @@ export function sweepStuckPublishes({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, no
 }
 
 /** 守护进程判超时前先查一次每个账号已打开的 Chrome。 */
-export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now(), recordedPublishError } = {}) {
+export async function sweepStuckPublishesWithBrowser({ timeoutMs = DEFAULT_PUBLISH_TIMEOUT_MS, now = Date.now(), recordedPublishError, recoverRecordedPublish } = {}) {
   const ms = Number(timeoutMs);
-  const rows = stuckPublishRows(ms, now);
+  const queueOwns = (id) => Boolean(open().prepare(
+    "SELECT 1 FROM run WHERE kind='publish' AND target_type='publish' AND target_id=? AND state IN ('queued','running')",
+  ).get(id));
+  const eligible = (row) => !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) || !queueOwns(row.id);
+  const rows = stuckPublishRows(ms, now).filter(eligible);
   if (!rows.length) return { failed: [] };
   const accounts = [...new Set(rows.map((r) => r.account_id))];
   const errors = new Map(await Promise.all(accounts.map(async (id) => [id, await currentPageNetworkError(id)])));
   // 等 CDP 的时候 run 可能恢复或发布已推进，只处理读到的同一批残留稿。
   const initial = new Map(rows.map((r) => [r.id, r]));
   const unchanged = stuckPublishRows(ms, now).filter((r) => initial.get(r.id)?.state === r.state && initial.get(r.id)?.updated_at === r.updated_at);
-  return failStuckPublishes(unchanged, ms, errors, recordedPublishError);
+  const pending = [];
+  for (const row of unchanged.filter(eligible)) {
+    const recovered = await recoverRecordedPublish?.(row, () => eligible(row));
+    if (!recovered) pending.push(row);
+  }
+  const current = new Map(stuckPublishRows(ms, now).filter(eligible).map((row) => [row.id, row]));
+  return failStuckPublishes(pending.filter((row) => {
+    const latest = current.get(row.id);
+    return latest?.state === row.state && latest.updated_at === row.updated_at;
+  }), ms, errors, recordedPublishError);
 }

@@ -26,7 +26,7 @@ import { open } from "../../core/src/index.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
-import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
+import { publishSubmissionLedger, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { youtubeVisibilityOf } from "../../core/src/store.mjs";
 import { callApi, classifyError, QuotaExceededError, readJson, requestJson, backoffBaseMs } from "./api.mjs";
 import { connect, ensureAccessToken, hasReadScope, hasScope, MISSING_READ_SCOPE_HINT } from "./auth.mjs";
@@ -198,6 +198,11 @@ const credentialRefOf = (accountId) => {
   return row.credential_ref ?? null;
 };
 
+const submissions = publishSubmissionLedger(PLATFORM);
+const unconfirmed = (cause) => new AdapterError("result_unconfirmed",
+  "YouTube 可能已收到这条视频，请到 YouTube Studio 核对发布结果。", { cause });
+const publishClickError = (id) => submissions.hasPublishClick(id) ? unconfirmed() : null;
+
 // ------------------------------------------------------------------ 上传
 
 const sleepMs = (ms, signal) =>
@@ -258,13 +263,16 @@ async function queryOffset({ session, token, size, signal }) {
  * 分块上传：每块 PUT 一次，308 说明收到了、继续下一块；200/201 是最后一块、带视频资源。
  * 连接断了、5xx、429：先问服务端偏移再续传（不从头来），退避重试 MAX_RESUMES 次。
  */
-async function uploadChunks({ file, session, token, size, type, plan, signal, onStep }) {
+async function uploadChunks({ file, session, token, size, type, plan, signal, onStep, beforeLastChunk }) {
   let offset = 0;
   let fails = 0;
   while (true) {
     const end = Math.min(offset + plan.chunkSize, size) - 1;
     onStep?.(`上传视频 ${Math.min(plan.total, Math.floor(offset / plan.chunkSize) + 1)}/${plan.total}`);
     const body = readChunk(file, offset, end - offset + 1);
+    if (body.length !== end - offset + 1) throw new AdapterError("asset_invalid", "上传时视频文件不完整");
+    signal?.throwIfAborted();
+    if (end === size - 1) beforeLastChunk();
     let failure = null;
     try {
       const res = await proxiedFetch(session, {
@@ -282,7 +290,13 @@ async function uploadChunks({ file, session, token, size, type, plan, signal, on
       if (res.status === 200 || res.status === 201) return json;
       if (res.status >= 500 || res.status === 429) failure = new AdapterError("unknown", `上传时 HTTP ${res.status}`);
       else if (res.status === 404) throw new AdapterError("unknown", "YouTube 上传会话已过期：重试会重新开始上传");
-      else throw classifyError(res.status, json);
+      else {
+        const error = classifyError(res.status, json);
+        if ([400, 401, 403, 413, 415].includes(res.status) && json?.error?.code) {
+          error.uploadRejected = true;
+        }
+        throw error;
+      }
     } catch (err) {
       if (signal?.aborted) throw new AdapterError("timeout", "发布已被中止");
       if (!(err instanceof AdapterError) || !["unknown", "network_unreachable"].includes(err.code) || /会话已过期/.test(err.message)) throw err;
@@ -328,7 +342,7 @@ function withPause(err, { clientId, accountId, builtin }, { canDeferUpload = fal
   return e;
 }
 
-async function publish({ publishId, asset, copy: givenCopy = null, covers: selectedCovers, dryRun = false, preview = null, signal, onStep } = {}) {
+async function publish({ publishId, asset, copy: givenCopy = null, covers: selectedCovers, dryRun = false, preview = null, signal, onStep, beforeSubmit } = {}) {
   // CLI 的 `hifabu publish --dry-run` 还没有平台稿（不写任何行）：core 传 preview 和文案，只走到彩排为止。
   if (!publishId && !(dryRun && preview && givenCopy)) throw new AdapterError("unknown", "缺少发布 id");
   const row = publishId
@@ -362,6 +376,8 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
       },
     };
   }
+  const recorded = publishClickError(publishId);
+  if (recorded) throw recorded;
   if (!type) throw new AdapterError("asset_invalid", `YouTube 不收这种文件（${extname(asset) || "没有扩展名"}）：换成 mp4 / mov / webm 再发`);
 
   const { clientKey: clientId, source } = credentialStatus();
@@ -396,25 +412,58 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   }
   quota.spend(clientId, "insert");
   let video;
+  let reservation;
+  const check = () => {
+    signal?.throwIfAborted();
+    beforeSubmit?.();
+  };
   try {
-    video = await uploadChunks({ file: asset, session, token, size, type, plan, signal, onStep });
+    video = await uploadChunks({ file: asset, session, token, size, type, plan, signal, onStep,
+      beforeLastChunk() {
+        check();
+        if (!reservation) reservation = submissions.reserve(publishId, check);
+        if (!reservation || submissions.read(publishId)?.token !== reservation.token) throw unconfirmed();
+        check();
+      },
+    });
   } catch (err) {
-    if (builtin && err instanceof QuotaExceededError) {
-      const error = guard(err);
-      const out = new AdapterError("result_unconfirmed", `上传途中收到额度限制（${error.message}）：到 YouTube Studio 核对有没有这条视频；没有重传`);
-      out.platformCode = error.platformCode;
-      throw out;
+    const error = guard(err);
+    if (!reservation) throw error;
+    if (err.uploadRejected) {
+      submissions.reject(publishId, reservation);
+      throw error;
     }
-    throw guard(err);
+    // 请求途中没有可核实的结果。会话 URL 只在当前执行的内存中使用。
+    const uncertain = unconfirmed(error);
+    uncertain.pause = error.pause;
+    uncertain.platformCode = error.platformCode;
+    throw uncertain;
   }
   const id = video?.id;
-  if (!id) throw new AdapterError("result_unconfirmed", "上传结束了，但 YouTube 没有返回视频 id：到 YouTube Studio 核对有没有这条视频，没有重传");
+  if (!id || !submissions.setPlatformId(publishId, reservation, id)) throw unconfirmed();
 
-  // 视频已经在 YouTube 上：从这里起，任何失败都不能让队列重试（重试 = 再传一遍）。
-  // 回读：用 videos.list 核实 id、状态和可见性，不信任上传返回；其余步骤尽力而为，失败只记 notes。
   onStep?.("回读核实");
-  const item = await readBack({ token, id, signal, clientId, guard });
-  const verdictReadback = judgeReadback(item, { id, wantedPrivacy: request.wantedPrivacy, scheduled: request.scheduled, publishAt: request.publishAt });
+  let item;
+  try {
+    item = await readBack({ token, id, signal, clientId, guard });
+  } catch (error) {
+    throw error.code === "result_unconfirmed" ? error : unconfirmed(error);
+  }
+  let verdictReadback;
+  try {
+    verdictReadback = judgeReadback(item, { id, wantedPrivacy: request.wantedPrivacy, scheduled: request.scheduled, publishAt: request.publishAt });
+  } catch (error) {
+    // 已返回明确的处理终态。把可重试的未知码收敛为平台拒绝。
+    if (["failed", "rejected"].includes(item.status?.uploadStatus)) submissions.reject(publishId, reservation);
+    if (item.status?.uploadStatus === "failed") {
+      if (error.code === "unknown") {
+        const rejected = new AdapterError("platform_reject", `YouTube 处理视频 ${id} 失败（${item.status.failureReason ?? "未知原因"}）`);
+        rejected.platformCode = error.platformCode;
+        throw rejected;
+      }
+    }
+    throw error;
+  }
 
   const notes = [];
   const tryStep = async (name, fn, prefix = "") => {
@@ -441,6 +490,39 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
       : {}),
     ...(notes.length ? { notes } : {}),
   };
+}
+
+async function recoverSubmission({ publishId, accountId, signal }) {
+  const submission = submissions.read(publishId);
+  const id = submission?.platformId;
+  if (!id) return { status: "unknown" };
+  const { token } = await ensureAccessToken(credentialRefOf(accountId), { signal });
+  const data = await callApi("/videos", { token, query: { part: "snippet,status", id }, signal,
+    sleep: () => { throw unconfirmed(); },
+  });
+  quota.spend(credentialStatus().clientKey, "list");
+  const item = data.items?.find((video) => video.id === id);
+  if (!item?.status) return { status: "unknown" };
+  const { uploadStatus } = item.status;
+  if (["failed", "rejected"].includes(uploadStatus)) {
+    return { status: "failed", error: new AdapterError("platform_reject",
+      `YouTube 处理视频 ${id} 失败（${item.status.failureReason ?? item.status.rejectionReason ?? uploadStatus}）`) };
+  }
+  if (!["uploaded", "processed"].includes(uploadStatus)) return { status: "unknown" };
+  const row = loadRow(publishId);
+  const copy = resolvePublishCopy(publishId);
+  const wanted = youtubeVisibilityOf({ ...row, work_meta_json: copy.metaJson });
+  const scheduled = wanted === "public" && row.scheduled_at > submission.at + MIN_SCHEDULE_LEAD_MS;
+  const wantedPrivacy = scheduled ? "private" : wanted === "friends" ? "unlisted" : wanted;
+  const publishAt = scheduled ? new Date(row.scheduled_at).toISOString() : null;
+  const { actual, notice } = judgeReadback(item, {
+    id, wantedPrivacy, scheduled: scheduled && item.status.privacyStatus !== "public", publishAt,
+  });
+  return { status: "success", result: {
+    id, url: `https://youtu.be/${id}`, visibility: VISIBILITY_OF[actual] ?? "private",
+    state: notice ? "published_limited" : "published",
+    ...(notice ? { notice, followups: [{ kind: "set_visibility_public", hint: notice.message }] } : {}),
+  } };
 }
 
 async function readBack({ token, id, signal, clientId, guard }) {
@@ -741,6 +823,9 @@ async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, 
 
 export default {
   platform: PLATFORM,
+  publishClickError,
+  clearPublishClick: submissions.clearPublishClick,
+  recoverSubmission,
   capabilities: {
     cover: { slots: BUILTIN_COVER_SLOTS.youtube },
     publish: "api",

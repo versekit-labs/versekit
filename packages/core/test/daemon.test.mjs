@@ -2,7 +2,7 @@
 // bad args are 400 not 500, and the unix socket behaves exactly like the loopback port.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { request } from "node:http";
@@ -12,7 +12,7 @@ const HOME = mkdtempSync(join(tmpdir(), "vk-daemon-"));
 process.env.HIFABU_HOME = HOME;
 
 const core = await import("../src/index.mjs");
-const { startDaemon, coerceArgs, createDispatcher } = await import("../src/daemon.mjs");
+const { startDaemon, coerceArgs, createDispatcher, canClaimInternationalPublish } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 
 let daemon;
@@ -541,4 +541,42 @@ test("#245：HTTP 错误体有结构化细节才带（suggestedAt / publishId / 
   } finally {
     await d.close();
   }
+});
+
+test("ACC-intl-submit-09 回滚窗口覆盖 shell 与 Windows 暂存顺序、成功和中断", () => {
+  const prefix = mkdtempSync(join(tmpdir(), "vk-rollback-"));
+  const state = join(prefix, "state");
+  mkdirSync(state);
+  const install = join(state, "install.in-progress");
+  const lock = join(state, "update.lock");
+  const previous = join(prefix, "app.prev");
+  const live = new Set([42, 43]);
+  let now = 1000;
+  const canClaim = () => canClaimInternationalPublish({
+    prefix, state, startedAt: 1000, now, processAlive: (pid) => live.has(pid),
+  });
+
+  assert.equal(canClaim(), true);
+  // Windows: service startup precedes app.prev. Installer PID alone holds the queue.
+  writeFileSync(install, "42");
+  assert.equal(canClaim(), false);
+  writeFileSync(lock, "43");
+  mkdirSync(previous);
+  rmSync(install);
+  // Shell: app.prev is already present when the service starts.
+  assert.equal(canClaim(), false);
+  rmSync(previous, { recursive: true });
+  assert.equal(canClaim(), false, "自检回滚时移动 app.prev 也继续暂停");
+  rmSync(lock);
+  assert.equal(canClaim(), true, "成功后自动恢复");
+
+  writeFileSync(install, "42");
+  mkdirSync(previous);
+  live.clear();
+  now += 10 * 60_000 - 1;
+  assert.equal(canClaim(), false);
+  now++;
+  assert.equal(canClaim(), true);
+  live.add(42);
+  assert.equal(canClaim(), false, "安装器活着时持续暂停");
 });

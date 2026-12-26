@@ -13,6 +13,7 @@
     $oldBuild = $null
     $oldStopped = $false
     $serviceTouched = $false
+    $installMarker = $null
     $prefixCreated = $false
     $binCreated = $false
     $swaps = New-Object 'System.Collections.Generic.List[object]'
@@ -357,6 +358,9 @@ exit /b %ERRORLEVEL%
         $label = if ($env:HIFABU_SERVICE_LABEL) { $env:HIFABU_SERVICE_LABEL } else { 'com.hifabu.daemon' }
         Say "正在注册并启动后台服务 $label（端口 $port），用于运行控制台、处理排期和采集发布数据"
         Say "服务日志 $state\vk.log"
+        $null = [IO.Directory]::CreateDirectory($state)
+        $installMarker = Join-Path $state 'install.in-progress'
+        [IO.File]::WriteAllText($installMarker, [string]$PID, $utf8)
         $serviceTouched = $true
         $installArgs = @('service', 'install', '--port', "$port", '--human')
         if ($env:HIFABU_OFFLINE -eq '1') { $installArgs += '--offline' }
@@ -436,6 +440,10 @@ import(pathToFileURL(process.argv[2])).then(({emit}) => {
         if ($stage -and !$keepBackup) {
             try { Remove-Item -LiteralPath $stage -Recurse -Force }
             catch { Write-Warning "请手动清理安装暂存目录 $stage：$($_.Exception.Message)" }
+        }
+        if ($installMarker) {
+            try { [IO.File]::Delete($installMarker) }
+            catch { Write-Warning "请手动清理安装标记：$($_.Exception.Message)" }
         }
         if ($lockAcquired) { $lock.ReleaseMutex() }
         if ($lock) { $lock.Dispose() }

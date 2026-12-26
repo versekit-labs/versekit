@@ -40,6 +40,7 @@ main() {
   HAD_APP=0 SERVICE_STOPPED=0 SERVICE_TOUCHED=0 SERVICE_INSTALLED=0 DONE=0
   OLD_PORT="" OLD_SERVICE_LABEL="" OLD_MANAGER="" OLD_OFFLINE="" FAIL_REASON=""
   META="${HIFABU_HOME:-$HOME}/.local/state/versekit/service.json"
+  INSTALL_MARKER=""
 
   # ------------------------------------------------------------ 输出与失败处理
   say() { printf '▸ %s\n' "$*"; }
@@ -76,6 +77,7 @@ main() {
       rm -rf "$TMP"
       [ -z "$STAGE" ] || rm -rf "$STAGE"
     fi
+    [ -z "$INSTALL_MARKER" ] || rm -f "$INSTALL_MARKER" || true
     [ -z "$LOCK" ] || rmdir "$LOCK" || true
     exit "$code"
   }
@@ -441,6 +443,9 @@ EOF
     die "无法预告服务注册信息" "请联系发布方"
   say "注册后台服务并启动（端口 ${PORT}）"
   local extra=(); [ "${HIFABU_OFFLINE-$OLD_OFFLINE}" = 1 ] && extra=(--offline)
+  mkdir -p "$(dirname "$META")"
+  INSTALL_MARKER="$(dirname "$META")/install.in-progress"
+  (umask 077; printf '%s\n' "$$" > "$INSTALL_MARKER")
   SERVICE_TOUCHED=1
   local SVC_OUT
   if ! SVC_OUT="$("$HIFABU" service install --port "$PORT" ${extra[@]+"${extra[@]}"} --human 2>&1)"; then

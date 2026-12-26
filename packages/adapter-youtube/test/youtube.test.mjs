@@ -24,7 +24,7 @@ const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
 const { buildEventCard } = await import("../../core/src/cards.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
-const { publishInputFor } = await import("../../core/src/publish-flow.mjs");
+const { publishInputFor, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
 const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.mjs");
 const { startMock, ALL_SCOPES } = await import("./mock-youtube.mjs");
 const adapterModule = await import("../src/index.mjs");
@@ -58,7 +58,7 @@ before(async () => {
 after(() => mock.close());
 
 const DEFAULTS = {
-  insertStatuses: [], listStatuses: [], dropAfterChunk: null, forcePrivate: false, quotaExceeded: false, uploadLimit: false, sessionExpired: false,
+  insertStatuses: [], listStatuses: [], dropAfterChunk: null, forcePrivate: false, quotaExceeded: false, uploadLimit: false, sessionExpired: false, expireAfterDrop: false,
   uploadStatus: "uploaded", rejectionReason: null, failureReason: null, missingAfterUpload: 0, failThumbnail: false, failCaptions: false, failPlaylistItem: false,
   tokenRefreshFails: false, unauthorized: false, analyticsFails: false, scope: ALL_SCOPES.join(" "), noRefreshToken: false,
 };
@@ -510,6 +510,76 @@ test("发布：连接断了从服务端报告的偏移续传，已经收下的�
   assert.equal(mock.state.puts.filter((x) => x.kind === "query").length, 1, "断线后问了一次服务端偏移");
   assert.equal(inserts(), 1, "续传不是重传：只起了一次会话");
   assert.equal(vid(id).sha, sha(file));
+});
+
+test("ACC-intl-submit-02/04 末片回执丢失后会话 404，重领不再上传", async () => {
+  reset({ dropAfterChunk: 1, expireAfterDrop: true });
+  const a = await connectedAccount();
+  const id = plan(a, { video: fakeMp4(5, { size: CHUNK / 2 }) });
+  const before = mock.state.videos.size;
+  await drain();
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(row(id).error_code, "result_unconfirmed");
+  assert.equal(inserts(), 1);
+  assert.equal(mock.state.videos.size, before + 1, "平台已收到并创建视频");
+  assert.equal(mock.state.puts.filter((put) => put.kind === "chunk").length, 1);
+  assert.ok(!JSON.stringify(publishSubmissionLedger("youtube").read(id)).includes("/upload/session"));
+  await coreHandlers["publish.retry"]({ publishId: id });
+  reset();
+  await coreHandlers["publish.retry"]({ publishId: id, again: true });
+  await drain();
+  assert.equal(row(id).state, "published");
+  assert.equal(inserts(), 1);
+});
+
+test("ACC-intl-submit-01/03 账本写入失败不传末片，非末片失败仍能重试", async () => {
+  reset({ sessionExpired: true });
+  const a = await connectedAccount();
+  const id = plan(a, { video: fakeMp4(5) });
+  await drain();
+  const ledger = publishSubmissionLedger("youtube");
+  assert.equal(ledger.read(id), null);
+  assert.equal(row(id).state, "auto_running");
+  const run = db().prepare("SELECT * FROM run WHERE target_id=? AND kind='publish'").get(id);
+  assert.equal(run.state, "queued");
+
+  reset();
+  db().exec(`CREATE TEMP TRIGGER fail_youtube_ledger BEFORE INSERT ON meta
+    WHEN NEW.key='publish.submission.youtube.${id}'
+    BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END`);
+  try {
+    await assert.rejects(adapterModule.default.publish(publishInputFor(id)), /ledger unavailable/);
+    const chunks = mock.state.puts.filter((put) => put.kind === "chunk");
+    assert.equal(chunks.length, 2, "只发送了两块非末片");
+  } finally {
+    db().exec("DROP TRIGGER fail_youtube_ledger");
+  }
+  reset();
+  db().prepare("UPDATE run SET run_after=0 WHERE id=?").run(run.id);
+  await drain();
+  assert.equal(row(id).state, "published");
+  assert.equal(inserts(), 1);
+});
+
+test("ACC-intl-submit-01/02/04 两次执行最多提交一次，写库前中断后仅读编号", async () => {
+  reset();
+  const a = await connectedAccount();
+  const id = plan(a, { video: fakeMp4(5, { size: CHUNK / 2 }) });
+  const input = publishInputFor(id);
+  const results = await Promise.allSettled([adapterModule.default.publish(input), adapterModule.default.publish(input)]);
+  const [completed] = results.filter((result) => result.status === "fulfilled");
+  assert.ok(completed);
+  assert.equal(results.filter((result) => result.status === "rejected" && result.reason.code === "result_unconfirmed").length, 1);
+  assert.equal(mock.state.puts.filter((put) => put.kind === "chunk").length, 1);
+
+  core.transitionPublish(id, "auto_running");
+  db().prepare("UPDATE run SET state='running', lease_until=0, attempts=2 WHERE target_id=?").run(id);
+  reset();
+  await drain();
+  assert.equal(row(id).state, "published");
+  assert.equal(row(id).external_id, completed.value.id);
+  assert.equal(inserts(), 0);
+  assert.equal(calls("/youtube/v3/videos", "GET").filter((call) => call.query.id === completed.value.id).length, 1);
 });
 
 test("发布：标题、描述、标签来自平台稿，语言来自成片版本，AI 声明只读作品", async () => {

@@ -30,6 +30,7 @@ export async function startMock(opts = {}) {
     listStatuses: [], // 前几次 videos.list 回这些状态；403 模拟每日配额用完
     dropAfterChunk: null, // 第 N 块（从 1 数）服务端收下后掐断连接，不回响应
     sessionExpired: false,
+    expireAfterDrop: false,
     uploadStatus: "uploaded", // 回读里的 status.uploadStatus
     rejectionReason: null,
     failureReason: null,
@@ -112,6 +113,10 @@ export async function startMock(opts = {}) {
       s.hash.update(raw);
       if (state.dropAfterChunk != null && --state.dropAfterChunk === 0) {
         state.dropAfterChunk = null;
+        if (state.expireAfterDrop) {
+          if (last) finish(s);
+          state.sessionExpired = true;
+        }
         return req.socket.destroy(); // 收下了，但连接断了：客户端不知道（dropAfterChunk = 从现在起第 N 块）
       }
       if (last) return json(res, 200, finish(s));

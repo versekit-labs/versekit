@@ -18,6 +18,7 @@ const store = await import("../../core/src/store.mjs");
 const { loadAdapters, buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
+const { publishInputFor, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { codeChallenge, newCodeVerifier, newState } = await import("../src/pkce.mjs");
 const { mp4DurationSeconds } = await import("../src/mp4.mjs");
@@ -325,6 +326,79 @@ test("Direct Post：creator_info → init(FILE_UPLOAD 分片) → 上传 → 轮
     assert.equal(mock.state.uploads[0].type, "video/mp4");
   } finally {
     delete process.env.HIFABU_TIKTOK_CHUNK_BYTES;
+  }
+});
+
+test("ACC-intl-submit-07 人确认后清除旧版提交记录，重发只 init 一次", async () => {
+  reset();
+  const account = await connectedAccount();
+  const id = plan(account, { edit: { draft: true } });
+  mock.state.statusSequence = ["SEND_TO_USER_INBOX"];
+  store.recordTikTokSubmission(id, true);
+  await drain();
+  assert.equal(row(id).error_code, "result_unconfirmed");
+  assert.equal((await coreHandlers["publish.retry"]({ publishId: id })).requiresConfirmation, true);
+  await coreHandlers["publish.retry"]({ publishId: id, again: true });
+  await drain();
+  assert.equal(row(id).state, "draft_pending");
+  assert.equal(calls("/v2/post/publish/inbox/video/init/").length, 1);
+});
+
+test("ACC-intl-submit-01/03 init 原子占位，同时调用仅允许一次；缺账本时不 init", async () => {
+  reset({ statusSequence: ["SEND_TO_USER_INBOX"] });
+  const account = await connectedAccount();
+  const id = plan(account, { edit: { draft: true } });
+  const path = "/v2/post/publish/inbox/video/init/";
+  const ledger = publishSubmissionLedger("tiktok-api");
+  db().exec(`CREATE TEMP TRIGGER fail_tiktok_ledger BEFORE INSERT ON meta
+    WHEN NEW.key='publish.submission.tiktok-api.${id}'
+    BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END`);
+  const input = publishInputFor(id);
+  try {
+    await assert.rejects(adapterModule.default.publish(input), /ledger unavailable/);
+    assert.equal(calls(path).length, 0);
+    assert.equal(store.hasTikTokSubmission(id), false);
+  } finally {
+    db().exec("DROP TRIGGER fail_tiktok_ledger");
+  }
+  const hold = holdResponse(path);
+  const submitted = adapterModule.default.publish(input);
+  await hold.entered;
+  try {
+    assert.ok(ledger.read(id));
+    assert.equal(store.hasTikTokSubmission(id), true);
+    await assert.rejects(adapterModule.default.publish(input), { code: "result_unconfirmed" });
+    assert.equal(calls(path).length, 1);
+  } finally {
+    hold.release();
+    await submitted;
+  }
+  await drain();
+});
+
+test("ACC-intl-submit-02/06 租约用完后按 publish_id 只读恢复四种结果", async () => {
+  const ledger = publishSubmissionLedger("tiktok-api");
+  for (const [platformState, expected] of [
+    ["PUBLISH_COMPLETE", "published"], ["SEND_TO_USER_INBOX", "draft_pending"],
+    ["FAILED", "failed"], ["PROCESSING_UPLOAD", "notify_pending"],
+  ]) {
+    const draft = platformState === "SEND_TO_USER_INBOX";
+    reset({ statusSequence: [draft ? "SEND_TO_USER_INBOX" : "PUBLISH_COMPLETE"] });
+    const account = await connectedAccount();
+    const id = plan(account, { edit: draft
+      ? { draft: true } : { privacy: "SELF_ONLY", commercial: false } });
+    await adapterModule.default.publish(publishInputFor(id));
+    assert.ok(ledger.read(id).platformId, "回执的 publish_id 已落账");
+    core.transitionPublish(id, draft ? "draft_running" : "auto_running");
+    db().prepare("UPDATE run SET state='running', lease_until=0, attempts=2 WHERE target_id=?").run(id);
+    reset({ statusSequence: [platformState], failReason: "file_format_check_failed" });
+
+    await drain();
+    assert.equal(row(id).state, expected);
+    assert.equal(calls("/v2/post/publish/status/fetch/").length, 1);
+    assert.equal(mock.state.requests.filter(({ path }) => path.endsWith("/init/")).length, 0);
+    assert.equal(Boolean(ledger.read(id)), platformState !== "FAILED");
+    assert.equal(store.hasTikTokSubmission(id), platformState !== "FAILED");
   }
 });
 

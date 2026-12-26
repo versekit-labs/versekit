@@ -247,3 +247,17 @@ driver 先校验顶层页面的域名，再识别登录路径和风控路径。�
 
 适配器可通过 `onDiagnostic(state)` 登记随取样更新的诊断，或把诊断放在抛出的错误的 `sampleDiagnostic` 字段里。
 阶段只用 `open_browser`、`open_page`、`wait_for_api`、`read_response`。可以附最后页面 URL、固定的原因枚举和按域名、CDP 资源类型、HTTP 状态码统计的响应数。core 只将白名单字段写入 `component.failed`，去掉 URL 的查询参数和片段并遮盖路径里的标识符。页面文字、Cookie、请求头、响应内容和原始报错文字不进事件。系统页通过现有事件接口读取取样诊断。
+
+## 海外发布的提交边界（ADR-0007）
+
+YouTube、TikTok Studio 网页版与 TikTok 官方接口通过 core 的
+`publishSubmissionLedger(platform)` 记录提交。分别在发送 YouTube 末片、实际按下
+TikTok Studio 的发布按钮、发送 TikTok init 请求之前调用 `reserve`。占位失败或记录
+已存在时停止提交。浏览器在 `beforePress` 内检查取消状态，落账后、鼠标按下前再检查一次。
+上传会话 URL 只用于当前执行，账本只保存时间、标识与已返回的平台编号。
+
+- `publishClickError(publishId)` 有记录时返回 `result_unconfirmed`；无记录时返回空值。
+- `clearPublishClick(publishId)` 供 core 在人工核对并确认重发后清理。适配器只有收到平台明确拒绝或失败时才清理本次记录。TikTok 官方接口同时维护旧版布尔键。
+- 可选的 `recoverSubmission({ publishId, accountId, signal })` 按平台编号只读查询一次，返回
+  `{ status: "success" | "draft", result }`、`{ status: "failed", error }` 或 `{ status: "unknown" }`。
+  回读异常视为未知。函数不上传、不点击、不初始化新的发布会话。core 在回读完成后核对稿件、领取和提交记录，才写入结果。

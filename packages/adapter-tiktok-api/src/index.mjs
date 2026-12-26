@@ -18,12 +18,12 @@ import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
 import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
-import { resolvePublishCopy } from "../../core/src/publish-flow.mjs";
-import { hasTikTokSubmission, recordTikTokSubmission, tiktokDisclosureProblem } from "../../core/src/store.mjs";
+import { publishSubmissionLedger, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
+import { tiktokDisclosureProblem } from "../../core/src/store.mjs";
 import { callApi, fetchWithBackoff, classifyError, PauseError, PAUSE_CODES } from "./api.mjs";
 import { connect, ensureAccessToken, fetchProfile, REFRESH_EXPIRING_MS } from "./auth.mjs";
 import { mp4DurationSeconds } from "./mp4.mjs";
-import { clientCredentials, clearTokens, credentialStatus, credentialsBusy, planClientCredentials, withClientCredentials, MISSING_CLIENT_HINT, PLATFORM } from "./settings.mjs";
+import { clientCredentials, clearTokens, credentialStatus, credentialsBusy, planClientCredentials, withClientCredentials, MISSING_CLIENT_HINT, PLATFORM, apiBase } from "./settings.mjs";
 
 export { PAUSE_CODES, PauseError };
 
@@ -174,6 +174,31 @@ export const creatorInfo = (args) => withClientCredentials(() => queryCreator(ar
 
 // ------------------------------------------------------------------ 发布
 
+const submissions = publishSubmissionLedger(PLATFORM);
+const unconfirmed = (cause) => new AdapterError("result_unconfirmed",
+  "TikTok 可能已收到发布请求，请先到 TikTok 核对作品和草稿箱。", { cause });
+const publishClickError = (id) => submissions.hasPublishClick(id) ? unconfirmed() : null;
+
+async function initSubmission(path, { token, json, signal, check }) {
+  const response = await fetchWithBackoff(apiBase() + path, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=UTF-8" },
+    body: JSON.stringify(json),
+  }, { signal, sleep: async (ms) => {
+    await sleepMs(ms, signal);
+    check();
+  } });
+  const body = await response.json().catch(() => null);
+  const error = body?.error;
+  if (response.ok && (!error || error.code === "ok")) return body?.data ?? {};
+  if (error?.code && error.code !== "ok" && response.status < 500 && ![404, 408].includes(response.status)) {
+    const rejection = classifyError(error.code, error.message, { status: response.status, logId: error.log_id });
+    if (rejection.code !== "unknown") rejection.initRejected = true;
+    throw rejection;
+  }
+  throw unconfirmed();
+}
+
 const sleepMs = (ms, signal) =>
   new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
@@ -240,9 +265,11 @@ async function pollStatus({ token, publishId, draft, signal, onStep }) {
   throw new AdapterError("timeout", "等了很久 TikTok 还没处理完：稍后可以在 TikTok 里核对，或重试");
 }
 
-async function publish({ publishId, asset, copy: givenCopy = null, dryRun = false, signal, onStep } = {}) {
+async function publish({ publishId, asset, copy: givenCopy = null, dryRun = false, signal, onStep, beforeSubmit } = {}) {
   // 彩排：契约门禁要求 dry-run 不联网、不改任何东西。
   if (dryRun) return { dryRun: true };
+  const recorded = publishClickError(publishId);
+  if (recorded) throw recorded;
 
   const row = loadRow(publishId, givenCopy ?? undefined);
   const settings = postSettings(row);
@@ -267,12 +294,19 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   const plan = planChunks(size);
   const sourceInfo = { source: "FILE_UPLOAD", video_size: size, chunk_size: plan.chunkSize, total_chunk_count: plan.total };
   onStep?.(settings.draft ? "送到 TikTok 草稿箱" : "向 TikTok 发起发布");
-  recordTikTokSubmission(publishId, true);
+  const check = () => {
+    signal?.throwIfAborted();
+    beforeSubmit?.();
+  };
+  check();
+  const reservation = submissions.reserve(publishId, check);
+  if (!reservation) throw unconfirmed();
+  check();
   let init;
   try {
     init = settings.draft
-      ? await callApi("/v2/post/publish/inbox/video/init/", { token, json: { source_info: sourceInfo }, signal })
-      : await callApi("/v2/post/publish/video/init/", {
+      ? await initSubmission("/v2/post/publish/inbox/video/init/", { token, json: { source_info: sourceInfo }, signal, check })
+      : await initSubmission("/v2/post/publish/video/init/", {
           token,
           json: {
             post_info: {
@@ -288,34 +322,41 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
             },
             source_info: sourceInfo,
           },
-          signal,
+          signal, check,
         });
+    if (init.publish_id && !submissions.setPlatformId(publishId, reservation, init.publish_id)) throw unconfirmed();
     if (!init.publish_id || !init.upload_url) {
       throw new AdapterError("unknown", "TikTok 的 init 没有返回 publish_id / upload_url");
     }
   } catch (err) {
-    if (["quota", "auth", "asset_invalid", "platform_reject"].includes(err.code)) {
-      recordTikTokSubmission(publishId, false);
+    if (err.initRejected || err.code === "quota") {
+      submissions.reject(publishId, reservation);
       throw err;
     }
-    throw new AdapterError("result_unconfirmed", "TikTok 可能已收到发布请求，请先到 TikTok 核对作品和草稿箱。", { cause: err });
+    throw unconfirmed(err);
   }
 
   let done;
   try {
+    check();
     await uploadChunks({ file: asset, uploadUrl: init.upload_url, size, plan, signal, onStep });
     done = await pollStatus({ token, publishId: init.publish_id, draft: settings.draft, signal, onStep });
   } catch (err) {
     if (err.tiktokProcessingFailed) {
-      recordTikTokSubmission(publishId, false);
-      throw err;
+      submissions.reject(publishId, reservation);
+      if (["asset_invalid", "platform_reject"].includes(err.code)) throw err;
+      throw new AdapterError("platform_reject", err.message, { cause: err });
     }
-    throw new AdapterError("result_unconfirmed", "TikTok 已接收发布请求，请先到 TikTok 核对作品和草稿箱。", { cause: err });
+    throw unconfirmed(err);
   }
 
+  return submissionResult(init.publish_id, settings, done);
+}
+
+function submissionResult(id, settings, done) {
   if (settings.draft) {
     return {
-      id: init.publish_id,
+      id,
       url: "https://www.tiktok.com/",
       visibility: "private",
       state: "draft_pending",
@@ -324,11 +365,28 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   }
   const postId = Array.isArray(done.publicaly_available_post_id) ? done.publicaly_available_post_id[0] : done.publicly_available_post_id?.[0];
   return {
-    id: String(postId ?? init.publish_id),
+    id: String(postId ?? id),
     url: postId ? `https://www.tiktok.com/@/video/${postId}` : "https://www.tiktok.com/",
     visibility: VISIBILITY_OF[settings.privacyLevel] ?? "private",
     state: "published",
   };
+}
+
+async function recoverSubmission({ publishId, accountId, signal }) {
+  const id = submissions.read(publishId)?.platformId;
+  if (!id) return { status: "unknown" };
+  const { token } = await ensureAccessToken(credentialRefOf(accountId), { signal });
+  const data = await callApi("/v2/post/publish/status/fetch/", { token, json: { publish_id: id }, signal,
+    sleep: () => { throw unconfirmed(); },
+  });
+  if (data.status === "FAILED") return { status: "failed",
+    error: classifyError(data.fail_reason ?? "unknown_failure", "TikTok 处理视频失败") };
+  if (data.status === "SEND_TO_USER_INBOX") return { status: "draft", result: submissionResult(id, { draft: true }, data) };
+  if (data.status === "PUBLISH_COMPLETE") {
+    const settings = postSettings(loadRow(publishId));
+    return { status: "success", result: submissionResult(id, { ...settings, draft: false }, data) };
+  }
+  return { status: "unknown" };
 }
 
 // ------------------------------------------------------------------ 登录态
@@ -361,9 +419,9 @@ export default {
   },
   check: (args) => withClientCredentials(() => check(args)),
   publish: (args) => withClientCredentials(() => publish(args)),
-  publishClickError: (publishId) => hasTikTokSubmission(publishId)
-    ? new AdapterError("result_unconfirmed", "TikTok 可能已收到这条稿，请先到 TikTok 核对作品和草稿箱。")
-    : null,
+  publishClickError,
+  clearPublishClick: submissions.clearPublishClick,
+  recoverSubmission: (args) => withClientCredentials(() => recoverSubmission(args)),
   connect: (args) => withClientCredentials(() => connect(args)),
   /** 退出登录 / 换号：删掉这个账号的授权令牌文件。 */
   logout: ({ credentialRef = null }) => ({ removed: clearTokens(credentialRef) }),
