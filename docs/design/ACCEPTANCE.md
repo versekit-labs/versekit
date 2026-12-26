@@ -1251,7 +1251,7 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 
 ### 改名 Hifabu（2026-11-26）
 
-所有者定：产品名改为 Hifabu，遗留的 versekit、vk 命令都改成 hifabu 体系。GitHub 仓库 `versekit-labs/versekit` 和 Orca 流程（orca-flow、worktree 路径、协调器脚本）这次不改。计划见 `docs/design/RENAME-HIFABU.md`，分 R1–R8 八步串行做。
+所有者定：产品名改为 Hifabu，遗留的 versekit、vk 命令都改成 hifabu 体系。GitHub 仓库 `versekit-labs/versekit` 和 Orca 流程（orca-flow、worktree 路径、协调器脚本）这次不改（GitHub 仓库 2026-12-26 另定要迁，见 ACC-brand-10、11；Orca 流程仍不改）。计划见 `docs/design/RENAME-HIFABU.md`，分 R1–R8 八步串行做。
 
 - [ACC-brand-01] `npm run check:brand`（脚本 `scripts/ci/check-brand.mjs`）扫描仓库里所有已跟踪的文本文件，找出 `versekit`（不分大小写）、`VERSEKIT_`、`VK_`，以及作为独立命令出现的 `vk`（单词边界：命令行开头、反引号里、`npm run vk`；`vkey` 这类词里的 vk 不算）。输出按类别分组统计（用户看得见的字、命令、环境变量、本机路径、内部名字、服务器、其他），每类给出数量和前几处的 `文件:行号`，最后给总数。本单是报告模式：发现残留也以 0 退出，`npm run check` 接入它，但不因为它失败。加 `--strict` 时，白名单以外只要有残留就以 1 退出（留给 R8 用），测试要覆盖这两种模式。
 - [ACC-brand-02] 白名单是显式文件 `scripts/ci/brand-allowlist.txt`，每条写明路径或匹配规则、理由类别（协议常量 / 仓库地址 / Orca 流程 / 历史文档 / 迁移代码 / 白名单本身）和一句话理由。没写理由的条目，脚本在任何模式下都报错。首批白名单至少包括：中转令牌 audience `versekit-relay` 等线上协议常量、`github.com/versekit-labs/versekit` 仓库地址、`bin/orca-flow.mjs` 和 `.orca-kit/` 等 Orca 流程文件、标注日期的历史文档。测试要能证明：命中白名单的不计入残留；没写理由的条目会报错。
@@ -1262,6 +1262,8 @@ curl -s 'http://127.0.0.1:8787/api/schedule?group=ai&from=2026-11-01&to=2026-11-
 - [ACC-brand-07] R6 内部名字：根包名改为 `hifabu`，`@versekit-app/*` 改为 `@hifabu/*`，`vk.mjs` 等文件改名，`.claude/skills/versekit-ingest` 改为 `hifabu-ingest`，品牌图标改名，代码注释里的产品名一并改掉。`npm test` 全绿，`check:brand` 报告里「内部名字」这一类归零。
 - [ACC-brand-08] R7 服务器：volc1 和 seoul 上的 systemd 单元、数据目录、`/opt` 目录、Caddy 片段，以及 `deploy/` 下的脚本和文档，都改成 hifabu 的名字。数据目录用 `mv`，旧路径留一个符号链接，保留一周。仓库里要有切换脚本和回滚脚本，并且支持 `--dry-run`。切换由协调器在部署窗口执行：切换前后，中转上的投递数和 blob 数一致；0.1.0 插件和旧版发布机切换后照常能拉取（协议常量没改）；同机的其他服务（assurelane 等）不受影响。
 - [ACC-brand-09] R8 闸门改为拦截：`npm run check` 改用 `check:brand --strict`。白名单以外的残留为 0；新增任何一处 `versekit`、`VERSEKIT_`、`VK_` 或独立的 `vk` 命令，CI 都会失败（测试里用一个故意写入的样例来证明）。本机数据路径和飞书 profile `versekit` 这一条白名单，理由写「暂不迁移，待发布机新安装器」。
+- [ACC-brand-10] GitHub 仓库从 `versekit-labs/versekit` 转移到 `hifabu/hifabu`（所有者 2026-12-26 同意，并知道旧地址可能永久停用、转移后只能在新地址上修）。由协调器执行，每步的结果记在单子里，不计 pass/fail。① 转移前：目标仓库不存在；各机器的派工项目名固定为 `versekit`，手动跑一轮和重启后都认得原来的 Run；`watch` 已停，没有在途的派工、验收、合并和发版；记下仓库 ID、各分支和 tag 的提交、打开的 PR、issue 数、标签、权限、ruleset 全文和 Actions 设置。② 只转移一次，同时改名。转移后逐项与记录核对，仓库 ID 不变；ruleset 与记录一致并且处于生效状态之前，不合并任何 PR，也不直接推送 `main`。还要查 `main` 上实际生效的规则和 Actions 权限（含组织一级的限制），并用一个 PR 证明 GitHub 强制的 4 项检查和 `agentctl` 合并闸门要求的 6 项检查都会跑、都拦得住。③ 逐项实测并记录旧地址和新地址：网页、clone、raw 安装脚本、tag 链接、插件市场的新装和更新。不预设旧地址会跳转；哪一项不通，就写明并给出替代办法：安装命令改用 hifabu.com 的地址，插件市场写明怎么移除旧登记、重新登记新地址。用旧地址登记过插件市场的老用户，要实测一次能更新到新版本，或按替代办法能更新。hifabu.com 上的安装、应用更新和插件市场在转移前后都要能用。④ 各机器的 `origin` 和本机工具改到新地址；新地址能推分支、跑 CI、经闸门合并。⑤ 最后才恢复 `watch`：只有一个进程，认得原来的 Run，没有重复派工。⑥ 转移前出问题就取消；转移后出问题在新地址上修，不把仓库转回去。旧组织保留，不删除、不改名，也不在旧地址新建同名仓库。
+- [ACC-brand-11] 仓库内的 GitHub 地址改为 `hifabu/hifabu`，在 ACC-brand-10 ② 完成后做。① 现行内容里的旧地址全部改掉：README、AGENTS.md、PRODUCT.md、计划和现行设计文档、插件清单和说明、插件版本脚本、下载页、插件页和条款页的源码链接，以及对应的测试。② 不改的只有：标注日期的历史文档、ADR、旧版本的更新记录、带提交号或旧 tag 的永久链接、测试里的示例数据，每一处在白名单里写明理由；白名单里不再有放行现行旧地址的规则。③ 插件升一个补丁版本，清单、锁文件、更新记录和源码 tag 链接一致，`checkVersion()` 通过。④ 测试：下载页和插件页的生成结果里源码链接是新地址；在隔离的测试夹具里，往现行文件写入一处旧地址，`check:brand --strict` 以 1 退出并指出这一处；同样的地址放在白名单里的历史文档中则通过。
 
 ### 部署（2026-11-25）
 
