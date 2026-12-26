@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir, platform, arch } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fakeRelease, installTestScope, NODE_VERSION } from "../../core/test/install-fixtures.mjs";
+import { fakeRelease, installTestScope, legacyTemplate, NODE_VERSION, useLegacyEntry } from "../../core/test/install-fixtures.mjs";
 
 const posixOnly = process.platform === "win32" && "requires the POSIX installer, service managers and shell-based release fixtures; Windows release is covered by #1021";
 
@@ -69,9 +69,9 @@ function buildFakeNode() {
   tar(["-czf", join(WORK, "node.tar.gz"), "-C", join(WORK, "node-pkg"), "node"]);
 }
 
-/** 假 versekit：当前仓库的程序文件（含 install.sh）打成 tarball；patch 可以把它改坏。 */
+/** 假 Hifabu：当前仓库的程序文件（含 install.sh）打成 tarball；patch 可以把它改坏。 */
 function buildApp(name, version, patch = null) {
-  const dir = join(WORK, `${name}-src`, "versekit-main");
+  const dir = join(WORK, `${name}-src`, "hifabu-main");
   mkdirSync(dir, { recursive: true });
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   pkg.version = version;
@@ -83,13 +83,14 @@ function buildApp(name, version, patch = null) {
   mkdirSync(join(dir, "deploy/hifabu"), { recursive: true });
   cpSync(join(ROOT, "deploy/hifabu/install-template.sh"), join(dir, "deploy/hifabu/install-template.sh"));
   patch?.(dir);
-  tar(["-czf", join(WORK, `${name}.tar.gz`), "-C", join(WORK, `${name}-src`), "versekit-main"]);
+  tar(["-czf", join(WORK, `${name}.tar.gz`), "-C", join(WORK, `${name}-src`), "hifabu-main"]);
 }
 
 before(async () => {
   if (posixOnly) return;
   buildFakeNode();
   buildApp("app-1", "0.1.0");
+  buildApp("app-legacy", "0.1.0", useLegacyEntry);
   buildApp("app-2", "9.9.9");
   // 坏包：能起来、/today 是 200，但 /api/now 一直报错——install.sh 自己发现不了，要靠更新后的自检。
   buildApp("app-bad", "10.0.0", (dir) => {
@@ -114,13 +115,14 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   releases = Object.fromEntries([
     ["app-1", "0.1.0", A],
+    ["app-legacy", "0.1.0", A, legacyTemplate()],
     ["app-2", "9.9.9", B],
     ["app-bad", "10.0.0", C],
     ["app-init-bad", "8.8.8", C],
-  ].map(([name, version, commit]) => [
+  ].map(([name, version, commit, script]) => [
     name,
     fakeRelease(base, {
-      version, commit, platform: PLATFORM,
+      version, commit, script, platform: PLATFORM,
       app: readFileSync(join(WORK, `${name}.tar.gz`)),
       node: readFileSync(join(WORK, "node.tar.gz")),
     }),
@@ -402,6 +404,92 @@ for (const manager of ["launchd", "systemd"]) {
   });
 }
 
+// 旧版程序包真的只有 vk.mjs；升级和回滚都由旧版自己的更新程序发起。
+for (const manager of ["launchd", "systemd"]) {
+  test(`ACC-brand-07 ${manager}：只有 vk.mjs 的旧版可升级，安装失败和自检失败都能回滚`, { skip: posixOnly, timeout: 120000 }, async (t) => {
+    const h = await newHome(t);
+    fakeServiceManager(h, manager);
+    servedRelease = "app-legacy";
+    const installed = await sh(h, "bash", [INSTALL_SH]);
+    assert.equal(installed.code, 0, installed.stdout + installed.stderr);
+    const source = join(h.prefix, "app/packages/cli/src");
+    const definition = join(h.home, manager === "launchd" ? "Library/LaunchAgents" : ".config/systemd/user",
+      h.env.HIFABU_SERVICE_LABEL + (manager === "launchd" ? ".plist" : ".service"));
+    const oldDefinition = readFileSync(definition, "utf8");
+    const oldLauncher = readFileSync(hifabuOf(h), "utf8");
+    assert.match(oldDefinition, /vk\.mjs/);
+
+    const assertOldVersion = async ({ launcher }) => {
+      assert.equal(appVersion(h), "0.1.0");
+      assert.ok(existsSync(join(source, "vk.mjs")));
+      assert.ok(!existsSync(join(source, "hifabu.mjs")), "旧版不能有新入口");
+      const currentDefinition = readFileSync(definition, "utf8");
+      if (launcher === "old") assert.equal(currentDefinition, oldDefinition);
+      // 旧更新程序会用自己的格式重新注册，环境变量可能更全，入口必须是旧的。
+      assert.match(currentDefinition, /\/vk\.mjs/);
+      assert.doesNotMatch(currentDefinition, /hifabu\.mjs/);
+      assert.equal(readFileSync(hifabuOf(h), "utf8") === oldLauncher, launcher === "old");
+      for (const command of [hifabu, vk]) {
+        const result = await command(h, "service", "status");
+        assert.equal(result.code, 0, result.stdout + result.stderr);
+        assert.equal(json(result).running && json(result).reachable, true, result.stdout);
+      }
+      assert.equal((await hifabu(h, "unknown-command")).code, 2);
+      assert.equal(await status(h.port, "/api/now"), 200);
+      // 再停再启一次，确认服务定义指向的入口真的存在。
+      const restarted = await hifabu(h, "service", "restart");
+      assert.equal(json(restarted).running && json(restarted).reachable, true, restarted.stdout + restarted.stderr);
+    };
+    await assertOldVersion({ launcher: "old" });
+
+    // 安装阶段失败：安装器自己回滚，连启动脚本一起放回。
+    servedRelease = "app-init-bad";
+    const initFailed = await hifabu(h, "update", "--now");
+    assert.equal(initFailed.code, 1, initFailed.stdout + initFailed.stderr);
+    assert.match(json(initFailed).reason, /hifabu init 失败/);
+    assert.equal(json(initFailed).rolledBack, true);
+    await assertOldVersion({ launcher: "old" });
+
+    if (manager === "systemd") {
+      // 服务定义已改指新入口、注册却失败：旧定义也要放回。
+      servedRelease = "app-2";
+      writeFileSync(join(h.home, "manager-failure"), `enable ${h.env.HIFABU_SERVICE_LABEL}`);
+      const registerFailed = await hifabu(h, "update", "--now");
+      assert.equal(registerFailed.code, 1, registerFailed.stdout + registerFailed.stderr);
+      assert.match(json(registerFailed).reason, /故意失败/);
+      assert.equal(json(registerFailed).rolledBack, true);
+      await assertOldVersion({ launcher: "old" });
+    }
+
+    // 安装成功、自检失败：旧更新程序只换回程序目录，新启动脚本自己找到旧入口。
+    servedRelease = "app-bad";
+    const unhealthy = await hifabu(h, "update", "--now");
+    assert.equal(unhealthy.code, 1, unhealthy.stdout + unhealthy.stderr);
+    assert.match(json(unhealthy).reason, /没通过自检/);
+    assert.equal(json(unhealthy).rolledBack, true);
+    await assertOldVersion({ launcher: "new" });
+
+    servedRelease = "app-2";
+    const updated = await hifabu(h, "update", "--now");
+    assert.equal(updated.code, 0, updated.stdout + updated.stderr);
+    assert.equal(appVersion(h), "9.9.9");
+    assert.ok(existsSync(join(source, "hifabu.mjs")) && existsSync(join(source, "vk.mjs")));
+    assert.match(readFileSync(definition, "utf8"), /hifabu\.mjs/);
+    assert.doesNotMatch(readFileSync(definition, "utf8"), /vk\.mjs/);
+    const service = json(await hifabu(h, "service", "status"));
+    assert.equal(service.running && service.reachable, true);
+    assert.equal(await status(h.port, "/api/now"), 200);
+
+    // 新版更新程序退回新版，仍用新入口。
+    servedRelease = "app-bad";
+    const second = await hifabu(h, "update", "--now");
+    assert.equal(json(second).rolledBack, true, second.stdout + second.stderr);
+    assert.equal(appVersion(h), "9.9.9");
+    assert.match(readFileSync(definition, "utf8"), /hifabu\.mjs/);
+    assert.equal(await status(h.port, "/api/now"), 200);
+  });
+}
+
 // These cases exercise successive operations on the same installation.
 let main;
 
@@ -480,7 +568,7 @@ test("ACC-update-02 已是最新时 vk update 什么都不动", { skip: posixOnl
 test("ACC-update-11 CLI 退出后状态立刻空闲，再点更新拿到新请求", { skip: posixOnly, timeout: 30000 }, async (t) => {
   const fixture = await newHome(t);
   await installV1(fixture);
-  const entry = join(fixture.prefix, "app/packages/cli/src/vk.mjs");
+  const entry = join(fixture.prefix, "app/packages/cli/src/hifabu.mjs");
   const original = readFileSync(entry, "utf8");
   // Block the old daemon's unref'ed result poll. CLI and child can still finish.
   const patched = original.replace('import { setTimeout as wait } from "node:timers/promises";', `
@@ -549,17 +637,17 @@ test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，�
 });
 
 test("ACC-update-08 启动更新子进程失败时给 CLI 人话、留事件并退出更新状态", { skip: posixOnly, timeout: 20000 }, async () => {
-  const childEntry = join(main.prefix, "app/packages/cli/src/vk.mjs");
+  const childEntry = join(main.prefix, "app/packages/cli/src");
   const moved = `${childEntry}.test-backup`;
   // CLI 使用工作区入口访问同一 Unix socket。离线服务仍在，但它要启动的文件不存在。
   renameSync(childEntry, moved);
   try {
-    const command = await sh(main, process.execPath, [join(ROOT, "packages/cli/src/vk.mjs"), "update"]);
+    const command = await sh(main, process.execPath, [join(ROOT, "packages/cli/src/hifabu.mjs"), "update"]);
     assert.equal(command.code, 1, command.stdout + command.stderr);
     const result = json(command);
     assert.equal(result.error?.code, "update_start_failed");
     assert.match(result.error.message, /^没能开始更新/);
-    const events = json(await sh(main, process.execPath, [join(ROOT, "packages/cli/src/vk.mjs"), "events"]));
+    const events = json(await sh(main, process.execPath, [join(ROOT, "packages/cli/src/hifabu.mjs"), "events"]));
     assert.ok((events.events ?? events.rows ?? events).some(({ type, payload }) => type === "update.failed" && payload.error_code === "update_start_failed"));
     const s = await (await fetch(`http://127.0.0.1:${main.port}/api/update`)).json();
     assert.equal(s.inProgress, false);
@@ -592,7 +680,7 @@ test("ACC-release-03 校验后用正式版安装器升级，数据保留，系�
   for (const { headers } of requests) {
     for (const name of ["authorization", "cookie", "referer"]) assert.equal(headers[name], undefined);
   }
-  assert.ok(requests.slice(0, 4).every(({ headers }) => headers["user-agent"] === "versekit-updater"));
+  assert.ok(requests.slice(0, 4).every(({ headers }) => headers["user-agent"] === "hifabu-updater"));
   assert.doesNotMatch(JSON.stringify(requests), /fixture-device|fixture-private-token/);
   assert.equal((await hifabu(main, "--help")).code, 0);
   assert.equal((await vk(main, "--help")).stderr, "vk 已改名为 hifabu\n");

@@ -1,5 +1,5 @@
 {
-  "name": "@versekit-app/channel-feishu",
+  "name": "@hifabu/channel-feishu",
   "version": "0.1.0",
   "private": true,
   "type": "module",

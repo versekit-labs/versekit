@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 演示数据（#180）：在指定的 HIFABU_HOME 里造出今天页、作品页的典型数据，供验收与演示用。
 //
-//   HIFABU_HOME=$(mktemp -d) node scripts/demo-seed.mjs        # 或：HIFABU_HOME=... vk demo seed
+//   HIFABU_HOME=$(mktemp -d) node scripts/demo-seed.mjs        # 或：HIFABU_HOME=... hifabu demo seed
 //
 // 造出来的东西：
 //   · 待确认：一个长片作品（含一支长片 + 一支短片，各发两个平台）

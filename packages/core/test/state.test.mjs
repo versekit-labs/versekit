@@ -1,4 +1,4 @@
-// The state machine is the part of versekit that is easiest to get subtly wrong: a bad transition
+// The state machine is the part of Hifabu that is easiest to get subtly wrong: a bad transition
 // means a publish that nothing ever finishes. These tests pin the whitelist and the audit trail.
 import { test, before } from "node:test";
 import assert from "node:assert/strict";

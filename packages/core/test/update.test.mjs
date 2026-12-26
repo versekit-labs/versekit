@@ -132,7 +132,7 @@ test("ACC-release-03 检查正式版版本号与 CHANGELOG，请求不带任何�
     assert.equal(s.headers.authorization, undefined, "不带 token");
     assert.equal(s.headers.cookie, undefined);
     assert.equal(s.headers.referer, undefined);
-    assert.equal(s.headers["user-agent"], "versekit-updater", "固定的通用 UA，不含主机名/用户名");
+    assert.equal(s.headers["user-agent"], "hifabu-updater", "固定的通用 UA，不含主机名/用户名");
   }
   const flat = JSON.stringify(seen);
   assert.ok(!flat.includes(HOME) && !flat.includes(A));

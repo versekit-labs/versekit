@@ -58,7 +58,7 @@ async function checkTestChrome(home) {
 
 after(() => checkTestChrome(HOME));
 
-const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 const fakeChrome = fileURLToPath(new URL("../../driver-browser/test/fixtures/fake-chrome.mjs", import.meta.url));
 const startProbe = "data:text/javascript," + encodeURIComponent(`
   import { migrate } from ${JSON.stringify(new URL("../src/index.mjs", import.meta.url).href)};
@@ -663,7 +663,7 @@ test("ACC-v3-login-01/03/05：页面里三种登录方式、「我登录好了�
 });
 
 test("ACC-sysfix-02/04/05 字面检查：等待和重读留在页面，窗口登录给出实际按钮名", () => {
-  const cli = readFileSync(new URL("../../cli/src/vk.mjs", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../../cli/src/hifabu.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(page, /过一会儿回来看|过一会儿在这一行查看|刷新页面|登录完回到这里点一下/);
   assert.match(page, /登好后这里会自己变；没变再点「\$\{WINDOW_DONE\}」/);
   assert.match(cli, /登好后这里会自己变；没变再点「我登录好了」/);
@@ -712,7 +712,7 @@ test("ACC-youtube-02（静态）：缺应用凭证优先于登录失败态；平
 });
 
 test("ACC-youtube-02（静态）：hifabu account credentials 的用法写清 YouTube", () => {
-  const cli = readFileSync(new URL("../../cli/src/vk.mjs", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../../cli/src/hifabu.mjs", import.meta.url), "utf8");
   assert.match(cli, /hifabu account credentials tiktok\|youtube/);
   assert.match(cli, /YOUTUBE_CLIENT_SECRET/);
   assert.match(cli, /YOUTUBE_CLIENT_ID/);

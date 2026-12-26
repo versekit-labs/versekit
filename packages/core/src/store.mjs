@@ -169,7 +169,7 @@ export function occupantOf(groupId, platform) {
   );
 }
 
-/** 账号名是 VerseKit 里给自己看的名字，不影响平台：只要求去掉首尾空格后非空、不超过 40 个字。
+/** 账号名是 Hifabu 里给自己看的名字，不影响平台：只要求去掉首尾空格后非空、不超过 40 个字。
  *  不要求和组名不同，也不要求和同组其他平台的账号不同（一个平台在一组里只有一个位置，靠平台区分）。
  *  添加与改名共用这一处，网页不另加限制。 */
 export const ACCOUNT_NAME_MAX = 40;
@@ -237,7 +237,7 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
   return { id, existed: false };
 }
 
-/** 改账号名：只改 display_name（VerseKit 里的名字）。id、handle / 平台用户 id、登录状态、凭据、
+/** 改账号名：只改 display_name（Hifabu 里的名字）。id、handle / 平台用户 id、登录状态、凭据、
  *  平台稿与发布记录都不碰。撞到自己的名字不算错（幂等）。 */
 export function renameAccount(accountId, name) {
   const n = accountName(name);
@@ -743,7 +743,7 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
 }
 
 /**
- * 入库一个作品（`vk work add`）：作品 → 成片 → 语言版本。
+ * 入库一个作品（`hifabu work add`）：作品 → 成片 → 语言版本。
  *
  * 「同一来源、同一标题」是同一个作品：重复入库只更新（成片按标题认、版本按语言认，素材路径换成新的），
  * 不新建，也不删掉这次没提到的成片/版本——入库是追加与更新，不是整体替换，
@@ -4069,7 +4069,7 @@ export function lastHeartbeat() {
 // ------------------------------------------------------------------ 云端中转（ACC-relay-03）
 //
 // 发布机拉取投递后「这个投递 id 入库过没有」记在 meta 表（不改 schema）：重复拉取、服务重启都不重复入库。
-// 连接状态（上次拉取时间、上次出错、最近失败）也放这里，系统页与 vk relay status 读同一份。
+// 连接状态（上次拉取时间、上次出错、最近失败）也放这里，系统页与 hifabu relay status 读同一份。
 
 const relayKey = (id) => `relay.delivery.${id}`;
 const RELAY_STATE_KEY = "relay.state";

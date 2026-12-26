@@ -852,7 +852,7 @@ export function offlineHandlers(handlers) {
 
 /**
  * 发布机后台拉取（ACC-relay-03）：每 relay.interval_minutes（默认 5）分钟向中转拉一轮待投递，
- * 下载可续传、在后台跑，不占住守护进程的请求；每一轮都重读配置，`vk relay connect` 之后不用重启。
+ * 下载可续传、在后台跑，不占住守护进程的请求；每一轮都重读配置，`hifabu relay connect` 之后不用重启。
  * 没配中转就什么都不做；拉取失败只记日志（状态记在 meta 里，系统页看得见），下一轮再来。
  */
 export function startRelayPuller({ pull, configured = (r) => r.url && r.pull_token, log = () => {}, startDelayMs = 5e3 } = {}) {

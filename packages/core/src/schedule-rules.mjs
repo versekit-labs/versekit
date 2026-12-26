@@ -161,7 +161,7 @@ export function assertPlanSlot(row, at, { now = Date.now(), config } = {}) {
   throw err;
 }
 
-/** 给页面和 `vk plan show` 看的：某平台生效的规则，以及它是不是还是内置默认值（没被 config 改过）。 */
+/** 给页面和 `hifabu plan show` 看的：某平台生效的规则，以及它是不是还是内置默认值（没被 config 改过）。 */
 export function describeRules(platform, config = readConfig()) {
   const r = planRules(platform, config);
   return {

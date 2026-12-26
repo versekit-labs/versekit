@@ -28,7 +28,7 @@ function put(path, data, mode) {
   writeFileSync(path, data, { mode });
 }
 
-function fixture(t, { full = false, tagged = true, missingWindows = false } = {}) {
+function fixture(t, { full = false, tagged = true, missingWindows = false, entries = ["hifabu.mjs", "vk.mjs"] } = {}) {
   const root = mkdtempSync(join(tmpdir(), "hifabu-release-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
@@ -62,7 +62,7 @@ function fixture(t, { full = false, tagged = true, missingWindows = false } = {}
       copyFileSync(join(repository, path), join(repo, path));
     }
   } else {
-    put(join(repo, "packages/cli/src/vk.mjs"), "console.log('test');\n", 0o755);
+    for (const entry of entries) put(join(repo, "packages/cli/src", entry), "console.log('test');\n", 0o755);
   }
   const packageJson = full ? json(join(repository, "package.json")) : { type: "module" };
   put(join(repo, "package.json"), JSON.stringify({ ...packageJson, version }, null, 2) + "\n");
@@ -205,7 +205,7 @@ test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI�
   const extract = join(f.root, "unpacked");
   mkdirSync(extract);
   execFileSync("tar", ["-xzf", app, "-C", extract, "--strip-components=1"]);
-  const vk = "packages/cli/src/vk.mjs";
+  const vk = "packages/cli/src/hifabu.mjs";
   const home = join(f.root, "home");
   assert.match(cli(extract, [vk, "--help"], home), /hifabu/);
   const discovery = (root) => {
@@ -287,6 +287,15 @@ test("ACC-win-03 上游列出 Windows 包时，缺少下载文件或上游 SHA-2
   const checksums = join(f.primary, "checksums.txt");
   put(checksums, readFileSync(checksums, "utf8").split("\n").filter((line) => !line.endsWith(windowsLark)).join("\n"));
   assert.match(f.invoke(["--dry-run", ...f.inputs]).stderr, /release_checksum.*windows-amd64\.zip/);
+});
+
+test("ACC-brand-07 发布包缺新入口或转发文件时拒绝发版", { skip: posixOnly }, (t) => {
+  for (const [entries, missing] of [[["vk.mjs"], "hifabu.mjs"], [["hifabu.mjs"], "vk.mjs"]]) {
+    const f = fixture(t, { entries });
+    const result = f.invoke(["--dry-run", ...f.inputs]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, new RegExp(`发布包缺少 CLI 入口：packages/cli/src/${missing.replace(".", "\\.")}`));
+  }
 });
 
 test("ACC-release-01 拒绝无对应 tag、HEAD 已移动，以及未提交的文件", { skip: posixOnly }, (t) => {

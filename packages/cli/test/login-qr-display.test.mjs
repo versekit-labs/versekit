@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { close, migrate } from "../../core/src/index.mjs";
 import { daemonSocketAddress } from "../../core/src/daemon.mjs";
 
-const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const png = ["offline-qr", "offline-qr-new"].map((name) =>
   readFileSync(new URL(`../../adapter-shipinhao/fixtures/${name}.png`, import.meta.url)).toString("base64"));
 

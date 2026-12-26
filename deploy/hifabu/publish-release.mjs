@@ -137,8 +137,9 @@ function appArchive({ version, commit }) {
     }
     files.push({ mode, oid, path });
   }
-  if (!files.some(({ path }) => path === "packages/cli/src/vk.mjs")) {
-    fail("release_archive", "发布包缺少 CLI 入口。");
+  // 旧版服务定义和启动脚本仍指向 vk.mjs，两个入口都要随包发布。
+  for (const entry of ["packages/cli/src/hifabu.mjs", "packages/cli/src/vk.mjs"]) {
+    if (!files.some(({ path }) => path === entry)) fail("release_archive", `发布包缺少 CLI 入口：${entry}`);
   }
   const blobs = git(["cat-file", "--batch"], { input: files.map(({ oid }) => oid).join("\n") + "\n" });
   const chunks = [];

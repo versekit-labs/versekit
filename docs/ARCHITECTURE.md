@@ -1,4 +1,4 @@
-# versekit 架构设计
+# Hifabu 架构设计
 
 **版本** v0.1　**日期** 2026-10-27　**配套** `docs/PRD.md`（产品定义）、`docs/platforms.md`（平台能力）、`docs/adapter-contract.md`（适配器规约）
 
@@ -16,7 +16,7 @@
 ┌───────────────────────── 单机 ─────────────────────────┐
 │                                                        │
 │  hifabu (CLI)  ──unix socket──┐                            │
-│                           ├──►  versekitd  ──► SQLite  │
+│                           ├──► hifabu serve ─► SQLite  │
 │  browser(localhost:8787) ─┘     ├ 命令总线              │
 │                                 ├ 队列/调度             │
 │  飞书长连接（出网）─────────────┤ 事件总线  │            │

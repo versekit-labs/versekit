@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 const home = mkdtempSync(join(tmpdir(), "vk-prob-"));
 process.env.VK_HOME = home;
 process.env.HIFABU_CHROME_BIN = fileURLToPath(new URL("../../driver-browser/test/fixtures/fake-chrome.mjs", import.meta.url));
-const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 const runCli = (...args) => promisify(execFile)(process.execPath, [cli, ...args]);
 
 const core = await import("../src/index.mjs");

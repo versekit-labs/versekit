@@ -1,5 +1,5 @@
 {
-  "name": "@versekit-app/adapter-xiaohongshu",
+  "name": "@hifabu/adapter-xiaohongshu",
   "version": "0.1.0",
   "private": true,
   "type": "module",

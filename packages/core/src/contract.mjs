@@ -1,6 +1,6 @@
 // The adapter contract, executable (docs/adapter-contract.md §2).
 //
-// This module is the single checker used by the loader, by `vk doctor`, and by the contract test
+// This module is the single checker used by the loader, by `hifabu doctor`, and by the contract test
 // that runs against every adapter package. Keeping one implementation matters: when the loader is
 // lenient and the test is strict, a bad adapter ships and fails in front of a user instead of in CI.
 
@@ -61,7 +61,7 @@ export function normaliseCapabilities(adapter) {
 
 /**
  * Shape check for one adapter. Returns the normalised view the core works with; throws with the
- * adapter's directory name so a broken package is traceable in `vk doctor` output.
+ * adapter's directory name so a broken package is traceable in `hifabu doctor` output.
  */
 export function validateAdapter(adapter, where = "adapter") {
   if (!adapter || typeof adapter !== "object") fail(where, "没有 default export");

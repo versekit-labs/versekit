@@ -173,7 +173,7 @@ export function manualResult(id) {
 
 // ---------------------------------------------------------------- 检查
 
-const headers = { "User-Agent": "versekit-updater" };
+const headers = { "User-Agent": "hifabu-updater" };
 const SHA256 = /^[0-9a-f]{64}$/;
 // 与发布脚本接受的 SemVer 一致。
 const SEMVER = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;

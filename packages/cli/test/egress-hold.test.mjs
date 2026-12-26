@@ -14,7 +14,7 @@ import { createCoreHandlers } from "../../core/src/handlers.mjs";
 import { close, migrate, open } from "../../core/src/index.mjs";
 import { getEgressBaselines } from "../../core/src/store.mjs";
 
-const cli = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const exec = promisify(execFile);
 
 test("ACC-egress-hold-02/03 CLI 报告未知位置但继续暂停，整组 --yes 也不接受", async (t) => {

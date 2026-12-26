@@ -1,5 +1,5 @@
 # 安装包瘦身（ACC-install-06）：GitHub 源码包（codeload tarball）遵守 export-ignore。
-# 运行只需要 packages/（不含各包 test）、scripts/demo-seed.mjs（vk demo）、package.json、LICENSE、README。
+# 运行只需要 packages/（不含各包 test）、scripts/demo-seed.mjs（hifabu demo）、package.json、LICENSE、README。
 .claude export-ignore
 .impeccable export-ignore
 .pi export-ignore

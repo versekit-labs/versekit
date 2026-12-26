@@ -25,7 +25,7 @@ import { createCloudHandlers } from "../src/cloud.mjs";
 
 const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
 
-const vk = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const vk = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const exec = promisify(execFile);
 
 test("ACC-sysfix-10 登录资料损坏时提示重新登录，退出能清理损坏的资料", async (t) => {

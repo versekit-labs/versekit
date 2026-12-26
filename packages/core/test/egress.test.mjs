@@ -228,7 +228,7 @@ test("ACC-v3-egress-03 重新登录换成新位置的基线；登录那一刻探
   assert.deepEqual(egress.view().paused, []);
 });
 
-// #325：不注册任何钩子（不起 vk serve），登录成功三条路径各自走到 notifyLogin，都要记下 CN 基线，
+// #325：不注册任何钩子（不起 hifabu serve），登录成功三条路径各自走到 notifyLogin，都要记下 CN 基线，
 // 之后第一次探测在 JP → 暂停。
 const withFakePage = async (exit, fn) => {
   egress.setPageText(fakeBrowser(exit).getText);

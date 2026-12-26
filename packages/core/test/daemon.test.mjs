@@ -458,7 +458,7 @@ test("/media 只认库里的版本：未知 id、穿越、文件不在、类型�
     assert.equal(res.status, 404, `${path} 不能拿到文件`);
     const text = await res.text();
     assert.doesNotMatch(text, /root:/, "不能把系统文件发出去");
-    assert.doesNotMatch(text, /"name":\s*"versekit"/, "不能把仓库文件发出去");
+    assert.doesNotMatch(text, /"name":\s*"hifabu"/, "不能把仓库文件发出去");
   }
 
   // 库里有这一行，但文件已经不在：说人话，不静默。

@@ -35,7 +35,7 @@ export function nextCollectAt(publishedAt, now = Date.now(), { list = null } = {
   return next - publishedAt > COLLECT_WINDOW_MS ? null : next;
 }
 
-/** Human label for the schedule, used by docs and `vk now` later. */
+/** Human label for the schedule, used by docs and `hifabu now` later. */
 export const COLLECT_SHAPE = "发布后 +1h · +6h · +24h · +3d · +7d，之后每天一次，最多 30 天";
 
 export const LIST_WINDOW_MS = 10 * 60e3;

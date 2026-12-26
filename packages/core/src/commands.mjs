@@ -1,4 +1,4 @@
-// The single source of truth for what versekit can do.
+// The single source of truth for what Hifabu can do.
 // CLI help, HTTP routes and Feishu card buttons are all derived from this table, and CI asserts
 // the three stay identical (docs/ARCHITECTURE.md §5, PRD §5.4).
 //
@@ -134,7 +134,7 @@ export const COMMANDS = [
     summary: "入库作品：一个视频文件 = 1 作品 1 成片 1 版本；多支成片、多语言用 cuts 完整形式。同一来源同一标题重复入库是更新",
     remote: false,
     localOnly: true,
-    args: { asset: "string?", title: "string?", source: "string?", cuts: "array?" }, // cuts[].copy / versions[].copy：各平台文案，见 .claude/skills/versekit-ingest
+    args: { asset: "string?", title: "string?", source: "string?", cuts: "array?" }, // cuts[].copy / versions[].copy：各平台文案，见 .claude/skills/hifabu-ingest
     http: { method: "POST", path: "/api/works" },
     cli: { usage: "hifabu work add <视频文件或图片目录> [--title <标题>] | hifabu work add <清单.json>" },
     card: null,
@@ -674,7 +674,7 @@ export const COMMANDS = [
   },
   {
     // 做：--check 只比较提交并说人话；--auto on|off 开关后台自动更新；都不带就更新（下载新包、用新包里的
-    // install.sh 非交互升级，保留 app.prev，数据不动；失败自动退回）。HTTP 上的「更新」交给脱离守护进程的 vk update 去做。
+    // install.sh 非交互升级，保留 app.prev，数据不动；失败自动退回）。HTTP 上的「更新」交给脱离守护进程的 hifabu update 去做。
     name: "update",
     summary: "更新程序：--check 只看有没有新版本；--auto on|off 开关后台自动更新；不带参数就更新（失败自动退回旧版本，数据保留）",
     remote: false,

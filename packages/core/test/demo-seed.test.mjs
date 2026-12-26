@@ -1,4 +1,4 @@
-// #180 · vk demo seed：只写临时 HIFABU_HOME，造出今天页的几种典型状态。
+// #180 · hifabu demo seed：只写临时 HIFABU_HOME，造出今天页的几种典型状态。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const { seedDemoAsync } = await import("../../../scripts/demo-seed.mjs");
-const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
 
 test("没有 HIFABU_HOME 就拒绝，不写真实家目录", async () => {
   const saved = process.env.HIFABU_HOME;

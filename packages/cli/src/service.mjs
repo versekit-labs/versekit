@@ -15,20 +15,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { request } from "node:http";
 import { paths, emit } from "../../core/src/index.mjs";
 import * as updates from "../../core/src/update.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
+import { APP_ROOT, cliEntry } from "./entry.mjs";
 
 export const DEFAULT_LABEL = "com.hifabu.daemon";
 const LEGACY_LABEL = "com.versekit.daemon";
 export const DEFAULT_PORT = 8787;
 export const RC_BEGIN = "# >>> versekit >>>";
 export const RC_END = "# <<< versekit <<<";
-
-const CLI = fileURLToPath(new URL("./vk.mjs", import.meta.url));
-const APP_ROOT = dirname(dirname(dirname(dirname(CLI))));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts });
@@ -132,7 +129,7 @@ export function serviceEnvVars(env = process.env) {
 }
 
 export function serveArgs({ port, offline }) {
-  return [CLI, "serve", "--port", String(port), ...(offline ? ["--offline"] : [])];
+  return [cliEntry(), "serve", "--port", String(port), ...(offline ? ["--offline"] : [])];
 }
 
 export function renderPlist({ label, port, offline, env = process.env }) {
@@ -673,6 +670,28 @@ async function registerService(meta, env) {
   } else detachStart(meta);
 }
 
+/**
+ * 同名服务原地重写定义。注册失败时放回原定义：service.json 此时没变，安装器回滚后
+ * 会直接启动旧服务，而旧程序目录里没有新定义指向的入口。
+ */
+async function registerInPlace(meta, env) {
+  const file = definitionPath(meta);
+  const previous = file && existsSync(file) ? readFileSync(file) : null;
+  try {
+    await registerService(meta, env);
+  } catch (err) {
+    if (previous) {
+      try {
+        writeFileSync(file, previous);
+        if (meta.manager === "systemd") systemctl("daemon-reload");
+      } catch (restoreError) {
+        err.message += `；恢复原服务定义时：${restoreError.message}`;
+      }
+    }
+    throw err;
+  }
+}
+
 async function removeRegistration(meta) {
   if (meta.manager === "launchd") await launchdBootout(meta.label);
   else if (meta.manager === "systemd") systemctl("disable", "--now", unitName(meta.label));
@@ -760,7 +779,7 @@ export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 3
   } else {
     if (prev) await stopInternal(prev);
     mkdirSync(paths().state, { recursive: true, mode: 0o700 });
-    await registerService(next, env);
+    await registerInPlace(next, env);
     writeMeta(next);
     const up = await waitUp(port, waitMs);
     result = { ...(await status()), up };
@@ -993,7 +1012,7 @@ async function restorePrev(layout, previous, env) {
   // Let the restored version write the service template it knows how to read.
   const home = paths().root;
   const { label, port, offline, manager } = previous;
-  const args = [CLI, "service", "install", "--port", String(port), ...(offline ? ["--offline"] : [])];
+  const args = [cliEntry(layout.app), "service", "install", "--port", String(port), ...(offline ? ["--offline"] : [])];
   const result = run(process.execPath, args, {
     env: {
       ...env,
@@ -1115,7 +1134,7 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
   const layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的，没法自动更新");
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
-  const args = [process.execPath, CLI, "update", "--now", ...(requestId ? ["--detached-update", requestId] : [])];
+  const args = [process.execPath, cliEntry(), "update", "--now", ...(requestId ? ["--detached-update", requestId] : [])];
   const childEnv = { ...process.env, ...serviceEnvVars(env) };
   const message = "已开始更新：服务会短暂重启，几十秒后回来；结果看系统页「设备」里这台电脑的版本";
   if (process.platform === "win32" && readMeta()?.manager === "schtasks") {
@@ -1141,7 +1160,7 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
   try {
     const options = { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: childEnv };
     if (viaSystemd) {
-      child = spawn("systemd-run", ["--user", "--collect", ...(requestId ? ["--wait"] : []), `--unit=versekit-update-${Date.now()}`, ...args], options);
+      child = spawn("systemd-run", ["--user", "--collect", ...(requestId ? ["--wait"] : []), `--unit=hifabu-update-${Date.now()}`, ...args], options);
     } else {
       child = spawn(args[0], args.slice(1), options);
     }

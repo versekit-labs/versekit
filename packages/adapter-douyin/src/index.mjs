@@ -757,7 +757,7 @@ export function createAdapter({
     /** 保留手动模式的发布保护。风控暂停时间由 core 管。 */
     respectsPause: true,
     pausedWhy: "抖音要你在发布机的窗口里手动过一下验证",
-    /** 声明：vk publish --dry-run 真的调这里的彩排（本机模拟页上走一遍并截图，真实站点只出计划）。 */
+    /** 声明：hifabu publish --dry-run 真的调这里的彩排（本机模拟页上走一遍并截图，真实站点只出计划）。 */
     dryRunPreview: true,
     ready() {
       const reason = driver.browserReady();

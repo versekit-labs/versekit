@@ -1,5 +1,5 @@
 {
-  "name": "@versekit-app/adapter-bilibili",
+  "name": "@hifabu/adapter-bilibili",
   "version": "0.1.0",
   "private": true,
   "type": "module",

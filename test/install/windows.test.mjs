@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { renderWindowsInstaller } from "../../deploy/hifabu/publish-release.mjs";
+import { legacyWindowsTemplate, useLegacyEntry } from "../../packages/core/test/install-fixtures.mjs";
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -26,7 +27,7 @@ const powershell = (command, options = {}) => {
 
 test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and rolls back using a local release", {
   skip: process.platform !== "win32" && "requires Windows Task Scheduler",
-  timeout: 260_000,
+  timeout: 400_000,
 }, async (t) => {
   const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "Hifabu 安装测试 ")));
   const files = new Map();
@@ -48,7 +49,9 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
   const failedLabel = label + "-failed";
   const node = join(prefix, "node", "node.exe");
   const app = join(prefix, "app");
-  const cli = join(app, "packages", "cli", "src", "vk.mjs");
+  const cliDir = join(app, "packages", "cli", "src");
+  const installedCli = () => join(cliDir, existsSync(join(cliDir, "hifabu.mjs")) ? "hifabu.mjs" : "vk.mjs");
+  const launcher = join(prefix, "bin", "hifabu.cmd");
   const db = join(home, ".local", "state", "versekit", "vk.db");
   const queryTask = async (name) => {
     try {
@@ -77,8 +80,15 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
       HIFABU_PORT: String(occupied),
       HIFABU_NO_OPEN: "1",
       HIFABU_OFFLINE: "1",
+      HIFABU_UPDATE_API: url,
+      HIFABU_UPDATE_HEALTH_TIMEOUT_MS: "4000",
+      HIFABU_UPDATE_START_DELAY_MS: "600000",
     };
-    const command = async (...args) => JSON.parse((await exec(node, [cli, ...args], {
+    // 真的经 bin/hifabu.cmd 运行，更新过程中这份脚本会被替换。
+    const viaLauncher = (args) => exec("cmd.exe", ["/d", "/s", "/c", `""${launcher}" ${args}"`], {
+      env, windowsHide: true, windowsVerbatimArguments: true, timeout: 120_000,
+    });
+    const command = async (...args) => JSON.parse((await exec(node, [installedCli(), ...args], {
       env, windowsHide: true, timeout: 70_000,
     })).stdout);
     service = (...args) => command("service", ...args);
@@ -124,16 +134,25 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
       recursive: true,
       filter: (path) => !["test", "node_modules"].includes(basename(path)),
     });
-    const appCli = join(appDir, "packages", "cli", "src", "vk.mjs");
+    const appCli = join(appDir, "packages", "cli", "src", "hifabu.mjs");
     const cliSource = readFileSync(appCli, "utf8");
     const template = readFileSync(join(root, "deploy", "hifabu", "install-template.ps1"));
     const notes = "发版说明：中文与全角标点。";
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-    const publish = (version, { badDigest = false, badStart = false, missingBiliup = false } = {}) => {
+    const handlers = join(appDir, "packages", "core", "src", "handlers.mjs");
+    const handlersSource = readFileSync(handlers, "utf8");
+    const sourceDir = dirname(appCli);
+    const legacyFiles = ["hifabu.mjs", "vk.mjs", "vk-alias.mjs", "entry.mjs"].map((name) => [join(sourceDir, name), readFileSync(join(sourceDir, name))]);
+    const publish = (version, { badDigest = false, badStart = false, badHealth = false, missingBiliup = false, legacy = false } = {}) => {
+      for (const [file, contents] of legacyFiles) writeFileSync(file, contents);
+      const nowHandler = "now: () => ({ ...store.statusSnapshot() }),";
+      assert.ok(handlersSource.includes(nowHandler));
+      writeFileSync(handlers, badHealth ? handlersSource.replace(nowHandler, 'now: () => { throw new Error("broken health"); },') : handlersSource);
       writeFileSync(join(appDir, "package.json"), json({ ...pkg, version }));
       const anchor = "if (!data.up) process.exitCode = 1;";
       assert.ok(cliSource.includes(anchor));
       writeFileSync(appCli, badStart ? cliSource.replace(anchor, 'throw new Error("fixture: failure after registration");') : cliSource);
+      if (legacy) useLegacyEntry(appDir);
       const archive = join(scratch, "app.tar.gz");
       tar("-czf", basename(archive), basename(appDir));
       const manifest = {
@@ -151,7 +170,7 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
         },
       };
       const manifestText = json(manifest);
-      const installer = renderWindowsInstaller(template, manifest);
+      const installer = renderWindowsInstaller(legacy ? Buffer.from(legacyWindowsTemplate(template.toString("utf8"))) : template, manifest);
       files.set("/install.ps1", readFileSync(join(root, "install.ps1")));
       files.set(`/${version}/manifest.json`, manifestText);
       files.set(`/${version}/install.ps1`, installer);
@@ -173,7 +192,7 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
     assert.ok(!existsSync(failedPrefix));
     assert.ok(!existsSync(failedPrefix + ".install.lock"));
 
-    publish("97.0.1");
+    publish("97.0.1", { legacy: true });
     const installRequestStart = requested.length;
     const installed = await powershell(entry, { env });
     assert.ok(requested.slice(installRequestStart).includes(nodeAssetPath));
@@ -186,7 +205,7 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
     assert.match(installed.stdout.trim().split(/\r?\n/).at(-1), new RegExp(`127\\.0\\.0\\.1:${status.port}.*终端可以关了`));
     assert.equal((await fetch(status.url + "/today")).status, 200);
     assert.ok(await queryTask(label));
-    for (const path of [node, cli, db, join(prefix, "bin", "biliup.exe"), join(prefix, "bin", "hifabu.cmd")]) {
+    for (const path of [node, installedCli(), db, join(prefix, "bin", "biliup.exe"), join(prefix, "bin", "hifabu.cmd")]) {
       assert.ok(existsSync(path), path);
     }
     const entries = async () => (await powershell("[Environment]::GetEnvironmentVariable('Path', 'User')"))
@@ -201,6 +220,36 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
       writeFileSync(join(directory, "keep.txt"), directory);
     }
 
+    // 旧版程序包只有 vk.mjs。安装阶段失败和安装后自检失败，都要回到能用的旧版。
+    const assertLegacy = async () => {
+      assert.equal(build().version, "97.0.1");
+      assert.ok(existsSync(join(cliDir, "vk.mjs")) && !existsSync(join(cliDir, "hifabu.mjs")));
+      const current = JSON.parse((await viaLauncher("service restart")).stdout);
+      assert.ok(current.running && current.reachable);
+      assert.equal((await fetch(current.url + "/api/now")).status, 200);
+      await assert.rejects(viaLauncher("unknown-command"), { code: 2 });
+    };
+    await assertLegacy();
+    const legacyLauncher = readFileSync(launcher, "utf8");
+    publish("97.0.11", { badStart: true });
+    await assert.rejects(powershell(entry, { env }), (error) => {
+      assert.match(error.stderr, /fixture: failure after registration/);
+      assert.match(error.stdout, /已恢复升级前的后台服务/);
+      return true;
+    });
+    assert.equal(readFileSync(launcher, "utf8"), legacyLauncher);
+    await assertLegacy();
+    publish("97.0.12", { badHealth: true });
+    await assert.rejects(viaLauncher("update --now"), (error) => {
+      assert.equal(error.code, 1, error.stdout + error.stderr);
+      const result = JSON.parse(error.stdout);
+      assert.equal(result.rolledBack, true, error.stdout);
+      assert.match(result.reason, /\/api\/now/);
+      return true;
+    });
+    assert.notEqual(readFileSync(launcher, "utf8"), legacyLauncher);
+    await assertLegacy();
+
     publish("97.0.2", { missingBiliup: true });
     const marker = requested.length;
     const upgraded = await powershell(oneLine("/97.0.2/install.ps1"), { env });
@@ -209,6 +258,8 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
     assert.match(upgraded.stdout, /已升级 97\.0\.1 → 97\.0\.2/);
     assert.ok(!requested.slice(marker).includes("/biliup.zip"));
     assert.equal(build().version, "97.0.2");
+    assert.ok(existsSync(join(cliDir, "hifabu.mjs")) && existsSync(join(cliDir, "vk.mjs")));
+    assert.equal((await viaLauncher("--help")).stderr, "");
     assert.ok((await command("group", "list")).groups.some(({ id }) => id === group.id));
     const { checks } = await command("doctor");
     const expectUnavailable = (id, name) => assert.deepEqual(checks.find((check) => check.id === id), {

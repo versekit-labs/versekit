@@ -1,9 +1,9 @@
-# versekit CI —— 四道门禁（BLUEPRINT §3.9 / ARCHITECTURE §12）。
+# Hifabu CI —— 四道门禁（BLUEPRINT §3.9 / ARCHITECTURE §12）。
 #
 # 一个门禁一个 job：哪个 job 红，就知道破的是哪类契约；具体挂掉的断言由
 # scripts/ci/*.mjs 打印在日志里（断言 id + 实际差异 + 怎么修）。
 #
-# 不安装 npm 依赖：versekit 是零依赖（连 eslint/prettier 都不进 devDependencies），
+# 不安装 npm 依赖：Hifabu 是零依赖（连 eslint/prettier 都不进 devDependencies），
 # 没有 node_modules 可装。直接 node 跑，CI 只有「代码对不对」这一件事。
 #
 # Node 22.13：node:sqlite 自 22.13 起默认可用；更早的 22.5–22.12 里 .get() 查不到行
@@ -102,7 +102,7 @@ jobs:
   install-windows:
     name: install / Windows PowerShell 5.1
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      # 真 spawn `node packages/cli/src/vk.mjs commands`，解析 JSON 与注册表逐字段比对。
+      # 真 spawn `node packages/cli/src/hifabu.mjs commands`，解析 JSON 与注册表逐字段比对。
       # 失败信息形如：✗ parity.cli.http … ↳ 怎么修：…
       - name: 三端一致断言（scripts/ci/parity.mjs）
         run: node scripts/ci/parity.mjs

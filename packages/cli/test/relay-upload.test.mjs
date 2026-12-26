@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createRelayServer, hashFile, listDeliveryStatus } from "../../relay/src/index.mjs";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const exec = promisify(execFile);
 const PUSH = "test-maker-token";
 

@@ -4,7 +4,7 @@
 //  - 跑完检查（口径 (c)）：本次测试自己留下的东西必须为 0，有就列出来并失败（同时清掉，免得继续占盘）：
 //      · 独占根目录里还剩的 vk* 目录；
 //      · 测试里直接 mkdir 在 /tmp、系统临时目录（$TMPDIR）下的 vk* 目录（预加载工具记账，见 test-cleanup.mjs）；
-//      · `--user-data-dir` 落在上面这些目录里的 Chrome 进程，以及 HOME 落在本次测试目录里的 vk 服务。
+//      · `--user-data-dir` 落在上面这些目录里的 Chrome 进程，以及 HOME 落在本次测试目录里的 hifabu 服务。
 //    归属按「本次测试进程自己建的」精确认定，而不是「跑完之后 /tmp 下多了什么」：这台机器上常有别的会话同时在跑测试，
 //    它们的目录和 Chrome 不能算进来，更不能误删。系统临时目录下多出来、但认不出归属的 vk* 目录只作提示（不失败、不动）。
 // 独占根目录让「同时起 3 份全量测试」互不误判；测试里写死 /tmp 的 mkdtemp 会被改到根目录里（见 test-cleanup.mjs）。
@@ -121,7 +121,7 @@ if (process.platform === "win32") {
 }
 // 服务可能在 HOME 被删除之后继续运行，检查时也要保留已记账的路径。
 const services = testServiceProcesses(ownedDirs, ["serve", "update"]);
-for (const { pid, home, action } of services) leftovers.push(`vk.mjs ${action} 进程 pid ${pid}（HOME=${home}）`);
+for (const { pid, home, entry, action } of services) leftovers.push(`${entry} ${action} 进程 pid ${pid}（HOME=${home}）`);
 
 const mine = new Set([...vkDirs(root).map((n) => join(root, n)), ...ownedDirs.slice(1).filter(existsSync)]);
 const mineDirs = [...mine];
@@ -170,5 +170,5 @@ if (leftovers.length) {
   for (const l of leftovers) console.error(`  - ${l}`);
   process.exit(code || 1);
 }
-console.log("测试残留检查：通过（临时目录 0、测试 Chrome 0、vk.mjs serve 0）");
+console.log("测试残留检查：通过（临时目录 0、测试 Chrome 0、Hifabu 服务 0）");
 process.exit(code);

@@ -58,9 +58,9 @@ function buildFakeNode() {
   tar(["-czf", join(WORK, "node.tar.gz"), "-C", join(WORK, "node-pkg"), "node"]);
 }
 
-/** 假 versekit：拿当前仓库的程序文件（不含测试和 git）打成 tarball，版本号可改。 */
+/** 假 Hifabu：拿当前仓库的程序文件（不含测试和 git）打成 tarball，版本号可改。 */
 function buildApp(name, version) {
-  const dir = join(WORK, `${name}-src`, "versekit-main");
+  const dir = join(WORK, `${name}-src`, "hifabu-main");
   mkdirSync(dir, { recursive: true });
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   pkg.version = version;
@@ -73,7 +73,7 @@ function buildApp(name, version) {
     mkdirSync(join(dir, "deploy/hifabu"), { recursive: true });
     cpSync(join(ROOT, "deploy/hifabu/install-template.sh"), join(dir, "deploy/hifabu/install-template.sh"));
   }
-  tar(["-czf", join(WORK, `${name}.tar.gz`), "-C", join(WORK, `${name}-src`), "versekit-main"]);
+  tar(["-czf", join(WORK, `${name}.tar.gz`), "-C", join(WORK, `${name}-src`), "hifabu-main"]);
 }
 
 function buildComponent(name) {
@@ -213,7 +213,7 @@ test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node �
   assert.equal(lines.at(-1), `装好了，控制台地址 http://127.0.0.1:${main.port}，终端可以关了`, r.stderr);
 
   const prefix = join(main.home, ".versekit");
-  for (const f of ["node/bin/node", "app/packages/cli/src/vk.mjs", "bin/vk"]) assert.ok(existsSync(join(prefix, f)), `缺 ${f}`);
+  for (const f of ["node/bin/node", "app/packages/cli/src/hifabu.mjs", "app/packages/cli/src/vk.mjs", "bin/hifabu", "bin/vk"]) assert.ok(existsSync(join(prefix, f)), `缺 ${f}`);
   assert.equal(readFileSync(join(prefix, "app/release-manifest.json"), "utf8"), releases[FIRST][`/${FIRST}/manifest.json`]);
   assert.ok(existsSync(join(main.home, ".local/state/versekit/vk.db")), "vk init 应该建库");
   assert.equal(await status(main.port), 200);
@@ -231,7 +231,7 @@ test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node �
   assert.match(readFileSync(rc, "utf8"), new RegExp(`export PATH="${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/bin:\\$PATH"`));
 
   assert.deepEqual(readdirSync(join(prefix, "bin")).sort(), ["hifabu", "vk"]);
-  // 装好的 vk 可以直接用。
+  // 装好的 hifabu 可以直接用。
   const v = await sh(main, vkOf(main), ["service", "status"]);
   const st = JSON.parse(v.stdout);
   assert.equal(st.running, true);
@@ -496,7 +496,7 @@ test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且�
   const prefix = join(h.home, ".versekit");
   const source = join(WORK, "source.tar.gz");
   const start = hits.length;
-  const r = await sh(h, "bash", [join(WORK, "source-src/versekit-main/install.sh")], {
+  const r = await sh(h, "bash", [join(WORK, "source-src/hifabu-main/install.sh")], {
     env: { VERSEKIT_UPDATE: "1", VERSEKIT_APP_URL: pathToFileURL(source).href, VERSEKIT_APP_COMMIT: B },
   });
   assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -597,17 +597,17 @@ test("ACC-install-06：export-ignore 之后的程序包 ≤ 5MB，只含运行�
     assert.ok(!names.some((n) => n.startsWith(bad)), `不该打进包：${bad}`);
   }
   assert.ok(!names.some((n) => /^packages\/[^/]+\/test\//.test(n)), "各包 test 不该打进包");
-  for (const need of ["package.json", "packages/cli/src/vk.mjs", "packages/core/src/schema.sql", "scripts/demo-seed.mjs"]) {
+  for (const need of ["package.json", "packages/cli/src/hifabu.mjs", "packages/cli/src/vk.mjs", "packages/core/src/schema.sql", "scripts/demo-seed.mjs"]) {
     assert.ok(names.includes(need), `缺运行必需文件 ${need}`);
   }
   assert.ok(names.some((n) => n.startsWith("packages/web/public/")), "控制台静态页要在包里");
 
-  // 解压后在临时 HOME 里真跑：vk init → doctor → serve（控制台各页 200）。
+  // 解压后在临时 HOME 里真跑：hifabu init → doctor → serve（控制台各页 200）。
   const dir = join(WORK, "slim-x");
   mkdirSync(dir, { recursive: true });
   tar(["-xf", out, "-C", dir]);
   const h = await newHome(t);
-  const vk = join(dir, "packages/cli/src/vk.mjs");
+  const vk = join(dir, "packages/cli/src/hifabu.mjs");
   const run = (args) => spawnSync(process.execPath, ["--no-warnings", vk, ...args], { env: h.env, encoding: "utf8", cwd: dir });
   const init = run(["init"]);
   assert.equal(init.status, 0, init.stdout + init.stderr);

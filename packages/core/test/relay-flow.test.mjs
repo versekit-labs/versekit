@@ -53,7 +53,7 @@ let freeBytes = 50 * 1024 ** 3;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cli = async (...args) => {
-  const vk = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+  const vk = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
   return (await promisify(execFile)(process.execPath, [vk, ...args], { env: process.env })).stdout;
 };
 

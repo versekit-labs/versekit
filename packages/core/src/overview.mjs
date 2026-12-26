@@ -2,7 +2,7 @@
 //
 // 原型 docs/design/store.js 里的 aggregate() / conflicts() / counts() 已经在 schedule.mjs 落地；
 // 这里补上剩下的那一半：当前组、组列表、账号、数据新鲜度、口径化计数，以及跨组只读矩阵。
-// Web 和 CLI 都只读这一份结果，页面数字、`vk --json` 与 `/api` 才不会各算一遍。
+// Web 和 CLI 都只读这一份结果，页面数字、`hifabu --json` 与 `/api` 才不会各算一遍。
 //
 // 计数口径（ACC-overview-01 的「数字带口径」）：
 //   works     = 在用账号的 publish 关联到的 work 去重计数
@@ -516,7 +516,7 @@ export function statsWithBaseline(rows) {
   return enriched.map(({ accountId, ...row }) => row); // accountId 是内部键，不外泄
 }
 
-// ------------------------------------------------------------------ vk today（ACC-v2-today-01）
+// ------------------------------------------------------------------ hifabu today（ACC-v2-today-01）
 
 export const TODAY_DEFINITIONS = {
   awaiting: "等确认的作品：有平台稿待确认、待手动处理或留在平台草稿中的作品，按成片分；「这支先不发」的不催",

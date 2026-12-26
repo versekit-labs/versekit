@@ -1,4 +1,4 @@
-// #311 系统页「通知」：整条接飞书的路径，用真实 vk 守护进程 + 假的 lark-cli（不碰任何真实飞书账号）。
+// #311 系统页「通知」：整条接飞书的路径，用真实 hifabu 守护进程 + 假的 lark-cli（不碰任何真实飞书账号）。
 // 页面只调命令（三端一致律），这里就按页面的方式调 HTTP：每一步状态自己往下走，没有「我弄好了」。
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const posixOnly = process.platform === "win32" && "requires a POSIX shebang lark-cli fixture";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const FAKE = fileURLToPath(new URL("./fixtures/fake-lark.mjs", import.meta.url));
 const FIXTURE_NETWORK = new URL("./fixtures/feishu-test-network.mjs", import.meta.url).href;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

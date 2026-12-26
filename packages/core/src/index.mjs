@@ -58,7 +58,7 @@ let cache = { path: null, write: null, read: null };
 /**
  * Open the database.
  *
- * `readonly: true` must never create a file: `vk doctor` runs before `vk init` and a doctor run
+ * `readonly: true` must never create a file: `hifabu doctor` runs before `hifabu init` and a doctor run
  * that leaves an empty `vk.db` behind would make `isInitialised()` lie forever after. So a
  * read-only open checks the file first and otherwise refuses with the sentence the person needs.
  */
@@ -330,7 +330,7 @@ export function getMeta(key) {
 
 /**
  * "Initialised" means the schema is there, not merely that a file exists. The old check let one
- * `vk doctor` (which used to open a writable connection) flip this to true on an empty database.
+ * `hifabu doctor` (which used to open a writable connection) flip this to true on an empty database.
  */
 export function isInitialised() {
   const p = paths();

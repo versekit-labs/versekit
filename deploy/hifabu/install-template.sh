@@ -317,7 +317,7 @@ main() {
   mkdir "$TMP/app-x"
   tar -xzf "$TMP/app.tar.gz" -C "$TMP/app-x" --strip-components=1 ||
     die "Hifabu 程序包解压失败" "检查磁盘空间并重新运行"
-  [ -f "$TMP/app-x/packages/cli/src/vk.mjs" ] && [ -f "$TMP/app-x/package.json" ] ||
+  [ -f "$TMP/app-x/packages/cli/src/hifabu.mjs" ] && [ -f "$TMP/app-x/packages/cli/src/vk.mjs" ] && [ -f "$TMP/app-x/package.json" ] ||
     die "程序包缺少 Hifabu CLI 或 package.json" "重新下载安装包"
   local NEW_VERSION STAGED_NODE="$TMP/node-x/bin/node"
   if [ "$LEGACY" = 1 ]; then STAGED_NODE="$PREFIX/node/bin/node"; fi
@@ -400,7 +400,10 @@ main() {
 if [ "${0##*/}" = vk ]; then printf '%s\n' 'vk 已改名为 hifabu' >&2; fi
 bin="$(CDPATH= cd "$(dirname "$0")" && pwd -P)" || exit 1
 PATH="$bin:$PATH"; export PATH
-exec "$bin/../node/bin/node" --no-warnings "$bin/../app/packages/cli/src/vk.mjs" "$@"
+# 旧版更新程序回滚时不重写这份脚本，旧程序目录里只有 vk.mjs。
+cli="$bin/../app/packages/cli/src/hifabu.mjs"
+[ -f "$cli" ] || cli="$bin/../app/packages/cli/src/vk.mjs"
+exec "$bin/../node/bin/node" --no-warnings "$cli" "$@"
 EOF
   chmod +x "$HIFABU.new"
   mv -f "$HIFABU.new" "$HIFABU"
@@ -469,7 +472,7 @@ EOF
     if [ -f "$rc" ] && grep -qF '# >>> versekit >>>' "$rc"; then return 0; fi
     {
       [ -s "$rc" ] && printf '\n'
-      printf '# >>> versekit >>>\n# 由 versekit 安装脚本添加；hifabu service uninstall 会删掉这一段\nexport PATH="%s/bin:$PATH"\n# <<< versekit <<<\n' "$PREFIX"
+      printf '# >>> versekit >>>\n# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这一段\nexport PATH="%s/bin:$PATH"\n# <<< versekit <<<\n' "$PREFIX"
     } >>"$rc"
   }
   local SHELL_NAME; SHELL_NAME="$(basename "${SHELL:-}")"
@@ -480,7 +483,7 @@ EOF
     fish)
       RC_FILE=""
       [ "$UPDATING" = 1 ] || { mkdir -p "$HOME/.config/fish/conf.d"
-      printf '# 由 versekit 安装脚本添加；hifabu service uninstall 会删掉这个文件\nfish_add_path "%s/bin"\n' "$PREFIX" >"$HOME/.config/fish/conf.d/versekit.fish"; }
+      printf '# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这个文件\nfish_add_path "%s/bin"\n' "$PREFIX" >"$HOME/.config/fish/conf.d/versekit.fish"; }
       ;;
     *) RC_FILE="$HOME/.profile" ;;
   esac

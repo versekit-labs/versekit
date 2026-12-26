@@ -1,4 +1,4 @@
-// vk 命令行走通 TikTok 官方接口（#143）：真实 vk 子进程 + 真实守护进程 + 本地 mock 的 TikTok。
+// hifabu 命令行走通 TikTok 官方接口（#143）：真实 hifabu 子进程 + 真实守护进程 + 本地 mock 的 TikTok。
 // CLI 先行：授权、查创作者设置、填发布设置、Post / 送草稿箱、隐私没选时拒绝，都从命令行能做。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ process.env.HIFABU_NO_BROWSER = "1";
 process.env.HIFABU_TIKTOK_BACKOFF_MS = "1";
 process.env.HIFABU_TIKTOK_POLL_MS = "1";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { loadAdapters, buildHandlers, setLoginRecording } = await import("../../core/src/adapters.mjs");
@@ -48,7 +48,7 @@ after(async () => {
   rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
-/** 跑一条 vk 命令；onStderr 能在命令还在等的时候拿到输出（比如授权链接）。 */
+/** 跑一条 hifabu 命令；onStderr 能在命令还在等的时候拿到输出（比如授权链接）。 */
 function vk(args, { onStderr } = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [VK, ...args], { env: process.env });

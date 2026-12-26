@@ -12,7 +12,7 @@ export const requireString = (value, field, { max = 500 } = {}) => {
 
 /**
  * 清单的校验与规整：只看清单本身，不碰库、不看文件在不在。work.add 入库前用它，
- * 制作机 `vk work push` 上传前也用它。支持接收超限文案的发布机会保留原文，在确认时处理。
+ * 制作机 `hifabu work push` 上传前也用它。支持接收超限文案的发布机会保留原文，在确认时处理。
  */
 export function checkWorkPlan({ title, source = null, cuts, ai_generated }, { onCopyViolation, deliveryV1 = false, allowCopyOverlimit = false } = {}) {
   const t = requireString(title, "作品标题", { max: 200 });
@@ -100,12 +100,12 @@ export const BUILTIN_COVER_SLOTS = Object.freeze({
 
 // ------------------------------------------------------------------ 平台文案（ACC-v2-copy-01）
 //
-// 各平台的标题、正文、话题在入库时由 Claude 写好、随清单交来；versekit 不接 LLM。
-// 限制只在这张表里写一次：入库、生成平台稿、`vk doctor` 都读它。超限一律拒绝并指出平台与字段，
+// 各平台的标题、正文、话题在入库时由 Claude 写好、随清单交来；Hifabu 不接 LLM。
+// 限制只在这张表里写一次：入库、生成平台稿、`hifabu doctor` 都读它。超限一律拒绝并指出平台与字段，
 // 不悄悄截断。长度按字符（码点）算。
 //   title / body / tags:{max,each}  分开计
 //   combined                        标题 + 正文 + 话题（带 #）合计
-//   verified:false                  查不到官方数字：不校验，只在 `vk doctor` 里列出
+//   verified:false                  查不到官方数字：不校验，只在 `hifabu doctor` 里列出
 export const COPY_LIMITS = Object.freeze({
   bilibili: { label: "B站", title: 80, body: 2000, tags: { max: 10, each: 20 } },
   xiaohongshu: { label: "小红书", title: 20, body: 1000, tags: { max: 10 } },

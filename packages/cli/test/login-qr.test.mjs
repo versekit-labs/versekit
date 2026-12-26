@@ -1,6 +1,6 @@
 // #101 小红书扫码登录 + #112 CLI 参数解析的回归测试。
 //
-//   · ACC-account-08：`vk account login <id> --phone <手机号>` / `--code <验证码>` 必须被正确解析
+//   · ACC-account-08：`hifabu account login <id> --phone <手机号>` / `--code <验证码>` 必须被正确解析
 //     （#112：两者不在带值参数表里，被当成布尔，值丢了）。这里只测解析与分派，绝不真的发短信。
 //   · ACC-account-06/07：扫码页面操作（切到扫码、取码、过期换新、已扫待确认、风控）在假页面上跑，
 //     假页面复刻 2026-11-14 真机看到的结构：右上角 64px 的 data:image 图标、160px 的二维码图片。
@@ -217,7 +217,7 @@ test("页面改版（没有切换图标）：switchToQr 抛出人话，不静默
 // 回归：扫码成功、风控和异常都能交给守护进程记现场。
 test("扫码会话用 daemon 的日志核对身份，用统一的失败事件记录错误", async () => {
   const { readFileSync } = await import("node:fs");
-  const src = readFileSync(new URL("../src/vk.mjs", import.meta.url), "utf8");
+  const src = readFileSync(new URL("../src/hifabu.mjs", import.meta.url), "utf8");
   assert.match(src, /bindIdentity: \(tab\) => bindXhsIdentity\(accountId, tab, log\)/);
   assert.match(src, /adapter.loginQr\(\{ accountId, onFailure: reportLoginFailure\(account\) \}\)/);
   assert.match(src, /type: "account.login_failed"/);
@@ -225,7 +225,7 @@ test("扫码会话用 daemon 的日志核对身份，用统一的失败事件记
 
 test("ACC-v3-egress-03 / ACC-sysfix-06 小红书扫码、窗口、短信登录都记录成功时间和出口基线", async () => {
   const { readFileSync } = await import("node:fs");
-  const src = readFileSync(new URL("../src/vk.mjs", import.meta.url), "utf8");
+  const src = readFileSync(new URL("../src/hifabu.mjs", import.meta.url), "utf8");
   assert.match(src, /import \{[^}]*\bnotifyLogin\b[^}]*\} from "..\/..\/core\/src\/adapters\.mjs"/);
   assert.equal([...src.matchAll(/await recordConfirmedLogin\(accountId,/g)].length, 3);
   const [source] = src.match(/^function recordConfirmedLogin\([\s\S]+?^}/m);

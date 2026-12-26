@@ -7,13 +7,12 @@
 import { request } from "node:http";
 import { spawn } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { paths, isInitialised } from "../../core/src/index.mjs";
 import { findCommand } from "../../core/src/commands.mjs";
 import { DAEMON_START_TIMEOUT_MS, daemonSocketAddress, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
 import { ROUTES } from "../../core/src/routes.mjs";
+import { cliEntry } from "./entry.mjs";
 
-const CLI = fileURLToPath(new URL("./vk.mjs", import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Fills `/api/publishes/:publishId/retry` from the args, and returns what is left for body/query. */
@@ -112,7 +111,7 @@ export async function ensureDaemon({ timeoutMs = DAEMON_START_TIMEOUT_MS, port =
           // already have reserved this home without a listening socket.
           if (!daemonStartingPid(socketPath) && await probeDaemonSocket(socketPath) === "absent") {
             log("守护进程没在跑，正在拉起…");
-            const args = [CLI, "serve", ...(port != null ? ["--port", String(port)] : []), ...(lan ? ["--lan"] : [])];
+            const args = [cliEntry(), "serve", ...(port != null ? ["--port", String(port)] : []), ...(lan ? ["--lan"] : [])];
             const fd = openSync(paths().log, "a", 0o600);
             try {
               const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: process.env });

@@ -217,7 +217,7 @@ function statsSources(raw) {
 }
 
 /**
- * TikTok 接口字段 → versekit 的统一指标。只认白名单，未知键直接丢；缺失 ≠ 0。
+ * TikTok 接口字段 → Hifabu 的统一指标。只认白名单，未知键直接丢；缺失 ≠ 0。
  * 同时接受页面原始 stats、包着 stats 的 item，以及已经归一化过的对象，方便复用。
  */
 export function normaliseMetrics(raw) {

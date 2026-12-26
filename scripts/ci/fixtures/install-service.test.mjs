@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { installTestScope } from "../../../packages/core/test/install-fixtures.mjs";
 
-// Start a detached grandchild, as the installer does. The fake vk.mjs only
+// Start a detached grandchild, as the installer does. The fake CLI only
 // keeps the process alive so the test runner can check its command and HOME.
 const launcher = `
   const { spawn } = require("node:child_process");
@@ -22,7 +22,7 @@ const launcher = `
 `;
 
 function command(home, mode) {
-  const entry = join(home, "vk.mjs");
+  const entry = join(home, process.env.HIFABU_FIXTURE_ENTRY);
   writeFileSync(entry, `
     import { writeFileSync } from "node:fs";
     writeFileSync(process.env.HIFABU_FIXTURE_PIDFILE, JSON.stringify({ pid: process.pid, home: process.env.HOME }));

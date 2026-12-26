@@ -708,7 +708,7 @@ test("ACC-acct-iso-05/06：官方接口换号清授权令牌：这个账号的�
   assert.equal(existsSync(credentialPath(refA)), false, "这个账号的令牌文件已删");
   assert.equal(existsSync(credentialPath(refB)), true, "别的账号的令牌不动");
   assert.equal(adapterModule.default.logout({ accountId: a.accountId, credentialRef: refA }).removed, false, "重复清不报错");
-  db().prepare("UPDATE account SET credential_ref = NULL WHERE id=?").run(a.accountId); // vk 的 logout 同步清账号行
+  db().prepare("UPDATE account SET credential_ref = NULL WHERE id=?").run(a.accountId); // hifabu 的 logout 同步清账号行
   await assert.rejects(checkAccount(adapters, a.accountId), (err) => err.code === "auth", "清掉令牌后 check 判需要重新登录");
   assert.equal(db().prepare("SELECT state FROM account WHERE id=?").get(a.accountId).state, "expired", "状态变没连上");
   assert.equal((await checkAccount(adapters, b.accountId)).state, "ok", "别的账号照常");

@@ -1,5 +1,5 @@
-// 视频号在命令行：`vk account show` 的登录时长、`vk account checktime` 设每天检查的钟点（ACC-shipinhao-04/05）。
-// 真实 vk 子进程 + 真实守护进程；视频号的登录记录用假时钟写进事件，不碰任何平台。
+// 视频号在命令行：`hifabu account show` 的登录时长、`hifabu account checktime` 设每天检查的钟点（ACC-shipinhao-04/05）。
+// 真实 hifabu 子进程 + 真实守护进程；视频号的登录记录用假时钟写进事件，不碰任何平台。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -12,7 +12,7 @@ const HOME = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", 
 process.env.HIFABU_HOME = HOME;
 process.env.HIFABU_NO_BROWSER = "1";
 
-const VK = fileURLToPath(new URL("../src/vk.mjs", import.meta.url));
+const VK = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const core = await import("../../core/src/index.mjs");
 const store = await import("../../core/src/store.mjs");
 const { checkAccount } = await import("../../core/src/adapters.mjs");

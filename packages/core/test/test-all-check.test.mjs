@@ -48,9 +48,9 @@ test("ACC-brand-05 npm test 支持文件筛选变量", () => {
   assert.match(r.stdout, /^# tests 1$/m);
 });
 
-for (const mode of ["leak", "timeout"]) {
-  test(`ACC-testenv-04：${mode === "leak" ? "遗留服务即使 HOME 已删也会报出" : "安装器超时后清理临时 HOME 与后台服务"}`, (t) => {
-    const pidFile = join(sandbox, `${mode}.pid`);
+for (const [mode, entry] of [["leak", "hifabu.mjs"], ["leak", "vk.mjs"], ["timeout", "hifabu.mjs"], ["timeout", "vk.mjs"]]) {
+  test(`ACC-testenv-04 ${entry}：${mode === "leak" ? "遗留服务即使 HOME 已删也会报出" : "安装器超时后清理临时 HOME 与后台服务"}`, (t) => {
+    const pidFile = join(sandbox, `${mode}-${entry}.pid`);
     const home = mode === "leak" ? join(sandbox, "vk-service-leak") : "";
     const r = spawnSync(process.execPath, [runner, "--test-reporter=tap"], {
       cwd: repo,
@@ -61,6 +61,7 @@ for (const mode of ["leak", "timeout"]) {
         HIFABU_TEST_ALL_SCAN: sandbox,
         HIFABU_LEAVE_DIR: home,
         HIFABU_FIXTURE_PIDFILE: pidFile,
+        HIFABU_FIXTURE_ENTRY: entry,
       },
     });
     const { pid, home: serviceHome } = JSON.parse(readFileSync(pidFile, "utf8"));
@@ -68,10 +69,10 @@ for (const mode of ["leak", "timeout"]) {
     assert.equal(r.status, 1, r.stdout + r.stderr);
     if (mode === "leak") {
       assert.match(r.stderr, /测试残留检查失败/);
-      assert.ok(r.stderr.includes(`vk.mjs serve 进程 pid ${pid}（HOME=${home}）`), r.stderr);
+      assert.ok(r.stderr.includes(`${entry} serve 进程 pid ${pid}（HOME=${home}）`), r.stderr);
     } else {
       assert.match(r.stdout, /testTimeoutFailure/);
-      assert.match(r.stdout, /测试残留检查：通过.*vk\.mjs serve 0/);
+      assert.match(r.stdout, /测试残留检查：通过.*Hifabu 服务 0/);
     }
     assert.ok(!existsSync(serviceHome));
     assert.deepEqual(testServiceProcesses([serviceHome]), []);
