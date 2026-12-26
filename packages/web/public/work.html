@@ -222,7 +222,14 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const noFailureReason = "没发出去，原因没记下来";
   // 线路错误在有提交记录时会转成 result_unconfirmed，缺组件则发生在投稿前。
   const beforeSubmission = new Set(["component_missing", "route_unknown", "route_conflict"]);
-  const canRetryFailure = (p) => beforeSubmission.has(p.error?.code) && !p.url && p.publishedAt == null;
+  function canRetryFailure(p) {
+    if (p.url || p.publishedAt != null) return false;
+    if (beforeSubmission.has(p.error?.code)) return true;
+    // resolvePublishAsset() 在调用适配器前抛出的错误明确记录了「没有调用平台」。
+    const { code, message } = p.error ?? {};
+    return code === "asset_invalid" && message?.startsWith(`平台稿 ${p.id} `) &&
+      /[，；]没有调用平台(?:[，。]|$)/.test(message);
+  }
   const retryButton = (p, cls) => `<button class="${cls}" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
   const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
 
@@ -232,6 +239,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       .replace(/(?:错误码|\berror[_ ]?code|\bcode)\s*[:：=]\s*["']?[\w-]+["']?/gi, "");
     if (/^[a-z0-9_-]+$/i.test(code ?? "")) {
       reason = reason.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");
+    }
+    if (code === "asset_invalid") {
+      // 这些适配器文案把未经引号包裹的本地路径作为整段后缀。
+      reason = reason.replace(/^(\s*(?:找不到(?:视频文件|成片|素材(?:文件)?)|视频文件是空的|(?:成片|封面)不存在|TikTok 拒收这个视频)：)[\s\S]+$/, "$1文件");
     }
     return reason
       .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+/gi, (url) => url.split(/[?#]/, 1)[0])
