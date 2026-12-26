@@ -177,7 +177,8 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       if (script.noCode === accountId) return { mode: "qr", state: "failed", reason: "qr_timeout", note: "二维码没加载出来。请重试。" };
       return { mode: "qr", state: "waiting", qr: QR };
     },
-    "account.login.status": async ({ accountId }) => {
+    "account.login.status": async ({ accountId, background }) => {
+      if (background) return { startIdSupported: true };
       script.polls++;
       if (script.unified) {
         if (script.verify === accountId) return { mode: "qr", state: "failed", reason: "verification_required" };

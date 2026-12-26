@@ -301,10 +301,31 @@ async function sendTestCard(binding) {
 // 网页登录会话：验证码要跨两次请求，标签页得留在内存里。
 // 只放进程内存，不落库；daemon 重启就失效，这是有意的（验证码是一次性的）。
 const loginSessions = new Map();
+const LOGIN_OPEN_TIMEOUT_MS = 60_000;
+const WINDOW_START_RETENTION_MS = 300_000;
+const WINDOW_START_ACCOUNT_LIMIT = 64;
+const WINDOW_START_TOTAL_LIMIT = 1024;
+const WINDOW_START_ID = /^[a-zA-Z0-9_-]{16,64}$/;
+const LOGIN_OPEN_STEPS = {
+  queue: ["等浏览器名额", "等其他账号用完浏览器，再重试。"],
+  launch: ["启动浏览器", "到发布机确认 Chrome 能打开，再重试。"],
+  page: ["打开登录页", "到发布机检查网络连接，再重试。"],
+};
+
+function loginOpenError(stage, { timeout = false, browserInUse = false } = {}) {
+  const [step, next] = LOGIN_OPEN_STEPS[stage];
+  const code = `login_open_${timeout ? "timeout" : "failed"}_${stage}`;
+  const hint = browserInUse ? "这个账号的浏览器正在使用，等它用完后再重试。" : next;
+  return Object.assign(new Error(`打开登录窗口${timeout ? "超时" : "失败"}（${step}）。${hint}`), { code });
+}
+
+const loginOpenCanceled = () => Object.assign(new Error("已取消打开登录窗口。"), { code: "login_open_canceled" });
+const loginOpenStale = () => Object.assign(new Error("这已不是当前登录，请重新打开登录窗口。"), { code: "login_open_stale" });
 
 function rememberLogin(account, session = {}) {
   Object.assign(session, { activityAt: Date.now(), wasOk: account.state === "ok", lastOkAt: account.last_ok_at });
   loginSessions.set(account.id, session);
+  return session;
 }
 
 const reportLoginFailure = (account) => ({ error_code, note }) => emit({
@@ -366,8 +387,9 @@ const XHS_LOGIN = LOGIN_URL.xiaohongshu;
  * 同一个小红书号已经接在别的账号上时返回人话，调用方不得把这个账号标成正常。
  * 读不到 id 只记日志、不阻断（没法核对，不等于串号）。
  */
-async function bindXhsIdentity(accountId, tab, log = () => {}) {
+async function bindXhsIdentity(accountId, tab, log = () => {}, active = () => true) {
   const uid = await readCreatorId(tab).catch(() => null);
+  if (!active()) return { ok: false };
   if (!uid) {
     log(`[identity] ${accountId} 没读到创作者 id，跳过串号核对`);
     return { ok: true, uid: null };
@@ -394,6 +416,117 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   // 没有的继续走下面写死的网页登录地址。命令定义不新增，复用 account.login.* / account.reauth。
   const adapterOf = (platform) => adapters.find((a) => a.platform === platform)?.adapter ?? null;
   const windowOpenings = new Map();
+  const windowResults = new Map();
+  const windowStarts = new Map();
+  const qrWindowTransitions = new Map();
+  const staleWindow = { state: "idle", mode: "manual", note: "这次登录已结束，请重新打开登录窗口。" };
+
+  function openingStatus(opening) {
+    return {
+      state: "pending", mode: "manual", openingState: "opening", openingStage: opening.stage,
+      attemptId: opening.id, remainingMs: Math.max(0, opening.deadline - Date.now()),
+    };
+  }
+
+  function windowStatus(accountId, attempt) {
+    if (!attempt) return { ...staleWindow, openingState: "stale" };
+    if (attempt.state === "opening") return openingStatus(attempt);
+    if (attempt.state === "opened") return {
+      state: "pending", openingState: "opened", active: loginSessions.get(accountId)?.windowOpening === attempt,
+      ...attempt.result,
+    };
+    const { code, message } = attempt.error;
+    return {
+      state: attempt.state === "canceled" ? "idle" : "failed", mode: "manual",
+      openingState: attempt.state, openingStage: attempt.stage, attemptId: attempt.id, reason: code, note: message,
+    };
+  }
+
+  function stopWindowOpening(accountId, opening, error) {
+    if (windowOpenings.get(accountId) !== opening) return;
+    windowOpenings.delete(accountId);
+    opening.error = error;
+    opening.endedAt = Date.now();
+    opening.state = error.code === "login_open_canceled" ? "canceled"
+      : error.code.startsWith("login_open_timeout_") ? "timeout" : "failed";
+    opening.controller.abort(error);
+    opening.stopped.reject(error);
+  }
+
+  function stopWindowSession(accountId, session) {
+    loginSessions.delete(accountId);
+    const attempt = session.windowOpening;
+    attempt.state = "canceled";
+    attempt.error = loginOpenCanceled();
+    attempt.endedAt = Date.now();
+    attempt.controller.abort(attempt.error);
+  }
+
+  function windowAttemptActive(accountId, attempt) {
+    return attempt && (windowOpenings.get(accountId) === attempt ||
+      (loginSessions.get(accountId)?.windowOpening === attempt && !attempt.tab?.closed));
+  }
+
+  function sweepWindowStarts() {
+    const now = Date.now();
+    let count = 0;
+    for (const [accountId, starts] of windowStarts) {
+      for (const [startId, record] of starts) {
+        const attempt = record.attempt;
+        if (!windowAttemptActive(accountId, attempt)) {
+          record.expiresAt ??= (attempt?.endedAt ?? now) + WINDOW_START_RETENTION_MS;
+          if (record.expiresAt <= now) starts.delete(startId);
+        }
+      }
+      if (!starts.size) windowStarts.delete(accountId);
+      count += starts.size;
+    }
+    return count;
+  }
+
+  function reserveWindowStart(accountId, startId, count, canceledId) {
+    const starts = windowStarts.get(accountId) ?? new Map();
+    const reserveCanceled = canceledId && !starts.has(canceledId);
+    const slots = reserveCanceled ? 2 : 1;
+    if (starts.size + slots > WINDOW_START_ACCOUNT_LIMIT || count + slots > WINDOW_START_TOTAL_LIMIT) {
+      throw Object.assign(new Error("登录请求太多，请稍等几分钟再重试。"), { code: "login_open_start_limit" });
+    }
+    if (reserveCanceled) starts.set(canceledId, { expiresAt: Date.now() + WINDOW_START_RETENTION_MS });
+    const record = {};
+    starts.set(startId, record);
+    windowStarts.set(accountId, starts);
+    return record;
+  }
+
+  function rememberCanceledStart(accountId, startId, count) {
+    if (!WINDOW_START_ID.test(startId) || windowStarts.get(accountId)?.has(startId)) return;
+    reserveWindowStart(accountId, startId, count).expiresAt = Date.now() + WINDOW_START_RETENTION_MS;
+  }
+
+  function findWindowAttempt(accountId, id) {
+    const last = windowResults.get(accountId);
+    if (last?.id === id) return last;
+    const starts = windowStarts.get(accountId);
+    const attempt = starts?.get(id)?.attempt;
+    if (attempt) return attempt;
+    if (starts) {
+      for (const record of starts.values()) {
+        if (record.attempt?.id === id) return record.attempt;
+      }
+    }
+  }
+
+  function cancelCurrentWindow(accountId, attempt) {
+    if (windowOpenings.get(accountId) === attempt) {
+      stopWindowOpening(accountId, attempt, loginOpenCanceled());
+      return true;
+    }
+    const session = loginSessions.get(accountId);
+    if (session?.windowOpening !== attempt) return false;
+    stopWindowSession(accountId, session);
+    return true;
+  }
+
   // 短信登录和重新登录要等页面开好才记会话，开的过程中也算占用。
   const loginStarting = new Map();
   async function whileStartingLogin(accountId, start) {
@@ -461,43 +594,36 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     return true;
   }
 
-  async function continueVerification(account, adapter, session) {
-    const accountId = account.id;
-    const next = "已在发布机打开登录窗口，请继续这次验证。";
-    try {
-      const verification = await adapter.takeQrVerification({ accountId });
-      if (loginSessions.get(accountId) !== session) throw new Error("验证已结束");
-      if (!verification) return null;
-      let windowTab;
-      let response;
-      if (typeof adapter.login === "function") {
-        const result = await adapter.login({
-          accountId, credentialRef: account.credential_ref ?? null, verificationUrl: verification.url,
-        });
-        response = { url: result?.url ?? null, mode: result?.mode ?? "browser" };
-      } else {
-        windowTab = await openLoginBrowser(account.platform, verification);
-        response = { url: LOGIN_URL[account.platform] };
+  async function prepareWindow(accountId, adapter, signal) {
+    // 已结束的打开请求可以退出，但同账号的二维码页要等上一轮收完。
+    await qrWindowTransitions.get(accountId)?.catch(() => {});
+    signal.throwIfAborted();
+    const session = loginSessions.get(accountId);
+    if (session?.mode !== "qr") return null;
+    const transition = (async () => {
+      try {
+        const verification = await adapter?.takeQrVerification?.({ accountId });
+        if (!verification) await adapter?.cancelQrLogin?.({ accountId });
+        await session.finishing;
+        return verification ?? null;
+      } finally {
+        if (loginSessions.get(accountId) === session) loginSessions.delete(accountId);
+        qrWindowTransitions.delete(accountId);
       }
-      if (loginSessions.get(accountId) !== session) {
-        await closeAccount(accountId);
-        throw new Error("验证已结束");
-      }
-      rememberLogin(account, { windowTab });
-      // 验证地址可能带一次性参数，公开结果仍只给平台登录首页。
-      return { opened: true, ...response, next };
-    } catch {
-      if (loginSessions.get(accountId) === session) loginSessions.delete(accountId);
-      const note = "打不开验证窗口，请重新扫码。";
-      reportLoginFailure(account)({ error_code: "verification_window_unavailable", note });
-      throw new Error(note);
-    }
+    })();
+    qrWindowTransitions.set(accountId, transition);
+    return transition;
   }
 
   /** 退出登录与换号共用：浏览器资料 + 平台凭据文件 + 官方接口令牌，一个都不留。 */
   async function logoutEverything(accountId, what) {
     const account = getAccount(accountId);
     if (!account) throw new Error(`没有这个账号：${accountId}`);
+    const opening = windowOpenings.get(accountId);
+    if (opening) stopWindowOpening(accountId, opening, loginOpenCanceled());
+    const session = loginSessions.get(accountId);
+    if (session?.windowOpening) stopWindowSession(accountId, session);
+    windowResults.delete(accountId);
     // 平台凭据：适配器自己知道文件在哪；账号行的 credential_ref 清空，发布与检查就不会再用旧号。
     const adapter = adapterOf(account.platform);
     await cancelQr(accountId, adapter);
@@ -543,44 +669,131 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     // 正在开窗口或登录没做完的账号：队列不打开它们的作品列表。
     loginBusyAccounts: () => [...windowOpenings.keys(), ...loginStarting.keys(), ...updates.activeLoginAccounts(loginSessions, getAccount)],
 
-    "account.login.open": async ({ accountId }) => {
+    "account.login.open": async ({ accountId, attemptId, background = false, startId, replaceAttemptId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
+      if (attemptId) {
+        const existing = windowOpenings.get(accountId);
+        if (existing?.id === attemptId) return background ? openingStatus(existing) : existing.promise;
+        const last = windowResults.get(accountId);
+        if (last?.id !== attemptId) throw loginOpenStale();
+        if (background) return windowStatus(accountId, last);
+        if (last.error) throw last.error;
+        return last.promise;
+      }
+      let start;
+      if (startId || replaceAttemptId) {
+        if (!WINDOW_START_ID.test(startId ?? "") || (replaceAttemptId && !WINDOW_START_ID.test(replaceAttemptId))) {
+          throw Object.assign(new Error("登录请求编号无效，请重新打开登录窗口。"), { code: "login_open_start_invalid" });
+        }
+        const count = sweepWindowStarts();
+        const known = windowStarts.get(accountId)?.get(startId);
+        if (known) {
+          if (!known.attempt) throw loginOpenCanceled();
+          if (background) return windowStatus(accountId, known.attempt);
+          if (known.attempt.error) throw known.attempt.error;
+          return known.attempt.promise;
+        }
+        const replaced = replaceAttemptId && findWindowAttempt(accountId, replaceAttemptId);
+        if (replaceAttemptId === startId) throw loginOpenStale();
+        if (replaceAttemptId) {
+          const latest = windowResults.get(accountId);
+          // 未登记的上一轮可能还在传输途中。只在没有活动窗口时预先取消它。
+          if (replaced ? replaced !== latest : windowAttemptActive(accountId, latest)) throw loginOpenStale();
+        }
+        start = reserveWindowStart(accountId, startId, count, replaced ? undefined : replaceAttemptId);
+        if (replaced) cancelCurrentWindow(accountId, replaced);
+      }
       const existing = windowOpenings.get(accountId);
-      if (existing) return existing;
-      const opening = (async () => {
-        // 从扫码切到登录窗口（备用入口）：无头的二维码页先收掉，再起可见窗口。
-        const adapter = adapterOf(account.platform);
-        const session = loginSessions.get(accountId);
-        if (session?.mode === "qr" && adapter?.takeQrVerification) {
-          const result = await continueVerification(account, adapter, session);
-          if (result) return result;
-        }
-        await cancelQr(accountId, adapter);
-        if (typeof adapter?.login === "function") {
-          const result = await adapter.login({ accountId, credentialRef: account.credential_ref ?? null });
-          rememberLogin(account);
-          return {
-            opened: true,
-            url: result?.url ?? null,
-            mode: result?.mode ?? "browser",
-            next: windowLoginNext(account.platform, result?.mode),
-          };
-        }
-        const url = LOGIN_URL[account.platform];
-        if (!url) throw new Error(`${account.platform} 没有网页登录地址`);
-
-        // 有头浏览器：人能看见、能操作。登录成功后这个实例保持运行，发布直接复用。
-        const tab = await openLoginBrowser(account.platform, { accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
-        rememberLogin(account, account.platform === "shipinhao" ? { windowTab: tab } : {});
-        return {
-          opened: true,
-          url,
-          next: windowLoginNext(account.platform),
-        };
-      })().finally(() => windowOpenings.delete(accountId));
+      if (existing) {
+        if (start) start.attempt = existing;
+        return background ? openingStatus(existing) : existing.promise;
+      }
+      const session = loginSessions.get(accountId);
+      if ((background || start) && session?.windowOpening && !session.windowOpening.tab?.closed) {
+        if (start) start.attempt = session.windowOpening;
+        return background ? windowStatus(accountId, session.windowOpening) : session.windowOpening.promise;
+      }
+      if (session?.windowOpening) stopWindowSession(accountId, session);
+      const opening = {
+        id: randomUUID(),
+        state: "opening",
+        deadline: Date.now() + LOGIN_OPEN_TIMEOUT_MS,
+        controller: new AbortController(),
+        stage: "launch",
+        stopped: Promise.withResolvers(),
+      };
+      if (start) start.attempt = opening;
       windowOpenings.set(accountId, opening);
-      return opening;
+      const { signal } = opening.controller;
+      const timer = setTimeout(() => stopWindowOpening(accountId, opening, loginOpenError(opening.stage, { timeout: true })), LOGIN_OPEN_TIMEOUT_MS);
+      const browserOptions = {
+        signal,
+        onOpenStage: (stage) => { if (!signal.aborted) opening.stage = stage; },
+      };
+      const operation = (async () => {
+        const adapter = adapterOf(account.platform);
+        const verification = await prepareWindow(accountId, adapter, signal);
+        signal.throwIfAborted();
+        let tab;
+        let mode;
+        let url = LOGIN_URL[account.platform];
+        const ownTab = async (options) => {
+          const opened = await openLoginBrowser(account.platform, { ...options, ...browserOptions });
+          if (signal.aborted) {
+            void opened.close().catch(() => {});
+            throw signal.reason;
+          }
+          tab = opened;
+          return tab;
+        };
+        signal.addEventListener("abort", () => { void tab?.close().catch(() => {}); }, { once: true });
+        if (typeof adapter?.login === "function") {
+          const result = await adapter.login({
+            accountId, credentialRef: account.credential_ref ?? null, signal, openTab: ownTab,
+            verificationUrl: verification?.url,
+          });
+          url = result?.url ?? null;
+          mode = result?.mode ?? "browser";
+        } else {
+          if (!url) throw new Error(`${account.platform} 没有网页登录地址`);
+          if (verification) await ownTab(verification);
+          else await ownTab({ accountId, url, loginWindow: true, clearCookiesFor: LOGIN_SITE[account.platform] });
+        }
+        if (Date.now() >= opening.deadline) {
+          stopWindowOpening(accountId, opening, loginOpenError(opening.stage, { timeout: true }));
+        }
+        signal.throwIfAborted();
+        opening.tab = tab;
+        const session = rememberLogin(account, account.platform === "shipinhao" ? { windowTab: tab } : {});
+        session.windowOpening = opening;
+        opening.state = "opened";
+        opening.result = {
+          opened: true,
+          attemptId: opening.id,
+          url,
+          ...(mode ? { mode } : {}),
+          ...(verification ? { verification: true } : {}),
+          next: verification ? "已在发布机打开登录窗口，请继续这次验证。" : windowLoginNext(account.platform, mode),
+        };
+        return opening.result;
+      })();
+      opening.promise = Promise.race([operation, opening.stopped.promise]).catch((cause) => {
+        const error = signal.aborted ? signal.reason : loginOpenError(opening.stage, { browserInUse: cause?.code === "browser_window_open" });
+        stopWindowOpening(accountId, opening, error);
+        if (error.code !== "login_open_canceled") {
+          reportLoginFailure(account)({ error_code: error.code, note: error.message });
+        }
+        throw error;
+      }).finally(() => {
+        clearTimeout(timer);
+        if (windowOpenings.get(accountId) === opening) windowOpenings.delete(accountId);
+      });
+      windowResults.set(accountId, opening);
+      if (!background) return opening.promise;
+      // 后台请求先交给页面本次标识，打开的结果由带标识的调用读取。
+      void opening.promise.catch(() => {});
+      return openingStatus(opening);
     },
 
     /**
@@ -614,7 +827,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!qrLoginCapability(adapter)) {
         throw new Error(`${account.platform} 不走这条扫码登录：在账号卡上点「重新登录」`);
       }
-      await windowOpenings.get(accountId)?.catch(() => {});
+      await windowOpenings.get(accountId)?.promise.catch(() => {});
       const previous = loginSessions.get(accountId);
       if (previous?.finishing) await previous.finishing;
       const session = { mode: "qr" };
@@ -637,10 +850,22 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       return { sent: true, next: "新验证码已发送，用最新一条" };
     },
 
-    "account.login.status": async ({ accountId }) => {
+    "account.login.status": async ({ accountId, attemptId, background = false }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
+      const latest = windowResults.get(accountId);
+      if (background) {
+        const status = !latest && !attemptId ? { state: "idle", openingState: "idle" }
+          : windowStatus(accountId, !attemptId || latest?.id === attemptId ? latest : null);
+        return { ...status, startIdSupported: true };
+      }
+      const opening = windowOpenings.get(accountId);
+      if (opening && (!attemptId || opening.id === attemptId)) return openingStatus(opening);
       const session = loginSessions.get(accountId);
+      if (attemptId && session?.windowOpening?.id !== attemptId) {
+        return windowStatus(accountId, latest?.id === attemptId ? latest : null);
+      }
+      const sessionActive = () => loginSessions.get(accountId) === session && !windowOpenings.has(accountId);
       if (session) session.activityAt = Date.now();
 
       if (session?.mode === "qr") {
@@ -655,9 +880,10 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         const result = await adapter.loginStatus({
           accountId,
           credentialRef: account.credential_ref ?? null,
-          windowTab: session?.windowTab,
+          windowTab: session?.windowTab ?? session?.windowOpening?.tab,
           onFailure: reportLoginFailure(account),
         });
+        if (!sessionActive()) return staleWindow;
         if ((result?.state === "idle" || (session?.windowTab && result?.state === "failed")) &&
             loginSessions.get(accountId) === session) loginSessions.delete(accountId);
         if (result?.state === "ok" && result.credentialRef && result.credentialRef !== account.credential_ref) {
@@ -671,7 +897,10 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
             clearSession: (id) => loginSessions.delete(id),
             setAccountState,
             notifyLogin: recordConfirmedLogin,
-            closeWindow: (id) => closeLoginWindow(id, account.platform === "shipinhao" && session?.windowTab ? { cookieUrl: SHIPINHAO_LOGIN } : {}),
+            closeWindow: (id) => closeLoginWindow(id, {
+              ...(session?.windowOpening ? { expectedTab: session.windowOpening.tab } : {}),
+              ...(account.platform === "shipinhao" && session?.windowTab ? { cookieUrl: SHIPINHAO_LOGIN } : {}),
+            }),
           },
         });
       }
@@ -681,17 +910,22 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (account.platform !== "xiaohongshu") return fallbackLoginStatus({ hasSession: loginSessions.has(accountId) });
 
       // 只认页面：人在窗口里登录成功后，这里自然变成 ok，不依赖任何内存会话。
-      if (session?.windowTab?.closed) {
+      const windowTab = session?.windowOpening?.tab;
+      if (windowTab?.closed) {
         loginSessions.delete(accountId);
         return { state: "idle", mode: "manual", note: "登录窗口已关闭，请重新打开。" };
       }
-      if (await creatorLoggedIn(accountId, session?.windowTab)) {
+      if (await creatorLoggedIn(accountId, windowTab)) {
+        if (!sessionActive()) return staleWindow;
+        const tab = windowTab ?? await openLoginBrowser("xiaohongshu", { accountId, headless: true, reuse: "creator.xiaohongshu.com" });
+        const identity = await bindXhsIdentity(accountId, tab, log, sessionActive).catch(() => ({ ok: true }));
+        if (!sessionActive()) return staleWindow;
         loginSessions.delete(accountId);
-        const tab = session?.windowTab ?? await openLoginBrowser("xiaohongshu", { accountId, headless: true, reuse: "creator.xiaohongshu.com" });
-        const identity = await bindXhsIdentity(accountId, tab, log).catch(() => ({ ok: true }));
         if (!identity.ok) return { state: "failed", mode: "manual", reason: "identity_conflict", note: identity.message, conflict: true };
         await recordConfirmedLogin(accountId, account.state);
-        closeLoginWindow(accountId, { cookieUrl: "https://creator.xiaohongshu.com" }).catch(() => {});
+        if (!loginSessions.has(accountId) && !windowOpenings.has(accountId)) {
+          closeLoginWindow(accountId, { cookieUrl: "https://creator.xiaohongshu.com", expectedTab: windowTab }).catch(() => {});
+        }
         return { state: "ok", mode: "manual" };
       }
       if (!loginSessions.has(accountId)) {
@@ -741,7 +975,21 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       return { ...data, switched: true, next: `现在登录要接的号：hifabu account login ${accountId}（扫码登录的是手机 App 当前的号，先在 App 里切到要接的号）` };
     },
 
-    "account.login.cancel": async ({ accountId }) => {
+    "account.login.cancel": async ({ accountId, attemptId }) => {
+      if (attemptId) {
+        const count = sweepWindowStarts();
+        const attempt = findWindowAttempt(accountId, attemptId);
+        if (attempt && attempt === windowResults.get(accountId)) {
+          if (cancelCurrentWindow(accountId, attempt) || attempt.state === "canceled") return { canceled: true };
+        } else {
+          rememberCanceledStart(accountId, attemptId, count);
+        }
+        return { ...staleWindow, openingState: "stale", canceled: false };
+      }
+      const opening = windowOpenings.get(accountId);
+      const session = loginSessions.get(accountId);
+      const current = opening ?? session?.windowOpening;
+      if (current && cancelCurrentWindow(accountId, current)) return { canceled: true };
       const account = getAccount(accountId);
       const adapter = account && adapterOf(account.platform);
       if (await cancelQr(accountId, adapter)) return { canceled: true };
@@ -1475,7 +1723,8 @@ async function cmdAccount() {
     const cmd = loginCommandOf(accountId, flags);
     if (!cmd) throw new Error(`${usage}（--phone / --code 后面要跟值）`);
     if (cmd.name === "account.login.qr") return cmdLoginQr(accountId);
-    const timeout = cmd.name === "account.login.status" ? LOGIN_STATUS_TIMEOUT_MS : undefined;
+    const timeout = cmd.name === "account.login.status" ? LOGIN_STATUS_TIMEOUT_MS
+      : cmd.name === "account.login.open" ? LOGIN_OPEN_TIMEOUT_MS + 2000 : undefined;
     const data = await send(cmd.name, cmd.args, { timeout });
     if (human) console.log(data.next ?? JSON.stringify(data));
     else out(data);

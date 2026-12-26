@@ -477,6 +477,7 @@ test("ACC-sysfix-12 组件清单读失败也能接入 B 站，安装后继续登
     return { id: account.id };
   };
   routes["POST /api/components/biliup/install"] = () => { installed = true; return { installed }; };
+  routes["POST /api/accounts/b1/login/status"] = () => ({ startIdSupported: true });
   routes["POST /api/accounts/b1/login/open"] = () => ({ mode: "browser-qrcode" });
   const ui = await openPage("system", routes);
   await ui.click({ addopen: "" });
@@ -488,7 +489,7 @@ test("ACC-sysfix-12 组件清单读失败也能接入 B 站，安装后继续登
   assert.doesNotMatch(ui.main.innerHTML, /账号已登记但没法登录/);
   await ui.click({ component: "biliup", componentFlow: "login", id: "b1" });
   assert.deepEqual(ui.requests.filter(({ method }) => method === "POST").map(({ path }) => path),
-    ["/api/accounts", "/api/components/biliup/install", "/api/accounts/b1/login/open"]);
+    ["/api/accounts", "/api/components/biliup/install", "/api/accounts/b1/login/status", "/api/accounts/b1/login/open"]);
   assert.match(ui.main.innerHTML, /用 B 站 App 扫码并确认/);
 });
 
@@ -936,7 +937,8 @@ test("ACC-login-uni-02 追加验证继续轮询，支持打开窗口、取消和
   let verificationPolls = 0;
   let expired = false;
   routes["POST /api/accounts/a1/login/qr"] = () => ({ mode: "qr", state: "waiting", qr: "demo-qr" });
-  routes["POST /api/accounts/a1/login/status"] = () => {
+  routes["POST /api/accounts/a1/login/status"] = ({ background }) => {
+    if (background) return { startIdSupported: true };
     verificationPolls++;
     if (expired) return { mode: "qr", state: "expired" };
     return { mode: "qr", state: "failed", reason: "verification_required" };

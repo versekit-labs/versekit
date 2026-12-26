@@ -422,8 +422,9 @@
   function checkStaleAccounts() {
     if (ui.tab !== "accounts" || publisherOffline()) return;
     const now = Date.now();
+    const restoring = history.state?.windowLogins ?? [];
     for (const a of ui.accounts) {
-      if (a.displayState !== "unconfirmed" || neverLoggedIn(a) || a.identityConflict || ui.login[a.id] || !platformInfo(a.platform)) continue;
+      if (a.displayState !== "unconfirmed" || neverLoggedIn(a) || a.identityConflict || ui.login[a.id] || restoring.includes(a.id) || !platformInfo(a.platform)) continue;
       if (a.last_ok_at != null && now - a.last_ok_at <= (a.checkStaleAfterMs ?? 24 * 3600e3)) continue;
       const key = `vk:account-check:${a.id}`;
       let lastAttempt = accountCheckAttempts.get(a.id) ?? 0;
@@ -635,7 +636,9 @@
       case "sms2":
         return accSub(`<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
       case "win":
-        return accSub(`<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr, sms)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+        return accSub(`<div class="how"><b role="status">${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${lg.opening ? alt() : alt(qr, sms)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+      case "windowfail":
+        return accSub(`<p role="status">${esc(lg.text)}</p><span class="acts">${cancel}${B(`data-window-retry="${id}"`, "重试")}</span>`, "bad");
       case "auth": {
         const platform = OFFICIAL[a.platform].name;
         const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
@@ -1517,7 +1520,7 @@
   }
 
   // ── 登录（就地完成，不跳旧页面）──────────────────────────────────────────
-  const post = (path, body) => VK.request(path, { method: "POST", body });
+  const post = (path, body, signal) => VK.request(path, { method: "POST", body, signal });
 
   async function sampleAction(action, id) {
     if (ui.sampleActions.get(id)?.busy) return;
@@ -1571,7 +1574,12 @@
     if (poll) clearInterval(poll.timer);
     polls.delete(id);
   }
-  const fail = (id, text) => { stopPoll(id); ui.login[id] = { step: "fail", text }; draw(); };
+  const fail = (id, text) => {
+    const { attemptId, windowLogin } = ui.login[id] ?? {};
+    stopPoll(id);
+    ui.login[id] = { step: "fail", text, attemptId, windowLogin };
+    draw();
+  };
 
   function failQr(id, result) {
     stopPoll(id);
@@ -1586,6 +1594,7 @@
 
   async function succeed(id) {
     stopPoll(id);
+    if (ui.login[id]?.windowLogin) rememberWindow(id, false);
     delete ui.login[id];
     const swapped = ui.switched[id];
     delete ui.switched[id];
@@ -1602,16 +1611,18 @@
   /** account.check：适配器真实检查（B站走自己的续期检查）。只有 ok 才算登上。 */
   async function confirm(id, { manual = false } = {}) {
     const a = acc(id);
+    const attempt = ui.login[id];
     const label = a?.platform === "bilibili" ? "B站" : "平台";
     try {
       const r = await post(accPath(id, "check"), { accountId: id });
+      if (ui.login[id] !== attempt) return false;
       if (r.state === "ok") return succeed(id), true;
       if (r.skipped) { if (manual) fail(id, "这个平台还没有自动检查，没法确认登录；可以在「今天」里发一条试试。"); return false; }
       const reason = { expiring: "已登录，但凭证快过期了，请重新登录一次", expired: manual ? "还没检测到登录：先在打开的窗口里完成登录" : `登录信息已保存，但${label}校验没通过`, banned: "账号在平台上被限制，需要先在平台侧处理" }[r.state] ?? "登录状态不对";
       if (manual && r.state === "expired") { ui.login[id] = { ...ui.login[id], text: reason }; draw(); return false; }
       fail(id, `${reason}${r.detail ? `（${r.detail}）` : ""}。点「重新登录」再来一次。`);
     } catch (err) {
-      fail(id, `检查失败：${err.message}。点「重新登录」再来一次。`);
+      if (ui.login[id] === attempt) fail(id, `检查失败：${err.message}。点「重新登录」再来一次。`);
     }
     return false;
   }
@@ -1624,7 +1635,8 @@
     try {
       let r;
       try {
-        r = await post(accPath(id, "login/status"), { accountId: id });
+        const { attemptId } = ui.login[id] ?? {};
+        r = await post(accPath(id, "login/status"), { accountId: id, ...(attemptId ? { attemptId } : {}) });
       } catch {
         if (polls.get(id) === poll && ++poll.failures === 3) draw();
         return;
@@ -1759,23 +1771,149 @@
     startPoll(id);
   }
 
+  const WINDOW_OPEN_MS = 60_000;
+  const WINDOW_UPDATE_PUBLISHER = "发布机版本较旧，请更新后重试";
+  const canceledWindows = new Map();
+  const windowStartSupported = new Set();
+  const WINDOW_OPEN_STEPS = {
+    queue: ["正在等其他账号用完浏览器", "等浏览器名额", "等其他账号用完浏览器，再重试。"],
+    launch: ["正在打开登录窗口…", "启动浏览器", "到发布机确认 Chrome 能打开，再重试。"],
+    page: ["正在打开登录页…", "打开登录页", "到发布机检查网络连接，再重试。"],
+  };
+
+  function stopWindowWatch(login) {
+    clearTimeout(login.openTimer);
+    clearInterval(login.progressTimer);
+    login.request?.abort();
+  }
+
+  function rememberWindow(id, keep) {
+    const ids = new Set(history.state?.windowLogins ?? []);
+    if (keep) ids.add(id);
+    else ids.delete(id);
+    history.replaceState({ ...history.state, windowLogins: [...ids] }, "");
+  }
+
+  function cancelWindow(id, login) {
+    stopWindowWatch(login);
+    if (login.canceling) return login.canceling;
+    const attemptId = login.attemptId ?? (login.sent ? login.startId : null);
+    if (!attemptId) return;
+    canceledWindows.set(id, attemptId);
+    login.canceling = post(accPath(id, "login/cancel"), { accountId: id, attemptId }).catch(() => {});
+    return login.canceling;
+  }
+
   /** 在发布机上打开登录窗口，自动确认，也提供手动检查。 */
-  async function startWindow(id) {
+  async function startWindow(id, resume = null) {
+    if (ui.login[id]?.opening) return;
     const a = acc(id);
-    const verifying = ui.login[id]?.step === "qrverify";
+    const verifying = ui.login[id]?.step === "qrverify" || resume?.verification === true;
     stopPoll(id);
-    const pending = { step: "win", text: "正在打开登录窗口…", opening: true };
-    ui.login[id] = pending;
-    draw();
-    try {
-      const r = await post(accPath(id, "login/open"), { accountId: id });
+    const request = globalThis.AbortController ? new AbortController() : null;
+    let probing = !resume && !windowStartSupported.has(id);
+    let stage = "launch";
+    if (resume?.openingStage && Object.hasOwn(WINDOW_OPEN_STEPS, resume.openingStage)) stage = resume.openingStage;
+    const pending = { step: "win", text: WINDOW_OPEN_STEPS[stage][0], opening: true, windowLogin: true, request };
+    if (resume) pending.attemptId = resume.attemptId;
+    else pending.startId = globalThis.crypto?.randomUUID?.() ?? `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2).padEnd(12, "0")}`;
+    const failOpen = (text) => {
+      ui.login[id] = { step: "windowfail", text };
+      draw();
+      void cancelWindow(id, pending);
+    };
+    const timeout = () => {
       if (ui.login[id] !== pending) return;
-      const hint = verifying ? "请在窗口里继续这次验证。" : r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
-      ui.login[id] = { step: "win", text: hint };
+      if (probing) return failOpen("连接发布机超时。请确认发布机在线，再重试。");
+      const [, step, next] = WINDOW_OPEN_STEPS[stage];
+      failOpen(`打开登录窗口超时（${step}）。${next}`);
+    };
+    let checking = false;
+    async function progress() {
+      if (checking || !pending.attemptId || ui.login[id] !== pending) return;
+      checking = true;
+      try {
+        const { openingStage } = await post(accPath(id, "login/status"), {
+          accountId: id, attemptId: pending.attemptId, background: true,
+        }, request?.signal);
+        if (ui.login[id] !== pending || !Object.hasOwn(WINDOW_OPEN_STEPS, openingStage) || stage === openingStage) return;
+        stage = openingStage;
+        pending.text = WINDOW_OPEN_STEPS[stage][0];
+        draw();
+      } catch {
+        // 打开请求和总时限负责给出结果。
+      } finally {
+        checking = false;
+      }
+    }
+    ui.login[id] = pending;
+    rememberWindow(id, true);
+    pending.openTimer = setTimeout(timeout, resume?.remainingMs ?? WINDOW_OPEN_MS);
+    pending.progressTimer = setInterval(progress, POLL_MS);
+    draw();
+    const previous = canceledWindows.get(id);
+    try {
+      if (probing) {
+        const status = await post(accPath(id, "login/status"), { accountId: id, background: true }, request?.signal);
+        if (ui.login[id] !== pending) return;
+        if (!status.startIdSupported) return failOpen(WINDOW_UPDATE_PUBLISHER);
+        windowStartSupported.add(id);
+        probing = false;
+      }
+      pending.sent = !resume;
+      let r = resume ?? await post(accPath(id, "login/open"), {
+        accountId: id, background: true, startId: pending.startId,
+        ...(previous ? { replaceAttemptId: previous } : {}),
+      }, request?.signal);
+      if (ui.login[id] !== pending) return;
+      if (canceledWindows.get(id) === previous) canceledWindows.delete(id);
+      if (r.attemptId) pending.attemptId = r.attemptId;
+      if (Object.hasOwn(WINDOW_OPEN_STEPS, r.openingStage)) {
+        stage = r.openingStage;
+        pending.text = WINDOW_OPEN_STEPS[stage][0];
+        draw();
+      }
+      if (pending.attemptId && !r.opened) {
+        void progress();
+        r = await post(accPath(id, "login/open"), { accountId: id, attemptId: pending.attemptId }, request?.signal);
+        if (ui.login[id] !== pending) return;
+      }
+      const hint = verifying || r.verification ? "请在窗口里继续这次验证。" : r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
+      ui.login[id] = { step: "win", text: hint, attemptId: pending.attemptId, windowLogin: true };
       draw();
       startPoll(id);
     } catch (err) {
-      if (ui.login[id] === pending) fail(id, `打不开登录窗口：${err.message}`);
+      if (ui.login[id] !== pending) return;
+      if (!pending.attemptId && err.code === "bad_request") {
+        pending.sent = false;
+        windowStartSupported.delete(id);
+        return failOpen(WINDOW_UPDATE_PUBLISHER);
+      }
+      if (probing) return failOpen("连不上发布机。请确认发布机在线，再重试。");
+      if (["login_open_stale", "login_open_start_limit", "login_open_start_invalid"].includes(err.code)) {
+        pending.sent = false;
+        if (err.code === "login_open_stale" && canceledWindows.get(id) === previous) canceledWindows.delete(id);
+        return failOpen(err.message);
+      }
+      failOpen(/^login_open_(failed|timeout)_/.test(err.code) ? err.message : "打不开登录窗口。请确认发布机在线，再重试。");
+    } finally {
+      stopWindowWatch(pending);
+    }
+  }
+
+  function restoreWindows() {
+    for (const id of history.state?.windowLogins ?? []) {
+      if (!acc(id) || ui.login[id]) continue;
+      void post(accPath(id, "login/status"), { accountId: id, background: true }).then((r) => {
+        if (ui.login[id] || !(history.state?.windowLogins ?? []).includes(id)) return;
+        if (!r.startIdSupported) return rememberWindow(id, false);
+        windowStartSupported.add(id);
+        if (r.openingState === "opening" || (r.openingState === "opened" && r.active)) void startWindow(id, r);
+        else if (r.openingState === "failed" || r.openingState === "timeout") {
+          ui.login[id] = { step: "windowfail", text: r.note };
+          draw();
+        } else rememberWindow(id, false);
+      }).catch(() => {});
     }
   }
 
@@ -1807,6 +1945,14 @@
     }
     if (!info && !componentReady) return fail(id, `这台发布机还没装${labelOf(a.platform)}的登录组件`);
     const how = method ?? (qrCapability(a.platform) ? "qr" : "win");
+    const current = ui.login[id];
+    if (how !== "win" && current?.windowLogin) {
+      stopPoll(id);
+      delete ui.login[id];
+      rememberWindow(id, false);
+      await cancelWindow(id, current);
+      if (ui.login[id]) return;
+    }
     if (how === "qr" && qrCapability(a.platform)) return startQr(id);
     if (how === "sms" && qrCapability(a.platform)?.sms) { stopPoll(id); ui.login[id] = { step: "sms1" }; draw(); document.getElementById("sms-phone")?.focus(); return; }
     return startWindow(id);
@@ -2217,7 +2363,7 @@
   main.addEventListener("mousedown", (e) => { if (e.target.closest?.(".pfsel-list")) e.preventDefault(); });
   const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
     "[data-relaydismiss],[data-relaydismiss-no],[data-relaydismiss-yes]," +
-    "[data-sample-capture],[data-sample-send],[data-sample-delete],[data-pftoggle],[data-pfopt]";
+    "[data-sample-capture],[data-sample-send],[data-sample-delete],[data-pftoggle],[data-pfopt],[data-window-retry]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
@@ -2369,11 +2515,13 @@
       startLogin(d.login);
     }
     else if (d.loginmode) startLogin(d.id, d.loginmode);
+    else if (d.windowRetry) startWindow(d.windowRetry);
     else if (d.smssend) smsSend(d.smssend);
     else if (d.smsresend) smsSend(d.smsresend, true);
     else if (d.smsgo) smsVerify(d.smsgo);
     else if (d.done) {
       const id = d.done;
+      if (ui.login[id]?.opening) return;
       ui.login[id] = { ...ui.login[id], text: "正在检查登录状态…" };
       draw();
       if (acc(id)?.platform === "bilibili") await pollOnce(id);
@@ -2381,9 +2529,11 @@
     }
     else if (d.cancel) {
       const id = d.cancel;
-      const step = ui.login[id]?.step;
+      const login = ui.login[id];
       stopPoll(id); delete ui.login[id]; draw();
-      if (step !== "qrfail") post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
+      if (login?.windowLogin || login?.step === "windowfail") rememberWindow(id, false);
+      if (login?.windowLogin) void cancelWindow(id, login);
+      else if (!["qrfail", "windowfail"].includes(login?.step)) post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
     else if (d.credreplace) await openCredentialForm(d.credreplace, true);
@@ -2496,6 +2646,7 @@
       ui.updNote = ui.upd ? "" : (savedUpdate?.result ?? "");
       if (ui.upd) watchUpdate();
       draw();
+      void restoreWindows();
       checkStaleAccounts();
       watchEgress();
       void cloudTick();
