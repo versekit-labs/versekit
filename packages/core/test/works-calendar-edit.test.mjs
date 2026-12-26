@@ -73,7 +73,7 @@ const times = (ids) => ids.map((id) => clock(row(id).scheduled_at));
 
 // ------------------------------------------------------------------ 页面
 
-async function openPage(g, hash, { zone = null } = {}) {
+async function openPage(g, hash, { zone = null, storage = null, width = 1360 } = {}) {
   const net = { mode: "ok", sent: [], hold: null };
   const windowListeners = new Map(), docListeners = new Map(), byId = new Map(), attached = [], buttons = new Map();
   const listen = (map) => (type, fn) => map.set(type, [...(map.get(type) ?? []), fn]);
@@ -128,12 +128,18 @@ async function openPage(g, hash, { zone = null } = {}) {
 
   const zonedIntl = zone && { ...Intl, DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: zone }) }) };
   const sandbox = vm.createContext({
-    window: { addEventListener: listen(windowListeners), innerWidth: 1360, innerHeight: 900, scrollY: 0 },
+    window: {
+      addEventListener: listen(windowListeners), innerWidth: width, innerHeight: 900, scrollY: 0,
+      // "blocked"：浏览器禁了本地存储，连读这个属性都会抛错。
+      localStorage: storage === "blocked" ? null : storage,
+    },
     document, fetch, ...(zonedIntl ? { Intl: zonedIntl } : {}),
     location: { pathname: "/works", search: "", hash, replace() {} }, history: { replaceState() {} },
     URL, URLSearchParams, console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
     MutationObserver: class { observe() {} }, CSS: { escape: (x) => x },
   });
+  // 浏览器禁了本地存储时，连读这个属性都会抛错。
+  if (storage === "blocked") Object.defineProperty(sandbox.window, "localStorage", { get() { throw new Error("SecurityError"); } });
   for (const js of ["api.js", "shell.js", "panel.js"]) vm.runInContext(readWeb(js), sandbox);
   for (const m of readWeb("works.html").matchAll(/<script>([\s\S]*?)<\/script>/g)) await vm.runInContext(m[1], sandbox);
 
@@ -293,6 +299,29 @@ test("ACC-cal-edit-02 两支成片发到不同账号仍是一张卡；按账号�
   assert.doesNotMatch(page.list(), /class="ver"/);
 });
 
+test("ACC-cal-edit-01 不能改的稿：同一账号两支成片同一分钟各一条，按成片分卡带版本名；同一支成片跨平台仍是一张", async () => {
+  const g = newGroup();
+  const at = wall(2031, 3, 4, 9);
+  const two = newWork("同刻发过", ["横版", "竖版"]);
+  settled(g, two, "bilibili", at, "published");
+  settled(g, two, "bilibili", at + 20e3, "published", { cut: 1 });
+  settled(g, two, "douyin", at, "published");
+  const one = newWork("单支跨平台", ["横版", "竖版"]);
+  settled(g, one, "bilibili", wall(2031, 3, 5, 9), "published");
+  settled(g, one, "douyin", wall(2031, 3, 5, 9), "published");
+  const page = await openPage(g, weekHash(at));
+  const cards = page.cards().filter((c) => c.html.includes("同刻发过"));
+  assert.equal(cards.length, 2);
+  const [wide, tall] = ["横版", "竖版"].map((v) => cards.find((c) => c.html.includes(`class="ver" title="${v}"`)));
+  assert.match(wide.html, /data-logo="bilibili"/);
+  assert.match(wide.html, /data-logo="douyin"/);
+  assert.match(tall.html, /data-logo="bilibili"/);
+  assert.doesNotMatch(tall.html, /data-logo="douyin"/);
+  const single = page.cards().filter((c) => c.html.includes("单支跨平台"));
+  assert.equal(single.length, 1);
+  assert.doesNotMatch(single[0].html, /class="ver"/);
+});
+
 // ------------------------------------------------------------------ 卡片
 
 test("ACC-cal-edit-03 ACC-v3-cal-07 周、月卡片都是作品名、时间、标志；时间以外进作品页，没有确认和新建", async () => {
@@ -316,7 +345,7 @@ test("ACC-cal-edit-03 ACC-layout-06 1360、800、390 三种宽度：作品名和
     /** 同一个选择器最后一次写的 display。 */
     const display = (name) => [...active.matchAll(new RegExp(`(?:^|[\\n}])\\s*\\${name}\\{[^}]*?display:(\\w+)`, "g"))].at(-1)?.[1] ?? "block";
     const hidden = [".wk", ".agenda", ".mo", ".molist"].filter((x) => display(x) === "none");
-    assert.deepEqual(hidden, width === 1360 ? [".agenda", ".molist"] : width === 800 ? [".wk", ".molist"] : [".wk", ".mo"], `${width}px`);
+    assert.deepEqual(hidden, width === 390 ? [".wk", ".mo"] : [".agenda", ".molist"], `${width}px`);
     assert.doesNotMatch(active, /\.(?:tt|tm|meta)\b[^{}]*\{[^}]*(?:display:none|visibility:hidden|clip-path|width:1px)/, `${width}px`);
   }
   assert.match(css, /\.mo\{display:grid;grid-template-columns:repeat\(7,minmax\(0,1fr\)\)/);
@@ -332,7 +361,14 @@ test("ACC-cal-edit-03 月视图每天最多三张，出问题和等确认的先�
   const day = page.list().match(/<div class="mc[^"]*" data-date="2031-03-10">[\s\S]*?(?=<div class="mc[ "])/)[0];
   assert.deepEqual([...day.matchAll(/<a class="tt"[^>]*>([^<]+)</g)].map((m) => m[1]), ["坏了的", "等确认的", "排好的1"]);
   assert.match(day, /data-week="\d+">还有 2 个</);
-  assert.equal(page.list().split('<div class="molist">')[1].match(/class="mcard/g).length, 5);
+  // 按天列出（640px 以下）挑的是同样三张，其余点进那一周看全部。
+  const listed = page.list().split('<div class="molist">')[1];
+  assert.deepEqual([...listed.matchAll(/<a class="tt"[^>]*>([^<]+)</g)].map((m) => m[1]).sort(), ["坏了的", "等确认的", "排好的1"].sort());
+  const [, week] = listed.match(/<a class="mmore" href="#view=week&off=(-?\d+)" data-week="\1">还有 2 个<\/a>/) ?? [];
+  assert.ok(week, "按天列出时有看全部的入口");
+  assert.match(readWeb("works.html"), /\.molist \.mmore\{[^}]*min-height:44px/);
+  await page.click({ "[data-week]": { dataset: { week } } });
+  assert.equal(page.cards().length, 5);
 
   const past = newGroup();
   const at = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 5, 9).getTime();
@@ -393,6 +429,31 @@ test("ACC-cal-edit-04 触屏不拖；Esc、拖到日历外面什么都不改；�
   await page.drag(page.card("发过了"), { date: "2031-03-06", hour: "9" });
   assert.match(page.toast(), /已经发出去了/);
   assert.equal(page.net.sent.length, 0);
+});
+
+/** 某个宽度下生效的样式：基础规则加上命中的 max-width 段。 */
+function cssAt(width) {
+  const css = readWeb("works.html").match(/<style>([\s\S]*?)<\/style>/)[1];
+  const blocks = [...css.matchAll(/@media \(max-width:(\d+)px\)\{((?:[^{}]*\{[^{}]*\})*)\s*\}/g)];
+  return blocks.reduce((text, m) => text.replace(m[0], ""), css) + blocks.filter((m) => width <= Number(m[1])).map((m) => m[2]).join("");
+}
+
+test("ACC-cal-edit-04 ACC-layout-05 641 到 860px 是七列时间表，能用鼠标拖动改日期和钟点；640px 及以下才按天列出", async () => {
+  for (const width of [860, 800, 641]) {
+    assert.doesNotMatch(cssAt(width), /\.wk\{display:none\}|\.agenda\{display:block\}/, `${width}px`);
+  }
+  assert.match(cssAt(640), /\.wk\{display:none\}\s*\.agenda\{display:block\}/);
+  assert.match(cssAt(800), /\.wk\{display:grid;grid-template-columns:52px repeat\(7,minmax\(0,1fr\)\)/);
+  const f = pair("中等宽度拖");
+  const page = await openPage(f.g, weekHash(wall(2031, 3, 4)), { width: 800 });
+  await page.drag(page.card("中等宽度拖"), { date: "2031-03-07", hour: "15" });
+  assert.deepEqual(times(f.ids), ["2031-03-07 15:25", "2031-03-07 15:25"]);
+});
+
+test("ACC-cal-edit-05 640px 及以下时间按钮至少 44×44；桌面样式不变", () => {
+  const size = (width, prop) => [...cssAt(width).matchAll(new RegExp(`button\\.tm\\{[^}]*?${prop}:(\\d+)px`, "g"))].at(-1)?.[1];
+  for (const width of [390, 640]) assert.deepEqual([size(width, "min-width"), size(width, "min-height")], ["44", "44"], `${width}px`);
+  for (const width of [641, 1360]) assert.deepEqual([size(width, "min-width"), size(width, "min-height")], ["44", "32"], `${width}px`);
 });
 
 // ------------------------------------------------------------------ 小窗
@@ -572,4 +633,135 @@ test("ACC-cal-edit-09 夏令时不存在的钟点按输入原样交给发布机�
   await page.save("2031-03-09", "04:30");
   await page.go();
   assert.deepEqual(f.ids.map((id) => row(id).scheduled_at), before);
+});
+
+// ------------------------------------------------------------------ 刷新之后还不确定
+
+function memoryStorage() {
+  const map = new Map();
+  return {
+    map,
+    get length() { return map.size; },
+    key: (i) => [...map.keys()][i] ?? null,
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+  };
+}
+
+for (const [name, mode] of [["刷新前没送到", "drop-request"], ["刷新前丢了回执", "drop-response"]]) {
+  test(`ACC-cal-edit-07 ${name}：刷新后仍是还不确定并锁住，用原编号原内容核实`, async () => {
+    const f = pair(name);
+    const storage = memoryStorage();
+    const first = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+    first.net.mode = mode;
+    await first.drag(first.card(name), { date: "2031-03-05", hour: "9" });
+    assert.equal(storage.map.size, 1);
+
+    const page = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+    assert.match(page.toast(), /还不确定有没有存上[\s\S]*再核实一次/);
+    assert.match(page.list(), /还不确定有没有存上/);
+    await page.drag(page.card(name), { date: "2031-03-07", hour: "9" });
+    await page.openTime(page.card(name));
+    assert.equal(page.pop(), null);
+    assert.equal(page.net.sent.length, 0);
+    await page.go();
+    assert.deepEqual(page.net.sent, [first.net.sent[0]]);
+    assert.match(page.toast(), /已改到 3 月 5 日 周三 09:25/);
+    assert.deepEqual(times(f.ids), ["2031-03-05 09:25", "2031-03-05 09:25"]);
+    assert.equal(storage.map.size, 0);
+    assert.equal((await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage })).toast(), "");
+  });
+}
+
+test("ACC-cal-edit-07 撤销没查清就刷新：仍锁住，核实的还是那次撤销", async () => {
+  const f = pair("撤销中刷新");
+  const storage = memoryStorage();
+  const first = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  await first.openTime(first.card("撤销中刷新"));
+  await first.save("2031-03-05", "12:00");
+  assert.equal(storage.map.size, 0, "明确成功后删掉");
+  first.net.mode = "drop-request";
+  await first.go();
+  assert.equal(storage.map.size, 1);
+
+  const page = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  assert.match(page.toast(), /还不确定有没有存上/);
+  await page.openTime(page.card("撤销中刷新"));
+  assert.equal(page.pop(), null);
+  await page.go();
+  assert.deepEqual(page.net.sent, [first.net.sent[1]]);
+  assert.match(page.toast(), /已撤销/);
+  assert.deepEqual(times(f.ids), ["2031-03-04 20:25", "2031-03-04 21:25"]);
+  assert.equal(storage.map.size, 0);
+});
+
+test("ACC-cal-edit-07 另一个标签页刷新后看得到并锁住", async () => {
+  const f = pair("两个页面");
+  const storage = memoryStorage();
+  const other = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  const first = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  first.net.mode = "drop-request";
+  await first.drag(first.card("两个页面"), { date: "2031-03-05", hour: "9" });
+  const reloaded = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  await reloaded.drag(reloaded.card("两个页面"), { date: "2031-03-07", hour: "9" });
+  assert.match(reloaded.toast(), /还不确定有没有存上/);
+  assert.equal(reloaded.net.sent.length, 0);
+  assert.equal(other.net.sent.length, 0);
+});
+
+test("ACC-cal-edit-07 发请求之前就存下，只存编号、稿件、时间、时区这类内容；明确拒绝后删掉", async () => {
+  const f = pair("先存再发");
+  const storage = memoryStorage();
+  const page = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  await page.openTime(page.card("先存再发"));
+  let release;
+  page.net.hold = new Promise((r) => { release = r; });
+  await page.save("2031-03-05", "12:00");
+  const [[key, value]] = [...storage.map];
+  const stored = JSON.parse(value);
+  assert.ok(key.endsWith(stored.request.requestId));
+  assert.deepEqual(stored.request, page.net.sent[0]);
+  assert.deepEqual(Object.keys(stored).sort(), ["kind", "request"]);
+  assert.doesNotMatch(value, /先存再发|bilibili|douyin/);
+  db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(wall(2031, 3, 4, 22), f.ids[0]);
+  release();
+  await page.settle();
+  assert.match(page.error(), /没有存上/);
+  assert.equal(storage.map.size, 0);
+});
+
+test("ACC-cal-edit-07 刷新后核实被明确拒绝：写没有存上，解锁", async () => {
+  const f = pair("刷新后被拒");
+  const storage = memoryStorage();
+  const first = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  first.net.mode = "drop-request";
+  await first.drag(first.card("刷新后被拒"), { date: "2031-03-05", hour: "9" });
+  db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(wall(2031, 3, 4, 22), f.ids[0]);
+  const page = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+  await page.go();
+  assert.match(page.toast(), /没有存上：B站：时间在你打开之后变了/);
+  assert.equal(storage.map.size, 0);
+  await page.openTime(page.card("刷新后被拒"));
+  assert.ok(page.pop());
+});
+
+test("ACC-cal-edit-07 本地存储用不了或内容损坏：页面照常打开和改期，本页内仍锁住", async () => {
+  const fail = () => { throw new Error("QuotaExceededError"); };
+  const broken = memoryStorage();
+  for (const [i, value] of ["{", "null", '{"kind":"drag"}', '{"kind":"drag","request":{"requestId":"x","timeZone":"a","items":[null]}}'].entries()) {
+    broken.map.set(`hifabu.reschedule.x${i}`, value);
+  }
+  const cases = [["禁用", "blocked"], ["读写报错", { get length() { return fail(); }, key: fail, getItem: fail, setItem: fail, removeItem: fail }], ["内容损坏", broken]];
+  for (const [name, storage] of cases) {
+    const f = pair(`存储${name}`);
+    const page = await openPage(f.g, weekHash(wall(2031, 3, 4)), { storage });
+    assert.equal(page.toast(), "", name);
+    await page.drag(page.card(`存储${name}`), { date: "2031-03-05", hour: "9" });
+    assert.match(page.toast(), /已改到/, name);
+    page.net.mode = "drop-request";
+    await page.drag(page.card(`存储${name}`), { date: "2031-03-06", hour: "9" });
+    await page.openTime(page.card(`存储${name}`));
+    assert.equal(page.pop(), null, name);
+  }
 });

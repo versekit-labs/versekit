@@ -85,8 +85,6 @@
 .mcard.bad{border-color:var(--bad-line);background:var(--bad-bg)}
 .mcard .pz{display:block;font-size:12px;color:var(--ink2)}
 @media (max-width:860px){
-  .wk{display:none}
-  .agenda{display:block}
   .mo .mh{padding:6px 0;text-align:center}
   .mo .mc{min-height:72px;padding:2px}
   .mn{width:auto;justify-content:center;padding:0}
@@ -123,7 +121,15 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .agenda .meta .pfs,.molist .meta .pfs{margin-left:6px}
 .molist .ad{display:flex;align-items:center;gap:8px;margin:14px 0 6px;font-size:12px;color:var(--ink2)}
 .molist .old{min-height:36px}
-@media (max-width:640px){.mo{display:none}.molist{display:block}}
+/* 640px 及以下周和月都按天列出；时间按钮和「还有 N 个」给足触控高度。 */
+@media (max-width:640px){
+  .wk{display:none}
+  .agenda{display:block}
+  .mo{display:none}
+  .molist{display:block}
+  button.tm{min-height:44px}
+  .molist .mmore{min-height:44px}
+}
 /* 改时间的小窗；640px 以下是底部面板（ACC-cal-edit-05） */
 .tp{position:absolute;z-index:25;width:300px;padding:14px;border:1px solid var(--ctl);border-radius:12px;background:var(--paper);box-shadow:0 10px 28px rgb(26 28 31/.18);font-size:13px}
 .tp h2{margin:0;font-size:14px;line-height:1.4;font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--ink)}
@@ -360,6 +366,19 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const fullTime = (t) => { const d = new Date(t); return `${md(d)} ${WDS[(d.getDay() + 6) % 7]} ${hm(d)}`; };
   const nameOf = (rs) => [...new Set(rs.map((r) => pfName(r.platform)))].join("、");
 
+  /** 没发、但现在改不了的原因（日历读数给的）。已经发出去的那类说法带平台名，不能拿来分组。 */
+  const blockedReason = (r) => (!r.reschedulable && ["pending_confirm", "queued"].includes(r.state) ? r.rescheduleReason : null);
+
+  const sameAccountTwice = (rs) => {
+    const cutOf = new Map();
+    return rs.some((r) => {
+      const account = r.accountId ?? r.platform;
+      if (cutOf.has(account) && cutOf.get(account) !== r.cutId) return true;
+      cutOf.set(account, r.cutId);
+      return false;
+    });
+  };
+
   /**
    * 收卡（ACC-cal-edit-01、02）。能不能改只看日历读数的 reschedulable：能改的同一作品合一张，放在最早的时间；
    * 其余留在各自的时间。splitByCut 的作品按成片分卡。
@@ -368,10 +387,14 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const by = new Map();
     for (const r of rows) {
       const scope = `${r.workId}|${r.splitByCut ? r.cutId : ""}`;
-      const key = r.reschedulable ? `m|${scope}` : `s|${scope}|${Math.floor(r.at / 60000)}|${r.cal}|${r.paused}|${r.rescheduleReason ?? ""}`;
+      const key = r.reschedulable ? `m|${scope}` : `s|${scope}|${Math.floor(r.at / 60000)}|${r.cal}|${r.paused}|${blockedReason(r) ?? ""}`;
       (by.get(key) ?? by.set(key, []).get(key)).push(r);
     }
-    return [...by].map(([key, rs]) => ({ key, rows: rs, movable: Boolean(rs[0].reschedulable), at: Math.min(...rs.map((r) => r.at)) }))
+    return [...by].flatMap(([key, rs]) => {
+      // 一张卡里同一账号出现两支成片（比如同一分钟发过两支），这一组按成片分开。
+      if (!sameAccountTwice(rs)) return [{ key, rows: rs, split: Boolean(rs[0].splitByCut) }];
+      return [...new Set(rs.map((r) => r.cutId))].map((cut) => ({ key: `${key}|${cut}`, rows: rs.filter((r) => r.cutId === cut), split: true }));
+    }).map((card) => ({ ...card, movable: Boolean(card.rows[0].reschedulable), at: Math.min(...card.rows.map((r) => r.at)) }))
       .sort((a, b) => a.at - b.at || (a.key < b.key ? -1 : 1));
   }
 
@@ -396,12 +419,42 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const touches = (rows, ids) => rows.some((r) => ids.has(r.id));
   const unsureIds = () => new Set(state.unsure.flatMap((job) => job.request.items.map((i) => i.publishId)));
 
+  // 改期和撤销发出前记进浏览器本地存储，拿到明确结果才删；刷新或另开页面时读回来，按「还不确定」锁住。
+  // 一条请求一个键，两个页面不会互相覆盖。存储不可用（被禁、写满）或内容损坏时不报错，
+  // 退回到只在当前页面有效：刷新后锁和核实入口就没有了。
+  const STORE = "hifabu.reschedule.";
+  const remember = (job) => {
+    try { window.localStorage.setItem(STORE + job.request.requestId, JSON.stringify({ kind: job.kind, request: job.request })); } catch { /* 只在当前页面有效 */ }
+  };
+  const forget = (job) => {
+    try { window.localStorage.removeItem(STORE + job.request.requestId); } catch { /* 同上 */ }
+  };
+  const validItem = (i) => typeof i?.publishId === "string" && Number.isInteger(i.at) && typeof i.state === "string" && Number.isInteger(i.rev) && (typeof i.to === "string" || Number.isInteger(i.to));
+  function recall() {
+    const jobs = [];
+    try {
+      const storage = window.localStorage;
+      for (let n = 0; n < storage.length; n++) {
+        const key = storage.key(n);
+        if (!key?.startsWith(STORE)) continue;
+        try {
+          const { kind, request } = JSON.parse(storage.getItem(key));
+          const { requestId, timeZone, items } = request;
+          if (key !== STORE + requestId || typeof timeZone !== "string" || !items.length || !items.every(validItem)) continue;
+          const rows = items.map((i) => ({ id: i.publishId, at: i.at, state: i.state, rev: i.rev }));
+          jobs.push({ kind, request, snap: { rows, ids: new Set(rows.map((r) => r.id)), at: Math.min(...rows.map((r) => r.at)) } });
+        } catch { /* 这一条损坏，跳过 */ }
+      }
+    } catch { /* 存储不可用 */ }
+    return jobs;
+  }
+
   /** 周、月同一种卡：作品名、时间、平台标志（ACC-cal-edit-03）。 */
   function cardHtml(card, kind) {
     const { rows: rs, movable, at } = card;
     const c = cardParts(rs);
     const first = rs[0];
-    const version = first.splitByCut && first.cutTitle ? first.cutTitle : "";
+    const version = card.split ? first.cutTitle ?? "" : "";
     const name = `${first.title}${version ? ` ${version}` : ""}`;
     const unsure = touches(rs, unsureIds());
     const cls = `${kind}card${c.cls}${movable ? " can" : ""}${touches(rs, state.moved) ? " moved" : ""}${touches(rs, state.saving) ? " saving" : ""}${state.drag && touches(rs, state.drag.ids) ? " src" : ""}`;
@@ -409,8 +462,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       ? `<button class="tm" type="button" data-time="${esc(card.key)}" aria-haspopup="dialog" aria-expanded="${state.pop?.key === card.key}" title="改时间" aria-label="${md(new Date(at))} ${when(at).t}，改时间：${esc(name)}">${when(at).t}</button>`
       : `<span class="tm">${when(at).t}</span>`;
     const mixed = movable && new Set(rs.map((r) => r.at)).size > 1;
-    // 没发、但现在改不了的：原因用日历读数给的。
-    const why = !movable && ["pending_confirm", "queued"].includes(first.state) ? first.rescheduleReason : null;
+    const why = blockedReason(first);
     return `<div class="${cls}" data-card="${esc(card.key)}" title="${c.title}">` +
       `<a class="tt" href="${c.href}" draggable="false" title="${esc(name)}">${esc(first.title)}</a>` +
       (version ? `<span class="ver" title="${esc(version)}">${esc(version)}</span>` : "") +
@@ -478,14 +530,20 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     document.getElementById("calnav").innerHTML = `<button class="btn" type="button" data-go="-1" aria-label="上个月">‹</button><b>${first.getFullYear()} 年 ${first.getMonth() + 1} 月</b><button class="btn" type="button" data-go="1" aria-label="下个月">›</button><button class="btn" type="button" data-go="0"${state.off ? "" : " disabled"}>今天</button>${total ? "" : '<span class="sub">这个月没有安排</span>'}`;
     // 同一天里出了问题和等确认的排前面（刚改过的更靠前，好让人看到结果），超出三张的收进「还有 N 个」。
     const rank = ({ rows: rs }) => (touches(rs, state.moved) ? -1 : Math.min(...rs.map((r) => (r.paused ? RANK.wait : RANK[r.cal]))));
+    // 月历格子和按天列出共用：每天最多三张，其余给一个进那一周看全部的入口。
+    const pickDay = (cards) => {
+      const sorted = [...cards].sort((a, b) => rank(a) - rank(b));
+      return { top: sorted.slice(0, MONTH_CARDS), rest: Math.max(0, sorted.length - MONTH_CARDS) };
+    };
+    const weekLink = (d) => `href="#view=week&off=${weekOff(d)}" data-week="${weekOff(d)}"`;
+    const moreLink = (d, rest) => (rest ? `<a class="mmore" ${weekLink(d)}>还有 ${rest} 个</a>` : "");
     const cells = days.map((d) => {
-      const k = dayOf(d), wk = weekOff(d);
-      const cards = [...(byCard[k] ?? [])].sort((a, b) => rank(a) - rank(b));
-      const week = `href="#view=week&off=${wk}" data-week="${wk}"`;
+      const k = dayOf(d);
+      const { top, rest } = pickDay(byCard[k] ?? []);
+      const week = weekLink(d);
       return `<div class="mc${k.startsWith(mon) ? "" : " out"}${k === tk ? " today" : ""}" data-date="${k}">` +
         `<a class="mn" ${week} title="看这一周" aria-label="${md(d)}${k === tk ? "，今天" : ""}，看这一周"><span>${d.getDate()}</span></a>` +
-        cards.slice(0, MONTH_CARDS).map((c) => cardHtml(c, "m")).join("") +
-        (cards.length > MONTH_CARDS ? `<a class="mmore" ${week}>还有 ${cards.length - MONTH_CARDS} 个</a>` : "") + "</div>";
+        top.map((c) => cardHtml(c, "m")).join("") + moreLink(d, rest) + "</div>";
     }).join("");
 
     // 640px 以下按天列出；过去已经发布的先收起。
@@ -495,7 +553,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const k = dayOf(d);
       const cards = (byCard[k] ?? []).filter((c) => state.old || !gone(c));
       if (!cards.length) return "";
-      return `<section data-date="${k}"><div class="ad${k === tk ? " today" : ""}"><span class="wh${k === tk ? " today" : ""}">${WDS[(d.getDay() + 6) % 7]}<b>${d.getDate()}</b></span>${k === tk ? "<span>今天</span>" : ""}</div>${cards.map((c) => cardHtml(c, "m")).join("")}</section>`;
+      const { top, rest } = pickDay(cards);
+      return `<section data-date="${k}"><div class="ad${k === tk ? " today" : ""}"><span class="wh${k === tk ? " today" : ""}">${WDS[(d.getDay() + 6) % 7]}<b>${d.getDate()}</b></span>${k === tk ? "<span>今天</span>" : ""}</div>${cards.filter((c) => top.includes(c)).map((c) => cardHtml(c, "m")).join("")}${moreLink(d, rest)}</section>`;
     }).join("");
     const more = hidden && !state.old ? `<button class="btn old" type="button" data-old>前面还有 ${hidden} 条已发布</button>` : "";
     document.getElementById("list").innerHTML = `<div class="mo">${WDS.map((n) => `<div class="mh">${n}</div>`).join("")}${cells}</div><div class="molist">${more}${list}</div>`;
@@ -588,7 +647,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     key: card.key,
     at: card.at,
     title: card.rows[0].title,
-    version: card.rows[0].splitByCut ? card.rows[0].cutTitle ?? "" : "",
+    version: card.split ? card.rows[0].cutTitle ?? "" : "",
     rows: card.rows.map((r) => ({ id: r.id, at: r.at, state: r.state, rev: r.rev, platform: r.platform, workId: r.workId })),
     ids: new Set(card.rows.map((r) => r.id)),
   });
@@ -647,7 +706,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const ids = new Set(result.moved.map((m) => m.publishId));
     const times = result.moved.map((m) => m.to);
     state.moved = ids;
-    reveal(Math.min(...times));
+    if (state.view !== "list") reveal(Math.min(...times));
     if (pop) closePop(false);
     await redraw();
     if (job.kind === "undo") {
@@ -655,12 +714,14 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     } else {
       // 同一天里这个作品发过或正在发的不跟着动，说一句。
       const day = dayOf(new Date(job.snap.at));
-      const left = state.rows.filter((r) => r.workId === job.snap.rows[0].workId && !ids.has(r.id) && ["published", "published_limited", "auto_running"].includes(r.state) && dayOf(new Date(r.at)) === day);
+      const left = state.rows.filter((r) => r.workId === result.workId && !ids.has(r.id) && ["published", "published_limited", "auto_running"].includes(r.state) && dayOf(new Date(r.at)) === day);
       const done = left.filter((r) => r.state !== "auto_running"), running = left.filter((r) => r.state === "auto_running");
       const rest = [done.length && `${nameOf(done)}已发布`, running.length && `${nameOf(running)}正在发`].filter(Boolean).join("，");
       const mixed = new Set(job.snap.rows.map((r) => r.at)).size > 1;
+      // 刷新后读回来的请求没存平台，从结果和当前读数里找。
+      const all = job.snap.rows.map((r) => ({ platform: r.platform ?? result.moved.find((m) => m.publishId === r.id)?.platform ?? state.rows.find((x) => x.id === r.id)?.platform })).filter((r) => r.platform);
       say({
-        text: `已改到 ${fullTime(times[0])}。${mixed ? `${nameOf(job.snap.rows)}原来时间不同，现在都是这个时间。` : ""}${rest ? `${rest}，不受影响。` : ""}${result.moved.some((m) => m.state === "pending_confirm") || job.snap.rows.some((r) => r.state === "pending_confirm") ? "还要你确认才会发。" : ""}`,
+        text: `已改到 ${fullTime(times[0])}。${mixed ? `${nameOf(all)}原来时间不同，现在都是这个时间。` : ""}${rest ? `${rest}，不受影响。` : ""}${result.moved.some((m) => m.state === "pending_confirm") || job.snap.rows.some((r) => r.state === "pending_confirm") ? "还要你确认才会发。" : ""}`,
         go: "撤销",
         // 撤销用命令给的原时间，逐条恢复，不自己推算。
         run: () => submit({ kind: "undo", snap: job.snap, request: { requestId: newRequestId(), timeZone: browserZone(), items: result.undo } }),
@@ -695,6 +756,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     state.saving = new Set(job.request.items.map((i) => i.publishId));
     if (state.pop?.job === job) popBusy(true);
     say(null);
+    remember(job);
     let result, error;
     try {
       await draw();
@@ -703,6 +765,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       error = err;
     }
     state.saving = new Set();
+    if (!error?.uncertain) forget(job);
     try {
       if (!error) {
         state.unsure = state.unsure.filter((x) => x !== job);
@@ -1004,6 +1067,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     await draw();
   }
 
+  state.unsure = recall();
+
   try {
     await VK.ready();
     await load();
@@ -1011,6 +1076,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     document.getElementById("list").innerHTML = `<div class="panel empty">读不到作品：${esc(err.message)}</div>`;
     document.getElementById("seg").innerHTML = "";
   }
+
+  if (state.unsure.length) sayUnsure(state.unsure[0]);
 
   shell.watchPublishes({
     displayed: () => state.works.flatMap((work) => work.platformList ?? []),

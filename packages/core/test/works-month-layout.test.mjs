@@ -133,6 +133,6 @@ test("ACC-layout-06 一天超过三个作品时要处理的排前面，其余点
 test("ACC-layout-06 640px 以上保留七列，以下按天列出；任何宽度都不藏作品名和时间", () => {
   const css = readWeb("works.html");
   assert.match(css, /\.mo\{display:grid;grid-template-columns:repeat\(7,minmax\(0,1fr\)\)/);
-  assert.match(css, /@media \(max-width:640px\)\{\.mo\{display:none\}\.molist\{display:block\}\}/);
+  assert.match(css, /@media \(max-width:640px\)\{[^@]*\.mo\{display:none\}\s*\.molist\{display:block\}/);
   assert.doesNotMatch(css, /\.(tt|tm)\b[^{}]*\{[^}]*(display:none|width:1px)/);
 });

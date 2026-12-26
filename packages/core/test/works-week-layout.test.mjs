@@ -148,7 +148,7 @@ test("ACC-layout-05 窄屏按天列出：只列有内容的日子，时间表隐
   const list = agenda(page.list());
   assert.deepEqual([...list.matchAll(/<section data-date="([^"]+)">/g)].map((m) => m[1]), ["2026-12-01", "2026-12-04"]);
   assert.deepEqual([...list.matchAll(/<span class="tm">([\d:]+)</g)].map((m) => m[1]), ["10:00", "09:00", "21:00"]);
-  assert.match(readWeb("works.html"), /@media \(max-width:860px\)\{\s*\.wk\{display:none\}\s*\.agenda\{display:block\}/);
+  assert.match(readWeb("works.html"), /@media \(max-width:640px\)\{\s*\.wk\{display:none\}\s*\.agenda\{display:block\}/);
 });
 
 test("超过当天上限才在表头用红字提示，点了列出是哪几条；平时不显示计数", async () => {
