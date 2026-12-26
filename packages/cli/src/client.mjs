@@ -9,7 +9,8 @@ import { spawn } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { paths, isInitialised } from "../../core/src/index.mjs";
 import { findCommand } from "../../core/src/commands.mjs";
-import { DAEMON_START_TIMEOUT_MS, daemonSocketAddress, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
+import { DOCTOR_ADDRESSES_IPC, DOCTOR_NETWORK_IPC, DAEMON_START_TIMEOUT_MS, daemonSocketAddress, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
+import { SYSTEM_READ_TIMEOUT_MS } from "../../core/src/system-proxy.mjs";
 import { ROUTES } from "../../core/src/routes.mjs";
 import { cliEntry } from "./entry.mjs";
 
@@ -30,7 +31,7 @@ function buildPath(command, args) {
   return { route, path, rest };
 }
 
-function rawCall({ path, method, body, socketPath, timeout = 30_000, timeoutMessage }) {
+function rawCall({ path, method, body, socketPath, timeout = 30_000, timeoutMessage, signal }) {
   return new Promise((resolve, reject) => {
     const payload = body && method !== "GET" ? JSON.stringify(body) : null;
     const req = request(
@@ -39,6 +40,7 @@ function rawCall({ path, method, body, socketPath, timeout = 30_000, timeoutMess
         path,
         method,
         timeout,
+        signal,
         headers: payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {},
       },
       (res) => {
@@ -87,6 +89,19 @@ export async function call(commandName, args = {}, { timeout } = {}) {
   }
   const timeoutMessage = commandName === "account.login.status" ? "登录状态还没查完，稍后再查一次" : undefined;
   return rawCall({ path: target, method: route.method, body, socketPath: daemonSocketAddress(), timeout, timeoutMessage });
+}
+
+/** Doctor works with the daemon down and must never start it as a side effect. */
+export async function callNetworkDoctor({ human = false } = {}) {
+  const socketPath = daemonSocketAddress();
+  const signal = AbortSignal.timeout(SYSTEM_READ_TIMEOUT_MS + 2500);
+  const read = (path) => rawCall({ path, method: "GET", socketPath, signal }).catch(() => null);
+  if (human) {
+    const details = await read(DOCTOR_ADDRESSES_IPC);
+    if (details?.network) return details;
+  }
+  const publicReport = await read(DOCTOR_NETWORK_IPC);
+  return { network: publicReport?.network ?? null };
 }
 
 /**
