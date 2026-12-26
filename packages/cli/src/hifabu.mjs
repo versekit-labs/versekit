@@ -460,15 +460,18 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     attempt.controller.abort(attempt.error);
   }
 
+  function windowAttemptActive(accountId, attempt) {
+    return attempt && (windowOpenings.get(accountId) === attempt ||
+      (loginSessions.get(accountId)?.windowOpening === attempt && !attempt.tab?.closed));
+  }
+
   function sweepWindowStarts() {
     const now = Date.now();
     let count = 0;
     for (const [accountId, starts] of windowStarts) {
       for (const [startId, record] of starts) {
         const attempt = record.attempt;
-        const active = attempt && (windowOpenings.get(accountId) === attempt ||
-          (loginSessions.get(accountId)?.windowOpening === attempt && !attempt.tab?.closed));
-        if (!active) {
+        if (!windowAttemptActive(accountId, attempt)) {
           record.expiresAt ??= (attempt?.endedAt ?? now) + WINDOW_START_RETENTION_MS;
           if (record.expiresAt <= now) starts.delete(startId);
         }
@@ -498,9 +501,17 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     reserveWindowStart(accountId, startId, count).expiresAt = Date.now() + WINDOW_START_RETENTION_MS;
   }
 
-  function currentWindowAttempt(accountId, id) {
+  function findWindowAttempt(accountId, id) {
     const last = windowResults.get(accountId);
-    return last && (last.id === id || windowStarts.get(accountId)?.get(id)?.attempt === last) ? last : null;
+    if (last?.id === id) return last;
+    const starts = windowStarts.get(accountId);
+    const attempt = starts?.get(id)?.attempt;
+    if (attempt) return attempt;
+    if (starts) {
+      for (const record of starts.values()) {
+        if (record.attempt?.id === id) return record.attempt;
+      }
+    }
   }
 
   function cancelCurrentWindow(accountId, attempt) {
@@ -665,9 +676,13 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
           if (known.attempt.error) throw known.attempt.error;
           return known.attempt.promise;
         }
-        const replaced = replaceAttemptId && currentWindowAttempt(accountId, replaceAttemptId);
-        if (replaceAttemptId && !replaced && windowResults.has(accountId)) throw loginOpenStale();
+        const replaced = replaceAttemptId && findWindowAttempt(accountId, replaceAttemptId);
         if (replaceAttemptId === startId) throw loginOpenStale();
+        if (replaceAttemptId) {
+          const latest = windowResults.get(accountId);
+          // 未登记的上一轮可能还在传输途中。只在没有活动窗口时预先取消它。
+          if (replaced ? replaced !== latest : windowAttemptActive(accountId, latest)) throw loginOpenStale();
+        }
         start = reserveWindowStart(accountId, startId, count, replaced ? undefined : replaceAttemptId);
         if (replaced) cancelCurrentWindow(accountId, replaced);
       }
@@ -945,9 +960,12 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     "account.login.cancel": async ({ accountId, attemptId }) => {
       if (attemptId) {
         const count = sweepWindowStarts();
-        const attempt = currentWindowAttempt(accountId, attemptId);
-        if (attempt && (cancelCurrentWindow(accountId, attempt) || attempt.state === "canceled")) return { canceled: true };
-        if (!attempt) rememberCanceledStart(accountId, attemptId, count);
+        const attempt = findWindowAttempt(accountId, attemptId);
+        if (attempt && attempt === windowResults.get(accountId)) {
+          if (cancelCurrentWindow(accountId, attempt) || attempt.state === "canceled") return { canceled: true };
+        } else {
+          rememberCanceledStart(accountId, attemptId, count);
+        }
         return { ...staleWindow, openingState: "stale", canceled: false };
       }
       const opening = windowOpenings.get(accountId);

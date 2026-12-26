@@ -228,6 +228,62 @@ test("取消先到时拦住打开，同编号在别的账号仍可用", async (t
   await assert.rejects(call("open", { ...replace, startId }), { code: "login_open_canceled" });
 });
 
+for (const cancelFirst of [true, false]) {
+  test(`ACC-login-open-02 已有结束记录时，${cancelFirst ? "取消先到" : "重试先到"}`, async (t) => {
+    const closeOld = t.mock.fn(async () => {});
+    const closeNew = t.mock.fn(async () => {});
+    const openBrowser = t.mock.fn(async () => ({
+      close: openBrowser.mock.callCount() === 0 ? closeOld : closeNew,
+    }));
+    const { call, setAccountState } = harness(t, openBrowser);
+    const open = (startId, args) => call("open", { startId, background: true, ...args });
+    const prior = await open("web-prior-start-finished");
+    assert.equal((await call("open", { attemptId: prior.attemptId })).opened, true);
+    assert.equal((await call("cancel", { attemptId: prior.attemptId })).canceled, true);
+
+    const heldStart = "web-just-canceled-in-transit";
+    const cancelHeld = () => call("cancel", { attemptId: heldStart });
+    if (cancelFirst) await cancelHeld();
+    const retry = await open("web-next-user-login", { replaceAttemptId: heldStart });
+    assert.notEqual(retry.attemptId, prior.attemptId);
+    const opened = await call("open", { attemptId: retry.attemptId });
+    assert.equal(opened.opened, true);
+    await assert.rejects(open(heldStart), { code: "login_open_canceled" });
+    if (!cancelFirst) await cancelHeld();
+
+    const active = await call("status", { background: true });
+    assert.equal(active.attemptId, retry.attemptId);
+    assert.equal(active.active, true);
+    assert.equal(openBrowser.mock.callCount(), 2);
+    assert.equal(closeOld.mock.callCount(), 1);
+    assert.equal(closeNew.mock.callCount(), 0);
+    assert.equal(setAccountState.mock.callCount(), 0);
+  });
+}
+
+test("替换请求只能影响明确指定的当前尝试", async (t) => {
+  const close = t.mock.fn(async () => {});
+  const openBrowser = t.mock.fn(async () => ({ close }));
+  const { call } = harness(t, openBrowser);
+  const open = (startId, args) => call("open", { startId, background: true, ...args });
+  const oldStartId = "web-historical-start-id";
+  const first = await open(oldStartId);
+  await call("open", { attemptId: first.attemptId });
+  const second = await open("web-current-start-id", { replaceAttemptId: first.attemptId });
+  await call("open", { attemptId: second.attemptId });
+
+  const lateStartId = "web-late-replacement";
+  await assert.rejects(open(lateStartId, { replaceAttemptId: "web-unknown-prior-id" }), { code: "login_open_stale" });
+  assert.equal((await call("status", { background: true })).attemptId, second.attemptId);
+  assert.equal(close.mock.callCount(), 1);
+
+  assert.equal((await call("cancel", { attemptId: second.attemptId })).canceled, true);
+  for (const replaceAttemptId of [oldStartId, first.attemptId]) {
+    await assert.rejects(open(lateStartId, { replaceAttemptId }), { code: "login_open_stale" });
+  }
+  assert.equal(openBrowser.mock.callCount(), 2);
+});
+
 test("容量满时保留有效的取消编号，五分钟后释放容量", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   const { call } = harness(t, async () => ({ close: async () => {} }));
