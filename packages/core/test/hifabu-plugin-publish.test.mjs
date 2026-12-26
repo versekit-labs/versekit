@@ -202,7 +202,7 @@ test("ACC-plugin-dist-05: dry-run 打包插件并打印四个 SHA-256，不运�
   const names = execFileSync("unzip", ["-Z1", archivePath], { encoding: "utf8" }).trim().split("\n");
   const expected = [
     ".claude-plugin/plugin.json", "CHANGELOG.md", "LICENSE", "README.md",
-    "bin/hifabu", "bin/hifabu-runtime", "lib/hifabu.mjs", "lib/user-feedback.mjs", "skills/feedback/SKILL.md", "skills/handoff/SKILL.md",
+    "bin/hifabu", "bin/hifabu-runtime", "lib/hifabu.mjs", "lib/maker-stats.mjs", "lib/user-feedback.mjs", "skills/feedback/SKILL.md", "skills/handoff/SKILL.md",
     ...["copy", "errors", "project-setup", "setup", "status"].map((name) => `skills/handoff/references/${name}.md`),
     "skills/user-feedback/SKILL.md",
   ];
