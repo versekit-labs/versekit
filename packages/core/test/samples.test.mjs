@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, before, beforeEach, test } from "node:test";
 import { createCloudHandlers } from "../../cli/src/cloud.mjs";
 import { openControlStore } from "../../cloud/src/control-store.mjs";
 import { tokenHash } from "../../cloud/src/google.mjs";
@@ -21,7 +21,7 @@ import { createDispatcher } from "../src/daemon.mjs";
 import { lineOf, recordProbe } from "../src/egress.mjs";
 import { AdapterError } from "../src/errors.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
-import { close, migrate, open, paths } from "../src/index.mjs";
+import { close, ensureDirs, migrate, open, paths } from "../src/index.mjs";
 import { executeAction } from "../src/notify.mjs";
 import { SAMPLE_LIMITS, SAMPLE_REQUESTS } from "../src/samples.mjs";
 import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgressBaselines } from "../src/store.mjs";
@@ -35,24 +35,43 @@ const request = (json = { play: 12 }, url = "https://member.bilibili.com/x/stats
 });
 let root;
 let time;
-let previousHome;
+let databaseFixture;
+const previousHome = process.env.HIFABU_HOME;
+
+function cleanHome(home) {
+  close();
+  try {
+    rmSync(home, { recursive: true, force: true });
+  } finally {
+    if (previousHome === undefined) delete process.env.HIFABU_HOME;
+    else process.env.HIFABU_HOME = previousHome;
+  }
+}
+
+before(() => {
+  const fixtureHome = mkdtempSync(join(tmpdir(), "vk-samples-fixture-"));
+  process.env.HIFABU_HOME = fixtureHome;
+  try {
+    const { db } = migrate();
+    // Closing checkpoints the WAL so the database file alone is a complete fixture.
+    close();
+    databaseFixture = readFileSync(db);
+  } finally {
+    cleanHome(fixtureHome);
+  }
+});
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "vk-samples-"));
-  previousHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = root;
   time = Date.now();
-  migrate();
+  const { db } = ensureDirs();
+  writeFileSync(db, databaseFixture, { mode: 0o600 });
   open().prepare("INSERT INTO account (id, platform, handle, created_at, last_ok_at) VALUES (?, ?, ?, ?, ?)")
     .run(account, platform, "PRIVATE_LOCAL_HANDLE", time, time);
 });
 
-afterEach(() => {
-  close();
-  rmSync(root, { recursive: true, force: true });
-  if (previousHome === undefined) delete process.env.HIFABU_HOME;
-  else process.env.HIFABU_HOME = previousHome;
-});
+afterEach(() => cleanHome(root));
 
 const handlersFor = (sample, { access, timeoutMs, offline, samplePlatform = platform } = {}) => createCoreHandlers({
   offline,
