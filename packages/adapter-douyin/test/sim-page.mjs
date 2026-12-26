@@ -111,6 +111,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
       return action === "ready" ? true : site.form.desc;
     },
     removeOverlays: () => 0,
+    scrollWorks: () => {},
     coverImageSrc: () => {
       if (site.pendingCover && clock.t >= site.pendingCover.at) {
         site.form.coverSrc = site.pendingCover.source;

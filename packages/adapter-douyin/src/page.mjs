@@ -116,6 +116,18 @@ export function riskText(patterns) {
   return "";
 }
 
+/** 作品管理页翻页：把能滚的列表容器和整页滚到底，由页面自己请求下一页。不点任何东西。 */
+export function scrollWorks() {
+  const boxes = [...document.querySelectorAll("div, main, section, ul")].filter(
+    (node) => node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY));
+  for (const node of [...boxes, document.scrollingElement]) {
+    if (!node) continue;
+    node.scrollTo({ top: node.scrollHeight, behavior: "instant" });
+    // 后台标签页要到下一次绘制才发滚动事件，这里直接补一个。
+    if (document.hidden) (node === document.scrollingElement ? document : node).dispatchEvent(new Event("scroll", { bubbles: true }));
+  }
+}
+
 export function pageText() {
   return document.body ? document.body.innerText : "";
 }

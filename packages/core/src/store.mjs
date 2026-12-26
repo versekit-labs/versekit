@@ -579,6 +579,38 @@ export function reserveCollectPage(accountId, day, limit) {
   ).run(accountId, day, limit).changes === 1;
 }
 
+const listSessionKey = (accountId) => `collect.list_session:${accountId}`;
+
+/** 额度账本的当天读数，含限一次平台的列表会话数。 */
+export function collectUsage(accountId, day) {
+  const list = readMeta(listSessionKey(accountId));
+  return { ...getCollectBudget(accountId, day), listSessions: list?.day === day ? list.count : 0 };
+}
+
+/** 打开作品列表前记下这次会话和首页；失败、重启都不退。 */
+export function reserveListSession(accountId, day, pageLimit, sessionLimit) {
+  return inTransaction(() => {
+    const { listSessions } = collectUsage(accountId, day);
+    if (listSessions >= sessionLimit || !reserveCollectPage(accountId, day, pageLimit)) return false;
+    putMeta(listSessionKey(accountId), { day, count: listSessions + 1 });
+    return true;
+  }, { immediate: true });
+}
+
+/** 请求没有发出就让出时退回刚记的这一页；首页连同列表会话一起退。 */
+export function releaseListPage(accountId, day, releaseSession) {
+  inTransaction(() => {
+    open().prepare("UPDATE collect_budget SET pages=pages-1 WHERE account_id=? AND day=? AND pages>0").run(accountId, day);
+    const list = releaseSession && readMeta(listSessionKey(accountId));
+    if (list?.day === day && list.count > 0) putMeta(listSessionKey(accountId), { day, count: list.count - 1 });
+  }, { immediate: true });
+}
+
+/** 让出且什么都没访问的任务，退回领取时记的总会话。 */
+export function refundCollectSession(accountId, day) {
+  open().prepare("UPDATE collect_budget SET sessions=sessions-1 WHERE account_id=? AND day=? AND sessions>0").run(accountId, day);
+}
+
 /** Charge a detail against both limits before the page triggers its request. */
 export function reserveCollectDetail(accountId, day, pageLimit, detailLimit) {
   const key = `collect.detail_budget:${accountId}`;
@@ -1762,6 +1794,7 @@ const POST_METRIC_KEYS = {
   fav: ["favorites", "favorite", "收藏"],
   share: ["shares", "分享"],
   coin: ["coins", "投币"],
+  forward: [],
   fans_delta: ["涨粉"],
   impressions: ["曝光"],
   ctr: ["封面点击率"],
@@ -2033,7 +2066,7 @@ function listPublishMatches(conn, accountId, platform) {
 }
 
 /** Commit one page. All pages of a round share capturedAt, including any final empty page. */
-export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null } = {}) {
+export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true } = {}) {
   if (!Array.isArray(posts) || !Number.isSafeInteger(capturedAt) || capturedAt < 0) throw coded("invalid_list_page", "作品列表页或采集时间无效");
   if (followersTotal != null && (!Number.isSafeInteger(followersTotal) || followersTotal < 0)) {
     throw coded("invalid_followers_total", "适配器返回了无效的账号粉丝总数");
@@ -2087,7 +2120,7 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
            WHERE excluded.captured_at > account_follower_snapshot.captured_at`,
       ).run(accountId, collectBudgetDay(account.platform, capturedAt), capturedAt, followersTotal);
     }
-    bumpCollection(conn, accountId, capturedAt, true);
+    if (markCollected) bumpCollection(conn, accountId, capturedAt, true);
     const completeKey = `collect.list_complete:${accountId}`;
     const previous = conn.prepare("SELECT value FROM meta WHERE key = ?").get(completeKey);
     if (complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason)
@@ -2103,6 +2136,11 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
     }
     return { posts: posts.length, snapshots };
   }, { immediate: true });
+}
+
+/** 整轮采完才知道算不算成功的平台，最后记一次采集和登录检查时间。 */
+export function markListCollected(accountId, at) {
+  bumpCollection(open(), accountId, at, true);
 }
 
 const detailSeenKey = (postId) => `collect.detail_seen:${postId}`;

@@ -369,15 +369,20 @@ export async function recordCheck(opts = {}) {
 // ---------------------------------------------------------------- 空闲判断
 
 export function countActiveLogins(sessions, getAccount, now = Date.now()) {
-  let count = 0;
+  return activeLoginAccounts(sessions, getAccount, now).length;
+}
+
+/** 登录还没做完的账号；采集不打开这些账号的浏览器。 */
+export function activeLoginAccounts(sessions, getAccount, now = Date.now()) {
+  const active = [];
   for (const [accountId, session] of sessions) {
     if (now - session.activityAt >= LOGIN_STALE_MS) continue;
     const account = getAccount(accountId);
     if (!account) continue;
     if (account.state === "ok" && (!session.wasOk || account.last_ok_at > session.lastOkAt)) continue;
-    count += 1;
+    active.push(accountId);
   }
-  return count;
+  return active;
 }
 
 /** Include a run that has been claimed but has not reached the publish state transition yet. */

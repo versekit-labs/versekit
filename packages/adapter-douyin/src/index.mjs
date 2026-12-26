@@ -17,11 +17,13 @@ import { cancelQrLogin, loginQr, qrLoginStatus, takeQrVerification, QR_LOGIN } f
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { emit, newId } from "../../core/src/index.mjs";
+import { dailyCollectPages } from "../../core/src/collect-plan.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { getAccount, getPublish } from "../../core/src/store.mjs";
 import { uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import * as realDriver from "../../driver-browser/src/index.mjs";
+import { createWebList, listTimestamp, RISK_TEXT } from "../../driver-browser/src/web-list.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import * as page from "./page.mjs";
 import { COVER_EXTENSIONS, MAX_TOPICS, VIDEO_EXTENSIONS, compact, planDraft, requireMedia, squash } from "./plan.mjs";
@@ -74,6 +76,47 @@ export function workFromList(bodies, title, clickedAt) {
     }
   }
   return hits.size === 1 ? hits.values().next().value : null;
+}
+
+/** 接口文字明确说没登录时才算登录失效，单凭业务码不算。 */
+const SIGNED_OUT_TEXT = /未登录|请先登录|登录(?:已)?(?:过期|失效)/;
+const LIST_METRICS = { play: "play_count", like: "digg_count", comment: "comment_count", share: "share_count", fav: "collect_count", forward: "forward_count" };
+
+/** 作品管理页自己请求回来的一页。响应里没有的字段不写。 */
+export function parseWorkPage(body) {
+  const code = body?.status_code;
+  if (code !== 0 && SIGNED_OUT_TEXT.test(String(body?.status_msg ?? ""))) {
+    return { posts: [], error: new AdapterError("auth", LOGIN_DETAIL) };
+  }
+  if (Number.isFinite(Number(code)) && Number(code) !== 0) {
+    const error = new AdapterError("platform_reject", `抖音作品列表返回错误码 ${Number(code)}，本次采集已停止`);
+    error.platformCode = `douyin_work_list_${Number(code)}`;
+    error.quiet = true;
+    return { posts: [], error };
+  }
+  if (code !== 0 || !Array.isArray(body.aweme_list)) return null;
+  const posts = [];
+  for (const item of body.aweme_list) {
+    const id = String(item?.aweme_id ?? item?.status?.aweme_id ?? "");
+    if (!/^[0-9]+$/.test(id)) continue;
+    const metrics = {};
+    for (const [key, field] of Object.entries(LIST_METRICS)) {
+      const value = item.statistics?.[field];
+      if (value != null && value !== "" && Number.isFinite(Number(value))) metrics[key] = Number(value);
+    }
+    const title = item.item_title || item.desc;
+    posts.push({
+      externalId: id,
+      url: `https://www.douyin.com/video/${id}`,
+      ...(title && { title }),
+      ...(item.desc && { description: item.desc }),
+      publishedAt: listTimestamp(item.create_time),
+      pinned: item.is_top === 1 || item.is_top === true,
+      source: "intercept",
+      metrics,
+    });
+  }
+  return { posts, hasMore: !(body.has_more === false || body.has_more === 0) };
 }
 
 function unconfirmed(detail, cause) {
@@ -185,6 +228,26 @@ export function createAdapter({
   }
 
   const ctxOf = (tab, accountId) => ({ tab, accountId });
+
+  /** 作品列表采集：开作品管理页，只读页面自己的请求，靠滚动翻页。 */
+  function workList() {
+    const base = page.baseUrl(env);
+    const origin = new URL(base).origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return createWebList({
+      platform: PLATFORM,
+      label: "抖音",
+      url: page.urls(base).manage,
+      responsePattern: new RegExp(`^${origin}${WORK_LIST_PATH}/?(?:\\?|$)`),
+      parsePage: parseWorkPage,
+      nextPage: (tab) => () => tab.eval(page.scrollWorks),
+      loginDetail: LOGIN_DETAIL,
+      maxPages: dailyCollectPages(PLATFORM),
+      riskPattern: new RegExp(`${RISK_TEXT.source}|身份验证`, "i"),
+      riskError: () => riskError("需要验证", "作品管理页"),
+      signedOut: (tab) => tab.eval(page.loginShown, page.T.login),
+      captureError: (tab, accountId) => capture(tab, accountId, "douyin-list"),
+    }, { open });
+  }
 
   /** 每次页面发生变化之后都要问一句：被踢回登录页了吗、撞上风控了吗。先判登录（登录页自己也有「验证码」字样）。 */
   async function guard({ tab }, where) {
@@ -746,6 +809,7 @@ export function createAdapter({
       cover: { slots: BUILTIN_COVER_SLOTS.douyin },
       publish: "web",
       collect: "none",
+      list: "web",
       verifyPublish: true,
       draft: false,
       visibility: [], // 按发布页默认的公开可见范围发布。
@@ -771,6 +835,7 @@ export function createAdapter({
     takeQrVerification,
     publish,
     verifyPublish,
+    list: (options) => workList()(options),
     sample: createBrowserSample({
       platform: PLATFORM,
       label: "抖音",
