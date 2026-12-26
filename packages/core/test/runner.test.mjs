@@ -302,8 +302,11 @@ function queuedPublish(accountId = "a1") {
 test("ACC-intl-submit-01 两个进程共用 SQLite，每条海外路径都只能有一个提交者", async () => {
   const run = promisify(execFile);
   const flow = new URL("../src/publish-flow.mjs", import.meta.url).href;
+  const coreFile = new URL("../src/index.mjs", import.meta.url).href;
   const child = `
+    import { open } from ${JSON.stringify(coreFile)};
     import { publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from ${JSON.stringify(flow)};
+    open().exec("PRAGMA busy_timeout=5000");
     for (const platform of INTERNATIONAL_SUBMISSION_PLATFORMS) {
       if (publishSubmissionLedger(platform).reserve("cross-process")) console.log(platform);
     }
