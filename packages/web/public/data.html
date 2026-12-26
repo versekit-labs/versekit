@@ -153,7 +153,7 @@
   ];
   const MAX_COLS = 7;
   // 离线服务不加载适配器，collect.status 的 backfill 都是 null。
-  const LIST_PLATFORMS = new Set(["bilibili", "xiaohongshu", "youtube"]);
+  const LIST_PLATFORMS = new Set(["bilibili", "douyin", "xiaohongshu", "youtube"]);
   const pad2 = (n) => String(n).padStart(2, "0");
   const localDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
   const shortDay = (day) => day.slice(5);
@@ -321,6 +321,9 @@
         // 要人手动恢复的暂停没有到点时间（内核用最大整数表示）。
         const manual = a.pausedUntil >= Number.MAX_SAFE_INTEGER;
         out.push(note("paused", a, `${manual ? "暂停中，要手动恢复" : `暂停到 ${when(a.pausedUntil).text}`}：${a.pauseReason ?? ""}`, manual ? toAccount(a, "查看账号") : ""));
+      }
+      if (a.budget?.blocked && (view.pf === "all" || view.pf === a.platform)) {
+        out.push(note("budget", a, a.budget.blocked));
       }
     }
     for (const a of view.accounts) {

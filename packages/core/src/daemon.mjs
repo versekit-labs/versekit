@@ -999,6 +999,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     handlers,
     log,
     heldCollectionLanes: stats?.heldLanes,
+    loginBusyLanes: () => handlers.loginBusyAccounts?.() ?? [],
     onCollectionFinished: () => { void stats?.pulse({ collected: true }); },
     canClaimPublish: handlers.canClaimPublish,
     canClaimInternationalPublish: () => canClaimInternationalPublish({ prefix, startedAt }),

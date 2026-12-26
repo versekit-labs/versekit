@@ -393,6 +393,18 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   // 没有的继续走下面写死的网页登录地址。命令定义不新增，复用 account.login.* / account.reauth。
   const adapterOf = (platform) => adapters.find((a) => a.platform === platform)?.adapter ?? null;
   const windowOpenings = new Map();
+  // 短信登录和重新登录要等页面开好才记会话，开的过程中也算占用。
+  const loginStarting = new Map();
+  async function whileStartingLogin(accountId, start) {
+    loginStarting.set(accountId, (loginStarting.get(accountId) ?? 0) + 1);
+    try {
+      return await start();
+    } finally {
+      const left = loginStarting.get(accountId) - 1;
+      if (left) loginStarting.set(accountId, left);
+      else loginStarting.delete(accountId);
+    }
+  }
 
   async function pollQrLogin(account, session) {
     const accountId = account.id;
@@ -527,6 +539,9 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 嵌套按钮、倒计时、滑块），自动化踩过的坑比省下的时间多得多；而人自己输一次
      * 只要 20 秒。这里的职责只有两件：把窗口打开、把结果认出来。
      */
+    // 正在开窗口或登录没做完的账号：队列不打开它们的作品列表。
+    loginBusyAccounts: () => [...windowOpenings.keys(), ...loginStarting.keys(), ...updates.activeLoginAccounts(loginSessions, getAccount)],
+
     "account.login.open": async ({ accountId }) => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
@@ -573,7 +588,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 11-07 的审计结论「创作平台只有短信登录」已在 2026-11-14 被推翻：登录卡片右上角
      * 可切到「APP扫一扫登录」，见 account.login.qr。
      */
-    "account.login.start": async ({ accountId, phone: rawPhone }) => {
+    "account.login.start": ({ accountId, phone: rawPhone }) => whileStartingLogin(accountId, async () => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       if (account.platform !== "xiaohongshu") {
@@ -589,7 +604,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       rememberLogin(account, { phone });
       // 回给页面和日志的只有打了码的手机号：完整号码只留在这台电脑的内存里（重发要用），不落库。
       return { mode: "sms", phone: `${phone.slice(0, 3)}****${phone.slice(-4)}`, sent: true, next: "验证码已发送，填进页面上的输入框" };
-    },
+    }),
 
     "account.login.qr": async ({ accountId }) => {
       const account = getAccount(accountId);
@@ -876,7 +891,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
      * 让人扫码。标签页故意不关——关掉就没法扫了。B站走 biliup CLI，没有网页可开，
      * 就沿用核心那句能照做的指引。
      */
-    "account.reauth": async ({ accountId }) => {
+    "account.reauth": ({ accountId }) => whileStartingLogin(accountId, async () => {
       const account = getAccount(accountId);
       if (!account) throw new Error(`没有这个账号：${accountId}`);
       const adapter = adapterOf(account.platform);
@@ -902,7 +917,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
         started: true,
         next: windowLoginNext(account.platform),
       };
-    },
+    }),
   };
 }
 
@@ -2242,7 +2257,7 @@ async function cmdCollect() {
       if (!data.accounts.length) console.log("这个账号组还没有账号");
       for (const account of data.accounts) {
         const { budget, backfill, pausedUntil, pauseReason, lastCollectedAt } = account;
-        console.log(`${shownAccountById(account)} · ${budget.day} 会话 ${budget.sessions}/${budget.sessionLimit} · 翻页 ${budget.pages}/${budget.pageLimit}`);
+        console.log(`${shownAccountById(account)} · ${budget.day} 会话 ${budget.sessions}/${budget.sessionLimit} · 翻页 ${budget.pages}/${budget.pageLimit}${budget.listSessionLimit ? ` · 作品列表 ${budget.listSessions}/${budget.listSessionLimit}` : ""}`);
         if (lastCollectedAt) console.log(`  最近采集 ${clock(lastCollectedAt)}`);
         if (account.state === "expired") console.log("  登录过期，重新登录后继续采集");
         if (pausedUntil) console.log(`  ${pausedUntil === Number.MAX_SAFE_INTEGER ? "等待手动恢复" : `暂停到 ${clock(pausedUntil)}`} · ${pauseReason}`);
