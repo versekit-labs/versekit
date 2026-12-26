@@ -5,7 +5,7 @@
 // 分工：
 //   - GitHub（issue label、PR、验收判定）是给人看的事实源，读写只经 bin/agentctl.mjs。
 //   - Orca 管执行：Task 与依赖、worker 放置（new-child / 已有 worktree）、复用同一终端、
-//     liveness / attention、回收。脚本不建 worktree、不加锁、不写登记文件，
+//     liveness / attention、回收。脚本不建 worktree；停止未确认的 dispatch 记入状态目录，
 //     每一轮都从「GitHub 现状 + orca task-list / worker-list」重新算该做什么（可重入、幂等）。
 //   - 收件箱归协调器 agent：tick 只 ack 纯事实类消息（worker_done / heartbeat / merge_ready），
 //     遇到 question / escalation 停下，不 ack，留给协调器 reply（官方：协调器是 agent）。
@@ -28,7 +28,7 @@
 //           "cleanup": true }         // false = 合并后不回收 issue 的 worktree（ACC-harness-orca-12）
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -260,7 +260,7 @@ export function settledReworks(records, workers) {
   });
 }
 
-function reworkCheck(state, dryRun, requeue) {
+function reworkCheck(state, dryRun, skip) {
   if (!existsSync(REWORK_DIR)) return;
   const records = [];
   for (const f of readdirSync(REWORK_DIR)) {
@@ -273,7 +273,7 @@ function reworkCheck(state, dryRun, requeue) {
     }
   }
   for (const r of settledReworks(records, state.workers ?? [])) {
-    if (requeue?.has(r.issue)) continue;
+    if (skip(r.issue)) continue;
     if (dryRun) {
       log(`  [dry-run] 返工 #${r.issue} 已结束，会 rework-check（派工时 head ${String(r.head).slice(0, 7)}）`);
       continue;
@@ -510,8 +510,8 @@ failed:
 
 // ------------------------------------------------------------------ 外部命令
 
-function run(cmd, args, { input, cwd = ROOT, env } = {}) {
-  const r = spawnSync(cmd, args, { cwd, input, env, encoding: "utf8", maxBuffer: 64 << 20 });
+function run(cmd, args, { input, cwd = ROOT, env, timeout } = {}) {
+  const r = spawnSync(cmd, args, { cwd, input, env, timeout, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 64 << 20 });
   return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: (r.stderr ?? "") + (r.error ? String(r.error.message) : "") };
 }
 
@@ -536,10 +536,11 @@ export function lastJson(text) {
   return null;
 }
 
-function orca(args) {
-  const r = run("orca", [...args, "--json"]);
+function orca(args, { strict = false, timeout } = {}) {
+  const r = run("orca", [...args, "--json"], { timeout });
   const j = lastJson(r.stdout);
-  if (!j || j.ok === false || (args[1] === "worker-start" && r.code !== 0)) {
+  if (!j || j.ok === false || ((strict || args[1] === "worker-start") && r.code !== 0) ||
+    (strict && (j.ok !== true || !j.result || typeof j.result !== "object" || Array.isArray(j.result)))) {
     const why = j?.error ? JSON.stringify(j.error).slice(0, 600) : (r.stderr || r.stdout).slice(0, 600);
     const err = new Error(`orca ${args.slice(0, 2).join(" ")} 失败：${why}`);
     err.receipt = j;
@@ -781,15 +782,52 @@ export function orphanDispatch(receipt) {
   return typeof id === "string" && id && id !== "dry-run" ? id : null;
 }
 
-function fenceOrphan(receipt, label) {
-  const id = orphanDispatch(receipt);
-  if (!id) return;
-  try {
-    orca(["orchestration", "worker-stop", "--dispatch", id]);
-    log(`  · ${label}：启动结果不明，已停掉 dispatch ${id} 再退回，免得留下孤儿 worker`);
-  } catch (err) {
-    log(`  ⚠ ${label}：停掉 dispatch ${id} 失败（${err.message.slice(0, 200)}），可能留下孤儿 worker，请协调器检查`);
+function turnStartUnobserved(receipt) {
+  return [receipt?.stage, receipt?.failedStage].includes("turn_start_unobserved");
+}
+
+function failedStartReceipt(error) {
+  const envelope = error.receipt;
+  return { ...envelope?.error?.data, ...(envelope?.result ?? envelope) };
+}
+
+function receiptWorktree(receipt) {
+  return receipt?.worktreeId ?? (receipt?.effects ?? []).find((e) => e.kind === "worktree")?.id;
+}
+
+const STOP_CHECK_MS = 10_000;
+const STOP_POLL_MS = 500;
+const stopPoll = new Int32Array(new SharedArrayBuffer(4));
+
+function stoppedDispatch(id, timeout = STOP_CHECK_MS) {
+  const { dispatch } = orca(["orchestration", "worker-show", "--dispatch", id], { strict: true, timeout });
+  if (dispatch?.id !== id || typeof dispatch.status !== "string") {
+    throw new Error("worker-show 回执缺失或 dispatch 编号不符");
   }
+  return dispatch.status;
+}
+
+function confirmWorkerStop(id) {
+  const receipt = orca(["orchestration", "worker-stop", "--dispatch", id], { strict: true, timeout: STOP_CHECK_MS });
+  const stoppedId = receipt.dispatchId ?? receipt.dispatch?.id;
+  if (stoppedId != null && stoppedId !== id) throw new Error("worker-stop 回执 dispatch 编号不符");
+  if (receipt.ok === false || receipt.stopped === false || ["failed", "outcome_unknown"].some(
+    (status) => status === receipt.status || status === receipt.state,
+  )) throw new Error("worker-stop 回执未成功");
+
+  const deadline = performance.now() + STOP_CHECK_MS;
+  let remaining = STOP_CHECK_MS;
+  while (remaining > 0) {
+    const start = performance.now();
+    const status = stoppedDispatch(id, Math.max(1, Math.floor(remaining)));
+    const now = performance.now();
+    if (now >= deadline) break;
+    if (status === "stopped" || status === "completed") return status;
+    const pause = Math.min(deadline - now, start + STOP_POLL_MS - now);
+    if (pause > 0) Atomics.wait(stopPoll, 0, 0, pause);
+    remaining = deadline - performance.now();
+  }
+  throw new Error("worker-show 在 10 秒内未确认已停止");
 }
 
 function startWorker(ctx, { taskId, placement, channel, label, dryRun, retryOf }) {
@@ -806,20 +844,13 @@ function startWorker(ctx, { taskId, placement, channel, label, dryRun, retryOf }
     log(`  [dry-run] orca ${args.join(" ")}`);
     return { dispatchId: "dry-run", worktreeId: placement.worktreeId ?? null };
   }
-  let r;
-  try {
-    r = orca(args);
-  } catch (err) {
-    fenceOrphan(err.receipt?.result ?? err.receipt, label);
-    throw err;
-  }
+  const r = orca(args);
   if (["failed", "outcome_unknown"].includes(r.status) || ["failed", "outcome_unknown"].includes(r.state)) {
-    fenceOrphan(r, label);
     const err = new Error(r.lastFailure ?? r.lastError ?? r.error?.message ?? `worker-start: ${r.status ?? r.state}（${r.failedStage ?? r.stage ?? "?"}）`);
     err.receipt = r;
     throw err;
   }
-  const created = (r.effects ?? []).find((e) => e.kind === "worktree")?.id ?? null;
+  const created = receiptWorktree(r);
   const eff = r.launch?.effective;
   log(`  ✓ ${label}：dispatch=${r.dispatchId}${eff ? `（${eff.agent}${eff.model ? `/${eff.model}` : ""}）` : ""}${created ? ` worktree=${created.split("::")[1] ?? created}` : ""}`);
   return { dispatchId: r.dispatchId, worktreeId: created ?? placement.worktreeId ?? null };
@@ -1034,7 +1065,7 @@ function rerouteQuotaWorkers(state, ctx, {
     if (!isActive(w) || !agents.includes(agent)) continue;
     const task = byTask.get(w.taskId);
     const meta = parseTaskTitle(task?.task_title);
-    if (!meta) continue;
+    if (!meta || startup?.blocked(meta.issue)) continue;
     const signal = quotaSignal(w, task, f.read(w.dispatchId), now);
     if (!signal) continue;
     const { file, cooldown, reason, source = WORKER_AGENTS[agent] } = signal;
@@ -1090,7 +1121,12 @@ function rerouteQuotaWorkers(state, ctx, {
       const display = buildDisplay(`#${issue} ${KINDS[kind]}（改派 ${target}）`, channel);
       const taskId = f.createTask(ctx, { title, display, spec, deps: task.deps, dryRun });
       const options = { taskId, placement: { worktreeId }, channel, label: `改派 #${issue}`, dryRun };
-      const route = { role, labels, round, previousAgent: previous?.id, previousModel: previous?.model, exhaustedFile: file, stateDir };
+      // 验收改派沿用原任务书，并核对原 PR/head 是否已收到判定。
+      const review = kind === "accept" && /^目标：验收 issue #\d+ .*? 的 PR #(\d+)（head ([0-9a-f]+)）。/i.exec(task.spec);
+      const route = {
+        role, labels, round, previousAgent: previous?.id, previousModel: previous?.model, exhaustedFile: file, stateDir,
+        ...(review && { review: { pull: review[1], head: review[2] } }),
+      };
       const started = startup ? startup.start(issue, options, route) : f.start(ctx, options);
       if (!started) continue;
       if (kind !== "accept") f.link(started.worktreeId, { issue, status: "in-progress", comment: `${source} ${reason}，改派 ${WORKER_AGENTS[started.channel?.agent] ?? target}` }, dryRun);
@@ -1183,9 +1219,9 @@ function linkWorktree(worktreeId, fields, dryRun) {
 // ------------------------------------------------------------------ 一轮
 
 /** 官方 Completion accounting：交活终端 retain 或 release。只做这一件事，不派工，可以和 watch 并行跑。 */
-function settleTerminals(state, dryRun) {
+function settleTerminals(state, dryRun, blocked = () => false) {
   for (const a of planCompletion(state)) {
-    settleTerminal(a, dryRun);
+    if (!blocked(a.issue)) settleTerminal(a, dryRun);
   }
 }
 
@@ -1239,6 +1275,15 @@ export function transcribeAgentctl(out) {
   return rows.map((r) => (r.reasons.length ? `${r.line.replace(/[：:]\s*$/, "：")}${r.reasons.join("；")}` : r.line));
 }
 
+function pullView(pull) {
+  const response = run(join(ROOT, "bin/ghx"), ["pr", "view", String(pull), "--json", "headRefName,headRefOid,changedFiles,files,comments"]);
+  const pr = lastJson(response.stdout);
+  if (response.code !== 0 || !pr) throw new Error(`读取 PR #${pull} 失败：${response.stderr.trim().slice(0, 200)}`);
+  // gh pr view 从旧到新返回评论；判定解析器用从新到旧的顺序和 REST 评论 ID。
+  const comments = (pr.comments ?? []).map((c) => ({ ...c, id: c.url?.match(/#issuecomment-(\d+)$/)?.[1] ?? c.id })).reverse();
+  return { pr, comments };
+}
+
 function coordinatorNotice(report, issue, body) {
   log(`  ⚠ 需要协调器：${body}`);
   report.needsCoordinator.push({ type: "escalation", issue, subject: body, body });
@@ -1250,6 +1295,106 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
   const failures = new Map();
   const avoid = new Set();
   const requeue = new Map();
+
+  const stopDir = join(STATE_DIR, "unconfirmed-stops", encodeURIComponent(ctx.runId));
+  const pendingStops = new Map();
+  const held = new Set();
+
+  for (const name of existsSync(stopDir) ? readdirSync(stopDir) : []) {
+    if (!name.endsWith(".json")) continue;
+    const entry = JSON.parse(readFileSync(join(stopDir, name), "utf8"));
+    pendingStops.set(entry.id, entry);
+  }
+
+  function stopFile(id) {
+    return join(stopDir, `${encodeURIComponent(id)}.json`);
+  }
+
+  function holdNotice(entry, reason) {
+    const { issue, taskId, id, worktreeId } = entry;
+    coordinatorNotice(report, issue, `#${issue} task ${taskId} dispatch ${id} worktree ${worktreeId ?? "未知"}：${reason}`);
+  }
+
+  function block(issue) {
+    held.add(issue);
+    requeue.delete(issue);
+  }
+
+  function completedStart(entry, tasks, status) {
+    if (status === "completed" || tasks.some((task) => task.id === entry.taskId && task.status === "completed")) return true;
+    if (!entry.review) return false;
+    const { pull, head } = entry.review;
+    const { comments } = pullView(pull);
+    const verdict = latestVerdict(comments);
+    return Boolean(verdict?.headSha && head.startsWith(verdict.headSha));
+  }
+
+  function clearStop(entry) {
+    if (!dryRun) unlinkSync(stopFile(entry.id));
+    pendingStops.delete(entry.id);
+  }
+
+  function finishStop(entry, tasks, status) {
+    if (completedStart(entry, tasks, status)) {
+      block(entry.issue);
+      holdNotice(entry, "已有完成回执或当前 head 的验收判定，请核对结果");
+      clearStop(entry);
+      return false;
+    }
+    if (status !== "stopped") throw new Error(`worker-show 状态为 ${status}`);
+    clearStop(entry);
+    return true;
+  }
+
+  function checkPendingStops(state) {
+    if (!pendingStops.size) return;
+    const building = buildingIssues(state);
+    for (const entry of pendingStops.values()) {
+      try {
+        const completed = state.tasks.some((task) => task.id === entry.taskId && task.status === "completed");
+        const status = completed ? "completed" : stoppedDispatch(entry.id);
+        if (finishStop(entry, state.tasks, status) && entry.kind !== "accept" &&
+            state.issues[entry.issue] === "doing" && !building.has(entry.issue)) {
+          requeue.set(entry.issue, entry.kind === "rework" ? "changes" : "ready");
+        }
+      } catch (err) {
+        holdNotice(entry, `仍未确认停止（${err.message.slice(0, 200)}），请检查旧 worker`);
+      }
+    }
+  }
+
+  function blocked(issue) {
+    return held.has(issue) || [...pendingStops.values()].some((entry) => entry.issue === issue);
+  }
+
+  function fence(issue, options, route, receipt) {
+    const id = orphanDispatch(receipt);
+    if (!id) return true;
+    const entry = {
+      issue, id, taskId: options.taskId, kind: route.kind, review: route.review,
+      worktreeId: options.placement.worktreeId ?? receiptWorktree(receipt),
+    };
+    pendingStops.set(id, entry);
+    try {
+      // 先留记录，进程中断后下一轮也得确认旧 dispatch 已停。
+      mkdirSync(stopDir, { recursive: true });
+      const file = stopFile(id);
+      const temporary = `${file}.${process.pid}.tmp`;
+      writeFileSync(temporary, JSON.stringify(entry) + "\n");
+      renameSync(temporary, file);
+
+      const status = confirmWorkerStop(id);
+      const tasks = turnStartUnobserved(receipt) || options.finalStart
+        ? orca(["orchestration", "task-list", "--run", ctx.runId], { strict: true, timeout: STOP_CHECK_MS }).tasks : [];
+      if (!Array.isArray(tasks)) throw new Error("task-list 回执缺少任务列表");
+      if (!finishStop(entry, tasks, status)) return false;
+      log(`  · ${options.label}：启动结果不明，已停掉 dispatch ${id} 再退回，免得留下孤儿 worker`);
+      return true;
+    } catch (err) {
+      holdNotice(entry, `未确认停止或结果核对失败（${err.message.slice(0, 200)}），请检查旧 worker`);
+      return false;
+    }
+  }
 
   function record(issue, w, failure) {
     const key = `${issue}:${failure.agent}`;
@@ -1272,6 +1417,7 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
   }
 
   function unavailable(issue, kind, err, detail) {
+    if (blocked(issue)) return;
     const originalState = kind === "rework" ? "changes" : "ready";
     if (kind !== "accept") requeue.set(issue, originalState);
     coordinatorNotice(report, issue, `${err.message}，#${issue}${detail ? `：${detail}` : ""}${kind === "accept" ? "，保留 s:review" : `，退回 s:${originalState}`}`);
@@ -1318,7 +1464,7 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
     let startedAny = false;
     for (const w of state.workers) { // worker-list 按新到旧排列。
       const meta = byTask.get(w.taskId);
-      if (!meta || meta.kind === "accept" || state.issues[meta.issue] !== "doing" || busy.has(meta.issue) || seen.has(meta.issue)) continue;
+      if (!meta || meta.kind === "accept" || state.issues[meta.issue] !== "doing" || busy.has(meta.issue) || seen.has(meta.issue) || blocked(meta.issue)) continue;
       seen.add(meta.issue);
       if (!isStartupFailure(w) || hasLabel(state, meta.issue, "hold:human")) continue;
       try {
@@ -1350,13 +1496,40 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
   }
 
   function start(issue, options, route, attempted = new Set()) {
+    if (blocked(issue)) return null;
     route = { kind: route.role === "acceptance" ? "accept" : route.role === "rework" ? "rework" : "impl", ...route };
     try {
       return startWorker(ctx, options);
     } catch (err) {
+      const receipt = failedStartReceipt(err);
+      const id = orphanDispatch(receipt);
+      let readiness;
+      if (!options.finalStart && id && [receipt.stage, receipt.failedStage].includes("agent_readiness")) {
+        // 停掉 dispatch 会改变 Orca 的状态，所以先取 ACC-harness-route-06 的失败现场。
+        try {
+          readiness = inspectStartupFailure({ dispatchId: id, resource: { worktreeId: receiptWorktree(receipt) } }, options.channel);
+        } catch (inspectError) {
+          log(`  · #${issue} 读取启动检查失败（${inspectError.message.slice(0, 200)}）`);
+        }
+      }
+      if (!fence(issue, options, route, receipt)) return null;
+      if (options.finalStart || turnStartUnobserved(receipt)) err.deferRequeue = true;
+      if (options.finalStart) throw err;
+      if (turnStartUnobserved(receipt)) {
+        if (!id) throw err;
+        const worktreeId = options.placement.worktreeId ?? receiptWorktree(receipt);
+        if (options.placement.terminal) {
+          err.stoppedStart = { retryOf: id, worktreeId, finalStart: true };
+          throw err;
+        }
+        if (!worktreeId) throw err;
+        const started = start(issue, { ...options, placement: { worktreeId }, retryOf: id, finalStart: true }, route, attempted);
+        if (started) log(`  · ${options.label}：原地重试 dispatch ${id} → ${started.dispatchId}`);
+        return started;
+      }
       const w = listWorkers(ctx.runId).find((row) => row.taskId === options.taskId);
-      if (!isStartupFailure(w) || w.dispatchId === options.retryOf) throw err;
-      const failure = inspectStartupFailure(w, options.channel);
+      if (!w || ((!readiness || w.dispatchId !== id) && !isStartupFailure(w)) || w.dispatchId === options.retryOf) throw err;
+      const failure = w.dispatchId === id && readiness ? readiness : inspectStartupFailure(w, options.channel);
       if (!failure || attempted.has(failure.agent)) throw err;
       if (settle && isReclaimable(w)) settleTerminal({ op: "release", dispatchId: w.dispatchId, issue }, dryRun);
       record(issue, w, failure);
@@ -1371,14 +1544,14 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
     });
   }
 
-  return { recoverExisting, start, routeNew, requeue, unavailable, avoid };
+  return { checkPendingStops, blocked, recoverExisting, start, routeNew, requeue, unavailable, avoid };
 }
 
 function reportOrphanedIssues(state, report, startup) {
   const activeTasks = new Set(state.workers.filter(isActive).map((w) => w.taskId));
   const activeIssues = new Set(state.tasks.filter((t) => activeTasks.has(t.id)).map((t) => parseTaskTitle(t.task_title)?.issue));
   for (const d of report.dispatched) activeIssues.add(d.issue);
-  const waiting = (state.board.rows ?? []).filter((r) => r.state === "doing" && !activeIssues.has(r.number) && !startup.requeue.has(r.number));
+  const waiting = (state.board.rows ?? []).filter((r) => r.state === "doing" && !activeIssues.has(r.number) && !startup.requeue.has(r.number) && !startup.blocked(r.number));
   // 常规行已经由 agentctl 对过 PR。hold:human 等提前返回的行没有这个信息。
   const unknown = waiting.filter((r) => !["确认在跑", "查停滞", "转 review", "返工中"].includes(r.action));
   let pulls = [];
@@ -1451,10 +1624,11 @@ export async function tick({ dryRun = false } = {}) {
   let state = snapshot(ctx);
 
   // 2. 交活后的终端：保留（等验收结论，FAIL 时复用）或回收。settle:false 的项目由 Run 所有者跑 `orca-flow settle`。
-  if (cfg.settle) settleTerminals(state, dryRun);
+  startup.checkPendingStops(state);
+  if (cfg.settle) settleTerminals(state, dryRun, startup.blocked);
   if (!dryRun) state = snapshot(ctx);
   if (startup.recoverExisting(state) && !dryRun) state = snapshot(ctx);
-  reworkCheck(state, dryRun, startup.requeue);
+  reworkCheck(state, dryRun, (issue) => startup.requeue.has(issue) || startup.blocked(issue));
   // 额度用尽的 worker 同一轮在原 worktree 改派，占用原来的名额（ACC-harness-route-08）。
   const { stopped, stoppedAccepts, replacements } = rerouteQuotaWorkers(state, ctx, { dryRun, report, startup });
   report.dispatched.push(...replacements.map(({ issue, kind, dispatchId }) => ({ issue, kind, dispatchId, rerouted: true })));
@@ -1481,15 +1655,13 @@ export async function tick({ dryRun = false } = {}) {
     for (const q of queue) {
       if (free.freeAccept <= 0) break;
       const head7 = String(q.head ?? "").slice(0, 7);
-      if (!q.head || stoppedAccepts.has(q.number)) continue;
+      if (!q.head || stoppedAccepts.has(q.number) || startup.blocked(q.number)) continue;
       if (buildingIssues(state).has(q.number)) {
         log(`  · #${q.number} 跳过验收：实现 / 返工 worker 还在跑，等它交活`);
         continue;
       }
       try {
-        const pr = lastJson(run(join(ROOT, "bin/ghx"), ["pr", "view", String(q.pull), "--json", "headRefName,headRefOid,changedFiles,files,comments"]).stdout) ?? {};
-        // gh pr view 给出从旧到新的评论和节点 ID，判定解析器用从新到旧的顺序和 REST 评论 ID。
-        const comments = (pr.comments ?? []).map((c) => ({ ...c, id: c.url?.match(/#issuecomment-(\d+)$/)?.[1] ?? c.id })).reverse();
+        const { pr, comments } = pullView(q.pull);
         const voidedFailId = latestVoidedFailId(comments, q.head);
         // 任务书随 Task 持久化，供后续轮次识别同一次作废，避免重复补派。
         const voidMarker = voidedFailId ? `\n\n<!-- orca-flow: voided-fail ${voidedFailId} -->` : "";
@@ -1514,7 +1686,7 @@ export async function tick({ dryRun = false } = {}) {
         const round = Math.max(1 + effectiveFailCount(comments), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
         const previous = latestBuildProvider(state, q.number);
         const labels = (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [];
-        const route = { role: "acceptance", labels, previousAgent: previous?.id, previousModel: previous?.model };
+        const route = { role: "acceptance", labels, previousAgent: previous?.id, previousModel: previous?.model, review: { pull: q.pull, head: q.head } };
         const channel = startup.routeNew(route);
         const notes = fetchNotes(q.number);
         log(`  → 验收 #${q.number}（PR #${q.pull}，head ${head7}，round ${round}，${channel.channel}/${channel.model}，${channel.reason}）`);
@@ -1542,13 +1714,24 @@ export async function tick({ dryRun = false } = {}) {
     }
   }
 
+  function claimBuild(role, issueState) {
+    const args = ["claim", "--role", role];
+    if (dryRun) return agentctlJson([...args, "--dry-run"]);
+    if (Object.entries(state.issues).some(([issue, status]) => status === issueState && startup.blocked(Number(issue)))) {
+      const preview = agentctlJson([...args, "--dry-run"]);
+      // claim 有竞争时会顺延到下一张，也要避开仍在等停止确认的候选。
+      if ([...(preview.wouldClaim ?? []), ...(preview.wouldBlock ?? [])].some(({ number }) => startup.blocked(number))) return {};
+    }
+    return agentctlJson(args);
+  }
+
   // 5. 返工：s:changes → s:doing；已选模型有可复用的终端时沿用。
   //    by:coordinator 的单由协调器自己返工：不认领，只提醒一次（ACC-harness-orca-08）。
   const selfOwned = Object.entries(state.issues).filter(([n, st]) => st === "changes" && hasLabel(state, Number(n), "by:coordinator"));
   for (const [n] of selfOwned) log(`  ⚠ #${n} 验收打回，是协调器自己实现的单（by:coordinator）：不派返工 agent，等协调器自己改`);
   const loggedReworkSkips = new Set();
   while (free.freeBuild > 0) {
-    const res = agentctlJson(["claim", "--role", "rework", ...(dryRun ? ["--dry-run"] : [])]);
+    const res = claimBuild("rework", "changes");
     const c = dryRun ? res.wouldClaim?.[0] : res.claimed;
     for (const b of res.blocked ?? res.wouldBlock ?? []) log(`  ⚠ #${b.number} 返工到顶，转人工：${b.why}`);
     for (const s of res.skipped ?? []) {
@@ -1556,7 +1739,7 @@ export async function tick({ dryRun = false } = {}) {
       loggedReworkSkips.add(s.number);
       log(`  · #${s.number} 跳过：${s.why}`);
     }
-    if (!c) break;
+    if (!c || startup.blocked(c.number)) break;
     try {
       const spec = reworkSpec({ number: c.number, title: c.title, pull: c.pull, branch: c.branch, round: c.round, commentUrl: c.commentUrl, commentBody: c.commentBody, body: c.body ?? "", notes: c.reasonComments ? "" : fetchNotes(c.number, c.commentCreatedAt), reason: reasonText(c.reasonComments), lastVerdict: c.lastVerdict ?? "" });
       const retained = reusableTerminal(state, c.number);
@@ -1572,11 +1755,13 @@ export async function tick({ dryRun = false } = {}) {
         (!provider.model || provider.model === channel.model) ? retained : null;
       const wt = worktreeFor(c.number, c.branch);
       let started;
+      let fallback;
       if (reuse) {
         log(`  → 返工 #${c.number} round ${c.round}：复用原 agent 终端（${reuse.dispatchId}，${channel.reason}）`);
         try {
           started = startup.start(c.number, { taskId, placement: reworkPlacement(reuse, wt, c.number), channel, label: `返工 #${c.number}`, dryRun }, route);
         } catch (err) {
+          fallback = err.stoppedStart;
           // 复用不成（终端已不在本单目录、已退出等）：回收它，同一轮改派新 agent，不把单子来回迁移（ACC-harness-orca-13）。
           log(`  ⚠ 复用 #${c.number} 原终端失败（${err.message.slice(0, 200)}），回收它，改派新 agent`);
           if (!dryRun) {
@@ -1590,7 +1775,8 @@ export async function tick({ dryRun = false } = {}) {
       }
       if (started === undefined) {
         log(`  → 返工 #${c.number} round ${c.round}：新 agent（${channel.channel}/${channel.model}，${channel.reason ?? "本轮备用"}）`);
-        started = startup.start(c.number, { taskId, placement: reworkPlacement(null, wt, c.number), channel, label: `返工 #${c.number}`, dryRun }, route);
+        started = startup.start(c.number, { taskId, placement: fallback?.worktreeId ? { worktreeId: fallback.worktreeId } : reworkPlacement(null, wt, c.number),
+          channel, label: `返工 #${c.number}`, dryRun, retryOf: fallback?.retryOf, finalStart: fallback?.finalStart }, route);
       }
       if (started) {
         linkWorktree(started.worktreeId, { issue: c.number, pr: c.pull, status: "in-progress", comment: `返工 round ${c.round}` }, dryRun);
@@ -1602,7 +1788,8 @@ export async function tick({ dryRun = false } = {}) {
       else {
         report.errors.push(err.message);
         log(`  ✗ 返工 #${c.number}：${err.message.slice(0, 400)}，退回 s:changes`);
-        if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "changes", "--force"]);
+        if (err.deferRequeue) startup.requeue.set(c.number, "changes");
+        else if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "changes", "--force"]);
       }
     }
     free = { ...free, freeBuild: free.freeBuild - 1 };
@@ -1611,10 +1798,10 @@ export async function tick({ dryRun = false } = {}) {
 
   // 6. 实现：s:ready → s:doing；复用本单 worktree，或在协调器下新建。
   while (free.freeBuild > 0) {
-    const res = agentctlJson(["claim", "--role", "engineer", ...(dryRun ? ["--dry-run"] : [])]);
+    const res = claimBuild("engineer", "ready");
     for (const s of res.skipped ?? []) log(`  · #${s.number} 跳过：${s.why}`);
     const c = dryRun ? res.wouldClaim?.[0] : res.claimed;
-    if (!c) break;
+    if (!c || startup.blocked(c.number)) break;
     try {
       const labels = (state.board.rows ?? []).find((i) => i.number === c.number)?.labels ?? [];
       const route = { role: "engineer", labels };
@@ -1633,7 +1820,8 @@ export async function tick({ dryRun = false } = {}) {
       else {
         report.errors.push(err.message);
         log(`  ✗ 实现 #${c.number}：${err.message.slice(0, 400)}，退回 s:ready`);
-        if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "ready", "--force"]);
+        if (err.deferRequeue) startup.requeue.set(c.number, "ready");
+        else if (!dryRun) agentctl(["set", "--issue", String(c.number), "--to", "ready", "--force"]);
       }
     }
     free = { ...free, freeBuild: free.freeBuild - 1 };
@@ -1641,6 +1829,7 @@ export async function tick({ dryRun = false } = {}) {
   }
 
   if (!dryRun) for (const [issue, to] of startup.requeue) {
+    if (startup.blocked(issue)) continue;
     try {
       // doing → ready 是派工失败的正常迁移。未找到可用通道的返工退回 changes。
       agentctl(["set", "--issue", String(issue), "--to", to, ...(to === "changes" ? ["--force"] : [])]);
