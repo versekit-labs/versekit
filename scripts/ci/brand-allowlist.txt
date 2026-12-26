@@ -1,6 +1,5 @@
 # 四列用制表符分隔：路径、行内正则、理由类别、理由。
 # 路径可写文件、以 / 结尾的目录或 *。正则写 - 时豁免整条路径，否则只豁免正则覆盖的命中。
-*	(?<![\w-])versekit-labs/versekit(?![\w-]|\.(?!git\b)[\w])	仓库地址	本轮保留 GitHub 组织和仓库名，下载地址、API 地址和永久链接也沿用它们。
 packages/cloud/src/machine-token.mjs	"versekit-relay"	协议常量	已部署的云端和中转按此 audience 签发和验证机器令牌。
 packages/cloud/test/machine-token.test.mjs	"versekit-relay"	协议常量	令牌测试锁定已部署的 audience。
 packages/cloud/src/relay-control.mjs	versekit relay account control v1\\0	协议常量	签名与验签共用这个已部署的 v1 签名串前缀。
@@ -61,10 +60,8 @@ packages/core/test/env.test.mjs	\^\(\?:HIFABU\|VERSEKIT\|VK\)_	迁移代码	环�
 packages/core/test/download-page.test.mjs	页面上不出现 VerseKit 和独立的 vk（路径里的 \.versekit/versekit 除外）	迁移代码	说明下载页禁用旧名的检查。
 packages/core/test/hifabu-plugin-publish.test.mjs	不含 VerseKit（除仓库地址外）|/versekit/i, `\$\{label\} 不得出现 VerseKit`	迁移代码	插件页禁用旧名的检查必须写出旧名。
 packages/cli/test/login-qr-display.test.mjs	"versekit-login"	迁移代码	回归测试确认不再写入旧的二维码目录。
-AGENTS.md	(?:组织|git 身份) `versekit-labs`	仓库地址	本轮保留 GitHub 组织名和同名 git 身份。
-PRODUCT.md	GitHub 组织 `versekit-labs`	仓库地址	本轮保留 GitHub 组织名。
-docs/PLAN.md	GitHub 组织仍是 `versekit-labs`	仓库地址	本轮保留 GitHub 组织名。
-docs/AGENT-WORKFLOW.md	迁移到 `versekit-labs` 之后	仓库地址	本轮保留 GitHub 组织名。
+AGENTS.md	git 身份 `versekit-labs`	仓库地址	仓库转移后，本仓库的提交身份仍用原名。
+docs/AGENT-WORKFLOW.md	迁移到 `versekit-labs` 之后	历史文档	记录 2026-11 迁到旧组织后 CI 恢复的经过。
 docs/AGENT-COLLAB.md	改名为 `versekit-app`|新建组织 `versekit-labs`|git 身份改为 `versekit-labs`|升为 `versekit-app` 的 owner	历史文档	保留 GitHub 组织迁移和账号标记的排查记录。
 docs/PRODUCT-DISCUSSION-2026-11-21.md	Skill `versekit-ingest`	历史文档	保留 2026-11-21 讨论时的技能名。
 docs/design/ACCOUNT-DATA-2026-12-05.md	`aud` 是 `versekit-relay`	协议常量	说明已部署的机器令牌 audience。

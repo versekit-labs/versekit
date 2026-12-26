@@ -75,7 +75,7 @@ test("首批白名单只豁免指定路径或命中片段，严格模式接受�
   repo.write("docs/design/ARCH-RETRO-2026-11-21.md", "The old `vk` command in VerseKit.");
   repo.write("packages/cloud/src/relay-control.mjs", 'Buffer.from(`versekit relay account control v1\\0${method}`);');
   repo.write("packages/cloud/src/machine-token.mjs", 'const audience = "versekit-relay";');
-  repo.write("links.md", "https://github.com/versekit-labs/versekit.git");
+  repo.write("links.md", "https://github.com/hifabu/hifabu.git");
 
   const clean = repo.run("--strict");
   assert.equal(clean.status, 0, clean.stderr);
@@ -86,10 +86,24 @@ test("首批白名单只豁免指定路径或命中片段，严格模式接受�
   repo.write("deploy/example.service", "WorkingDirectory=/var/lib/versekit-relay");
   const remaining = repo.run("--strict");
   assert.equal(remaining.status, 1, remaining.stderr);
-  assert.match(remaining.stdout, /总计：5 处白名单外残留/);
+  assert.match(remaining.stdout, /总计：7 处白名单外残留/);
   assert.match(remaining.stdout, /links.md:1/);
   assert.match(remaining.stdout, /packages\/cloud\/src\/machine-token.mjs:1/);
   assert.match(remaining.stdout, /deploy\/example.service:1/);
+});
+
+test("ACC-brand-11: 现行文件写回旧仓库地址会被严格模式指出，历史文档里的不受影响", (t) => {
+  const repo = fixture(t);
+  const old = "https://github.com/versekit-labs/versekit/tree/main";
+  repo.write("docs/design/ARCH-RETRO-2026-11-21.md", old);
+  const history = repo.run("--strict");
+  assert.equal(history.status, 0, history.stderr);
+
+  repo.write("site/terms/index.html", `<p>Hifabu</p>\n<a href="${old}">source</a>`);
+  const current = repo.run("--strict");
+  assert.equal(current.status, 1, current.stderr);
+  assert.match(current.stdout, /总计：2 处白名单外残留/);
+  assert.match(current.stdout, /site\/terms\/index.html:2/);
 });
 
 test("可见文案和同一文件中的代码注释分别归类", (t) => {

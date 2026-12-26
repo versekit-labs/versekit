@@ -118,8 +118,8 @@ Hifabu Claude Code 插件 · 安装说明
 | `{{zip_name}}` | zip 文件名 | `hifabu-0.2.0.zip` |
 | `{{zip_url}}` | zip 完整地址 | `https://hifabu.com/plugin/hifabu-0.2.0.zip` |
 | `{{zip_sha256}}` | zip 的 sha256，和 marketplace.json 里的一致 | 64 位十六进制 |
-| `{{source_url}}` | 这个版本的源码 tag | `https://github.com/versekit-labs/versekit/tree/hifabu--v0.2.0/plugins/hifabu` |
-| `{{changelog_url}}` | 这个版本的 CHANGELOG | `https://github.com/versekit-labs/versekit/blob/hifabu--v0.2.0/plugins/hifabu/CHANGELOG.md` |
+| `{{source_url}}` | 这个版本的源码 tag | `https://github.com/hifabu/hifabu/tree/hifabu--v0.2.0/plugins/hifabu` |
+| `{{changelog_url}}` | 这个版本的 CHANGELOG | `https://github.com/hifabu/hifabu/blob/hifabu--v0.2.0/plugins/hifabu/CHANGELOG.md` |
 
 - 页面里的占位符写在带 `data-release="<名字>"` 的元素里，元素文字就是 `{{名字}}`，发布脚本做替换。
 - 发布脚本要检查：替换后页面和 install.txt 里不能再有 `{{`；有就拒绝发布。

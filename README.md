@@ -126,7 +126,7 @@ flowchart LR
 macOS 或 Linux，一条命令（不用 sudo、不问问题，不需要先装 Node 或 Homebrew）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/versekit-labs/versekit/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/hifabu/hifabu/main/install.sh | bash
 ```
 
 它会装好私有 Node（脚本里写死的 Node 26 LTS 版本，从 nodejs.org 下载并校验 SHASUMS256）、程序和 biliup（都在 `~/.versekit`，不动系统里已有的东西），注册成后台服务，
@@ -150,7 +150,7 @@ hifabu service uninstall --purge   # 连数据一起删（先列出要删的目�
 在制作机的 Claude Code 会话里运行以下两条命令。发布机需安装 Hifabu，并用同一个 Hifabu 账号接入。
 
 ```text
-/plugin marketplace add versekit-labs/versekit
+/plugin marketplace add hifabu/hifabu
 /plugin install hifabu@hifabu
 ```
 

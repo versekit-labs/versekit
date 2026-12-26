@@ -4,7 +4,7 @@
 
 ## 1. GitHub 身份
 
-仓库在组织 `versekit-labs`，由 `buxibuxi` 持有；本仓库内 git 身份 `versekit-labs`（局部配置，不改全局）。
+仓库在组织 `hifabu`，由 `buxibuxi` 持有；本仓库内 git 身份 `versekit-labs`（局部配置，不改全局）。
 
 - ✅ 用 `bin/ghx <...>` 或 `GH_TOKEN="$(gh auth token --user buxibuxi)" gh <...>`
 - ❌ 禁止 `gh auth switch`（全局状态，会污染本机其他项目）；token 不落盘，现取现用

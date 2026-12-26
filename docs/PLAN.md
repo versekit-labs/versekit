@@ -51,7 +51,7 @@
 | # | 问题 | 影响 |
 |---|---|---|
 | R7 | **全中文文档**：README、PRD、设计稿都是中文 | 海外创作者与贡献者在第一步就流失。开源第一屏必须有英文 README（其余可保持中文） |
-| R8 | **旧名未迁完**：产品名已定为 Hifabu，GitHub 组织仍是 `versekit-labs`，数据目录、飞书 profile 和协议常量也沿用旧名 | 按 [改名计划](design/RENAME-HIFABU.md) 和[剩余迁移清单](design/RENAME-REMAINING.md) 逐项迁，每项先由所有者批准 |
+| R8 | **旧名未迁完**：产品名已定为 Hifabu，GitHub 仓库已于 2026-12-26 迁到 `hifabu/hifabu`，数据目录、飞书 profile 和协议常量仍沿用旧名 | 按 [改名计划](design/RENAME-HIFABU.md) 和[剩余迁移清单](design/RENAME-REMAINING.md) 逐项迁，每项先由所有者批准 |
 | R9 | **`publish` 的唯一约束没解释**：`UNIQUE(work_id, account_id)` 意味着同一作品不能重复发到同一账号 | 用户"删了重发"会撞库。要么给 `republish` 命令，要么在文档里写明并给替代路径 |
 | ~~R10~~ | **没有速率预算** → 2026-11-14 已成为现实（小红书号被处罚）。改为"按平台规则发布"（BLUEPRINT §2.1.1），并入里程碑 3 | — |
 

@@ -198,7 +198,7 @@ export function renderDownloadPage({ manifest, installSha256, publicUrl = DEFAUL
     INSTALL_SHA256: escapeHtml(installSha256),
     SHA256SUMS_HREF: escapeAttr(`${version}/SHA256SUMS`),
     MANIFEST_HREF: escapeAttr(`${version}/manifest.json`),
-    TAG_HREF: escapeAttr(`https://github.com/versekit-labs/versekit/tree/app-v${version}`),
+    TAG_HREF: escapeAttr(`https://github.com/hifabu/hifabu/tree/app-v${version}`),
     TAG_NAME: escapeHtml(`app-v${version}`),
     NOTES_HTML: renderNotes(manifest.notes),
     VERIFY_LINES: escapeHtml(verifyLines),
