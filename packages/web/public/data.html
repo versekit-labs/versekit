@@ -322,6 +322,9 @@
         const manual = a.pausedUntil >= Number.MAX_SAFE_INTEGER;
         out.push(note("paused", a, `${manual ? "暂停中，要手动恢复" : `暂停到 ${when(a.pausedUntil).text}`}：${a.pauseReason ?? ""}`, manual ? toAccount(a, "查看账号") : ""));
       }
+      if (a.budget?.blocked && (view.pf === "all" || view.pf === a.platform)) {
+        out.push(note("budget", a, a.budget.blocked));
+      }
     }
     for (const a of view.accounts) {
       if (a.backfill?.state !== "running") continue;

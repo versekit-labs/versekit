@@ -244,7 +244,7 @@ export function createAdapter({
       maxPages: dailyCollectPages(PLATFORM),
       riskPattern: new RegExp(`${RISK_TEXT.source}|身份验证`, "i"),
       riskError: () => riskError("需要验证", "作品管理页"),
-      signedOut: (tab) => tab.eval(page.loginShown, page.T.login),
+      signedOut: (tab) => tab.eval(page.loginShown, page.T.login, { dialogOnly: true }),
       captureError: (tab, accountId) => capture(tab, accountId, "douyin-list"),
     }, { open });
   }

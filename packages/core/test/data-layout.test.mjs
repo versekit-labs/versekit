@@ -841,6 +841,21 @@ test("ACC-bi-09 账号没有作品也能筛选，未接采集的提示随平台�
   assert.doesNotMatch(page.html, /没有接上数据采集/);
 });
 
+test("ACC-douyin-data-02 数据页显示后台给的采集额度原因，随平台筛选", async () => {
+  const blocked = "今天已经打开过一次作品列表，明天再取";
+  const status = [
+    { accountId: "dy", platform: "douyin", budget: { blocked } },
+    { accountId: "tt", platform: "tiktok", budget: { blocked: null } },
+  ];
+  const page = await render([], [], { status });
+  const note = `data-note="budget"><span>抖音 ${blocked}</span>`;
+  assert.ok(page.html.includes(note));
+  await page.click({ pf: "douyin" });
+  assert.ok(page.html.includes(note));
+  await page.click({ pf: "tiktok" });
+  assert.doesNotMatch(page.html, /data-note="budget"/);
+});
+
 test("ACC-douyin-data-03 抖音进筛选、合计和作品表，不再说没接上；没给的列不画", async () => {
   const posts = [post("d1", "douyin", 3, { play: 1200, like: 12, comment: 3, share: 2, fav: 5 }, { ratios: { fav_rate: 0.01, share_rate: 0.002 } })];
   // 离线服务拿不到回填状态，也不能说抖音没接上。

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 const home = mkdtempSync(join(tmpdir(), "vk-douyin-quota-"));
 process.env.HIFABU_HOME = home;
@@ -40,7 +41,28 @@ beforeEach(() => {
   open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('dy', 'douyin', 'dy', ?)").run(at);
 });
 
-const onePage = () => workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")]);
+const onePage = (extra) => workPage([work("7000000000000000001", "2031-03-04T02:00:00Z", extra)]);
+
+function showLoginText(site, { dialog = false, visible = true } = {}) {
+  const originalOpen = site.driver.openAccount;
+  site.driver.openAccount = async (options) => {
+    const tab = await originalOpen(options);
+    const originalEval = tab.eval;
+    tab.eval = async (fn, ...args) => {
+      if (fn.name !== "loginShown") return originalEval(fn, ...args);
+      const label = {
+        innerText: "扫码登录", offsetParent: {}, children: [],
+        closest: () => dialog ? {} : null,
+        checkVisibility: () => visible,
+      };
+      return runInNewContext(`(${fn})(...args)`, {
+        args, location: { pathname: "/creator-micro/content/manage" },
+        document: { querySelectorAll: () => [label] },
+      });
+    };
+    return tab;
+  };
+}
 
 function setup(siteOptions = {}, runnerOptions = {}) {
   const site = fakeSite(siteOptions);
@@ -227,12 +249,33 @@ test("ACC-douyin-data-02 普通业务错误只留错误码和事件，不算登�
   assert.equal(events("collect.list_rejected")[0].platform_error, "douyin_work_list_2053");
 });
 
-test("ACC-douyin-data-02 平台明确退出登录才标成要登录", async () => {
-  const { runner, sweep } = setup({ signedOut: true });
+test("ACC-douyin-data-02 可见登录弹层才把作品管理页判为退出登录", async () => {
+  const { site, runner, sweep } = setup();
+  showLoginText(site, { dialog: true });
   sweep();
   await runner.tick();
   assert.equal(getAccount("dy").state, "expired");
   assert.equal(events("account.expired").length, 1);
+});
+
+test("ACC-douyin-data-02 作品标题「扫码登录」照常入库，账号保持正常", async () => {
+  const { site, runner, sweep } = setup({ responses: [onePage({ item_title: "扫码登录" })] });
+  showLoginText(site);
+  sweep();
+  await runner.tick();
+  assert.equal(getAccount("dy").state, "ok");
+  assert.equal(events("account.expired").length, 0);
+  assert.equal(open().prepare("SELECT title FROM post").get()?.title, "扫码登录");
+});
+
+test("ACC-douyin-data-02 隐藏的登录弹层不会中止成功的列表", async () => {
+  const { site, runner, sweep } = setup({ responses: [onePage()] });
+  showLoginText(site, { dialog: true, visible: false });
+  sweep();
+  await runner.tick();
+  assert.equal(getAccount("dy").state, "ok");
+  assert.equal(events("account.expired").length, 0);
+  assert.equal(open().prepare("SELECT count(*) AS count FROM post").get().count, 1);
 });
 
 test("ACC-douyin-data-02 只有业务码 8、没有文字时按普通业务错误处理，不标登录失效", async () => {

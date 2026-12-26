@@ -101,9 +101,14 @@ export const COVER_INPUT_EXPR = `(() => {
 })()`;
 
 /** 当前是登录页 / 登录弹层吗。 */
-export function loginShown(texts) {
+export function loginShown(texts, { dialogOnly = false } = {}) {
   if (/\/login/.test(location.pathname)) return true;
-  return [...document.querySelectorAll("*")].some((e) => e.offsetParent && e.children.length === 0 && texts.includes((e.innerText || "").trim()));
+  return [...document.querySelectorAll("*")].some((e) => {
+    if (!e.offsetParent || e.children.length !== 0 || !texts.includes((e.innerText || "").trim())) return false;
+    // 作品标题也可能是登录文案。采集时只认登录弹层里的可见提示。
+    return !dialogOnly || (e.closest('dialog[open], [role="dialog"], [aria-modal="true"], .semi-modal-content')
+      && e.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+  });
 }
 
 /** 页面上有没有风控字样；有就返回命中的那段原文（给人话和截图旁证），没有返回空串。 */
