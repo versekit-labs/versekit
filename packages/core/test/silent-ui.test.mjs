@@ -662,9 +662,14 @@ test("ACC-sysfix-08 接收提醒的三个本机入口与单期重试", async (t)
     state.relay.waiting.shift();
     return { id: "d1", state: "ingested" };
   };
+  const dismissPath = "/api/relay/deliveries/d2/dismiss";
+  routes[`POST ${dismissPath}`] = () => {
+    state.relay.waiting = state.relay.waiting.filter(({ id }) => id !== "d2");
+    return { id: "d2", state: "failed", errorCode: "publisher_declined" };
+  };
   const ui = await open(t);
   assert.deepEqual(noticesOf(ui.main.innerHTML).map(buttonsOf), [
-    ["建「新&lt;组&gt;」组", "再收一次"], ["去接入账号", "再收一次"], ["到发布方案加上", "再收一次"],
+    ["建「新&lt;组&gt;」组", "再收一次", "不收了"], ["去接入账号", "再收一次", "不收了"], ["到发布方案加上", "再收一次", "不收了"],
   ]);
   assert.doesNotMatch(ui.main.innerHTML, /再让制作机重新送一次|重新 push|再从制作机重新交付/);
   await ui.click({ relayfix: "d1" });
@@ -683,6 +688,18 @@ test("ACC-sysfix-08 接收提醒的三个本机入口与单期重试", async (t)
   assert.doesNotMatch(ui.main.innerHTML, /缺组的一期/);
   assert.match(ui.main.innerHTML, /缺账号的一期|缺方案的一期/);
   assert.ok(ui.requests.some(({ path, method }) => path === "/api/relay/deliveries/d1/retry" && method === "POST"));
+  await ui.click({ relaydismiss: "d2" });
+  assert.match(ui.main.innerHTML, /这台发布机不再收这一期，制作机会看到没收下/);
+  assert.doesNotMatch(ui.main.innerHTML, /data-relaydismiss-yes="d3"/);
+  await ui.click({ relaydismissNo: "d2" });
+  assert.doesNotMatch(ui.main.innerHTML, /这台发布机不再收这一期/);
+  assert.match(ui.main.innerHTML, /缺账号的一期/);
+  assert.ok(!ui.requests.some(({ path }) => path === dismissPath));
+  await ui.click({ relaydismiss: "d2" });
+  await ui.click({ relaydismissYes: "d2" });
+  assert.deepEqual(ui.requests.filter(({ path }) => path === dismissPath).map(({ method }) => method), ["POST"]);
+  assert.doesNotMatch(ui.main.innerHTML, /缺账号的一期/);
+  assert.match(ui.main.innerHTML, /缺方案的一期/);
 });
 
 test("ACC-layout-08 旧的接法只对配过的机器显示在「详情」里", async (t) => {
