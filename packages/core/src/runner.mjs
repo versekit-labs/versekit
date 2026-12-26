@@ -81,7 +81,7 @@ export function createRunner({
       submissionTransaction(() => {
         if (!stillCurrent()) return;
         const current = runnable ? getPublishRow(r.target_id) : null;
-        const recorded = current && current.state === publish.state && current.updated_at === publish.updated_at
+        const recorded = terminal && current && current.state === publish.state && current.updated_at === publish.updated_at
           ? handlers.recordedPublishError?.(current) : null;
         const unconfirmed = recorded?.code === "result_unconfirmed";
         const state = unconfirmed ? "done" : terminal ? "failed" : "queued";

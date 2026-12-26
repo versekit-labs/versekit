@@ -306,26 +306,28 @@ export function buildHandlers(adapters, {
   async function recoverRecordedPublish(row, stillCurrent = () => true, finishRecovery = () => {}) {
     const adapter = byPlatform.get(row.platform);
     const recover = adapter?.adapter.recoverSubmission;
-    if (!recover) return null;
+    if (!adapter || (!recover && !INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform))) return null;
     const ledger = publishSubmissionLedger(row.platform);
     const original = ledger.read(row.id);
     if (!original) return null;
     let recovered;
-    const controller = new AbortController();
-    const deadline = Promise.withResolvers();
-    const timer = setTimeout(() => {
-      deadline.resolve(null);
-      controller.abort();
-    }, timeoutMs);
-    try {
-      recovered = await Promise.race([
-        recover({ publishId: row.id, accountId: row.account_id, signal: controller.signal }),
-        deadline.promise,
-      ]);
-    } catch (err) {
-      log(`[publish] ${row.platform} ${row.id} 没能回读提交结果（${toAdapterError(err).code}）`);
-    } finally {
-      clearTimeout(timer);
+    if (recover) {
+      const controller = new AbortController();
+      const deadline = Promise.withResolvers();
+      const timer = setTimeout(() => {
+        deadline.resolve(null);
+        controller.abort();
+      }, timeoutMs);
+      try {
+        recovered = await Promise.race([
+          recover({ publishId: row.id, accountId: row.account_id, signal: controller.signal }),
+          deadline.promise,
+        ]);
+      } catch (err) {
+        log(`[publish] ${row.platform} ${row.id} 没能回读提交结果（${toAdapterError(err).code}）`);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     return submissionTransaction(() => {
       const current = getPublishRow(row.id);
