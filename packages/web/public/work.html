@@ -92,7 +92,8 @@
 .plat-row .say.bad{color:var(--bad);font-weight:600}
 .plat-row .say .dot{margin-right:0}
 .plat-row .say.pbk{max-width:360px;font-weight:400;justify-content:flex-end;text-align:right}
-.plat-row .review-reason{color:var(--ink2);font-size:13px;max-width:360px;overflow-wrap:anywhere}
+.plat-row .failure-status{flex:1 1 220px;min-width:0;max-width:100%}
+.plat-row .failure-reason{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;margin:0}
 .plat-row .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .plat-row .btn.sm{height:32px;min-height:32px;padding:0 10px;font-size:12px}
 .plat-row .row-extra{flex:1 1 100%;padding-left:84px;display:grid;gap:6px;font-size:13px}
@@ -207,6 +208,151 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     (cut.publishes ?? []).map((p) => ({ p, cut, cutIndex })));
   const allPubs = (work) => allEntries(work).map((x) => x.p);
   const historyLink = (cls) => `<a class="${cls}" data-open-history="1" href="#history">看经过</a>`;
+  const reviewDestinations = {
+    xiaohongshu: "https://creator.xiaohongshu.com/new/note-manager",
+    douyin: "https://creator.douyin.com/creator-micro/content/manage",
+    shipinhao: "https://channels.weixin.qq.com/platform/post/list",
+    bilibili: "https://member.bilibili.com/platform/upload-manager/article",
+    tiktok: "https://www.tiktok.com/tiktokstudio/content",
+    "tiktok-api": "https://www.tiktok.com/tiktokstudio/content",
+    youtube: studioHome,
+    gongzhonghao: "https://mp.weixin.qq.com/",
+  };
+  const checkFirst = "平台上可能已经有了，先去看一眼";
+  const noFailureReason = "没发出去，原因没记下来";
+  // 线路错误在有提交记录时会转成 result_unconfirmed，缺组件则发生在投稿前。
+  const beforeSubmission = new Set(["component_missing", "route_unknown", "route_conflict"]);
+  // asset_invalid 也可能在上传后发生。模板与抛出位置的文案对应，末列记录需要隐藏的字段。
+  // 封面读取发生在视频上传后，读取不到提交账本也无法证明没有提交。
+  const assetInvalidRules = [
+    ["bilibili", "before-submission", "找不到 B 站投稿成片"],
+    ["douyin", "check-platform", "抖音拒收这个视频（格式、时长或大小不符）"],
+    ["douyin", "check-platform", "无法读取要上传的抖音封面图片"],
+    ["douyin", "before-submission", "抖音发布需要标题，这条平台稿的标题是空的；没有开浏览器"],
+    ["douyin", "before-submission", "抖音标题最多 ${MAX_TITLE_CHARS} 字，现在是 ${chars(title)} 字：改短后重试；没有开浏览器"],
+    ["douyin", "before-submission", "抖音文案（标题、正文、话题合计）最多 ${MAX_COMBINED_CHARS} 字，现在是 ${combined} 字：改短后重试；没有开浏览器"],
+    ["douyin", "before-submission", "没有${what}路径"],
+    ["douyin", "before-submission", "${what}不存在：${path}", {"path": "文件"}],
+    ["douyin", "before-submission", "${what}格式不对（${ext || \"没有扩展名\"}），抖音收 ${extensions.join(\" / \")}：${path}", {"path": "文件"}],
+    ["shipinhao", "before-submission", "视频号短标题为空：先在这条平台稿里写一个 16 字以内的短标题"],
+    ["shipinhao", "before-submission", "视频号短标题「${t}」里有平台不允许的符号：${bad.join(\" \")}。标点只能用 ${[...ALLOWED_PUNCT].join(\" \")}"],
+    ["shipinhao", "before-submission", "视频号短标题「${t}」超过 ${MAX_SHORT_TITLE} 字（空格也算，现在是 ${chars(t)} 字）：改短后再确认"],
+    ["shipinhao", "before-submission", "视频号描述为空：写一段正文或标题"],
+    ["shipinhao", "before-submission", "视频号描述超过 ${MAX_DESCRIPTION} 字（正文加话题合计 ${chars(full)} 字）：删减后再确认"],
+    ["shipinhao", "before-submission", "找不到成片：${file || \"（路径为空）\"}", {"file || \"（路径为空）\"": "文件"}],
+    ["tiktok", "before-submission", "没有配置${what}路径"],
+    ["tiktok", "before-submission", "${what}不存在：${path}", {"path": "文件"}],
+    ["tiktok", "check-platform", "TikTok 拒收这个视频：${asset}", {"asset": "文件"}],
+    ["tiktok-api", "check-platform", "TikTok 不收这个视频（${text}）：换文件再发", {"text": ""}],
+    ["tiktok-api", "before-submission", "视频 ${Math.ceil(durationSec)} 秒，超过这个账号在 TikTok 允许的最长 ${max} 秒：剪短后再发（没有上传）"],
+    ["tiktok-api", "before-submission", "找不到视频文件：${asset}", {"asset": "文件"}],
+    ["tiktok-api", "before-submission", "视频文件是空的：${asset}", {"asset": "文件"}],
+    ["xiaohongshu", "before-submission", "图文笔记至少要 1 张图片：${asset ?? \"素材\"} 里没有可上传的图片", {"asset ?? \"素材\"": "素材"}],
+    ["xiaohongshu", "before-submission", "小红书图文最多 ${MAX_IMAGE_NOTE_IMAGES} 张图片（现在是 ${files.length} 张）：删掉多余的图片再发"],
+    ["xiaohongshu", "before-submission", "小红书图文只收 jpg / png / webp：${basename(String(bad))} 不是支持的图片格式，换一张图或用视频路径发", {"basename(String(bad))": "文件"}],
+    ["xiaohongshu", "before-submission", "小红书不认识的可见性「${visibility}」：用 public / private / friends / private_then_public"],
+    ["xiaohongshu", "before-submission", "小红书标题为空"],
+    ["xiaohongshu", "before-submission", "小红书标题超过 ${MAX_TITLE} 字（现在是 ${[...title].length} 字）：换一个更短的标题"],
+    ["xiaohongshu", "before-submission", "小红书正文超过 ${MAX_BODY} 字（现在是 ${body.length} 字）"],
+    ["xiaohongshu", "before-submission", "小红书话题最多 ${MAX_TAGS} 个"],
+    ["xiaohongshu", "check-platform", "无法读取要上传的封面图片"],
+    ["xiaohongshu", "before-submission", "找不到素材：${asset}", {"asset": "文件"}],
+    ["xiaohongshu", "before-submission", "找不到素材文件：${asset}", {"asset": "文件"}],
+    ["xiaohongshu", "before-submission", "同一个作品不能把图片和视频混在一起：${basename(asset)} 里两种都有。拆成两个作品再发，或只留其中一种", {"basename(asset)": "文件"}],
+    ["xiaohongshu", "before-submission", "认不出小红书素材类型：${basename(asset)}。发视频给一个视频文件，发图文给一个 1–18 张图片的目录", {"basename(asset)": "文件"}],
+    ["xiaohongshu", "before-submission", "视频作品只能放一个视频文件：${asset} 里有 ${set.files.length} 个文件", {"asset": "文件"}],
+    ["youtube", "before-submission", "这条平台稿没有标题：YouTube 必须有标题，先补上再发（没有上传）"],
+    ["youtube", "before-submission", "标题 ${chars(title)} 字，YouTube 最多 ${MAX_TITLE_CHARS} 字：改短后再发（没有上传）"],
+    ["youtube", "before-submission", "简介（正文加话题）${chars(description)} 字，YouTube 最多 ${MAX_DESCRIPTION_CHARS} 字：改短后再发（没有上传）"],
+    ["youtube", "check-platform", "YouTube 处理不了这个视频文件（${reason}）：换一个文件再发（视频 ${id} 在 YouTube 上是失败状态）", {"reason": ""}],
+    ["youtube", "check-platform", "上传时视频文件不完整"],
+    ["youtube", "before-submission", "找不到视频文件：${asset}", {"asset": "文件"}],
+    ["youtube", "before-submission", "视频文件是空的：${asset}", {"asset": "文件"}],
+    ["youtube", "before-submission", "YouTube 不收这种文件（${extname(asset) || \"没有扩展名\"}）：换成 mp4 / mov / webm 再发"],
+    [null, "check-platform", "${label}本机发布记账无法读取，请检查发布机上的记账文件"],
+    [null, "before-submission", "平台稿 ${publishId} 没有挂语言版本（version_id 为空），不知道该发哪个文件；没有调用平台，请在作品里重新生成这条平台稿"],
+    [null, "before-submission", "平台稿 ${publishId} 指向的语言版本 ${row.version_id} 不存在，不知道该发哪个文件；没有调用平台"],
+    [null, "before-submission", "平台稿 ${publishId} 的语言版本 ${row.version_id} 不属于它的成片 ${row.cut_id}，没有调用平台"],
+    [null, "before-submission", "平台稿 ${publishId} 的语言版本 ${row.version_id}（${row.language}）没有素材路径；没有调用平台"]
+  ];
+  const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const assetInvalidTemplates = assetInvalidRules.map(([platform, disposition, template, redact = {}]) => {
+    const parts = template.split(/\$\{([^{}]+)\}/);
+    const fields = parts.filter((_, index) => index % 2 === 1);
+    const patternParts = parts.map((part, index) => {
+      if (index % 2 === 0) return escapeRegExp(part);
+      if (part === "what") return platform === "douyin" ? "(成片|封面)" : "(成片)";
+      return "([\\s\\S]*?)";
+    });
+    const firstPrivateField = fields.findIndex((field) => Object.hasOwn(redact, field));
+    // 内核最多保存 500 字，路径很长时模板的后半段可能已被截掉。
+    const pathPrefix = firstPrivateField < 0 ? null : new RegExp(`^${patternParts.slice(0, firstPrivateField * 2 + 1).join("")}`);
+    return { platform, disposition, parts, fields, pattern: new RegExp(`^${patternParts.join("")}$`), redact, pathPrefix, firstPrivateField };
+  });
+
+  function matchAssetInvalid(p, message) {
+    if (p.error?.code !== "asset_invalid" || typeof message !== "string") return null;
+    for (const rule of assetInvalidTemplates) {
+      if (rule.platform && rule.platform !== p.platform) continue;
+      const values = rule.pattern.exec(message);
+      if (!values) continue;
+      const publishId = rule.fields.indexOf("publishId");
+      if (publishId !== -1 && values[publishId + 1] !== p.id) continue;
+      return { rule, values };
+    }
+    return null;
+  }
+
+  function assetInvalidReason(p, message) {
+    const match = matchAssetInvalid(p, message);
+    if (match) {
+      const { rule, values } = match;
+      return rule.parts.map((part, index) => {
+        if (index % 2 === 0) return part;
+        const value = values[(index + 1) / 2];
+        return value === "（路径为空）" ? value : rule.redact[part] ?? value;
+      }).join("");
+    }
+    if (message.length === 500) {
+      for (const rule of assetInvalidTemplates) {
+        if (rule.platform && rule.platform !== p.platform) continue;
+        const prefix = rule.pathPrefix?.exec(message)?.[0];
+        if (prefix) return prefix + rule.redact[rule.fields[rule.firstPrivateField]];
+      }
+    }
+    return message;
+  }
+
+  function canRetryFailure(p) {
+    if (p.url || p.publishedAt != null) return false;
+    if (beforeSubmission.has(p.error?.code)) return true;
+    const { code, message } = p.error ?? {};
+    if (p.platform === "douyin" && code === "flaky_ui") {
+      return message === "抖音封面弹窗关不掉，没有发布";
+    }
+    return matchAssetInvalid(p, message)?.rule.disposition === "before-submission";
+  }
+  const retryButton = (p, cls) => `<button class="${cls}" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
+  const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
+
+  function failureReason(p, message = p.error?.message) {
+    const code = p.error?.code;
+    let reason = String(message ?? "");
+    if (code === "asset_invalid") reason = assetInvalidReason(p, reason);
+    reason = reason.replace(/(?:错误码|\berror[_ ]?code|\bcode)\s*[:：=]\s*["']?[\w-]+["']?/gi, "");
+    if (/^[a-z0-9_-]+$/i.test(code ?? "")) {
+      reason = reason.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");
+    }
+    return reason
+      .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+/gi, (url) => url.split(/[?#]/, 1)[0])
+      .replace(/(["'`])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?[\\/])[^\r\n]*?\1/gi, "文件")
+      .replace(/(?<![\w:/])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/)[^\s<>"'`，。；：！？、（）()[\]]+/gi, "文件")
+      .replace(/(?<![\p{L}\p{N}_.:/\\-])(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.\w+/gu, "文件")
+      .replace(/\b(?:ERR_[A-Z_0-9]+|ENOENT|EACCES|EPERM|EEXIST|EISDIR|ENOTDIR|ETIMEDOUT|ECONNRESET|ECONNREFUSED)\b/g, "")
+      .replace(/\[\s*\]|\(\s*\)|（\s*）/g, "")
+      .replace(/^[\s:：,，;-]+|[\s:：,，;-]+$/g, "")
+      .replace(/\s+/g, " ") || noFailureReason;
+  }
 
   /** 成片在页面上的显示名：与作品标题相同时不再重复写一遍标题（ACC-layout-03）。 */
   function cutLabel(work, cut, cutIndex = 0) {
@@ -547,7 +693,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   /** 一行一个平台（方案 C）。 */
   function platformRowsSection(work, enTitle) {
     const entries = allEntries(work);
-    const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p));
+    const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p) && !canDrop(p));
     const restEntries = entries.filter((x) => !soloEntries.includes(x));
     const pfCounts = new Map();
     for (const { p } of restEntries) pfCounts.set(p.platform, (pfCounts.get(p.platform) ?? 0) + 1);
@@ -577,10 +723,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
 
       if (resultUnconfirmed(p)) {
-        statusHtml = `<span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>`;
         const reason = reviewReason(p);
-        if (reason) statusHtml = `<div>${statusHtml}<div class="review-reason">${esc(reason)}</div></div>`;
-        actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") });
+        statusHtml = `<div class="failure-status"><span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>` +
+          `<p class="say failure-reason">${esc(failureReason(p, reason))}</p><div class="sub">${checkFirst}</div></div>`;
+        actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") }) + reviewLink(p);
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;
         actsHtml = (isEditable(p) ? editBtn : "") +
@@ -630,10 +776,19 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       } else if (p.state === "draft_pending") {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>已送到草稿箱，去手机上发</span>`;
       } else if (canDrop(p)) {
-        statusHtml = p.coveredBy
-          ? `<span class="say">已用另一支发</span>`
-          : `<span class="say bad"><i class="dot bad"></i>出了问题</span>`;
-        actsHtml = moreMenu([openDetItem], `更多：${name}`);
+        if (p.coveredBy) {
+          statusHtml = `<span class="say">已用另一支发</span>`;
+          actsHtml = moreMenu([openDetItem], `更多：${name}`);
+        } else {
+          const retryable = canRetryFailure(p);
+          statusHtml = `<div class="failure-status"><p class="say bad failure-reason">${esc(failureReason(p))}</p>` +
+            `<div class="sub">${retryable ? "平台上没有这条，可以再试" : checkFirst}</div></div>`;
+          actsHtml = (retryable ? retryButton(p, "btn sm") : reviewLink(p)) + moreMenu([
+            historyLink("more-item"),
+            `<button class="more-item" type="button" data-drop="${esc(p.id)}">不发了</button>`,
+            openDetItem,
+          ], `更多：${name}`);
+        }
       } else if (p.state === "notify_pending") {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>待人工确认</span>`;
       }
@@ -700,7 +855,11 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           .filter((line) => !/^\s*页面截图：/.test(line)).join("\n").trim();
         ev.push([history?.at ?? p.scheduledAt ?? work.createdAt, `${name} ${reviewTitle(p)}`, false, history, reason]);
       }
-      else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
+      else if (canDrop(p)) {
+        const reason = p.error?.message;
+        const recorded = p.failureEvidence?.some((attempt) => attempt.message === reason);
+        ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy, null, recorded ? undefined : reason]);
+      }
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
       const covers = p.coverHistory ?? [p.coverWarning, p.coverSet].filter(Boolean);
       for (const [index, { at, message, filename }] of covers.entries()) {
@@ -754,10 +913,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
     const history = historyLink("btn");
     const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
-    const retry = `<button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
+    const retry = retryButton(p, "btn");
     const buttons = acked ? "" : locked
       ? openPublished(studioVideo(p.url) ?? studioHome, studioLabel) + markPublic(p.id, p.visibility) + history
-      : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
+      : covered ? drop + retry + history : history + (canDrop(p) ? drop : retry);
     const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
       `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
     return `<div class="note ${covered || acked ? "quiet" : "bad"}"><b>${pfBadge(p.platform, covered || acked ? "" : "err")} ${esc(name)}：${esc(summary)}</b>` +
