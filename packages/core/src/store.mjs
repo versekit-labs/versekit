@@ -1175,7 +1175,7 @@ function historicalRelayEditBase(row, snapshot) {
   const inbox = join(paths().state, "inbox-files", row.scope);
   if (!snapshot.asset.startsWith(inbox + sep)) return null;
   const [id] = snapshot.asset.slice(inbox.length + 1).split(sep);
-  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(id)) return null;
+  if (!/^dl_[0-9a-f]{12,32}$/.test(id)) return null;
   const receipt = getRelayDelivery(`${row.scope}.${id}`);
   if (receipt?.state !== "ingested" || receipt.workId !== row.work_id || !Number.isFinite(receipt.at) || receipt.at > row.published_at) return null;
   const path = join(paths().state, "inbox-relay", row.scope, "deliveries", `${id}.json`);

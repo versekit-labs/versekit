@@ -997,7 +997,7 @@ test("ACC-edit-base-02 只用能对应发布素材的历史交片记录清理旧
   const group = store.addGroup({ name: "升级测试" });
   const { id: accountId } = store.addAccount({ platform: "xiaohongshu", handle: "升级测试", groupId: group.id });
   const fixture = (n, pending, keepManifest) => {
-    const deliveryId = String(n).repeat(26);
+    const deliveryId = "dl_" + String(n).repeat(16);
     const name = `legacy-${n}.mp4`;
     const hash = sha(name);
     const title = `旧稿 ${n}`;
