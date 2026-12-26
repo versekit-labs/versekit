@@ -4,10 +4,11 @@
 // OAuth 客户端来自用户配置或安装包；授权时用哪个 Google 号由用户在浏览器里选。
 
 import { createServer } from "node:http";
+import { clearRefreshState, fingerprint, readLogoutMark, readRefreshState, withCredentialLock, withCredentialSave, writeRefreshState } from "../../core/src/credential-lock.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialRefFor, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
+import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialPath, credentialRefFor, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/youtube/";
 export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
@@ -132,7 +133,11 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     if (!hasReadScope(token)) throw new Error(MISSING_READ_SCOPE_HINT);
     const profile = await fetchChannel(token.access_token, { signal });
     const ref = credentialRefFor(accountId);
-    await writeTokensAsync(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));
+    const file = credentialPath(ref);
+    await withCredentialSave(file, async () => {
+      await writeTokensAsync(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));
+      clearRefreshState(file);
+    }, { signal });
     return { accountId, credentialRef: ref, displayName: profile.title, avatarUrl: profile.avatar_url, openId: profile.channel_id, expiresAt: null };
   } finally {
     // 失败路径也要关端口（state 不符、超时都会走到这里）。
@@ -141,36 +146,71 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
   }
 }
 
-const refreshing = new Map();
+const relogin = (why) => new AdapterError("auth", `YouTube 需要重新登录（${why}）：到系统页重新授权`);
+/** 续期期间别处重新授权或退出过，就不是同一份了。 */
+const sameCredential = (a, b) => a?.refresh_token === b.refresh_token && a?.access_token === b.access_token;
 
 /**
  * 返回一个可用的 access_token：离过期不到 5 分钟就用 refresh_token 续期并写回。
+ * 同一份凭证跨进程一次只有一个续期在跑；等到的一方先重新读凭证，换过了就直接用。
  * 没授权过、续期被拒（令牌被撤销或过期）→ AdapterError("auth")，core 据此转「需要重新登录」。
  */
-export async function ensureAccessToken(credentialRef, { now = Date.now(), signal } = {}) {
-  const relogin = (why) => new AdapterError("auth", `YouTube 需要重新登录（${why}）：到系统页重新授权`);
+export async function ensureAccessToken(credentialRef, { now, signal, lockTimeoutMs } = {}) {
+  const usable = (record) => ({ token: record.access_token, record });
   const rec = credentialRef ? await readTokensAsync(credentialRef) : null;
   if (!rec?.access_token) throw relogin("这个账号还没有授权");
-  if (rec.expires_at - now > REFRESH_MARGIN_MS) return { token: rec.access_token, record: rec };
+  if (rec.expires_at - (now ?? Date.now()) > REFRESH_MARGIN_MS) return usable(rec);
   if (!rec.refresh_token) throw relogin("没有长期授权");
 
-  if (!refreshing.has(credentialRef)) {
-    const job = (async () => {
-      const { clientId, clientSecret } = requireClientCredentials();
-      let token;
-      try {
-        token = await callToken({ client_id: clientId, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: rec.refresh_token }, { signal });
-      } catch (err) {
-        // 续期被拒（令牌被撤销、过期）= 需要重新登录；网络与限流照原样抛，不要误判成掉线。
-        if (err instanceof AdapterError && err.code === "auth") throw relogin("续期失败，授权已被撤销或过期");
-        throw err;
+  const file = credentialPath(credentialRef);
+  return withCredentialLock(file, async () => {
+    const latest = await readTokensAsync(credentialRef);
+    if (!latest?.access_token) throw relogin("这个账号还没有授权");
+    const at = now ?? Date.now();
+    const renewed = latest.access_token !== rec.access_token && latest.expires_at > at;
+    if (renewed || latest.expires_at - at > REFRESH_MARGIN_MS) return usable(latest);
+    if (!latest.refresh_token) throw relogin("没有长期授权");
+
+    const { clientId, clientSecret } = requireClientCredentials();
+    const version = fingerprint(latest.refresh_token);
+    const app = fingerprint(clientId);
+    const state = await readRefreshState(file, version);
+    if (state?.status === "rejected") throw relogin("续期失败，授权已被撤销或过期");
+    if (state?.status === "app_changed" && state.app !== app) throw relogin("应用凭证已更换");
+
+    const logoutMark = await readLogoutMark(file);
+    // 迟到的结果不能盖掉别处刚保存的授权。
+    const settle = (write) => withCredentialSave(file, async () => {
+      const current = await readTokensAsync(credentialRef);
+      if (sameCredential(current, latest)) {
+        const result = await write();
+        if (await readLogoutMark(file) !== logoutMark) throw relogin("已退出登录");
+        return result;
       }
-      const next = tokenRecord(token, Date.now(), { profile: null, previous: rec });
+      if (!current?.access_token) throw relogin("这个账号还没有授权");
+      return usable(current);
+    }, { timeoutMs: lockTimeoutMs });
+
+    let token;
+    try {
+      token = await callToken({ client_id: clientId, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: latest.refresh_token }, { signal });
+    } catch (err) {
+      // 只有 invalid_grant 说明这份令牌失效；网络、限流、应用凭证错误不算用户掉线。
+      if (!(err instanceof AdapterError && err.code === "auth")) throw err;
+      if (!err.message.includes("invalid_grant")) throw new AdapterError("platform_reject", `Google 拒绝续期，检查应用凭证：${err.message}`);
+      return settle(async () => {
+        await writeRefreshState(file, { version, status: "rejected" });
+        throw relogin("续期失败，授权已被撤销或过期");
+      });
+    }
+    return settle(async () => {
+      if (fingerprint(requireClientCredentials().clientId) !== app) {
+        await writeRefreshState(file, { version, status: "app_changed", app });
+        throw relogin("应用凭证已更换");
+      }
+      const next = tokenRecord(token, Date.now(), { profile: null, previous: latest });
       await writeTokensAsync(credentialRef, next);
-      return next;
-    })().finally(() => refreshing.delete(credentialRef));
-    refreshing.set(credentialRef, job);
-  }
-  const record = await refreshing.get(credentialRef);
-  return { token: record.access_token, record };
+      return usable(next);
+    });
+  }, { signal, timeoutMs: lockTimeoutMs });
 }

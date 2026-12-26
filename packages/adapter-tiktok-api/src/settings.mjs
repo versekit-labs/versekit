@@ -10,6 +10,7 @@ import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readSta
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { paths } from "../../core/src/index.mjs";
+import { clearRefreshState, markLogout, withCredentialSave } from "../../core/src/credential-lock.mjs";
 import { tiktokAppRevision } from "../../core/src/store.mjs";
 import { readConfig, updateConfig } from "../../core/src/config.mjs";
 
@@ -144,14 +145,19 @@ export async function writeTokensAsync(ref, data) {
 }
 
 /** 退出登录 / 换号：删掉这个账号的授权令牌文件；引用不合法或文件本来就没有都算清干净。返回是否真删了文件。 */
-export function clearTokens(ref) {
+export async function clearTokens(ref, { timeoutMs } = {}) {
   let file;
   try {
     file = credentialPath(ref);
   } catch {
     return false;
   }
-  if (!existsSync(file)) return false;
-  rmSync(file, { force: true });
-  return true;
+  await markLogout(file);
+  // 和续期写回用同一把保存锁；等不到就抛错，不绕过锁删。
+  return withCredentialSave(file, () => {
+    clearRefreshState(file);
+    if (!existsSync(file)) return false;
+    rmSync(file, { force: true });
+    return true;
+  }, { timeoutMs });
 }

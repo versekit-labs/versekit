@@ -37,6 +37,10 @@ const AUTH_CODES = new Set([
   "invalid_grant",
   "auth_removed",
 ]);
+/** 续期时平台明确说这份授权不能用了。 */
+const DEAD_TOKEN_CODES = new Set(["invalid_grant", "auth_removed"]);
+/** 平台在动用令牌之前就拒掉了请求（应用凭证或请求本身的问题、限流）。 */
+const TOKEN_UNUSED_CODES = new Set(["invalid_client", "unauthorized_client", "invalid_request", "unsupported_grant_type", "rate_limit_exceeded"]);
 const ASSET_FAIL_REASONS = new Set(["file_format_check_failed", "duration_check_failed", "frame_rate_check_failed", "picture_size_check_failed"]);
 
 /** 暂停类错误：仍是 platform_reject（终态、不重试），额外带上 pause 说明，由 core 的 handler 暂停账号。 */
@@ -150,5 +154,10 @@ export async function callToken(form, { signal, sleep } = {}) {
   const body = await readJson(res);
   if (res.ok && body.access_token) return body;
   const code = body.error || (res.status >= 500 ? "internal_error" : "http_error");
-  throw classifyError(code, body.error_description ?? "", { status: res.status });
+  const error = classifyError(code, body.error_description ?? "", { status: res.status });
+  if (res.status < 500) {
+    error.tokenInvalid = DEAD_TOKEN_CODES.has(code);
+    error.tokenUnused = TOKEN_UNUSED_CODES.has(code);
+  }
+  throw error;
 }

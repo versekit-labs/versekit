@@ -861,7 +861,7 @@ export default {
   list,
   connect,
   /** 退出登录 / 换号：删掉这个账号的授权令牌文件。 */
-  logout: ({ credentialRef = null }) => ({ removed: clearTokens(credentialRef) }),
+  logout: async ({ credentialRef = null }) => ({ removed: await clearTokens(credentialRef) }),
   /** 应用凭证：状态（不含 secret）与保存；core 的 account.credentials 命令只通过它们读写。 */
   credentials: {
     status: credentialStatus,

@@ -10,6 +10,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createServer, request as httpRequest } from "node:http";
+import { createInterface } from "node:readline";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-yt-"));
 process.env.HIFABU_HOME = HOME;
@@ -30,7 +33,8 @@ const { startMock, ALL_SCOPES } = await import("./mock-youtube.mjs");
 const { injectStatusFault, statusFaults } = await import("../../core/test/submission-status-faults.mjs");
 const adapterModule = await import("../src/index.mjs");
 const quota = await import("../src/quota.mjs");
-const { clientCredentials, credentialPath } = await import("../src/settings.mjs");
+const { clientCredentials, credentialPath, writeTokens, clearTokens } = await import("../src/settings.mjs");
+const { updateConfig } = await import("../../core/src/config.mjs");
 const { mp4Info, shortsVerdict } = await import("../src/mp4.mjs");
 const { findCommand } = await import("../../core/src/commands.mjs");
 
@@ -1293,13 +1297,339 @@ test("ACC-acct-iso-05/06：官方接口换号清授权令牌：这个账号的�
   const refA = refOf(a.accountId);
   const refB = refOf(b.accountId);
   assert.ok(existsSync(credentialPath(refA)) && existsSync(credentialPath(refB)));
-  const out = adapterModule.default.logout({ accountId: a.accountId, credentialRef: refA });
+  const out = await adapterModule.default.logout({ accountId: a.accountId, credentialRef: refA });
   assert.equal(out.removed, true);
   assert.equal(existsSync(credentialPath(refA)), false, "这个账号的令牌文件已删");
   assert.equal(existsSync(credentialPath(refB)), true, "别的账号的令牌不动");
-  assert.equal(adapterModule.default.logout({ accountId: a.accountId, credentialRef: refA }).removed, false, "重复清不报错");
+  assert.equal((await adapterModule.default.logout({ accountId: a.accountId, credentialRef: refA })).removed, false, "重复清不报错");
   db().prepare("UPDATE account SET credential_ref = NULL WHERE id=?").run(a.accountId); // hifabu 的 logout 同步清账号行
   await assert.rejects(checkAccount(adapters, a.accountId), (err) => err.code === "auth", "清掉令牌后 check 判需要重新登录");
   assert.equal(db().prepare("SELECT state FROM account WHERE id=?").get(a.accountId).state, "expired", "状态变没连上");
   assert.equal((await checkAccount(adapters, b.accountId)).state, "ok", "别的账号照常");
+});
+
+// ------------------------------------------------------------------ ACC-net-route-10：续期跨进程一次只跑一个
+// 每个「进程」都是真实子进程；两条线路是两个本机假代理，可以暂扣、丢弃、改写请求。
+
+const AUTH_URL = new URL("../src/auth.mjs", import.meta.url).href;
+const LOCK_URL = new URL("../../core/src/credential-lock.mjs", import.meta.url).href;
+
+async function fakeRoute(t, name) {
+  const route = { name, seen: [], before: null, after: null, reply: null };
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks);
+    route.seen.push(body.toString());
+    if (route.reply) return res.writeHead(route.reply[0], { "Content-Type": "application/json" }).end(JSON.stringify(route.reply[1]));
+    if (await route.before?.() === false) return res.destroy(); // 丢弃：平台没收到
+    const upstream = httpRequest(req.url, { method: req.method, headers: { ...req.headers, "x-fake-route": name } }, async (r) => {
+      const parts = [];
+      for await (const c of r) parts.push(c);
+      await route.after?.();
+      res.writeHead(r.statusCode, r.headers).end(Buffer.concat(parts));
+    });
+    upstream.end(body);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => { server.close(r); server.closeAllConnections(); }));
+  route.url = `http://127.0.0.1:${server.address().port}`;
+  return route;
+}
+
+/** 让线路停在某一步（"before"：还没交给平台；"after"：平台处理完、回应还没给客户端）。 */
+function hold(route, step) {
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  route[step] = () => { entered.resolve(); return gate.promise; };
+  const settle = (forward) => { route[step] = null; gate.resolve(forward); };
+  return { entered: entered.promise, release: () => settle(true), drop: () => settle(false) };
+}
+
+const REFRESHER = `
+import { DatabaseSync } from "node:sqlite";
+const exec = DatabaseSync.prototype.exec;
+let told = false;
+DatabaseSync.prototype.exec = function (sql) {
+  try { return exec.call(this, sql); } catch (err) {
+    if (!told && sql === "BEGIN IMMEDIATE") { told = true; console.log(JSON.stringify({ blocked: true })); }
+    throw err;
+  }
+};
+const { ensureAccessToken } = await import(process.env.T_AUTH);
+const options = JSON.parse(process.env.T_OPTIONS);
+const controller = new AbortController();
+process.stdin.once("data", () => { controller.abort(); process.stdin.pause(); });
+process.stdin.unref();
+try {
+  const { token, record } = await ensureAccessToken(process.env.T_REF, { ...options, signal: controller.signal });
+  console.log(JSON.stringify({ token, refresh: record.refresh_token }));
+} catch (err) {
+  console.log(JSON.stringify({ code: err.code, message: err.message }));
+}
+`;
+
+/** 存好新凭证后不放锁、挂着不动。 */
+const SAVED_NOT_RELEASED = `
+import { writeFileSync } from "node:fs";
+const { withCredentialLock } = await import(process.env.T_LOCK);
+await withCredentialLock(process.env.T_FILE, async () => {
+  writeFileSync(process.env.T_FILE, process.env.T_RECORD);
+  console.log(JSON.stringify({ blocked: true }));
+  await new Promise((r) => setInterval(r, 1000));
+});
+`;
+
+function spawnScript(t, script, env) {
+  const proc = spawn(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => proc.kill("SIGKILL"));
+  const blocked = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  createInterface({ input: proc.stdout }).on("line", (line) => {
+    const message = JSON.parse(line);
+    if (message.blocked) blocked.resolve();
+    else result.resolve(message);
+  });
+  const exited = new Promise((r) => proc.once("close", r));
+  exited.then((code) => result.resolve({ exited: code }));
+  return { proc, blocked: blocked.promise, done: result.promise, exited };
+}
+
+const refresher = (t, ref, route, options = {}, env = {}) => spawnScript(t, REFRESHER, {
+  T_AUTH: AUTH_URL, T_REF: ref, T_OPTIONS: JSON.stringify(options),
+  HTTP_PROXY: route.url, http_proxy: route.url, NO_PROXY: "", no_proxy: "", ...env,
+});
+
+const kill = async (p) => { p.proc.kill("SIGKILL"); await p.exited; };
+const readRecord = (ref) => JSON.parse(readFileSync(credentialPath(ref), "utf8"));
+const stateOf = (ref) => `${credentialPath(ref)}.refresh.json`;
+const refreshCalls = () => calls("/token").map((r) => ({ ...Object.fromEntries(new URLSearchParams(r.body)), route: r.headers["x-fake-route"] }))
+  .filter((r) => r.grant_type === "refresh_token");
+const uses = (token) => refreshCalls().filter((r) => r.refresh_token === token).length;
+
+/** 一份快过期的凭证，假授权服务认它的 refresh token。 */
+function expiring() {
+  reset();
+  const k = ++n;
+  const ref = `youtube/lock${k}.json`;
+  const record = { access_token: `old_at_${k}`, refresh_token: `old_rt_${k}`, expires_at: Date.now() - 1, scope: ALL_SCOPES.join(" ") };
+  writeTokens(ref, record);
+  mock.state.refreshTokens.add(record.refresh_token);
+  return { ref, record };
+}
+const routes = async (t) => [await fakeRoute(t, "a"), await fakeRoute(t, "b")];
+
+/** 一个刚关掉的端口：连它会被立即拒绝。 */
+async function deadRoute() {
+  const server = createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  await new Promise((r) => server.close(r));
+  return { url };
+}
+
+/** 持有者在指定步骤被杀掉。 */
+async function interrupted(t, ref, route, step, options) {
+  const held = hold(route, step);
+  const holder = refresher(t, ref, route, options);
+  await held.entered;
+  await kill(holder);
+  if (step === "before") held.drop();
+  else held.release();
+}
+
+test("续期跨进程：两个进程走不同线路同时续期，旧令牌只用一次，等的一方用换好的新令牌", async (t) => {
+  const [a, b] = await routes(t);
+  const { ref, record } = expiring();
+  const held = hold(a, "after");
+  const first = refresher(t, ref, a);
+  await held.entered;
+  const second = refresher(t, ref, b);
+  await second.blocked;
+  store.addGroup({ name: `续期期间业务库照常可写 ${++n}` });
+  held.release();
+  const [x, y] = await Promise.all([first.done, second.done]);
+  assert.equal(x.token, mock.state.accessToken);
+  assert.equal(y.token, x.token);
+  assert.equal(uses(record.refresh_token), 1);
+  assert.deepEqual(refreshCalls().map((r) => r.route), ["a"]);
+  assert.equal(b.seen.length, 0, "另一条线路一次请求都没发");
+  assert.deepEqual(Object.keys(refreshCalls()[0]).filter((key) => key !== "route").sort(), ["client_id", "client_secret", "grant_type", "refresh_token"], "legacy 的请求参数不变");
+});
+
+test("续期跨进程：等待期间用户重新授权，不被卡住的续期挡住，迟到的响应也不覆盖新授权", async (t) => {
+  const [a, b] = await routes(t);
+  reset();
+  const { accountId } = await connectedAccount();
+  const ref = acct(accountId).credential_ref;
+  const old = readRecord(ref);
+  writeTokens(ref, { ...old, expires_at: Date.now() - 1 });
+  mock.state.requests.length = 0;
+  const held = hold(a, "after");
+  const first = refresher(t, ref, a);
+  await held.entered;
+  const second = refresher(t, ref, b);
+  await second.blocked;
+  const { connect } = await import("../src/auth.mjs");
+  await connect({ accountId, onUrl: (url) => mock.approve(url, { code: `re_${++n}` }) });
+  const fresh = readRecord(ref);
+  held.release();
+  const [x, y] = await Promise.all([first.done, second.done]);
+  assert.equal(x.token, fresh.access_token);
+  assert.equal(y.token, fresh.access_token);
+  assert.deepEqual(readRecord(ref), fresh);
+  assert.equal(uses(old.refresh_token), 1);
+});
+
+test("续期跨进程：等待期间更换应用凭证，迟到的响应不写入，等的一方不拿旧令牌配新应用", async (t) => {
+  const [a, b] = await routes(t);
+  const { ref, record } = expiring();
+  const { clientId, clientSecret } = mock.state;
+  updateConfig({ youtube: { client_id: clientId, client_secret: clientSecret } });
+  t.after(() => updateConfig({ youtube: { client_id: null, client_secret: null } }));
+  const fromConfig = { YOUTUBE_CLIENT_ID: "", YOUTUBE_CLIENT_SECRET: "" };
+  const held = hold(a, "after");
+  const first = refresher(t, ref, a, {}, fromConfig);
+  await held.entered;
+  const second = refresher(t, ref, b, {}, fromConfig);
+  await second.blocked;
+  updateConfig({ youtube: { client_id: "another-app", client_secret: "another-secret" } });
+  held.release();
+  for (const result of await Promise.all([first.done, second.done])) {
+    assert.equal(result.code, "auth");
+    assert.match(result.message, /应用凭证已更换/);
+  }
+  assert.deepEqual(readRecord(ref), record);
+  assert.equal(uses(record.refresh_token), 1);
+  assert.equal(b.seen.length, 0);
+});
+
+test("续期请求没发出去（连不上代理）：下一个进程照常续期", async (t) => {
+  const [a] = await routes(t);
+  const { ref, record } = expiring();
+  assert.equal((await refresher(t, ref, await deadRoute()).done).code, "network_unreachable");
+  assert.equal((await refresher(t, ref, a).done).token, mock.state.accessToken);
+  assert.equal(uses(record.refresh_token), 1);
+});
+
+test("请求可能已送达但没保存就中断（平台收到或没收到）：沿用已保存的 refresh token", async (t) => {
+  const [a, b] = await routes(t);
+  for (const [step, total] of [["after", 2], ["before", 1]]) {
+    const { ref, record } = expiring();
+    await interrupted(t, ref, a, step);
+    assert.deepEqual(readRecord(ref), record);
+    assert.equal((await refresher(t, ref, b).done).token, mock.state.accessToken, step);
+    assert.equal(readRecord(ref).refresh_token, record.refresh_token);
+    assert.equal(uses(record.refresh_token), total, step);
+  }
+});
+
+test("凭证已保存但没放锁：持有者活着时只能等，退出后读到保存的凭证，不再续期", async (t) => {
+  const [a] = await routes(t);
+  const { ref, record } = expiring();
+  const saved = { ...record, access_token: "saved_at", expires_at: Date.now() + 3600e3 };
+  const holder = spawnScript(t, SAVED_NOT_RELEASED, { T_LOCK: LOCK_URL, T_FILE: credentialPath(ref), T_RECORD: JSON.stringify(saved) });
+  await holder.blocked;
+  const waiter = refresher(t, ref, a, { now: saved.expires_at });
+  await waiter.blocked;
+  writeTokens(ref, { ...saved, expires_at: saved.expires_at + 3600e3 });
+  await kill(holder);
+  assert.equal((await waiter.done).token, "saved_at");
+  assert.equal(a.seen.length, 0);
+});
+
+test("等待锁：取消、超时都不发请求，也不抢活着的持有者", async (t) => {
+  const [a, b] = await routes(t);
+  const { ref, record } = expiring();
+  const held = hold(a, "before");
+  const holder = refresher(t, ref, a);
+  await held.entered;
+  const slow = await refresher(t, ref, b, { lockTimeoutMs: 200 }).done;
+  assert.equal(slow.code, "timeout");
+  assert.match(slow.message, /超时/);
+  const canceled = refresher(t, ref, b);
+  await canceled.blocked;
+  canceled.proc.stdin.write("abort\n");
+  assert.match((await canceled.done).message, /中止/);
+  assert.equal(holder.proc.exitCode, null);
+  assert.equal(b.seen.length, 0);
+  held.release();
+  assert.equal((await holder.done).token, mock.state.accessToken);
+  assert.equal(uses(record.refresh_token), 1);
+});
+
+test("限流、应用凭证错误、5xx 不算掉线，保存的 refresh token 继续可用", async (t) => {
+  const [a, b] = await routes(t);
+  for (const [status, error, code] of [[401, "invalid_client", "platform_reject"], [401, "unauthorized_client", "platform_reject"], [429, "rate_limit", "quota"], [503, "backend_error", "unknown"]]) {
+    const { ref } = expiring();
+    a.reply = [status, { error }];
+    assert.equal((await refresher(t, ref, a).done).code, code, error);
+    assert.equal((await refresher(t, ref, b).done).token, mock.state.accessToken, error);
+  }
+});
+
+test("平台明确拒绝 refresh token：要求重新授权，后来者不再拿它去试", async (t) => {
+  const [a, b] = await routes(t);
+  const { ref, record } = expiring();
+  mock.state.tokenRefreshFails = true;
+  const held = hold(a, "after");
+  const first = refresher(t, ref, a);
+  await held.entered;
+  const second = refresher(t, ref, b);
+  await second.blocked;
+  held.release();
+  assert.deepEqual((await Promise.all([first.done, second.done])).map((r) => r.code), ["auth", "auth"]);
+  assert.equal(uses(record.refresh_token), 1);
+  assert.ok(!readFileSync(stateOf(ref), "utf8").includes(record.refresh_token));
+});
+
+// 续期子进程停在「已经比对过、还没写入」：写凭证临时文件时卡住，等父进程放行。
+const PAUSED_BEFORE_WRITE = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const write = fs.promises.writeFile;
+fs.promises.writeFile = async (path, ...rest) => {
+  const p = String(path);
+  if (p.startsWith(process.env.T_FILE + ".") && p.endsWith(".tmp") && !p.includes(".refresh.json")) {
+    console.log(JSON.stringify({ blocked: true }));
+    await new Promise((r) => process.stdin.once("data", r));
+    process.stdin.pause();
+  }
+  return write(path, ...rest);
+};
+syncBuiltinESMExports();
+const { ensureAccessToken } = await import(process.env.T_AUTH);
+try {
+  const { token } = await ensureAccessToken(process.env.T_REF);
+  console.log(JSON.stringify({ token }));
+} catch (err) {
+  console.log(JSON.stringify({ code: err.code, message: err.message }));
+}
+`;
+
+test("续期响应迟到、正卡在比对和写入之间时退出登录：等锁再删，续期方要求重新登录", async (t) => {
+  const a = await fakeRoute(t, "a");
+  const { ref, record } = expiring();
+  const file = credentialPath(ref);
+  const holder = spawnScript(t, PAUSED_BEFORE_WRITE, {
+    T_AUTH: AUTH_URL, T_REF: ref, T_FILE: file, HTTP_PROXY: a.url, http_proxy: a.url, NO_PROXY: "", no_proxy: "",
+  });
+  await holder.blocked;
+  await assert.rejects(clearTokens(ref, { timeoutMs: 150 }), { code: "timeout" });
+  assert.deepEqual(readRecord(ref), record, "等不到锁就报错，不删");
+
+  const mark = () => readFileSync(`${file}.logout`, "utf8");
+  const before = mark();
+  let done = false;
+  const logout = adapterModule.default.logout({ credentialRef: ref }).finally(() => { done = true; });
+  while (mark() === before) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(done, false, "续期方还拿着保存锁");
+  holder.proc.stdin.write("go\n");
+
+  const result = await holder.done;
+  assert.equal(result.code, "auth");
+  assert.match(result.message, /需要重新登录（已退出登录）/);
+  assert.deepEqual(await logout, { removed: true });
+  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(stateOf(ref)), false);
 });
