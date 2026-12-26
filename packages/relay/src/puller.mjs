@@ -265,6 +265,7 @@ export async function pullOnce({
           retries,
           backoffMs,
           onProgress: (received, total) => {
+            if (isDeclined(d.id)) return;
             if (started == null) started = performance.now();
             if (previous != null) measuredBytes += Math.max(0, received - previous);
             previous = received;
@@ -287,6 +288,7 @@ export async function pullOnce({
       }
     } catch (err) {
       onProgress(null);
+      if (isDeclined(d.id)) continue;
       if (err instanceof RelayError && err.code === "hash_mismatch") {
         failure = { errorCode: err.code, reason: `发布机收到的文件「${current?.name ?? "成片"}」不完整，请在制作机上重新交一次。` };
       }
@@ -296,9 +298,11 @@ export async function pullOnce({
       else {
         // 网络问题不是投递的错：留着，下一轮接着下。
         await reporting;
+        if (isDeclined(d.id)) continue;
         if (started != null || d.progress) await report({ state: "downloading", progress: null }).catch((reportError) => {
           if (reportError.status !== 400) log(`[relay] 回报 ${d.id} 下载中断失败：${reportError.message}`);
         });
+        if (isDeclined(d.id)) continue;
         log(`[relay] 投递 ${d.id} 这一轮没下完：${err.message}`);
         out.pending.push({ id: d.id, error: err.message });
         onEvent({ type: "pending", index, total: todo.length, id: d.id, title, reason: err.message });

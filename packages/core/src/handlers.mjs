@@ -1176,9 +1176,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   const sourceScope = ({ accountId, sourceKey }) => sourceKey ?? accountId;
   const sourceDeliveryKey = (cfg, id) => deliveryKey(sourceScope(cfg), id);
-  const relaySourceIdentity = (cfg) => cfg.sourceKey ?? (cfg.url && cfg.pullToken
-    ? JSON.stringify([cfg.url, relayConnectionKey({ accountId: cfg.accountId, token: cfg.pullToken })])
-    : null);
+  function relaySourceIdentity(cfg) {
+    if (cfg.sourceKey) return cfg.sourceKey;
+    if (!cfg.url || !cfg.pullToken || (!cfg.accountId && typeof cfg.pullToken !== "string")) return null;
+    return JSON.stringify([cfg.url, relayConnectionKey({ accountId: cfg.accountId, token: cfg.pullToken })]);
+  }
   const relayDecline = (cfg, id) => {
     const declined = pullState(cfg.accountId).declined ?? {};
     return Object.hasOwn(declined, id) ? declined[id] : undefined;
@@ -1398,6 +1400,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       } });
       emitDeliveryFailure(id, result, `${deliveryKey(cfg.accountId, id)}:declined`);
     }, { immediate: true });
+    if (relayRoundAccount === cfg.accountId) {
+      if (relayDownloading?.id === id) relayDownloading = null;
+      if (relayRound) relayRound.items = relayRound.items.filter((item) => item.id !== id);
+    }
     for (const source of waiting) {
       if (offline && !isLocalRelay(source.url)) continue;
       const report = source.sourceKey ? inbox().retry(id) : pullRound(id);

@@ -2541,6 +2541,7 @@ test("ACC-relay-dismiss-02 直连已等待时拒收，阻止同时下载的中�
 
     f.ready();
     receiver["relay.dismiss"]({ id });
+    assert.ok(!receiver["relay.status"]().round.items.some((item) => item.id === id));
     await inbox.pendingPull();
     assert.equal((await getDeliveryStatus({ url: directUrl, token, id })).error_code, "delivery_group_missing");
     for (let i = 0; i < 3; i++) {
