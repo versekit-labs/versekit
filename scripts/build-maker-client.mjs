@@ -11,13 +11,19 @@ const lazyModules = [
     entry: "packages/cli/src/maker-feedback.mjs",
     file: "lib/user-feedback.mjs",
     factory: "createUserFeedback",
-    shared: "packages/cloud/src/transport.mjs",
+    shared: ["packages/cloud/src/transport.mjs"],
   },
   {
     entry: "packages/cli/src/maker-stats.mjs",
     file: "lib/maker-stats.mjs",
     factory: "createMakerStats",
-    shared: "packages/core/src/atomic-file.mjs",
+    shared: ["packages/core/src/atomic-file.mjs"],
+  },
+  {
+    entry: "packages/cli/src/maker-update.mjs",
+    file: "lib/plugin-update.mjs",
+    factory: "createPluginUpdate",
+    shared: ["packages/cloud/src/transport.mjs", "packages/core/src/atomic-file.mjs"],
   },
 ];
 const lazySpecifiers = new Map(lazyModules.map(({ entry: source, file }) => [
@@ -90,7 +96,7 @@ function link(entryFile, lazy) {
         }
         if (!specifier.startsWith(".")) throw new Error(`制作机模块 ${file} 引用了 ${specifier}`);
         const dependency = posix.normalize(posix.join(posix.dirname(file), specifier));
-        if (dependency === lazy?.shared) return `const { ${names} } = shared;`;
+        if (lazy?.shared.includes(dependency)) return `const { ${names} } = shared;`;
         visit(dependency);
         return `const { ${names} } = modules[${JSON.stringify(dependency)}];`;
       }

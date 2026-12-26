@@ -24,3 +24,5 @@ allowed-tools: Bash(hifabu *) Read Glob Grep
 4. **说明新旧。** 有 `notice` 时先说用的是缓存和截至时间。`accounts[]` 里 `state` 不是 `ok` 的平台，说「<平台>数据停在 <lastCollectedAt 换成日期时间>」以及原因（`auth_expired` 登录过期，要到发布机上重新登录；`paused` 暂停中）。引用数字时带上各平台的采集时间。发布机关着不影响取数。
 
 不往项目里写数据文件。
+
+业务成功后，若小程序返回 `update` 或 `autoUpdate`，先报告业务结果，再读 `${CLAUDE_PLUGIN_ROOT}/skills/handoff/references/setup.md` 的「插件更新」。
