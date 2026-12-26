@@ -6,6 +6,7 @@ import { mkdtempSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-notify-"));
 
@@ -566,6 +567,75 @@ test("命令报错时返回原因，并留一条 error 审计", async () => {
   assert.equal(res.ok, false);
   assert.match(res.message, /已经发布成功/);
   assert.equal(db().prepare("SELECT result FROM command_audit WHERE idempotency_key='k3'").get().result, "error");
+});
+
+test("ACC-confirm-busy-03 整批和单条确认遇到真实写锁，原按钮与有效期保留，放锁后点一次只排一个任务", async () => {
+  const { createWork, createPublish } = await import("../src/store.mjs");
+  const now = Date.now();
+  const groupId = addGroup({ name: "等锁重试" }).id;
+  const account = addAccount({ groupId, platform: "bilibili", handle: "@busy-card" });
+  const handlers = createCoreHandlers({ adapters: [{ platform: "bilibili" }], offline: true });
+  const channel = fakeChannel();
+  const binding = { external_user_id: "ou_busy" };
+  const click = (value, at = now) => handleCardEvent({
+    evt: { action_value: value, operator_id: "ou_busy", message_id: "om_busy" },
+    channel, binding, handlers, now: at,
+  });
+  const message = "发布机正忙，这次什么都没排，请再点一次";
+  for (const cmd of ["publish.approve", "publish.now"]) {
+    const work = createWork({ title: cmd, assetPath: `/tmp/${cmd}.mp4` });
+    const { id: publishId, cutId } = createPublish({ workId: work.id, accountId: account.id, scheduledAt: now + 3 * 3600e3, timeSource: "system" });
+    await click({ cmd: "card.show", args: { cutId }, exp: now + 60e3 });
+    const action = cmd === "publish.approve"
+      ? cardActions(channel.updates.at(-1).card).find((a) => a.cmd === cmd && !a.args.when)
+      : { cmd, args: { publishId }, key: "retry-now", exp: now + 60e3 };
+    const audit = () => db().prepare("SELECT result FROM command_audit WHERE idempotency_key = ?").get(action.key)?.result;
+    const taskCount = () => db().prepare("SELECT COUNT(*) AS n FROM run WHERE kind = 'publish' AND target_id = ?").get(publishId).n;
+    const lock = new DatabaseSync(core.paths().db);
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      const busy = await click(action, now + 1000);
+      assert.deepEqual(busy, { ok: false, code: "publish_busy", message });
+      assert.ok(JSON.stringify(channel.updates.at(-1).card).includes(message));
+      const retry = cardActions(channel.updates.at(-1).card).find((a) => a.cmd === cmd && a.args.when === action.args.when);
+      assert.deepEqual(retry, action);
+      assert.equal(audit(), undefined, "写锁还在时既不会吃掉幂等键，也不会让审计错误盖掉忙碌提示");
+      assert.equal(taskCount(), 0);
+    } finally {
+      lock.close();
+    }
+    assert.equal((await click(action, now + 2000)).ok, true);
+    assert.equal(audit(), "ok");
+    assert.equal((await click(action, now + 3000)).duplicate, true);
+    assert.equal(taskCount(), 1);
+  }
+});
+
+test("ACC-confirm-busy-02 确认后飞书审计写入失败仍显示成功，重投不新增任务", async (t) => {
+  const { createWork, createPublish } = await import("../src/store.mjs");
+  const now = Date.now();
+  const groupId = addGroup({ name: "确认后审计失败" }).id;
+  const { id: accountId } = addAccount({ groupId, platform: "bilibili", handle: "@audit-card" });
+  const work = createWork({ title: "排期已提交", assetPath: "/tmp/audit-card.mp4" });
+  const { cutId, id: publishId } = createPublish({ workId: work.id, accountId, scheduledAt: now + 3600e3, timeSource: "user" });
+  const handlers = createCoreHandlers({ adapters: [{ platform: "bilibili" }], offline: true });
+  const conn = db();
+  const prepare = conn.prepare.bind(conn);
+  t.mock.method(conn, "prepare", (sql) => {
+    if (sql.startsWith("INSERT OR IGNORE INTO command_audit")) throw new Error("审计写不进去");
+    return prepare(sql);
+  });
+  const channel = fakeChannel(), logs = [];
+  const evt = {
+    action_value: { cmd: "publish.approve", args: { cutId }, key: "audit-failed", exp: now + 60000 },
+    operator_id: "ou_1", message_id: "om_audit",
+  };
+  const click = () => handleCardEvent({ evt, channel, binding: { external_user_id: "ou_1" }, handlers, now, log: (line) => logs.push(line) });
+  assert.equal((await click()).ok, true);
+  assert.match(JSON.stringify(channel.updates.at(-1).card), /已确认 1 条/);
+  assert.match(logs.join("\n"), /审计写入失败/);
+  assert.equal((await click()).result.already, true);
+  assert.equal(prepare("SELECT COUNT(*) AS n FROM run WHERE kind = 'publish' AND target_id = ?").get(publishId).n, 1);
 });
 
 test("ACC-publish-at-06 确认卡显示顺延的原定时间，人工改期后移除", async () => {

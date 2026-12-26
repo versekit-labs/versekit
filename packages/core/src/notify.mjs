@@ -29,6 +29,7 @@ import {
   TIKTOK_REVIEW_GUIDE,
   WORK_PAGE_GUIDE,
   cardKindOf,
+  cardActions,
 } from "./cards.mjs";
 import { getPublishRow, resolvePublishCopy } from "./publish-flow.mjs";
 import { approvalPath, baseUrl } from "./approval.mjs";
@@ -291,7 +292,7 @@ function preflight({ action, operator, binding, now }) {
  * refused. All four gates (operator / expiry / remote-allowlist / idempotency) are checked before
  * a handler runs — a card is a remote control, so it needs the same care as any remote command.
  */
-export async function executeAction({ action, operator, binding, handlers = {}, now = Date.now() } = {}) {
+export async function executeAction({ action, operator, binding, handlers = {}, now = Date.now(), log = console.warn } = {}) {
   const gate = preflight({ action, operator, binding, now });
   if (!gate.ok) return { ok: false, code: gate.code, message: gate.message };
   const parsed = gate.parsed;
@@ -321,22 +322,30 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
   if (!handler) return { ok: false, message: "发布机暂时无法处理这个操作。" };
 
   const id = newId("cmd");
+  const confirming = CONFIRM_COMMANDS.has(command.name);
+  const audit = (result, reason) => {
+    try {
+      conn
+        .prepare("INSERT OR IGNORE INTO command_audit (id, name, actor, origin, args_json, result, reason, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+        .run(id, command.name, `feishu:${operator}`, "feishu", JSON.stringify(args), result, reason.slice(0, 500), parsed.key ?? null, now);
+    } catch (err) {
+      if (!confirming) throw err;
+      log(`[channel] ${command.name} 审计写入失败：${err.message}`);
+    }
+  };
   let result;
   try {
     result = handler(args);
     // 同步命令在让出事件循环前记完审计，连着收到两个确认按钮时只执行第一次。
     if (typeof result?.then === "function") result = await result;
   } catch (err) {
-    conn
-      .prepare("INSERT OR IGNORE INTO command_audit (id, name, actor, origin, args_json, result, reason, idempotency_key, created_at) VALUES (?,?,?,?,?,'error',?,?,?)")
-      .run(id, command.name, `feishu:${operator}`, "feishu", JSON.stringify(args), String(err.message).slice(0, 500), parsed.key ?? null, now);
-    return { ok: false, message: err.message };
+    if (confirming && err.code === "publish_busy") return { ok: false, code: err.code, message: err.message };
+    audit("error", String(err.message));
+    return { ok: false, message: err.message, ...(confirming && err.code === "publish_outcome_unknown" ? { code: err.code } : {}) };
   }
 
   const text = describe(command.name, result, args);
-  conn
-    .prepare("INSERT OR IGNORE INTO command_audit (id, name, actor, origin, args_json, result, reason, idempotency_key, created_at) VALUES (?,?,?,?,?,'ok',?,?,?)")
-    .run(id, command.name, `feishu:${operator}`, "feishu", JSON.stringify(args), text.slice(0, 500), parsed.key ?? null, now);
+  audit("ok", text);
   return { ok: true, message: text, result };
 }
 
@@ -357,6 +366,7 @@ const isFormSubmit = (cmd, args) => cmd === LEGACY_SAVE || (cmd === "publish.edi
 const isStripLinks = (cmd, args) => cmd === "publish.edit" && args?.stripLinks === true && typeof args.publishId === "string";
 const isNav = (cmd) => Boolean(findCardView(cmd));
 const STATE_COMMANDS = new Set(["publish.approve", "publish.skip", "publish.now", "publish.manual"]);
+const CONFIRM_COMMANDS = new Set(["publish.approve", "publish.now"]);
 
 const peekCmd = (action) => {
   try {
@@ -445,15 +455,20 @@ function cutPosition(workId, cutId) {
 
 const whenOf = (args) => (args?.when === "now" ? "now" : "scheduled");
 
-function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null }) {
+function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null, retry = null }) {
   const { batch, perItem, first } = loadCut(cutId);
   const target = groupId ? [...batch, ...perItem].find((row) => row.group_id === groupId) : batch[0] ?? perItem[0];
   if (!target) return null;
   const { index, total } = cutPosition(first.work_id, cutId);
   const found = publishBlockers([...batch, ...perItem].map((r) => r.publish_id));
   const { missing, blocked } = readingOf(handlers, cutId, target);
-  return buildConfirmCard({
-    ...confirmChoice({ cutId, now, blocked }),
+  const choice = confirmChoice({ cutId, now, blocked });
+  if (retry && when === "scheduled") {
+    choice.seen = retry.args.seen ?? null;
+    choice.choice = retry.args.at == null ? null : { ...choice.choice, at: retry.args.at, fixed: choice.choice?.fixed ?? [] };
+  }
+  const card = buildConfirmCard({
+    ...choice,
     cut: { id: cutId, title: first.cut_title },
     index,
     total,
@@ -469,6 +484,37 @@ function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", 
     note,
     when,
   });
+  if (retry) {
+    const actions = cardActions(card);
+    const button = actions.find((value) => value.cmd === retry.cmd && whenOf(value.args) === when);
+    if (!button) return null;
+    for (const value of actions) {
+      value.exp = Math.min(value.exp, retry.exp);
+      if (retry.key && value.cmd === retry.cmd) value.key = retry.key;
+    }
+    Object.assign(button, retry);
+  }
+  return card;
+}
+
+function busyConfirmCard(parsed, message, { handlers, now, log }) {
+  const when = whenOf(parsed.args);
+  if (parsed.args?.cutId) {
+    try {
+      const card = renderConfirm(parsed.args.cutId, {
+        handlers, now, when, retry: parsed, note: { error: true, text: message },
+      });
+      if (card) return card;
+    } catch (err) {
+      log(`[channel] 重画确认卡失败：${err.message}`);
+    }
+  }
+  const fallback = resultCard("发布机正忙", message, { ok: false });
+  fallback.elements.push({ tag: "action", actions: [{
+    tag: "button", type: "primary", text: { tag: "plain_text", content: parsed.cmd === "publish.now" || when === "now" ? "现在发" : "按时间发" },
+    value: parsed,
+  }] });
+  return fallback;
 }
 
 function renderEdit(cutId, { now, note = null, when = "scheduled" } = {}) {
@@ -686,9 +732,17 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   }
 
   // publish.* 真命令：四道闸、审计、幂等都在 executeAction 里。
-  const res = await executeAction({ action: parsed, operator: op, binding, handlers, now });
+  const res = await executeAction({ action: parsed, operator: op, binding, handlers, now, log });
   log(`[channel] ${res.ok ? "✓" : "✗"} ${res.message}`);
   if (res.duplicate) return res; // 原卡片已经是结果了，别拿「已经执行过」盖掉它
+  if (res.code === "publish_busy") {
+    await updateCard(channel, evt, busyConfirmCard(parsed, res.message, { handlers, now, log }), log);
+    return res;
+  }
+  if (res.code === "publish_outcome_unknown") {
+    await updateCard(channel, evt, resultCard("请核对发布结果", res.message, { ok: false }), log);
+    return res;
+  }
 
   const cutId = args.cutId ?? cutOfPublish(args.publishId)?.cut_id ?? null;
   const { first, rows } = cutId ? loadCut(cutId) : { first: null, rows: [] };

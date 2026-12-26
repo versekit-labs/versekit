@@ -499,7 +499,7 @@
   const RESCHEDULE_REFUSALS = new Set([
     "E_BAD_REQUEST", "E_REQUEST_REUSED", "E_NOT_FOUND", "E_STALE", "E_NOT_RESCHEDULABLE", "publish_started",
     "E_TIMEZONE_MISMATCH", "E_TIME_NONEXISTENT", "E_TIME_PAST", "plan_daily_cap", "plan_min_gap",
-    "bad_request", "too_large",
+    "bad_request", "too_large", "publish_busy",
   ]);
 
   /**

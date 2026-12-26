@@ -723,6 +723,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }
   }
 
+  function afterPublishWrite(action, fn) {
+    try {
+      fn();
+    } catch (err) {
+      log(`[publish] ${action}失败：${err.message}`);
+    }
+  }
+
   /** 进行中的授权会话（TikTok 官方接口、YouTube），按账号。 */
   const connectSessions = new Map();
 
@@ -2278,8 +2286,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     // 发布前人确认（#146）：写库都在 store.mjs，这里只是把命令接上。
     "publish.approve": ({ cutId = null, publishId = null, when = "scheduled", seen = null, at = null, time = null, timeZone = null }) => withTikTokReconfirmation(publishId, () => {
       const chosen = resolveChosenTime({ at, time, timeZone });
-      const result = releaseNativeSchedule(store.approvePublishes({ cutId, publishId, when, seen, ...chosen }, preflightDraft));
-      if (!result.already) checkLoginOnConfirm(result);
+      const result = store.approvePublishes({ cutId, publishId, when, seen, ...chosen }, preflightDraft);
+      afterPublishWrite("提前上传排队", () => releaseNativeSchedule(result));
+      if (!result.already) afterPublishWrite("确认后的登录检查", () => checkLoginOnConfirm(result));
       return result;
     }),
 
@@ -2288,7 +2297,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "publish.now": ({ publishId }) => withTikTokReconfirmation(publishId, () => {
       const result = store.publishNow({ publishId }, preflightDraft);
-      checkLoginOnConfirm({ approved: [result] });
+      afterPublishWrite("确认后的登录检查", () => checkLoginOnConfirm({ approved: [result] }));
       return result;
     }),
 
@@ -2468,7 +2477,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "publish.reschedule": (args, { origin } = {}) => {
       const result = reschedulePublishes(args, { origin });
-      if (result.saved) rearmLoginChecker();
+      if (result.saved) afterPublishWrite("改期后的登录检查", rearmLoginChecker);
       return result;
     },
 
