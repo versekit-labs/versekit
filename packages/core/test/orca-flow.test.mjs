@@ -449,17 +449,31 @@ function fakeOrca() {
     case "orchestration worker-stop": {
       const w = state.workers.find((row) => row.dispatchId === arg("--dispatch"));
       state.stops.push(w.dispatchId);
-      w.dispatchStatus = "stopped";
-      state.tasks.find((task) => task.id === w.taskId).status = "blocked";
+      const mode = state.stopModes?.[w.dispatchId];
+      const task = state.tasks.find((row) => row.id === w.taskId);
+      task.status = mode === "completed" ? "completed" : "blocked";
+      if (mode !== "exit" && mode !== "missing") w.dispatchStatus = mode === "poll" ? "stopping" : "stopped";
+      if (mode === "completed") task.result = "原 worker 的 worker_done";
       save();
-      result = {};
+      if (mode === "missing") process.exit(0);
+      if (mode === "exit") {
+        process.stdout.write(JSON.stringify({ ok: true, result: { dispatchId: w.dispatchId } }));
+        process.exit(1);
+      }
+      result = { dispatchId: w.dispatchId };
       break;
     }
     case "orchestration worker-show": {
       const w = state.workers.find((row) => row.dispatchId === arg("--dispatch"));
+      state.shows?.push(w.dispatchId);
+      const status = w.dispatchStatus;
+      if (status === "stopping") w.dispatchStatus = "stopped";
+      save();
+      const mode = state.stopModes?.[w.dispatchId];
+      if (mode === "show-error") process.exit(1);
       result = {
         dispatch: {
-          id: w.dispatchId, status: w.dispatchStatus, lastFailure: state.reason,
+          id: mode === "wrong-id" ? "another-dispatch" : w.dispatchId, status, lastFailure: state.reason,
           dispatchedAt: w.dispatchedAt, lastHeartbeatAt: w.lastHeartbeatAt,
         },
         worker: { stage: w.projection.stage?.detail, worktreeId: w.resource.worktreeId, startOptions: { launch: { effective: { agent: w.agent, model: w.model } } } },
@@ -494,10 +508,11 @@ function fakeOrca() {
     case "orchestration worker-start": {
       const taskId = arg("--task");
       const issue = Number(/#(\d+)/.exec(state.tasks.find((row) => row.id === taskId).task_title)[1]);
-        if (args.includes("--agent") && arg("--agent") === "claude") {
+      if (args.includes("--agent") && arg("--agent") === "claude") {
         throw new Error("worker-start unexpectedly requested Claude");
       }
-      const agent = arg("--agent");
+      const terminal = args.includes("--terminal") ? arg("--terminal") : null;
+      const agent = terminal ? null : arg("--agent");
       const model = args.includes("--model") ? arg("--model") : null;
       const retryOf = args.includes("--retry-of") ? arg("--retry-of") : null;
       const dispatchId = `start-${state.starts.length + 1}`;
@@ -508,14 +523,32 @@ function fakeOrca() {
       if (state.workers.some((w) => w.screen && w.resource.worktreeId === worktreeId && w.dispatchStatus === "dispatched")) {
         throw new Error("上一个 worker 还在同一 worktree 里跑");
       }
-      const fail = state.fail[issue]?.includes(agent);
-      state.starts.push({ issue, taskId, agent, model, retryOf, dispatchId, worktree, baseBranch, from });
+      const attempt = state.unknownStarts?.[issue]?.[state.starts.filter((start) => start.issue === issue).length];
+      const fail = attempt === "readiness" || state.fail[issue]?.includes(agent);
+      const unknown = !fail && attempt;
+      const retryFlags = args.filter((flag) => flag === "--retry-of").length;
+      const setup = args.includes("--setup") ? arg("--setup") : null;
+      state.starts.push({ issue, taskId, agent, model, retryOf, retryFlags, dispatchId, terminal, worktree, baseBranch, from, setup });
       state.workers.unshift({
         dispatchId, taskId, agent, model,
-        dispatchStatus: fail ? "failed" : "dispatched", terminalState: fail ? "reclaimable" : "active",
-        resource: { worktreeId }, projection: { stage: { detail: fail ? "agent_readiness" : "ready" }, provider: null },
+        dispatchStatus: fail || unknown ? "failed" : "dispatched", terminalState: fail || unknown ? "reclaimable" : "active",
+        resource: { worktreeId }, projection: { stage: { detail: unknown ? "turn_start_unobserved" : fail ? "agent_readiness" : "ready" }, provider: null },
       });
+      const task = state.tasks.find((row) => row.id === taskId);
+      task.status = fail || unknown ? "failed" : "dispatched";
       save();
+      if (unknown) {
+        const receipt = {
+          state: "outcome_unknown", [unknown === "nonzero" ? "failedStage" : "stage"]: "turn_start_unobserved",
+          dispatchId, effects: unknown === "no-worktree" ? [] : [{ kind: "worktree", id: worktreeId }],
+        };
+        if (unknown === "nonzero") {
+          process.stdout.write(JSON.stringify({ ok: false, error: { message: "未观察到启动", data: receipt } }));
+          process.exit(1);
+        }
+        result = receipt;
+        break;
+      }
       if (fail) {
         process.stdout.write(JSON.stringify({ ok: false, error: { message: state.reason, data: { dispatchId, failedStage: "agent_readiness" } } }));
         process.exit(1);
@@ -550,12 +583,12 @@ function fakeOrca() {
 
 async function offlineTick(t, {
   issues, pulls = [], prViews = {}, comments = {}, tasks = [], workers = [], worktrees = [],
-  fail = {}, lanes = 2, acceptMax = 0, deepSeek = [], closedIssues = [], terminals = [], notePages = {},
+  fail = {}, unknownStarts = {}, stopModes = {}, lanes = 2, acceptMax = 0, deepSeek = [], closedIssues = [], terminals = [], notePages = {},
 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
   const flowLog = join(dir, "orca-flow.log");
-  writeFileSync(fixture, JSON.stringify({ tasks, workers, worktrees, terminals, fail, reason: REASON, starts: [], stops: [], removed: [], taskCreateDeps: [] }));
+  writeFileSync(fixture, JSON.stringify({ tasks, workers, worktrees, terminals, fail, unknownStarts, stopModes, reason: REASON, starts: [], stops: [], shows: [], removed: [], taskCreateDeps: [] }));
   writeFileSync(join(dir, "run"), "offline-run");
   mkdirSync(join(dir, "home"));
   writeFileSync(join(dir, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
@@ -596,7 +629,12 @@ case "$1 $2" in
       ' "$4" ;;
       *) printf '%s\\n' "$FIXTURE_PULLS" ;;
     esac ;;
-  "pr view") node -e 'console.log(JSON.stringify(JSON.parse(process.env.FIXTURE_PR_VIEWS)[process.argv[1]] ?? {}))' "$3" ;;
+  "pr view") node -e '
+    const n = process.argv[1], pr = JSON.parse(process.env.FIXTURE_PR_VIEWS)[n] ?? {};
+    const state = JSON.parse(require("node:fs").readFileSync(process.env.FAKE_ORCA_STATE));
+    if (state.stops.length && pr.commentsAfterStop) pr.comments = pr.commentsAfterStop;
+    console.log(JSON.stringify(pr));
+  ' "$3" ;;
   "issue view")
     case " $FIXTURE_CLOSED_ISSUES " in
       *" $3 "*) echo CLOSED ;;
@@ -655,6 +693,11 @@ esac
   return {
     dir,
     labelChanges,
+    updateOrca(update) {
+      const state = JSON.parse(readFileSync(fixture, "utf8"));
+      update(state);
+      writeFileSync(fixture, JSON.stringify(state));
+    },
     async voidFail(issue) {
       return promisify(execFile)(process.execPath, ["bin/agentctl.mjs", "void", "--issue", String(issue), "--reason", "验收账号离线"], { env, timeout: 10_000 });
     },
@@ -742,6 +785,8 @@ import { readFileSync } from "node:fs";
 export function effectiveFailCount() {}
 export function latestVerdict() {}
 export function latestVoidedFailId() {}
+export function parseVerdict() {}
+export function voidedCommentIds() {}
 const [command, , role] = process.argv.slice(2);
 if (command === "claim" && role === "rework") {
   const { starts } = JSON.parse(readFileSync(process.env.FAKE_ORCA_STATE, "utf8"));
@@ -1419,13 +1464,198 @@ test("实现 / 返工 worker 还在跑的单不派验收（ACC-harness-orca-18�
   assert.match(src, /buildingIssues\(state\)\.has\(q\.number\)/);
 });
 
-test("worker-start 结果不明时先停掉回执里的 dispatch（ACC-harness-orca-19）", () => {
+test("ACC-harness-orca-19：识别需要停止的 dispatch", () => {
   assert.equal(orphanDispatch({ state: "outcome_unknown", stage: "turn_start_unobserved", dispatchId: "ctx_701ce25b6ed7" }), "ctx_701ce25b6ed7");
   assert.equal(orphanDispatch({ status: "failed" }), null);
   assert.equal(orphanDispatch(undefined), null);
   assert.equal(orphanDispatch({ dispatchId: "dry-run" }), null);
-  const src = readFileSync(new URL("../../../bin/orca-flow.mjs", import.meta.url), "utf8");
-  const body = src.slice(src.indexOf("function startWorker("), src.indexOf("// ------------------------------------------------------------------ Codex 额度"));
-  assert.match(body, /catch \(err\) \{\n    fenceOrphan\(/);
-  assert.match(body, /\["failed", "outcome_unknown"\]\.includes\(r\.state\)\) \{\n    fenceOrphan\(r, label\)/);
+});
+
+test("ACC-harness-orca-24：新建 worktree 只建一次，非零退出的结果不明在原处重试", { skip: posixOnly }, async (t) => {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "ready", "bin/orca-flow.mjs")],
+    stopModes: { "start-1": "poll" }, unknownStarts: { 1280: ["nonzero"] },
+  });
+  const { starts, stops, shows, tasks, report, log } = await runner.tick();
+  assert.deepEqual(stops, ["start-1"]);
+  assert.deepEqual(shows, ["start-1", "start-1"]);
+  assert.deepEqual(starts.map(({ taskId, agent, model, worktree, setup, retryOf, retryFlags }) =>
+    [taskId, agent, model, worktree, setup, retryOf, retryFlags]), [
+    ["new-task-0", "codex", "gpt-6.2-sol", "new-child", "run", null, 0],
+    ["new-task-0", "codex", "gpt-6.2-sol", "id:repo::/wt/issue-1280", null, "start-1", 1],
+  ]);
+  assert.equal(tasks.length, 1);
+  assert.deepEqual(report.dispatched, [{ issue: 1280, kind: "impl", dispatchId: "start-2" }]);
+  assert.deepEqual(runner.labelChanges, [[1280, "s:doing"]]);
+  assert.match(log, /原地重试 dispatch start-1 → start-2/);
+});
+
+test("ACC-harness-orca-24：重试也失败就停止第二个 dispatch 并退回", { skip: posixOnly }, async (t) => {
+  for (const [stage, error] of [["nonzero", /未观察到启动/], ["readiness", /Agent startup blocked/]]) {
+    await t.test(stage, async (t) => {
+      const runner = await offlineTick(t, {
+        issues: [boardIssue(1280, "ready", "bin/orca-flow.mjs")],
+        unknownStarts: { 1280: ["state", stage] },
+      });
+      const { starts, stops, shows, report } = await runner.tick({ expectError: error });
+      assert.equal(starts.length, 2);
+      assert.deepEqual(stops, ["start-1", "start-2"]);
+      assert.deepEqual(shows, stops);
+      assert.deepEqual(report.dispatched, []);
+      assert.deepEqual(runner.labelChanges, [[1280, "s:doing"], [1280, "s:ready"]]);
+    });
+  }
+});
+
+test("ACC-harness-orca-24：额度改派重试失败，确认停止后才将实现退回队列", { skip: posixOnly }, async (t) => {
+  for (const confirmed of [true, false]) {
+    await t.test(confirmed ? "已停止" : "停止未确认", async (t) => {
+      const runner = await offlineTick(t, {
+        issues: [boardIssue(1280, "doing", "bin/orca-flow.mjs")],
+        tasks: [{ ...task("impl", "vk#1280 实现"), spec: "原实现任务书" }],
+        workers: [neonWorker("exhausted", "impl", 1280, [LIMIT], "codex")],
+        unknownStarts: { 1280: ["state", "state"] },
+        stopModes: confirmed ? {} : { "start-2": "exit" },
+      });
+      const { starts, stops, shows, report } = await runner.tick(confirmed ? { expectError: /turn_start_unobserved/ } : {});
+      assert.deepEqual(starts.map(({ dispatchId, retryOf }) => [dispatchId, retryOf]), [
+        ["start-1", null], ["start-2", "start-1"],
+      ]);
+      assert.deepEqual(stops, ["exhausted", "start-1", "start-2"]);
+      assert.deepEqual(shows, confirmed ? ["start-1", "start-2"] : ["start-1"]);
+      assert.deepEqual(report.dispatched, []);
+      assert.deepEqual(runner.labelChanges, confirmed ? [[1280, "s:ready"]] : []);
+      assert.equal(report.needsCoordinator.length, 1);
+    });
+  }
+});
+
+test("ACC-harness-orca-24：已有 retry-of 时换成刚停的 dispatch，保留工作区文件和提交", { skip: posixOnly }, async (t) => {
+  const cwd = mkdtempSync(join(testState, "orca-retry-wt-"));
+  execFileSync("git", ["init", "--quiet"], { cwd });
+  execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+    "commit", "--quiet", "--allow-empty", "-m", "worker progress"], { cwd });
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" });
+  const file = join(cwd, "worker-progress");
+  writeFileSync(file, "in progress");
+  const worktreeId = `repo::${cwd}`;
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "doing", "bin/orca-flow.mjs")],
+    tasks: [task("impl", "vk#1280 实现", "failed")],
+    workers: [{ ...startupAttempt("prior", "impl", 1280, "codex"), resource: { worktreeId } }],
+    unknownStarts: { 1280: ["state"] },
+  });
+  const { starts, stops, report } = await runner.tick();
+  assert.deepEqual(starts.map(({ worktree, agent, model, taskId, retryOf, retryFlags }) =>
+    [worktree, agent, model, taskId, retryOf, retryFlags]), [
+    [`id:${worktreeId}`, "antigravity", "gemini-4-neon-high", "impl", "prior", 1],
+    [`id:${worktreeId}`, "antigravity", "gemini-4-neon-high", "impl", "start-1", 1],
+  ]);
+  assert.deepEqual(stops, ["start-1"]);
+  assert.equal(report.dispatched[0].dispatchId, "start-2");
+  assert.equal(readFileSync(file, "utf8"), "in progress");
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }), head);
+});
+
+test("ACC-harness-orca-24：启动回执没有新 worktree id，只确认停止后退回", { skip: posixOnly }, async (t) => {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "ready", "bin/orca-flow.mjs")],
+    unknownStarts: { 1280: ["no-worktree"] },
+  });
+  const { starts, stops, report } = await runner.tick({ expectError: /turn_start_unobserved/ });
+  assert.equal(starts.length, 1);
+  assert.deepEqual(stops, ["start-1"]);
+  assert.deepEqual(report.dispatched, []);
+  assert.deepEqual(runner.labelChanges, [[1280, "s:doing"], [1280, "s:ready"]]);
+});
+
+test("ACC-harness-orca-25：验收任务被标 blocked 仍跨轮阻止，确认停止后恢复队列", { skip: posixOnly }, async (t) => {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "review")],
+    pulls: [{ number: 1316, body: "Closes #1280", head: { ref: "issue-1280", sha: testHead } }],
+    prViews: { 1316: { headRefName: "issue-1280", comments: [] } }, comments: { 1316: [] },
+    stopModes: { "start-1": "exit" }, unknownStarts: { 1280: ["nonzero"] }, acceptMax: 1,
+  });
+  for (const reason of [/worker-stop 失败/, /worker-show 状态为 failed/]) {
+    const { starts, stops, tasks, report, code } = await runner.tick();
+    assert.equal(code, 10);
+    assert.equal(starts.length, 1);
+    assert.equal(tasks[0].status, "blocked");
+    assert.deepEqual(stops, ["start-1"]);
+    assert.deepEqual(report.dispatched, []);
+    assert.equal(report.needsCoordinator.length, 1);
+    const { body } = report.needsCoordinator[0];
+    assert.match(body, /#1280 task new-task-0 dispatch start-1 worktree repo::\/wt\/issue-1280/);
+    assert.match(body, reason);
+  }
+  runner.updateOrca((state) => { state.workers[0].dispatchStatus = "stopped"; });
+  const { starts, report } = await runner.tick();
+  assert.equal(starts.length, 2);
+  assert.equal(report.dispatched[0].dispatchId, "start-2");
+  assert.deepEqual(report.needsCoordinator, []);
+});
+
+test("ACC-harness-orca-25：复用终端时仅在停止确认后改派，改派再次结果不明时停止", { skip: posixOnly }, async (t) => {
+  for (const stopMode of ["missing", "wrong-id", "show-error", "confirmed"]) {
+    await t.test(stopMode, async (t) => {
+      const confirmed = stopMode === "confirmed";
+      const worktreeId = "repo::/wt/issue-1280";
+      const issue = boardIssue(1280, "changes", "bin/orca-flow.mjs");
+      issue.labels.push({ name: "model:codex" });
+      const runner = await offlineTick(t, {
+        issues: [issue],
+        pulls: [{ number: 1316, body: "Closes #1280", head: { ref: "issue-1280", sha: testHead } }],
+        tasks: [task("impl", "vk#1280 实现", "completed")],
+        workers: [completedBuild("impl", "codex", "gpt-6.2-sol")],
+        worktrees: [{ id: worktreeId, linkedIssue: 1280, repoId: "repo" }],
+        stopModes: { "start-1": stopMode }, unknownStarts: { 1280: ["state", "state"] },
+      });
+      const { starts, stops, report } = await runner.tick(confirmed ? { expectError: /turn_start_unobserved/ } : {});
+      assert.ok(starts[0].terminal, JSON.stringify(starts));
+      assert.deepEqual(stops, confirmed ? ["start-1", "start-2"] : ["start-1"]);
+      assert.deepEqual(report.dispatched, []);
+      if (confirmed) {
+        assert.equal(starts.length, 2);
+        assert.deepEqual([starts[1].terminal, starts[1].retryOf], [null, "start-1"]);
+        assert.deepEqual(runner.labelChanges, [[1280, "s:doing"], [1280, "s:changes"]]);
+      } else {
+        assert.equal(starts.length, 1);
+        assert.deepEqual(runner.labelChanges, [[1280, "s:doing"]]);
+        assert.equal(report.needsCoordinator.length, 1);
+      }
+    });
+  }
+});
+
+test("ACC-harness-orca-25：已有完成回执或当前 head 判定时交协调器核对", { skip: posixOnly }, async (t) => {
+  for (const result of ["worker_done", "当前 head 判定后到达旧 head 判定", "当前 head 判定已作废"]) {
+    await t.test(result, async (t) => {
+      const completed = result === "worker_done";
+      const voided = result === "当前 head 判定已作废";
+      const verdict = (id, head, status) => ({
+        id, body: `verdict: ${status.toUpperCase()}\nround: 1\nhead_sha: ${head}\nacceptance:\n  - id: ACC-harness-orca-25\n    status: ${status}`,
+      });
+      const commentsAfterStop = completed ? [] : [verdict(1, testHead, voided ? "fail" : "pass"), verdict(2, "b".repeat(40), "pass")];
+      if (voided) commentsAfterStop.push({ id: 3, body: "<!-- agent-verdict-void -->\nvoids: 1" });
+      const runner = await offlineTick(t, {
+        issues: [boardIssue(1280, "review")],
+        pulls: [{ number: 1316, body: "Closes #1280", head: { ref: "issue-1280", sha: testHead } }],
+        comments: { 1316: [] },
+        prViews: { 1316: {
+          headRefName: "issue-1280", comments: [], commentsAfterStop,
+        } },
+        stopModes: completed ? { "start-1": "completed" } : {}, unknownStarts: { 1280: ["state"] }, acceptMax: 1,
+      });
+      const { starts, stops, report, tasks } = await runner.tick();
+      assert.equal(starts.length, voided ? 2 : 1);
+      assert.deepEqual(stops, ["start-1"]);
+      assert.equal(report.dispatched.length, voided ? 1 : 0);
+      if (voided) assert.deepEqual(report.needsCoordinator, []);
+      else assert.match(report.needsCoordinator[0].body, /已有完成回执或当前 head 的验收判定/);
+      if (completed) {
+        assert.equal(tasks[0].result, "原 worker 的 worker_done");
+        assert.equal((await runner.tick()).starts.length, 1);
+      }
+    });
+  }
 });
