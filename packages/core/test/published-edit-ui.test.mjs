@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { planDraft, requireMedia } from "../../adapter-douyin/src/plan.mjs";
 
@@ -273,4 +274,103 @@ test("ACC-fail-row-02 确认未提交才直接重试，其余先核对", async (
   assert.deepEqual(requests.filter(({ method }) => method === "POST"), retryIds.map((id) => ({
     method: "POST", path: `/api/publishes/${id}/retry`, args: { publishId: id },
   })));
+});
+
+const assetInvalidRules = JSON.parse(source("work.html").match(/const assetInvalidRules = (\[[\s\S]*?\n  \]);/)[1]);
+
+test("ACC-fail-row-02 每个 asset_invalid 来源都必须有分类", () => {
+  const packages = fileURLToPath(new URL("../../", import.meta.url));
+  const files = readdirSync(packages).filter((name) => name.startsWith("adapter-")).flatMap((name) => {
+    const dir = join(packages, name, "src");
+    return readdirSync(dir, { recursive: true }).filter((entry) => /\.[cm]?[jt]s$/.test(entry))
+      .map((entry) => [name.slice("adapter-".length), join(dir, entry)]);
+  });
+  files.push([null, join(packages, "core", "src", "publish-flow.mjs")]);
+
+  const expected = files.flatMap(([platform, path]) => {
+    const code = readFileSync(path, "utf8");
+    const calls = [...code.matchAll(/new\s+AdapterError\(\s*["']asset_invalid["']\s*,/g)];
+    const literals = [...code.matchAll(/new\s+AdapterError\(\s*["']asset_invalid["']\s*,\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1/g)];
+    assert.equal(literals.length, calls.length, `${path} 的 asset_invalid 文案需要可核对的模板`);
+    return literals.map(([, , template]) => JSON.stringify([platform, template]));
+  }).sort();
+  const actual = assetInvalidRules.map(([platform, , template]) => JSON.stringify([platform, template])).sort();
+  assert.deepEqual(actual, expected);
+});
+
+test("ACC-fail-row-01/02 所有素材错误按投稿阶段展示下一步，已知路径字段完整隐藏", async () => {
+  const paths = [
+    "/tmp/私人素材/Folder With Spaces.txt",
+    "/tmp/私人素材/原片（第二版）(改版).mp4",
+    "/tmp/私人素材/版本：复核.mp4",
+    String.raw`C:\私人素材\带 空格（成片）：复核.mp4`,
+  ];
+  const fileFields = new Set(["path", "asset", 'asset ?? "素材"', 'file || "（路径为空）"']);
+  const filenameFields = new Set(["basename(asset)", "basename(String(bad))"]);
+  // 这些来源发生在上传中、平台拒收后，或无法读到账本。
+  const requiresCheck = new Set([
+    "抖音拒收这个视频（格式、时长或大小不符）",
+    "无法读取要上传的抖音封面图片",
+    "TikTok 拒收这个视频：${asset}",
+    "TikTok 不收这个视频（${text}）：换文件再发",
+    "无法读取要上传的封面图片",
+    "YouTube 处理不了这个视频文件（${reason}）：换一个文件再发（视频 ${id} 在 YouTube 上是失败状态）",
+    "上传时视频文件不完整",
+    "${label}本机发布记账无法读取，请检查发布机上的记账文件",
+  ]);
+  const values = {
+    what: "成片",
+    'ext || "没有扩展名"': ".txt",
+    'extensions.join(" / ")': ".mp4 / .mov / .webm / .m4v",
+    'extname(asset) || "没有扩展名"': ".txt",
+    label: "抖音",
+    "row.version_id": "version1",
+    "row.cut_id": "cut1",
+    "row.language": "zh",
+    title: "标题",
+    t: "短标题",
+    'bad.join(" ")': "#",
+    '[...ALLOWED_PUNCT].join(" ")': "， 。",
+    visibility: "invalid_visibility",
+    text: "file_format_check_failed",
+    reason: "invalidFile",
+    id: "video1",
+  };
+  const cases = assetInvalidRules.flatMap(([platform, disposition, template], ruleIndex) => {
+    const retry = !requiresCheck.has(template);
+    assert.equal(disposition, retry ? "before-submission" : "check-platform", template);
+    return paths.map((path, pathIndex) => {
+      const id = `asset-${ruleIndex}-${pathIndex}`;
+      const filename = path.split(/[\\/]/).at(-1);
+      const message = template.replace(/\$\{([^{}]+)\}/g, (_, field) => {
+        if (field === "publishId") return id;
+        if (fileFields.has(field)) return path;
+        if (filenameFields.has(field)) return filename;
+        return values[field] ?? "12";
+      });
+      return { id, platform: platform ?? "douyin", state: "failed",
+        error: { code: "asset_invalid", message }, retry, filename };
+    }).filter(({ error }, index) => index === 0 || error.message.includes(paths[index].split(/[\\/]/).at(-1)));
+  });
+  const truncated = {
+    id: "truncated", platform: "xiaohongshu", state: "failed",
+    error: { code: "asset_invalid", message: ("图文笔记至少要 1 张图片：/tmp/私人素材/" + "Folder With Spaces".repeat(50)).slice(0, 500) },
+    retry: false, filename: "Folder With Spaces",
+  };
+  cases.push(truncated,
+    { id: "unknown-asset", platform: "douyin", state: "failed",
+      error: { code: "asset_invalid", message: "新的错误记录；没有开浏览器" }, retry: false },
+    { id: "has-link", platform: "bilibili", state: "failed", url: platformUrl,
+      error: { code: "asset_invalid", message: "找不到 B 站投稿成片" }, retry: false });
+
+  const { main, requests } = await openPage("work", { "/api/works/w1": failedWork(cases) });
+  for (const { id, error, retry, filename } of cases) {
+    const row = platformRow(main.innerHTML, id);
+    assert.ok(row.includes(retry ? "平台上没有这条，可以再试" : "平台上可能已经有了，先去看一眼"), error.message);
+    assert.equal(row.includes(`data-retry="${id}">再试一次`), retry, error.message);
+    assert.equal(row.includes("去平台核对"), !retry, error.message);
+    assert.doesNotMatch(row, /asset_invalid|私人素材|\/tmp\/|file_format_check_failed|invalidFile/, error.message);
+    if (filename) assert.ok(!row.includes(filename), error.message);
+  }
+  assert.ok(requests.every(({ method }) => method === "GET"));
 });
