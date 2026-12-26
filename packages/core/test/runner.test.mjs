@@ -563,3 +563,104 @@ test("ACC-intl-submit-09 回滚窗口只暂停三条海外发布路径", async (
   await runner.tick();
   assert.deepEqual(new Set(calls), new Set([domestic, ...ids]));
 });
+
+test("ACC-net-route-11 清扫兜底发现旧 B 站提交记录时保留重试次数", async () => {
+  for (const attempts of [0, 1, MAX_ATTEMPTS - 1]) {
+    const { id, runId } = queuedPublish("a2");
+    core.transitionPublish(id, "auto_running");
+    assert.ok(publishSubmissionLedger("bilibili").recordPublishClick(id, 42));
+    db().prepare("UPDATE run SET state='running', lease_until=0, attempts=? WHERE id=?").run(attempts, runId);
+    const runner = createRunner({ handlers: { publish() { assert.fail("unexpected publish"); } } });
+    assert.equal(await runner.tick(), 0);
+    assert.equal(runRow(runId).attempts, attempts);
+    assert.equal(runRow(runId).state, "done");
+    assert.equal(publishRow(id).error_code, "result_unconfirmed");
+  }
+});
+
+test("ACC-net-route-11 两个独立进程清扫同一个提交，只读一次且不改 attempts", async () => {
+  const { id, runId } = queuedPublish();
+  core.transitionPublish(id, "auto_running");
+  const ledger = publishSubmissionLedger("tiktok");
+  const reservation = ledger.reserve(id);
+  ledger.setPlatformId(id, reservation, "remote-id");
+  db().prepare("UPDATE run SET state='running', lease_until=0, attempts=? WHERE id=?").run(MAX_ATTEMPTS - 1, runId);
+
+  const runner = new URL("../src/runner.mjs", import.meta.url).href;
+  const adapters = new URL("../src/adapters.mjs", import.meta.url).href;
+  const child = `
+    import { setTimeout } from "node:timers/promises";
+    import { createRunner } from ${JSON.stringify(runner)};
+    import { buildHandlers } from ${JSON.stringify(adapters)};
+    const handlers = buildHandlers([{ platform: "tiktok", publish: "api", collect: "none", adapter: {
+      publish() { throw new Error("unexpected publish"); },
+      async recoverSubmission() {
+        console.log("query");
+        await setTimeout(200);
+        return { status: "unknown" };
+      },
+    } }]);
+    await createRunner({ handlers }).sweep();
+  `;
+  const run = promisify(execFile);
+  const children = await Promise.all([1, 2].map(() => run(process.execPath, ["--input-type=module", "--eval", child])));
+  assert.deepEqual(children.flatMap(({ stdout }) => stdout.trim() ? [stdout.trim()] : []), ["query"]);
+  assert.equal(runRow(runId).attempts, MAX_ATTEMPTS - 1);
+  assert.equal(runRow(runId).state, "done");
+  assert.equal(publishRow(id).error_code, "result_unconfirmed");
+});
+
+test("ACC-net-route-11 原次数未变但执行租约已换时不写入过期查询的结果", async () => {
+  const { id, runId } = queuedPublish();
+  core.transitionPublish(id, "auto_running");
+  const ledger = publishSubmissionLedger("tiktok");
+  const reservation = ledger.reserve(id);
+  ledger.setPlatformId(id, reservation, "remote-id");
+  db().prepare("UPDATE run SET state='running', lease_until=0, heartbeat_at=1 WHERE id=?").run(runId);
+  const newerLease = Date.now() + 60_000;
+  const handlers = buildHandlers([{ platform: "tiktok", publish: "api", collect: "none", adapter: {
+    publish() { assert.fail("unexpected publish"); },
+    recoverSubmission() {
+      db().prepare("UPDATE run SET heartbeat_at=2, lease_until=? WHERE id=?").run(newerLease, runId);
+      return { status: "unknown" };
+    },
+  } }]);
+  await createRunner({ handlers }).sweep();
+  assert.equal(publishRow(id).state, "auto_running");
+  assert.equal(runRow(runId).state, "running");
+  assert.equal(runRow(runId).lease_until, newerLease);
+  assert.equal(runRow(runId).attempts, 0);
+});
+
+test("ACC-net-route-11 清扫已转结果待确认且仍有提交记录的过期执行", async () => {
+  for (const platform of ["bilibili", "tiktok"]) {
+    const { id, runId } = queuedPublish(platform === "bilibili" ? "a2" : "a1");
+    const ledger = publishSubmissionLedger(platform);
+    const reservation = ledger.reserve(id);
+    assert.ok(ledger.setPlatformId(id, reservation, "remote-id"));
+    core.transitionPublish(id, "notify_pending", {
+      reason: "result_unconfirmed",
+      patch: { error_code: "result_unconfirmed", error_message: "请核对原稿" },
+    });
+    db().prepare("UPDATE run SET state='running', lease_until=0, attempts=1 WHERE id=?").run(runId);
+    const handlers = buildHandlers([{ platform, publish: "api", collect: "none", adapter: {
+      publish() { assert.fail("清扫不能再次投稿"); },
+      recoverSubmission() { assert.fail("已经待确认的稿无需再次查询"); },
+    } }]);
+    assert.equal(await createRunner({ handlers }).tick(), 0);
+    assert.equal(runRow(runId).state, "done");
+    assert.equal(runRow(runId).attempts, 1);
+    assert.equal(publishRow(id).error_code, "result_unconfirmed");
+    assert.equal(publishRow(id).error_message, "请核对原稿");
+    assert.equal(ledger.read(id).platformId, "remote-id");
+  }
+});
+
+test("ACC-net-route-11 没有提交记录的过期执行仍按普通中断计数", async () => {
+  const { id, runId } = queuedPublish();
+  core.transitionPublish(id, "notify_pending", { patch: { error_code: "result_unconfirmed" } });
+  db().prepare("UPDATE run SET state='running', lease_until=0, attempts=1 WHERE id=?").run(runId);
+  await createRunner().sweep();
+  assert.equal(runRow(runId).state, "queued");
+  assert.equal(runRow(runId).attempts, 2);
+});

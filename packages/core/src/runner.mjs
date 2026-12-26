@@ -14,7 +14,7 @@ import { pausedAccountIds } from "./egress.mjs";
 import { collectBudgetDay, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, recordAccountHealth, recordCollectSession, reserveCollectDetail, reserveCollectPage } from "./store.mjs";
 import { collectWindow, dailyCollectDetails, dailyCollectPages, DAILY_COLLECT_SESSIONS, isListKind, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
-import { applyPublishError, bilibiliLoginEvidence, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction } from "./publish-flow.mjs";
+import { applyPublishError, bilibiliLoginEvidence, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
@@ -52,8 +52,6 @@ export function createRunner({
     const stale = db().prepare("SELECT * FROM run WHERE state='running' AND lease_until < ?").all(at);
     for (const r of stale) {
       if (active.has(r.id)) continue;
-      const attempts = r.attempts + 1;
-      const terminal = managedList(r) || attempts >= maxAttempts;
       const publish = r.kind === "publish" ? getPublishRow(r.target_id) : null;
       const runnable = publish && ["queued", "auto_running", "draft_running"].includes(publish.state);
       const stillCurrent = () => Boolean(db().prepare(
@@ -80,12 +78,26 @@ export function createRunner({
       }
       submissionTransaction(() => {
         if (!stillCurrent()) return;
-        const current = runnable ? getPublishRow(r.target_id) : null;
-        const recorded = terminal && current && current.state === publish.state && current.updated_at === publish.updated_at
-          ? handlers.recordedPublishError?.(current) : null;
-        const unconfirmed = recorded?.code === "result_unconfirmed";
+        const alreadyUnconfirmed = !runnable && publish?.error_code === "result_unconfirmed";
+        const checkSubmission = runnable || alreadyUnconfirmed;
+        const current = checkSubmission ? getPublishRow(r.target_id) : null;
+        if (checkSubmission && (current?.state !== publish.state || current.updated_at !== publish.updated_at ||
+            current.error_code !== publish.error_code)) return;
+        const submission = current && usesSubmissionLedger(current.platform) && publishSubmissionLedger(current.platform).read(current.id);
+        if (submission && alreadyUnconfirmed) {
+          recoverRun("done", r.attempts);
+          return;
+        }
+        if (submission?.recoveryUntil > Date.now()) return;
+        const attemptCount = submission ? r.attempts : r.attempts + 1;
+        const terminal = managedList(r) || attemptCount >= maxAttempts;
+        const recorded = runnable && (submission || terminal) ? handlers.recordedPublishError?.(current) : null;
+        const unconfirmed = submission || recorded?.code === "result_unconfirmed";
         const state = unconfirmed ? "done" : terminal ? "failed" : "queued";
-        if (recoverRun(state, attempts, unconfirmed ? null : "租约过期（进程中断）") && unconfirmed) applyPublishError(r.target_id, recorded);
+        if (recoverRun(state, attemptCount, unconfirmed ? null : "租约过期（进程中断）") && unconfirmed) {
+          applyPublishError(r.target_id, recorded?.code === "result_unconfirmed" ? recorded
+            : new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。"));
+        }
       });
     }
   }
@@ -196,18 +208,22 @@ export function createRunner({
     };
   }
 
-  function beat(run, tracked) {
+  function beat(run, tracked, lease) {
     const beatTimer = setInterval(() => {
       try {
         const renew = () => {
           const at = now();
-          const refreshed = db().prepare(
-            "UPDATE run SET heartbeat_at=?, lease_until=? WHERE id=? AND state='running' AND attempts=? RETURNING *",
-          ).get(at, at + leaseFor(run.kind), run.id, run.attempts);
+          const refreshed = lease
+            ? db().prepare(`UPDATE run SET heartbeat_at=?, lease_until=? WHERE id=? AND state='running'
+                AND attempts=? AND heartbeat_at IS ? AND lease_until IS ? RETURNING *`)
+              .get(at, at + leaseFor(run.kind), run.id, run.attempts, lease.heartbeat_at, lease.lease_until)
+            : db().prepare("UPDATE run SET heartbeat_at=?, lease_until=? WHERE id=? AND state='running' AND attempts=? RETURNING *")
+              .get(at, at + leaseFor(run.kind), run.id, run.attempts);
           if (tracked && refreshed) recordInternationalExecution(refreshed);
+          return refreshed;
         };
-        if (tracked) submissionTransaction(renew);
-        else renew();
+        const refreshed = tracked ? submissionTransaction(renew) : renew();
+        if (lease && refreshed) Object.assign(lease, refreshed);
       } catch (err) {
         log(`[runner] 心跳失败 ${run.id}: ${err.message}`);
       }
@@ -314,38 +330,49 @@ export function createRunner({
       log(`[runner] ✗ ${run.kind}: ${message}`);
       return;
     }
-    const tracked = run.kind === "publish" && INTERNATIONAL_SUBMISSION_PLATFORMS.includes(getPublishRow(run.target_id)?.platform);
+    const platform = run.kind === "publish" ? getPublishRow(run.target_id)?.platform : null;
+    const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform);
+    const lease = usesSubmissionLedger(platform) ? { ...run } : null;
+    const owned = () => Boolean(db().prepare(`SELECT 1 FROM run WHERE id=? AND state='running'
+      AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?`).get(run.id, run.attempts, lease.heartbeat_at, lease.lease_until));
+    const finishRecorded = () => {
+      if (!owned()) return;
+      finish(run, null);
+      if (tracked) recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
+    };
     const finishOwned = (error) => {
-      if (!tracked) return finish(run, error);
-      const owned = () => db().prepare("SELECT * FROM run WHERE id=? AND state='running' AND attempts=?").get(run.id, run.attempts);
+      if (!lease) return finish(run, error);
       // Quota deferral already owns a transaction and does not change the execution's attempt count.
-      if (ERROR_CODES[error?.code]?.countsAttempt === false && Number.isSafeInteger(error.retryAt)) {
+      if (ERROR_CODES[error?.code]?.countsAttempt === false && Number.isSafeInteger(error.retryAt) &&
+          !publishSubmissionLedger(platform).hasPublishClick(run.target_id)) {
         if (owned()) finish(run, error);
         return;
       }
       submissionTransaction(() => {
         if (!owned()) return;
         const publish = error && getPublishRow(run.target_id);
-        if (publish && ["queued", "auto_running", "draft_running"].includes(publish.state) &&
-            publishSubmissionLedger(publish.platform).hasPublishClick(publish.id)) {
-          // The submit may already have succeeded. Give the sweeper the run
-          // even when there are no publish attempts left.
-          const message = "发布结果尚未确认，等待核对平台记录";
-          db().prepare("UPDATE run SET lease_until=0, last_error=? WHERE id=?").run(message, run.id);
-          emit({
-            type: "publish.attempt_failed", severity: "warn", publishId: publish.id,
-            payload: { runId: run.id, error_code: "result_unconfirmed", message },
-            dedupeKey: `run:${run.id}:recovery_pending`,
-          });
-          return;
+        if (publish && publishSubmissionLedger(platform).hasPublishClick(publish.id)) {
+          if (publish.error_code === "result_unconfirmed") return finishRecorded();
+          if (["queued", "auto_running", "draft_running"].includes(publish.state)) {
+            // The submit may already have succeeded. Give the sweeper the run
+            // even when there are no publish attempts left.
+            const message = "发布结果尚未确认，等待核对平台记录";
+            db().prepare("UPDATE run SET lease_until=0, last_error=? WHERE id=?").run(message, run.id);
+            emit({
+              type: "publish.attempt_failed", severity: "warn", publishId: publish.id,
+              payload: { runId: run.id, error_code: "result_unconfirmed", message },
+              dedupeKey: `run:${run.id}:recovery_pending`,
+            });
+            return;
+          }
         }
         finish(run, error);
-        recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
+        if (tracked) recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
       });
     };
-    active.set(run.id, { beat: beat(run, tracked), collecting: isCollection(run.kind) });
+    active.set(run.id, { beat: beat(run, tracked, lease), collecting: isCollection(run.kind) });
     try {
-      await handler(run, collectionBudget(run));
+      await handler(run, collectionBudget(run), lease ? { stillCurrent: owned, finishRecorded } : undefined);
       finishOwned(null);
     } catch (err) {
       if (run.lane && isListKind(run.kind)) {
