@@ -945,7 +945,8 @@ async function privateSocketDirectory(socketPath) {
     // macOS ACLs can grant directory search even when the mode bits deny it.
     if (process.platform === "darwin") {
       const { stdout } = await promisify(execFile)("/bin/ls", ["-lde", resolve(directory)], { timeout: 1000 });
-      return /^d[rwx-]{9}@? +/.test(stdout);
+      // Extended attributes can occupy the permission marker even when an ACL is present.
+      return /^d[rwx-]{9}@? +[^\n]+\n$/.test(stdout);
     }
     return true;
   } catch {

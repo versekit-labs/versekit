@@ -682,6 +682,19 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
         chmodSync(folder, 0o700);
       }
 
+      if (process.platform === "darwin") {
+        await exec("/usr/bin/xattr", ["-w", "hifabu.test", "fixture", folder]);
+        await exec("/bin/chmod", ["+a", "everyone allow search", folder]);
+        try {
+          assert.equal((await socketFetch(DOCTOR_ADDRESSES_IPC)).status, 404);
+          assert.equal((await socketFetch(DOCTOR_NETWORK_IPC)).status, 200);
+          assert.equal(privateReads, 1);
+        } finally {
+          await exec("/bin/chmod", ["-a", "everyone allow search", folder]);
+          await exec("/usr/bin/xattr", ["-d", "hifabu.test", folder]);
+        }
+      }
+
       if (process.platform === "linux" && process.env.GITHUB_ACTIONS === "true") {
         const probe = `
           const http = require("node:http");
