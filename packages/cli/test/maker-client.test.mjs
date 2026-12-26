@@ -717,12 +717,18 @@ test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out 
   const pollToken = "P".repeat(43);
   const rejectedToken = "E".repeat(43);
   const secrets = [refreshToken, machineToken, pollToken, rejectedToken];
+  const linkCode = "123456";
+  const linkToken = "L".repeat(32);
+  const leftoverToken = "S".repeat(43);
+  const redact = (value) => [...secrets, linkCode, linkToken, leftoverToken]
+    .reduce((message, secret) => message.replaceAll(secret, "[redacted]"), String(value));
   const route = (name) => cloudRoute(name).path;
   const machine = () => ({ email: "maker@example.test", role: "maker", relayEnabled: true, relayUrl: origin,
     machineToken, expiresAt: Date.now() + 3600_000 });
   let origin;
   let revoked = 0;
   let operations;
+  let linkStartOffset;
   const server = createHttpServer((req, res) => {
     req.resume();
     const auth = req.headers.authorization;
@@ -733,10 +739,16 @@ test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out 
     }
     if (req.url === route("device.link.start")) {
       appendFileSync(operations, '"link.start"\n');
-      payload = { url: `${origin}/link?code=${"L".repeat(32)}`, code: "123456", pollToken, expiresAt: Date.now() + 10_000 };
+      linkStartOffset = statSync(operations).size;
+      payload = { url: `${origin}/link?code=${linkToken}`, code: linkCode, pollToken, expiresAt: Date.now() + 120_000 };
     } else if (req.url === route("device.link.poll") && auth === `Bearer ${pollToken}`) {
-      appendFileSync(operations, '"link.poll"\n');
-      payload = { state: "linked", refreshToken, ...machine() };
+      // Only the browser for this login can approve it. The CLI subprocess timeout bounds the wait.
+      if (readFileSync(operations).subarray(linkStartOffset).includes('"browser.open"\n')) {
+        appendFileSync(operations, '"link.poll"\n');
+        payload = { state: "linked", refreshToken, ...machine() };
+      } else {
+        payload = { state: "waiting" };
+      }
     } else if (req.url === route("device.refresh") && auth === `Bearer ${refreshToken}`) {
       payload = machine();
     } else if (req.url === "/v1/ping?details=1" && auth === `Bearer ${machineToken}`) {
@@ -768,8 +780,8 @@ test("ACC-maker-11/12: credential storage, fallback and logout keep secrets out 
       const preload = join(directory, "platform.mjs");
       writeFileSync(preload, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });\n`);
       writeFileSync(join(bin, platform === "darwin" ? "open" : "xdg-open"), `#!/bin/sh
-printf '"browser.open"\\n' >> "$FIXTURE_LOG"
 if [ -e "$FIXTURE_LOCK_AFTER_OPENING" ]; then : > "$FIXTURE_LOCKED"; fi
+printf '"browser.open"\\n' >> "$FIXTURE_LOG"
 `, { mode: 0o700 });
       writeFileSync(join(bin, platform === "darwin" ? "security" : "secret-tool"), `#!/usr/bin/env node
 const { execFileSync } = require("node:child_process");
@@ -795,8 +807,19 @@ if (operation === "-i" || operation === "store") {
       const env = { HOME: directory, PATH: bin, NODE_OPTIONS: `--import=${pathToFileURL(preload)}`,
         HIFABU_ORIGIN: origin, FIXTURE_VAULT: vault, FIXTURE_PS: snapshots, FIXTURE_LOG: operations,
         FIXTURE_LOCKED: locked, FIXTURE_LOCK_AFTER_OPENING: lockAfterOpening };
-      const run = (...args) => exec(maker, ["--data", data, "--offline", "cloud", ...args], { env, timeout: 15_000 });
       const output = [];
+      const runMaker = async (args, env) => {
+        try {
+          return await exec(maker, ["--data", data, "--offline", ...args], { env, timeout: 15_000, maxBuffer: 4 * 1024 * 1024 });
+        } catch (failure) {
+          const { code, signal, message, stdout = "", stderr = "" } = failure;
+          output.push(stdout, stderr);
+          throw Object.assign(new Error(redact(`code=${code ?? "none"}, signal=${signal ?? "none"}\nerror=${message}\nstdout=${stdout}\nstderr=${stderr}`)), {
+            code, stdout: redact(stdout), stderr: redact(stderr),
+          });
+        }
+      };
+      const run = (...args) => runMaker(["cloud", ...args], env);
       const capture = ({ stdout, stderr }) => {
         output.push(stdout, stderr);
         return stdout;
@@ -828,6 +851,7 @@ if (operation === "-i" || operation === "store") {
         assert.equal(steps[0], writeOperation);
         assert.ok(steps.indexOf(removeOperation) < steps.indexOf("link.start"));
         assert.ok(steps.indexOf("link.start") < steps.indexOf("browser.open"));
+        assert.ok(steps.indexOf("browser.open") < steps.indexOf("link.poll"));
         const writes = steps.flatMap((step, index) => step === writeOperation ? [index] : []);
         assert.equal(writes.length, trigger === locked ? 1 : 2);
         if (trigger === lockAfterOpening) assert.ok(writes[1] > steps.indexOf("link.poll"));
@@ -843,7 +867,7 @@ if (operation === "-i" || operation === "store") {
         assert.ok(!Object.hasOwn(fallback, "machineToken"));
         assert.equal(existsSync(vault), false);
         // A leftover native entry must not override the file and must be cleaned on logout.
-        writeFileSync(vault, "S".repeat(43), { mode: 0o600 });
+        writeFileSync(vault, leftoverToken, { mode: 0o600 });
         assert.equal(JSON.parse(capture(await run("status"))).credentialStorage, "file");
         assert.ok(capture(await run("status", "--human")).includes(metadata));
         const beforeFallbackLogout = revoked;
@@ -855,12 +879,10 @@ if (operation === "-i" || operation === "store") {
         rmSync(lockAfterOpening, { force: true });
       }
 
-      const environmentRun = (token, ...args) => exec(maker, ["--data", data, "--offline", ...args], {
-        env: { ...env, HIFABU_DEVICE_TOKEN: token }, timeout: 15_000,
-      });
+      const environmentRun = (token, ...args) => runMaker(args, { ...env, HIFABU_DEVICE_TOKEN: token });
       const localFile = "{broken";
       writeFileSync(metadata, localFile, { mode: 0o600 });
-      writeFileSync(vault, "S".repeat(43), { mode: 0o600 });
+      writeFileSync(vault, leftoverToken, { mode: 0o600 });
       const beforeEnvOperations = readFileSync(operations, "utf8");
       const beforeEnvLogout = revoked;
       const envStatus = JSON.parse(capture(await environmentRun(refreshToken, "cloud", "status")));
@@ -875,7 +897,7 @@ if (operation === "-i" || operation === "store") {
       assert.deepEqual(groups.groups, []);
       assert.match(groups.nextStep, /登录同一个账号/);
       await assert.rejects(environmentRun(refreshToken, "cloud", "logout"), (failure) => {
-        assert.equal(failure.code, 1);
+        assert.equal(failure.code, 1, failure.message);
         const { error } = JSON.parse(capture(failure));
         assert.equal(error.code, "cloud_logout_env_token");
         assert.match(error.message, /从环境里移除它.*我的 Hifabu/);
@@ -883,12 +905,13 @@ if (operation === "-i" || operation === "store") {
       });
       for (const [token, code] of [["", "cloud_environment_credential_invalid"], [rejectedToken, "cloud_environment_credential_failed"]]) {
         await assert.rejects(environmentRun(token, "cloud", "status"), (failure) => {
+          if (failure.code !== 1) throw failure;
           assert.equal(JSON.parse(capture(failure)).error.code, code);
           return true;
         });
       }
       assert.equal(readFileSync(metadata, "utf8"), localFile);
-      assert.equal(readFileSync(vault, "utf8"), "S".repeat(43));
+      assert.equal(readFileSync(vault, "utf8"), leftoverToken);
       assert.equal(revoked, beforeEnvLogout);
       assert.equal(readFileSync(operations, "utf8"), beforeEnvOperations);
 
