@@ -941,10 +941,29 @@ test("ACC-edit-base-01 本机改过的字段以发布时制作机文案为基准
   await submit(5, original);
   assert.equal(publish().pendingEdit, undefined);
 
+  // 人已经在平台改成旧卡片展示的话题，只是点确认前制作机交回了原话题。
+  const reverted = await submit("5-repeat", original);
+  assert.equal(reverted.summary.publishedChanged, undefined);
+  assert.equal(publish().pendingEdit, undefined);
+  assert.equal(JSON.parse(await cli("publish", "mark-edited", publishId)).already, true);
+  const confirmOld = () => cli("publish", "mark-edited", publishId, "--delivery-id", fourth.id).then(JSON.parse);
+  const confirmed = await confirmOld();
+  assert.deepEqual(confirmed.fields, ["tags"]);
+  assert.match(confirmed.message, /制作机又交了新内容/);
+  assert.deepEqual(publish().tags, ["新话题"]);
+  assert.deepEqual(JSON.parse(store.getPublish(publishId).overrides_json).relayEditBaseV1.tags, ["新话题"]);
+  assert.deepEqual(publish().pendingEdit.tags, original);
+  assert.equal(publish().pendingEdit.deliveryId, reverted.id);
+  assert.deepEqual(facts(), publishedFacts);
+  const actionEvents = () => store.listEvents().filter((event) => event.publish_id === publishId
+    && ["publish.edited", "publish.edit_discarded"].includes(event.type));
+  assert.match((await confirmOld()).message, /制作机又交了新内容/);
+  assert.equal(actionEvents().length, 1);
+
   const shown = await submit(6, ["待确认"]);
   const latest = await submit(7, ["后来交片"], "后来改正文");
   const problem = publisher.today({ group }).problems.find((entry) => entry.publishId === publishId);
-  assert.deepEqual(problem.publishedEditBefore, { body: "制作机正文", tags: ["本机修改"] });
+  assert.deepEqual(problem.publishedEditBefore, { body: "制作机正文", tags: ["新话题"] });
   assert.deepEqual(problem.actions[1].args, { publishId, deliveryId: latest.id });
   assert.match(await cli("publish", "mark-edited", publishId, "--human"), /请刷新页面或升级/);
   assert.match(await cli("publish", "discard-edit", publishId, "--human"), /请刷新页面或升级/);
@@ -959,14 +978,12 @@ test("ACC-edit-base-01 本机改过的字段以发布时制作机文案为基准
   assert.equal(publish().pendingEdit.body, "后来改正文");
   assert.equal(publish().pendingEdit.deliveryId, latest.id);
   assert.deepEqual(facts(), publishedFacts);
-  const actionEvents = () => store.listEvents().filter((event) => event.publish_id === publishId
-    && ["publish.edited", "publish.edit_discarded"].includes(event.type));
   const repeated = await fetch(`http://127.0.0.1:${daemon.port}/api/publishes/${publishId}/mark-edited`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deliveryId: shown.id }),
   });
   assert.equal(repeated.status, 200);
   assert.match((await repeated.json()).message, /制作机又交了新内容/);
-  assert.equal(actionEvents().length, 1);
+  assert.equal(actionEvents().length, 2);
 
   await submit(8, ["待确认"], "制作机正文");
   assert.equal(publish().pendingEdit, undefined);
@@ -978,7 +995,7 @@ test("ACC-edit-base-01 本机改过的字段以发布时制作机文案为基准
   assert.equal(publish().pendingEdit.body, "再改正文");
   assert.deepEqual(publish().tags, ["待确认"]);
   store.discardPublishEdit({ publishId, deliveryId: discard.id });
-  assert.equal(actionEvents().length, 2);
+  assert.equal(actionEvents().length, 3);
   const cliCalls = core.open().prepare(`
     SELECT name, args_json FROM command_audit WHERE origin = 'cli' AND json_extract(args_json, '$.publishId') = ?
   `).all(publishId).map(({ name, args_json }) => ({ name, args: JSON.parse(args_json) }));

@@ -1311,13 +1311,16 @@ function refreshPublishedEdit(conn, row, latest, deliveryId, now, inDelivery) {
       overrides.relayUnverifiedEditV1 ??= pendingEditFields(prior);
     }
     fields = compareDeliveryEdit(overrides, row.platform, latest, deliveryId, now);
-    if (overrides.pendingEdit) {
-      if (prior?.deliveryId && prior !== overrides.pendingEdit) putMeta(relayPendingEditKey(row.id, prior.deliveryId), prior);
-      const stableDeliveryId = !prior ? deliveryId
-        : prior === overrides.pendingEdit ? readMeta(latestRelayEditKey(row.id))?.stableDeliveryId : null;
-      putMeta(latestRelayEditKey(row.id), { latest, deliveryId, at: now, stableDeliveryId });
-    } else if (prior) {
-      clearRelayEditHistory(conn, row.id);
+    const current = overrides.pendingEdit;
+    // A delivery can hide a reminder while the operator is still using it to edit the platform.
+    if (prior?.deliveryId && prior !== current) putMeta(relayPendingEditKey(row.id, prior.deliveryId), prior);
+    const key = latestRelayEditKey(row.id);
+    const previousDelivery = readMeta(key);
+    if (prior || current || previousDelivery) {
+      let stableDeliveryId = null;
+      if (current && !prior && !previousDelivery) stableDeliveryId = deliveryId;
+      else if (current && prior === current) stableDeliveryId = previousDelivery?.stableDeliveryId ?? null;
+      putMeta(key, { latest, deliveryId, at: now, stableDeliveryId });
     }
   }
   const json = JSON.stringify(overrides);
@@ -3764,14 +3767,16 @@ export function markPublishEdited({ publishId, deliveryId }) {
     const overrides = asObject(row.overrides_json);
     const currentEdit = overrides.pendingEdit;
     const result = { publishId, state: row.state };
-    if (!currentEdit) return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
     const latest = readMeta(latestRelayEditKey(publishId));
-    if (deliveryId == null && (!currentEdit.deliveryId || latest?.stableDeliveryId !== currentEdit.deliveryId)) {
+    if (deliveryId == null && currentEdit && (!currentEdit.deliveryId || latest?.stableDeliveryId !== currentEdit.deliveryId)) {
       return { ...result, message: refreshEditMessage };
     }
     const stale = deliveryId != null && currentEdit?.deliveryId !== deliveryId;
     const pendingEdit = stale ? readMeta(relayPendingEditKey(publishId, deliveryId)) : currentEdit;
-    if (!pendingEdit) return { ...result, message: newerDeliveryMessage };
+    if (!pendingEdit) {
+      if (currentEdit) return { ...result, message: newerDeliveryMessage };
+      return { ...result, already: true, message: "这条稿没有待确认的平台修改" };
+    }
 
     const conn = open();
     const fields = pendingEditFields(pendingEdit);
