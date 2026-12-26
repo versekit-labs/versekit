@@ -962,13 +962,14 @@ test("ACC-egress-auto-01 按探测开始计时，位置库下载不挡复查，�
   const starts = [];
   let downloads = 0;
   let cn = BJ;
+  let recordResult = true;
   const stop = egress.startEgressWatcher({
     ...clock, now,
     probe: async () => {
       const started = now();
       starts.push(clock.now);
       await new Promise((resolve) => clock.setTimer(resolve, 12_000));
-      return egress.probeNow(fakeProbe(started, cn));
+      return recordResult ? egress.probeNow(fakeProbe(started, cn)) : { paused: ["xhs"] };
     },
     refresh: () => { downloads++; return download.promise; },
   });
@@ -982,12 +983,16 @@ test("ACC-egress-auto-01 按探测开始计时，位置库下载不挡复查，�
   assert.deepEqual(starts, [2_000, 602_000]);
   assert.deepEqual(egress.pausedAccountIds(), ["xhs"]);
   assert.deepEqual(store.getEgressWaits(), {});
+  // 三天重复同一个探测结果，只推进调度，沿用前面已经入库的暂停。
+  recordResult = false;
   for (let minute = 1; minute <= 3 * 24 * 60; minute++) {
     await advance(48_000);
     await advance(12_000);
     assert.equal(starts.at(-1), 602_000 + minute * 60_000);
+    assert.equal(starts.length, minute + 2);
   }
   assert.equal(downloads, 1);
+  recordResult = true;
   cn = BJ;
   await advance(48_000);
   await advance(12_000);
