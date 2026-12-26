@@ -92,7 +92,8 @@
 .plat-row .say.bad{color:var(--bad);font-weight:600}
 .plat-row .say .dot{margin-right:0}
 .plat-row .say.pbk{max-width:360px;font-weight:400;justify-content:flex-end;text-align:right}
-.plat-row .review-reason{color:var(--ink2);font-size:13px;max-width:360px;overflow-wrap:anywhere}
+.plat-row .failure-status{flex:1 1 220px;min-width:0;max-width:100%}
+.plat-row .failure-reason{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;margin:0}
 .plat-row .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .plat-row .btn.sm{height:32px;min-height:32px;padding:0 10px;font-size:12px}
 .plat-row .row-extra{flex:1 1 100%;padding-left:84px;display:grid;gap:6px;font-size:13px}
@@ -207,6 +208,40 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     (cut.publishes ?? []).map((p) => ({ p, cut, cutIndex })));
   const allPubs = (work) => allEntries(work).map((x) => x.p);
   const historyLink = (cls) => `<a class="${cls}" data-open-history="1" href="#history">看经过</a>`;
+  const reviewDestinations = {
+    xiaohongshu: "https://creator.xiaohongshu.com/new/note-manager",
+    douyin: "https://creator.douyin.com/creator-micro/content/manage",
+    shipinhao: "https://channels.weixin.qq.com/platform/post/list",
+    bilibili: "https://member.bilibili.com/platform/upload-manager/article",
+    tiktok: "https://www.tiktok.com/tiktokstudio/content",
+    "tiktok-api": "https://www.tiktok.com/tiktokstudio/content",
+    youtube: studioHome,
+    gongzhonghao: "https://mp.weixin.qq.com/",
+  };
+  const checkFirst = "平台上可能已经有了，先去看一眼";
+  const noFailureReason = "没发出去，原因没记下来";
+  // 线路错误在有提交记录时会转成 result_unconfirmed，缺组件则发生在投稿前。
+  const beforeSubmission = new Set(["component_missing", "route_unknown", "route_conflict"]);
+  const canRetryFailure = (p) => beforeSubmission.has(p.error?.code) && !p.url && p.publishedAt == null;
+  const retryButton = (p, cls) => `<button class="${cls}" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
+  const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
+
+  function failureReason(p) {
+    const code = p.error?.code;
+    let reason = String(p.error?.message ?? "")
+      .replace(/(?:错误码|\berror[_ ]?code|\bcode)\s*[:：=]\s*["']?[\w-]+["']?/gi, "");
+    if (/^[a-z0-9_-]+$/i.test(code ?? "")) {
+      reason = reason.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");
+    }
+    return reason
+      .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+/gi, (url) => url.split(/[?#]/, 1)[0])
+      .replace(/(["'`])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?[\\/])[^\r\n]*?\1/gi, "文件")
+      .replace(/(?<![\w:/])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/)[^\s<>"'`，。；：！？、（）()[\]]+/gi, "文件")
+      .replace(/\b(?:ERR_[A-Z_0-9]+|ENOENT|EACCES|EPERM|EEXIST|EISDIR|ENOTDIR|ETIMEDOUT|ECONNRESET|ECONNREFUSED)\b/g, "")
+      .replace(/\[\s*\]|\(\s*\)|（\s*）/g, "")
+      .replace(/^[\s:：,，;-]+|[\s:：,，;-]+$/g, "")
+      .replace(/\s+/g, " ") || noFailureReason;
+  }
 
   /** 成片在页面上的显示名：与作品标题相同时不再重复写一遍标题（ACC-layout-03）。 */
   function cutLabel(work, cut, cutIndex = 0) {
@@ -547,7 +582,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   /** 一行一个平台（方案 C）。 */
   function platformRowsSection(work, enTitle) {
     const entries = allEntries(work);
-    const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p));
+    const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p) && !canDrop(p));
     const restEntries = entries.filter((x) => !soloEntries.includes(x));
     const pfCounts = new Map();
     for (const { p } of restEntries) pfCounts.set(p.platform, (pfCounts.get(p.platform) ?? 0) + 1);
@@ -577,10 +612,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
 
       if (resultUnconfirmed(p)) {
-        statusHtml = `<span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>`;
-        const reason = reviewReason(p);
-        if (reason) statusHtml = `<div>${statusHtml}<div class="review-reason">${esc(reason)}</div></div>`;
-        actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") });
+        const hint = p.platform === "shipinhao" ? `<div class="sub">${esc(reviewReason(p))}</div>` : "";
+        statusHtml = `<div class="failure-status"><span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>` +
+          `<p class="say failure-reason">${esc(failureReason(p))}</p><div class="sub">${checkFirst}</div>${hint}</div>`;
+        actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") }) + reviewLink(p);
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;
         actsHtml = (isEditable(p) ? editBtn : "") +
@@ -630,10 +665,19 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       } else if (p.state === "draft_pending") {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>已送到草稿箱，去手机上发</span>`;
       } else if (canDrop(p)) {
-        statusHtml = p.coveredBy
-          ? `<span class="say">已用另一支发</span>`
-          : `<span class="say bad"><i class="dot bad"></i>出了问题</span>`;
-        actsHtml = moreMenu([openDetItem], `更多：${name}`);
+        if (p.coveredBy) {
+          statusHtml = `<span class="say">已用另一支发</span>`;
+          actsHtml = moreMenu([openDetItem], `更多：${name}`);
+        } else {
+          const retryable = canRetryFailure(p);
+          statusHtml = `<div class="failure-status"><p class="say bad failure-reason">${esc(failureReason(p))}</p>` +
+            `<div class="sub">${retryable ? "平台上没有这条，可以再试" : checkFirst}</div></div>`;
+          actsHtml = (retryable ? retryButton(p, "btn sm") : reviewLink(p)) + moreMenu([
+            historyLink("more-item"),
+            `<button class="more-item" type="button" data-drop="${esc(p.id)}">不发了</button>`,
+            openDetItem,
+          ], `更多：${name}`);
+        }
       } else if (p.state === "notify_pending") {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>待人工确认</span>`;
       }
@@ -700,7 +744,11 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           .filter((line) => !/^\s*页面截图：/.test(line)).join("\n").trim();
         ev.push([history?.at ?? p.scheduledAt ?? work.createdAt, `${name} ${reviewTitle(p)}`, false, history, reason]);
       }
-      else if (canDrop(p)) ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy]);
+      else if (canDrop(p)) {
+        const reason = p.error?.message;
+        const recorded = p.failureEvidence?.some((attempt) => attempt.message === reason);
+        ev.push([p.scheduledAt ?? work.createdAt, `${name} 没发出去`, !p.coveredBy, null, recorded ? undefined : reason]);
+      }
       if (p.droppedAt != null) ev.push([p.droppedAt, `你选了不发了：${name}`, false]);
       const covers = p.coverHistory ?? [p.coverWarning, p.coverSet].filter(Boolean);
       for (const [index, { at, message, filename }] of covers.entries()) {
@@ -754,10 +802,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       : acked ? "" : p.error?.message ?? (manual ? "这条停在待人工确认，处理好后可以直接再试一次" : "原因还没记下来");
     const history = historyLink("btn");
     const drop = `<button class="btn${covered ? " pri" : ""}" type="button" data-drop="${esc(p.id)}">不发了</button>`;
-    const retry = `<button class="btn" type="button" data-retry="${esc(p.id)}">再试一次</button>`;
+    const retry = retryButton(p, "btn");
     const buttons = acked ? "" : locked
       ? openPublished(studioVideo(p.url) ?? studioHome, studioLabel) + markPublic(p.id, p.visibility) + history
-      : covered ? drop + retry + history : history + retry + (canDrop(p) ? drop : "");
+      : covered ? drop + retry + history : history + (canDrop(p) ? drop : retry);
     const confirm = `<div role="status" class="why">${esc(name)}上会多一条同一个作品，确定再发吗？</div>` +
       `<div class="acts"><button class="btn" type="button" data-retry-again="${esc(p.id)}">确定再发</button><button class="link" type="button" data-retry-cancel="${esc(p.id)}">算了</button></div>`;
     return `<div class="note ${covered || acked ? "quiet" : "bad"}"><b>${pfBadge(p.platform, covered || acked ? "" : "err")} ${esc(name)}：${esc(summary)}</b>` +

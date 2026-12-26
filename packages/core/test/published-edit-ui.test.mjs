@@ -135,3 +135,76 @@ test("ACC-edit-07 作品页按成片展示字段差异，复制完整新文案�
     { method: "POST", path: "/api/publishes/p1/mark-edited", args: { publishId: "p1" } },
   ]);
 });
+
+function failedWork(publishes) {
+  const work = {
+    id: "w1", title: "线下测试作品", createdAt: Date.now(), status: { key: "problem" },
+    cuts: [{ id: "c1", title: "横屏", versions: [], publishes }],
+  };
+  return () => ({ work });
+}
+
+function platformRow(html, id) {
+  const rows = html.split('<div class="below">')[0].split(/<div class="plat-row[^"]*" data-platform-row=/);
+  const row = rows.slice(1).find((row) => row.includes(`data-publish-id="${id}"`));
+  assert.ok(row, `缺少平台行 ${id}`);
+  return row;
+}
+
+test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全文", async () => {
+  const long = "平台上传后一直没有返回结果。".repeat(12) + "末尾原因。";
+  const publishes = [
+    { id: "invalid", platform: "bilibili", state: "failed", error: {
+      code: "asset_invalid",
+      message: "[asset_invalid] 素材读不到 ENOENT：'/Users/demo/my clip.mp4'、C:\\素材\\视频.mp4。请检查 https://example.invalid/help?token=local#debug <提示>",
+    } },
+    { id: "missing", platform: "xiaohongshu", state: "blocked", error: { code: "auth", message: "  " } },
+    { id: "long", platform: "tiktok-api", state: "expired", error: { code: "timeout", message: long } },
+    { id: "covered", platform: "douyin", state: "failed", coveredBy: { cutTitle: "竖屏", state: "published" },
+      error: { code: "timeout", message: "这支成片的失败原因" } },
+  ];
+  const { main, click } = await openPage("work", { "/api/works/w1": failedWork(publishes) });
+  const invalid = platformRow(main.innerHTML, "invalid");
+  assert.match(invalid, /素材读不到.*https:\/\/example\.invalid\/help &lt;提示&gt;/);
+  assert.doesNotMatch(invalid, /asset_invalid|ENOENT|\/Users|视频\.mp4|token=local|#debug|出了问题/);
+  assert.match(platformRow(main.innerHTML, "missing"), /没发出去，原因没记下来/);
+  assert.match(platformRow(main.innerHTML, "long"), /class="say bad failure-reason"/);
+  assert.match(source("work.html"), /\.plat-row \.failure-reason\{[^}]*-webkit-line-clamp:2;[^}]*overflow:hidden/);
+  click({ openHistory: "1" });
+  assert.ok(main.innerHTML.split('<details class="panel hist" id="history" open>')[1]?.includes(long));
+  assert.match(platformRow(main.innerHTML, "covered"), /已用另一支发/);
+  assert.doesNotMatch(platformRow(main.innerHTML, "covered"), /这支成片的失败原因|平台上可能已经有了/);
+});
+
+test("ACC-fail-row-02 确认未提交才直接重试，其余先核对", async () => {
+  const publishes = [
+    { id: "safe", platform: "bilibili", state: "failed", error: { code: "component_missing", message: "B 站组件没装" } },
+    { id: "unknown", platform: "youtube", state: "failed", error: { code: "timeout", message: "超时" } },
+    { id: "clicked", platform: "tiktok", state: "failed", error: { code: "result_unconfirmed", message: "没读到发布回执" } },
+    { id: "review", platform: "shipinhao", state: "notify_pending", error: { code: "result_unconfirmed", message: "没读到发布回执" } },
+  ];
+  const { main, click, requests } = await openPage("work", {
+    "/api/works/w1": failedWork(publishes),
+    "/api/publishes/safe/retry": () => ({ state: "queued" }),
+  });
+
+  const safe = platformRow(main.innerHTML, "safe");
+  assert.match(safe, /平台上没有这条，可以再试/);
+  assert.match(safe, /data-retry="safe">再试一次/);
+  assert.match(safe, /看经过.*data-drop="safe">不发了/);
+  for (const id of ["unknown", "clicked", "review"]) {
+    const row = platformRow(main.innerHTML, id);
+    assert.match(row, /平台上可能已经有了，先去看一眼/);
+    assert.match(row, /href="https:\/\/[^"]+" target="_blank" rel="noopener noreferrer">去平台核对/);
+    assert.doesNotMatch(row, /data-retry=|再试一次/);
+  }
+  const review = platformRow(main.innerHTML, "review");
+  assert.match(review, /data-review-id="review".*data-review-action="confirm".*data-review-action="retry".*data-review-action="drop"/);
+  assert.equal(publishes.at(-1).state, "notify_pending");
+  assert.ok(requests.every(({ method }) => method === "GET"));
+  click({ retry: "safe" });
+  await settle();
+  assert.deepEqual(requests.filter(({ method }) => method === "POST"), [
+    { method: "POST", path: "/api/publishes/safe/retry", args: { publishId: "safe" } },
+  ]);
+});
