@@ -338,14 +338,34 @@ test("已有提交记录或线路错误报告请求已发出时，结果待确�
   assert.deepEqual(calls(), []);
 });
 
-test("普通重试也保护已有提交记录但状态被标成失败的稿件", async () => {
-  const { publishId } = seed({ state: "failed" });
+test("已有提交记录的失败稿先进入待确认，核对后才允许明确重发一次", async () => {
   const ledger = publishSubmissionLedger("bilibili");
-  assert.equal(ledger.recordPublishClick(publishId, Date.now()), true);
   const handlers = { ...buildHandlers([validated]), ...createCoreHandlers({ adapters: [validated] }) };
-  assert.throws(() => handlers["publish.retry"]({ publishId }), { code: "result_unconfirmed" });
-  assert.equal(ledger.hasPublishClick(publishId), true);
-  assert.equal(await createRunner({ handlers }).tick(), 0);
+  const retry = handlers["publish.retry"];
+  const runner = createRunner({ handlers });
+  for (const again of [false, true]) {
+    const { publishId } = seed({ state: "failed" });
+    assert.equal(ledger.recordPublishClick(publishId, Date.now()), true);
+    assert.equal((await retry({ publishId, again })).requiresConfirmation, true);
+    const row = db().prepare("SELECT state, error_code FROM publish WHERE id=?").get(publishId);
+    assert.deepEqual({ ...row }, { state: "notify_pending", error_code: "result_unconfirmed" });
+    assert.equal(ledger.hasPublishClick(publishId), true);
+    assert.equal(await runner.tick(), 0);
+    assert.equal((await retry({ publishId, again: true })).state, "queued");
+    assert.equal((await retry({ publishId, again: true })).already, true);
+    assert.equal(ledger.hasPublishClick(publishId), false);
+    assert.equal(db().prepare("SELECT count(*) n FROM run WHERE kind='publish' AND target_id=? AND state='queued'").get(publishId).n, 1);
+    db().prepare("DELETE FROM run WHERE target_id=?").run(publishId);
+  }
+  const fresh = seed({ state: "failed" });
+  assert.equal((await retry({ publishId: fresh.publishId })).state, "queued");
+  for (const state of ["blocked", "expired", "notify_pending"]) {
+    const { publishId } = seed({ state });
+    assert.equal(ledger.recordPublishClick(publishId, Date.now()), true);
+    assert.throws(() => retry({ publishId }), { code: "result_unconfirmed" });
+    assert.equal(ledger.hasPublishClick(publishId), true);
+    assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, state);
+  }
   assert.deepEqual(calls(), []);
 });
 
