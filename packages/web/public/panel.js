@@ -232,6 +232,11 @@ window.VKPanel = function createPanel(state) {
   const needsTime = (rows) => rows.some((p) => !timeSet(p));
   /** 看过的核对标记；有一条没带（旧数据）就不给，由发布机按原来的规则处理。 */
   const seenOf = (rows) => (rows.length && rows.every((p) => p.seen) ? rows.map((p) => p.seen) : null);
+  /** 点一次「按时间发」带上几支成片的，一起提交：看过之后任何一条变了，这几支都不确认（ACC-user-time-02）。一支的照旧按成片确认，返回 null。 */
+  const approveTogether = async (mode, rows, cutCount) => {
+    const seen = mode !== "now" && cutCount > 1 ? seenOf(rows) : null;
+    return seen ? VK.approveAt({ seen }) : null;
+  };
 
   /**
    * 确认前选时间（ACC-user-time-02）：没人定过时间的共用一个时间，定过的保持各自的时间。
@@ -1737,7 +1742,7 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), pausedOf, guard, startEdit,
     actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, ORDER, orderOf, PER_ITEM, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, blockedBatchOf, slotButton, timeSet, planAt, timePopup, chooseTime, needsTime, seenOf, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
+    pending, batchOf, blockedBatchOf, slotButton, timeSet, planAt, timePopup, chooseTime, needsTime, seenOf, approveTogether, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
     resultUnconfirmed, reviewTitle, reviewMessage, reviewReason, reviewActions, reviewsOf, reviewText, progressText, fallback, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,

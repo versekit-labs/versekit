@@ -99,7 +99,7 @@
   const { hardBlockers, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reloginText, reloginLink } = panel;
   const { legacyDirectDraft, legacyDraftNote, resultUnconfirmed, reviewTitle, reviewReason, reviewActions, reviewText, draftText, directPublicPlatform } = panel;
   const { canDrop, forcedPrivate, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, duplicateNotes, pausedOf } = panel;
-  const { canceledRow, slotButton, planAt, needsTime, seenOf, chooseTime } = panel;
+  const { canceledRow, slotButton, planAt, needsTime, seenOf, approveTogether, chooseTime } = panel;
 
   const editCommands = {
     "publish.markEdited": VK.markPublishEdited,
@@ -561,6 +561,7 @@
   function sendConfirm(task, batch, mode, chosen = null, error = null) {
     act(async () => {
       if (error) throw error;
+      chosen ??= await approveTogether(mode, batch, cutIdsOf(task, batch).length);
       const lines = [];
       const failures = [];
       let waitN = 0;

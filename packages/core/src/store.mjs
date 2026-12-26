@@ -2857,26 +2857,33 @@ const shownAtOf = (row, now) => (timeUnset(row) ? null : suggestedSchedule(row, 
  * 「看过的是哪一版」：版本、状态、来源、时间任何一项变了，标记就对不上（ACC-user-time-02）。
  * 格式是 编号:摘要[:当时显示的发布时间]。确认时原样带回来，由命令在事务里核对。
  * 没人定过时间的稿不带显示时间：建议会随当前时刻滚动，带上就永远对不上。row 还要有所属成片的 rev。
+ * held：看的时候它自己的时间就已经排不进去。它不拦着别的稿确认；看的时候能排、后来排不进去的才算变了。
  *
  * seen 只用来发现确认前读数变了没有，没有签名，不能当作授权或时间来源的证明：调用方仍要通过原有的命令权限检查；
  * 客户端带回的时间必须在写事务内重新检查是否有效、合不合平台规则、时段有没有被占；
  * 不得凭 seen 放宽发布权限，也不得凭它修改已确认的稿。
  */
-const seenMark = (row, shownAt) => {
-  const facts = [row.rev ?? 0, row.state, timeSourceOf(row), row.scheduled_at ?? null, row.requested_at ?? null, shownAt];
+const seenMark = (row, shownAt, held) => {
+  const facts = [row.rev ?? 0, row.state, timeSourceOf(row), row.scheduled_at ?? null, row.requested_at ?? null, shownAt, ...(held ? ["held"] : [])];
   return `${row.id}:${createHash("sha256").update(JSON.stringify(facts)).digest("hex").slice(0, 12)}${shownAt == null ? "" : `:${shownAt}`}`;
 };
+/** 有人定过、还没到的时间，现在被已确认的稿占着或撞平台规则。过期的会顺延，不算。 */
+const heldNow = (row, now) => CONFIRMABLE_STATES.includes(row.state) && !timeUnset(row) && row.scheduled_at > now
+  && Boolean(violationAt(row.scheduled_at, takenTimes(row.account_id, row.id, { confirmedOnly: true }), planRules(row.platform)));
+/** 这一行现在的标记。 */
+const currentMark = (row, now) => seenMark(row, shownAtOf(row, now), heldNow(row, now));
 const SEEN_MARK_RE = /^[^:]+:[0-9a-f]{12}(:\d+)?$/;
 const markedId = (mark) => mark.split(":")[0];
 
 /**
  * 标记和现在是不是还一致。过期的稿每次读都从当前时刻重新顺延，逐毫秒比永远不同；
  * 所以看「当时显示的那个时间」现在还能不能用：能用就按它发，已经过去或被占了才算变了。
+ * whole：整批确认，看的时候能排、现在排不进去的也算变了；单条的由时段校验直接说明原因。
  */
-function matchesSeen(row, mark, now) {
+function matchesSeen(row, mark, now, whole = false) {
   const shown = mark.split(":")[2];
   const shownAt = shown == null ? null : Number(shown);
-  if (mark !== seenMark(row, shownAt)) return false;
+  if (mark !== seenMark(row, shownAt, true) && (mark !== seenMark(row, shownAt, false) || (whole && heldNow(row, now)))) return false;
   if (timeUnset(row) || row.scheduled_at == null) return shownAt == null;
   if (row.scheduled_at > now) return shownAt === row.scheduled_at;
   return shownAt > now && !violationAt(shownAt, takenTimes(row.account_id, row.id, { confirmedOnly: true }), planRules(row.platform));
@@ -2890,7 +2897,7 @@ export function timeView(row, now = Date.now()) {
   return {
     timeSource: timeSourceOf(row),
     ...(timeUnset(row) ? { suggestedAt: suggestedAtOf(row, now) } : {}),
-    ...(CONFIRMABLE_STATES.includes(row.state) ? { seen: seenMark(row, shownAtOf(row, now)) } : {}),
+    ...(CONFIRMABLE_STATES.includes(row.state) ? { seen: currentMark(row, now) } : {}),
   };
 }
 
@@ -3700,12 +3707,16 @@ function admitOneIn(publishId, givenNow, { immediate, nextAvailable, acceptQueue
 
 const namesOf = (rows) => [...new Set(rows.map((r) => platformName(r.platform)))].join("、");
 
-/** 没人定过时间的几条共用一个时间 at 时的排期材料：先排除它们自己原来占的时段，再看其他稿和本批内部。 */
-function sharedEntries(unset, at) {
-  const moving = new Set(unset.map((r) => r.id));
+/** 没人定过时间的几条共用一个时间 at 时的排期材料：先排除它们自己原来占的时段，再看其他稿和本批内部。
+ * fixed 是同一批里已经定过时间的，按这次要排的时间 at 算，它们还没写库。 */
+function sharedEntries(unset, at, fixed) {
+  const moving = new Set([...unset, ...fixed].map((r) => r.id));
   return unset.map((row) => ({
     accountId: row.account_id, rules: planRules(row.platform), at, moved: true,
-    taken: takenSlots(row.account_id, "").filter((slot) => !moving.has(slot.publishId)).map((slot) => slot.t),
+    taken: [
+      ...takenSlots(row.account_id, "").filter((slot) => !moving.has(slot.publishId)).map((slot) => slot.t),
+      ...fixed.filter((f) => f.account_id === row.account_id && f.at != null).map((f) => f.at),
+    ],
   }));
 }
 
@@ -3713,18 +3724,18 @@ function sharedEntries(unset, at) {
  * 给人看着确认的那份：共用的时间、每条稿的核对标记、哪几条用这个时间、哪几条保持各自的时间。
  * at 不给就从建议时间找起，整组都能用的才给；没有（或这批都定过时间）就是 null。split：同一账号有两支，排不进同一个时间。
  */
-function timeChoice(rows, now, from = null) {
+function timeChoice(rows, now, from = null, planned = null) {
   if (!rows.length) return null;
   const unset = rows.filter(timeUnset);
   const target = !unset.length ? null : Math.max(from ?? Math.max(...unset.map((r) => suggestedAtOf(r, now) ?? 0)), now + 60e3);
-  const entries = target == null ? [] : sharedEntries(unset, target);
+  const entries = target == null ? [] : sharedEntries(unset, target, planned ?? rows.filter((r) => !timeUnset(r)).map((r) => ({ ...r, at: shownAtOf(r, now) })));
   const clashes = groupViolations(entries.map((e) => ({ ...e, taken: [] })), now);
   const split = clashes.map((v) => unset[v.index]);
   const at = split.length || target == null ? null : groupViolations(entries, now).length ? suggestGroup(entries, now + 60e3)?.[0] ?? null : target;
   const item = (r) => ({ publishId: r.id, platform: r.platform, cutId: r.cut_id });
   return {
     at,
-    seen: rows.map((r) => seenMark(r, shownAtOf(r, now))),
+    seen: rows.map((r) => currentMark(r, now)),
     unset: unset.map(item),
     fixed: rows.filter((r) => !timeUnset(r)).map((r) => ({ ...item(r), at: shownAtOf(r, now) })),
     ...(split.length ? { split: split.map(item) } : {}),
@@ -3768,12 +3779,12 @@ const alreadyDone = (all, seen, at) => seen.every((mark) => {
  * 不存在、已确认、先不发、取消、后来被挡住或账号移除的，都不在 rows 里。没带标记的旧入口不核对。
  * 返回 平台稿编号 → 当时显示的发布时间。
  */
-function assertSeen(rows, seen, now, { all = rows, reasons = [] } = {}) {
+function assertSeen(rows, seen, now, { all = rows, reasons = [], whole = false } = {}) {
   if (!seen) return new Map();
   const byId = new Map(rows.map((r) => [r.id, r]));
   const named = new Set(seen.map(markedId));
   const bad = new Set([
-    ...seen.filter((mark) => !byId.has(markedId(mark)) || !matchesSeen(byId.get(markedId(mark)), mark, now)).map(markedId),
+    ...seen.filter((mark) => !byId.has(markedId(mark)) || !matchesSeen(byId.get(markedId(mark)), mark, now, whole)).map(markedId),
     ...rows.filter((r) => !named.has(r.id)).map((r) => r.id),
   ]);
   if (!bad.size) return new Map(seen.map((mark) => mark.split(":")).filter(([, , at]) => at != null).map(([id, , at]) => [id, Number(at)]));
@@ -3788,7 +3799,7 @@ function assertSeen(rows, seen, now, { all = rows, reasons = [] } = {}) {
   const choice = timeChoice(rows, now);
   const times = [
     choice?.at != null && `按建议时间发 · ${whenLabel(choice.at, now)}`,
-    ...(choice?.fixed ?? []).filter((f) => bad.has(f.publishId) && f.at > now).map((f) => `${platformName(f.platform)} · ${whenLabel(f.at, now)}`),
+    ...(choice?.fixed ?? []).filter((f) => bad.has(f.publishId) && !why.has(f.publishId) && f.at > now).map((f) => `${platformName(f.platform)} · ${whenLabel(f.at, now)}`),
   ].filter(Boolean);
   const what = [changed.length && `${namesOf(changed)}在你看过之后变了`, lost && `有 ${lost} 条稿已经不在了`].filter(Boolean).join("，");
   const detail = [...bad].map((id) => why.get(id)).filter(Boolean).join("；");
@@ -3797,17 +3808,25 @@ function assertSeen(rows, seen, now, { all = rows, reasons = [] } = {}) {
     choice, { target: targetOf(rows), current });
 }
 
-/**
- * 定过时间的稿这次按哪个时间发。带了标记的过期稿按人看到的那个顺延时间发，不再重算；没带的照旧现算。
- * 看到的时间单独看都能用、放在一起才撞的（同一账号两支都过期了），只能分开选。
- */
+/** 定过时间的稿这次按哪个时间发。带了标记的过期稿按人看到的那个顺延时间发（能不能用已经核对过），不再重算；没带的照旧现算。 */
 function seenSlot(row, shown, now) {
   const at = shown.get(row.id);
   if (at == null || row.scheduled_at > now) return approvalSlot(row, now, false);
-  if (violationAt(at, takenTimes(row.account_id, row.id, { confirmedOnly: true }), planRules(row.platform))) {
-    throw coded("confirm_split", splitText([row]));
-  }
   return { schedule: { at, shifted: true, originalAt: row.scheduled_at } };
+}
+
+/**
+ * 整批里定过时间的稿各自排在哪，只算不写。单独看都能用、放在一起才撞的（几支成片用同一个账号），只能分开选。
+ */
+function planFixed(rows, shown, now) {
+  const planned = rows.map((row) => ({ row, ...seenSlot(row, shown, now) }));
+  const placed = planned.filter((p) => !p.block && p.schedule.at != null);
+  const clash = placed.filter(({ row, schedule }, i) => {
+    const beside = placed.slice(0, i).filter((p) => p.row.account_id === row.account_id).map((p) => p.schedule.at);
+    return beside.length && violationAt(schedule.at, [...takenTimes(row.account_id, row.id, { confirmedOnly: true }), ...beside], planRules(row.platform));
+  });
+  if (clash.length) throw choiceError("confirm_split", splitText(clash.map((p) => p.row)), null);
+  return planned;
 }
 
 /** 这批里没人定过时间的用同一个时间 at，定过的保持各自的时间；任何一条排不进就整批不确认。要在写事务里调用。 */
@@ -3822,33 +3841,33 @@ function admitAtChosenTime(rows, { seen, at, missingClock = false, now, shown, f
     throw choiceError("time_not_chosen",
       `${namesOf(unset)}还没定时间，这次一条都没确认。${at == null ? "按建议时间发" : "按这个时间发"} · ${whenLabel(choice.at, now)}${kept ? `；${kept}` : ""}`, choice, { target });
   }
-  // 定过时间的先按各自的时间排上，选的时间再和它们一起核对。
-  const admitted = new Map();
-  for (const row of rows.filter((r) => !timeUnset(r))) {
-    const { schedule, block } = seenSlot(row, shown, now);
+  // 先全部核对完再写：定过时间的按各自的时间算好，选的时间和它们一起核对。
+  const planned = planFixed(rows.filter((r) => !timeUnset(r)), shown, now);
+  for (const { row, block } of planned) {
     if (block) {
       throw coded(block.code, `${label(row)} 不能按原来的时间发：${block.reason}。这次一条都没确认`, {
         conflicts: [{ publishId: row.id, platform: row.platform, code: block.code, reason: block.reason }],
       });
     }
-    admitted.set(row.id, admit(row, { now, immediate: false, schedule }));
   }
-  const entries = sharedEntries(unset, at);
+  const fixed = planned.map(({ row, schedule }) => ({ ...row, at: schedule.at }));
+  const entries = sharedEntries(unset, at, fixed);
   const violations = missingClock ? unset.map((_, index) => ({ index, code: "E_TIME_NONEXISTENT" })) : groupViolations(entries, now);
   if (violations.length) {
     const inside = groupViolations(entries.map((e) => ({ ...e, taken: [] })), Math.min(now, at - 1));
-    if (inside.length) throw choiceError("confirm_split", splitText(inside.map((v) => unset[v.index])), timeChoice(rows, now, at), { target });
+    if (inside.length) throw choiceError("confirm_split", splitText(inside.map((v) => unset[v.index])), timeChoice(rows, now, at, fixed), { target });
     const conflicts = violations.map((v) => ({
       publishId: unset[v.index].id, platform: unset[v.index].platform, code: v.code, at,
       reason: v.code === "E_TIME_NONEXISTENT" ? "那个钟点因夏令时不存在" : violationText(v, entries[v.index], now),
     }));
-    const choice = timeChoice(rows, now, at);
+    const choice = timeChoice(rows, now, at, fixed);
     const next = choice.at;
     throw choiceError((conflicts.find((c) => c.code === "plan_daily_cap") ?? conflicts[0]).code,
       `${conflicts.map((c) => `${platformName(c.platform)}：${c.reason}`).join("；")}。这次一条都没确认${next == null ? "。前后 14 天没有整组都能用的时间" : `。建议改到：${whenLabel(next, now)}，请再确认一次`}`,
       choice, { target, conflicts, ...(next == null ? {} : { suggestion: unset.map((r) => ({ publishId: r.id, to: next })) }) });
   }
   const conn = open();
+  const admitted = new Map(planned.map(({ row, schedule }) => [row.id, admit(row, { now, immediate: false, schedule })]));
   for (const row of unset) {
     admitted.set(row.id, admit(row, { now, immediate: false, schedule: { at, shifted: false, chosen: true } }));
     emit({
@@ -3907,12 +3926,14 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
       ...(approved.already ? { already: true, message: "这条已经确认过了" } : {}),
     };
   }
-  // 过不了时段的先记在这里，等事务提交后再留痕。
+  // 过不了时段的先记在这里，等事务结束后再留痕：整批没确认的，原因也要留在那一行上。
   const pendingMarks = [];
-  // 拿到写锁后再取当前时间：等锁时看过的时间可能已经过去。显式传 now 的只有测试。
-  const result = inTransaction(() => approveBatchIn({ cutId, when, seen, at, missingClock, now: now ?? Date.now(), pendingMarks }, preflightDraft), { immediate: true });
-  for (const [row, block] of pendingMarks) recordSlotBlock(row, { ...block, immediate });
-  return result;
+  try {
+    // 拿到写锁后再取当前时间：等锁时看过的时间可能已经过去。显式传 now 的只有测试。
+    return inTransaction(() => approveBatchIn({ cutId, when, seen, at, missingClock, now: now ?? Date.now(), pendingMarks }, preflightDraft), { immediate: true });
+  } finally {
+    for (const [row, block] of pendingMarks) recordSlotBlock(row, { ...block, immediate });
+  }
 }
 
 function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks }, preflightDraft) {
@@ -3929,7 +3950,10 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
   let shown = new Map();
   if (seen) {
     if (perItem.some((p) => named.has(p.publishId))) fail("TikTok 官方接口的平台稿要在该条填写设置并单独确认");
-    if (batch.length || !alreadyDone(all, seen, at)) shown = assertSeen(batch, seen, now, { all, reasons: [...blocked.map((b) => [b.publishId, blockedReason(b)]), ...[...removed, ...incomplete].map((x) => [x.publishId, x.reason])] });
+    // 看的时候能排、现在被占的，整批都不确认（ACC-user-time-02）。
+    const taken = batch.filter((r) => heldNow(r, now)).map((row) => [row, approvalSlot(row, now, false).block]);
+    pendingMarks.push(...taken);
+    if (batch.length || !alreadyDone(all, seen, at)) shown = assertSeen(batch, seen, now, { all, whole: true, reasons: [...taken.map(([row, block]) => [row.id, block.reason]), ...blocked.map((b) => [b.publishId, blockedReason(b)]), ...[...removed, ...incomplete].map((x) => [x.publishId, x.reason])] });
   }
   if (!batch.length) {
     if (blocked.length) {
@@ -3947,14 +3971,20 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
   if (!immediate && batch.some(timeUnset)) {
     approved.push(...admitAtChosenTime(batch, { seen, at, missingClock, now, shown }));
   } else {
-    // 每一条确认前都校验时段；过不了的留在待确认，回执里写原因和最近能发的时间。
-    for (const row of batch) {
-      const { schedule, block } = immediate ? approvalSlot(row, now, true) : seenSlot(row, shown, now);
-      if (block) {
-        held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
-        pendingMarks.push([row, block]);
-      } else approved.push(admit(row, { now, immediate, schedule }));
+    // 每一条都先校验时段，全部算完再写；过不了的留在待确认，回执里写原因和最近能发的时间。
+    const planned = immediate ? batch.map((row) => ({ row, ...approvalSlot(row, now, true) })) : planFixed(batch, shown, now);
+    for (const { row, block } of planned.filter((p) => p.block)) {
+      held.push({ publishId: row.id, platform: row.platform, handle: row.handle, ...block });
+      if (!seen) pendingMarks.push([row, block]);
     }
+    for (const { row, schedule } of planned.filter((p) => !p.block)) approved.push(admit(row, { now, immediate, schedule }));
+  }
+  // 只交了标记的，同几支成片里没放进去的稿（看的时候就被挡住）也在回执里说明。
+  if (!cut) {
+    const beside = confirmBatch(confirmRows("p.cut_id IN (SELECT value FROM json_each(?))", JSON.stringify([...new Set(all.map((r) => r.cut_id).filter(Boolean))])).filter((r) => !named.has(r.id)), preflightDraft);
+    blocked.push(...beside.blocked);
+    removed.push(...beside.removed);
+    incomplete.push(...beside.incomplete);
   }
   return {
     ...(cut ? { cutId, title: cut.title } : {}),

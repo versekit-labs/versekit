@@ -20,20 +20,22 @@ const parse = (json) => {
 };
 
 /**
- * 这次改期正好是撤销上一次改期：整组从上次改到的时间回到上次之前的时间，中间没有别的修改。
+ * 这次改期撤销的是哪一次：每条稿各自的上一次改期都是同一次，整组从那次改到的时间回到那次之前的时间，
+ * 版本紧接着，中间没有别的修改。撤销总是整组的，只改回其中一条不算。对不上返回 null。
  * 边界：旧版事件没写是不是撤销。人在日历上主动改回一模一样的原时刻，记录和撤销相同，也按撤销算、
  * 回到原来的来源——没有证据就不说是人选的，最多请人再选一次。在改内容里（publish.edited）改回原时间的算人选的。
  */
-function undoes(moved, last) {
-  return Boolean(last) && moved.length === last.length && moved.every((m) => {
-    const before = last.find((x) => x.publishId === m.publishId);
-    return before && before.to === m.from && before.from === m.to && m.rev === before.rev + 1;
-  });
+function undoneMove(moved, latest) {
+  const last = latest.get(moved[0]?.publishId);
+  return last && moved.length === last.moved.length && moved.every((m) => {
+    const before = last.moved.find((x) => x.publishId === m.publishId);
+    return latest.get(m.publishId) === last && before && before.to === m.from && before.from === m.to && m.rev === before.rev + 1;
+  }) ? last : null;
 }
 
 /**
  * 旧稿补来源：按发生顺序看每条稿的有效操作，以最后一次为准。只认实际改动了时间的人工操作；
- * 改文案、系统顺延、时间恰好相等都不算。只填空着的行，所以重复执行不会覆盖已有来源；
+ * 改文案、系统顺延、时间恰好相等都不算；记录里没写是哪条稿的，没有证据，也不算。只填空着的行，所以重复执行不会覆盖已有来源；
  * 除了来源这一列什么都不改。
  */
 export function backfillTimeSource(conn) {
@@ -41,25 +43,24 @@ export function backfillTimeSource(conn) {
   conn.exec("BEGIN IMMEDIATE");
   try {
     const chosen = new Set();
-    const latest = new Map(); // 作品 → 它上一次 publish.reschedule 移动的稿，和其中当时已经由人选过的
+    const latest = new Map(); // 平台稿 → 它自己上一次 publish.reschedule：那次移动的稿，和其中当时已经由人选过的
     for (const event of conn.prepare(
       "SELECT type, publish_id, payload_json FROM event WHERE type IN ('publish.edited', 'schedule.moved') ORDER BY rowid",
     ).iterate()) {
       const payload = parse(event.payload_json);
       if (event.type === "publish.edited") {
         const at = payload.changes?.at;
-        if (at && at.to != null && at.from !== at.to) chosen.add(event.publish_id);
+        if (event.publish_id && at && at.to != null && at.from !== at.to) chosen.add(event.publish_id);
       } else if (Array.isArray(payload.result?.moved)) {
-        const moved = payload.result.moved.filter((m) => m.from !== m.to);
-        const last = latest.get(payload.workId);
-        const undone = undoes(moved, last?.moved);
-        const before = new Set(moved.map((m) => m.publishId).filter((id) => chosen.has(id)));
+        const moved = payload.result.moved.filter((m) => m.publishId && m.from !== m.to);
+        const undone = undoneMove(moved, latest);
+        const move = { moved, before: new Set(moved.map((m) => m.publishId).filter((id) => chosen.has(id))) };
         for (const { publishId } of moved) {
-          if (undone && !last.before.has(publishId)) chosen.delete(publishId);
+          if (undone && !undone.before.has(publishId)) chosen.delete(publishId);
           else chosen.add(publishId);
+          if (undone) latest.delete(publishId);
+          else latest.set(publishId, move);
         }
-        if (undone) latest.delete(payload.workId);
-        else latest.set(payload.workId, { moved, before });
       } else if (Array.isArray(payload.publishIds) && payload.to != null && payload.from !== payload.to) {
         for (const id of payload.publishIds) chosen.add(id);
       }

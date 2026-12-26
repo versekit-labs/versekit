@@ -328,6 +328,61 @@ test("ACC-user-time-01 旧稿迁移时人主动改回原时间：在改内容里
   assert.deepEqual(f.ids.map((id) => row(id).time_source), ["system", "user", "user", "user"]);
 });
 
+test("ACC-user-time-01 旧稿逐条判断：撤销只抵消它对应的那次改期，别的稿中间改过也不影响；重复迁移结果不变", () => {
+  const at = later(5 * DAY);
+  // 每一步是一次改期：m(稿, 从, 到)。版本按成片各自递增，和真实的 publish.reschedule 一样。
+  const run = (title, steps, { edit } = {}) => {
+    const f = fixture(title, [{ platform: "bilibili", source: "system", at, cut: 0 }, { platform: "douyin", source: "system", at, cut: 1 }], ["长片", "短片"]);
+    const rev = [0, 0];
+    for (const step of steps) {
+      if (step === "改文案") {
+        rev[0]++;
+        core.emit({ type: "publish.edited", severity: "info", publishId: f.ids[0], payload: { state: "pending_confirm", changes: { title: { from: "旧", to: "新" } } } });
+        continue;
+      }
+      const moved = step.map(([i, from, to]) => ({ publishId: f.ids[i], from: at + from * HOUR, to: at + to * HOUR, rev: ++rev[i] }));
+      core.emit({ type: "schedule.moved", severity: "info", payload: { workId: f.workId, publishIds: moved.map((m) => m.publishId), via: "publish.reschedule", result: { moved } } });
+    }
+    edit?.(f);
+    db().prepare("UPDATE publish SET time_source = NULL WHERE work_id = ?").run(f.workId);
+    core.migrate();
+    const got = f.ids.map((id) => row(id).time_source);
+    core.migrate();
+    assert.deepEqual(f.ids.map((id) => row(id).time_source), got, `${title}：再迁移一次不变`);
+    db().prepare("UPDATE publish SET time_source = NULL WHERE work_id = ?").run(f.workId);
+    core.migrate();
+    assert.deepEqual(f.ids.map((id) => row(id).time_source), got, `${title}：清空后重新判断也一样`);
+    return got;
+  };
+  const A = 0, B = 1;
+  const cases = [
+    ["改 A、改 B、撤销 A", [[[A, 0, 1]], [[B, 0, 2]], [[A, 1, 0]]], ["system", "user"]],
+    ["改 A、改 B、撤销 B", [[[A, 0, 1]], [[B, 0, 2]], [[B, 2, 0]]], ["user", "system"]],
+    ["改 A、改 B、都撤销", [[[A, 0, 1]], [[B, 0, 2]], [[A, 1, 0]], [[B, 2, 0]]], ["system", "system"]],
+    ["连续改 A 两次撤销一次", [[[A, 0, 1]], [[A, 1, 3]], [[A, 3, 1]]], ["user", "system"]],
+    ["连续改 A 两次，中间改 B，撤销一次", [[[A, 0, 1]], [[A, 1, 3]], [[B, 0, 2]], [[A, 3, 1]]], ["user", "user"]],
+    ["一起改、一起撤销", [[[A, 0, 1], [B, 0, 1]], [[A, 1, 0], [B, 1, 0]]], ["system", "system"]],
+    ["一起改，只把 A 改回：撤销总是整组的，这是人改的", [[[A, 0, 1], [B, 0, 1]], [[A, 1, 0]]], ["user", "user"]],
+    ["一起改，再改 B，再把两条都改回", [[[A, 0, 1], [B, 0, 1]], [[B, 1, 2]], [[A, 1, 0], [B, 2, 0]]], ["user", "user"]],
+    ["改 A、改文案、改回：撤销对不上版本，是人改的", [[[A, 0, 1]], "改文案", [[A, 1, 0]]], ["user", "system"]],
+  ];
+  for (const [title, steps, want] of cases) assert.deepEqual(run(title, steps), want, title);
+});
+
+test("ACC-user-time-01 旧记录没写是哪条稿：没有证据，不算人选过；有交片指定时间的仍算交片时指定", () => {
+  const at = later(5 * DAY);
+  const f = fixture("缺编号", [{ platform: "bilibili", source: "system", at }, { platform: "douyin", source: "delivery", at, requestedAt: at }, { platform: "xiaohongshu", source: "system", at }]);
+  const emit = (payload) => core.emit({ type: "schedule.moved", severity: "info", payload: { workId: f.workId, ...payload } });
+  emit({ from: at - HOUR, to: at });
+  emit({ via: "publish.reschedule", result: { moved: [{ from: at - HOUR, to: at, rev: 1 }] } });
+  // 同一次里认得出的那条照常算。
+  emit({ via: "publish.reschedule", result: { moved: [{ from: at - HOUR, to: at, rev: 2 }, { publishId: f.ids[2], from: at - HOUR, to: at, rev: 2 }] } });
+  core.emit({ type: "publish.edited", severity: "info", payload: { changes: { at: { from: at - HOUR, to: at } } } });
+  db().prepare("UPDATE publish SET time_source = NULL WHERE work_id = ?").run(f.workId);
+  core.migrate();
+  assert.deepEqual(f.ids.map((id) => row(id).time_source), ["system", "delivery", "user"]);
+});
+
 test("ACC-user-time-01 系统自动顺延、只改文案都不算人选；改时间才算", () => {
   const f = three("只改文案");
   h["publish.edit"]({ publishId: f.ids[0], title: "新标题" });
@@ -819,6 +874,152 @@ for (const mode of ["整批", "单条"]) {
     assert.equal(row(r.id).state, "queued", "没改过的标记照常确认");
   });
 }
+
+/** 别的作品先确认，占掉这个账号的这个时段。 */
+const occupy = (accountId, at) => {
+  const n = ++seq;
+  const id = store.createPublish({ workId: store.createWork({ title: `占位 ${n}`, assetPath: `${asset}#busy-${n}` }).id, accountId, scheduledAt: at, timeSource: "user", mode: "auto" }).id;
+  h["publish.approve"]({ publishId: id });
+};
+const TRIO = ["bilibili", "douyin", "xiaohongshu"];
+const trio = (title, sources = {}) => fixture(title, TRIO.map((platform) => ({ platform, source: sources[platform] ?? "user", at: later(DAY) })));
+
+test("ACC-user-time-02 看过后任一条的时段被别的作品占了：不论第几条，整批都不排，给最新读数；再看一次就按新的样子处理", () => {
+  for (const [i, platform] of TRIO.entries()) {
+    for (const byCut of [true, false]) {
+      const f = trio(`被占 ${platform} ${byCut}`);
+      const args = { ...(byCut ? { cutId: f.cuts[0] } : {}), seen: seen(f) };
+      occupy(f.accounts[platform], later(DAY) + 2 * MIN);
+      const before = state(f.ids);
+      const err = caught(() => h["publish.approve"](args));
+      assert.equal(err.code, "confirm_stale", platform);
+      assert.match(err.message, /这次一条都没确认.*要隔 10 分钟/);
+      assert.match(err.current.find((c) => c.publishId === f.ids[i]).reason, /要隔 10 分钟。最早/);
+      assert.deepEqual(state(f.ids), before, platform);
+      assert.deepEqual(f.ids.flatMap(runs), []);
+      assert.match(view(f, i).nowBlock.reason, /要隔 10 分钟/, "原因留在那一行上");
+      // 新读数里它本来就排不进去：没被挡的照常确认，它留在回执里（ACC-xhs-confirm-01）。
+      assert.deepEqual(err.choice.seen, seen(f));
+      const done = h["publish.approve"]({ ...args, seen: err.choice.seen });
+      assert.deepEqual(done.approved.map((a) => a.platform), TRIO.filter((p) => p !== platform));
+      assert.deepEqual(done.held.map((x) => [x.publishId, x.code]), [[f.ids[i], "plan_min_gap"]]);
+      assert.deepEqual(activeRuns(f.ids), TRIO.map((p) => (p === platform ? 0 : 1)));
+    }
+  }
+});
+
+test("ACC-user-time-02 看的时候就排不进去的，后来空出来了：不算变得不能确认，照常确认", () => {
+  const f = trio("空出来了");
+  occupy(f.accounts.douyin, later(DAY));
+  const marks = seen(f);
+  db().prepare("UPDATE publish SET state = 'canceled' WHERE account_id = ? AND state = 'queued'").run(f.accounts.douyin);
+  assert.equal(h["publish.approve"]({ cutId: f.cuts[0], seen: marks }).approved.length, 3);
+});
+
+test("ACC-user-time-02 不带标记的旧入口和「现在发」：排不进去的照旧单独留下", () => {
+  for (const when of ["scheduled", "now"]) {
+    const f = trio(`旧入口 ${when}`);
+    occupy(f.accounts.bilibili, when === "now" ? Date.now() + MIN : later(DAY));
+    const done = h["publish.approve"]({ cutId: f.cuts[0], when });
+    assert.deepEqual([done.approved.length, done.held.map((x) => x.platform)], [2, ["bilibili"]], when);
+  }
+});
+
+test("ACC-user-time-02 混着没定过时间的：定过的那条看过后被占，整批不排", () => {
+  const f = trio("混合被占", { bilibili: "system", xiaohongshu: "system" });
+  const marks = seen(f);
+  occupy(f.accounts.douyin, later(DAY));
+  const before = state(f.ids);
+  assert.equal(caught(() => h["publish.approve"]({ seen: marks, at: later(2 * DAY) })).code, "confirm_stale");
+  assert.deepEqual(state(f.ids), before);
+  assert.deepEqual(f.ids.flatMap(runs), []);
+});
+
+test("ACC-user-time-02 先全部核对完再写：任何一条过不了，事务里一次状态写入都没有", () => {
+  const wrote = [];
+  db().function("spy_write", (id) => { wrote.push(id); return 0; });
+  db().exec("CREATE TEMP TRIGGER spy AFTER UPDATE OF state ON publish BEGIN SELECT spy_write(new.id); END");
+  try {
+    const last = trio("最后一条被占"), lastMarks = seen(last);
+    occupy(last.accounts.xiaohongshu, later(DAY));
+    const mixed = trio("选的时间被占", { xiaohongshu: "system" }), mixedMarks = seen(mixed);
+    occupy(mixed.accounts.xiaohongshu, later(2 * DAY));
+    wrote.length = 0;
+    assert.equal(caught(() => h["publish.approve"]({ seen: lastMarks })).code, "confirm_stale");
+    assert.equal(caught(() => h["publish.approve"]({ seen: mixedMarks, at: later(2 * DAY) })).code, "plan_min_gap");
+    assert.deepEqual(wrote, []);
+  } finally {
+    db().exec("DROP TRIGGER spy");
+  }
+});
+
+test("ACC-user-time-02 几支成片里定过的时间互相撞：整批不排，提示分开选", () => {
+  const at = later(DAY);
+  const f = fixture("自己撞自己", [{ platform: "bilibili", source: "user", at, cut: 0 }, { platform: "bilibili", source: "user", at: at + 3 * MIN, cut: 1 }], ["长片", "短片"]);
+  assert.equal(caught(() => h["publish.approve"]({ seen: seen(f) })).code, "confirm_split");
+  assert.deepEqual(state(f.ids).map(([s]) => s), ["pending_confirm", "pending_confirm"]);
+  assert.deepEqual(f.ids.flatMap(runs), []);
+});
+
+test("ACC-user-time-02 只交标记的多支成片：看的时候就被挡住的没在里面，回执里说明", () => {
+  const f = fixture("多支回执", [{ platform: "bilibili", source: "user", at: later(DAY), cut: 0 }, { platform: "douyin", source: "user", at: later(DAY), cut: 1 }, { platform: "xiaohongshu", source: "user", at: later(DAY), cut: 1 }], ["长片", "短片"]);
+  store.setAccountState(f.accounts.xiaohongshu, "banned");
+  const done = h["publish.approve"]({ seen: seen(f, [0, 1]) });
+  assert.equal(done.approved.length, 2);
+  assert.deepEqual(done.blocked.map((b) => b.publishId), [f.ids[2]]);
+  assert.match(done.message, /已确认 2 条；.*没带上/);
+});
+
+for (const file of ["work", "today"]) {
+  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}：看过后被占，一支或几支成片都整批不排，页面说明原因`, async () => {
+    for (const cuts of [["一支"], ["长片", "短片"]]) {
+      const f = fixture(`页面被占 ${file} ${cuts.length}`, [
+        { platform: "bilibili", source: "user", at: later(DAY), cut: 0 }, { platform: "douyin", source: "user", at: later(DAY), cut: cuts.length - 1 },
+      ], cuts);
+      const page = await openPage(file, f);
+      occupy(f.accounts.douyin, later(DAY));
+      await page.schedule();
+      assert.deepEqual(state(f.ids).map(([s]) => s), ["pending_confirm", "pending_confirm"], `${cuts.length} 支`);
+      assert.deepEqual(f.ids.flatMap(runs), []);
+      assert.match(page.toasts.at(-1), /抖音在你看过之后变了，这次一条都没确认.*要隔 10 分钟/);
+      // 页面已经重读，再点一次：能确认的确认，抖音留下。
+      await page.schedule();
+      assert.deepEqual(state(f.ids).map(([s]) => s), ["queued", "pending_confirm"]);
+      assert.match(page.toasts.at(-1), /抖音 不能按这个时间发/);
+    }
+  });
+}
+
+test("ACC-user-time-02 飞书：发卡后时段被占，点按时间发整批不排，原卡换成最新的样子", async () => {
+  clearEvents();
+  const f = trio("飞书被占");
+  const ch = channel();
+  const card = await arrival(ch);
+  occupy(f.accounts.xiaohongshu, later(DAY));
+  const res = await click(ch, button(card, "publish.approve"));
+  assert.equal(res.ok, false);
+  assert.match(JSON.stringify(ch.updates.at(-1)), /这次一条都没确认/);
+  assert.deepEqual(state(f.ids).map(([s]) => s), TRIO.map(() => "pending_confirm"));
+  assert.deepEqual(f.ids.flatMap(runs), []);
+  assert.equal((await click(ch, button(ch.updates.at(-1), "publish.approve"))).ok, true);
+  assert.deepEqual(state(f.ids).map(([s]) => s), ["queued", "queued", "pending_confirm"]);
+});
+
+test("ACC-user-time-02 命令行带 --seen：看过后被占，整批不排并给最新读数", async () => {
+  const f = trio("命令行被占"), marks = seen(f);
+  occupy(f.accounts.bilibili, later(DAY));
+  const daemon = await startDaemon({ offline: true, port: 0, handlers: h });
+  try {
+    const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
+    const err = await promisify(execFile)(process.execPath, [cli, "publish", "approve", "--cut", f.cuts[0], "--seen", marks.join(",")]).then(() => assert.fail("应当被拒绝"), (e) => JSON.parse(e.stdout).error);
+    assert.equal(err.code, "confirm_stale");
+    assert.equal(err.current.length, 3);
+    assert.deepEqual(state(f.ids).map(([s]) => s), TRIO.map(() => "pending_confirm"));
+    assert.deepEqual(f.ids.flatMap(runs), []);
+  } finally {
+    await daemon.close();
+  }
+});
 
 // ================================================================== ACC-user-time-03（日历页面在 works-calendar-edit.test.mjs）
 

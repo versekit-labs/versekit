@@ -194,7 +194,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic,
-    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, chooseTime,
+    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, approveTogether, chooseTime,
   } = panel;
 
   const PUBLISHED = new Set(["published", "published_limited"]);
@@ -913,7 +913,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }
   }
 
-  /** 作品级批量确认：按待确认的成片依次调用 approveCut；部分失败时在页面上如实写出哪支没确认上，不静默。 */
+  /** 作品级批量确认：按时间发的几支一起提交，要么全确认要么都不确认；现在发按成片依次调用 approveCut，部分失败时在页面上如实写出哪支没确认上，不静默。 */
   function confirmAll(mode, anchor) {
     const work = state.work;
     if (!work) return;
@@ -930,6 +930,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const work = state.work;
     act(async () => {
       if (error) throw error;
+      chosen ??= await approveTogether(mode, cuts.flatMap(batchOf), cuts.length);
       let approvedCount = 0;
       let waitN = 0;
       const heldLines = [];
