@@ -106,6 +106,23 @@ test("ACC-brand-11: 现行文件写回旧仓库地址会被严格模式指出，
   assert.match(current.stdout, /site\/terms\/index.html:2/);
 });
 
+test("ACC-brand-11: 验收口径和 Orca 流程文件里的旧安装地址也会被指出，迁移记录和项目名放行", (t) => {
+  const repo = fixture(t);
+  repo.write("docs/design/ACCEPTANCE.md", "GitHub 仓库从 `versekit-labs/versekit` 转移到 `hifabu/hifabu`，`vk doctor`、VERSEKIT_HOME 和 VerseKit 是原文。");
+  repo.write("docs/COORDINATOR.md", "Orca 项目名是 versekit");
+  const records = repo.run("--strict");
+  assert.equal(records.status, 0, records.stdout + records.stderr);
+
+  repo.write("docs/design/ACCEPTANCE.md", "https://raw.githubusercontent.com/versekit-labs/versekit/main/install.sh\n`claude plugin marketplace add versekit-labs/versekit`");
+  repo.write("docs/COORDINATOR.md", "https://github.com/versekit-labs/versekit/issues");
+  const current = repo.run("--strict");
+  assert.equal(current.status, 1, current.stderr);
+  assert.match(current.stdout, /总计：6 处白名单外残留/);
+  for (const place of ["docs/design/ACCEPTANCE.md:1", "docs/design/ACCEPTANCE.md:2", "docs/COORDINATOR.md:1"]) {
+    assert.ok(current.stdout.includes(place), current.stdout);
+  }
+});
+
 test("可见文案和同一文件中的代码注释分别归类", (t) => {
   const repo = fixture(t);
   repo.write("packages/web/public/app.css", "/* VerseKit shared styles */");

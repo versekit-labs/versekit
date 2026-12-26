@@ -1,5 +1,6 @@
 # 四列用制表符分隔：路径、行内正则、理由类别、理由。
 # 路径可写文件、以 / 结尾的目录或 *。正则写 - 时豁免整条路径，否则只豁免正则覆盖的命中。
+# 「Orca 流程」的整条路径豁免不含旧仓库地址，旧地址要另写正则。
 packages/cloud/src/machine-token.mjs	"versekit-relay"	协议常量	已部署的云端和中转按此 audience 签发和验证机器令牌。
 packages/cloud/test/machine-token.test.mjs	"versekit-relay"	协议常量	令牌测试锁定已部署的 audience。
 packages/cloud/src/relay-control.mjs	versekit relay account control v1\\0	协议常量	签名与验签共用这个已部署的 v1 签名串前缀。
@@ -12,6 +13,7 @@ docs/COORDINATOR.md	-	Orca 流程	协调器操作手册记录现有 Orca 项目�
 docs/ORCA-TEAM-PLAYBOOK.md	-	Orca 流程	派工手册记录现有 Orca 项目及其目录约定。
 packages/core/test/agentctl.test.mjs	-	Orca 流程	协调工具测试保留现有项目身份和路径的样例。
 packages/core/test/orca-flow.test.mjs	-	Orca 流程	派工测试验证现有项目名和任务前缀。
+packages/core/test/orca-flow.test.mjs	projectName\(\{\}, "https://github\.com/versekit-labs/versekit\.git"\)	仓库地址	测试确认旧 origin 仍能认出项目名。
 docs/adr-0001-reuse.md	-	历史文档	保留 2026-10 的代码复用决策记录。
 docs/adr-0002-sau-backend.md	-	历史文档	保留 2026-11 的发布后端决策记录。
 docs/adr-0003-distributed.md	-	历史文档	保留 2026-11 的分布式部署决策记录。
@@ -43,7 +45,7 @@ install.sh	\bexport (?:VK_HOME|VERSEKIT_(?:PREFIX|SERVICE_LABEL|SERVICE_MANAGER|
 packages/cli/src/service.mjs	^      (?:VK_HOME|VERSEKIT_(?:PREFIX|SERVICE_LABEL|SERVICE_MANAGER|OFFLINE)):	迁移代码	更新回滚时向旧版 CLI 传入它识别的服务环境变量。
 packages/core/test/env.test.mjs	\b(?:VK_HOME|VERSEKIT_PREFIX|VERSEKIT_SERVICE_LABEL)\b	迁移代码	验证旧名回退、提示去重、新名优先和生成的服务配置。
 packages/core/test/install.test.mjs	\b(?:VK_HOME|VERSEKIT_(?:PORT|SERVICE_MANAGER|APP_SHA256))\b	迁移代码	独立安装器的回退和新名优先回归测试需要实际设置旧名。
-docs/design/ACCEPTANCE.md	-	历史文档	验收口径原文存档，协调器维护。
+docs/design/ACCEPTANCE.md	(?:VERSEKIT_|VK_)\w*|(?<!versekit-labs/)[Vv][Ee][Rr][Ss][Ee][Kk][Ii][Tt](?!-labs/versekit)|\bvk\b|GitHub 仓库从? ?`versekit-labs/versekit`|`github\.com/versekit-labs/versekit` 仓库地址	历史文档	验收口径原文存档，协调器维护；旧仓库地址只放行迁移记录，现行安装链接仍要检查。
 *	"\.config", "versekit"|"\.local", "state", "versekit"	迁移代码	配置和数据仍在旧目录。暂不迁移，待发布机新安装器。
 packages/cli/src/vk.mjs	-	迁移代码	旧入口的转发文件，已安装的旧服务定义、启动脚本和中转单元仍指向它。
 docs/design/RENAME-REMAINING.md	-	历史文档	剩余迁移清单必须写出仍在使用的旧名和旧路径。
