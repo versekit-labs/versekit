@@ -2153,3 +2153,33 @@ test("ACC-publish-at-08 旧发布机在线或尚未登记能力时仍可收件�
     await old.close();
   }
 });
+
+test("ACC-publish-at-09 发布方案未选中的实际账号各有一条排期回报", async () => {
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "只选 B 站排期组" });
+  const bili = store.addAccount({ platform: "bilibili", handle: "@time-selected", groupId: group.id });
+  const tiktok = store.addAccount({ platform: "tiktok-api", handle: "@time-unselected", displayName: "未选账号", groupId: group.id });
+  store.setGroupPlan(group.id, [{ kind: "video", language: "zh", platforms: ["bilibili"] }]);
+  await publisher["relay.pull"]();
+
+  const doc = multiCutDelivery("test/publish-times-unselected", group.name, ["方案筛选"]);
+  const requestedAt = "2027-01-04T21:00:00+08:00";
+  doc.cuts[0].publish_at = { tiktok: requestedAt, youtube: requestedAt };
+  as(MAKER);
+  const sent = await maker["work.push"]({ manifest: manifestFile("publish-times-unselected.json", doc) });
+  as(PUBLISHER);
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, [sent.id]);
+  as(MAKER);
+  const receipt = await maker["delivery.show"]({ id: sent.id });
+  assert.deepEqual(receipt.summary.drafts.map(({ accountId }) => accountId), [bili.id]);
+  assert.deepEqual(receipt.summary.schedule.map(({ cutId, ...row }) => row), [
+    { cut: "方案筛选", platform: "tiktok-api", accountId: tiktok.id, account: "未选账号", handle: "@time-unselected",
+      requestedAt, suggestedAt: null, result: "not_created", reason: "发布方案没有选中这个平台的账号" },
+    { cut: "方案筛选", platform: "youtube", accountId: null, account: null,
+      requestedAt, suggestedAt: null, result: "not_created", reason: "账号组里没有这个平台的账号" },
+  ]);
+  assert.match(formatDelivery(receipt, { showCuts: true }).join("\n"), /TikTok 未选账号 · 没生成平台稿.*发布方案没有选中/);
+});

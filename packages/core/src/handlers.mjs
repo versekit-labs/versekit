@@ -1831,11 +1831,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const planKind = assetSetOf(version.asset_path).kind;
       const planRow = targetPlatforms ? null : groupPlanRow(scope, planKind, version.language);
 
+      const pool = store.listAccounts({ groupId: scope?.id ?? null });
       let targets;
       if (accounts != null) {
         const refs = [...new Set((Array.isArray(accounts) ? accounts : String(accounts).split(",")).map((x) => String(x).trim()).filter(Boolean))];
         if (!refs.length) fail("没有选账号：写账号 id，或这个组里的平台名（如 bilibili）");
-        const pool = store.listAccounts({ groupId: scope?.id ?? null });
         targets = refs.map(
           (ref) =>
             pool.find((a) => a.id === ref) ??
@@ -1844,7 +1844,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         );
         targets = [...new Map(targets.map((a) => [a.id, a])).values()];
       } else {
-        targets = store.listAccounts({ groupId: scope?.id ?? null });
+        targets = pool;
         if (!targets.length) fail(`${scope ? `账号组「${scope.name}」里` : ""}还没有账号：先到系统页接入账号`);
         // 发布方案（ACC-v2-sys-08）：存过方案的组按方案挑平台；没存过就是默认方案（所有账号）。
         if (targetPlatforms) {
@@ -1874,12 +1874,17 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const wanted = now + 60e3 + (accounts == null && planRow ? planRow.delayDays * 86400e3 : 0);
 
       const schedule = [];
-      const matchingPlatforms = new Set(targets.map((account) => store.copyPlatformOf(account.platform)));
+      const targetIds = new Set(targets.map(({ id }) => id));
       for (const [platform, requestedAt] of Object.entries(publishTimes ?? {})) {
-        if (!matchingPlatforms.has(platform)) {
-          const inGroup = store.listAccounts({ groupId: scope?.id ?? null }).some((a) => store.copyPlatformOf(a.platform) === platform);
-          schedule.push({ platform, accountId: null, requestedAt, suggestedAt: null, result: "not_created",
-            reason: inGroup ? "发布方案没有选中这个平台的账号" : "账号组里没有这个平台的账号" });
+        const accountsForPlatform = pool.filter((account) => store.copyPlatformOf(account.platform) === platform);
+        const unscheduled = { requestedAt, suggestedAt: null, result: "not_created" };
+        if (!accountsForPlatform.length) {
+          schedule.push({ ...unscheduled, platform, accountId: null, reason: "账号组里没有这个平台的账号" });
+        }
+        for (const account of accountsForPlatform) {
+          if (!targetIds.has(account.id)) {
+            schedule.push({ ...unscheduled, ...who(account), reason: "发布方案没有选中这个平台的账号" });
+          }
         }
       }
       for (const account of targets) {
