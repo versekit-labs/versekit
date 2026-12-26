@@ -17,12 +17,13 @@
 
   const CONNECTION_ERROR = "连不上发布机，可能正在重启";
 
-  async function request(path, { method = "GET", body } = {}) {
+  async function request(path, { method = "GET", body, signal } = {}) {
     const options = {
       method,
       // 标明来自页面：服务端给页面的报错不带命令行提示（ACC-v3-nocli-02）。
       headers: { "x-vk-origin": "web", ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
+      signal,
     };
     let res;
     try {
@@ -490,13 +491,32 @@
     return request(`/api/publishes/${encodeURIComponent(publishId)}/edit`, { method: "POST", body });
   }
 
+  /** 命令明确说了不行的错误码：收到其中之一，这次就是没有存上；别的失败都可能已经存上了。 */
+  const RESCHEDULE_REFUSALS = new Set([
+    "E_BAD_REQUEST", "E_REQUEST_REUSED", "E_NOT_FOUND", "E_STALE", "E_NOT_RESCHEDULABLE", "publish_started",
+    "E_TIMEZONE_MISMATCH", "E_TIME_NONEXISTENT", "E_TIME_PAST", "plan_daily_cap", "plan_min_gap",
+    "bad_request", "too_large",
+  ]);
+
   /**
    * 一起改发布时间 = 命令 publish.reschedule，总是带浏览器时区。
-   * 回执丢失时用同一个 requestId 和同样内容重试，不会平移两次。
+   * 回执丢失时用同一个 requestId 和同样内容（含时区）重试，不会平移两次。
+   * 失败时 err.uncertain 为真表示不知道有没有存上。
    */
-  async function reschedulePublishes({ requestId, items, days, hours }) {
-    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return request("/api/publishes/reschedule", { method: "POST", body: { requestId, timeZone, days, hours, items } });
+  async function reschedulePublishes({ requestId, items, days, hours, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone }) {
+    try {
+      const data = await request("/api/publishes/reschedule", {
+        method: "POST",
+        body: { requestId, timeZone, days, hours, items },
+        // 一直没有回音也算回执丢失，不能让页面永远停在「正在保存」。
+        signal: globalThis.AbortSignal?.timeout?.(30000),
+      });
+      if (!Array.isArray(data.moved)) throw new Error("请求没成功，请再试一次");
+      return data;
+    } catch (err) {
+      err.uncertain = !RESCHEDULE_REFUSALS.has(err.code);
+      throw err;
+    }
   }
 
   async function publishAction(publishId, action, extra = {}) {

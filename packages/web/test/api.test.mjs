@@ -109,3 +109,25 @@ test("ACC-reschedule-05 网页改发布时间总是带浏览器时区，冲突�
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   assert.deepEqual(requests, [["/api/publishes/reschedule", "POST", { requestId: "r1", timeZone, items }]]);
 });
+
+test("ACC-cal-edit-07 只有命令明确拒绝才算没有存上；断网、回执丢失都算不确定，重试原样带时区", async () => {
+  const bodies = [];
+  let reply;
+  const { api } = loadApi(async (path, options) => {
+    bodies.push(options.body);
+    return reply();
+  });
+  const request = { requestId: "r2", timeZone: "Asia/Shanghai", items: [{ publishId: "p1", at: 1, state: "queued", rev: 0, to: 2 }] };
+  const uncertain = async () => api.reschedulePublishes(request).then(() => assert.fail("应当失败"), (err) => err.uncertain);
+  reply = () => { throw new TypeError("Failed to fetch"); };
+  assert.equal(await uncertain(), true);
+  reply = () => new Response("", { status: 502 });
+  assert.equal(await uncertain(), true);
+  reply = () => new Response("", { status: 200 });
+  assert.equal(await uncertain(), true);
+  reply = () => Response.json({ ok: false, error: { code: "command_failed", message: "出错了" } }, { status: 400 });
+  assert.equal(await uncertain(), true);
+  reply = () => Response.json({ ok: false, error: { code: "E_STALE", message: "变了" } }, { status: 400 });
+  assert.equal(await uncertain(), false);
+  assert.equal(new Set(bodies).size, 1);
+});

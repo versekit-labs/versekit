@@ -81,7 +81,7 @@ test("ACC-layout-05 周三 20:00 的一条出现在周三列、20 点那一行",
   assert.equal(heads[2][0], "2026-12-02");
   const filled = cells(html).filter((c) => c.body.includes('class="wcard'));
   assert.deepEqual(filled.map((c) => [c.date, c.hour]), [["2026-12-02", 20]]);
-  assert.match(filled[0].body, /<span class="tm">20:00<\/span>[\s\S]*data-logo="bilibili"[\s\S]*<span class="tt">演示作品<\/span>/);
+  assert.match(filled[0].body, /<a class="tt"[^>]*>演示作品<\/a>[\s\S]*<span class="tm">20:00<\/span>[\s\S]*data-logo="bilibili"/);
   assert.match(filled[0].body, /href="\/work\?id=w1&cut=c1"|href="\/work\?id=w1&amp;cut=c1"/);
 });
 
@@ -96,8 +96,8 @@ test("ACC-layout-05 默认 8 到 22 点；更早或更晚的发布让范围跟�
 
 test("ACC-layout-05 同一钟点同一作品收成一张卡；等人处理黄底、已发布和已确认白底、出问题红底", async () => {
   const page = await renderWeek([
-    row("a", 3, 20, { cal: "wait", calLabel: "等你确认" }),
-    row("b", 3, 20, { platform: "youtube", cutId: "c2" }),
+    row("a", 3, 20, { cal: "wait", calLabel: "等你确认", reschedulable: true }),
+    row("b", 3, 20, { platform: "youtube", cutId: "c2", reschedulable: true }),
     row("c", 4, 10, { cal: "pub", calLabel: "已发布" }),
     row("d", 5, 10),
     row("e", 6, 10, { cal: "bad", calLabel: "出了问题" }),
@@ -106,7 +106,7 @@ test("ACC-layout-05 同一钟点同一作品收成一张卡；等人处理黄底
   const html = page.list();
   const merged = cell(html, "2026-12-03", 20).body;
   assert.equal(merged.match(/class="wcard/g).length, 1);
-  assert.match(merged, /class="wcard wait"[\s\S]*class="sdot"[\s\S]*data-logo="bilibili"[\s\S]*data-logo="youtube"/);
+  assert.match(merged, /class="wcard wait can"[\s\S]*class="sdot"[\s\S]*data-logo="bilibili"[\s\S]*data-logo="youtube"/);
   assert.match(merged, /href="\/work\?id=w1"/, "跨成片的卡进作品页，不指定成片");
   assert.match(cell(html, "2026-12-04", 10).body, /class="wcard"/);
   assert.doesNotMatch(cell(html, "2026-12-04", 10).body, /sdot/);
@@ -148,7 +148,7 @@ test("ACC-layout-05 窄屏按天列出：只列有内容的日子，时间表隐
   const list = agenda(page.list());
   assert.deepEqual([...list.matchAll(/<section data-date="([^"]+)">/g)].map((m) => m[1]), ["2026-12-01", "2026-12-04"]);
   assert.deepEqual([...list.matchAll(/<span class="tm">([\d:]+)</g)].map((m) => m[1]), ["10:00", "09:00", "21:00"]);
-  assert.match(readWeb("works.html"), /@media \(max-width:860px\)\{\s*\.wk\{display:none\}\s*\.agenda\{display:block\}/);
+  assert.match(readWeb("works.html"), /@media \(max-width:640px\)\{\s*\.wk\{display:none\}\s*\.agenda\{display:block\}/);
 });
 
 test("超过当天上限才在表头用红字提示，点了列出是哪几条；平时不显示计数", async () => {

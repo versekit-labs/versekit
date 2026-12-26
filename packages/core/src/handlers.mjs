@@ -161,6 +161,48 @@ export function quotaToday(account, now = Date.now()) {
   return { cap: dailyCap, used, left: Math.max(0, dailyCap - used) };
 }
 
+/**
+ * 日历读数补齐（ACC-cal-edit-01、02，ACC-v3-cal-08）：范围内出现的作品，它在范围外（或被条数上限截掉）的
+ * 可改期稿也一并返回，页面才能把整张卡一次改完。splitByCut：同一账号上有两支以上没发的成片，这个作品按成片分卡；
+ * 按全部没发的稿判断，和当前看哪一周无关。
+ */
+function calendarRows(rows, groupId, keep) {
+  if (!rows.length) return [];
+  const unsent = open().prepare(
+    `SELECT p.id, p.work_id, p.cut_id, p.account_id, COALESCE(p.published_at, p.scheduled_at) AS at
+       FROM publish p JOIN account a ON a.id = p.account_id
+      WHERE p.work_id IN (SELECT value FROM json_each(?))
+        AND p.state IN ('pending_confirm', 'queued')
+        AND COALESCE(p.published_at, p.scheduled_at) IS NOT NULL
+        AND COALESCE(p.fallback_reason, '') != 'self_publish' AND p.approved_now = 0
+        AND (? IS NULL OR a.group_id = ?)`,
+  ).all(JSON.stringify([...new Set(rows.map((r) => r.workId))]), groupId, groupId);
+
+  const cutOfAccount = new Map();
+  const split = new Set();
+  for (const u of unsent) {
+    const key = `${u.work_id}|${u.account_id}`;
+    if (cutOfAccount.has(key) && cutOfAccount.get(key) !== u.cut_id) split.add(u.work_id);
+    cutOfAccount.set(key, u.cut_id);
+  }
+
+  const have = new Set(rows.map((r) => r.id));
+  const missing = unsent.filter((u) => !have.has(u.id));
+  const wanted = new Set(missing.map((u) => u.id));
+  // 按时刻逐个取，行的样子和范围内的一条完全一致，也不受整段读取的条数上限影响。
+  const extra = [...new Set(missing.map((u) => u.at))]
+    .flatMap((at) => store.listCalendarPublishes({ from: at, to: at, groupId }))
+    .filter((r) => wanted.has(r.id) && keep(r));
+  const all = [...rows, ...extra];
+  // 页面按账号判断要不要分卡（ACC-cal-edit-01、02），平台名和昵称都不算数。
+  const accountOf = new Map(open().prepare("SELECT id, account_id FROM publish WHERE id IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify(all.map((r) => r.id))).map((r) => [r.id, r.account_id]));
+  return describeReschedule(all)
+    .filter((r) => have.has(r.id) || r.reschedulable)
+    .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1))
+    .map((r) => ({ ...r, accountId: accountOf.get(r.id), splitByCut: split.has(r.workId) }));
+}
+
 /** 「正常」只在最近 24 小时内真实检查过才成立；更久没查就是「待确认」（ACC-account-09）。 */
 export const CHECK_STALE_AFTER_MS = 24 * 3600e3;
 
@@ -2279,7 +2321,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const g = group ? requireGroup(group) : store.currentGroup();
       const groupId = g?.id ?? null;
       const rows = store.listCalendarPublishes({ from, to, groupId }).filter((r) => (!state || r.state === state) && (!platform || r.platform === platform));
-      return { group: g ? { id: g.id, name: g.name } : null, from, to, rows: describeReschedule(rows), quota: dayUsage({ from, to, groupId }) };
+      const keep = (r) => (!state || r.state === state) && (!platform || r.platform === platform);
+      return { group: g ? { id: g.id, name: g.name } : null, from, to, rows: calendarRows(rows, groupId, keep), quota: dayUsage({ from, to, groupId }) };
     },
 
     // 排期投影与撞车都在 core 里算（schedule.mjs），Web 与 CLI 只读结果。
