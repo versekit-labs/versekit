@@ -1325,6 +1325,18 @@ export const COMMANDS = [
     card: null,
     audit: "always",
   },
+  {
+    name: "relay.dismiss",
+    summary: "发布机：不再收下本机待处理的指定投递",
+    permission: "local",
+    remote: false,
+    localOnly: true,
+    args: { id: "string" },
+    http: { method: "POST", path: "/api/relay/deliveries/:id/dismiss" },
+    cli: { usage: "hifabu relay dismiss <投递号>" },
+    card: null,
+    audit: "always",
+  },
 ];
 
 export const findCommand = (name) => COMMANDS.find((c) => c.name === name) ?? null;

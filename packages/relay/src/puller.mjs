@@ -7,13 +7,31 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { constants } from "node:fs";
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
-import { downloadBlob, hashFile, listDeliveries, reportState, RelayError } from "./client.mjs";
+import { downloadBlob, getDeliveryStatus, hashFile, listDeliveries, reportState, RelayError } from "./client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, deliveryFileKey, deliveryFiles, deliveryTitle, isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
-import { publisherSetupMessage, waitsForPublisherSetup } from "./status.mjs";
+import { publisherDeclined, publisherSetupMessage, waitsForPublisherSetup } from "./status.mjs";
 
 const safeName = (n) => String(n).replace(/[\\/]/g, "_").replace(/^\.+/, "_") || "file";
 const PROGRESS_REPORT_MS = 5000;
 const deliveryId = /^dl_[0-9a-f]{12,32}$/;
+
+async function inspectDelivery({ url, token, id }, log) {
+  try {
+    const row = await getDeliveryStatus({ url, token, id });
+    if (row?.id === id && ["pending", "downloaded", "ingested", "failed"].includes(row.state)) return row;
+    log(`[relay] 无法核对投递 ${id}（invalid_delivery_status）：上游没有返回完整的投递状态`);
+  } catch (err) {
+    // Only the dedicated delivery endpoint returns this response for a missing delivery.
+    if (err.status === 404 && err.code === "not_found" && err.data?.message === "没有这个投递") return { state: "missing" };
+    log(`[relay] 无法核对投递 ${id}（${err.code ?? "relay_error"}）：${err.message}`);
+  }
+  return null;
+}
+
+function declineSettled(row) {
+  return row?.state === "missing" || row?.state === "ingested"
+    || (row?.state === "failed" && row.error_code === publisherDeclined.errorCode);
+}
 
 async function entries(dir) {
   return readdir(dir, { withFileTypes: true }).catch(() => []);
@@ -73,12 +91,57 @@ async function reuseFile(dest, sha, size, candidates) {
  *   ingest(delivery, paths) 入库；paths = { <sha256>: 本地绝对路径 }；不合格就抛带人话的错
  *   record(id, rec, delivery?) 记下结果；带 delivery 时留在本机等补齐设置或补报终态
  *   localRetries            已经下载的投递及其回报是否送达
+ *   localDeclines           本来源待补报拒收的投递号
+ *   isDeclined(id)          本机是否已拒收，入库和记录前实时读取
+ *   onResolved(id, state)   上游已收下或明确没有这条投递
+ *   onDeclineReported(id)   已核实上游的拒收回报结果
  *   onReported(id, state)   本机重试的状态已送达，可更新或清理重试记录
  *   onProgress(p)           { id, name, title, received, total } 或 null（没有在下载的）
  *   onEvent(e)              这一轮的进展（ACC-relay-06）：round{total} / begin{index,total,id,title,size} / ingested / failed / pending
  */
-export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord, record, ingest, sourceBlobPath, isCurrent = () => true, localFiles = () => [], localRetries = [], retryOnly = false, onReported = () => {}, onProgress = () => {}, onEvent = () => {}, log = () => {}, retries = 3, backoffMs = 1000 }) {
+export async function pullOnce({
+  url, token, inboxDir, groupSnapshot, getRecord, record, ingest, sourceBlobPath,
+  isCurrent = () => true, localFiles = () => [], localRetries = [], localDeclines = [],
+  isDeclined = () => false, retryOnly = false, onReported = () => {}, onResolved = () => {},
+  onDeclineReported = () => {}, onProgress = () => {}, onEvent = () => {}, log = () => {},
+  retries = 3, backoffMs = 1000,
+}) {
   const out = { seen: 0, ingested: [], failed: [], skipped: [], pending: [], waiting: [] };
+  for (const id of localDeclines) {
+    if (!isCurrent()) return out;
+    const cfg = { url, token, id };
+    let upstream = await inspectDelivery(cfg, log);
+    if (!isCurrent()) return out;
+    if (upstream && !declineSettled(upstream)) {
+      try {
+        await reportState({ ...cfg, state: "failed", ...publisherDeclined });
+        if (!isCurrent()) return out;
+        upstream = await inspectDelivery(cfg, log);
+      } catch (err) {
+        log(`[relay] 回报 ${id} 拒收失败（${err.code ?? "relay_error"}）：${err.message}`);
+        upstream = null;
+      }
+    }
+    if (!isCurrent()) return out;
+    if (declineSettled(upstream)) onDeclineReported(id);
+    else out.declinePending = true;
+  }
+
+  const excluded = new Set();
+  for (const { delivery: { id } } of localRetries) {
+    if (!isCurrent()) return out;
+    if (isDeclined(id) || getRecord(id)?.state !== "waiting") continue;
+    const upstream = await inspectDelivery({ url, token, id }, log);
+    if (!isCurrent()) return out;
+    if (upstream?.state === "ingested" || upstream?.state === "missing") {
+      excluded.add(id);
+      onResolved(id, upstream.state);
+    } else if (!upstream && !retryOnly) {
+      // An unavailable or incomplete answer leaves the local waiting entry untouched.
+      excluded.add(id);
+    }
+  }
+
   let listError;
   const { deliveries: remote = [], waitingForPublisherUpdateCount, waitingForPublisherUpdateBatch } = retryOnly ? {} : await listDeliveries(
     { url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES, groupSnapshot },
@@ -91,7 +154,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
   const retained = new Map(localRetries.map((entry) => [entry.delivery.id, entry]));
   const combined = new Map(remote.map((d) => [d?.id, d]));
   for (const [id, { delivery }] of retained) combined.set(id, delivery);
-  const deliveries = [...combined.values()];
+  const deliveries = [...combined.values()].filter((d) => !excluded.has(d?.id) && !isDeclined(d?.id));
   out.seen = deliveries.length;
 
   const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
@@ -106,6 +169,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
 
   for (const d of deliveries) {
     if (!isCurrent()) return out;
+    if (isDeclined(d?.id)) continue;
     // 中转是外部输入：id 和 sha 要长得对，才拿来拼本地路径。
     if (!wellFormed(d)) {
       log("[relay] 跳过一条格式不对的投递");
@@ -201,6 +265,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
           retries,
           backoffMs,
           onProgress: (received, total) => {
+            if (isDeclined(d.id)) return;
             if (started == null) started = performance.now();
             if (previous != null) measuredBytes += Math.max(0, received - previous);
             previous = received;
@@ -223,6 +288,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       }
     } catch (err) {
       onProgress(null);
+      if (isDeclined(d.id)) continue;
       if (err instanceof RelayError && err.code === "hash_mismatch") {
         failure = { errorCode: err.code, reason: `发布机收到的文件「${current?.name ?? "成片"}」不完整，请在制作机上重新交一次。` };
       }
@@ -232,9 +298,11 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       else {
         // 网络问题不是投递的错：留着，下一轮接着下。
         await reporting;
+        if (isDeclined(d.id)) continue;
         if (started != null || d.progress) await report({ state: "downloading", progress: null }).catch((reportError) => {
           if (reportError.status !== 400) log(`[relay] 回报 ${d.id} 下载中断失败：${reportError.message}`);
         });
+        if (isDeclined(d.id)) continue;
         log(`[relay] 投递 ${d.id} 这一轮没下完：${err.message}`);
         out.pending.push({ id: d.id, error: err.message });
         onEvent({ type: "pending", index, total: todo.length, id: d.id, title, reason: err.message });
@@ -244,6 +312,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
     onProgress(null);
     await reporting;
     if (!isCurrent()) return out;
+    if (isDeclined(d.id)) continue;
 
     if (!failure) {
       if (started != null) {
@@ -253,6 +322,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
         await report({ state: "downloading", progress: null }).catch((err) => log(`[relay] 清除 ${d.id} 上次下载进度失败：${err.message}`));
       }
       if (!isCurrent()) return out;
+      if (isDeclined(d.id)) continue;
       // The local inbox and the relay may finish downloading the same delivery concurrently.
       const accepted = getRecord(d.id);
       if (accepted?.state === "ingested") {
@@ -267,6 +337,8 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
       } catch (err) {
         failure = { errorCode: err.code ?? "ingest_failed", reason: err.message, nextStep: err.hint, action: err.action };
       }
+      if (!isCurrent()) return out;
+      if (isDeclined(d.id)) continue;
       if (!failure) {
         record(d.id, { state: "ingested", at: Date.now(), title, ...(res ?? {}) }, local && d);
         out.ingested.push(d.id);
@@ -275,6 +347,7 @@ export async function pullOnce({ url, token, inboxDir, groupSnapshot, getRecord,
         continue;
       }
     }
+    if (isDeclined(d.id)) continue;
     const accepted = getRecord(d.id);
     if (accepted?.state === "ingested") {
       await reportKnown(accepted);

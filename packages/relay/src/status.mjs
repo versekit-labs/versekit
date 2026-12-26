@@ -30,6 +30,12 @@ export const waitsForPublisherSetup = (code) =>
 
 export const publisherSetupMessage = (reason) => `发布机上还差一步：${reason}，在发布机处理好后会自动收下`;
 
+export const publisherDeclined = {
+  errorCode: "publisher_declined",
+  reason: "发布机选了不收这一期",
+  nextStep: "需要的话重新交一次",
+};
+
 export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSecond, now = Date.now() } = {}) {
   const title = deliveryTitle(row.manifest);
   const totalBytes = row.blobs.reduce((n, blob) => n + blob.size, 0);
@@ -41,6 +47,9 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
       message: row.summary?.message ?? (drafts == null ? "到了。请在发布机的「今天」页或飞书确认。" : `到了。${drafts} 条等你确认。`) };
   }
   if (row.state === "failed") {
+    if (row.error_code === publisherDeclined.errorCode) {
+      return { ...meta, state: "failed", label: "没交成", ...publisherDeclined, message: publisherDeclined.reason };
+    }
     const reason = row.reason ?? "发布机没说原因";
     if (waitsForPublisherSetup(row.error_code)) {
       return { ...meta, state: "waiting_for_publisher_setup", label: "等发布机处理", reason,

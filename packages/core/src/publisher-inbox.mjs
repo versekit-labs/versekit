@@ -137,7 +137,7 @@ export function createPublisherInbox({
         while (active.pullRequested && active === current && !stopping) {
           active.pullRequested = false;
           const result = await pull(connection());
-          active.pullFailed = Boolean(result?.pending?.length);
+          active.pullFailed = Boolean(result?.pending?.length || result?.declinePending);
         }
       } catch {
         reportFailure(unavailable("inbox_pull_failed", "没能收下直接交来的成片，将自动重试"));
@@ -373,7 +373,12 @@ export function createPublisherInbox({
       const release = active.relay.holdAwake();
       try {
         active.pulling = pull(connection(), id);
-        return await active.pulling;
+        const result = await active.pulling;
+        active.pullFailed ||= Boolean(result?.declinePending);
+        return result;
+      } catch (err) {
+        active.pullFailed = true;
+        throw err;
       } finally {
         active.pulling = null;
         release();
