@@ -8,6 +8,7 @@ const allowlistPath = "scripts/ci/brand-allowlist.txt";
 const allowedReasons = new Set(["协议常量", "仓库地址", "Orca 流程", "历史文档", "迁移代码", "白名单本身"]);
 const categories = ["用户看得见的字", "命令", "环境变量", "本机路径", "内部名字", "服务器", "其他"];
 const legacy = /(?<env>\b(?:VERSEKIT_|VK_)[A-Za-z0-9_]*)|(?<brand>[Vv][Ee][Rr][Ss][Ee][Kk][Ii][Tt])|(?<command>\bvk\b)(?=$|[\s`"'<>;|&),}\]])/g;
+const oldRepository = /versekit-labs\/versekit(?![\w-])/gi;
 const commandStart = /(?:^\s*(?:(?:[$>#*+-]|\d+\.)[ \t]+)?|`+[ \t]*|\bnpm[ \t]+run[ \t]+|\bcommand[ \t]+-v[ \t]+|[;&|][ \t]*|(?:^|[[(,:=][ \t]*)["'])$/;
 const brandInPath = /(?:[/\\]|\.)versekit|versekit[\w.-]*[/\\]|\bcom\.versekit\b/i;
 const serverLocation = /^(?:deploy\/|docs\/deploy[-.])|(?:^|\/)server\//;
@@ -30,7 +31,7 @@ function loadAllowlist() {
       throw new Error(`${location}：全仓库规则必须限定匹配内容`);
     }
     try {
-      return [{ path, pattern: pattern === "-" ? null : new RegExp(pattern, "g") }];
+      return [{ path, category, pattern: pattern === "-" ? null : new RegExp(pattern, "g") }];
     } catch (error) {
       throw new Error(`${location}：匹配规则无效（${error.message}）`);
     }
@@ -88,17 +89,23 @@ function main(args) {
 
   for (const file of tracked) {
     const rules = allowlist.filter(({ path }) => path === "*" || path === file || (path.endsWith("/") && file.startsWith(path)));
-    if (rules.some(({ pattern }) => pattern === null)) continue;
+    const whole = rules.filter(({ pattern }) => pattern === null);
+    // Orca 流程的文件是现行的：整文件豁免只放行项目名，不放行旧仓库地址。
+    if (whole.some(({ category }) => category !== "Orca 流程")) continue;
     const text = readText(file);
     if (text === null) continue;
     text.split(/\r\n|\r|\n/).forEach((line, index) => {
+      const inside = (spans, match) => spans.some((span) =>
+        span.index <= match.index && match.index + match[0].length <= span.index + span[0].length);
+      const oldAddresses = whole.length ? [...line.matchAll(oldRepository)] : null;
       const matches = [...line.matchAll(legacy)].filter((match) =>
-        !match.groups.command || commandStart.test(line.slice(0, match.index)),
+        (!match.groups.command || commandStart.test(line.slice(0, match.index)))
+        && (!oldAddresses || inside(oldAddresses, match)),
       );
       if (!matches.length) return;
-      const allowed = rules.flatMap(({ pattern }) => [...line.matchAll(pattern)]);
+      const allowed = rules.flatMap(({ pattern }) => pattern ? [...line.matchAll(pattern)] : []);
       for (const match of matches) {
-        if (allowed.some((span) => span.index <= match.index && match.index + match[0].length <= span.index + span[0].length)) continue;
+        if (inside(allowed, match)) continue;
         const result = results.get(classify(file, line, match));
         result.count += 1;
         total += 1;

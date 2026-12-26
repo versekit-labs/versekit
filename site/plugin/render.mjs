@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 export const DEFAULT_PUBLIC_URL = "https://hifabu.com/plugin/";
-export const DEFAULT_REPO_URL = "https://github.com/versekit-labs/versekit";
+export const DEFAULT_REPO_URL = "https://github.com/hifabu/hifabu";
 
 const TEMPLATE_PATH = new URL("./index.html", import.meta.url);
 const SHA256_RE = /^[0-9a-f]{64}$/;

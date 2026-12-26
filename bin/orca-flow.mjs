@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Orca 原生派工（versekit ACC-harness-orca-03..08，替代 cycle.sh / coordinator-loop.sh / worker-up.sh）。
-// 不绑项目：项目名取 FLOW_PROJECT，否则 origin 远端的仓库名；项目专属的任务书约束放 .orca-kit/flow-rules.md。
+// 不绑项目：项目名取 FLOW_PROJECT，其次 .orca-kit/flow.json 的 project，否则 origin 远端的仓库名；项目专属的任务书约束放 .orca-kit/flow-rules.md。
 //
 // 分工：
 //   - GitHub（issue label、PR、验收判定）是给人看的事实源，读写只经 bin/agentctl.mjs。
@@ -16,10 +16,11 @@
 //   node bin/orca-flow.mjs watch [--every 180]         前台每 N 秒 tick 一次（协调器不在时用；可放进 LaunchAgent）
 //
 // 环境：FLOW_LANES（实现+返工并行上限，默认 2）、FLOW_ACCEPT_MAX（验收并行上限，默认 1）、
-//       FLOW_PROJECT（默认 origin 仓库名）、RUN_FILE（默认 ~/.orca/<项目>-run-id）、FLOW_LOG（默认 ~/.orca/<项目>-state/orca-flow.log）。
+//       FLOW_PROJECT（默认 flow.json 的 project，再默认 origin 仓库名）、RUN_FILE（默认 ~/.orca/<项目>-run-id）、FLOW_LOG（默认 ~/.orca/<项目>-state/orca-flow.log）。
 //       issue 带 by:coordinator label：协调器自己实现，验收 FAIL 后不自动派返工 agent（ACC-harness-orca-08）。
 //       .orca-kit/flow.json（可选，ACC-harness-orca-09）：
-//         { "hooks": { "beforeTick": ["<命令>"…], "beforeMerge": ["<命令>"…] },
+//         { "project": "<项目名>",    // 仓库改名后仍沿用原来的 Run 文件、状态目录和 Task 前缀
+//           "hooks": { "beforeTick": ["<命令>"…], "beforeMerge": ["<命令>"…] },
 //           "release": true,          // false = 不跑 agentctl release-queued（项目用自己的放行，放进 beforeTick）
 //           "inbox": "flow",          // "external" = 收件箱归别人（如 automation 里的协调器 agent），tick 不读不 ack
 //           "ci": "npm run ci",       // 实现自查的 CI 命令（ACC-harness-orca-10）
@@ -37,14 +38,15 @@ import { effectiveFailCount, latestVerdict, latestVoidedFailId } from "./agentct
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
 
-/** 项目名：显式 FLOW_PROJECT > origin 远端仓库名 > 仓库目录名。决定 Run 文件、状态目录、进程名、Task 前缀。 */
-export function projectName(env = process.env, originUrl = null, rootDir = ROOT) {
+/** 项目名：显式 FLOW_PROJECT > flow.json 的 project > origin 远端仓库名 > 仓库目录名。决定 Run 文件、状态目录、进程名、Task 前缀。 */
+export function projectName(env = process.env, originUrl = null, rootDir = ROOT, configured = null) {
   if (env.FLOW_PROJECT) return env.FLOW_PROJECT;
+  if (configured) return configured;
   const url = originUrl ?? spawnSync("git", ["remote", "get-url", "origin"], { cwd: rootDir, encoding: "utf8" }).stdout?.trim();
   const m = /([^/:]+?)(?:\.git)?$/.exec(url ?? "");
   return m?.[1] || rootDir.split("/").pop();
 }
-const PROJECT = projectName();
+const PROJECT = projectName(process.env, null, ROOT, flowConfig().project);
 const STATE_DIR = process.env.FLOW_STATE_DIR ?? join(HOME, `.orca/${PROJECT}-state`);
 /** Task 前缀：versekit 沿用 vk，其余用项目名。 */
 const PREFIX = process.env.FLOW_TASK_PREFIX ?? (PROJECT === "versekit" ? "vk" : PROJECT);
@@ -290,7 +292,7 @@ function reworkCheck(state, dryRun, requeue) {
 
 /** 读 .orca-kit/flow.json；没有或写坏都回默认（写坏会在日志里说）。 */
 export function flowConfig(text = null) {
-  const defaults = { hooks: { beforeTick: [], beforeMerge: [] }, release: true, inbox: "flow", ci: "npm run ci", settle: true, cleanup: true };
+  const defaults = { project: null, hooks: { beforeTick: [], beforeMerge: [] }, release: true, inbox: "flow", ci: "npm run ci", settle: true, cleanup: true };
   let src = text;
   if (src == null) {
     try {
@@ -307,6 +309,7 @@ export function flowConfig(text = null) {
   }
   const list = (v) => (Array.isArray(v) ? v.filter((c) => typeof c === "string" && c.trim()) : []);
   return {
+    project: typeof j.project === "string" && /^[\w.-]+$/.test(j.project) ? j.project : null,
     hooks: { beforeTick: list(j.hooks?.beforeTick), beforeMerge: list(j.hooks?.beforeMerge) },
     release: j.release !== false,
     inbox: j.inbox === "external" ? "external" : "flow",

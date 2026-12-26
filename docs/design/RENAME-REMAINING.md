@@ -8,7 +8,7 @@
 
 ## 1. GitHub 组织与仓库
 
-- **现状：** `versekit-labs/versekit`。目标组织名和仓库名待定，**没有查过是否可用**。
+- **现状：** 2026-12-26 已从 `versekit-labs/versekit` 转移到 `hifabu/hifabu`，仓库 ID、分支、标签、issue、规则都核对一致。旧组织保留，不在旧地址重建仓库。旧的 GitHub Pages 页面随转移失效，不再使用。下面几条是执行前的记录。
 - **涉及：** `README.md` 的安装和插件市场命令、`plugins/hifabu/.claude-plugin/plugin.json`、`plugins/hifabu/README.md`、`plugins/hifabu-src/version.mjs`、`site/download/render.mjs`、`site/plugin/render.mjs`、`site/terms/index.html`、`packages/core/test/hifabu-plugin-publish.test.mjs`、`scripts/ci/brand-allowlist.txt`、`AGENTS.md`，以及各机器的 `origin`。
 - **依赖：** 所有者确认目标名可用并有管理权限。先清点未合并 PR、CI、ruleset 和密钥。先给 Orca 固定项目名（见第 2 项），因为 `bin/orca-flow.mjs` 会从 `origin` 的仓库名推导项目名。
 - **验收：** 新地址能 clone、推分支、跑 CI；README 安装命令和插件市场的新装、更新都通过；旧地址的 clone、raw 下载和永久链接逐个实测，不预设会跳转。

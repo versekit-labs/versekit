@@ -52,7 +52,7 @@ web
 ## Brand Commitments
 - 2026-11-15 用户确认：**视觉连同结构一起重做**，旧的「出港牌」外观（深蓝侧栏 + 冷灰）作废。新方向已定：安静的工作台，参考 Things 3（"今天"的安静）、Linear（一行一个对象、状态小而清楚）、YouTube Studio（数字都和平时比）；暖白场地、墨色主按钮，黄只表示"等你处理"、红只表示"出了问题"、绿只表示"比平时好/正常"。避开装饰性隐喻、卡片墙、跨平台相加的大数字。见 `DESIGN.md`。
 - 不得抄袭 Postiz 的配色（紫色强调 + 近黑底）。
-- 产品名 `Hifabu`，命令前缀 `hifabu`，GitHub 组织 `versekit-labs`。应用图标 `docs/brand/hifabu-icon-1024.png`（TikTok 应用用）。
+- 产品名 `Hifabu`，命令前缀 `hifabu`，GitHub 仓库 `hifabu/hifabu`。应用图标 `docs/brand/hifabu-icon-1024.png`（TikTok 应用用）。
 
 ## Evidence on Hand
 - `docs/PRD.md` v0.2（权威产品定义）、`docs/BLUEPRINT.md` v1.1、ADR-0002、ADR-0003、ADR-0004、ADR-0005（后三篇是提议）、`docs/research/platform-rules.md`。

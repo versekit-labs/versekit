@@ -1,11 +1,11 @@
 {
   "name": "hifabu",
   "displayName": "Hifabu",
-  "version": "0.3.34",
+  "version": "0.3.35",
   "description": "Hand finished videos from Claude Code to your Hifabu publishing computer for confirmation.",
   "author": { "name": "Hifabu", "url": "https://hifabu.com" },
   "homepage": "https://hifabu.com/plugin/",
-  "repository": "https://github.com/versekit-labs/versekit",
+  "repository": "https://github.com/hifabu/hifabu",
   "license": "MIT",
   "keywords": ["video", "publishing", "handoff"],
   "engines": { "claude-code": ">=2.1.292" },
