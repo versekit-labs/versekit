@@ -1,10 +1,11 @@
 // Login Kit for Desktop：本机临时端口接回调 + PKCE + state 校验；token 存本地凭证目录并在过期前续期。
 
 import { createServer } from "node:http";
+import { clearRefreshState, fingerprint, readLogoutMark, readRefreshState, withCredentialLock, withCredentialSave, writeRefreshState } from "../../core/src/credential-lock.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, authBase, credentialRefFor, readTokensAsync, requireClientCredentials, withClientCredentials, writeTokensAsync } from "./settings.mjs";
+import { SCOPES, authBase, credentialPath, credentialRefFor, readTokensAsync, requireClientCredentials, withClientCredentials, writeTokensAsync } from "./settings.mjs";
 import { tiktokAppRevision } from "../../core/src/store.mjs";
 
 export const CALLBACK_PATH = "/callback/tiktok/";
@@ -106,7 +107,11 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     if (revision !== tiktokAppRevision()) throw new AdapterError("auth", "TikTok 应用凭证已更换，请重新授权");
     const ref = credentialRefFor(accountId, revision);
     const now = Date.now();
-    await writeTokensAsync(ref, { ...tokenRecord(token, now, { profile, previous: null }), app_revision: revision });
+    const file = credentialPath(ref);
+    await withCredentialSave(file, async () => {
+      await writeTokensAsync(ref, { ...tokenRecord(token, now, { profile, previous: null }), app_revision: revision });
+      clearRefreshState(file);
+    }, { signal });
     return {
       accountId,
       credentialRef: ref,
@@ -140,52 +145,103 @@ function tokenRecord(token, now, { profile, previous }) {
     scope: token.scope ?? previous?.scope ?? SCOPES.join(","),
     access_token: token.access_token,
     expires_at: now + Number(token.expires_in ?? 0) * 1000,
-    refresh_token: token.refresh_token ?? previous?.refresh_token ?? null,
+    // 没给新的 refresh_token 就记为没有：旧的可能已经作废，不能当成续好的长期凭证。
+    refresh_token: token.refresh_token ?? null,
     refresh_expires_at: token.refresh_expires_in != null ? now + Number(token.refresh_expires_in) * 1000 : previous?.refresh_expires_at ?? null,
     profile: profile ?? previous?.profile ?? null,
     updated_at: now,
   };
 }
 
-const refreshing = new Map();
+const relogin = (why) => new AdapterError("auth", `TikTok 需要重新登录（${why}）：到系统页重新连接`);
+/** 续期期间别处重新授权或退出过，就不是同一份了。 */
+const sameCredential = (a, b) => a?.refresh_token === b.refresh_token && a?.access_token === b.access_token;
+/** 这些错误说明请求没发出去：建连接阶段就失败了。 */
+const NOT_SENT = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT", "PROXY_REJECTED"]);
+function notSent(err) {
+  if (err.code !== "network_unreachable") return false;
+  const cause = err.cause?.cause ?? err.cause;
+  return cause?.syscall === "connect" || NOT_SENT.has(cause?.code);
+}
+const tokenUnused = (err) => err.tokenUnused === true || err.code === "quota" || notSent(err);
 
 /**
  * 返回一个可用的 access_token：离过期不到 5 分钟就用 refresh_token 续期并写回（refresh_token 可能轮换）。
- * 没授权过、refresh_token 过期、续期被拒 → AdapterError("auth")，core 据此转「需要重新登录」。
+ * 同一份凭证跨进程一次只有一个续期在跑；等到的一方先重新读凭证和应用版本，换过了就直接用。
+ * 上次续期可能已经送达却没保存下来时：mode "auto" 要求重新授权，"legacy" 只再试一次。
+ * 没授权过、refresh_token 过期或被拒 → AdapterError("auth")，core 据此转「需要重新登录」。
  */
 export const ensureAccessToken = (credentialRef, options) =>
   withClientCredentials(() => accessToken(credentialRef, options));
 
-async function accessToken(credentialRef, { now = Date.now(), signal } = {}) {
-  const relogin = (why) => new AdapterError("auth", `TikTok 需要重新登录（${why}）：到系统页重新连接`);
-  const rec = credentialRef ? await readTokensAsync(credentialRef) : null;
-  if (!rec?.access_token) throw relogin("这个账号还没有授权");
-  const revision = tiktokAppRevision();
-  if ((rec.app_revision ?? null) !== revision) throw relogin("应用凭证已更换");
-  if (rec.expires_at - now > REFRESH_MARGIN_MS) return { token: rec.access_token, record: rec };
-  if (!rec.refresh_token || (rec.refresh_expires_at && rec.refresh_expires_at <= now)) throw relogin("续期令牌已过期");
+async function accessToken(credentialRef, { now, signal, mode = "legacy", lockTimeoutMs } = {}) {
+  const usable = (record) => ({ token: record.access_token, record });
+  const read = async () => {
+    const record = credentialRef ? await readTokensAsync(credentialRef) : null;
+    if (!record?.access_token) throw relogin("这个账号还没有授权");
+    if ((record.app_revision ?? null) !== tiktokAppRevision()) throw relogin("应用凭证已更换");
+    return record;
+  };
+  const rec = await read();
+  if (rec.expires_at - (now ?? Date.now()) > REFRESH_MARGIN_MS) return usable(rec);
 
-  if (!refreshing.has(credentialRef)) {
-    const job = (async () => {
-      const { clientKey, clientSecret } = requireClientCredentials();
-      let token;
-      try {
-        token = await callToken(
-          { client_key: clientKey, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: rec.refresh_token },
-          { signal },
-        );
-      } catch (err) {
-        // 续期被拒（令牌被撤销、过期）= 需要重新登录；网络与限流照原样抛，不要误判成掉线。
-        if (err instanceof AdapterError && ["platform_reject", "auth"].includes(err.code)) throw relogin("续期失败：" + err.message);
-        throw err;
+  const file = credentialPath(credentialRef);
+  return withCredentialLock(file, async () => {
+    const latest = await read();
+    const at = now ?? Date.now();
+    const renewed = latest.access_token !== rec.access_token && latest.expires_at > at;
+    if (renewed || latest.expires_at - at > REFRESH_MARGIN_MS) return usable(latest);
+    if (!latest.refresh_token || (latest.refresh_expires_at && latest.refresh_expires_at <= at)) throw relogin("续期令牌已过期");
+
+    const revision = tiktokAppRevision();
+    const { clientKey, clientSecret } = requireClientCredentials();
+    const version = fingerprint(latest.refresh_token);
+    const prior = await readRefreshState(file, version);
+    if (prior?.status === "rejected") throw relogin("续期令牌已失效");
+    if (prior && (mode === "auto" || prior.recoveries >= 1)) throw relogin("上次续期结果不明");
+    signal?.throwIfAborted();
+    // 发请求之前先记下：进程在这之后死掉，下一个拿到锁的知道这份令牌可能已经用过。
+    await writeRefreshState(file, { version, status: "pending", recoveries: prior ? prior.recoveries + 1 : 0 });
+
+    const logoutMark = await readLogoutMark(file);
+    // 迟到的结果不能盖掉别处刚保存的授权。
+    const settle = (write) => withCredentialSave(file, async () => {
+      const current = await readTokensAsync(credentialRef);
+      if (sameCredential(current, latest)) {
+        const result = await write();
+        if (await readLogoutMark(file) !== logoutMark) throw relogin("已退出登录");
+        return result;
       }
+      await read();
+      return usable(current);
+    }, { timeoutMs: lockTimeoutMs });
+
+    let token;
+    try {
+      token = await callToken(
+        { client_key: clientKey, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: latest.refresh_token },
+        { signal },
+      );
+    } catch (err) {
+      if (err.tokenInvalid) {
+        return settle(async () => {
+          await writeRefreshState(file, { version, status: "rejected" });
+          throw relogin("续期失败：" + err.message);
+        });
+      }
+      // 令牌肯定没用掉时撤回本次记录；其余（超时、断线、5xx）保留为结果不明。
+      if (tokenUnused(err)) {
+        if (prior) await writeRefreshState(file, prior);
+        else clearRefreshState(file);
+      }
+      throw err;
+    }
+    return settle(async () => {
       if (revision !== tiktokAppRevision()) throw relogin("应用凭证已更换");
-      const next = { ...tokenRecord(token, Date.now(), { profile: null, previous: rec }), app_revision: revision };
+      const next = { ...tokenRecord(token, Date.now(), { profile: null, previous: latest }), app_revision: revision };
       await writeTokensAsync(credentialRef, next);
-      return next;
-    })().finally(() => refreshing.delete(credentialRef));
-    refreshing.set(credentialRef, job);
-  }
-  const record = await refreshing.get(credentialRef);
-  return { token: record.access_token, record };
+      clearRefreshState(file);
+      return usable(next);
+    });
+  }, { signal, timeoutMs: lockTimeoutMs });
 }
