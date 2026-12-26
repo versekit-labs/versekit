@@ -26,15 +26,19 @@ import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFei
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, readCreatorId } from "./login-xhs.mjs";
-import { doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
+import { NETWORK_LABELS, readNetworkDoctor, doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
 import channelFeishu from "../../channel-feishu/src/index.mjs";
 import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
-import { call, send, ensureDaemon } from "./client.mjs";
+import { call, callNetworkDoctor, send, ensureDaemon } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
 import { formatBytes } from "../../relay/src/status.mjs";
 import { parseArgv, loginCommandOf, VALUE_FLAGS } from "./argv.mjs";
 import { finishWindowLogin, fallbackLoginStatus } from "./login-web.mjs";
+import { proxyFor as youtubeProxyFor } from "../../adapter-youtube/src/proxy.mjs";
+import { apiBase as youtubeApi, tokenBase as youtubeToken, analyticsBase as youtubeAnalytics } from "../../adapter-youtube/src/settings.mjs";
+import { proxyFor as tiktokProxyFor } from "../../adapter-tiktok-api/src/proxy.mjs";
+import { apiBase as tiktokApi } from "../../adapter-tiktok-api/src/settings.mjs";
 import { LOGIN_PAGE as SHIPINHAO_LOGIN } from "../../adapter-shipinhao/src/login.mjs";
 import { createRelayUploadQueue } from "./relay-upload.mjs";
 import * as service from "./service.mjs";
@@ -142,10 +146,22 @@ function cmdNow() {
   return data;
 }
 
-async function doctorReport() {
+const networkDoctor = ({ includeAddresses = false } = {}) => readNetworkDoctor({
+  official: {
+    youtube: { proxyFor: youtubeProxyFor, targets: () => [youtubeApi(), youtubeToken(), youtubeAnalytics()] },
+    tiktokApi: { proxyFor: tiktokProxyFor, targets: () => [tiktokApi()] },
+  },
+  includeAddresses,
+});
+
+async function daemonDoctorReport() {
+  const { network } = await networkDoctor();
+  return doctorReport(network, daemonSocketAddress());
+}
+
+async function doctorReport(network, daemonAddress) {
   const loaded = await loadAdapters();
-  let daemonAddress;
-  if (process.platform === "win32") {
+  if (daemonAddress === undefined && process.platform === "win32") {
     const socketPath = paths().socket;
     daemonAddress = readDaemonReady(socketPath) && await probeDaemonSocket(socketPath) === "listening"
       ? daemonSocketAddress(socketPath)
@@ -155,6 +171,7 @@ async function doctorReport() {
     browserReady,
     browser: { profile: PROFILE, port: PORT },
     daemonAddress,
+    network,
     adapters: loaded.adapters,
     adapterErrors: loaded.errors,
   });
@@ -168,11 +185,15 @@ async function doctorReport() {
 }
 
 async function cmdDoctor() {
-  const data = await doctorReport();
+  const { network, addresses } = await callNetworkDoctor({ human });
+  const data = await doctorReport(network);
   if (human) {
     for (const c of data.checks) {
       console.log(`${c.ok ? "✓" : "✗"} ${c.id.padEnd(18)}${c.detail}`);
       if (!c.ok && c.next) console.log(`  ${" ".repeat(19)}→ ${c.next}`);
+    }
+    for (const [key, address] of Object.entries(addresses ?? {})) {
+      console.log(`  ${NETWORK_LABELS[key]}代理 ${address.host}:${address.port}`);
     }
     console.log(`\n${data.passed}/${data.total} 项通过`);
   } else out(data);
@@ -352,7 +373,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
   const core = createCoreHandlers({
     adapters,
     log,
-    doctor: doctorReport,
+    doctor: daemonDoctorReport,
     // 更新要停掉守护进程本身，所以交给脱离它的 `hifabu update --now`（#217）。
     updater: service.installLayout().installed ? { apply: () => startManualUpdate(log) } : null,
     uploadQueue,
@@ -841,8 +862,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
       if (!binding) throw new Error("还没有接飞书：先在系统页「通知」里接上");
       return sendTestCard(binding);
     },
-    // 控制台的「自检」页与 CLI 用的是同一份检查，避免「网页说没问题、命令行说有问题」。
-    doctor: () => doctorReport(),
+    doctor: daemonDoctorReport,
 
     /**
      * 「重新授权」要有实际动作：在这个账号自己的 Chrome profile 里打开登录页，
@@ -976,7 +996,7 @@ async function cmdServe() {
     apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
     busy: activeLogins,
   } : null;
-  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: doctorReport, offline, autoUpdate, inbox, statsAccess: publisherStatsAccess });
+  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: daemonDoctorReport, networkDoctor, offline, autoUpdate, inbox, statsAccess: publisherStatsAccess });
   void handlers.reportPublisherGroups();
   uploadQueue.start();
   if (offline) log("离线模式：不会访问任何平台");
