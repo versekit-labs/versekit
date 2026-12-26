@@ -54,10 +54,12 @@ test("ACC-v3-cal-08 只返回 [from, to] 里的，并只限当前组", () => {
   const before = pub(w, accB, { scheduledAt: at(2) });
   pub(w, accOther, { scheduledAt: at(5, 13) });
   const rows = range(at(4), at(6)).rows;
-  assert.deepEqual(rows.map((r) => r.id), [inside]);
-  assert.equal(rows[0].title, "范围");
-  assert.equal(rows[0].cutTitle, "范围成片");
-  assert.ok(!range(at(4), at(6)).rows.some((r) => r.id === before));
+  // 同一作品在范围外、还能改时间的稿一并返回（合卡用）；别的组的不带。
+  assert.deepEqual(rows.map((r) => r.id), [before, inside]);
+  assert.equal(rows[1].title, "范围");
+  assert.equal(rows[1].cutTitle, "范围成片");
+  // 范围里没有这个作品，就不把它带进来。
+  assert.deepEqual(range(at(7), at(8)).rows, []);
   assert.throws(() => h["publish.list"]({ from: at(1) }), /同时给/);
   // 不给范围时老行为不变
   assert.ok(Array.isArray(h["publish.list"]({}).rows));
@@ -115,4 +117,16 @@ test("ACC-v3-cal-06 额度的上限就是排期用的那条规则，超了的和
   // 别的组、没有稿子的平台不出现
   assert.ok(!dayUsage({ from: at(day, 0), to: at(day, 23), groupId: group.id }).some((x) => x.platform === "bilibili"));
   updateConfig({ plan: { rules: { platforms: { tiktok: { daily_cap: 10, min_gap_minutes: 10 } } } } });
+});
+
+test("ACC-v3-cal-08 条数上限不截断整卡：范围内被截掉的可改期稿也补回来", () => {
+  const w = newWork("整卡");
+  const first = pub(w, acc, { scheduledAt: new Date(2030, 5, 1, 0).getTime() });
+  const beyond = pub(w, accB, { scheduledAt: new Date(2030, 5, 20).getTime() });
+  const filler = newWork("占满");
+  const insert = conn().prepare("INSERT INTO publish (id, work_id, account_id, state, published_at, created_at, updated_at) VALUES (?,?,?,'published',?,1,1)");
+  for (let i = 0; i < 2000; i++) insert.run(`pub_fill${i}`, filler.id, acc, new Date(2030, 5, 2).getTime() + i);
+  const ids = range(new Date(2030, 5, 1).getTime(), new Date(2030, 5, 30).getTime()).rows.map((r) => r.id);
+  assert.ok(ids.includes(first));
+  assert.ok(ids.includes(beyond));
 });

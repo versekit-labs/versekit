@@ -296,6 +296,8 @@ video.cv{pointer-events:none}
   .app .grp{flex:1 1 100%;margin:0}
   .app .grp .menu{position:static;margin-top:4px;min-width:0}
   .app .hd .r{margin-left:0}
+  /* 作品页内容少时（日历），单列外壳不把侧栏行拉高，页头上面不留大块空白。 */
+  body[data-page=works] .app{grid-template-rows:auto 1fr}
 }.st.res{font-weight:600;color:var(--ink)}
 .st.res .x{font-size:14px}
 

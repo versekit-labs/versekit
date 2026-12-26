@@ -57,16 +57,8 @@
 .wcard:hover{background:var(--hover)}
 .wcard.wait{border-color:var(--mark-line);background:var(--mark-bg)}
 .wcard.bad{border-color:var(--bad-line);background:var(--bad-bg)}
-.wcard .e1{display:flex;align-items:center;flex-wrap:wrap;gap:3px 4px;font-size:12px;color:var(--ink2)}
-.wcard .pfs{display:inline-flex;gap:2px;flex-wrap:wrap;margin-left:auto}
-.mcard .pfs{display:flex;gap:3px;flex-wrap:wrap;margin-top:5px}
-.wcard .pf,.mcard .pf{width:16px;height:16px;border-radius:4px}
-.wcard .pf::before,.mcard .pf::before{width:10px;height:10px}
-.wcard .pf.xhs::before,.mcard .pf.xhs::before{width:13px;height:13px}
-.wcard .pf.yt::before,.mcard .pf.yt::before{width:11px;height:11px}
 .wcard .sdot,.mcard .sdot,.qover .sdot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:var(--mark);box-shadow:inset 0 0 0 1px #b99700}
 .wcard .sdot.bad,.mcard .sdot.bad{background:var(--bad);box-shadow:none}
-.wcard .tt{display:block;font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
 .wcard .pz{display:block;font-size:12px;color:var(--ink2)}
 .qover{display:flex;align-items:center;min-height:32px;max-width:100%;padding:0;border:0;background:none;font:inherit;font-size:12px;font-weight:600;color:var(--bad);text-align:left;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
 .qlist{margin-bottom:10px;padding:10px 14px;border:1px solid var(--bad-line);border-radius:var(--r);background:var(--bad-bg);font-size:13px}
@@ -76,7 +68,7 @@
 .agenda{display:none}
 .agenda .ad{display:flex;align-items:center;flex-wrap:wrap;gap:0 8px;margin:14px 0 6px;font-size:12px;color:var(--ink2)}
 .agenda .wcard{margin-bottom:6px;padding:8px 10px}
-/* 月视图（ACC-layout-06）：七列月历，卡片放在发布那一天。窄屏卡片只留标志。 */
+/* 月视图（ACC-layout-06）：七列月历，卡片放在发布那一天。窄屏照样写名字；640px 以下换成按天列出。 */
 .mo{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--line);border-radius:var(--r-lg);background:var(--paper);overflow:hidden}
 .mo .mh{padding:6px 8px;font-size:12px;color:var(--ink2)}
 .mo .mc{display:flex;flex-direction:column;gap:4px;min-width:0;min-height:104px;padding:4px;border-top:1px solid var(--line2);border-left:1px solid var(--line2)}
@@ -91,8 +83,6 @@
 .mcard:hover{background:var(--hover)}
 .mcard.wait{border-color:var(--mark-line);background:var(--mark-bg)}
 .mcard.bad{border-color:var(--bad-line);background:var(--bad-bg)}
-.mcard .e1{display:flex;align-items:center;gap:4px;min-width:0}
-.mcard .tt{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .mcard .pz{display:block;font-size:12px;color:var(--ink2)}
 @media (max-width:860px){
   .wk{display:none}
@@ -100,10 +90,6 @@
   .mo .mh{padding:6px 0;text-align:center}
   .mo .mc{min-height:72px;padding:2px}
   .mn{width:auto;justify-content:center;padding:0}
-  .mcard{position:relative;padding:3px 1px}
-  .mcard .e1{justify-content:center}
-  .mcard .tt,.mcard .pz{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-  .mcard .pfs{justify-content:center;gap:2px;margin-top:2px}
   .mmore{justify-content:center;padding:0;text-align:center}
   .app .calnav{flex-wrap:wrap}
   .app .works-hd .r{margin-left:auto}
@@ -114,6 +100,68 @@
   .wrow .pfs{max-width:100%}
   .wrow .say{flex-basis:100%;white-space:normal}
 }
+/* 卡片：周、月同一种。名字、时间、标志，按这个顺序。整张卡可点进作品，时间单独可点（ACC-cal-edit-03）。 */
+.wcard,.mcard{position:relative;padding:6px 7px}
+.wcard .tt,.mcard .tt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;margin:0;font-size:13px;line-height:1.35;font-weight:600;white-space:normal;overflow:hidden;overflow-wrap:anywhere;color:var(--ink);text-decoration:none}
+.tt::after{content:"";position:absolute;inset:0;border-radius:7px}
+.tt:focus-visible{outline:0}.tt:focus-visible::after{outline:2px solid var(--ink);outline-offset:1px}
+.ver{display:block;font-size:12px;line-height:1.35;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{display:flex;align-items:center;flex-wrap:wrap;gap:0 5px;min-height:24px;font-size:12px;color:var(--ink2);font-variant-numeric:tabular-nums}
+.tm{position:relative;z-index:1}
+.wk .wcard{position:relative;z-index:2}
+button.tm{min-height:32px;min-width:44px;margin:-4px -5px;padding:0 5px;border:0;border-radius:7px;background:none;font:inherit;color:var(--ink);text-align:left;text-decoration:underline dotted var(--ink3);text-underline-offset:4px;cursor:pointer}
+button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-decoration:underline}
+.meta .pfs{display:inline-flex;flex-wrap:wrap;gap:2px;margin:0 0 0 auto}
+.wcard .pf,.mcard .pf{width:14px;height:14px;border-radius:4px}
+.wcard .pf::before,.mcard .pf::before{width:9px;height:9px}
+.wcard .pf.xhs::before,.mcard .pf.xhs::before{width:11px;height:11px}
+.wcard .pf.yt::before,.mcard .pf.yt::before{width:10px;height:10px}
+.mix{display:block;font-size:12px;line-height:1.35;color:var(--ink2)}
+.molist{display:none}
+.agenda .wcard,.molist .mcard{margin-bottom:6px;padding:8px 10px}
+.agenda .tt,.molist .tt{font-size:14px}
+.agenda .meta .pfs,.molist .meta .pfs{margin-left:6px}
+.molist .ad{display:flex;align-items:center;gap:8px;margin:14px 0 6px;font-size:12px;color:var(--ink2)}
+.molist .old{min-height:36px}
+@media (max-width:640px){.mo{display:none}.molist{display:block}}
+/* 改时间的小窗；640px 以下是底部面板（ACC-cal-edit-05） */
+.tp{position:absolute;z-index:25;width:300px;padding:14px;border:1px solid var(--ctl);border-radius:12px;background:var(--paper);box-shadow:0 10px 28px rgb(26 28 31/.18);font-size:13px}
+.tp h2{margin:0;font-size:14px;line-height:1.4;font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--ink)}
+.tp .who{margin:4px 0 0;color:var(--ink2);line-height:1.5}
+.tp .f{display:grid;grid-template-columns:1.35fr 1fr;gap:8px;margin-top:12px}
+.tp label{display:grid;gap:4px;font-size:12px;color:var(--ink2);min-width:0}
+.tp input{box-sizing:border-box;width:100%;height:36px;min-width:0;padding:0 8px;border:1px solid var(--ctl);border-radius:7px;background:var(--paper);color:var(--ink);font:inherit;font-size:14px}
+.tp input[aria-invalid=true]{border-color:var(--bad)}
+.tp .err{display:block;margin:10px 0 0;color:var(--bad);line-height:1.5}
+.tp .use{min-height:32px;padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--ink);text-align:left;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.tp .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.tp .btn{min-height:34px;padding:0 12px;border-radius:7px;border:1px solid var(--ctl);background:var(--paper);font-size:13px}
+.tp .btn.pri{background:var(--ink);border-color:var(--ink);color:#fffffe;font-weight:600}
+.tp .btn:disabled{opacity:.45;cursor:default}
+@media (max-width:640px){.tp{position:fixed;left:0!important;right:0;top:auto!important;bottom:0;width:auto;max-height:100vh;overflow:auto;padding:18px 16px 22px;border-radius:14px 14px 0 0}.tp input{height:44px;font-size:16px}.tp .btn,.tp .use{min-height:44px}.tp .acts .btn{flex:1}}
+/* 拖动 */
+.dragging .calnav{position:sticky;top:0;z-index:6;background:var(--bg);padding-block:8px;margin-block:-8px 0}
+.can{cursor:grab;touch-action:auto;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}
+.dragging,.dragging *{cursor:grabbing!important}
+.dragging.no,.dragging.no *{cursor:not-allowed!important}
+.src{opacity:.38}
+.ghost{position:fixed;z-index:30;left:0;top:0;pointer-events:none;box-shadow:0 10px 28px rgb(26 28 31/.2)}
+.ghost .to{display:block;font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap}
+.dragging.no .ghost .to{color:var(--bad)}
+.wk>.cell.drop,.mo .mc.drop{background:var(--hover);box-shadow:inset 0 0 0 2px var(--ink)}
+.calnav .btn.arm{background:var(--ink);color:#fffffe}
+.saving{opacity:.6}
+.moved{box-shadow:0 0 0 2px var(--ink)}
+/* 改完的结果 */
+.rtoast{position:fixed;z-index:20;left:50%;bottom:24px;transform:translateX(-50%);width:max-content;max-width:min(680px,calc(100vw - 32px));display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;padding:10px 10px 10px 16px;border-radius:12px;background:var(--ink);color:#fffffe;font-size:14px;box-shadow:0 10px 28px rgb(26 28 31/.2)}
+.rtoast p{margin:0;flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
+.rtoast .a{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.rtoast button{min-height:34px;padding:0 12px;border:0;border-radius:8px;background:none;color:inherit;font-size:14px}
+.rtoast button:hover{background:rgb(255 255 255/.12)}
+.rtoast .go{background:#fffffe;color:#1a1c1f;font-weight:600}.rtoast .go:hover{background:#e3e3df}
+.rtoast :focus-visible{outline-color:#fffffe}
+@media (max-width:640px){.rtoast button{min-height:44px}}
+@media (prefers-reduced-motion:no-preference){.ghost.back{transition:transform .22s cubic-bezier(.16,1,.3,1)}}
 </style>
 </head>
 <body data-page="works">
@@ -167,7 +215,12 @@
     return { view, off: Number.parseInt(h.get("off") ?? "0", 10) || 0 };
   };
   const { view: v0, off: o0 } = readHash();
-  const state = { works: [], filter: "all", q: "", view: v0, off: o0, cal: null, calKey: null, over: null, overQuota: [] };
+  const state = {
+    works: [], filter: "all", q: "", view: v0, off: o0, cal: null, calKey: null, over: null, overQuota: [],
+    cards: new Map(), rows: [], old: false,
+    // 改时间：打开的小窗、正在拖的卡、提交中、结果还没查清的请求、刚改过的稿。
+    pop: null, press: null, drag: null, skipClick: false, busy: false, saving: new Set(), moved: new Set(), unsure: [], toast: null,
+  };
   const keyOf = (w) => w.status?.key ?? "none";
 
   const isPublished = (p) => PUBLISHED.has(p.state) && !(forcedPrivate(p) && p.ackedAt == null);
@@ -301,6 +354,27 @@
     return "";
   }
 
+  const hm = (d) => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  /** 本机钟面，不带时区换算：2026-12-24T20:00。 */
+  const wallText = (t) => { const d = new Date(t); return `${dayOf(d)}T${hm(d)}`; };
+  const fullTime = (t) => { const d = new Date(t); return `${md(d)} ${WDS[(d.getDay() + 6) % 7]} ${hm(d)}`; };
+  const nameOf = (rs) => [...new Set(rs.map((r) => pfName(r.platform)))].join("、");
+
+  /**
+   * 收卡（ACC-cal-edit-01、02）。能不能改只看日历读数的 reschedulable：能改的同一作品合一张，放在最早的时间；
+   * 其余留在各自的时间。splitByCut 的作品按成片分卡。
+   */
+  function cardsOf(rows) {
+    const by = new Map();
+    for (const r of rows) {
+      const scope = `${r.workId}|${r.splitByCut ? r.cutId : ""}`;
+      const key = r.reschedulable ? `m|${scope}` : `s|${scope}|${Math.floor(r.at / 60000)}|${r.cal}|${r.paused}|${r.rescheduleReason ?? ""}`;
+      (by.get(key) ?? by.set(key, []).get(key)).push(r);
+    }
+    return [...by].map(([key, rs]) => ({ key, rows: rs, movable: Boolean(rs[0].reschedulable), at: Math.min(...rs.map((r) => r.at)) }))
+      .sort((a, b) => a.at - b.at || (a.key < b.key ? -1 : 1));
+  }
+
   /** 一张卡的底色、读屏说明和平台标志。等人处理的黄底，出了问题的红底，其余白底。 */
   function cardParts(rs) {
     const bad = rs.some((r) => r.cal === "bad");
@@ -312,46 +386,58 @@
     return {
       cls: cls ? " " + cls : "",
       paused,
-      dot: cls ? `<i class="sdot${bad ? " bad" : ""}" aria-hidden="true"></i>` : "",
+      dot: cls ? `<i class="sdot${bad ? " bad" : ""}" title="${bad ? "出了问题" : paused ? "暂停中" : "等你确认"}" aria-hidden="true"></i>` : "",
       logos: rs.map((r, i) => pfBadge(r.platform, r.cal === "bad" ? "err" : "", tips[i])).join(""),
       href: evHref({ workId: rs[0].workId, cutId: cut }),
       title: `${esc(rs[0].title)}&#10;${esc(rs.map((r, i) => `${pfName(r.platform)} ${tips[i]}`).join("；"))}`,
     };
   }
 
-  /** 周视图的一张卡：这个视频在这个钟点要发的平台。 */
-  function weekCard(rs) {
+  const touches = (rows, ids) => rows.some((r) => ids.has(r.id));
+  const unsureIds = () => new Set(state.unsure.flatMap((job) => job.request.items.map((i) => i.publishId)));
+
+  /** 周、月同一种卡：作品名、时间、平台标志（ACC-cal-edit-03）。 */
+  function cardHtml(card, kind) {
+    const { rows: rs, movable, at } = card;
     const c = cardParts(rs);
-    return `<a class="wcard${c.cls}" href="${c.href}" title="${c.title}">` +
-      `<span class="e1">${c.dot}<span class="tm">${when(rs[0].at).t}</span><span class="pfs">${c.logos}</span></span>` +
-      `<span class="tt">${esc(rs[0].title)}</span>${c.paused ? '<span class="pz">暂停中</span>' : ""}</a>`;
+    const first = rs[0];
+    const version = first.splitByCut && first.cutTitle ? first.cutTitle : "";
+    const name = `${first.title}${version ? ` ${version}` : ""}`;
+    const unsure = touches(rs, unsureIds());
+    const cls = `${kind}card${c.cls}${movable ? " can" : ""}${touches(rs, state.moved) ? " moved" : ""}${touches(rs, state.saving) ? " saving" : ""}${state.drag && touches(rs, state.drag.ids) ? " src" : ""}`;
+    const time = movable
+      ? `<button class="tm" type="button" data-time="${esc(card.key)}" aria-haspopup="dialog" aria-expanded="${state.pop?.key === card.key}" title="改时间" aria-label="${md(new Date(at))} ${when(at).t}，改时间：${esc(name)}">${when(at).t}</button>`
+      : `<span class="tm">${when(at).t}</span>`;
+    const mixed = movable && new Set(rs.map((r) => r.at)).size > 1;
+    // 没发、但现在改不了的：原因用日历读数给的。
+    const why = !movable && ["pending_confirm", "queued"].includes(first.state) ? first.rescheduleReason : null;
+    return `<div class="${cls}" data-card="${esc(card.key)}" title="${c.title}">` +
+      `<a class="tt" href="${c.href}" draggable="false" title="${esc(name)}">${esc(first.title)}</a>` +
+      (version ? `<span class="ver" title="${esc(version)}">${esc(version)}</span>` : "") +
+      `<div class="meta">${c.dot}${time}<span class="pfs">${c.logos}</span></div>` +
+      (mixed ? '<span class="mix">各平台时间不同</span>' : "") +
+      (c.paused ? '<span class="pz">暂停中</span>' : "") +
+      (why ? `<span class="pz">${esc(why)}</span>` : "") +
+      (unsure ? '<span class="pz">还不确定有没有存上</span>' : "") +
+      "</div>";
   }
 
-  /** 月视图的一张卡：这个视频当天发的平台。 */
-  function monthCard(rs) {
-    const c = cardParts(rs);
-    return `<a class="mcard${c.cls}" href="${c.href}" title="${c.title}">` +
-      `<span class="e1">${c.dot}<span class="tt">${esc(rs[0].title)}</span></span>` +
-      `<span class="pfs">${c.logos}</span>${c.paused ? '<span class="pz">暂停中</span>' : ""}</a>`;
-  }
-
-  const byWork = (rows) => {
-    const by = new Map();
-    for (const r of rows) (by.get(r.workId) ?? by.set(r.workId, []).get(r.workId)).push(r);
-    return [...by.values()];
+  /** 卡片按它自己的时间落在哪一天。 */
+  const cardsByDay = (cards) => {
+    const by = {};
+    for (const card of cards) (by[dayOf(new Date(card.at))] ??= []).push(card);
+    return by;
   };
-
-  /** 同一个钟点里同一个作品收成一张卡。 */
-  const hourCards = (rows) => byWork(rows).map(weekCard).join("");
+  const rowCount = (cards) => cards.reduce((n, card) => n + card.rows.length, 0);
 
   const DEFAULT_HOURS = [8, 22];
 
-  function drawWeek({ days }, byDay) {
+  function drawWeek({ days }, byDay, byCard) {
     const now = new Date(), tk = dayOf(now), nowHour = now.getHours();
-    const all = days.flatMap((d) => byDay[dayOf(d)] ?? []);
-    const hours = all.map((r) => new Date(r.at).getHours());
+    const all = days.flatMap((d) => byCard[dayOf(d)] ?? []);
+    const hours = all.map((c) => new Date(c.at).getHours());
     const lo = Math.min(DEFAULT_HOURS[0], ...hours), hi = Math.max(DEFAULT_HOURS[1], ...hours);
-    document.getElementById("count").textContent = `这一周 ${all.length} 条`;
+    document.getElementById("count").textContent = `这一周 ${rowCount(all)} 条`;
     document.getElementById("calnav").innerHTML = `<button class="btn" type="button" data-go="-1" aria-label="上一周">‹</button><b>${md(days[0])} – ${md(days[6])}</b><button class="btn" type="button" data-go="1" aria-label="下一周">›</button><button class="btn" type="button" data-go="0"${state.off ? "" : " disabled"}>今天</button>${all.length ? "" : '<span class="sub">这一周没有安排</span>'}`;
 
     const keys = days.map(dayOf);
@@ -365,18 +451,17 @@
     const thisWeek = keys.includes(tk);
     for (let h = lo; h <= hi; h++) {
       grid += `<div class="hr${thisWeek && h < nowHour ? " past" : ""}">${p2(h)}:00</div>` + keys.map((k) => {
-        const rs = (byDay[k] ?? []).filter((r) => new Date(r.at).getHours() === h);
+        const cards = (byCard[k] ?? []).filter((c) => new Date(c.at).getHours() === h);
         const isNow = k === tk && h === nowRow;
         const past = k < tk || (k === tk && h < nowHour);
-        return `<div class="cell${k === tk ? " today" : ""}${past ? " past" : ""}${isNow ? " now" : ""}" data-date="${k}" data-hour="${h}"${isNow ? ` style="--at:${nowAt}%"` : ""}>${isNow ? '<span class="sr">现在</span>' : ""}${hourCards(rs)}</div>`;
+        return `<div class="cell${k === tk ? " today" : ""}${past ? " past" : ""}${isNow ? " now" : ""}" data-date="${k}" data-hour="${h}"${isNow ? ` style="--at:${nowAt}%"` : ""}>${isNow ? '<span class="sr">现在</span>' : ""}${cards.map((c) => cardHtml(c, "w")).join("")}</div>`;
       }).join("");
     }
 
     const agenda = days.map((d, i) => {
-      const k = keys[i], rs = byDay[k] ?? [];
-      if (!rs.length && !(k >= tk && overOf(k).length)) return "";
-      const cards = [...new Set(rs.map((r) => new Date(r.at).getHours()))].sort((a, b) => a - b)
-        .map((h) => hourCards(rs.filter((r) => new Date(r.at).getHours() === h))).join("");
+      const k = keys[i], cs = byCard[k] ?? [];
+      if (!cs.length && !(k >= tk && overOf(k).length)) return "";
+      const cards = cs.map((c) => cardHtml(c, "w")).join("");
       return `<section data-date="${k}"><div class="ad${k === tk ? " today" : ""}"><span class="wh${k === tk ? " today" : ""}">${dayHead(d, i)}</span>${k === tk ? "<span>今天</span>" : ""}${hint(k)}</div>${cards}</section>`;
     }).join("");
 
@@ -385,23 +470,35 @@
 
   const MONTH_CARDS = 3;
 
-  function drawMonth({ first, days }, byDay) {
+  function drawMonth({ first, days }, byDay, byCard) {
     const tk = dayOf(today0()), mon = dayOf(first).slice(0, 7);
-    const total = days.filter((d) => dayOf(d).startsWith(mon)).reduce((n, d) => n + (byDay[dayOf(d)]?.length ?? 0), 0);
+    const inMonth = days.filter((d) => dayOf(d).startsWith(mon));
+    const total = inMonth.reduce((n, d) => n + rowCount(byCard[dayOf(d)] ?? []), 0);
     document.getElementById("count").textContent = `这个月 ${total} 条`;
     document.getElementById("calnav").innerHTML = `<button class="btn" type="button" data-go="-1" aria-label="上个月">‹</button><b>${first.getFullYear()} 年 ${first.getMonth() + 1} 月</b><button class="btn" type="button" data-go="1" aria-label="下个月">›</button><button class="btn" type="button" data-go="0"${state.off ? "" : " disabled"}>今天</button>${total ? "" : '<span class="sub">这个月没有安排</span>'}`;
-    // 同一天里要处理的排前面，超出三张的收进「还有 N 个」。
-    const rank = (rs) => Math.min(...rs.map((r) => (r.paused ? RANK.wait : RANK[r.cal])));
+    // 同一天里出了问题和等确认的排前面（刚改过的更靠前，好让人看到结果），超出三张的收进「还有 N 个」。
+    const rank = ({ rows: rs }) => (touches(rs, state.moved) ? -1 : Math.min(...rs.map((r) => (r.paused ? RANK.wait : RANK[r.cal]))));
     const cells = days.map((d) => {
       const k = dayOf(d), wk = weekOff(d);
-      const works = byWork(byDay[k] ?? []).sort((a, b) => rank(a) - rank(b));
+      const cards = [...(byCard[k] ?? [])].sort((a, b) => rank(a) - rank(b));
       const week = `href="#view=week&off=${wk}" data-week="${wk}"`;
       return `<div class="mc${k.startsWith(mon) ? "" : " out"}${k === tk ? " today" : ""}" data-date="${k}">` +
         `<a class="mn" ${week} title="看这一周" aria-label="${md(d)}${k === tk ? "，今天" : ""}，看这一周"><span>${d.getDate()}</span></a>` +
-        works.slice(0, MONTH_CARDS).map(monthCard).join("") +
-        (works.length > MONTH_CARDS ? `<a class="mmore" ${week}>还有 ${works.length - MONTH_CARDS} 个</a>` : "") + "</div>";
+        cards.slice(0, MONTH_CARDS).map((c) => cardHtml(c, "m")).join("") +
+        (cards.length > MONTH_CARDS ? `<a class="mmore" ${week}>还有 ${cards.length - MONTH_CARDS} 个</a>` : "") + "</div>";
     }).join("");
-    document.getElementById("list").innerHTML = `<div class="mo">${WDS.map((n) => `<div class="mh">${n}</div>`).join("")}${cells}</div>`;
+
+    // 640px 以下按天列出；过去已经发布的先收起。
+    const gone = (card) => dayOf(new Date(card.at)) < tk && card.rows.every((r) => r.cal === "pub");
+    const hidden = rowCount(inMonth.flatMap((d) => (byCard[dayOf(d)] ?? []).filter(gone)));
+    const list = inMonth.map((d) => {
+      const k = dayOf(d);
+      const cards = (byCard[k] ?? []).filter((c) => state.old || !gone(c));
+      if (!cards.length) return "";
+      return `<section data-date="${k}"><div class="ad${k === tk ? " today" : ""}"><span class="wh${k === tk ? " today" : ""}">${WDS[(d.getDay() + 6) % 7]}<b>${d.getDate()}</b></span>${k === tk ? "<span>今天</span>" : ""}</div>${cards.map((c) => cardHtml(c, "m")).join("")}</section>`;
+    }).join("");
+    const more = hidden && !state.old ? `<button class="btn old" type="button" data-old>前面还有 ${hidden} 条已发布</button>` : "";
+    document.getElementById("list").innerHTML = `<div class="mo">${WDS.map((n) => `<div class="mh">${n}</div>`).join("")}${cells}</div><div class="molist">${more}${list}</div>`;
   }
 
   /** 一次只取当前可见的范围：publish.list 加起止时间。 */
@@ -421,9 +518,13 @@
       const data = await read;
       if (!stillVisible()) return;
       state.overQuota = (data.quota ?? []).filter((q) => q.over);
+      // 范围外的行只用来合卡：卡放在最早时间那里，不在眼前这段就不出现。
+      state.rows = data.rows;
+      const cards = cardsOf(data.rows);
+      state.cards = new Map(cards.map((c) => [c.key, c]));
       const byDay = {};
       for (const r of data.rows) (byDay[dayOf(new Date(r.at))] ??= []).push(r);
-      (view === "week" ? drawWeek : drawMonth)(vis, byDay);
+      (view === "week" ? drawWeek : drawMonth)(vis, byDay, cardsByDay(cards));
     } catch (err) {
       if (stillVisible()) {
         state.calKey = null;
@@ -438,7 +539,7 @@
   function keepTime() {
     if (state.view === "week") {
       clock ??= setInterval(() => {
-        if (!document.getElementById("list").contains?.(document.activeElement)) draw();
+        if (!state.drag && !document.getElementById("list").contains?.(document.activeElement)) draw();
       }, 60000);
     } else if (clock != null) {
       clearInterval(clock);
@@ -475,7 +576,409 @@
         } ${state.works.length ? '<button class="link" type="button" data-f="all">看全部</button>' : ""}</div>`;
   }
 
+  // ---------------------------------------------------------------- 改时间（ACC-cal-edit-04 至 09）
+  // 页面不判断能不能改、撞不撞车：固定看到的那几条，把目标时间交给 publish.reschedule。
+
+  const newRequestId = () => globalThis.crypto?.randomUUID?.() ?? `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const sentence = (text) => (/[。！？]$/.test(text) ? text : `${text}。`);
+
+  /** 开始拖动或打开小窗时固定下来的目标稿：之后哪一条变了，命令整次拒绝。 */
+  const snapshot = (card) => ({
+    key: card.key,
+    at: card.at,
+    title: card.rows[0].title,
+    version: card.rows[0].splitByCut ? card.rows[0].cutTitle ?? "" : "",
+    rows: card.rows.map((r) => ({ id: r.id, at: r.at, state: r.state, rev: r.rev, platform: r.platform, workId: r.workId })),
+    ids: new Set(card.rows.map((r) => r.id)),
+  });
+  /** 每一条都交同一个目标时刻（ACC-cal-edit-08）。 */
+  const requestFor = (snap, to) => ({
+    requestId: newRequestId(),
+    timeZone: browserZone(),
+    items: snap.rows.map((r) => ({ publishId: r.id, at: r.at, state: r.state, rev: r.rev, to })),
+  });
+  const unmoved = (snap, to) => snap.rows.every((r) => wallText(r.at) === to);
+
+  function say(toast) {
+    state.toast = toast;
+    let box = document.getElementById("resched-live");
+    if (!box) {
+      if (!toast) return;
+      box = document.createElement("div");
+      box.id = "resched-live";
+      box.setAttribute("aria-live", "polite");
+      document.body.append(box);
+    }
+    box.innerHTML = toast
+      ? `<div class="rtoast" role="${toast.bad ? "alert" : "status"}"><p>${esc(toast.text)}</p><div class="a">${toast.go ? `<button type="button" class="go" data-r="go">${esc(toast.go)}</button>` : ""}<button type="button" data-r="x">关闭</button></div></div>`
+      : "";
+  }
+
+  const sayUnsure = (job) => say({
+    bad: true,
+    text: "还不确定有没有存上。核实清楚之前，这几条不能再改。",
+    go: "再核实一次",
+    run: () => submit(job),
+  });
+
+  /** 看得见的那个时间按钮（时间表和按天列出各画了一份）。 */
+  function timeButton(ids) {
+    const keys = [...state.cards.values()].filter((c) => touches(c.rows, ids)).map((c) => c.key);
+    const buttons = [...document.querySelectorAll("[data-time]")].filter((b) => keys.includes(b.dataset.time));
+    return buttons.find((b) => b.offsetParent) ?? buttons[0];
+  }
+
+  /** 新时间不在眼前这一周（月）就翻过去。 */
+  function reveal(at) {
+    const d = new Date(at), t = today0();
+    state.off = state.view === "week" ? weekOff(d) : (d.getFullYear() - t.getFullYear()) * 12 + d.getMonth() - t.getMonth();
+    setHash();
+  }
+
+  const redraw = async () => { state.calKey = null; await draw(); };
+
+  async function saved(job, result) {
+    const pop = state.pop?.job === job ? state.pop : null;
+    if (!result.saved) {
+      if (pop) closePop(true);
+      return say(null);
+    }
+    const ids = new Set(result.moved.map((m) => m.publishId));
+    const times = result.moved.map((m) => m.to);
+    state.moved = ids;
+    reveal(Math.min(...times));
+    if (pop) closePop(false);
+    await redraw();
+    if (job.kind === "undo") {
+      say({ text: new Set(times).size > 1 ? "已撤销，各平台回到原来各自的时间。" : `已改回 ${fullTime(times[0])}。` });
+    } else {
+      // 同一天里这个作品发过或正在发的不跟着动，说一句。
+      const day = dayOf(new Date(job.snap.at));
+      const left = state.rows.filter((r) => r.workId === job.snap.rows[0].workId && !ids.has(r.id) && ["published", "published_limited", "auto_running"].includes(r.state) && dayOf(new Date(r.at)) === day);
+      const done = left.filter((r) => r.state !== "auto_running"), running = left.filter((r) => r.state === "auto_running");
+      const rest = [done.length && `${nameOf(done)}已发布`, running.length && `${nameOf(running)}正在发`].filter(Boolean).join("，");
+      const mixed = new Set(job.snap.rows.map((r) => r.at)).size > 1;
+      say({
+        text: `已改到 ${fullTime(times[0])}。${mixed ? `${nameOf(job.snap.rows)}原来时间不同，现在都是这个时间。` : ""}${rest ? `${rest}，不受影响。` : ""}${result.moved.some((m) => m.state === "pending_confirm") || job.snap.rows.some((r) => r.state === "pending_confirm") ? "还要你确认才会发。" : ""}`,
+        go: "撤销",
+        // 撤销用命令给的原时间，逐条恢复，不自己推算。
+        run: () => submit({ kind: "undo", snap: job.snap, request: { requestId: newRequestId(), timeZone: browserZone(), items: result.undo } }),
+      });
+    }
+    if (pop || job.kind === "undo") timeButton(ids)?.focus({ preventScroll: true });
+  }
+
+  async function refused(job, err) {
+    const pop = state.pop?.job === job ? state.pop : null;
+    // 先按发布机现在的样子重画：拖动的卡留在原位，被别处改过的显示新值。
+    await redraw();
+    const reason = sentence(err.message);
+    if (job.kind === "undo") return say({ bad: true, text: `撤销不了：${reason}现在的时间没变。` });
+    const to = [...new Set((err.suggestion ?? []).map((x) => x.to))];
+    // 只有整张卡能落在同一时刻的建议才给按钮。
+    const suggested = to.length === 1 && err.suggestion.length === job.snap.rows.length ? to[0] : null;
+    const label = suggested == null ? "" : `改到最近可用时间（${fullTime(suggested)}）`;
+    const accept = () => submit({ kind: job.kind, snap: job.snap, request: requestFor(job.snap, suggested) });
+    if (pop) return popError(`没有存上：${reason}`, { suggested, label });
+    say({ bad: true, text: `没有存上：${reason}时间还是原来的。`, go: label, run: suggested == null ? null : accept });
+  }
+
+  /** 提交一次。核实时带着原来的 job 再进来：请求编号和内容都不变。 */
+  async function submit(job) {
+    if (state.busy) return;
+    const locked = unsureIds();
+    if (!state.unsure.includes(job) && job.request.items.some((i) => locked.has(i.publishId))) {
+      return sayUnsure(state.unsure.find((x) => x.request.items.some((i) => job.snap.ids.has(i.publishId))) ?? state.unsure[0]);
+    }
+    state.busy = true;
+    state.saving = new Set(job.request.items.map((i) => i.publishId));
+    if (state.pop?.job === job) popBusy(true);
+    say(null);
+    let result, error;
+    try {
+      await draw();
+      result = await VK.reschedulePublishes(job.request);
+    } catch (err) {
+      error = err;
+    }
+    state.saving = new Set();
+    try {
+      if (!error) {
+        state.unsure = state.unsure.filter((x) => x !== job);
+        await saved(job, result);
+      } else if (error.uncertain) {
+        if (!state.unsure.includes(job)) state.unsure.push(job);
+        await draw();
+        if (state.pop?.job === job) popUnsure();
+        else sayUnsure(job);
+      } else {
+        state.unsure = state.unsure.filter((x) => x !== job);
+        await refused(job, error);
+      }
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  // ---- 小窗
+
+  function openPop(key) {
+    const card = state.cards.get(key);
+    if (!card?.movable || state.busy) return;
+    closePop(false);
+    const pending = state.unsure.find((job) => job.request.items.some((i) => card.rows.some((r) => r.id === i.publishId)));
+    if (pending) return sayUnsure(pending);
+    say(null);
+    const snap = snapshot(card);
+    const rs = snap.rows;
+    const mixed = new Set(rs.map((r) => r.at)).size > 1;
+    const oneDay = new Set(rs.map((r) => dayOf(new Date(r.at)))).size === 1;
+    const who = mixed
+      ? `现在 ${rs.map((r) => `${pfName(r.platform)} ${oneDay ? "" : md(new Date(r.at)) + " "}${hm(new Date(r.at))}`).join("、")}。保存后都用下面这个时间。`
+      : `${nameOf(rs)}${rs.length > 1 ? "一起改。" : ""}`;
+    const at = new Date(snap.at);
+    const el = document.createElement("form");
+    el.className = "tp";
+    el.noValidate = true;
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "改时间");
+    el.innerHTML = `<h2>${esc(snap.title)}${snap.version ? ` · ${esc(snap.version)}` : ""}</h2><p class="who">${esc(who)}</p><div class="f"><label>日期<input type="date" name="d" min="${dayOf(today0())}" value="${dayOf(at)}" required data-no-dirty></label><label>时间<input type="time" name="t" value="${hm(at)}" step="60" required data-no-dirty></label></div><div class="er" role="alert"></div><div class="acts"><button type="button" class="btn" data-ex>取消</button><button type="submit" class="btn pri">保存</button></div>`;
+    document.body.append(el);
+    const pop = { el, key, snap, job: null };
+    state.pop = pop;
+    const date = el.querySelector("[name=d]"), time = el.querySelector("[name=t]");
+    date.value = dayOf(at);
+    time.value = hm(at);
+    const anchor = timeButton(snap.ids);
+    anchor?.setAttribute("aria-expanded", "true");
+    const box = anchor?.closest("[data-card]")?.getBoundingClientRect();
+    if (box) {
+      const height = el.offsetHeight;
+      el.style.left = `${Math.max(8, Math.min(box.left, document.documentElement.clientWidth - 308))}px`;
+      const above = box.bottom + 6 + height > window.innerHeight && box.top > height + 6;
+      el.style.top = `${(above ? box.top - 6 - height : box.bottom + 6) + window.scrollY}px`;
+    }
+    time.focus({ preventScroll: true });
+    el.addEventListener("input", () => { if (!state.busy && !state.unsure.includes(pop.job)) popError(null); });
+    el.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (state.busy || state.unsure.includes(pop.job)) return;
+      if (!date.value || !time.value) return popError("日期和时间都要填。");
+      // 交钟面原样：夏令时里不存在的钟点由发布机判断，浏览器不先换算（ACC-cal-edit-09）。
+      sendPop(`${date.value}T${time.value.slice(0, 5)}`);
+    });
+  }
+
+  function sendPop(to) {
+    const pop = state.pop;
+    if (typeof to === "string" && unmoved(pop.snap, to)) return closePop(true);
+    popError(null);
+    pop.job = { kind: "pop", snap: pop.snap, request: requestFor(pop.snap, to) };
+    return submit(pop.job);
+  }
+
+  function popBusy(busy) {
+    const save = state.pop.el.querySelector(".pri");
+    save.disabled = busy;
+    save.textContent = busy ? "正在保存" : "保存";
+  }
+
+  function popError(text, { suggested = null, label = "" } = {}) {
+    const pop = state.pop;
+    if (!pop) return;
+    popBusy(false);
+    const time = pop.el.querySelector("[name=t]");
+    pop.suggested = suggested;
+    if (text) time.setAttribute("aria-invalid", "true");
+    else time.removeAttribute("aria-invalid");
+    pop.el.querySelector(".er").innerHTML = text
+      ? `<p class="err">${esc(text)}</p>${suggested == null ? "" : `<button type="button" class="use" data-use>${esc(label)}</button>`}`
+      : "";
+    if (text) (suggested == null ? time : pop.el.querySelector("[data-use]")).focus();
+  }
+
+  function popUnsure() {
+    const save = state.pop.el.querySelector(".pri");
+    save.disabled = true;
+    save.textContent = "保存";
+    state.pop.el.querySelector(".er").innerHTML = '<p class="err">还不确定有没有存上。</p><button type="button" class="use" data-verify>再核实一次</button>';
+    state.pop.el.querySelector("[data-verify]").focus();
+  }
+
+  function closePop(focus) {
+    const pop = state.pop;
+    if (!pop) return;
+    pop.el.remove();
+    state.pop = null;
+    const button = timeButton(pop.snap.ids);
+    button?.setAttribute("aria-expanded", "false");
+    if (focus) button?.focus({ preventScroll: true });
+  }
+
+  // ---- 拖动：只认鼠标和触控笔；触屏照常滚动、点开。
+
+  window.addEventListener("pointerdown", (e) => {
+    state.skipClick = false;
+    if (e.button || e.pointerType === "touch") return;
+    const el = e.target.closest?.("[data-card]");
+    if (!el || !el.closest(".wk, .mo")) return;
+    state.press = { x: e.clientX, y: e.clientY, key: el.dataset.card, box: el.getBoundingClientRect(), cls: el.className };
+  });
+
+  function startDrag() {
+    const press = state.press;
+    const card = state.cards.get(press.key);
+    state.skipClick = true;
+    if (!card) return;
+    if (!card.movable) return say({ text: sentence(card.rows[0].rescheduleReason ?? "这条现在不能改时间") });
+    const pending = state.unsure.find((job) => job.request.items.some((i) => card.rows.some((r) => r.id === i.publishId)));
+    if (pending) return sayUnsure(pending);
+    if (state.busy) return;
+    say(null);
+    closePop(false);
+    state.moved = new Set();
+    const snap = snapshot(card);
+    const ghost = document.createElement("div");
+    ghost.className = `ghost ${press.cls.replace(/ (can|moved)\b/g, "")}`;
+    ghost.style.width = `${press.box.width}px`;
+    ghost.innerHTML = `<span class="tt">${esc(snap.title)}</span><span class="to"></span>`;
+    document.body.append(ghost);
+    state.drag = { snap, ids: snap.ids, box: press.box, ghost, to: null, x: 0, y: 0, arm: null };
+    document.body.classList.add("dragging");
+    draw();
+  }
+
+  function disarm() {
+    const arm = state.drag?.arm;
+    if (!arm) return;
+    clearTimeout(arm.timer);
+    arm.el.classList.remove("arm");
+    state.drag.arm = null;
+  }
+
+  /** 指到哪一格，目标时间就是哪一刻：周视图换日期和钟点、留分钟；月视图只换日期。 */
+  function hover(x, y) {
+    const drag = state.drag;
+    Object.assign(drag, { x, y, to: null });
+    const under = document.elementFromPoint(x, y);
+    const cell = under?.closest(".wk .cell, .mo .mc");
+    const nav = under?.closest('[data-go="1"], [data-go="-1"]');
+    drag.ghost.style.transform = `translate(${Math.max(8, Math.min(x - drag.box.width / 2, window.innerWidth - drag.box.width - 8))}px,${nav ? y + 26 : y - 18}px)`;
+    document.querySelectorAll(".drop").forEach((n) => n.classList.remove("drop"));
+    if (drag.arm?.go !== nav?.dataset.go) {
+      disarm();
+      if (nav) {
+        const go = nav.dataset.go;
+        nav.classList.add("arm");
+        drag.arm = { go, el: nav, timer: setTimeout(async () => {
+          drag.arm = null;
+          state.off += Number(go);
+          setHash();
+          await draw();
+          if (state.drag === drag) hover(drag.x, drag.y);
+        }, 600) };
+      }
+    }
+    let text = nav ? "停一下就翻页" : "放到日历上";
+    let past = false;
+    if (cell) {
+      const from = new Date(drag.snap.at);
+      const hour = cell.dataset.hour != null ? Number(cell.dataset.hour) : from.getHours();
+      const to = `${cell.dataset.date}T${p2(hour)}:${p2(from.getMinutes())}`;
+      if (unmoved(drag.snap, to)) text = "原来的时间";
+      else {
+        drag.to = to;
+        const at = new Date(to).getTime();
+        past = at <= Date.now();
+        text = past ? "已经过去" : state.view === "week" ? `${WDS[(new Date(at).getDay() + 6) % 7]} ${to.slice(11)}` : `${md(new Date(at))} ${to.slice(11)}`;
+        if (!past) cell.classList.add("drop");
+      }
+    }
+    drag.ghost.querySelector(".to").textContent = text;
+    document.body.classList.toggle("no", past);
+  }
+
+  window.addEventListener("pointermove", (e) => {
+    if (state.drag) {
+      // 在窗口外松开过：当作放弃。
+      return e.buttons === 0 ? endDrag(true) : hover(e.clientX, e.clientY);
+    }
+    if (!state.press || Math.hypot(e.clientX - state.press.x, e.clientY - state.press.y) < 6) return;
+    startDrag();
+    state.press = null;
+    if (state.drag) hover(e.clientX, e.clientY);
+  });
+
+  function endDrag(cancel) {
+    state.press = null;
+    const drag = state.drag;
+    if (!drag) return;
+    disarm();
+    state.drag = null;
+    drag.ghost.remove();
+    document.body.classList.remove("dragging", "no");
+    document.querySelectorAll(".drop").forEach((n) => n.classList.remove("drop"));
+    if (cancel || !drag.to) return draw();
+    return submit({ kind: "drag", snap: drag.snap, request: requestFor(drag.snap, drag.to) });
+  }
+  window.addEventListener("pointerup", () => endDrag(false));
+  window.addEventListener("pointercancel", () => endDrag(true));
+
+  window.addEventListener("keydown", (e) => {
+    state.skipClick = false;
+    if (e.key === "Escape") {
+      if (state.drag) return endDrag(true);
+      if (state.pop) { if (!state.busy) closePop(true); return; }
+      say(null);
+    }
+    if (e.key === "Tab" && state.pop) {
+      // 焦点留在小窗里。
+      const items = [...state.pop.el.querySelectorAll("input, button:not(:disabled)")];
+      const [head, tail] = [items[0], items.at(-1)];
+      if (!e.shiftKey && document.activeElement === tail) { e.preventDefault(); head.focus(); }
+      else if (e.shiftKey && document.activeElement === head) { e.preventDefault(); tail.focus(); }
+    }
+  });
+
+  /** 小窗、结果条和时间按钮上的点击；处理掉了返回 true。 */
+  function editClick(e) {
+    // 刚拖完的那一下不算点击，不进作品页。
+    if (state.skipClick) { state.skipClick = false; e.preventDefault(); return true; }
+    const time = e.target.closest("[data-time]");
+    if (time) {
+      if (state.pop?.key === time.dataset.time) { if (!state.busy) closePop(true); }
+      else openPop(time.dataset.time);
+      return true;
+    }
+    if (state.pop) {
+      if (e.target.closest("[data-ex]")) { if (!state.busy) closePop(true); return true; }
+      if (e.target.closest("[data-verify]")) { submit(state.pop.job); return true; }
+      if (e.target.closest("[data-use]")) {
+        const to = state.pop.suggested;
+        state.pop.el.querySelector("[name=d]").value = dayOf(new Date(to));
+        state.pop.el.querySelector("[name=t]").value = hm(new Date(to));
+        sendPop(to);
+        return true;
+      }
+      if (e.target.closest(".tp")) return false;
+      // 点外面关闭，焦点回到原来的时间上；点到的东西照常生效。
+      if (!state.busy) closePop(true);
+    }
+    const r = e.target.closest("[data-r]");
+    if (r) {
+      const run = r.dataset.r === "go" ? state.toast?.run : null;
+      say(null);
+      if (run) run();
+      else if (state.moved.size) { state.moved = new Set(); draw(); }
+      return true;
+    }
+    return false;
+  }
+
   document.addEventListener("click", (e) => {
+    if (editClick(e)) return;
+    if (e.target.closest("[data-old]")) { state.old = true; draw(); return; }
     let v = e.target.closest("[data-view]");
     if (v) { state.view = v.dataset.view; state.off = 0; setHash(); draw(); return; }
     v = e.target.closest("[data-go]");
@@ -511,6 +1014,7 @@
 
   shell.watchPublishes({
     displayed: () => state.works.flatMap((work) => work.platformList ?? []),
+    editing: () => Boolean(state.drag || state.pop || state.busy),
     refresh: load,
   });
 })();
