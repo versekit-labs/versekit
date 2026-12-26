@@ -2,6 +2,7 @@
 // 真开 Chrome / 真扫码在验收里做，这里不碰网络也不碰浏览器。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,8 @@ mockChromeVersion();
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-login-"));
 
-const { credentialPathFor, cookiesFrom, cookieFilePayload, writeCookieFile, login, loginStatus, LOGIN_URL } = await import("../src/login.mjs");
+const { createBilibiliQrLogin, credentialPathFor, cookiesFrom, cookieFilePayload, writeCookieFile, login, loginStatus, LOGIN_URL } = await import("../src/login.mjs");
+const { resolveDomesticRoute } = await import("../../core/src/index.mjs");
 
 const cdpCookies = [
   { name: "SESSDATA", value: "sess-token", expires: 1802268997, secure: false },
@@ -160,7 +162,72 @@ test("ACC-account-12：换回的响应没有续期令牌时不生成新的凭证
   assert.equal((await loginStatus({ accountId })).state, "failed");
   assert.deepEqual(fetchTv.mock.calls.map(({ arguments: [, options] }) => options.headers["User-Agent"]),
     [userAgent, userAgent, userAgent]);
+  for (const { arguments: [, options] } of fetchTv.mock.calls) {
+    assert.deepEqual(Object.keys(options), ["method", "headers", "body", "signal"]);
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers["content-type"], "application/x-www-form-urlencoded");
+    assert.equal(options.headers.Referer, "https://www.bilibili.com/");
+    assert.ok(options.signal instanceof AbortSignal);
+  }
+  const [, { arguments: [, confirm] }] = fetchTv.mock.calls;
+  assert.equal(confirm.body, "auth_code=tv-auth&csrf=csrf-token&scanning_type=3");
+  assert.equal(confirm.headers.Cookie, "SESSDATA=sess-token; bili_jct=csrf-token");
   assert.equal(existsSync(credentialPathFor(accountId)), false);
+});
+
+test("ACC-net-route-02 TV 换令牌保留线路错误和旧凭证", async (t) => {
+  const accountId = "acc_bili_route_unknown";
+  const file = credentialPathFor(accountId);
+  writeCookieFile(file, { token_info: { access_token: "old-access", refresh_token: "old-refresh" } });
+  const original = readFileSync(file, "utf8");
+  const route = resolveDomesticRoute({
+    env: { HIFABU_DOMESTIC_PROXY: "system", HTTPS_PROXY: "http://private-proxy.test:8080" },
+    salt: "0123456789abcdef",
+  });
+  const onFailure = t.mock.fn();
+  const noFetch = t.mock.method(globalThis, "fetch", () => assert.fail("线路不可用时不应请求"));
+  const noConnect = t.mock.method(net, "connect", () => assert.fail("线路不可用时不应连接"));
+  const tab = { url: async () => LOGIN_URL, waitFor: async () => {}, cookies: async () => cdpCookies };
+  await login({ accountId, openTab: async () => tab });
+  const result = await loginStatus({ accountId, route, credentialRef: file, onFailure });
+  assert.equal(result.state, "failed");
+  assert.equal(result.error_code, "route_unknown");
+  assert.match(result.note, /HIFABU_DOMESTIC_PROXY=system/);
+  assert.doesNotMatch(JSON.stringify(result), /private-proxy/);
+  assert.deepEqual(onFailure.mock.calls[0].arguments, [result]);
+  assert.equal(readFileSync(file, "utf8"), original);
+  assert.equal(noFetch.mock.callCount(), 0);
+  assert.equal(noConnect.mock.callCount(), 0);
+});
+
+test("ACC-net-route-02 内嵌扫码换令牌保留线路错误", async (t) => {
+  const accountId = "acc_bili_qr_route_unknown";
+  const { loginQr, qrLoginStatus, cancelQrLogin } = createBilibiliQrLogin();
+  t.after(() => cancelQrLogin({ accountId }));
+  const onFailure = t.mock.fn();
+  const route = resolveDomesticRoute({ env: { HIFABU_DOMESTIC_PROXY: "system" }, salt: "0123456789abcdef" });
+  let scanned = false;
+  const tab = {
+    clearSiteCookies: async () => {},
+    goto: async () => {},
+    close: async () => {},
+    cookies: async () => scanned ? cdpCookies : [],
+    eval: async () => ({ state: "waiting", qr: "data:image/png;base64,AAAA" }),
+  };
+  const noFetch = t.mock.method(globalThis, "fetch", () => assert.fail("线路不可用时不应请求"));
+  const noConnect = t.mock.method(net, "connect", () => assert.fail("线路不可用时不应连接"));
+  assert.equal((await loginQr({ accountId, tabFor: async () => ({ tab }), onFailure })).state, "waiting");
+  scanned = true;
+  assert.equal((await qrLoginStatus({ accountId, route })).state, "pending");
+  const result = await qrLoginStatus({ accountId, route });
+  assert.equal(result.state, "failed");
+  assert.equal(result.reason, "route_unknown");
+  assert.equal(result.error_code, "route_unknown");
+  assert.match(result.note, /HIFABU_DOMESTIC_PROXY=system/);
+  assert.deepEqual(onFailure.mock.calls[0].arguments, [{ error_code: "route_unknown", note: result.note }]);
+  assert.equal(existsSync(credentialPathFor(accountId)), false);
+  assert.equal(noFetch.mock.callCount(), 0);
+  assert.equal(noConnect.mock.callCount(), 0);
 });
 
 test("ACC-win-11：Chrome 版本读取失败时不请求 B 站，保留已有凭证并报告原因", async (t) => {

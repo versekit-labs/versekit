@@ -1,4 +1,4 @@
-// 选线路（ADR-0008 第 3、4、5、8、9 条，ACC-net-route-04 至 06）。纯计算：不读设置、不碰网络。
+// 选线路（ADR-0008 第 2 至 5、8、9 条）。纯计算：不读设置、不碰网络。
 //
 // 输入代理变量、readSystemProxy() 的结果和平台的已知主机，得出三种结果之一：
 //   direct（直连）/ proxy（走代理）/ unavailable（不可用，code 是 route_unknown，不许发请求）
@@ -13,6 +13,7 @@ import { systemProxyConfig } from "./system-proxy.mjs";
 
 /** 不可用的原因 → 给人看的话。都不含地址。 */
 export const ROUTE_REASONS = {
+  domestic_proxy_system: "HIFABU_DOMESTIC_PROXY=system 与国内固定直连冲突",
   system_not_read: "还没有读系统代理设置",
   timeout: "读系统代理设置超时",
   permission_denied: "没有权限读系统代理设置",
@@ -41,7 +42,7 @@ const secrets = new WeakMap();
 /** 只给 network-transport.mjs 用：{ protocol, host, port }，直连时为 null。不要写进日志、事件或响应。 */
 export const routeProxy = (route) => secrets.get(route)?.proxy ?? null;
 
-/** 是不是 resolveRoute() 给出的线路。手工拼的对象不算，传输层不认。 */
+/** 是不是 core 选出的固定线路。手工拼的对象不算，传输层不认。 */
 export const isRoute = (route) => secrets.has(route);
 
 class Unusable extends Error {
@@ -49,6 +50,18 @@ class Unusable extends Error {
     super(reason);
     this.reason = reason;
   }
+}
+
+/** 国内固定直连。系统代理和常规代理变量不参与选路。 */
+export function resolveDomesticRoute({ env, salt }) {
+  if (!env || typeof env !== "object") throw new TypeError("resolveDomesticRoute 要传 env");
+  validateSalt(salt, "resolveDomesticRoute");
+  if (env.HIFABU_DOMESTIC_PROXY === "system") return unavailable("env", "domestic_proxy_system");
+  return usable({ kind: "direct", source: null, reason: "domestic_direct", proxy: null, rules: [], salt });
+}
+
+function validateSalt(salt, caller) {
+  if (!(typeof salt === "string" || salt instanceof Uint8Array) || salt.length < 16) throw new TypeError(`${caller} 要传至少 16 字节的 salt`);
 }
 
 /**
@@ -61,7 +74,7 @@ class Unusable extends Error {
  */
 export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = false }) {
   if (!env || typeof env !== "object") throw new TypeError("resolveRoute 要传 env");
-  if (!(typeof salt === "string" || salt instanceof Uint8Array) || salt.length < 16) throw new TypeError("resolveRoute 要传至少 16 字节的 salt");
+  validateSalt(salt, "resolveRoute");
   if (!Array.isArray(hosts) || hosts.length === 0) throw new TypeError("resolveRoute 要传平台的已知主机");
   const targets = hosts.map(parseTarget);
 
@@ -95,7 +108,7 @@ export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = fals
 export function routeAllows(route, url) {
   const secret = secrets.get(route);
   if (!secret || route.kind === "unavailable") return false;
-  if (secret.rules.length === 0) return true; // 两处都明确没有代理，没有例外名单可冲突
+  if (secret.rules.length === 0) return true; // 固定线路没有例外名单可冲突
   const u = new URL(url);
   return verdict(secret.rules, { host: cleanHost(u.hostname), port: u.port || "443" }) === (route.kind === "direct");
 }

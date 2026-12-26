@@ -19,7 +19,7 @@ import { componentBinary, componentUnavailable } from "../../core/src/components
 import { getPublishRow, publishSubmissionLedger, resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { chromeUserAgent, openAccount } from "../../driver-browser/src/index.mjs";
-import { createBilibiliQrLogin, login, loginStatus, clearCredentials, QR_LOGIN } from "./login.mjs";
+import { bilibiliTransport, createBilibiliQrLogin, login, loginStatus, clearCredentials, QR_LOGIN } from "./login.mjs";
 
 const ARCHIVES = "https://member.bilibili.com/x/web/archives";
 const RELATION_STATS = "https://api.bilibili.com/x/relation/stat";
@@ -34,13 +34,23 @@ const ledger = publishSubmissionLedger("bilibili");
 const unconfirmed = () => new AdapterError("result_unconfirmed", "B 站投稿结果待确认，请到 B 站创作中心核对稿件");
 const publishClickError = (publishId) => ledger.hasPublishClick(publishId) ? unconfirmed() : null;
 
-function biliup(args, { signal, onUploadProgress, onUploaded, timeout = signal && onUploadProgress ? 0 : 3600e3 } = {}) {
+function biliupEnv(route) {
+  if (!bilibiliTransport(route)) return undefined;
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/(?:^|_)proxy$/i.test(key)) delete env[key];
+  }
+  // A missing proxy variable can make biliup fall back to the system proxy.
+  return { ...env, NO_PROXY: "*", no_proxy: "*" };
+}
+
+function biliup(args, { env, signal, onUploadProgress, onUploaded, timeout = signal && onUploadProgress ? 0 : 3600e3 } = {}) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const binary = componentBinary("biliup");
     if (!binary) return reject(new AdapterError("component_missing"));
     let heartbeat;
-    const child = execFile(binary, args, { signal, timeout, maxBuffer: 64 << 20, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
+    const child = execFile(binary, args, { ...(env && { env }), signal, timeout, maxBuffer: 64 << 20, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
       clearInterval(heartbeat);
       if (err?.code === "ENOENT") return reject(new AdapterError("component_missing"));
       if (err) {
@@ -153,13 +163,13 @@ function cookiesOf(credentialRef, { renew = false } = {}) {
   return { header: cookies.map((c) => `${c.name}=${c.value}`).join("; "), mid: pair("DedeUserID") };
 }
 
-async function renewLogin(credentialRef, { signal, queued = false } = {}) {
+async function renewLogin(credentialRef, { env, signal, queued = false } = {}) {
   cookiesOf(credentialRef, { renew: true });
   // A queued operation already has the runner's retry budget and backoff.
   const attempts = queued ? 1 : RENEW_ATTEMPTS;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      await biliup(["-u", credentialRef, "renew"], { signal, timeout: RENEW_TIMEOUT_MS });
+      await biliup(["-u", credentialRef, "renew"], { env, signal, timeout: RENEW_TIMEOUT_MS });
       return;
     } catch (err) {
       if (err instanceof AdapterError) throw err;
@@ -194,7 +204,7 @@ function coverFailedBeforeSubmit(err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, queued = false }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, queued = false, route }) {
   const unavailable = !dryRun && componentUnavailable("biliup");
   if (unavailable) throw new AdapterError("component_missing", unavailable);
   const copy = givenCopy ?? resolvePublishCopy(publishId);
@@ -227,13 +237,14 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   const recorded = publishClickError(publishId);
   if (recorded) throw recorded;
+  const env = biliupEnv(route);
   onStep?.("续期 B 站登录");
-  await renewLogin(row.credential_ref, { signal, queued });
+  await renewLogin(row.credential_ref, { env, signal, queued });
 
   const upload = (options) => {
     onStep?.("等待视频上传完成");
     return biliup(["-u", row.credential_ref, ...args, ...options], {
-      signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
+      env, signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
     });
   };
   if (signal?.aborted) throw new AdapterError("timeout", "B 站续期后已中止，尚未上传");
@@ -293,10 +304,11 @@ function archivesRiskError(code) {
   return error;
 }
 
-async function fetchCollectJson(url, cookies, signal) {
+async function fetchCollectJson(url, cookies, signal, transport) {
   const userAgent = cookies.userAgent ??= chromeUserAgent();
   const timeout = AbortSignal.timeout(30_000);
-  const res = await fetch(url, {
+  const request = transport?.fetch ?? fetch;
+  const res = await request(url, {
     headers: { "User-Agent": userAgent, Referer: "https://member.bilibili.com/", Cookie: cookies.header },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
@@ -359,13 +371,13 @@ export function createBilibiliSample({ open = openAccount, ...options } = {}) {
   }, { ...options, open: (opts) => open({ ...opts, network: "direct", platformLabel: "B 站" }) });
 }
 
-async function fetchArchivePage(cookies, pn, { status, signal } = {}) {
-  const data = await fetchCollectJson(`${ARCHIVES}?status=${status}&pn=${pn}&ps=50`, cookies, signal);
+async function fetchArchivePage(cookies, pn, { status, signal, transport } = {}) {
+  const data = await fetchCollectJson(`${ARCHIVES}?status=${status}&pn=${pn}&ps=50`, cookies, signal, transport);
   return data?.arc_audits ?? [];
 }
 
-async function fetchFollowers(cookies, signal) {
-  const data = await fetchCollectJson(`${RELATION_STATS}?vmid=${cookies.mid}`, cookies, signal);
+async function fetchFollowers(cookies, signal, transport) {
+  const data = await fetchCollectJson(`${RELATION_STATS}?vmid=${cookies.mid}`, cookies, signal, transport);
   if (data?.mid != null && String(data.mid) !== String(cookies.mid)) {
     throw new AdapterError("flaky_ui", "B 站返回的粉丝数与当前账号不匹配");
   }
@@ -373,11 +385,11 @@ async function fetchFollowers(cookies, signal) {
   return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
-async function fetchArchives(cookies, { pages = 20, budget, externalId } = {}) {
+async function fetchArchives(cookies, { pages = 20, budget, externalId, transport } = {}) {
   const all = new Map();
   for (let pn = 1; pn <= pages; pn++) {
     if (budget && !budget.beforePage()) throw budget.deferredError();
-    const page = await fetchArchivePage(cookies, pn, { status: "is_pubing,pubed,not_pubed" });
+    const page = await fetchArchivePage(cookies, pn, { status: "is_pubing,pubed,not_pubed", transport });
     for (const a of page) all.set(a.Archive.bvid, a.stat);
     if (all.has(externalId) || page.length < 50) break;
   }
@@ -413,9 +425,10 @@ function postFrom({ Archive: archive, stat }) {
  * 账号的已发布稿件，从第 1 页翻起。`beforePage` 在每次请求前扣账（返回 false 就不请求），
  * `onPage` 让 core 当场保存收到的页；间隔与总账本由 core 管。
  */
-async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal } = {}) {
+async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, beforePage, beforeFollowers, onPage, signal, route } = {}) {
   const row = getAccount(accountId);
   if (!row) throw new AdapterError("unknown", `没有这个账号：${accountId}`);
+  const transport = bilibiliTransport(route);
   const cookies = cookiesOf(row.credential_ref);
   const posts = [];
   let pages = 0;
@@ -438,7 +451,7 @@ async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, 
       break;
     }
     if (beforePage && !(await beforePage())) break;
-    const page = await request(() => fetchArchivePage(cookies, pages + 1, { status: "pubed", signal }));
+    const page = await request(() => fetchArchivePage(cookies, pages + 1, { status: "pubed", signal, transport }));
     pages++;
     const found = page.map(postFrom);
     posts.push(...found);
@@ -456,7 +469,7 @@ async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, 
 
   let followersTotal;
   if (complete && pages < pageBudget && /^[1-9]\d*$/.test(String(cookies.mid)) && await beforeFollowers?.()) {
-    followersTotal = await request(() => fetchFollowers(cookies, signal));
+    followersTotal = await request(() => fetchFollowers(cookies, signal, transport));
   }
   const times = posts.map((p) => p.publishedAt).filter(Number.isFinite);
   return {
@@ -467,14 +480,15 @@ async function list({ accountId, since, pageBudget = 20, deadline, shouldYield, 
 
 // ------------------------------------------------------------------ 单条指标
 
-async function collect({ publishId }, budget) {
+async function collect({ publishId, route }, budget) {
   const { row } = load(publishId);
   if (!row.external_id) throw new AdapterError("unknown", "这条发布还没有 B站 BV 号，无法采集");
 
+  const transport = bilibiliTransport(route);
   const cookies = cookiesOf(row.credential_ref);
   let archives;
   try {
-    archives = await fetchArchives(cookies, { budget, externalId: row.external_id });
+    archives = await fetchArchives(cookies, { budget, externalId: row.external_id, transport });
   } catch (err) {
     throw archivesFailure(err);
   }
@@ -497,12 +511,12 @@ async function collect({ publishId }, budget) {
  * 主动探测登录态：能读 cookie 文件，且 biliup 愿意用它 refresh。
  * `renew` 会顺带续期，这是我们想要的副作用——每 6 小时一次，登录态不容易放到过期。
  */
-async function check({ accountId, queued = false }) {
+async function check({ accountId, queued = false, route }) {
   const unavailable = componentUnavailable("biliup");
   if (unavailable) throw new AdapterError("component_missing", unavailable);
   const account = getAccount(accountId);
   if (!account) throw new AdapterError("unknown", "找不到这个 B 站账号");
-  await renewLogin(account.credential_ref, { queued });
+  await renewLogin(account.credential_ref, { env: biliupEnv(route), queued });
   return { state: "ok" };
 }
 

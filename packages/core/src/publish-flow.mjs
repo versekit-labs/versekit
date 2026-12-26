@@ -346,6 +346,21 @@ export function applyPublishError(publishId, err) {
   const row = getPublishRow(publishId);
   if (!row) return { terminal: true, retryable: false, code: error.code };
 
+  if (error.code === "route_unknown" || error.code === "route_conflict") {
+    if (!["queued", "auto_running", "draft_running"].includes(row.state)) {
+      return { terminal: true, retryable: false, code: error.code };
+    }
+    // A submission reservation survives a worker crash. A late route error must not make it retryable.
+    if (err?.requestSent === true || publishSubmissionLedger(row.platform).hasPublishClick(publishId)) {
+      return applyPublishError(publishId, new AdapterError("result_unconfirmed", "投稿结果待确认，请到平台核对稿件"));
+    }
+    transitionPublish(publishId, spec.publishState, {
+      reason: error.code,
+      patch: { error_code: error.code, error_message: error.message.slice(0, 500) },
+    });
+    return { terminal: true, retryable: false, code: error.code };
+  }
+
   open()
     .prepare("UPDATE publish SET error_code=?, error_message=?, updated_at=? WHERE id=?")
     .run(error.code, String(error.message).slice(0, 500), Date.now(), publishId);

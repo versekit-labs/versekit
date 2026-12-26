@@ -12,7 +12,7 @@ import { chmodSync, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath, join as joinPath } from "node:path";
 import { basename, extname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE, TIKTOK_APP_RECONFIRM } from "./index.mjs";
+import { open, transitionPublish, enqueue, emit, paths, DEFAULT_LANGUAGE, PUBLISH_TRANSITIONS, TIKTOK_APP_RECONFIRM } from "./index.mjs";
 import { isLoopback } from "../../cloud/src/transport.mjs";
 import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
@@ -29,6 +29,7 @@ import { asObject, checkWorkPlan, confirmBlockMessage, copyFallbackWarning, copy
 import * as planModel from "./plan.mjs";
 import { collectWindow, dailyCollectPages, DAILY_COLLECT_SESSIONS, DAILY_MS, isScheduledList, LIST_DAILY, LIST_DEEP, LIST_WINDOW_MS, nextCollectAt } from "./collect-plan.mjs";
 import { AdapterError } from "./errors.mjs";
+import { publishSubmissionLedger } from "./publish-flow.mjs";
 import { setupStatus } from "./setup.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { listSchedule, moveSchedule, cancelSchedule } from "./schedule.mjs";
@@ -411,11 +412,23 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function retryPublish({ publishId, again = false }, adapters = byPlatform) {
-    const row = store.getPublish(publishId);
+    let row = store.getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
     if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
     if (!RETRYABLE_STATES.has(row.state)) fail(`${store.publishStateMessage(row)}，不能重试`);
+    if (!store.resultUnconfirmed(row) && row.platform === "bilibili" && publishSubmissionLedger(row.platform).hasPublishClick(publishId)) {
+      const message = "B 站有提交记录，请到创作中心核对稿件";
+      if (!PUBLISH_TRANSITIONS[row.state].includes("notify_pending")) {
+        throw new AdapterError("result_unconfirmed", message);
+      }
+      retryReady.delete(publishId);
+      transitionPublish(publishId, "notify_pending", {
+        reason: "result_unconfirmed",
+        patch: { error_code: "result_unconfirmed", error_message: message },
+      });
+      row = store.getPublish(publishId);
+    }
     const guarded = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
     const ledger = guarded ? publishSubmissionLedger(row.platform) : null;
     const unconfirmed = store.resultUnconfirmed(row) || Boolean(ledger &&
